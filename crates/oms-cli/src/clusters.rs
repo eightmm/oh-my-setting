@@ -1,4 +1,4 @@
-//! `oms-v2 jobs`: the user's own Slurm jobs everywhere, and where a job could go.
+//! `oms jobs`: the user's own Slurm jobs everywhere, and where a job could go.
 use clap::Args;
 use oms_core::{
     cluster::{self, Ask, Want},

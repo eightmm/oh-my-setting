@@ -106,6 +106,9 @@ pub fn worker_env(
             wanted
                 && (own(name) || name != CLAUDE_TOKEN)
                 && !is_account_key(cfg, name)
+                // Even `pass_env = ["*"]` must not supply a missing worker boundary.
+                && !matches!(name.strip_prefix("OMS_V2_").or_else(|| name.strip_prefix("OMS_")),
+                    Some("READ" | "HIDE" | "RG" | "COPY" | "SANDBOX" | "PART_OF" | "RUN" | "DEPTH"))
                 // A worker's shell would run what they name, outside any boundary.
                 && !crate::sandbox::starts_code(name)
                 && (!metered(name) || cfg.metered_allowed() && !login.own())
@@ -161,6 +164,9 @@ const SESSION_ENV: &[&str] = &[
     "RUSTUP_HOME",
     "NVM_DIR",
     "OMS_V2_*",
+    "OMS_DEPTH",
+    "OMS_RUN",
+    "OMS_PART_OF",
 ];
 
 /// What a probe's answer depends on, to key a reading kept for every session of this
@@ -731,7 +737,7 @@ mod tests {
         ];
         let names = |cfg: &Config, kind: Kind| -> Vec<String> {
             let all = keys.iter().chain(logins.iter().map(|(name, _)| name));
-            let vars = all.chain(&["PATH", "CUDA_HOME"]);
+            let vars = all.chain(&["PATH", "CUDA_HOME", "OMS_SANDBOX", "OMS_V2_COPY"]);
             let login = cfg.login(kind.id()).unwrap();
             let env = worker_env(cfg, &login, vars.map(|n| (n.to_string(), "x".into())));
             env.into_iter().map(|(name, _)| name).collect()
@@ -748,6 +754,7 @@ mod tests {
             assert_eq!(names(&Config::default(), kind), expected);
             assert!(names(&wide, kind).iter().all(|n| !keys.contains(&&**n)));
             assert!(names(&wide, kind).contains(&"CUDA_HOME".to_string()));
+            assert!(names(&wide, kind).iter().all(|n| !n.starts_with("OMS_")));
         }
         let mut paid = wide;
         paid.billing.subscription_only = false;

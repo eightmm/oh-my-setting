@@ -847,11 +847,8 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         if provider == "pi" {
             // Its tools may read the repository, the system and toolchains.
             let env = rig.read("env.pi");
-            let repo = format!("OMS_V2_READ=[\"{}\",\"/usr\"", rig.repo.display());
-            assert!(
-                env.contains(&repo) && !env.contains("OMS_V2_SANDBOX"),
-                "{env}"
-            );
+            let repo = format!("OMS_READ=[\"{}\",\"/usr\"", rig.repo.display());
+            assert!(env.contains(&repo) && !env.contains("OMS_SANDBOX"), "{env}");
             let path = format!("PATH={}:/usr/bin:/bin\n", rig.home.join("bin").display());
             assert!(env.contains(&path), "{env}");
             // Found as the core finds it, in its own PATH.
@@ -860,7 +857,7 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
                 .into_iter()
                 .find(|rg| rg.exists());
             if let Some(rg) = rg {
-                assert!(env.contains(&format!("OMS_V2_RG={}\n", rg.display())));
+                assert!(env.contains(&format!("OMS_RG={}\n", rg.display())));
             }
             if !writes {
                 break;
@@ -931,8 +928,8 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         let home = format!("--tmpfs\",\"{}\"", rig.home.display());
         let objects = format!("{}/.git/objects\"", rig.repo.display());
         for part in [
-            "OMS_V2_COPY=",
-            "OMS_V2_SANDBOX=[\"/usr/bin/env\",\"-i\",\"/bin/bash\"",
+            "OMS_COPY=",
+            "OMS_SANDBOX=[\"/usr/bin/env\",\"-i\",\"/bin/bash\"",
             "sandbox-filter.bpf\",\"/usr/bin/bwrap\"",
             "\"--seccomp\",\"3\"",
             "\"--tmpfs\",\"/run\"",
@@ -1503,7 +1500,7 @@ fn secrets_are_redacted_from_every_record() {
     );
     let dir = rig
         .home
-        .join(".local/state/oms-v2/runs")
+        .join(".local/state/oms/runs")
         .join(run["id"].as_str().unwrap());
     for file in fs::read_dir(dir).unwrap() {
         let path = file.unwrap().path();
@@ -1532,7 +1529,7 @@ fn worker_text_is_safe_to_show_and_store_however_it_arrives() {
         );
         let run = &rig.json(&["agents"])[0];
         let log = format!(
-            ".local/state/oms-v2/runs/{}/transcript.txt",
+            ".local/state/oms/runs/{}/transcript.txt",
             run["id"].as_str().unwrap()
         );
         let log = rig.read(&log);
@@ -2069,7 +2066,7 @@ fn a_damaged_base_never_costs_an_interrupted_writer_its_only_copy() {
     eventually("file changed", || rig.read("edited") == "codex\n");
     c.child.kill().unwrap();
     c.child.wait().unwrap();
-    let root = rig.home.join(".local/state/oms-v2");
+    let root = rig.home.join(".local/state/oms");
     let copy = root.join("worktrees").join(&id);
     let contents = fs::read(copy.join("a.txt")).unwrap();
     fs::write(root.join("runs").join(&id).join("base"), [0xff]).unwrap();
@@ -2093,7 +2090,7 @@ fn a_killed_core_leaves_nothing_running_and_keeps_partial_work() {
     eventually("worker is up", || rig.read("detached").ends_with('\n'));
     // The partial work below is what the core had read when it died.
     c.until(|n| n["params"]["activity"] == "partial finding");
-    let copy = rig.home.join(".local/state/oms-v2/worktrees").join(&id);
+    let copy = rig.home.join(".local/state/oms/worktrees").join(&id);
     fs::write(copy.join("half.txt"), "half\n").unwrap();
     c.child.kill().unwrap();
     c.child.wait().unwrap();
@@ -2153,7 +2150,7 @@ fn several_processes_settle_a_dead_run_once_and_keep_committed_work() {
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex", "mode": "write"}));
     eventually("worker is up", || rig.read("detached").ends_with('\n'));
-    let copy = rig.home.join(".local/state/oms-v2/worktrees").join(&id);
+    let copy = rig.home.join(".local/state/oms/worktrees").join(&id);
     let script = "echo done > kept.txt; git add .; git -c user.name=w -c user.email=w@example.invalid commit -qm w; echo more > loose.txt";
     let shell = Command::new("sh")
         .args(["-ec", script])
@@ -2228,7 +2225,7 @@ fn files_git_ignores_are_named_and_kept_until_the_run_is_pruned() {
     assert!(kept.join("sub/.git.left-out/config").exists());
     assert!(kept.join("taken/.git.left-out/full/x").exists());
     assert!(!kept.join("taken/.git").exists());
-    let copies = fs::read_dir(rig.home.join(".local/state/oms-v2/worktrees"));
+    let copies = fs::read_dir(rig.home.join(".local/state/oms/worktrees"));
     assert_eq!(copies.unwrap().count(), 0);
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
     rig.config("[limits]\nkeep_runs = 1\n");
@@ -2250,7 +2247,7 @@ fn cancelling_while_the_copy_is_made_leaves_nothing_behind() {
     assert_eq!(c.wait(&id)["status"], "cancelled");
     assert!(rig.model_calls().is_empty());
     assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
-    let left = fs::read_dir(rig.home.join(".local/state/oms-v2/worktrees"));
+    let left = fs::read_dir(rig.home.join(".local/state/oms/worktrees"));
     assert_eq!(left.unwrap().count(), 0);
 }
 
@@ -2318,7 +2315,7 @@ fn a_bad_transcript_does_not_block_run_recovery() {
     c.child.wait().unwrap();
 
     // A run whose owner logged its end, and died before it saved the record.
-    let runs = rig.home.join(".local/state/oms-v2/runs");
+    let runs = rig.home.join(".local/state/oms/runs");
     let ended = r#"{"seq":99,"at":1,"kind":"status","from":"running","to":"failed","error":{"kind":"quota_exhausted","message":"limit"}}"#;
     let mut log = fs::OpenOptions::new()
         .append(true)
@@ -2573,8 +2570,8 @@ fn an_active_group_keeps_its_record_and_parts_past_keep_runs() {
     let rig = Rig::new();
     rig.config("[limits]\nkeep_runs = 1\n");
     let mut c = rig.serve();
-    let groups = rig.home.join(".local/state/oms-v2/groups");
-    let runs = rig.home.join(".local/state/oms-v2/runs");
+    let groups = rig.home.join(".local/state/oms/groups");
+    let runs = rig.home.join(".local/state/oms/runs");
     let request = json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo});
     // One part ends with its patch while the other waits at its gate.
     let started = c
@@ -2802,7 +2799,7 @@ fn cancellation_and_recovery_never_publish_an_unfinished_integration() {
         let id = start["group"]["id"].as_str().unwrap();
         let path = rig
             .home
-            .join(".local/state/oms-v2/groups")
+            .join(".local/state/oms/groups")
             .join(id)
             .join("integration");
         eventually("the combined check started", || {
@@ -3129,7 +3126,7 @@ fn a_group_final_save_failure_ends_local_and_foreign_waits_without_a_finished_no
         )
         .unwrap();
     let id = started["group"]["id"].as_str().unwrap();
-    let dir = rig.home.join(".local/state/oms-v2/groups").join(id);
+    let dir = rig.home.join(".local/state/oms/groups").join(id);
     let saved = dir.join("group.json");
     let before = fs::read(&saved).unwrap();
     let wait = json!({"id":id, "wait":true});
@@ -3186,7 +3183,7 @@ fn an_end_that_cannot_be_logged_is_tried_again_before_anyone_hears_of_it() {
     let mut c = rig.serve();
     let id = c.run("FAKE=hang", json!({"provider": "codex"}));
     c.until(|n| n["params"]["status"] == "running");
-    let dir = rig.home.join(format!(".local/state/oms-v2/runs/{id}"));
+    let dir = rig.home.join(format!(".local/state/oms/runs/{id}"));
     let log = dir.join("events.jsonl");
     fs::rename(&log, dir.join("events.kept")).unwrap();
     fs::create_dir(&log).unwrap();
@@ -3217,7 +3214,7 @@ fn permanent_storage_errors_end_the_wait_without_restarting_the_worker() {
     let ids = ["events.jsonl", "run.json"].map(|name| {
         let id = c.run(&format!("FAKE=gate {name}"), request.clone());
         c.until(|n| n["params"]["id"] == id && n["params"]["status"] == "running");
-        let dir = rig.home.join(format!(".local/state/oms-v2/runs/{id}"));
+        let dir = rig.home.join(format!(".local/state/oms/runs/{id}"));
         fs::rename(dir.join(name), dir.join("original")).unwrap();
         fs::create_dir(dir.join(name)).unwrap();
         id
@@ -3230,7 +3227,7 @@ fn permanent_storage_errors_end_the_wait_without_restarting_the_worker() {
             run["route"].to_string().contains("incomplete recording"),
             "{run}"
         );
-        let dir = rig.home.join(format!(".local/state/oms-v2/runs/{id}"));
+        let dir = rig.home.join(format!(".local/state/oms/runs/{id}"));
         assert!(dir.join("original").is_file());
     }
     // The only terminal record must remain discoverable without knowing its id.
@@ -3253,9 +3250,7 @@ fn permanent_storage_errors_end_the_wait_without_restarting_the_worker() {
     assert_eq!(rig.model_calls().len(), 2);
     // The earlier disk record becoming readable again must not duplicate the
     // row or undo the owner's terminal status.
-    let dir = rig
-        .home
-        .join(format!(".local/state/oms-v2/runs/{}", ids[1]));
+    let dir = rig.home.join(format!(".local/state/oms/runs/{}", ids[1]));
     fs::remove_dir(dir.join("run.json")).unwrap();
     fs::rename(dir.join("original"), dir.join("run.json")).unwrap();
     let restored = listed(&mut c, json!({"session":"unsaved"}));

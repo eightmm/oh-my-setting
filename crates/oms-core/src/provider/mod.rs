@@ -306,7 +306,8 @@ impl Kind {
     /// opens a chat, which takes longer while the computer is busy.
     pub fn probe_limit(self) -> std::time::Duration {
         // For tests that wait for CLIs that never answer.
-        let set = std::env::var("OMS_V2_PROBE_SECS")
+        let set = std::env::var("OMS_PROBE_SECS")
+            .or_else(|_| std::env::var("OMS_V2_PROBE_SECS"))
             .ok()
             .and_then(|s| s.parse::<u64>().ok());
         std::time::Duration::from_secs(
@@ -497,9 +498,7 @@ impl Kind {
         }
         if login.own() && login.account.key_env.is_none() && status.auth == Auth::Required {
             let (id, how) = (&login.id, kind.login_words());
-            status
-                .notes
-                .push(format!("to log in: oms-v2 cli {id} {how}"));
+            status.notes.push(format!("to log in: oms cli {id} {how}"));
         }
         status.checked_at = crate::now();
         status

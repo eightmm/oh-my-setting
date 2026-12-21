@@ -26,7 +26,7 @@ impl Desk {
             "[accounts.codex-work]\nprovider = \"codex\"\n\
              [accounts.paid]\nprovider = \"codex\"\nkey_env = \"PAID\"\n",
         );
-        fs::create_dir_all(rig.home.join(".local/share/oms-v2/pi")).unwrap();
+        fs::create_dir_all(rig.home.join(".local/share/oms/pi")).unwrap();
         // The scopes of this user are out of reach for a program without this.
         if let Ok(dir) = std::env::var("XDG_RUNTIME_DIR") {
             rig.env.push(("XDG_RUNTIME_DIR".into(), dir));
@@ -56,7 +56,7 @@ impl Desk {
     }
     /// A terminal in which a shell runs this; `oms` is the binary.
     fn shell(&self, mark: &str, script: &str) -> Command {
-        let binary = env!("CARGO_BIN_EXE_oms-v2");
+        let binary = env!("CARGO_BIN_EXE_oms");
         let plain = self.rig.command();
         let mut terminal = Command::new("script");
         terminal
@@ -299,7 +299,7 @@ fn no_second_pi_starts_unseen() {
     assert!(said.contains("cannot be used with"), "{said}");
     assert!(!rig.cli(&["cli", "--view", "codex-work"]).status.success());
     let said = desk.refused("exec $oms --view sessions");
-    assert!(said.contains("oms-v2 cli --view ACCOUNT"), "{said}");
+    assert!(said.contains("oms cli --view ACCOUNT"), "{said}");
     assert_eq!(count(), 2, "{}", opened());
     tmux(&["kill-server"]);
 
@@ -439,7 +439,7 @@ fn inside_our_own_tmux_it_goes_to_the_other_session() {
     let beside = |dir: &Path, args: &str| {
         let script = format!(
             "{} {args} 2>\"$HOME/said\"; exec cat",
-            env!("CARGO_BIN_EXE_oms-v2")
+            env!("CARGO_BIN_EXE_oms")
         );
         let dir = dir.display().to_string();
         tmux(&["new-window", "-t", "=repo:", "-c", &dir, &script]);
@@ -529,7 +529,7 @@ fn the_pane_reports_its_size_shows_what_it_gets_and_ends_with_the_socket() {
     let status = rig.home.join("status");
     let command = format!(
         "{} pane {}; echo $? >{}",
-        env!("CARGO_BIN_EXE_oms-v2"),
+        env!("CARGO_BIN_EXE_oms"),
         socket.display(),
         status.display()
     );
@@ -585,7 +585,7 @@ fn a_pane_without_a_socket_fails_at_once() {
     let stale = rig.home.join("stale.sock");
     drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
     for socket in [rig.home.join("missing.sock"), stale] {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_oms-v2"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_oms"))
             .arg("pane")
             .arg(&socket)
             .stdin(Stdio::null())

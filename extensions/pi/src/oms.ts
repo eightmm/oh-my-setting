@@ -1,4 +1,4 @@
-// Pi tools, commands and status for the OMS V2 core. Nothing runs until a tool
+// Pi tools, commands and status for the OMS core. Nothing runs until a tool
 // or command needs it, and no policy is decided here.
 import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";

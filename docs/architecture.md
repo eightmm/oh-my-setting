@@ -1,9 +1,9 @@
 # Architecture
 
 ```
-you ── Pi ── extensions/pi (TypeScript) ── JSON-RPC over stdio ── oms-v2 serve
+you ── Pi ── extensions/pi (TypeScript) ── JSON-RPC over stdio ── oms serve
                                                                       │
-you ── oms-v2 run / agents / … ───────────────────── crates/oms-core ─┤
+you ── oms run / agents / … ──────────────────────── crates/oms-core ─┤
                                                                       ├─ codex
                                                                       ├─ claude
                                                                       ├─ agy
@@ -14,7 +14,7 @@ you ── oms-v2 run / agents / … ──────────────�
 | Part | Owns |
 |---|---|
 | `crates/oms-core` | providers, billing guard, routing, processes, worktrees, run records |
-| `crates/oms-cli` | the `oms-v2` command, including the `serve` endpoint |
+| `crates/oms-cli` | the `oms` command, including the `serve` endpoint |
 | `extensions/pi` | the `oms_` tools, `background` for `bash`, `/oms`, the HUD, the Agent Hub. No policy |
 
 Pi keeps the conversation, the model loop, its own logins, themes and sessions.
@@ -125,7 +125,7 @@ in its directory, with its waits so far: a core that ends meanwhile leaves the r
 which), without the consent to pay, if the reset is still within 24 h; the 3 waits
 count across these restarts.
 
-A write run may carry `verify` (`agent.run`, `oms-v2 run --verify`, `oms_agents`), a
+A write run may carry `verify` (`agent.run`, `oms run --verify`, `oms_agents`), a
 command to check its copy with once the worker has succeeded and its patch is taken. It
 runs code the worker wrote, so it runs only inside the OMS sandbox of a Pi worker's
 commands (`sandbox.rs`), around the copy: no network, an empty home, the copy the only
@@ -347,7 +347,7 @@ Command, directory and environment are those Pi's own tool would use at that
 moment. The environment goes to the core over its private input and from there
 only to the command. Like the foreground it has no terminal, so a password
 prompt fails at once. When its shell exits, or the run is stopped, the rest of
-its process group and every process that still carries `OMS_V2_RUN` is stopped
+its process group and every process that still carries `OMS_RUN` is stopped
 too. A stopped run has 3 s to clean up, and what outlives its shell 2 s more. One that has left the group and dropped its environment, as with
 `env -i setsid …` or a service started through `sudo`, goes on; on macOS leaving
 the group is enough.
@@ -357,7 +357,7 @@ edits or writes a file inside the directory of a running job, or starts another
 background command there, that tool result says once per job that the job is
 still running in this tree. The job's own result names the files of its directory
 that changed while it ran, by it or by other work, from `workspace.changes`.
-`oms-v2 result ID --transcript [--offset N]` shows its output as `oms_agents` `result` does.
+`oms result ID --transcript [--offset N]` shows its output as `oms_agents` `result` does.
 
 Other extensions and `bash`:
 
@@ -428,7 +428,7 @@ A transport error or timeout does not establish that the model gave a bad answer
 Changes in provider plan readings are separate: those include work outside OMS.
 The local `usage/` ledger outlives pruned runs. It keeps counts, times and identifiers,
 not prompts, patches or answers. Each log rotates at 2 MiB with one previous file kept,
-so a report covers only the rows still available. `oms-v2 status --usage` reads those
+so a report covers only the rows still available. `oms status --usage` reads those
 files without starting a provider. Use `--by route --days 28` to separate
 logins offering the same model. Each key is `login/full-model-id`, ending in
 `/` if the model was not recorded. Unlike a routing preview, this groups all
@@ -614,7 +614,7 @@ a known plan. Colour stands for state only, and a
 word goes with it: `low` at a tenth left, `used up` at none.
 
 Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
-header scrolls away with it. So the pane is tmux's own. `oms-v2 pane` copies
+header scrolls away with it. So the pane is tmux's own. `oms pane` copies
 frames from a private socket to its terminal and reports its size; it reads no
 state and no credential, and it ends with Pi. `place` in `pane.ts` decides from the
 size of the whole window whether it stands beside Pi or above it. Above, it is as high as
@@ -675,7 +675,7 @@ the session runs `select-pane -l` for a pane that has it. tmux 3.4 keeps a hook 
 pane in its session, so a hook per pane would replace that of a Pi in another window. The
 pane that closes last removes the hook, if it is still OMS's. With mouse mode most
 terminals select text with Shift held while dragging.
-Automatic panes open only in the tmux server `oms-v2` made, never in yours. There the pane
+Automatic panes open only in the OMS tmux server (`-L oms-v2`), never in yours. There the pane
 stands apart from Pi: a heavy border line in the theme's border colour (tmux 3.2 and later;
 earlier ones keep a thin line) and the background of a pending tool (tmux 3.1 and later).
 Both are options of that window and pane only, set again after /reload. A title on the
@@ -765,7 +765,7 @@ products do not count.
 An edit during the check, an incomplete snapshot or a dirty submodule makes proof
 `inconclusive`; an edit afterwards makes it `stale`. An unsuccessful run is
 `failed`, and a claim or an older run without the binding is `unverified`.
-Only `valid` evidence counts. Ask for the goal or `oms-v2 result RUN` to see why.
+Only `valid` evidence counts. Ask for the goal or `oms result RUN` to see why.
 A tick's run must still be available at completion. Outside Git the scope is the
 selected directory; symlinks, oversized inputs and unreadable files cannot prove it.
 This checks snapshots, not intervening changes that were undone, external services
@@ -854,7 +854,7 @@ it, and is cleared when that turn ends.
 
 ## Sessions
 
-`oms-v2` keeps Pi in a tmux server of its own, so options it sets do not reach yours.
+`oms` keeps Pi in a tmux server of its own, so options it sets do not reach yours.
 tmux already does what several devices need: it keeps the program when a connection
 drops, hands the keys of all terminals to one program in order, and sizes the window for
 the last one used. So there is no server, port or database of OMS for this.
@@ -862,7 +862,7 @@ the last one used. So there is no server, port or database of OMS for this.
 A session is made detached and then entered: attached, nested when you are in a tmux of
 your own, or switched to inside ours. So none runs where the next device cannot find it.
 A session belongs to a directory, and inside a Git worktree to its top
-(`git rev-parse --show-toplevel`): `oms-v2` in any subdirectory joins it and says where it
+(`git rev-parse --show-toplevel`): `oms` in any subdirectory joins it and says where it
 runs, and a new one starts where it was asked for but is named after the top. Another
 worktree, or a submodule, is a place of its own; one an earlier version made for a
 subdirectory alone is still found there. A repository whose top is the home directory, as
@@ -885,7 +885,7 @@ where a limit of your own ends Pi itself.
 ## Projects
 
 All projects of the user share one state directory, so one look at its files shows what
-goes on in each: the `projects` tab of the Agent Hub (`/oms projects`), `oms-v2 projects`
+goes on in each: the `projects` tab of the Agent Hub (`/oms projects`), `oms projects`
 for a phone over SSH, and a line in the HUD when a patch, or a goal paused within two days,
 waits in another project. `projects.overview` ranks projects from run records of the last seven days (by the time in
 a run's id, or a record written since), the goal files, the times in the change history
@@ -940,7 +940,7 @@ command, and by itself only while checks run, every 30 s, then every 5 minutes f
 still pending after two hours. Nothing is asked for a repository without a GitHub remote. After a failure the last good answer stays, with
 the reason, and the pause before the next try doubles up to 15 minutes.
 
-`oms-v2 ci` is the one that waits, as a background command like any other. It ends
+`oms ci` is the one that waits, as a background command like any other. It ends
 with the failed checks and the end of their logs, so one failure is one message. It follows
 the commit it began with, whatever is committed meanwhile; a new watch in the same worktree
 ends the one before silently. With `--reviews` it goes on until others wrote something it
@@ -988,14 +988,14 @@ look per machine (`cache.rs`).
 
 ## State
 
-`~/.local/state/oms-v2/runs/<id>/` holds `run.json` (atomic), `events.jsonl`
+`~/.local/state/oms/runs/<id>/` holds `run.json` (atomic), `events.jsonl`
 (appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay, and
 apart from them the last 200 commands started elsewhere (none that still runs is dropped). `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` what a start or fetch
 there keeps meanwhile, `machines/` how the last
 connection to each went, `bench/` one file per project with the last 1000 measured numbers
-and the code each came from. There is no database and no other copy of this data; V1
-files are never read.
+and the code each came from. There is no database and no other copy of this data.
+See [settings](providers.md#settings) for the XDG path fallbacks.
 
 `memory/entries.jsonl` holds the notes the user asked to keep ([Memory](#memory)),
 `schedules/` the work asked for later ([Schedules](#schedules)).
@@ -1207,7 +1207,7 @@ Who looks:
 
 - The core of each open Pi, every 30 seconds or at the next due time. It fires reminders and
   records how earlier fires went, but starts no agent work: its runs would end with Pi.
-- `oms-v2 schedule tick` starts the agent work. While some is scheduled, the core arms a
+- `oms schedule tick` starts the agent work. While some is scheduled, the core arms a
   transient systemd user timer, `oms-v2-schedule-<hash of the state directory>`, with
   `--collect`, which runs the tick 30 seconds after the last one ended. Nothing is installed:
   systemd forgets it at a reboot, and at logout unless the user lingers; the next core arms it
@@ -1243,8 +1243,8 @@ or a branch without the entry cannot prove prior delivery. Use the Agent Hub to 
 without resuming their session. It lists schedules under `schedules`, with their last fires
 and what was not told yet;
 `p` pauses or resumes, `x` cancels after `y`. Cancelling also cancels a run of the schedule
-that has not begun, such as one waiting for a reset; a run at work goes on. `oms-v2 schedule`
-prints them as JSON; `oms-v2 schedule cancel ID` ends one.
+that has not begun, such as one waiting for a reset; a run at work goes on. `oms schedule`
+prints them as JSON; `oms schedule cancel ID` ends one.
 
 Not yet: shell commands as actions, and "GPU free", "machine back" and benchmark-regression
 triggers, which need readings OMS does not keep.
@@ -1254,13 +1254,13 @@ triggers, which need readings OMS does not keep.
 `scripts/install.sh --with NAME` installs a Pi package from one small table of exact,
 tested versions (`lsp`, `mobile`) with `pi install`, npm scripts off. It reads Pi's
 `settings.json` first and leaves any package of that name that it did not add. What it
-added is recorded in `~/.local/state/oms-v2/packages`, which outlives the data
+added is recorded in `~/.local/state/oms/packages`, which outlives the data
 directory. After each install it runs `pi --help --offline`, which loads every
 extension without a model; an extension that newly fails to load (or registers a tool
 twice) would stop all of Pi, so that package is removed again. The record is written
 before Pi installs, so what an interrupted run left is still known as ours.
 
-`oms-v2 doctor` ends with one line per tool: ready, available, not installed, not
+`oms doctor` ends with one line per tool: ready, available, not installed, not
 configured, unsupported version, login required, disabled, conflict, outdated, mismatch
 or timed out. It runs local probes in parallel and waits 0.7 s for each, and calls no
 model and no network: providers are shown as a Pi session last read them. `--deep` asks
@@ -1275,10 +1275,10 @@ if it fails. That route is planned over the readings shown, so it starts no CLI;
 `--json` this is `compatibility`. The extension's protocol against the core's is the
 `OMS extension` line under Tools.
 
-The build puts its Git commit into the binary (`oms-v2 --version`, and `initialize`), with
+The build puts its Git commit into the binary (`oms --version`, and `initialize`), with
 `+dirty` when its sources had changes, and `install.sh` writes the commit of the extension
 beside it. `doctor` compares the installed binary, the installed extension and every
-`oms-v2 serve` of this user and HOME. It runs none of them: the commit is read from the
+`oms serve` of this user and HOME. It runs none of them: the commit is read from the
 file (`/proc/PID/exe` for a core, also after it was replaced), where the build leaves it
 behind a mark. A core whose file was replaced, or of another commit, is outdated and named
 with its directory and session, to `/reload` there.
@@ -1305,7 +1305,7 @@ type `/reload` once they have finished.
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
 | `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit` | `runs`, newest first |
-| `projects.overview` | `cwd`, `sessions` (as `oms-v2 sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
+| `projects.overview` | `cwd`, `sessions` (as `oms sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
 | `agent.result` | `id` | `run`, full `text`; `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |

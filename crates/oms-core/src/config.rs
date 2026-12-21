@@ -8,7 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Every V2 path lives under its own `oms-v2` namespace; V1 state is never read.
+/// XDG roots. Upgrades keep using the original store: persisted patches,
+/// worktrees and the timer identity depend on its absolute path.
 #[derive(Clone, Debug)]
 pub struct Paths {
     pub config: PathBuf,
@@ -20,19 +21,34 @@ pub struct Paths {
 impl Paths {
     pub fn from_env() -> Result<Self> {
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let base = |var: &str, fallback: &str| -> Result<PathBuf> {
+        let base = |var: &str, fallback: &str, entry: &str| -> Result<PathBuf> {
             // XDG requires absolute paths; a relative value is ignored.
-            std::env::var_os(var)
+            let root = std::env::var_os(var)
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
                 .or_else(|| home.as_ref().map(|h| h.join(fallback)))
-                .map(|p| p.join("oms-v2"))
-                .ok_or_else(|| Failure::invalid(format!("set HOME or {var}")))
+                .ok_or_else(|| Failure::invalid(format!("set HOME or {var}")))?;
+            let new = root.join("oms");
+            let old = root.join("oms-v2");
+            // A pre-existing config directory may contain unrelated files.
+            let current = new.join(entry);
+            let legacy = old.join(entry);
+            if !legacy.try_exists()? {
+                return Ok(new);
+            }
+            if current.try_exists()? && current.canonicalize()? != legacy.canonicalize()? {
+                return Err(Failure::invalid(format!(
+                    "both {} and {} exist; resolve the conflict before using OMS",
+                    current.display(),
+                    legacy.display()
+                )));
+            }
+            Ok(old)
         };
         Ok(Self {
-            config: base("XDG_CONFIG_HOME", ".config")?,
-            state: base("XDG_STATE_HOME", ".local/state")?,
-            data: base("XDG_DATA_HOME", ".local/share")?,
+            config: base("XDG_CONFIG_HOME", ".config", "config.toml")?,
+            state: base("XDG_STATE_HOME", ".local/state", "")?,
+            data: base("XDG_DATA_HOME", ".local/share", "pi")?,
         })
     }
     pub fn config_file(&self) -> PathBuf {
@@ -706,7 +722,7 @@ fn settle(home: &mut PathBuf) -> std::result::Result<(), String> {
     }
 }
 
-/// `.oms-v2.toml` in a repository. It comes with the code, so it may only narrow
+/// `.oms.toml` in a repository. It comes with the code, so it may only narrow
 /// what the user allowed, for example to keep a sensitive project off a provider.
 #[derive(Clone, Debug, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -723,25 +739,29 @@ impl Project {
     pub fn load(cwd: &Path) -> Result<Self> {
         let mut all = Self::default();
         for dir in cwd.ancestors() {
-            let file = dir.join(".oms-v2.toml");
-            let wrong = |e: String| Failure::invalid(format!("{}: {e}", file.display()));
-            match std::fs::read_to_string(&file) {
-                Ok(text) => {
-                    let found: Self = toml::from_str(&text).map_err(|e| wrong(e.to_string()))?;
-                    for name in &found.deny_providers {
-                        let pi = name.strip_prefix("pi/").is_some_and(|p| !p.is_empty());
-                        if !pi && Kind::parse(name).is_none() {
-                            let known = Kind::ALL.map(Kind::id).join(", ");
-                            return Err(wrong(format!(
-                                "unknown provider `{name}`; use one of {known} or `pi/<provider>`"
-                            )));
+            // Both names apply: adding an empty new file must not lift a deny.
+            for name in [".oms.toml", ".oms-v2.toml"] {
+                let file = dir.join(name);
+                let wrong = |e: String| Failure::invalid(format!("{}: {e}", file.display()));
+                match std::fs::read_to_string(&file) {
+                    Ok(text) => {
+                        let found: Self =
+                            toml::from_str(&text).map_err(|e| wrong(e.to_string()))?;
+                        for name in &found.deny_providers {
+                            let pi = name.strip_prefix("pi/").is_some_and(|p| !p.is_empty());
+                            if !pi && Kind::parse(name).is_none() {
+                                let known = Kind::ALL.map(Kind::id).join(", ");
+                                return Err(wrong(format!(
+                                    "unknown provider `{name}`; use one of {known} or `pi/<provider>`"
+                                )));
+                            }
                         }
+                        all.deny_providers.extend(found.deny_providers);
+                        all.deny_machines.extend(found.deny_machines);
                     }
-                    all.deny_providers.extend(found.deny_providers);
-                    all.deny_machines.extend(found.deny_machines);
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(wrong(e.to_string())),
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(wrong(e.to_string())),
             }
             if dir.join(".git").exists() {
                 break;

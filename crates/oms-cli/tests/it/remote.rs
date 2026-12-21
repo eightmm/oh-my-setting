@@ -312,10 +312,10 @@ fn only_machines_that_may_be_used_are_reached() {
     // Not even looked at once it is over.
     let look = rig.cli(&["machines", "old"]);
     assert!(err(&look).contains("ended on 2020-01-31"), "{look:?}");
-    fs::write(rig.repo.join(".oms-v2.toml"), "deny_machines = [\"*\"]").unwrap();
+    fs::write(rig.repo.join(".oms.toml"), "deny_machines = [\"*\"]").unwrap();
     let barred = rig.cli(&["on", "lab", "--", "true"]);
     assert!(err(&barred).contains("keeps its code off"), "{barred:?}");
-    fs::remove_file(rig.repo.join(".oms-v2.toml")).unwrap();
+    fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
     assert_eq!(connections(&rig), 0);
 
     let state = |name: &str| -> Value {
@@ -415,7 +415,7 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
 
     let good = submit(&["--", "--gpus=1", "--time=2:00:00", "job.sh"]);
     assert!(
-        out(&good).starts_with("submitted to lab as job 101; `oms-v2 attach m"),
+        out(&good).starts_with("submitted to lab as job 101; `oms attach m"),
         "{good:?}"
     );
     let calls = rig.read("far/slurm/calls");
@@ -540,7 +540,7 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
     let record = records.find(|r| r["slurm"]["held"] == true).unwrap();
     let job = record["slurm"]["job"].as_str().unwrap();
     set(&rig, job, 1, "COMPLETED");
-    let (text, strict) = (rig.read(".config/oms-v2/config.toml"), "max_hours = 1");
+    let (text, strict) = (rig.read(".config/oms/config.toml"), "max_hours = 1");
     rig.config(&text.replace("max_hours = 4", strict));
     rig.put(&format!("far/slurm/{job}.gone"), "");
     let late = rig.cli(&["attach", record["id"].as_str().unwrap()]);
@@ -656,7 +656,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         out(&done).ends_with(&format!("[{id}: job 101 on lab: FAILED]\n")),
         "{done:?}"
     );
-    let kept = rig.read(&format!(".local/state/oms-v2/runs/{id}/run.json"));
+    let kept = rig.read(&format!(".local/state/oms/runs/{id}/run.json"));
     let kept: Value = serde_json::from_str(&kept).unwrap();
     assert_eq!(
         kept["remote"]["slurm"]["rows"][0]["gpu_type"], "a100",
@@ -726,7 +726,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         .split('`')
         .next()
         .unwrap();
-    let file = format!(".local/state/oms-v2/runs/{id}/run.json");
+    let file = format!(".local/state/oms/runs/{id}/run.json");
     let kept = || serde_json::from_str::<Value>(&rig.read(&file)).unwrap();
     let submissions = || rig.read("far/slurm/calls").matches("sbatch").count();
     let before = submissions();
@@ -805,7 +805,7 @@ fn there(copy: &Value) -> bool {
 fn only_copies_that_hold_nothing_of_value_go_and_only_when_asked() {
     let rig = rig();
     cluster(&rig);
-    let text = rig.read(".config/oms-v2/config.toml");
+    let text = rig.read(".config/oms/config.toml");
     rig.config(&format!("{text}\n[machines.down]\nhost = \"down.invalid\""));
     let timeout = "ssh: connect to host down.invalid port 22: Connection timed out";
     fs::create_dir_all(rig.home.join("far-down.invalid")).unwrap();
@@ -1153,9 +1153,7 @@ fn no_run_takes_a_copy_while_anything_of_an_earlier_one_there_may_matter() {
     assert!(rig.cli(&["attach", &old, "--forget"]).status.success());
     let offered = || copies(&rig, &["cleanup"]);
     assert_eq!(used_by(&offered(), &old)["keep"], Value::Null);
-    let mark = rig
-        .home
-        .join(format!(".local/state/oms-v2/remote/{old}.read"));
+    let mark = rig.home.join(format!(".local/state/oms/remote/{old}.read"));
     let long_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(91 * 86_400);
     fs::File::options()
         .write(true)
@@ -1672,7 +1670,7 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
     // It was requeued while somebody looked: what it did since was not read.
     let kept = seen(&["cleanup", "--yes"]);
-    let unread = format!("the output of {first} was not read yet: `oms-v2 attach {first}`");
+    let unread = format!("the output of {first} was not read yet: `oms attach {first}`");
     let copy = used_by(&kept, &first);
     assert!(there(copy) && copy["keep"] == unread, "{copy}");
     assert!(rig.cli(&["attach", &first]).status.success());
@@ -1705,7 +1703,7 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     // Slurm was asked for what was read, and nothing takes its copy until it is read
     // again. Both by the cluster's clocks, so a slow connection changes nothing, and a
     // login node five seconds ahead of the controller neither.
-    let mark = format!(".local/state/oms-v2/remote/{first}.read");
+    let mark = format!(".local/state/oms/remote/{first}.read");
     // `machine place SUBMITTED ASKED`, the last two by the cluster's clocks.
     let words = || {
         rig.read(&mark)
@@ -1829,7 +1827,7 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
     let copy = used_by(&seen(&["cleanup", "--yes"]), &first).clone();
     let keep = copy["keep"].as_str().unwrap_or_default();
     assert!(
-        there(&copy) && keep.contains(&format!("`oms-v2 attach {first} --forget` lets")),
+        there(&copy) && keep.contains(&format!("`oms attach {first} --forget` lets")),
         "{copy}"
     );
     assert!(rig.cli(&["attach", &first, "--forget"]).status.success());
@@ -1842,7 +1840,7 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
 fn a_remote_job_an_older_version_kept_becomes_a_run_and_keeps_its_rules() {
     // These jobs belong to another project: nothing looks for them there.
     let rig = rig();
-    let state = rig.home.join(".local/state/oms-v2");
+    let state = rig.home.join(".local/state/oms");
     fs::create_dir_all(state.join("remote")).unwrap();
     let old = |id: &str, progress: Value, seen: i64| {
         let record = json!({"id": id, "machine": "lab", "project": "elsewhere", "place": "p",
@@ -1880,7 +1878,7 @@ fn a_remote_job_an_older_version_kept_becomes_a_run_and_keeps_its_rules() {
     assert!(
         refused["message"]
             .to_string()
-            .contains("oms-v2 attach m1 --stop"),
+            .contains("oms attach m1 --stop"),
         "{refused}"
     );
     let steer = c

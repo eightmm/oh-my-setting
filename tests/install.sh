@@ -7,36 +7,43 @@ home=$(mktemp -d)
 trap 'rm -rf "$home"' EXIT
 # `set -e` ignores a failing `!` and the left side of `&&`.
 refute() { if "$@"; then echo "unexpected success: $*" >&2; exit 1; fi; }
-unset "${!XDG_@}" "${!OMS_V2@}" "${!PI_@}"
+unset "${!XDG_@}" "${!OMS_@}" "${!PI_@}"
 # Never the tmux sessions of whoever runs this.
 export TMUX_TMPDIR=$home HOME=$home PATH="$home/.local/bin:$root/extensions/pi/node_modules/.bin:$PATH"
 
 mkdir -p "$home/.local/bin" "$home/.local/share/oms"
 echo v1 | tee "$home/.local/bin/oms" >"$home/.local/share/oms/data"
+binary=${CARGO_TARGET_DIR:-$root/target}/debug/oms
+refute scripts/install.sh --binary "$binary" >/dev/null 2>&1
+refute scripts/install.sh --uninstall >/dev/null 2>&1
+[ "$(cat "$home/.local/bin/oms")" = v1 ]
+rm "$home/.local/bin/oms"
 for _ in 1 2; do
-    scripts/install.sh --pi --binary "${CARGO_TARGET_DIR:-$root/target}/debug/oms-v2" >/dev/null
+    scripts/install.sh --pi --binary "$binary" >/dev/null
 done
-oms-v2 --version | grep -q '^oms-v2 2\.'
+oms --version | grep -q '^oms 2\.'
+[ "$(oms --version)" = "$(oms-v2 --version)" ]
+[ "$home/.local/bin/oms-v2" -ef "$home/.local/bin/oms" ]
 # Both halves say which commit they came from.
 revision=$(git rev-parse --short=12 HEAD) # and "+dirty" with uncommitted changes
-grep -qxE "$revision(\+dirty)?" "$home/.local/share/oms-v2/pi/revision"
-oms-v2 --version | grep -qE "\($revision(\+dirty)?\)$"
-oms-v2 agents
+grep -qxE "$revision(\+dirty)?" "$home/.local/share/oms/pi/revision"
+oms --version | grep -qE "\($revision(\+dirty)?\)$"
+oms agents
 # The installed copy has no node_modules: Pi itself must supply the imports.
 commands=$(echo '{"id":"1","type":"get_commands"}' | (cat; sleep 4) | pi --mode rpc --no-session --offline)
 grep -q '"name":"oms"' <<<"$commands"
-# A bare oms-v2 opens Pi, on a terminal only.
+# A bare oms opens Pi, on a terminal only.
 mkdir "$home/stub"
 printf '#!/bin/sh\necho "opened $*"\n' >"$home/stub/pi"
 chmod +x "$home/stub/pi"
-mkdir -p "$home/.config/oms-v2"
-echo 'tmux = false' >"$home/.config/oms-v2/config.toml"
-PATH=$home/stub:$PATH script -qec oms-v2 /dev/null </dev/null | grep -q "opened -e $home/.local/share/oms-v2/pi"
-refute env PATH="$home/stub:$PATH" oms-v2 </dev/null >/dev/null 2>&1
+mkdir -p "$home/.config/oms"
+echo 'tmux = false' >"$home/.config/oms/config.toml"
+PATH=$home/stub:$PATH script -qec oms /dev/null </dev/null | grep -q "opened -e $home/.local/share/oms/pi"
+refute env PATH="$home/stub:$PATH" oms </dev/null >/dev/null 2>&1
 
 # Packages, with a stand-in npm: the user's own stay untouched, ours are recorded.
 ln -s "$root/tests/fake/npm.sh" "$home/.local/bin/npm"
-settings=$home/.pi/agent/settings.json owned=$home/.local/state/oms-v2/packages
+settings=$home/.pi/agent/settings.json owned=$home/.local/state/oms/packages
 # By its path: a node wrapper may put the real npm first on Pi's PATH.
 node -e 'const f=process.argv[1],j=require(f);j.npmCommand=[process.argv[2]];require("fs").writeFileSync(f,JSON.stringify(j))' "$settings" "$home/.local/bin/npm"
 installs() { grep -c '^npm install' "$home/calls" || true; }
@@ -58,6 +65,7 @@ for theirs in 'npm: pi-mobile@0.3.0' npm:pi-mobile@https://example.invalid/a.tgz
     mkdir -p "$home/else"
     echo "{\"packages\":[{\"source\":\"$theirs\",\"skills\":[]}]}" >"$home/else/settings.json"
     cp "$home/else/settings.json" "$home/before"
+    # shellcheck disable=SC2088 # The installer, not the shell, expands Pi's tilde.
     grep -qxF "mobile: $theirs is yours; left alone" < <(PI_CODING_AGENT_DIR='~/else' scripts/install.sh --with mobile)
     cmp "$home/else/settings.json" "$home/before"
 done
@@ -126,9 +134,46 @@ refute grep -q pi-mobile "$settings"
 refute test -e "$owned"
 
 scripts/install.sh --uninstall >/dev/null
-refute test -e "$home/.local/bin/oms-v2"
-refute test -e "$home/.local/share/oms-v2"
-refute grep -rq oms-v2 "$home/.pi/agent/settings.json"
-[ -d "$home/.local/state/oms-v2/runs" ]
-[ "$(cat "$home/.local/bin/oms" "$home/.local/share/oms/data")" = $'v1\nv1' ]
+refute test -L "$home/.local/bin/oms-v2"
+refute test -e "$home/.local/bin/oms"
+refute test -e "$home/.local/share/oms/pi"
+refute grep -q '/oms/pi' "$settings"
+[ -d "$home/.local/state/oms/runs" ]
+[ "$(cat "$home/.local/share/oms/data")" = v1 ]
+
+# Upgrade with a pre-rename Pi registration and unrelated V1 config files.
+move=$home/upgrade
+(
+    export HOME=$move TMUX_TMPDIR=$move
+    bin=$move/.local/bin share=$move/.local/share state=$move/.local/state cfg=$move/.config
+    PATH=$bin:$root/extensions/pi/node_modules/.bin:$(dirname "$(command -v node)"):/usr/bin:/bin
+    mkdir -p "$bin" "$share/oms-v2/pi" "$state/oms-v2/runs" "$cfg/oms-v2" "$cfg/oms"
+    cp "$binary" "$bin/oms-v2"
+    cp -R extensions/pi/src extensions/pi/package.json "$share/oms-v2/pi/"
+    sed -i 's/"oms-pi"/"oms-v2-pi"/' "$share/oms-v2/pi/package.json"
+    echo old >"$share/oms-v2/pi/revision"
+    echo keep >"$state/oms-v2/runs/marker"
+    echo other >"$cfg/oms/other"
+    echo 'tmux = false' >"$cfg/oms-v2/config.toml"
+    pi install "$share/oms-v2/pi" >/dev/null
+    # A second store must neither shadow approvals nor be merged automatically.
+    mkdir "$state/oms"
+    refute scripts/install.sh --binary "$binary" >/dev/null 2>&1
+    refute "$binary" agents >/dev/null 2>&1
+    refute test -e "$bin/oms"
+    rmdir "$state/oms"
+    for _ in 1 2; do scripts/install.sh --pi --binary "$binary" >/dev/null; done
+    [ "$state/oms" -ef "$state/oms-v2" ]
+    [ "$cfg/oms/config.toml" -ef "$cfg/oms-v2/config.toml" ]
+    [ "$share/oms/pi" -ef "$share/oms-v2/pi" ]
+    node -e 'if (require(process.argv[1]).packages.length !== 1) process.exit(1)' "$move/.pi/agent/settings.json"
+    PATH=$home/stub:$PATH script -qec oms-v2 /dev/null </dev/null | grep -q "opened -e $share/oms-v2/pi"
+    scripts/install.sh --uninstall >/dev/null
+    refute test -L "$share/oms/pi"
+    refute test -e "$share/oms-v2/pi"
+    refute grep -q '/oms-v2/pi' "$move/.pi/agent/settings.json"
+    grep -qx keep "$state/oms/runs/marker"
+    grep -qx other "$cfg/oms/other"
+    grep -qx 'tmux = false' "$cfg/oms/config.toml"
+)
 echo "install lifecycle ok"

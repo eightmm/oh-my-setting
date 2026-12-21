@@ -164,7 +164,7 @@ pub fn allowed<'a>(cfg: &'a Config, name: &str, barred: bool) -> Result<&'a Mach
         return no(&format!("its use ended on {day}"));
     }
     if barred {
-        return no("this project's .oms-v2.toml keeps its code off this machine");
+        return no("this project's machine policy keeps its code off this machine");
     }
     Ok(machine)
 }

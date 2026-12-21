@@ -2,12 +2,11 @@
 // core keeps it, fires it and holds it to its rules. What starts agents or repeats
 // is stored only after the user's yes in a dialog, to exactly what it shows.
 import { statSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { SessionGuard } from "./consent.ts";
-import type { Core } from "./core.ts";
+import { type Core, stateRoot } from "./core.ts";
 import * as format from "./format.ts";
 import { inspect } from "./main.ts";
 import { ACTIONS, DAYS, type Fire, type Schedule, type ScheduleRequest } from "./protocol.ts";
@@ -20,9 +19,7 @@ const one = <T extends string>(values: readonly T[]) => Type.Optional(Type.Unsaf
 
 /** Whether anything was ever scheduled: the core's file, found by the rule of `Paths::from_env`. Without one no core is started for this. */
 export function scheduled(): boolean {
-	const xdg = process.env.XDG_STATE_HOME;
-	const state = xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".local/state");
-	return (statSync(join(state, "oms-v2/schedules/book.json"), { throwIfNoEntry: false })?.size ?? 0) > 0;
+	return (statSync(join(stateRoot(), "schedules/book.json"), { throwIfNoEntry: false })?.size ?? 0) > 0;
 }
 
 /** A moment as the local clock shows it. */

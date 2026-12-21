@@ -1,7 +1,7 @@
 {
-  "name": "oms-v2-pi",
+  "name": "oms-pi",
   "version": "2.0.0-alpha.1",
-  "description": "Pi tools and Agent Hub for the OMS V2 core",
+  "description": "Pi tools and Agent Hub for the OMS core",
   "license": "MIT",
   "private": true,
   "type": "module",

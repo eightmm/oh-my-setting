@@ -410,11 +410,11 @@ fn keep(copy: &Copy) -> Option<String> {
     Some(match run.stage {
         Stage::Running => format!("{id} runs there"),
         Stage::Pending => format!("{id} waits in the queue"),
-        Stage::Unread => format!("the output of {id} was not read yet: `oms-v2 attach {id}`"),
+        Stage::Unread => format!("the output of {id} was not read yet: `oms attach {id}`"),
         // Nobody can read it again: only the user can say it was read in full.
         Stage::Unknown if run.unsure && run.command.is_none() => format!(
             "{id} was read before OMS kept when Slurm was asked, and its record is gone; \
-             if you know its output was read in full, `oms-v2 attach {id} --forget` lets the copy go"
+             if you know its output was read in full, `oms attach {id} --forget` lets the copy go"
         ),
         _ => format!("nobody here can tell how {id} stands"),
     })

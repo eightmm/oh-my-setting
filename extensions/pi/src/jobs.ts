@@ -257,12 +257,12 @@ async function checks(event: ToolResultEvent, ctx: ExtensionContext, core: Core)
 	const command = String(event.input.command);
 	const [part] = event.content;
 	const said = part?.type === "text" ? part.text : "";
-	if (!PUSHES.test(command) || !ARRIVED.test(said) || /--dry-run|oms-v2 ci/.test(command)) return undefined;
+	if (!PUSHES.test(command) || !ARRIVED.test(said) || /--dry-run|\boms(-v2)? ci\b/.test(command)) return undefined;
 	const { reading } = await core.call("github.status", { cwd: ctx.cwd });
 	// It may have gone somewhere else than this repository.
 	const { repo, pull } = reading?.value ?? {};
 	if (![repo, pull?.repo].some((name) => name && said.toLowerCase().includes(name.toLowerCase()))) return undefined;
-	return "[GitHub's checks: run `oms-v2 ci` with background: true to be told if they fail, with --reviews also of new review remarks; `oms-v2 ci --now` says at once how it stands, with every open thread. Do not poll gh.]";
+	return "[GitHub's checks: run `oms ci` with background: true to be told if they fail, with --reviews also of new review remarks; `oms ci --now` says at once how it stands, with every open thread. Do not poll gh.]";
 }
 
 async function shorten(event: ToolResultEvent, core: Core): Promise<ToolResultEventResult | undefined> {

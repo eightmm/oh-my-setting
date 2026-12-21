@@ -62,7 +62,7 @@ pub struct Goals {
     pub until: Option<i64>,
 }
 
-/// A terminal session of OMS, as `oms-v2 sessions` gives it.
+/// A terminal session of OMS, as `oms sessions` gives it.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Session {

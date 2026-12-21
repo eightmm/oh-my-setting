@@ -608,7 +608,7 @@ impl Manager {
                     saved = true;
                     break;
                 }
-                Err(e) => eprintln!("oms-v2: cannot save group {}: {e}", group.id),
+                Err(e) => eprintln!("oms: cannot save group {}: {e}", group.id),
             }
         }
         lock(&self.groups).remove(&group.id);

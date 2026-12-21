@@ -1,4 +1,4 @@
-//! `oms-v2 bench`: ties a measured number to the code that gave it.
+//! `oms bench`: ties a measured number to the code that gave it.
 use clap::{Args, ValueEnum};
 use oms_core::{
     bench::{self, Kind, Record, Tail},
@@ -298,7 +298,7 @@ async fn elsewhere(
     let cfg = Config::load(paths)?;
     if remote::now(store, &cfg, id).await?.live() {
         return Err(Failure::invalid(format!(
-            "{id} has not ended; `oms-v2 attach {id}` waits for it"
+            "{id} has not ended; `oms attach {id}` waits for it"
         )));
     }
     let mut tail = Tail::default();

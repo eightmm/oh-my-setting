@@ -34,7 +34,7 @@ export interface HubHost {
 	done(): void;
 }
 
-/** OMS's terminal sessions here, as `oms-v2 sessions` lists them; none where it cannot say. */
+/** OMS's terminal sessions here, as `oms sessions` lists them; none where it cannot say. */
 export function terminals(): Promise<TerminalSession[]> {
 	return new Promise((resolve) => {
 		execFile(findCore(), ["sessions", "--json"], { timeout: 3000 }, (error, out) => {

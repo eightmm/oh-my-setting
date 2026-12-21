@@ -1,12 +1,11 @@
 // A pane beside or above Pi in tmux. Pi has no layout slot for a sidebar and an overlay
-// would cover the conversation. `oms-v2 pane` shows the frames sent to it over a
+// would cover the conversation. `oms pane` shows the frames sent to it over a
 // private socket, so the pane reads nothing, polls nothing and ends with Pi.
 import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, realpathSync, rmSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
-import { homedir } from "node:os";
 import { join } from "node:path";
-import { findCore } from "./core.ts";
+import { findCore, stateRoot } from "./core.ts";
 
 /** Where the pane goes, and its width there or its height. */
 export interface Place {
@@ -56,7 +55,7 @@ export function place(width: number, height: number, asked = false, rows = 8, fi
 }
 
 /**
- * tmux runs here: in a session that `oms-v2` made, or in one of the user's own. Ours is the
+ * tmux runs here: in a session that `oms` made, or in one of the user's own. Ours is the
  * socket `tmux -L oms-v2` reaches, as `is_ours` in `session.rs` says; a user's own server at
  * another path named `oms-v2` is theirs.
  */
@@ -230,7 +229,8 @@ export class Pane {
 	}
 
 	async open({ at, size }: Place): Promise<void> {
-		const dir = join(process.env.XDG_RUNTIME_DIR ?? join(homedir(), ".local/state"), "oms-v2");
+		const runtime = process.env.XDG_RUNTIME_DIR;
+		const dir = runtime ? join(runtime, "oms") : stateRoot();
 		mkdirSync(dir, { recursive: true, mode: 0o700 });
 		// It can be older than this, and whoever may connect sees the frames.
 		chmodSync(dir, 0o700);

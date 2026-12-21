@@ -1,10 +1,10 @@
-// One lazily started `oms-v2 serve` child. If it is missing or dies, calls fail
+// One lazily started `oms serve` child. If it is missing or dies, calls fail
 // with a message and the next call starts a new one; Pi itself is unaffected.
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import type { Socket } from "node:net";
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { HudSettings } from "./hud.ts";
 import type { NotifySettings } from "./notify.ts";
@@ -75,9 +75,19 @@ export interface CoreOptions {
 }
 
 export function findCore(): string {
-	if (process.env.OMS_V2_BIN) return process.env.OMS_V2_BIN;
-	const installed = join(homedir(), ".local", "bin", "oms-v2");
-	return existsSync(installed) ? installed : "oms-v2";
+	const chosen = process.env.OMS_BIN || process.env.OMS_V2_BIN;
+	if (chosen) return chosen;
+	const installed = ["oms", "oms-v2"].map((name) => join(homedir(), ".local", "bin", name));
+	return installed.find((path) => existsSync(path)) ?? "oms";
+}
+
+/** The core's state folder; an earlier install's `oms-v2` while there is no `oms`. */
+export function stateRoot(): string {
+	const xdg = process.env.XDG_STATE_HOME;
+	const state = xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".local/state");
+	const root = join(state, "oms");
+	const legacy = join(state, "oms-v2");
+	return !existsSync(root) && existsSync(legacy) ? legacy : root;
 }
 
 /** The Hub and the tmux pane may ask for keyless loopback model listings. */
@@ -207,7 +217,7 @@ export class Core {
 		child.on("error", (error: NodeJS.ErrnoException) =>
 			end(
 				error.code === "ENOENT"
-					? `OMS core not found (${command}). Install oms-v2 or set OMS_V2_BIN; Pi works without it`
+					? `OMS core not found (${command}). Install oms or set OMS_BIN; Pi works without it`
 					: error.message,
 			),
 		);
@@ -216,7 +226,7 @@ export class Core {
 		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, notify: NOTIFY, bash: false, approval: 0, sandbox: true, batchVerify: false };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
-			client: "oms-v2-pi",
+			client: "oms-pi",
 		});
 		let timer: NodeJS.Timeout | undefined;
 		try {

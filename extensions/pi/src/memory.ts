@@ -1,12 +1,11 @@
 // Notes the user asked to keep across sessions. The model decides what to keep
 // and when to look; the core stores them and refuses what may not be kept.
 import { statSync } from "node:fs";
-import { homedir } from "node:os";
-import { isAbsolute, join } from "node:path";
+import { join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { SessionGuard } from "./consent.ts";
-import type { Core } from "./core.ts";
+import { type Core, stateRoot } from "./core.ts";
 import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { KINDS, type Note, SCOPES } from "./protocol.ts";
@@ -22,9 +21,7 @@ const one = <T extends string>(values: readonly T[]) => Type.Optional(Type.Unsaf
  * Asking the core instead would start one in every session; without notes nothing is asked.
  */
 function kept(): boolean {
-	const xdg = process.env.XDG_STATE_HOME;
-	const state = xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".local/state");
-	return (statSync(join(state, "oms-v2/memory/entries.jsonl"), { throwIfNoEntry: false })?.size ?? 0) > 1;
+	return (statSync(join(stateRoot(), "memory/entries.jsonl"), { throwIfNoEntry: false })?.size ?? 0) > 1;
 }
 
 const said = (n: Note) => `"${format.clean(n.content)}" (${n.scope} ${n.kind.replace("_", " ")}, ${n.id})`;

@@ -93,7 +93,7 @@ pub async fn timed(
     let start = Instant::now();
     let Ok(mut all) = tokio::time::timeout(limit, check).await else {
         let more = if limit < DEEP {
-            "; `oms-v2 doctor --deep` waits longer"
+            "; `oms doctor --deep` waits longer"
         } else {
             ""
         };
@@ -211,7 +211,7 @@ async fn pi(deep: bool) -> Vec<Tool> {
         return vec![pi.turn(UNSUPPORTED, "OMS needs Pi 1.10 or newer")];
     }
     if !deep {
-        let note = "not loaded; `oms-v2 doctor --deep` loads them";
+        let note = "not loaded; `oms doctor --deep` loads them";
         return vec![pi, Tool::new("Pi extensions", "not checked", note)];
     }
     // One extension that fails to load stops all of Pi at its start.
@@ -282,7 +282,7 @@ async fn oms(
 ) -> Vec<Tool> {
     let home = std::env::var_os("HOME").unwrap_or_default();
     // Where the installer puts it, and the extension looks first.
-    let bin = Path::new(&home).join(".local/bin/oms-v2");
+    let bin = Path::new(&home).join(".local/bin/oms");
     let at = std::fs::metadata(&bin).ok().map(|m| (m.dev(), m.ino()));
     let me = std::env::current_exe().and_then(std::fs::metadata);
     let own = oms_core::build();
@@ -303,15 +303,15 @@ async fn oms(
     let mut all = vec![match installed {
         None => {
             let note = format!("this command is {revision}; run scripts/install.sh --pi");
-            Tool::new("oms-v2", NOT_INSTALLED, note)
+            Tool::new("oms", NOT_INSTALLED, note)
         }
-        Some(None) => Tool::new("oms-v2", TIMED_OUT, "its file was not read in time"),
+        Some(None) => Tool::new("oms", TIMED_OUT, "its file was not read in time"),
         Some(Some((v, r))) => {
             let mut note = format!("revision {r}, {}", bin.display());
             if (v, r) != own {
                 note += &format!("; this command is {version} {revision}");
             }
-            Tool::new("oms-v2", READY, note).version(v)
+            Tool::new("oms", READY, note).version(v)
         }
     }];
     let installed = installed.flatten();
@@ -409,7 +409,7 @@ fn leak(text: &str) -> &'static str {
     Box::leak(text.to_string().into_boxed_str())
 }
 
-/// An `oms-v2 serve` of this user, which a Pi started.
+/// An `oms serve` (or legacy `oms-v2 serve`) of this user, which a Pi started.
 struct Serving {
     pid: u32,
     /// Device and inode of its binary, also when that was replaced since.
@@ -437,7 +437,8 @@ fn serving(home: &std::ffi::OsStr) -> Vec<Serving> {
         let cmdline = std::fs::read(dir.join("cmdline")).ok()?;
         let args: Vec<_> = cmdline.split(|b| *b == 0).collect();
         let binary = args.first().and_then(|a| a.rsplit(|b| *b == b'/').next());
-        if binary != Some(b"oms-v2") || args.get(1) != Some(&&b"serve"[..]) {
+        if !matches!(binary, Some(b"oms") | Some(b"oms-v2")) || args.get(1) != Some(&&b"serve"[..])
+        {
             return None;
         }
         let env = std::fs::read(dir.join("environ")).unwrap_or_default();
@@ -565,7 +566,7 @@ fn oms_extension(
         .find(|(s, _)| here.is_some() && std::fs::canonicalize(agent.join(s)).ok() == here);
     let (state, note) = if version != VERSION || protocol != PROTOCOL_VERSION.to_string() {
         let note = format!(
-            "protocol {protocol}; oms-v2 is {VERSION}, protocol {PROTOCOL_VERSION}; \
+            "protocol {protocol}; oms is {VERSION}, protocol {PROTOCOL_VERSION}; \
              run scripts/install.sh --pi"
         );
         (UNSUPPORTED, note)
@@ -588,7 +589,7 @@ fn oms_extension(
     let differs = binary.is_some_and(|b| b != revision && b != "unknown" && revision != "unknown");
     if differs && state != UNSUPPORTED {
         let note = format!(
-            "{note}; oms-v2 is {}: run scripts/install.sh --pi",
+            "{note}; oms is {}: run scripts/install.sh --pi",
             binary.unwrap_or("")
         );
         return Tool::new(NAME, MISMATCH, note).version(version);

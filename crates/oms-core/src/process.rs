@@ -20,10 +20,12 @@ const REST: Duration = Duration::from_secs(2);
 
 /// Names the run in a worker's environment. Agent CLIs start their tools in new
 /// sessions, which a signal to the process group does not reach.
-pub const RUN_ENV: &str = "OMS_V2_RUN";
+pub const RUN_ENV: &str = "OMS_RUN";
+pub const OLD_RUN_ENV: &str = "OMS_V2_RUN";
 /// The same for a helper of a command that has the mark: it ends with the run, but
 /// its own end does not end the run.
-pub const PART_ENV: &str = "OMS_V2_PART_OF";
+pub const PART_ENV: &str = "OMS_PART_OF";
+const OLD_PART_ENV: &str = "OMS_V2_PART_OF";
 
 /// What this process got, as far as it is text.
 pub fn own_env() -> Vec<(String, String)> {
@@ -51,6 +53,8 @@ pub fn helper_env(also: &[(&str, &str)]) -> Vec<(String, String)> {
     for (name, _) in &mut env {
         if name == RUN_ENV {
             *name = PART_ENV.into();
+        } else if name == OLD_RUN_ENV {
+            *name = OLD_PART_ENV.into();
         }
     }
     env.extend(also.iter().map(|(k, v)| (k.to_string(), v.to_string())));
@@ -485,7 +489,8 @@ fn sweep(run: &str) {
 #[cfg(target_os = "linux")]
 fn marked(run: &str, signal: impl Fn(Pid) -> Option<Signal>) -> bool {
     use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
-    let markers = [RUN_ENV, PART_ENV].map(|name| format!("{name}={run}"));
+    let markers =
+        [RUN_ENV, PART_ENV, OLD_RUN_ENV, OLD_PART_ENV].map(|name| format!("{name}={run}"));
     let mut found = false;
     for entry in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
         let name = entry.file_name();

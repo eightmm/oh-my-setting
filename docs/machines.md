@@ -6,7 +6,7 @@ to the workstation instead: [README](../README.md#from-your-other-devices).)
 
 ## Registering one
 
-In `~/.config/oms-v2/config.toml`, any number of them:
+In `~/.config/oms/config.toml`, any number of them:
 
 ```toml
 [machines.lab]                    # the name you and the agent use
@@ -38,21 +38,22 @@ Logins are `ssh`'s business: host, user, key and jump host belong in `~/.ssh/con
 no password, stores none, and cannot use a machine that wants a one-time code each time. Only
 machines listed here are ever contacted; OMS looks at no other device of your Tailscale network.
 
-A project keeps its code off some or all of them in its `.oms-v2.toml`:
+A project keeps its code off some or all of them in `.oms.toml`. Denials in
+`.oms-v2.toml` also count:
 `deny_machines = ["lab"]` or `["*"]`.
 
 ## Running something there
 
 ```bash
-oms-v2 machines                        # what is registered, its state, what runs there
-oms-v2 machines lab                    # connects: room, tools, free GPUs by partition
-oms-v2 on lab -- make test             # runs there, output and exit code come back
-oms-v2 on lab --in ~/work/x -- ls      # in a directory that is there already, sends no code
-oms-v2 on lab --submit -- --gpus=2 --time=4:00:00 train.sh     # what follows goes to sbatch
-oms-v2 attach m6b1f…                   # waits for it, also after the connection broke
-oms-v2 attach m6b1f… --get results     # fetches files into a new directory here
-oms-v2 attach m6b1f… --stop            # ends exactly this command or job
-oms-v2 attach m6b1f… --forget          # drops only the record here
+oms machines                        # what is registered, its state, what runs there
+oms machines lab                    # connects: room, tools, free GPUs by partition
+oms on lab -- make test             # runs there, output and exit code come back
+oms on lab --in ~/work/x -- ls      # in a directory that is there already, sends no code
+oms on lab --submit -- --gpus=2 --time=4:00:00 train.sh     # what follows goes to sbatch
+oms attach m6b1f…                   # waits for it, also after the connection broke
+oms attach m6b1f… --get results     # fetches files into a new directory here
+oms attach m6b1f… --stop            # ends exactly this command or job
+oms attach m6b1f… --forget          # drops only the record here
 ```
 
 In Pi you just say so; the agent finds the machines, limits and commands in `oms_machines`.
@@ -77,9 +78,9 @@ copy is begun, OMS checks that the disk there has room for it.
 Nothing there is ever deleted by itself, since your results may lie beside the code:
 
 ```bash
-oms-v2 storage [--machine lab] [--project P] [--size]   # each copy: commit, age, who used it, how that stands
-oms-v2 cleanup [--machine lab] [--project P] [--size]   # which copies may go, and why each other one stays
-oms-v2 cleanup --yes                                    # removes those, and says which it removed
+oms storage [--machine lab] [--project P] [--size]   # each copy: commit, age, who used it, how that stands
+oms cleanup [--machine lab] [--project P] [--size]   # which copies may go, and why each other one stays
+oms cleanup --yes                                    # removes those, and says which it removed
 ```
 
 A copy may go only if OMS made it, its files are exactly those of its commit, and every run that
@@ -156,9 +157,9 @@ their saved count and whatever task indices they still contain. A nonzero exit o
 ### All your jobs
 
 ```bash
-oms-v2 jobs                            # every Slurm machine: what runs, waits, and ended in 24 h
-oms-v2 jobs --machine lab --failed --since 7d
-oms-v2 jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
+oms jobs                            # every Slurm machine: what runs, waits, and ended in 24 h
+oms jobs --machine lab --failed --since 7d
+oms jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
 ```
 
 These are all of your own jobs (`squeue --me`, and `sacct` for no more than the last 7 days),
@@ -172,7 +173,7 @@ says so.
 
 All machines are asked at once, each for at most 20 seconds (15 for the agent): the rest is shown
 while one is slow, with what it said last. An unreachable machine says nothing about its jobs.
-`oms-v2 jobs` always asks anew, also a machine that failed a moment ago. What it reads, the agent
+`oms jobs` always asks anew, also a machine that failed a moment ago. What it reads, the agent
 shares with every session for a minute (15 seconds when the agent is asked), and the agent leaves a
 machine that failed alone for one to fifteen minutes. `--since` counts in whole hours. Nothing asks
 by itself: no HUD frame and no timer, only you or the agent, through `oms_machines` with `clusters`. An `until` that is over, or
@@ -208,10 +209,10 @@ Where something runs decides how long it lives:
 `bench` ties a number to the code that gave it and sets it beside the earlier ones:
 
 ```bash
-oms-v2 bench throughput --metric ligands_per_second -- make bench   # runs here, records, compares
-oms-v2 bench loss --metric loss --lower --from m6b1f…                # a command or job that ended elsewhere
-oms-v2 bench throughput        # the records, newest last; --json too
-oms-v2 bench                   # every benchmark of this project, with its latest value
+oms bench throughput --metric ligands_per_second -- make bench   # runs here, records, compares
+oms bench loss --metric loss --lower --from m6b1f…                # a command or job that ended elsewhere
+oms bench throughput        # the records, newest last; --json too
+oms bench                   # every benchmark of this project, with its latest value
 ```
 
 The output goes through as it is, and the exit code is the command's. The number is the last one
@@ -236,8 +237,8 @@ as before), gives no value, no conditions and exit code 1. With `--from`, fetch 
 Reading the same run again replaces its record.
 
 ```bash
-oms-v2 bench docking --metric auc --kind quality --meta out/results.json -- python eval.py  # out/ is ignored by Git
-oms-v2 bench speed --metric ligands_per_second --kind speed --set gpu_model=A100 \
+oms bench docking --metric auc --kind quality --meta out/results.json -- python eval.py  # out/ is ignored by Git
+oms bench speed --metric ligands_per_second --kind speed --set gpu_model=A100 \
   --set gpu_count=1 --set precision=bf16 -- make bench
 ```
 

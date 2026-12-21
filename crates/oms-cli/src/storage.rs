@@ -1,4 +1,4 @@
-//! `oms-v2 storage` and `oms-v2 cleanup`: the copies of projects on the user's machines.
+//! `oms storage` and `oms cleanup`: the copies of projects on the user's machines.
 use oms_core::{
     bench::ago,
     config::{Config, Paths},
@@ -71,7 +71,7 @@ pub async fn run(asked: Asked<'_>, plan: bool, json: bool) -> Result<ExitCode> {
             say!("removed {}{size}", count(gone as usize, "copy", "copies"));
         } else if free > 0 {
             say!(
-                "{} may go{size}; `oms-v2 cleanup --yes` removes them",
+                "{} may go{size}; `oms cleanup --yes` removes them",
                 count(free, "copy", "copies")
             );
         } else {

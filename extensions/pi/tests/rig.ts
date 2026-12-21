@@ -9,7 +9,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import oms from "../src/oms.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
-export const binary = process.env.OMS_V2_TEST_BIN ?? join(root, "target/debug/oms-v2");
+export const binary = process.env.OMS_TEST_BIN ?? process.env.OMS_V2_TEST_BIN ?? join(root, "target/debug/oms");
 
 // biome-ignore lint: the stand-in mirrors only what the extension touches.
 type Any = any;
@@ -54,10 +54,10 @@ export function onGitHub(r: Rig): (conclusion: string | null, pull?: object) => 
 /** Registers a Slurm cluster: a directory behind stand-ins for `ssh` and for Slurm's programs. */
 export function onCluster(r: Rig): void {
 	symlinkSync(join(root, "tests/fake/ssh.sh"), join(r.home, "bin/ssh"));
-	for (const directory of ["far/bin", "far/slurm", ".config/oms-v2"]) mkdirSync(join(r.home, directory), { recursive: true });
+	for (const directory of ["far/bin", "far/slurm", ".config/oms"]) mkdirSync(join(r.home, directory), { recursive: true });
 	for (const name of ["sbatch", "squeue", "sacct", "scancel", "scontrol", "sinfo"]) symlinkSync(join(root, "tests/fake/slurm.sh"), join(r.home, "far/bin", name));
 	const text = '[machines.lab]\nscheduler = "slurm"\n[machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n';
-	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), text);
+	writeFileSync(join(r.home, ".config/oms/config.toml"), text);
 }
 
 export function rig(options: { bin?: string } = {}): Rig {
@@ -77,10 +77,10 @@ export function rig(options: { bin?: string } = {}): Rig {
 	git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "i");
 
 	const env = { ...process.env };
-	for (const key of Object.keys(env)) if (key.startsWith("XDG_") || key.startsWith("OMS_V2") || key.startsWith("TMUX")) delete process.env[key];
+	for (const key of Object.keys(env)) if (key.startsWith("XDG_") || /^OMS_(V2_|(BIN|RUN|PART_OF|DEPTH|PROBE_SECS|READ|HIDE|COPY|SANDBOX|RG)$)/.test(key) || key.startsWith("TMUX")) delete process.env[key];
 	process.env.HOME = home;
 	process.env.PATH = `${join(home, "bin")}:/usr/bin:/bin`;
-	process.env.OMS_V2_BIN = options.bin ?? binary;
+	process.env.OMS_BIN = options.bin ?? binary;
 
 	const handlers: Record<string, Any[]> = {};
 	const commands: Record<string, Any> = {};

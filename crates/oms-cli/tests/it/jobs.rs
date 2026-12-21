@@ -25,7 +25,7 @@ fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
         .push(("GONE".into(), "since the core started".into()));
     let mut c = rig.serve();
     // An exported function, and the mark of a run that Pi itself works in.
-    let env = json!({"MY_SETTING": "from the user", "BASH_FUNC_module%%": "() { echo \"loaded $1\"; }", "OMS_V2_RUN": "outer"});
+    let env = json!({"MY_SETTING": "from the user", "BASH_FUNC_module%%": "() { echo \"loaded $1\"; }", "OMS_RUN": "outer", "OMS_V2_RUN": "outer"});
     let command = "echo one; echo two >&2; echo three; echo \"$MY_SETTING$GONE in $PWD\"; module cuda\n\
                    read -r x || echo no input; printf 'four'; exit 3";
     let run = start(&mut c, &rig, command, json!({"session": "s1", "env": env})).unwrap();
@@ -559,7 +559,7 @@ fn a_missing_automatic_check_needs_inspection_not_another_try() {
     let request = json!({"session":"lost","goal_check":{"id":g["id"],"turn":0}});
     let file = rig
         .home
-        .join(".local/state/oms-v2/cache")
+        .join(".local/state/oms/cache")
         .join(oms_core::cache::name("goal", &["lost"]));
     g.as_object_mut().unwrap().remove("check_secs");
     fs::write(&file, serde_json::to_vec(&g).unwrap()).unwrap();
@@ -569,7 +569,7 @@ fn a_missing_automatic_check_needs_inspection_not_another_try() {
     drop(a);
     fs::remove_file(
         rig.home
-            .join(".local/state/oms-v2/runs")
+            .join(".local/state/oms/runs")
             .join(run["id"].as_str().unwrap())
             .join("run.json"),
     )
@@ -600,7 +600,7 @@ fn a_plan_reset_can_only_wake_its_original_pause_once_and_with_time_left() {
     let g = a.call("goal.update", start).unwrap()["goal"].clone();
     let file = rig
         .home
-        .join(".local/state/oms-v2/cache")
+        .join(".local/state/oms/cache")
         .join(oms_core::cache::name("goal", &["plan"]));
     // A reset that is due now, without advancing a real clock.
     let mut paused = g.clone();
@@ -718,7 +718,7 @@ fn a_required_worker_must_finish_and_its_patch_must_be_in_the_checked_tree() {
     // ended before this worker, even if the recorded wall clocks tie.
     let path = rig
         .home
-        .join(format!(".local/state/oms-v2/runs/{gate}/run.json"));
+        .join(format!(".local/state/oms/runs/{gate}/run.json"));
     let mut worker: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     worker["finished_at"] = early["created_at"].clone();
     fs::write(&path, serde_json::to_vec(&worker).unwrap()).unwrap();
@@ -952,7 +952,7 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     use std::os::unix::fs::MetadataExt;
     let path = |s: &str| {
         rig.home
-            .join(".local/state/oms-v2/cache")
+            .join(".local/state/oms/cache")
             .join(oms_core::cache::name("goal", &[s]))
     };
     let source = fs::File::open(path("s1")).unwrap();
@@ -1114,7 +1114,7 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     assert_eq!(get(&mut c, "s2"), Value::Null);
     // A goal file that cannot be read is said so, not taken for none; the user can
     // still clear it.
-    let cache = rig.home.join(".local/state/oms-v2/cache");
+    let cache = rig.home.join(".local/state/oms/cache");
     let file = cache.join(oms_core::cache::name("goal", &["s2"]));
     fs::write(&file, "{").unwrap();
     let broken = c.call("goal.get", json!({"session": "s2"})).unwrap_err();
@@ -1256,7 +1256,7 @@ fn progress_shows_as_activity_and_only_its_last_state_is_kept() {
     let id = json!({"id": run["id"]});
     eventually("the first lines", || {
         rig.read(&format!(
-            ".local/state/oms-v2/runs/{}/log-0",
+            ".local/state/oms/runs/{}/log-0",
             run["id"].as_str().unwrap()
         )) == "3/3 steps\ndos\n"
     });

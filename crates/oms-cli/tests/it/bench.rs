@@ -139,7 +139,7 @@ fn records_are_private_redacted_bounded_and_survive_two_processes() {
     let line = format!("echo x: 1 {key}");
     let first = bench(&rig, &["leak", "--metric", "x", "--", &line]);
     assert!(first.status.success(), "{first:?}");
-    let dir = rig.home.join(".local/state/oms-v2/bench");
+    let dir = rig.home.join(".local/state/oms/bench");
     assert_eq!(
         fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
         0o700
