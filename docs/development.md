@@ -32,7 +32,11 @@ uses a loopback responder and emits JSON lines, not tasks or credentials.
 Boot/import and each task's first request, round trip, RSS and cancellation
 are separate. Exclude the first task of each process for warm measurements;
 include it for a cold or whole-batch comparison. The 20 queued submissions
-share two execution slots, not 20 active sessions. Intentionally failed,
+share two execution slots, not 20 active sessions. Two additional sessions
+(`kind: isolated`) wait for each other on each loopback request. They reuse
+tool call IDs and virtual filenames with different contents. Exclude them
+from timing comparisons: this deliberately forces interleaving to check
+instructions, model settings and tool history. Intentionally failed,
 aborted and out-of-scope reads count as successful test cases only if they
 fail as expected. The result is a lifecycle test, not a benchmark of a
 model's answers or a production SDK routing switch.
@@ -55,4 +59,10 @@ patch test set `OMS_REQUIRE_BWRAP=1` on a host with usable Linux namespaces.
 distinguishes synthetic jobs, actual Pi with a controlled model, and opt-in live
 inference. Keep live prompts, cluster reads and performance loops outside the
 automated gate. Record the exact binary revision and repeat matched workloads;
-report tails and missed targets as well as medians.
+report tails and missed targets as well as medians. See the [routing and patch
+integrity evaluation](adaptive-evaluation.md) for the control and adoption criteria.
+
+For a longer batch check with fake providers, run
+`cargo test --locked -p oms-cli --test it -- --ignored --nocapture workers::randomized_batch_stress`.
+It uses seed 271828 and disposable repositories. Keep the seed and trial number
+with any failure; do not count an interrupted run as 240 passing cases.
