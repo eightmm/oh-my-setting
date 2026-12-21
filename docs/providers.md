@@ -460,6 +460,9 @@ loads and cache policies can be mixed. These figures neither change the route
 nor predict quality or price. Add the main session's preparation, integration,
 rework and verification costs when deciding whether delegation is worthwhile.
 Actual worker starts do not scan the ledger again for this explanation.
+Pi reports provider and model separately. New records keep both as
+`provider/model` when available. Old bare names cannot be assigned to a
+provider reliably and do not count toward a qualified choice.
 
 ### Models on your computers
 

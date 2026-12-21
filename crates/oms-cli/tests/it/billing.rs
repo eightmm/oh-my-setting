@@ -1237,6 +1237,11 @@ fn a_plan_that_runs_out_during_a_run_stops_it_and_keeps_the_work() {
 #[test]
 fn pi_runs_without_the_limits_of_another_tool() {
     let rig = Rig::new();
+    let reply = json!({"type":"message_end", "message":{
+        "role":"assistant", "provider":"openai-codex", "model":"gpt-9-luna",
+        "content":[{"type":"text", "text":"ok"}], "stopReason":"stop"
+    }});
+    rig.put("pi.reply", &format!("{reply}\n"));
     let run = rig.json(&[
         "run",
         "--provider",
@@ -1249,6 +1254,22 @@ fn pi_runs_without_the_limits_of_another_tool() {
         run["run"]["route"].to_string().contains("quota unknown"),
         "{run}"
     );
+    let plan = rig.json(&[
+        "run",
+        "--dry-run",
+        "--provider",
+        "pi",
+        "--model",
+        "openai-codex/gpt-9-luna",
+        "x",
+    ]);
+    assert!(
+        plan["choices"][0]["reasons"]
+            .to_string()
+            .contains("28d: n=1"),
+        "{plan}"
+    );
+    assert_eq!(run["run"]["served_model"], "openai-codex/gpt-9-luna");
     let calls = rig.read("calls");
     assert!(!calls.lines().any(|l| l.starts_with("codex ")), "{calls}");
     let status = rig.json(&["status"]);
