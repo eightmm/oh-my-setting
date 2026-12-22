@@ -776,8 +776,11 @@ show each account's models from the core's one view (`models` of
   snapshots tie with each other and yield to a fully dated release of that
   version. A variant may appear on its base row as `+healthcare`.
 - Listed Claude context variants stay distinct. Adding `[1m]` to an unlisted
-  full name cannot restore a known retired base model. On older Claude CLIs
-  that list only aliases, OMS cannot infer a release number from the alias.
+  full name cannot restore a known retired base model. When Claude Code names
+  a release in a matching label (e.g. `Sonnet 9.3`), OMS shows `sonnet (9.3)`
+  and retires older base releases on that route. The selector is still `sonnet`;
+  `alias_version` in JSON is catalog metadata, not a served-model report. No
+  version is inferred from a bare alias or an ambiguous label.
 - What automatic routing picks on that account for each profile by its settings
   stays, marked `default` (an ask's profile), `fast` or `deep`; a spent plan keeps
   these marks. So does a model that a run of that account last succeeded on in the

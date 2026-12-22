@@ -159,7 +159,25 @@ fn model(row: &Value, quota: Option<&quota::Quota>) -> ModelInfo {
         .flat_map(|q| &q.windows)
         .filter_map(|w| w.group.as_deref());
     let own = groups.find(|g| id.contains(g));
+    // Claude lists the current release under a floating value, and older
+    // releases under full IDs. Never send a display label as a selector.
+    let alias_version = text(row, "displayName")
+        .split_once(' ')
+        .filter(|(family, version)| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphabetic())
+                && family.eq_ignore_ascii_case(id)
+                && version.len() <= 24
+                && version.contains('.')
+                && version.split('.').all(|n| {
+                    !n.is_empty()
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                        && n.parse::<u32>().is_ok()
+                })
+        })
+        .map(|(_, version)| version.to_owned());
     ModelInfo {
+        alias_version,
         efforts: efforts
             .into_iter()
             .flatten()

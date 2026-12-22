@@ -103,6 +103,19 @@ fn parse(id: &str) -> ((&str, Option<&str>), Release) {
     ((name, None), release)
 }
 
+// An alias label can retire an older release of its own family, but it
+// cannot establish a snapshot date, variant or a new executable model ID.
+fn alias_release(m: &ModelInfo) -> Option<(String, Vec<u32>)> {
+    let version = m
+        .alias_version
+        .as_ref()?
+        .split('.')
+        .map(str::parse)
+        .collect::<Result<_, _>>()
+        .ok()?;
+    Some((format!("claude-{}-", m.id), version))
+}
+
 /// Applied once when a live or cached reading enters the manager. Keep provider
 /// order for unrelated releases and ties. Never compare separate payers or hosts.
 pub(crate) fn current(models: &mut Vec<ModelInfo>) {
@@ -134,6 +147,22 @@ pub(crate) fn current(models: &mut Vec<ModelInfo>) {
         }
         rows.push(i);
     }
+    for m in models.iter() {
+        if let Some((prefix, version)) = alias_release(m)
+            && let Some((best, rows)) = newest.get(&(
+                (prefix.as_str(), Some("")),
+                &m.vendor,
+                m.billing,
+                m.execution_location,
+                &m.endpoint,
+            ))
+            && best.version < version
+        {
+            for &i in rows {
+                keep[i] = false;
+            }
+        }
+    }
     let mut keep = keep.into_iter();
     models.retain(|_| keep.next().unwrap());
 }
@@ -147,7 +176,10 @@ pub(crate) fn superseded(id: &str, models: &[ModelInfo]) -> bool {
         let (family, release) = parse(name);
         models.iter().any(|m| {
             let (other, known) = parse(&m.id);
-            family == other && release < known
+            (family == other && release < known)
+                || alias_release(m).is_some_and(|(prefix, version)| {
+                    family == (prefix.as_str(), Some("")) && release.version < version
+                })
         })
     };
     retired(id) || id.strip_suffix("[1m]").is_some_and(retired)
@@ -330,11 +362,15 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
         tags.extend(recent(m));
         tags
     };
+    let label = |m: &ModelInfo| match &m.alias_version {
+        Some(version) => format!("{} ({version})", m.id),
+        None => m.id.clone(),
+    };
     let all = columns(
         &status
             .models
             .iter()
-            .map(|m| (m.id.clone(), efforts(m), tags(m)))
+            .map(|m| (label(m), efforts(m), tags(m)))
             .collect::<Vec<_>>(),
     );
     let mut shelf = Shelf {
@@ -422,7 +458,7 @@ fn shelf(status: &Status, cfg: &Config, now: i64) -> Shelf {
         if !variants.is_empty() {
             marks.push(format!("+{}", variants.join(", ")));
         }
-        rows.push((open[at].id.clone(), efforts(open[at]), marks));
+        rows.push((label(open[at]), efforts(open[at]), marks));
     }
     shelf.lines = columns(&rows);
     shelf.rows = rows
