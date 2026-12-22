@@ -1231,6 +1231,61 @@ fn the_middle_of_a_ten_mib_job_survives_by_default() {
 }
 
 #[test]
+#[ignore = "writes two 100 MiB logs to check retention and paginated search"]
+fn large_log_coverage() {
+    const MIB: u64 = 1024 * 1024;
+    for expanded in [false, true] {
+        let rig = Rig::new();
+        if expanded {
+            rig.config("[limits]\njob_head_mib = 128\n");
+        }
+        let mut c = rig.serve();
+        let run = finish(
+            &mut c,
+            &rig,
+            r#"awk 'BEGIN {for (i=0;i<102400;i++) printf "%-1023s\n", (i%1024==512 ? "failure at stage " int(i/1024) : "progress") }'; exit 17"#,
+            json!({"timeout_secs": 120}),
+        );
+        assert_eq!(run["exit_code"], 17);
+        assert!(run["summary"].as_str().unwrap().len() <= 2500);
+        let mut offsets = Vec::new();
+        let mut gaps = Vec::new();
+        let mut offset = 0;
+        for _ in 0..=20 {
+            let page = c
+                .call(
+                    "agent.search",
+                    json!({"cwd":rig.repo, "id":run["id"],
+                "query":"failure at stage", "offset":offset, "limit":5}),
+                )
+                .unwrap();
+            let hits = page["matches"].as_array().unwrap();
+            assert!(hits.len() <= 5);
+            offsets.extend(hits.iter().map(|hit| hit["offset"].as_u64().unwrap()));
+            gaps.extend_from_slice(page["gaps"].as_array().unwrap());
+            if page["next"].is_null() {
+                offset = 0;
+                break;
+            }
+            let next = page["next"].as_u64().unwrap();
+            assert!(next > offset);
+            offset = next;
+        }
+        assert_eq!(offset, 0, "search did not reach the end");
+        let expected: Vec<_> = (0..100)
+            .filter(|&i| expanded || i < 16 || i == 99)
+            .map(|i| i * MIB + MIB / 2)
+            .collect();
+        assert_eq!(offsets, expected);
+        if expanded {
+            assert!(gaps.is_empty());
+        } else {
+            assert_eq!(gaps, [json!({"from":16*MIB,"to":99*MIB})]);
+        }
+    }
+}
+
+#[test]
 fn the_end_of_a_long_log_survives_and_any_part_can_be_read() {
     let rig = Rig::new();
     rig.config("[limits]\njob_head_mib = 3\n");

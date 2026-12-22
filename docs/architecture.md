@@ -461,6 +461,9 @@ up to five excerpts and, when needed, a byte offset for the next search. Use
 `transcript: true` without `query` to read from a match. Offsets count bytes
 of the redacted stream before rotation, so a missing middle does not shift
 later results. A missing region is not evidence that a query never occurred.
+For example, put one marker halfway through each MiB of a 100 MiB log.
+The default keeps 17 of the 100 markers; a 128 MiB prefix keeps all 100.
+Reproduce with `cargo test -p oms-cli --test it -- --ignored jobs::large_log_coverage`.
 
 `output.digest` leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
