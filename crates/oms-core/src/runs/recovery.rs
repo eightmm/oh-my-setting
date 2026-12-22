@@ -207,8 +207,7 @@ impl Manager {
                             Ok(next) => run
                                 .route
                                 .push(format!("it waits on for the reset as {next}")),
-                            Err(Some(held)) => why = format!("{why}; {held}"),
-                            Err(None) => {}
+                            Err(cause) => why = format!("{why}; {cause}"),
                         }
                     }
                     run.error = Some(Failure::new(FailureKind::Interrupted, why));
@@ -247,23 +246,28 @@ impl Manager {
     /// where nothing may be paid, is never started again by a core that may pay. Nor is
     /// one that was `told` more, however far that got: its request lacks it, its record
     /// keeps only the beginning, and the rest may be what limits the run.
-    /// Says why when it was held back for either.
+    /// The error says why nothing was started, for the record to keep: it is short and
+    /// quotes neither the task nor a secret.
     async fn repark(
         self: &Arc<Self>,
         id: &str,
         at: i64,
         told: bool,
-    ) -> std::result::Result<String, Option<String>> {
+    ) -> std::result::Result<String, String> {
         if told {
-            return Err(Some(
+            return Err(
                 "it was given further instructions, of which its record keeps only the beginning, so it was not started again without them; start a new run with the task and all of them".into(),
-            ));
+            );
         }
-        if self.store.restart_held(id).map_err(|e| Some(e.message))? {
-            return Err(Some("automatic restart was blocked after a storage failure; a worker may have started since that record. Check the transcript, task and restrictions before retrying".into()));
+        if self.store.restart_held(id).map_err(|e| e.message)? {
+            return Err("automatic restart was blocked after a storage failure; a worker may have started since that record. Check the transcript, task and restrictions before retrying".into());
         }
         if at - crate::now() > PARK_LIMIT {
-            return Err(None);
+            let hours = PARK_LIMIT / 3600;
+            return Err(format!(
+                "that is after the {hours} h that OMS waits for a reset, so it was not started \
+                 again"
+            ));
         }
         #[derive(serde::Deserialize)]
         struct Kept {
@@ -273,22 +277,44 @@ impl Manager {
             #[serde(default)]
             unpaid: bool,
         }
-        let text =
-            std::fs::read_to_string(self.store.dir(id).join("request.json")).map_err(|_| None)?;
+        let kept = self.store.dir(id).join("request.json");
+        let text = std::fs::read_to_string(kept).map_err(|e| {
+            // It goes when the wait ends, which the record says only if that could be saved.
+            let risk = match e.kind() {
+                std::io::ErrorKind::NotFound => "; a worker may have started since that record",
+                _ => "",
+            };
+            format!("its kept request could not be read ({e}), so it was not started again{risk}")
+        })?;
         let Kept {
             mut request,
             since,
             parks,
             unpaid,
-        } = serde_json::from_str(&text).map_err(|_| None)?;
+        } = serde_json::from_str(&text).map_err(|e| {
+            // Only what and where: the rest of the message can quote the task.
+            format!(
+                "its kept request could not be parsed ({:?} error at line {}, column {}), so it \
+                 was not started again",
+                e.classify(),
+                e.line(),
+                e.column()
+            )
+        })?;
         if unpaid && !self.cfg.billing.never_pay {
-            return Err(Some(
+            return Err(
                 "a scheduled run goes on only where nothing can be paid, which this process does not promise".into(),
-            ));
+            );
         }
         (request.paid, request.standing) = (None, None);
         let started = self.launch(request, None, Some((since, parks)), None).await;
-        started.map(|r| r.run.id).map_err(|_| None)
+        started.map(|r| r.run.id).map_err(|e| {
+            // Keep the diagnostic, not the source lines a parser may quote below it.
+            let said = scrub::visible(&scrub::plain(&e.to_string()), true);
+            let said = scrub::redact(&said);
+            let first = said.lines().next().unwrap_or_default();
+            format!("it could not be started again: {}", scrub::head(first, 500))
+        })
     }
 }
 

@@ -854,6 +854,148 @@ fn a_waiting_run_is_started_again_once_and_only_if_that_can_be_saved() {
     assert_eq!((runs(), rig.model_calls().len()), (2, 1));
 }
 
+#[test]
+fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_secret() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (plain, first) = waiting(&rig, &mut c);
+    let runs = first.parent().unwrap();
+    let sub = rig.repo.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let secret = "abcd1234".repeat(3);
+    let mut waits = |task: &str, cwd: &std::path::Path| {
+        let id = c.run(task, json!({"provider": "codex", "cwd": cwd}));
+        c.until(|n| n["params"]["id"] == *id && !n["params"]["resume_at"].is_null());
+        id
+    };
+    let gone = waits("look at one", &rig.repo);
+    let broken = waits(&format!("look at two with api_key={secret}"), &rig.repo);
+    let late = waits("look at three", &rig.repo);
+    let barred = waits("look at four", &sub);
+    killed(c);
+
+    let read = |id: &str, name: &str| fs::read_to_string(runs.join(id).join(name)).unwrap();
+    let load = |id: &str, name: &str| -> Value { serde_json::from_str(&read(id, name)).unwrap() };
+    fs::remove_file(runs.join(&gone).join("request.json")).unwrap();
+    // The parser's own words would quote the task, which this file keeps as it was given.
+    let mut kept = load(&broken, "request.json");
+    kept["request"] = kept["request"]["task"].take();
+    assert!(kept.to_string().contains(&secret));
+    fs::write(runs.join(&broken).join("request.json"), kept.to_string()).unwrap();
+    // As after the clock was set back.
+    let mut run = load(&late, "run.json");
+    run["resume_at"] = json!(run["resume_at"].as_u64().unwrap() + 86400);
+    fs::write(runs.join(&late).join("run.json"), run.to_string()).unwrap();
+    // The parser quotes the offending line. Even unlabelled text must stay out of the record.
+    let line = format!(
+        "x = private-project-text api_key=\u{1b}[31m{secret} api\u{200b}_key={secret} https://me:{}@db {}",
+        secret.repeat(25),
+        "more ".repeat(200)
+    );
+    fs::write(sub.join(".oms.toml"), line).unwrap();
+    // The plan is free again, so whatever is started anew calls the model.
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+
+    let waited = "the last saved record says it waited for its plan to reset";
+    let causes = [
+        (
+            &gone,
+            "its kept request could not be read (No such file or directory (os error 2)), so it \
+             was not started again; a worker may have started since that record",
+        ),
+        (
+            &broken,
+            "its kept request could not be parsed (Data error at line 1, column ",
+        ),
+        (
+            &late,
+            "that is after the 24 h that OMS waits for a reset, so it was not started again",
+        ),
+        (&barred, "it could not be started again: invalid_request: "),
+    ];
+    let mut next = String::new();
+    // The core that recovers them, and one that finds them settled.
+    for _ in 0..2 {
+        let mut c = rig.serve();
+        eventually("they are settled", || {
+            // Before it tries, recovery saves that it did not record how that went.
+            let open = |r: &Value| r["error"].to_string().contains("did not record");
+            listed(&mut c)
+                .iter()
+                .all(|r| r["status"] != "orphaned" && !open(r))
+        });
+        for (id, cause) in causes {
+            let run = load(id, "run.json");
+            assert_eq!(
+                (&run["status"], kind(&run), &run["resume_at"]),
+                (&json!("interrupted"), "interrupted", &Value::Null),
+                "{run}"
+            );
+            let why = run["error"]["message"].as_str().unwrap();
+            assert!(why.starts_with(&format!("{waited}; {cause}")), "{why}");
+            assert!(!why.contains("look at") && !why.contains("abcd"), "{why}");
+            assert!(why.len() < 640 && !why.contains('\n'), "{why}");
+            assert!(!run["route"].to_string().contains("waits on"), "{run}");
+            // Its log ends as its record does.
+            let log = read(id, "events.jsonl");
+            let end: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert_eq!((&end["to"], &end["error"]), (&run["status"], &run["error"]));
+        }
+        let why = load(&barred, "run.json")["error"].to_string();
+        assert!(why.contains("sub/.oms.toml: TOML parse error at line 1"));
+        assert!(!why.contains("private-project-text"), "{why}");
+        // The one with nothing in its way was started again, and only that one, once.
+        let run = load(&plain, "run.json");
+        let error = json!({"kind": "interrupted", "message": waited});
+        assert_eq!(run["error"], error);
+        let route = run["route"].to_string();
+        next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+        assert_eq!(c.wait(&next)["status"], "succeeded");
+        assert_eq!((listed(&mut c).len(), rig.model_calls().len()), (6, 1));
+        killed(c);
+    }
+    // The command that lists them gives each its line.
+    let out = String::from_utf8(rig.cli(&["agents"]).stdout).unwrap();
+    assert_eq!(out.lines().count(), 6, "{out}");
+    let row = |id: &str| out.lines().find(|l| l.starts_with(id)).unwrap();
+    for (id, cause) in causes {
+        assert!(row(id).contains(cause), "{out}");
+    }
+    assert!(row(&next).contains("succeeded"), "{out}");
+}
+
+#[test]
+fn a_recovery_that_dies_while_it_starts_a_run_again_leaves_open_whether_it_did() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (id, dir) = waiting(&rig, &mut c);
+    killed(c);
+    // Before it can start anything the next core asks for the plan, and gets no answer.
+    rig.age("codex", 901);
+    rig.put("hang.codex", "");
+    let mut c = rig.serve_raw();
+    c.send("initialize", json!({"protocol_version": 5}));
+    eventually("it asks", || !rig.read("hung").is_empty());
+    killed(c);
+    fs::remove_file(rig.home.join("hang.codex")).unwrap();
+    let saved = fs::read_to_string(dir.join("run.json")).unwrap();
+    // Nobody knows, so the core after that starts nothing either and says no more.
+    let runs = listed(&mut rig.serve());
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        (&runs[0]["id"], &runs[0]["status"], &runs[0]["resume_at"]),
+        (&json!(id), &json!("interrupted"), &Value::Null)
+    );
+    assert_eq!(
+        runs[0]["error"]["message"],
+        "the last saved record says it waited for its plan to reset; recovery did not record \
+         whether a replacement started"
+    );
+    assert_eq!(fs::read_to_string(dir.join("run.json")).unwrap(), saved);
+    assert_eq!(rig.model_calls(), [""; 0]);
+}
+
 /// A run that waits seconds for the reset of its last plan, and its directory. Its first
 /// worker left a transcript there, which is all that the next one needs to start.
 fn resetting(rig: &Rig, c: &mut Client) -> (String, PathBuf) {

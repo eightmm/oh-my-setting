@@ -152,6 +152,9 @@ also if its owner died before it saw the note. Where the note cannot be saved
 of another core waits on. Restore writable storage, then cancel it again. Before starting
 a replacement OMS saves the original as interrupted. If that fails it starts nothing;
 if recovery itself crashes after the save, check for a replacement before retrying.
+When recovery finishes without a replacement, the interrupted run records why. A malformed
+request is reported by error category and position, not by quoting the request. A launch
+refusal keeps a redacted first line (up to 500 bytes), not a configuration excerpt.
 
 When a local cancel or instruction cannot be recorded for a parked run, OMS also
 tries to write an empty `runs/<id>.hold` beside its directory. This blocks automatic
