@@ -896,7 +896,13 @@ the core to cancel its live check, even on another client. Leaving Pi cancels
 its local check. This is not a detached execution service for shell commands. The core then applies the
 rules in `goal.rs`: count the turn and its tokens; met; 3 continuations in a row
 without a tool call; the same failed check (its result and the end of its output,
-numbers aside, kept only as a digest) 6 times in a row; the turn, token or time limit. The extension goes on with a message
+numbers aside, kept only as a digest) 6 times in a row; the turn, token or time limit.
+A failed command run already in the last ten checks spends another turn if
+reported again, but is not a new attempt. A distinct failure starts a new streak
+if its starting workspace differs from both the start and end of the previous
+failed check, using complete snapshots on the same machine. Progress notes
+alone do not reset a streak. CI and older clients without run IDs still use
+the failure signature alone. The extension goes on with a message
 the user sees (`goal: not met yet (cargo test: exit 1); continue toward: …`), which
 names the criteria not verified, each with its command, and warns of a coming stop. When the goal ends the
 model is asked once to report. A turn that ended in an error pauses the goal; for a

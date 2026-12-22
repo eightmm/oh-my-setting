@@ -333,6 +333,106 @@ fn a_goal_needs_the_checked_workspace_at_completion() {
     }
 }
 
+/// Settles a turn as a client to which every failure of the check looks alike.
+/// Returns what comes next and how often the failure repeated.
+fn settle_alike(c: &mut Client, run: &Value) -> (Value, Value) {
+    let settle = json!({"session":"s","op":"settle","run":run["id"],"signature":"alike","tools":1,"tokens":0});
+    let mut out = c.call("goal.update", settle).unwrap();
+    (out["next"].take(), out["goal"]["same"].take())
+}
+
+#[test]
+fn new_work_between_failed_checks_is_no_stall_where_it_was_fully_seen() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let goal = c.call("goal.update", json!({"session":"s","op":"start","cwd":rig.repo,"objective":"green","approved":true,"check":"exit 1"})).unwrap()["goal"].take();
+    let edit = |text: &str| fs::write(rig.repo.join("a.txt"), text).unwrap();
+    let mut turn = 0;
+    let mut attempt = |work: &str| {
+        edit(work);
+        let check = json!({"session":"s","goal_check":{"id":goal["id"],"turn":turn}});
+        let run = finish(&mut c, &rig, "exit 1", check);
+        turn += 1;
+        (settle_alike(&mut c, &run), run)
+    };
+    let going = |same: u32| (json!("continue"), json!(same));
+    let mut last = Value::Null;
+    for n in 0..6 {
+        let (after, run) = attempt(&format!("try {n}"));
+        assert_eq!(after, going(0), "attempt {n}");
+        last = run;
+    }
+    // Edits go on, but a snapshot of another machine or without some of the files
+    // does not prove them: only the failures are left to judge by.
+    let id = last["id"].as_str().unwrap();
+    let path = rig
+        .home
+        .join(format!(".local/state/oms/runs/{id}/run.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["workspace_observation"]["machine"] = json!("elsewhere");
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(attempt("seen from two machines").0, going(1));
+    rig.git(&["init", "-q", "nested"]);
+    assert_eq!(attempt("this one is incomplete").0, going(2));
+    fs::remove_dir_all(rig.repo.join("nested")).unwrap();
+    assert_eq!(attempt("the one before was").0, going(3));
+    assert_eq!(attempt("both are complete again").0, going(0));
+    // Nor is there a snapshot where an older client names no run.
+    edit("not named");
+    assert_eq!(settle_alike(&mut c, &Value::Null), going(1));
+}
+
+#[test]
+fn only_distinct_failed_checks_of_unchanged_work_stop_a_goal() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    // What the check itself writes is no work toward the goal.
+    let check = "i=0; until [ -e ../open ]; do i=$((i+1)); [ $i -lt 500 ] || exit 2; sleep 0.02; done; echo x >> log.txt; exit 1";
+    let session = json!({"session":"s"});
+    c.call("goal.update", json!({"session":"s","op":"start","cwd":rig.repo,"objective":"green","approved":true,"check":check})).unwrap();
+    let going = |same: u32| (json!("continue"), json!(same));
+    // Settled while it still runs, it has yet to fail.
+    let first = start(&mut c, &rig, check, session.clone()).unwrap();
+    assert_eq!(settle_alike(&mut c, &first), going(0));
+    rig.put("open", "");
+    assert_eq!(c.wait(first["id"].as_str().unwrap())["exit_code"], 1);
+    assert_eq!(settle_alike(&mut c, &first), going(0));
+    let mut last = first.clone();
+    for same in 1..6 {
+        // None of this is work either.
+        match same {
+            // Cleaned up this once; from here on it stays as the check left it.
+            1 => fs::remove_file(rig.repo.join("log.txt")).unwrap(),
+            3 => {
+                for run in [&last, &first, &last, &last, &last, &last] {
+                    assert_eq!(settle_alike(&mut c, run), going(2), "settled again");
+                }
+            }
+            4 => {
+                drop(c);
+                c = rig.serve();
+            }
+            _ => {}
+        }
+        let note = json!({"session":"s","op":"update","progress":format!("closer: {same}")});
+        c.call("goal.update", note).unwrap();
+        last = finish(&mut c, &rig, check, session.clone());
+        let next = if same == 5 { "stopped" } else { "continue" };
+        assert_eq!(
+            settle_alike(&mut c, &last),
+            (json!(next), json!(same)),
+            "failure {same}"
+        );
+    }
+    // Every turn counted: one while it ran, six failures and six settled again.
+    let goal = c.call("goal.get", session).unwrap()["goal"].take();
+    assert_eq!(goal["turns"], 13);
+    assert_eq!(
+        goal["reason"],
+        "the check failed the same way 6 times in a row"
+    );
+}
+
 #[test]
 fn a_goal_never_drops_a_criterion_or_continues_the_same_turn_twice() {
     let rig = Rig::new();

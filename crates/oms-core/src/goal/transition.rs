@@ -12,13 +12,13 @@ use crate::{
     provider::{self, ModelInfo},
     runs::{Manager, PARK_LIMIT},
     scrub,
-    types::{Action, Failure, Instruction, Result, RunStatus},
+    types::{Action, Failure, Instruction, Result, RunRecord, RunStatus},
 };
 
 const MAX_TURNS: u32 = 50;
 /// Continuations in a row without a tool call that stop a goal.
 const IDLE: u32 = 3;
-/// Failed checks in a row, all ending the same way, that stop a goal.
+/// Failed checks in a row of unchanged work, all ending the same way, that stop a goal.
 pub(super) const SAME_FAILS: u32 = 6;
 const CHECKS: usize = 10;
 /// The least a usage limit pauses a goal, by how many limits in a row met it.
@@ -509,6 +509,9 @@ pub(super) fn apply(
             // One current observation for the entire set, including evidence from
             // earlier turns. A lost record or an old boolean is not proof.
             recheck(manager, &mut goal, seen.point.as_ref());
+            // Only a failed run of the check can show either. CI, and a client that
+            // names no run, are judged by the signature alone.
+            let (mut again, mut progress) = (false, false);
             let verification = match (&goal.check, found) {
                 (Some(check), Some(Ok(r))) if proves(&goal, session, check, &r) => {
                     validity(&goal.id, &r, seen.point.as_ref())
@@ -527,6 +530,16 @@ pub(super) fn apply(
                             .and_then(|o| o.goal_id.as_ref())
                             == Some(&goal.id)
                     {
+                        again = goal
+                            .checks
+                            .iter()
+                            .any(|c| c.verification == Verification::Failed && c.run == run);
+                        progress = goal
+                            .checks
+                            .last()
+                            .filter(|c| !again && c.verification == Verification::Failed)
+                            .and_then(|c| manager.get(c.run.as_deref()?).ok())
+                            .is_some_and(|last| new_work(&last, &r));
                         Verification::Failed
                     } else {
                         Verification::Unverified
@@ -565,7 +578,8 @@ pub(super) fn apply(
             ) {
                 said.push_str(&format!("; {verification:?}: {}", verification.reason()));
             }
-            if goal.check.is_some() || goal.ci {
+            // The same failed run settled again spends a turn, but is no new attempt.
+            if (goal.check.is_some() || goal.ci) && !again {
                 // Kept as a digest: it holds the end of a check's output.
                 // A live or unrelated run is not a repeated failure. Older
                 // clients can report command failures without a run id.
@@ -576,7 +590,7 @@ pub(super) fn apply(
                 } else {
                     String::new()
                 };
-                goal.same = if counts && signature == goal.signature {
+                goal.same = if counts && !progress && signature == goal.signature {
                     goal.same.saturating_add(1)
                 } else {
                     0
@@ -614,6 +628,23 @@ pub(super) fn apply(
         manager.cancel(&id)?;
     }
     Ok((goal, next))
+}
+
+/// Whether `run` began on a workspace that the failed run `last` neither began on nor
+/// left: what a check writes itself, kept or cleaned up, is no work. A snapshot that is
+/// missing, incomplete or of another machine proves nothing.
+fn new_work(last: &RunRecord, run: &RunRecord) -> bool {
+    let (Some(then), Some(now)) = (&last.workspace_observation, &run.workspace_observation) else {
+        return false;
+    };
+    let (Some(began), Some(left), Some(start)) = (&then.before, &then.after, &now.before) else {
+        return false;
+    };
+    then.machine == now.machine
+        && start.index.is_some()
+        && [began, left]
+            .iter()
+            .all(|p| p.index.is_some() && p.changed(start))
 }
 
 /// The fixed rules after a turn of an active goal.
