@@ -26,6 +26,70 @@ fn looking_around_never_calls_a_model() {
 }
 
 #[test]
+fn claude_labels_show_current_aliases_without_inventing_selectors() {
+    let rig = Rig::new();
+    rig.put(
+        "claude.models",
+        &json!({"type":"control_response","response":{"request_id":"0","response":{"models":[
+            {"value":"claude-opus-9-2"}, {"value":"opus","displayName":"Opus 9.10"},
+            {"value":"sonnet","displayName":"Sonnet 9.3"}, {"value":"claude-sonnet-9-2"},
+            {"value":"haiku","displayName":"Haiku 9.2"}, {"value":"claude-haiku-9-1-20260301"},
+            {"value":"fable","displayName":"Fable 9.2"}, {"value":"claude-fable-9-1"},
+            {"value":"claude-opus-9-2-mini"}, {"value":"claude-opus-9-2[1m]"},
+            {"value":"extra","displayName":"Other 9.9"}, {"value":"claude-extra-9-1"},
+            {"value":"test","displayName":"Test 9.5 beta"}
+        ]}}})
+        .to_string(),
+    );
+    let catalog = rig.json(&["models", "claude", "--all"]);
+    let models = catalog[0]["models"].as_array().unwrap();
+    assert_eq!(
+        models
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "opus",
+            "sonnet",
+            "haiku",
+            "fable",
+            "claude-opus-9-2-mini",
+            "claude-opus-9-2[1m]",
+            "extra",
+            "claude-extra-9-1",
+            "test"
+        ]
+    );
+    assert_eq!(models[0]["alias_version"], "9.10");
+    assert!(models[6]["alias_version"].is_null() && models[8]["alias_version"].is_null());
+    for args in [&["models", "claude"][..], &["models", "--all", "claude"]] {
+        let out = String::from_utf8(rig.cli(args).stdout).unwrap();
+        assert!(
+            out.contains("opus (9.10)") && out.contains("sonnet (9.3)"),
+            "{out}"
+        );
+    }
+    for (id, allowed) in [
+        ("opus", true),
+        ("claude-opus-9-10", true),
+        ("claude-opus-9-2", false),
+        ("claude-sonnet-9-2[1m]", false),
+    ] {
+        let result = rig.cli(&[
+            "run",
+            "--dry-run",
+            "--provider",
+            "claude",
+            "--model",
+            id,
+            "test",
+        ]);
+        assert_eq!(result.status.success(), allowed, "{id}: {result:?}");
+    }
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
 fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     let rig = Rig::new();
     rig.config(

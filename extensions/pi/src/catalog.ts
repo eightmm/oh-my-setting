@@ -87,7 +87,7 @@ function details({ p, m }: Route, usage?: UsageGroup[]): string {
 	const seen = recentHealth(m);
 	const state = billing === "local" ? [seen ? seen.up ? "online" : `offline: ${seen.why ?? "no answer"}` : "not checked"] : [];
 	const route = p.provider === "agy" ? [`AGY · ${agyVendor(m)} · quota: ${named(fmt.flat(m.quota_group || "unknown"))}`] : [];
-	return fmt.clean([warning(p) + fmt.provider(pool(p, m.quota_group ?? "")), ...route, `${m.id} · ${billing}`, ...state, `${effort}${context}`, ...history({ p, m }, usage), ...fmt.capabilities(p), ...p.notes].join("\n"));
+	return fmt.clean([warning(p) + fmt.provider(pool(p, m.quota_group ?? "")), ...route, `${m.id}${m.alias_version ? ` (${m.alias_version})` : ""} · ${billing}`, ...state, `${effort}${context}`, ...history({ p, m }, usage), ...fmt.capabilities(p), ...p.notes].join("\n"));
 }
 
 interface Group {
@@ -177,7 +177,9 @@ export class Catalog {
 			rows.push({ title, group: name, paint: (t) => `${open ? "▾" : "▸"} ${t.bold(title)}`, info });
 			if (!open) continue;
 			for (const [id, model] of entries) {
-				const title = fmt.flat(id);
+				const versions = new Set(model.routes.map(({ m }) => m.alias_version));
+				const version = versions.size === 1 && model.routes[0]?.m.alias_version;
+				const title = fmt.flat(id) + (version ? ` (${version})` : "");
 				const bills = new Set(model.routes.map(({ p, m }) => m.billing ?? p.billing));
 				const cost = bills.size > 1 ? " · mixed billing" : bills.has("metered") ? " · paid API" : bills.has("unknown") ? " · billing unknown" : "";
 				rows.push({ title, group: name, model: true, info: (usage) => model.routes.map((route) => details(route, usage)).join("\n\n"), paint: (t) =>

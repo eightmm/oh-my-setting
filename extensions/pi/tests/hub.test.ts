@@ -270,6 +270,28 @@ test("limits and models are fetched once, on demand", async () => {
 	h.hub.dispose();
 });
 
+test("a floating Claude selector shows the release reported by its login", async () => {
+	const model = { id: "sonnet", alias_version: "9.10", efforts: [], default_effort: null, quota_group: null, context_window: null };
+	const provider = { id: "claude", provider: "claude", program: "claude", auth: "ok", billing: "subscription", models: [model], notes: [], capabilities: {} };
+	const h = open([], { "providers.list": { providers: [provider] } });
+	await h.settle();
+	await h.press(TAB as string, TAB as string, TAB as string);
+	assert.match(h.text(), /sonnet \(9\.10\)/);
+	await h.press(DOWN as string, ENTER as string);
+	assert.match(h.text(), /sonnet \(9\.10\) · subscription/);
+	h.hub.dispose();
+
+	const second = { ...provider, id: "second", models: [{ ...model, alias_version: "9.8" }] };
+	const mixed = open([], { "providers.list": { providers: [provider, second] } });
+	await mixed.settle();
+	await mixed.press(TAB as string, TAB as string, TAB as string);
+	assert.match(mixed.text(), /sonnet/);
+	assert.doesNotMatch(mixed.text(), /sonnet \(9\./);
+	await mixed.press(DOWN as string, ENTER as string);
+	assert.match(mixed.text(), /sonnet \(9\.10\)[^]*sonnet \(9\.8\)/);
+	mixed.hub.dispose();
+});
+
 test("panel refresh replaces a failed reading; duplicate shelves never re-pin older models", async () => {
 	const provider = { id: "codex", provider: "codex", program: "codex", auth: "ok", billing: "subscription", models: [{ id: "new" }, { id: "older-id" }], notes: [] };
 	const snapshot = { providers: [provider, { ...provider, id: "second" }], models: [{ id: "codex", lines: ["  new"], all: ["  new", "  older-id"], hidden: 1 }] };

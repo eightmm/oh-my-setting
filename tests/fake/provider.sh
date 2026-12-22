@@ -35,7 +35,7 @@ case "$me $*" in
     answer claude.auth '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"max"}'
     exit ;;
 "claude --input-format stream-json "*)
-    echo '{"type":"control_response","response":{"request_id":"0","response":{"models":[{"value":"default"},{"value":"opus","supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"sonnet","supportedEffortLevels":["low","medium","high"]},{"value":"haiku","supportedEffortLevels":["low","medium","high"]}]}}}'
+    answer claude.models '{"type":"control_response","response":{"request_id":"0","response":{"models":[{"value":"default"},{"value":"opus","supportedEffortLevels":["low","medium","high","xhigh","max"]},{"value":"sonnet","supportedEffortLevels":["low","medium","high"]},{"value":"haiku","supportedEffortLevels":["low","medium","high"]}]}}}'
     [ ! -f "$HOME/claude.unread" ] || exit 1
     answer claude.usage '{"type":"control_response","response":{"request_id":"1","response":{"rate_limits":{"extra_usage":{"is_enabled":false,"credits_can_pay":"no"},"limits":[{"kind":"weekly_all","percent":20,"resets_at":"2099-01-01T00:00:00Z"}]}}}}'
     cat >/dev/null

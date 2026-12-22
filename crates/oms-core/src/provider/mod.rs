@@ -123,6 +123,9 @@ pub struct ModelInfo {
     #[serde(skip)]
     pub(crate) observed: Observed,
     pub id: String,
+    /// Version advertised for a floating selector, not proof of what a run served.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_version: Option<String>,
     /// Empty when the provider does not say.
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
@@ -195,6 +198,7 @@ impl ModelInfo {
             observed: Observed::default(),
             vendor: vendor(&id).map(Into::into),
             id,
+            alias_version: None,
             efforts: Vec::new(),
             default_effort: None,
             quota_group: None,

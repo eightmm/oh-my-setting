@@ -442,6 +442,7 @@ export interface Provider {
 	models: {
 		id: string;
 		efforts: string[];
+		alias_version?: string;
 		default_effort: string | null;
 		quota_group: string | null;
 		context_window: number | null;
