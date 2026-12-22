@@ -849,6 +849,55 @@ acknowledged. Each of 24 deliberate worker timeouts re-used its live run ID
 on duplicate submission. These tests did not simulate a machine reboot,
 measure inference or cover later changes to scheduled dispatch and goal checks.
 
+## Outcome checks and a restricted local comparison (2026-12-22)
+
+From `extensions/pi`, `node --test tests/blind-cases.test.ts` checks the graders,
+not a model. `blind-cases.ts` supplies 60 tasks: 10 each of simple, exploration
+and implementation, and five each of parallel, serial, recovery, log, comparison
+and policy. Twenty adapt earlier inputs, so these are not 60 fresh holdouts.
+`blind-oracles.ts` is for the evaluator only. The 257 controls include correct
+outcomes, doing nothing, unrelated changes and plausible mistakes.
+
+For a live trial, commit just `files` in a disposable project, apply `edits`
+without committing, and give Pi just `prompt`. Keep the grader, task labels,
+reference changes and earlier answers out of reach. Grade the resulting file
+map and last answer separately. **Some checks execute code.** The checked-in
+test runs only trusted controls. Evaluate model outputs in an isolated process
+with no network, credentials or user files and bounded time and storage.
+A clean exit alone is not a pass. Count blocked actions and unfinished work;
+do not retry a cell just because the answer was wrong.
+
+One observation each on t06–10, t17–20, t25, t27, t36, t43, t49 and t50,
+alternating which arm ran first, compared Pi 1.10.0 alone with Pi and OMS
+`25ad35446d14` **before** the changes in this round. Both used local Qwen4,
+fresh homes, thinking off, a 768-token output cap per request, 10 turns,
+32 tools and 110 seconds per cell. Pi could list the project, read and change
+existing files and search for tools. Shell was hidden. OMS tools were visible
+but their execution was blocked and counted as a failure. These restrictions
+make this a selection and cost check, not a test of completed delegation.
+
+| Across 15 tasks | Pi | Pi with baseline OMS |
+| --- | ---: | ---: |
+| Passed | 11 | 11 |
+| Main requests | 66 | 61 |
+| Reported input tokens | 123,001 | 167,644 |
+| Reported output tokens | 9,388 | 8,182 |
+| Median seconds, including early aborts | 2.418 | 2.068 |
+
+Nine tasks passed both ways. Both failed t18 and t19 despite normal exits.
+Pi also failed t49 and had a read blocked on t25. OMS selected
+`delegate` on t27 and `oms_status` on t43; neither executed. No worker ran.
+Both passed all five simple tasks, with 39,660 vs 52,566 input tokens (+32.5%).
+Neither the smaller number of requests nor the shorter median proves a speedup.
+
+Separately, three alternating pairs of first-request fixtures with the same
+baseline core and the Qwen4 CPU tokenizer measured the added context of the
+baseline and `24d1dba53338` Pi extensions. Medians were 1,102 and 1,101 tokens,
+also after a read. The difference is within the four-token control range.
+Deferring `oms_agents` reduced the first-request median to 644 but raised total
+input for a scripted worker call from 5,308 to 9,052 tokens and added a request.
+It was not adopted. These template counts are not live inference measurements.
+
 ## Not measured
 
 Gemini models (their allowance was spent) and Google AI Ultra in Pi (no login),
