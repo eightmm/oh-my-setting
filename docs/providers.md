@@ -521,7 +521,7 @@ travel with the run through fallbacks and group parts. Unknown fields are refuse
 | `task_kind` | `--task-kind` | a category to match history: starts with a letter, at most 32 ASCII letters, digits, `_`, `-`. It is recorded, so put no task text or private data in it |
 | `tools` | `--tools` | only models with a recorded successful run that used tools in the last 28 days |
 | `input_tokens`, `output_tokens` | `--input-tokens`, `--output-tokens` | your size estimates. The context window must be known; input (or the byte estimate, if larger) may take at most half of it, and input plus output must fit. When the diff size is known, route reasons show both remaining context before overhead and how much more input would pass these checks. A zero output reservation is not a prediction of reply length. |
-| `route_id` | `--route-id` | require the previewed account, model, billing, local configuration and effort. Needs the explicit provider and model; if anything changed, preview again |
+| `route_id` | `--route-id` | require the previewed account, model (including the reported alias version), billing, local configuration and effort. Needs the explicit provider and model. Preview again after an upgrade or a route change |
 
 | Preference | Effect |
 |---|---|

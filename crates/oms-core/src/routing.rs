@@ -134,6 +134,7 @@ impl Choice {
                 &s.id,
                 s.account.as_deref().unwrap_or_default(),
                 &m.id,
+                m.alias_version.as_deref().unwrap_or_default(),
                 &format!("{:?}", m.billing.unwrap_or(s.billing)),
                 self.local_config(s.version.as_deref())
                     .as_deref()
@@ -183,7 +184,8 @@ impl Choice {
             "endpoint or location"
         } else if self.backend != fresh.backend {
             "execution backend"
-        } else if self.model.quota_group != fresh.model.quota_group
+        } else if self.model.alias_version != fresh.model.alias_version
+            || self.model.quota_group != fresh.model.quota_group
             || self.effort != fresh.effort
             || self.local_config(before.version.as_deref())
                 != fresh.local_config(after.version.as_deref())
@@ -2501,6 +2503,24 @@ mod tests {
         let mut fresh = before.clone();
         fresh.models.reverse();
         check(&fresh).unwrap();
+        let mut relabelled = before.clone();
+        let mut previous = choice.identity(&before);
+        for version in ["9.2", "9.3"] {
+            for model in &mut relabelled.models {
+                model.alias_version = Some(version.into());
+            }
+            let next = go(&w, std::slice::from_ref(&relabelled))
+                .unwrap()
+                .choices
+                .remove(0);
+            let id = next.identity(&relabelled);
+            assert_ne!(previous, id);
+            previous = id;
+            assert_eq!(
+                check(&relabelled).unwrap_err().kind,
+                FailureKind::InvalidRequest
+            );
+        }
         fresh.models.retain(|m| m.id != choice.model.id);
         assert_eq!(
             check(&fresh).unwrap_err().kind,
