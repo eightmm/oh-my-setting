@@ -33,6 +33,7 @@ elif act == "untracked": pathlib.Path("u.txt").write_text("untracked\\n")
 elif act == "ignored": pathlib.Path("x.ign").write_text("ignored\\n")
 elif act == "commit": subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "next"], check=True)
 elif act == "missing": (tmp / "t.txt").unlink(); tmp.rmdir()
+elif act == "sibling": (cwd.parent / "stray").write_text("result")
 elif act == "fail": sys.exit(17)
 """
 
@@ -104,6 +105,7 @@ class ScratchTest(unittest.TestCase):
             ("untracked", 0, lambda wt: self.assertEqual((wt / "u.txt").read_text(), "untracked\n")),
             ("ignored", 0, lambda wt: self.assertEqual((wt / "x.ign").read_text(), "ignored\n")),
             ("commit", 0, lambda wt: self.assertNotEqual(self.git("rev-parse", "HEAD", cwd=wt).stdout.strip(), self.head)),
+            ("sibling", 0, lambda wt: self.assertEqual((wt.parent / "stray").read_text(), "result")),
             ("fail", 17, lambda wt: self.assertEqual((wt / "a.txt").read_text(), "init\n")),
         ]
         for action, rc, check in checks:

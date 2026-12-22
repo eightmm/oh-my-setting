@@ -61,6 +61,7 @@ def run(command):
     except FileNotFoundError:
         intact = False
     if (not intact
+            or any(p not in owned for p in root.iterdir())
             or git(tree, "rev-parse", "--abbrev-ref", "HEAD") != b"HEAD"
             or git(tree, "rev-parse", "HEAD").decode("ascii") != head
             or git(tree, "reflog", "show", "-1", "--format=%H %gs", "HEAD") != history
