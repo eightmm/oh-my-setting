@@ -87,7 +87,23 @@ scripts/install.sh --with subagents >/dev/null
 [ "$(installs)" = "$n" ]
 grep -qxF npm:pi-subagents@0.91.0 "$profile/packages"
 refute grep -q pi-subagents "$owned"
-echo 'throw new Error("broken again")' >"$profile/npm/node_modules/pi-subagents/index.ts"
+# Pi finished an upgrade but the final ownership record was not written.
+record=$profile/packages
+printf '%s\n' npm:pi-subagents@0.90.0 npm:pi-subagents@0.91.0 >"$record"
+scripts/install.sh --with subagents >/dev/null
+[ "$(<"$record")" = npm:pi-subagents@0.91.0 ]
+[ "$(installs)" = "$n" ]
+mv "$record" "$home/pin"
+ln -s "$home/pin" "$record"
+refute scripts/install.sh --with subagents >/dev/null 2>&1
+[ -L "$record" ] && [ "$(<"$home/pin")" = npm:pi-subagents@0.91.0 ] || exit 1
+rm "$record"
+cp "$home/pin" "$record"
+echo npm:mine@1.0.0 >>"$record"
+refute scripts/install.sh --with subagents >/dev/null 2>&1
+grep -qxF npm:mine@1.0.0 "$record"
+mv "$home/pin" "$record"
+echo 'throw new Error("broken again")' >"$profile/npm/node_modules/pi-subagents/bundle/index.js"
 refute scripts/install.sh --with subagents >/dev/null
 scripts/install.sh --without subagents >/dev/null
 refute test -e "$profile/npm/node_modules/pi-subagents"

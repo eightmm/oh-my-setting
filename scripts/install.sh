@@ -107,17 +107,21 @@ for (const p of json.packages ?? []) {
 broken() { pi --help --offline 2>&1 >/dev/null </dev/null | grep 'Failed to load extension' || true; }
 quiet() { NPM_CONFIG_IGNORE_SCRIPTS=true pi "$@" >/dev/null 2>&1 </dev/null || true; }
 record() { # the sources of npm:NAME that are ours, none to forget it: record npm:NAME [LINES]
-    local keep
+    local keep new
     mkdir -p "$state"
     keep=$(grep -vF -- "$1@" "$owned" 2>/dev/null || true)
-    { [ -z "$keep" ] || echo "$keep"; [ -z "${2-}" ] || echo "$2"; } >"$owned.new"
-    if [ -s "$owned.new" ]; then mv "$owned.new" "$owned"; else rm -f "$owned.new" "$owned"; fi
+    new=$(mktemp "$owned.XXXXXXXX")
+    { [ -z "$keep" ] || echo "$keep"; [ -z "${2-}" ] || echo "$2"; } >"$new"
+    if [ -s "$new" ]; then mv "$new" "$owned"; else rm -f "$new" "$owned"; fi
 }
 # Whether the files of a source's package are there, in its version.
 versioned() { # npm:NAME@VERSION
     local name=${1%@*}
-    node -e 'const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-        process.exit(p.name === process.argv[2] && p.version === process.argv[3] ? 0 : 1)' \
+    node -e 'const fs = require("fs"), file = process.argv[1];
+        const p = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (p.name !== process.argv[2] || p.version !== process.argv[3]) process.exit(1);
+        if (p.name === "pi-subagents" && (p.pi?.extensions?.[0] !== "./bundle/index.js" ||
+            !fs.lstatSync(require("path").resolve(file, "../bundle/index.js")).isFile())) process.exit(1)' \
         "$agent/npm/node_modules/${name#npm:}/package.json" "${name#npm:}" "${1##*@}" 2>/dev/null
 }
 # Settings say what exists; $owned says what is ours.
@@ -133,6 +137,8 @@ package() { # with|without SOURCE LABEL
             echo "$label: damaged installation ($src); remove with --without $label before reinstalling"
             failed=1; return
         fi
+        # Pi may have completed an upgrade before we replaced its two-line record.
+        if [ "$label" = subagents ] && [ "$mine" != "$src" ]; then record "$name" "$src"; fi
         echo "$label: already installed ($src)"; return
     fi
     if [ -e "$agent/settings.json" ] && [ ! -w "$agent/settings.json" ]; then
@@ -187,7 +193,15 @@ child_package() {
         echo oms >"$agent/.oms-profile"
     fi
     if [ -L "$agent" ] || [ ! -f "$agent/.oms-profile" ] || [ -L "$agent/.oms-profile" ] ||
-        ! grep -qxF oms "$agent/.oms-profile"; then conflict "$agent"; fi
+        ! cmp -s "$agent/.oms-profile" <(echo oms); then conflict "$agent"; fi
+    local file
+    for file in "$owned" "$agent/settings.json" "$agent/npm" "$agent/npm/node_modules" "$agent/npm/node_modules/pi-subagents"; do
+        if [ -L "$file" ]; then conflict "$file"; fi
+    done
+    # An interrupted upgrade can leave the prior and new pins, never other packages.
+    if exists "$owned" && { [ ! -f "$owned" ] || [ "$(wc -c <"$owned")" -ge 256 ] || ! awk '
+        NR > 2 || !/^npm:pi-subagents@[0-9]+\.[0-9]+\.[0-9]+$/ {exit 1}
+        END {if (!NR) exit 1}' "$owned"; }; then conflict "$owned"; fi
     local here=$PWD
     cd "$agent"
     package "$1" "$(pin subagents)" subagents

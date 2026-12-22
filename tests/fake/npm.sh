@@ -21,11 +21,13 @@ install)
     name=${spec%@*} version=${spec##*@}
     dir=$prefix/node_modules/$name
     mkdir -p "$dir"
-    printf '{"name":"%s","version":"%s","pi":{"extensions":["./index.ts"]}}\n' "$name" "$version" >"$dir/package.json"
+    entry=index.ts
+    if [ "$name" = pi-subagents ]; then mkdir -p "$dir/bundle"; entry=bundle/index.js; fi
+    printf '{"name":"%s","version":"%s","pi":{"extensions":["./%s"]}}\n' "$name" "$version" "$entry" >"$dir/package.json"
     if grep -qxF -e "$name" -e "$spec" "$HOME/npm.broken" 2>/dev/null; then
-        echo 'throw new Error("boom");' >"$dir/index.ts"
+        echo 'throw new Error("boom");' >"$dir/$entry"
     else
-        echo 'export default function () {}' >"$dir/index.ts"
+        echo 'export default function () {}' >"$dir/$entry"
     fi
     fault=
     if grep -qxF "$spec" "$HOME/npm.wrong" 2>/dev/null; then
