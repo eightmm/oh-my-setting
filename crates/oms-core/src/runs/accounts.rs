@@ -533,7 +533,13 @@ impl Manager {
                 }
                 let mut want = Self::want(&req, Some(&s.id), author.as_ref(), local, size);
                 want.model = Some(&m.id);
-                let choice = routing::candidate(&want, s, &self.cfg, &project, false);
+                let choice =
+                    routing::candidate(&want, s, &self.cfg, &project, false).and_then(|choice| {
+                        if req.requirements.backend.is_some() {
+                            crate::provider::pi::child::check(&self.paths, &choice.model)?;
+                        }
+                        Ok(choice)
+                    });
                 let selected = plan.as_ref().ok().and_then(|p| {
                     p.choices
                         .iter()
@@ -552,6 +558,11 @@ impl Manager {
                     "read":s.capabilities.get(Capability::ReadOnly),
                     "write":s.capabilities.get(Capability::Write), "rank":selected.map(|i|i+1)
                 });
+                if let Some(backend) = req.requirements.backend {
+                    row["backend"] = json!(backend);
+                    row["write"] = json!("unsupported");
+                    row["observed"] = json!(null);
+                }
                 if let Some(url) = m.endpoint.as_deref() {
                     row["server_workers"] = json!(self.cfg.local.workers);
                     let server = crate::provider::pi::server(url);
@@ -567,7 +578,8 @@ impl Manager {
                             "unavailable"
                         } else if sample.is_some_and(|e| e.adopted.of > 0) {
                             "quality-observed"
-                        } else if m.last_verified_at.is_some() {
+                        } else if req.requirements.backend.is_none() && m.last_verified_at.is_some()
+                        {
                             "task-tested"
                         } else if m.health.as_ref().is_some_and(|h| h.up) {
                             "reachable"
@@ -812,6 +824,20 @@ impl Manager {
             self.cfg.routing.preference,
         )?;
         let only = self.local_only(req);
+        if req.requirements.backend.is_some()
+            && (!only
+                || req.action != Action::Ask
+                || req.mode() != Mode::ReadOnly
+                || req.model.is_none()
+                || req.requirements.tools
+                || req.continue_run.is_some()
+                || req.profile.is_some()
+                || req.effort.is_some())
+        {
+            return Err(Failure::invalid(
+                "pi-subagents requires a named local-only Pi model and a fresh self-contained ask; no tools, profile, effort or resume",
+            ));
+        }
         if only && (req.paid.is_some() || req.standing.is_some()) {
             return Err(Failure::invalid("local-only conflicts with paid consent"));
         }
@@ -919,6 +945,14 @@ impl Manager {
             &shaky,
             Some(recent),
         )?;
+        if req.requirements.backend.is_some() {
+            let [choice] = plan.choices.as_slice() else {
+                return Err(Failure::invalid(
+                    "pi-subagents requires one unambiguous route",
+                ));
+            };
+            crate::provider::pi::child::check(&self.paths, &choice.model)?;
+        }
         if req.provider.is_none()
             && req
                 .requirements

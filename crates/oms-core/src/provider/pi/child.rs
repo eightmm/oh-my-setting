@@ -1,0 +1,313 @@
+//! A private Pi profile for one run of a `pi-subagents` host that has no tools and
+//! reaches only a model server on this computer.
+use super::*;
+use std::fs;
+use std::io::Read;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+pub(crate) const VERSION: &str = "0.91.0";
+const ENTRY: &str = "./bundle/index.js";
+/// Pi reads one of these after the last `:` of `--model` as an effort.
+const EFFORTS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// What a run takes from the model and the installation, all of it verified.
+struct Host<'a> {
+    provider: &'a str,
+    name: &'a str,
+    url: String,
+    context: u64,
+    npm: PathBuf,
+    entry: PathBuf,
+    child: PathBuf,
+}
+
+/// Whether this model and installation can host a private child. Writes nothing.
+pub(crate) fn check(paths: &Paths, model: &ModelInfo) -> crate::types::Result<()> {
+    host(paths, model).map(drop)
+}
+
+/// Creates `dir`, which must not exist, in an existing private folder, writes the
+/// profile there and says how to start the host. The caller starts it in `dir` with
+/// a scrubbed environment and removes `dir`, after a failure too.
+///
+/// Send a single JSON object with no RPC `type`: a missing extension must not
+/// turn a line of the prompt into a Pi command.
+pub(crate) fn prepare(
+    paths: &Paths,
+    dir: &Path,
+    model: &ModelInfo,
+    prompt: &str,
+) -> crate::types::Result<crate::provider::Command> {
+    let host = host(paths, model)?;
+    let home = text_path(dir)?;
+    let npm = text_path(&host.npm)?;
+    let private = dir.parent().is_some_and(|parent| {
+        fs::symlink_metadata(parent)
+            .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o077 == 0)
+    });
+    if !private {
+        return Err(refused("the run folder is not an existing private folder"));
+    }
+    // Not recursive: a folder, file or link already at `dir` is an error.
+    fs::DirBuilder::new().mode(0o700).create(dir)?;
+
+    let settings = serde_json::json!({
+        "subagents": {
+            "modelScope": { "strict": true, "enforce": true, "allow": [model.id] },
+        },
+        "retry": { "enabled": false },
+    });
+    let models = serde_json::json!({
+        "providers": {
+            host.provider: {
+                "baseUrl": host.url,
+                "api": "openai-completions",
+                // Pi wants a key; a local server gets this word and no credential.
+                "apiKey": "local",
+                "models": [{
+                    "id": host.name,
+                    "contextWindow": host.context,
+                    "maxTokens": model.local_chat_max,
+                    "reasoning": model.efforts.iter().any(|e| e != "off"),
+                }],
+            },
+        },
+    });
+    for (name, value) in [("settings.json", settings), ("models.json", models)] {
+        if let Err(error) =
+            crate::store::write_atomic(&dir.join(name), value.to_string().as_bytes())
+        {
+            // Only after exclusive creation. Never remove a pre-existing profile.
+            let _ = fs::remove_dir_all(dir);
+            return Err(error);
+        }
+    }
+
+    let mut args: Vec<OsString> = [
+        "--mode",
+        "rpc",
+        "--offline",
+        "--no-session",
+        "--no-extensions",
+        "--no-tools",
+        "--no-context-files",
+        "--no-skills",
+        "--no-mcp",
+        "--no-prompt-templates",
+        "--no-approve",
+        "--model",
+        &model.id,
+    ]
+    .map(OsString::from)
+    .into();
+    for file in [host.entry, host.child] {
+        args.extend(["-e".into(), file.into_os_string()]);
+    }
+    let env = [
+        ("HOME", home),
+        ("PI_CODING_AGENT_DIR", home),
+        ("OMS_CHILD_NPM", npm),
+        ("PI_OFFLINE", "1"),
+        ("PI_SKIP_VERSION_CHECK", "1"),
+    ];
+    Ok(crate::provider::Command {
+        args,
+        stdin: serde_json::json!({"task":prompt, "model": model.id})
+            .to_string()
+            .into_bytes(),
+        env: env.map(|(k, v)| (k.to_string(), v.to_string())).into(),
+    })
+}
+
+fn host<'a>(paths: &Paths, model: &'a ModelInfo) -> crate::types::Result<Host<'a>> {
+    if !model.on_this_host() {
+        return Err(refused("the model does not run on this computer"));
+    }
+    let url = model
+        .endpoint
+        .as_deref()
+        .and_then(local_url)
+        .ok_or_else(|| refused("the endpoint is not a plain http loopback address"))?;
+    let (provider, name) = split(&model.id)
+        .ok_or_else(|| refused("the model is not one exact provider/model name"))?;
+    let context = model
+        .context_window
+        .filter(|&n| n > 0)
+        .ok_or_else(|| refused("the model's context window is unknown"))?;
+
+    if model.local_chat_max.is_none_or(|n| n == 0 || n > context) {
+        return Err(refused(
+            "requires a local openai-completions model with a known output limit",
+        ));
+    }
+    let root = paths.data.join("subagents");
+    let line = |file: &str| {
+        let mut s = String::new();
+        fs::File::open(root.join(file))
+            .ok()?
+            .take(256)
+            .read_to_string(&mut s)
+            .ok()?;
+        (s.len() < 256).then(|| s.trim_end().to_owned())
+    };
+    if line(".oms-profile").as_deref() != Some("oms") {
+        return Err(refused("the subagents folder is not an OMS profile"));
+    }
+    // The whole file, so a second package is a mismatch.
+    if line("packages") != Some(format!("npm:pi-subagents@{VERSION}")) {
+        return Err(refused("the subagents packages are not the pinned one"));
+    }
+    let npm = root.join("npm");
+    let package = npm.join("node_modules/pi-subagents");
+    let manifest: Value = fs::File::open(package.join("package.json"))
+        .ok()
+        .and_then(|file| serde_json::from_reader(file.take(65536)).ok())
+        .unwrap_or_default();
+    if manifest["name"] != "pi-subagents"
+        || manifest["version"] != VERSION
+        || manifest["pi"]["extensions"][0] != ENTRY
+    {
+        return Err(refused("the installed pi-subagents is not the pinned one"));
+    }
+    let entry = package.join("bundle/index.js");
+    let child = paths.data.join("pi/src/child.ts");
+    if !paths.data.is_absolute() || !entry.is_file() || !child.is_file() {
+        return Err(refused("an extension of the child host is not installed"));
+    }
+    Ok(Host {
+        provider,
+        name,
+        url,
+        context,
+        npm,
+        entry,
+        child,
+    })
+}
+
+/// The address to write, for `http` to this computer with nothing that could carry a
+/// key or be read two ways: no sign-in, query, fragment or escape.
+fn local_url(url: &str) -> Option<String> {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "._~-/:[]".contains(c);
+    if !url.starts_with("http://") || !url.chars().all(safe) {
+        return None;
+    }
+    let at = address(url)?;
+    let plain = !at.path.contains(['[', ']']) && !at.path.split('/').any(|s| s == "..");
+    (at.loopback() && at.host != "localhost" && at.port != 0 && plain).then(|| at.shown())
+}
+
+/// `provider/model`, where the model's own name may hold further `/`. Nothing Pi
+/// could match as a pattern or read as an option or an effort.
+fn split(id: &str) -> Option<(&str, &str)> {
+    let (provider, name) = id.split_once('/')?;
+    let part = |s: &str| {
+        s.starts_with(|c: char| c.is_ascii_alphanumeric())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-:".contains(c))
+    };
+    let effort = name
+        .rsplit_once(':')
+        .is_some_and(|(_, last)| EFFORTS.iter().any(|e| e.eq_ignore_ascii_case(last)));
+    (part(provider) && !provider.contains(':') && name.split('/').all(part) && !effort)
+        .then_some((provider, name))
+}
+
+fn text_path(path: &Path) -> crate::types::Result<&str> {
+    path.to_str()
+        .filter(|_| path.is_absolute())
+        .ok_or_else(|| refused("a path is not absolute text"))
+}
+
+/// Only the correlated terminal response counts, never Pi's mirrored usage entry.
+pub(crate) fn events(row: &Value, owner: &str, model: &str) -> Vec<Event> {
+    let entry = &row["entry"];
+    if text(row, "type") != "entry_appended"
+        || text(entry, "type") != "custom"
+        || text(entry, "customType") != "oms_child"
+    {
+        return vec![];
+    }
+    let row = &entry["data"];
+    let reply = &row["reply"];
+    let error = text(row, "error");
+    if !error.is_empty() {
+        // The package reports free-form errors, not a reliable retry category.
+        // A child may already have run; never trigger fallback from this text.
+        return vec![Event::Error(Failure::new(
+            FailureKind::Unknown,
+            format!("pi-subagents: {}", crate::scrub::redact(error)),
+        ))];
+    }
+    let id = text(reply, "runId");
+    let served = text(reply, "model").strip_suffix(":off");
+    if text(reply, "ownerRunId") != owner
+        || text(reply, "nodeId") != "leaf"
+        || text(reply, "status") != "completed"
+        || served != Some(model)
+        || text(reply, "agent") != "delegate"
+        || text(&reply["result"], "kind") != "text"
+        || id.is_empty()
+        || id.len() > 128
+        || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || reply["usage"]["toolCalls"] != 0
+        || reply["exitCode"] != 0
+    {
+        return vec![Event::Error(Failure::new(
+            FailureKind::MalformedOutput,
+            "unexpected child receipt",
+        ))];
+    }
+    let mut events = vec![
+        Event::Session(id.into()),
+        Event::Served(served.unwrap_or_default().into()),
+    ];
+    if let Some(usage) = reply.get("usage") {
+        events.push(Event::Usage(tokens(usage)));
+    }
+    events.push(Event::Text(text(&reply["result"], "text").into()));
+    events.push(Event::Done(None));
+    events
+}
+
+#[test]
+fn only_the_matching_custom_entry_supplies_usage_and_result() {
+    use serde_json::json;
+    let parse = |row: &Value| events(row, "owner", "local/demo");
+    let mut row = json!({"type":"entry_appended","entry":{"type":"custom","customType":"oms_child","data":{"reply":{
+        "ownerRunId":"owner","nodeId":"leaf","runId":"abc-123","status":"completed","model":"local/demo:off",
+        "agent":"delegate","exitCode":0,"result":{"kind":"text","text":"ok"},
+        "usage":{"input":58,"cacheRead":54,"cacheWrite":2,"output":10,"toolCalls":0}
+    }}}});
+    assert!(
+        matches!(parse(&row).as_slice(), [Event::Session(id), Event::Served(model), Event::Usage(u), Event::Text(answer), Event::Done(None)] if id=="abc-123" && model=="local/demo" && answer=="ok" && (u.input_tokens,u.cached_tokens,u.output_tokens)==(114,54,10))
+    );
+    for field in [
+        "ownerRunId",
+        "nodeId",
+        "runId",
+        "model",
+        "status",
+        "agent",
+        "exitCode",
+        "usage",
+        "result",
+    ] {
+        let mut bad = row.clone();
+        bad["entry"]["data"]["reply"][field] = Value::Null;
+        assert!(
+            matches!(parse(&bad).as_slice(), [Event::Error(_)]),
+            "{field}"
+        );
+    }
+    row["entry"]["data"] = json!({"error":"rate limit after launch"});
+    assert!(
+        matches!(parse(&row).as_slice(), [Event::Error(e)] if !e.kind.allows_fallback() && e.message.contains("rate limit after launch"))
+    );
+    row["entry"]["type"] = json!("usage");
+    assert!(parse(&row).is_empty());
+}
+
+fn refused(why: &str) -> crate::types::Failure {
+    crate::types::Failure::invalid(format!("no private child host: {why}"))
+}

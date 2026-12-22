@@ -513,6 +513,7 @@ travel with the run through fallbacks and group parts. Unknown fields are refuse
 | JSON field | `oms run` flag | Meaning |
 |---|---|---|
 | `preference` | `--preference` | one of the values below; unset uses `[routing] preference` |
+| `backend` | `--backend` | `pi-subagents` explicitly requests the optional isolated Pi child described below; omit for the native CLI |
 | `task_kind` | `--task-kind` | a category to match history: starts with a letter, at most 32 ASCII letters, digits, `_`, `-`. It is recorded, so put no task text or private data in it |
 | `tools` | `--tools` | only models with a recorded successful run that used tools in the last 28 days |
 | `input_tokens`, `output_tokens` | `--input-tokens`, `--output-tokens` | your size estimates. The context window must be known; input (or the byte estimate, if larger) may take at most half of it, and input plus output must fit |
@@ -545,6 +546,27 @@ A named one must be a loopback model of a Pi login without a key or `metered`. I
 cannot be combined with paid consent, never waits for a plan's reset, and is refused
 when a Pi login lists the same model ID twice. It restricts the endpoint OMS calls;
 it cannot tell whether a server or tunnel there forwards requests elsewhere.
+
+**Optional isolated Pi child.** `scripts/install.sh --with subagents` installs
+`pi-subagents@0.91.0` in an OMS profile, not in your main Pi session. Use
+`--without subagents` to remove that copy. A personal Pi installation of the
+package is separate and its tools do not go through OMS.
+
+```sh
+oms run --backend pi-subagents --preference local-only --provider pi \
+  --model "$LOCAL_PI_MODEL" --action ask 'What is 54 times 67?'
+```
+
+Set `LOCAL_PI_MODEL` to an exact `provider/model` from the Pi catalog. This
+requires an unauthenticated `openai-completions` server on a numeric HTTP
+loopback address with known context and output limits. Try `--dry-run` first;
+a preview checks eligibility, not that the child will launch. A fresh Pi host
+uses only this model, thinking off and a tool-free built-in delegate. Supply all
+necessary information in the task. No file tools, writes, profile, effort,
+resume, live steering, nested delegation or supervisor calls. This is not an OS
+sandbox. An explicit backend request does not fall back to a native worker.
+The child ID in `provider_session` identifies the package run, not a resumable
+login session. OMS counts the terminal usage once, not Pi's mirrored entry.
 
 **History.** With a `task_kind`, `quality-first` or `latency-first`, automatic
 choices are compared independently using the same minimum of 8 adoption

@@ -106,6 +106,23 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     );
     let mut c = rig.serve();
     let mut req = json!({"action":"ask","task":"private","cwd":rig.repo,"requirements":{"preference":"local-only"}});
+    let child = json!({"action":"ask","task":"private","cwd":rig.repo,"provider":"pi","model":"loop/m",
+        "requirements":{"backend":"pi-subagents","preference":"local-only"}});
+    for change in [
+        json!({"profile":"fast"}),
+        json!({"action":"delegate"}),
+        json!({"effort":"high"}),
+        json!({"requirements":{"backend":"pi-subagents"}}),
+        json!({"requirements":{"backend":"pi-subagents","preference":"local-only","tools":true}}),
+    ] {
+        let mut invalid = child.clone();
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(change.as_object().unwrap().clone());
+        let err = c.call("agent.run", invalid).unwrap_err();
+        assert!(err.to_string().contains("pi-subagents"), "{err}");
+    }
     let mut switched = req.clone();
     switched["accounts"] = json!(["pi-work"]);
     let err = c.call("agent.run", switched).unwrap_err();
@@ -1348,7 +1365,7 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             let url = format!("http://{}/v1", listener.local_addr().unwrap());
             (
                 listener,
-                json!({"provider": name, "id":"fixture", "baseUrl":url, "contextWindow":32768}),
+                json!({"provider": name, "id":"fixture", "baseUrl":url, "contextWindow":32768, "api":"openai-completions", "maxTokens":1024}),
             )
         });
         // Cold entries must not exhaust the preview's eight-endpoint budget
@@ -1409,12 +1426,41 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             "choose",
             json!({"requirements":{"preference":"local-only"},"timeout_secs":5}),
         );
-        drop(quit);
         assert_eq!(run["status"], "succeeded", "{run}");
         assert_eq!(run["model"], "second/fixture", "{run}");
         assert_eq!(run["attempts"][0]["model"], "first/fixture", "{run}");
         assert_eq!(rig.model_calls().len(), 3);
         assert!(rig.model_calls().iter().all(|c| c.starts_with("pi ")));
+
+        // No fallback to the otherwise working native Pi for an explicit backend.
+        let leaf = json!({"provider":"pi","model":"second/fixture", "requirements":{"preference":"local-only","backend":"pi-subagents"}});
+        assert!(core.try_run("child-prompt", leaf.clone()).is_err());
+        assert_eq!(rig.model_calls().len(), 3);
+        rig.put(".local/share/oms/pi/src/child.ts", "");
+        for (path, data) in [
+            (".oms-profile", "oms"),
+            ("packages", "npm:pi-subagents@0.91.0"),
+            (
+                "npm/node_modules/pi-subagents/package.json",
+                r#"{"name":"pi-subagents","version":"0.91.0","pi":{"extensions":["./bundle/index.js"]}}"#,
+            ),
+            ("npm/node_modules/pi-subagents/bundle/index.js", ""),
+        ] {
+            rig.put(&format!(".local/share/oms/subagents/{path}"), data);
+        }
+        let child = core.finish("child-prompt", leaf.clone());
+        assert_eq!(child["status"], "succeeded", "{child}");
+        assert_eq!(child["backend"], "pi-subagents");
+        assert_eq!(child["provider_session"], "fixture-child");
+        assert_eq!(child["usage"]["input_tokens"], 11);
+        assert_eq!(child["usage"]["cached_tokens"], 7);
+        assert!(
+            core.try_run("again", json!({"continue_run":child["id"]}))
+                .is_err()
+        );
+        let duplicate = core.finish("duplicate child-prompt", leaf);
+        assert_eq!(kind(&duplicate), "malformed_output", "{duplicate}");
+        drop(quit);
     });
 }
 

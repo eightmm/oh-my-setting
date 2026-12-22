@@ -68,6 +68,9 @@ test("run reports distinguish selected, reported and unknown models", () => {
 	const reported = facts({ ...selected, served_model: "gpt-9-mini" });
 	assert.match(reported, /Selected model: openai\/gpt-9\nProvider-reported model: gpt-9-mini/);
 	assert.match(facts(selected), /Provider-reported model: not reported/);
+	const child = facts({ ...base, backend: "pi-subagents", provider_session: "child-1", model: "local/demo", served_model: "local/demo" });
+	assert.match(child, /Backend: pi-subagents · child child-1\nSelected model: local\/demo\nBackend-reported model: local\/demo/);
+	assert.doesNotMatch(child, /Provider-reported/);
 	const other = facts({ ...selected, served_model: "claude-sonnet-5-5-low", served_mismatch: true, served_note: "asked for gpt-9 but the provider served claude-sonnet-5-5-low" });
 	assert.match(other, /WARNING: asked for gpt-9 but .*does not count as a success/);
 	assert.match(facts({ ...selected, served_model: "gpt-9-mini", served_note: "served gpt-9-mini instead of gpt-9" }), /Note: served gpt-9-mini instead of gpt-9\./);

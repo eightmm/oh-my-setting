@@ -250,9 +250,7 @@ impl Manager {
                     _ => None,
                 };
                 let program = statuses.iter().find(|s| s.id == name);
-                let local_config = choice
-                    .model
-                    .local_config(program.and_then(|s| s.version.as_deref()));
+                let local_config = choice.local_config(program.and_then(|s| s.version.as_deref()));
                 if at > 0
                     || waited
                     || old

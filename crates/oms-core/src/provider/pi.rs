@@ -2,6 +2,8 @@
 //! ids are `<pi provider>/<model>`, for example `openai-codex/gpt-6-luna`.
 use super::*;
 
+pub(crate) mod child;
+
 /// Account sign-ins that Pi documents as subscription plans, with the endpoint
 /// each belongs to. Anthropic is left out on purpose: its terms keep plan logins
 /// inside its own client. So is `openai`: a sign-in at api.openai.com can be billed
@@ -115,6 +117,18 @@ pub fn command(job: &Job<'_>) -> Command {
     }
 }
 
+fn tokens(usage: &Value) -> Usage {
+    let cached = count(usage, "cacheRead");
+    Usage {
+        input_tokens: count(usage, "input")
+            .saturating_add(count(usage, "cacheWrite"))
+            .saturating_add(cached),
+        output_tokens: count(usage, "output"),
+        cached_tokens: cached,
+        ..Usage::default()
+    }
+}
+
 pub fn events(row: &Value) -> Vec<Event> {
     match text(row, "type") {
         "session" => vec![Event::Session(text(row, "id").into())],
@@ -150,15 +164,7 @@ pub fn events(row: &Value) -> Vec<Event> {
                 out.push(Event::Text(body));
             }
             if let Some(usage) = message.get("usage") {
-                let cached = count(usage, "cacheRead");
-                out.push(Event::Usage(Usage {
-                    input_tokens: count(usage, "input")
-                        .saturating_add(count(usage, "cacheWrite"))
-                        .saturating_add(cached),
-                    output_tokens: count(usage, "output"),
-                    cached_tokens: cached,
-                    ..Usage::default()
-                }));
+                out.push(Event::Usage(tokens(usage)));
             }
             if text(message, "stopReason") == "error" {
                 out.push(Event::Error(classify(text(message, "errorMessage"), 1)));
@@ -293,6 +299,13 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             billing: Some(billing),
             execution_location: Some(at),
             endpoint: (billing == Billing::Local).then(|| bare(text(row, "baseUrl"))),
+            local_chat_max: row.get("maxTokens").and_then(Value::as_u64).filter(|&n| {
+                n > 0
+                    && billing == Billing::Local
+                    && at == Location::Local
+                    && text(row, "api") == "openai-completions"
+                    && !text(row, "baseUrl").contains(['@', '?', '#'])
+            }),
             ..ModelInfo::named(format!("{provider}/{}", text(row, "id")))
         });
     }

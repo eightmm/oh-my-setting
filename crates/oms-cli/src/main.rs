@@ -312,6 +312,9 @@ struct Run {
     /// Short non-sensitive category for matching observed outcomes.
     #[arg(long)]
     task_kind: Option<String>,
+    /// Use the isolated pi-subagents backend for a self-contained local-only ask.
+    #[arg(long, value_parser = ["pi-subagents"])]
+    backend: Option<String>,
     /// Require previous observed tool use on this model.
     #[arg(long)]
     tools: bool,
@@ -902,6 +905,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
                 .transpose()?,
             task_kind: args.task_kind,
             tools: args.tools,
+            backend: args.backend.map(|_| oms_core::types::Backend::PiSubagents),
             input_tokens: args.input_tokens,
             output_tokens: args.output_tokens,
             route_id: args.route_id,
