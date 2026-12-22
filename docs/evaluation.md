@@ -274,6 +274,34 @@ including 3,063 / 3,050 ms of measured pacing; median per-case wall minus
 pacing was 837 / 875 ms. The unpaired file was correct before the next
 request was refused. This is a partial trial, not a speed or quality win.
 
+### Comparing two builds (A09)
+
+One run of `node tests/context.ts` is one pair of requests. To check a change, save
+at least three runs per build, each from `extensions/pi` of its own checkout with
+its own core built, all with the same `--tokenize` arguments or all without:
+
+```bash
+node tests/context.ts > base-1.json    # to base-3.json; new-1.json to new-3.json in the other checkout
+node tests/context-compare.ts --baseline base-*.json --candidate new-*.json
+```
+
+The second command only reads those files: no Pi, core, tokenizer or model runs. For
+the first request and the one after a `read` it prints each build's median overhead
+and the difference, also as a percentage of the baseline's **overhead**, not of the
+whole request. It exits 1 if either grew by more than 5% (exactly 5% passes), and 2,
+without numbers, if the reports cannot be compared:
+
+- outside 3–64 reports per build, identical timings, or incomplete or oversized files (64 KiB maximum);
+- another unit or model, another list or order of tools, or other parts added by OMS;
+- tools or earlier messages that changed after the read (`stableAfterRead`);
+- an overhead of zero, or values over 5% apart that should agree: the overhead in
+  runs of one build, or the requests without OMS in all runs.
+
+Tool names alone are not enough: without its core OMS leaves `bash` as Pi has it.
+If both builds lack the core, a comparison can still pass. Record the binary and
+extension revisions separately; the reports do not identify them. A lower number is a smaller request in this
+fixture, not a saving in billed tokens, cache hits or time, for any model.
+
 ### Worker instructions
 
 The fake Codex CLI captured the task text for `Check a.txt.` before and after
