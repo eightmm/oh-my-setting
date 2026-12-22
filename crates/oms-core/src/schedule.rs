@@ -548,8 +548,11 @@ pub struct Change {
     pub approved: bool,
 }
 
+/// Changes one schedule. A cancel that the book holds is still an error if a run that had
+/// not begun could not be told: it names that run, which needs a cancel of its own.
 pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Schedule> {
-    change(store, |all| {
+    let mut left = Vec::new();
+    let s = change(store, |all| {
         let s = all
             .iter_mut()
             .find(|s| s.id == ch.id)
@@ -589,8 +592,12 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
                     let waits = going(store, run).is_some_and(|g| {
                         g.live && matches!(g.status, RunStatus::Queued | RunStatus::Waiting)
                     });
-                    if waits {
-                        let _ = store.request_cancel(run);
+                    if waits && let Err(e) = store.request_cancel(run) {
+                        left.push(format!(
+                            "run {run} was not and may still start, as its cancel could not be \
+                             saved ({})",
+                            e.message
+                        ));
                     }
                 }
             }
@@ -603,7 +610,16 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
             }
         }
         Ok(s.clone())
-    })
+    })?;
+    if left.is_empty() {
+        return Ok(s);
+    }
+    let text = format!(
+        "schedule {} is cancelled, but {}; restore writable storage, then cancel it by its run ID",
+        s.id,
+        left.join("; ")
+    );
+    Err(Failure::new(FailureKind::Unknown, text))
 }
 
 /// Where this core's client works, which its `schedule.*` calls say.

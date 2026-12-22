@@ -1,5 +1,5 @@
 //! Work asked for later, through `schedule.*`, the timer's tick and the CLI.
-use crate::rig::{Rig, eventually};
+use crate::rig::{Client, ReadOnly, Rig, eventually};
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -590,6 +590,85 @@ fn without_systemd_the_core_hands_due_agent_work_to_a_tick_that_outlives_it() {
         s[0]["history"][0]["outcome"] == "ended"
     });
     assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn a_schedule_cancel_names_a_waiting_run_it_could_not_cancel_and_leaves_a_worker_alone() {
+    // Nothing is read-only to root.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_provider_workers = 1\n");
+    let mut c = rig.serve();
+    let find = |id: &str| {
+        let all = rig.schedules();
+        all.into_iter().find(|s| s["id"] == *id).unwrap()
+    };
+    let due = |c: &mut Client, task: &str| {
+        let ask = json!({"session": "s1", "cwd": cwd(&rig), "every_minutes": 60, "task": task, "provider": "codex"});
+        let id = c.approved(&ask)["id"].as_str().unwrap().to_string();
+        rig.due(1);
+        id
+    };
+    let reaches = |c: &mut Client, id: &str, status: &str| {
+        let mut run = String::new();
+        eventually(status, || {
+            run = find(id)["history"][0]["run"].as_str().unwrap_or("").into();
+            let got = c.call("agent.get", json!({"id": run}));
+            got.is_ok_and(|got| got["run"]["status"] == status)
+        });
+        let dir = rig.home.join(".local/state/oms/runs").join(&run);
+        (run, dir)
+    };
+    // A run at work goes on: nothing is written for it, so nothing can fail.
+    let working = due(&mut c, "FAKE=gate has the only place");
+    let tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    let (_, dir) = reaches(&mut c, &working, "running");
+    let broken = ReadOnly::new(&[&dir]);
+    let cancel = json!({"id": working, "op": "cancel"});
+    let told = c.call("schedule.set", cancel).unwrap();
+    assert_eq!(told["schedule"]["state"], "cancelled");
+    drop(broken);
+    // The others wait for its place, in the tick that holds it.
+    for command in [false, true] {
+        let id = due(&mut c, &format!("waits, command: {command}"));
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+        let (run, dir) = reaches(&mut c, &id, "waiting");
+        let broken = ReadOnly::new(&[&dir]);
+        let text = if command {
+            let out = rig.cli(&["schedule", "cancel", &id]);
+            assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
+            String::from_utf8(out.stderr).unwrap()
+        } else {
+            let cancel = json!({"id": id, "op": "cancel"});
+            let error = c.call("schedule.set", cancel).unwrap_err();
+            error["message"].as_str().unwrap().to_string()
+        };
+        drop(broken);
+        assert!(
+            text.contains(&format!(
+                "schedule {id} is cancelled, but run {run} was not"
+            )) && text.contains("could not be saved (Permission denied")
+                && text.trim_end().ends_with("cancel it by its run ID"),
+            "{text}"
+        );
+        // The schedule's own part holds, and its run is as it was.
+        let kept = find(&id);
+        assert_eq!(kept["state"], "cancelled", "{kept}");
+        assert_eq!(kept["next_due"], Value::Null, "{kept}");
+        reaches(&mut c, &id, "waiting");
+        c.call("agent.cancel", json!({"id": run})).unwrap();
+        eventually("the cancel of the run itself holds", || {
+            find(&id)["history"][0]["status"] == "cancelled"
+        });
+    }
+    rig.put("open", "");
+    assert!(tick.wait_with_output().unwrap().status.success());
+    assert_eq!(find(&working)["history"][0]["status"], "succeeded");
+    // Nothing that was cancelled began, and nothing fired twice.
+    assert_eq!(rig.model_calls().len(), 1, "{:?}", rig.model_calls());
+    assert!(rig.schedules().iter().all(|s| s["fires"] == 1));
 }
 
 #[test]

@@ -1413,7 +1413,9 @@ or a branch without the entry cannot prove prior delivery. Use the Agent Hub to 
 without resuming their session. It lists schedules under `schedules`, with their last fires
 and what was not told yet;
 `p` pauses or resumes, `x` cancels after `y`. Cancelling also cancels a run of the schedule
-that has not begun, such as one waiting for a reset; a run at work goes on. `oms schedule`
+that has not begun, such as one waiting for a reset; a run at work goes on. If the cancel of
+that run cannot be saved, the schedule is cancelled all the same, and the reply is an error
+that names the run: it may still start until it is cancelled by its run ID. `oms schedule`
 prints them as JSON; `oms schedule cancel ID` ends one.
 
 Not yet: shell commands as actions, and "GPU free", "machine back" and benchmark-regression
