@@ -312,7 +312,7 @@ struct Run {
     /// Short non-sensitive category for matching observed outcomes.
     #[arg(long)]
     task_kind: Option<String>,
-    /// Use the isolated pi-subagents backend for a self-contained local-only ask.
+    /// Use the isolated pi-subagents backend for a self-contained local-only ask or diff review.
     #[arg(long, value_parser = ["pi-subagents"])]
     backend: Option<String>,
     /// Require previous observed tool use on this model.

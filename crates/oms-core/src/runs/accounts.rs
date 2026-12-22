@@ -470,8 +470,17 @@ impl Manager {
             Action::Review => workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await,
             _ => Ok(None),
         };
-        let size = diff.map(|d| d.map_or(0, |d| d.len())).ok();
-        Ok((req, size))
+        let size = diff.map(|d| Self::reviewable(&req, d).map_or(0, |d| d.len()));
+        Ok((req, size.ok()))
+    }
+
+    /// The change as a reviewer for `req` can judge it. A private child opens no file, so
+    /// one that Git shows it only by name, such as an untracked file, is none.
+    pub(super) fn reviewable(req: &RunRequest, diff: Option<String>) -> Option<String> {
+        diff.filter(|text| {
+            req.requirements.backend.is_none()
+                || text.lines().any(|line| line.starts_with("diff --git "))
+        })
     }
 
     /// Explicit discovery is separate from the cheap profile preview. Even when
@@ -851,7 +860,7 @@ impl Manager {
         let only = self.local_only(req);
         if req.requirements.backend.is_some()
             && (!only
-                || req.action != Action::Ask
+                || !matches!(req.action, Action::Ask | Action::Review)
                 || req.mode() != Mode::ReadOnly
                 || req.model.is_none()
                 || req.requirements.tools
@@ -860,7 +869,7 @@ impl Manager {
                 || req.effort.is_some())
         {
             return Err(Failure::invalid(
-                "pi-subagents requires a named local-only Pi model and a fresh self-contained ask; no tools, profile, effort or resume",
+                "pi-subagents requires a named local-only Pi model and a fresh read-only ask or review; no tools, profile, effort or resume",
             ));
         }
         if only && (req.paid.is_some() || req.standing.is_some()) {
@@ -977,6 +986,12 @@ impl Manager {
                 ));
             };
             crate::provider::pi::child::check(&self.paths, &choice.model)?;
+            // Not when Git could not be read: then `drive` tells why.
+            if req.action == Action::Review && diff == Some(0) {
+                return Err(Failure::invalid(
+                    "pi-subagents opens no file, and there is no diff to review here: stage new files, name a `base`, or omit the backend",
+                ));
+            }
         }
         if req.provider.is_none()
             && req

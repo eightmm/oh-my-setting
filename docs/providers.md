@@ -580,6 +580,13 @@ On exit or recovery after an interrupted run, OMS tries to remove the temporary
 moved or replaced profiles are left alone; check the run's route or recovery
 events for a cleanup failure. Recovery does not repeat the request.
 
+With `--action review` the child is handed the same status and diff as a native
+reviewer: uncommitted changes, or those since `--base`, cut after 60 kB and
+without files that look like secrets. It opens no file, so it does not review
+what is cut, left out or still untracked; the run's route says so. With no diff
+to show, the request is refused before it starts: stage new files, name a
+`--base`, or omit the backend.
+
 **History.** With a `task_kind`, `quality-first` or `latency-first`, automatic
 choices are compared independently using the same minimum of 8 adoption
 outcomes per route in 28 days. A category query first looks for exact matches,

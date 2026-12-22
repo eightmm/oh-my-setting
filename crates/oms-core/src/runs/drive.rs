@@ -94,7 +94,8 @@ impl Manager {
             let placed = std::time::Instant::now();
             let review = req.action == Action::Review;
             let diff = if review {
-                workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
+                let found = workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await;
+                found.map(|text| Self::reviewable(&req, text))
             } else {
                 Ok(None)
             };
@@ -348,6 +349,9 @@ impl Manager {
                         run.route
                             .push("no diff attached: nothing has changed".into());
                     }
+                    if review && choice.backend.is_some() {
+                        run.route.push("no diff of untracked, left-out or cut parts: this child opens no file, so they are not reviewed".into());
+                    }
                     run.tools = 0;
                     run.served_model = None;
                     run.served_mismatch = false;
@@ -572,7 +576,8 @@ impl Manager {
 
 fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
     // The private child has no tools to find evidence with and joins no group that
-    // compares findings, so its task alone decides what the answer holds.
+    // compares findings, so only its task and the diff of a review decide what the
+    // answer holds.
     let isolated = req.requirements.backend == Some(crate::types::Backend::PiSubagents);
     // The lead also keeps a CLI from reading a task as one of its slash commands.
     let mut out = if follow_up {
@@ -591,6 +596,9 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             Action::Ask => "Answer independently with evidence and limits.",
             Action::Delegate => {
                 "Complete the task. Summarize results, checks and remaining limits."
+            }
+            Action::Review if isolated => {
+                "Review the change below from its text alone. You cannot open any file, even where the text says to read one: name such parts as not reviewed and never guess what they hold. Lead with your conclusion and state limits."
             }
             Action::Review => {
                 "Review the change below; read other files only to check it. Lead with your conclusion and state limits."
