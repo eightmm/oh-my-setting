@@ -351,6 +351,8 @@ pub struct Group {
     /// Only input from runs with a reported read count belongs in its denominator.
     pub cache_read_input: u64,
     pub cache_write_tokens: Option<u64>,
+    /// The same for writes: the rest of `input_tokens` has unknown writes, not none.
+    pub cache_write_input: u64,
     pub credits: Option<f64>,
 }
 
@@ -815,6 +817,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
                     .unwrap_or_default()
                     .saturating_add(write),
             );
+            g.cache_write_input = g.cache_write_input.saturating_add(r.input_tokens);
         }
         if let Some(c) = r.credits {
             g.credits = Usage::add_credits(g.credits, c);
@@ -922,14 +925,24 @@ pub fn text(s: &Summary) -> String {
                 "{} tokens in, {} out as providers reported",
                 g.input_tokens, g.output_tokens
             ));
+            let covered = |n: u64| {
+                if n < g.input_tokens {
+                    format!("partial: {n} of {} input covered", g.input_tokens)
+                } else {
+                    format!("{n} input covered")
+                }
+            };
             if let Some(read) = g.cached_tokens {
                 parts.push(format!(
-                    "{read} input tokens reported read from cache ({} input covered)",
-                    g.cache_read_input
+                    "{read} input tokens reported read from cache ({})",
+                    covered(g.cache_read_input)
                 ));
             }
             if let Some(write) = g.cache_write_tokens {
-                parts.push(format!("{write} input tokens reported written to cache"));
+                parts.push(format!(
+                    "{write} input tokens reported written to cache ({})",
+                    covered(g.cache_write_input)
+                ));
             }
         }
         if let Some(c) = g.credits {
@@ -1502,6 +1515,85 @@ mod tests {
             readable.contains("failures: timeout 1, transport_error 2, unknown 1, unrecorded 1")
         );
         assert!(!readable.contains("SECRET"));
+        let _ = fs::remove_dir_all(&top);
+    }
+
+    #[test]
+    fn a_cache_write_total_names_the_input_it_covers() {
+        let top = std::env::temp_dir().join(format!(
+            "oms-writes-{}-{}",
+            std::process::id(),
+            crate::millis()
+        ));
+        fs::create_dir(&top).unwrap();
+        let now = crate::now();
+        // The group of two runs as a client sees it, each run given as its input, read
+        // and written tokens. None is no report; a row from before writes were kept has
+        // no count either.
+        let group = |name: &str, runs: [(u64, Option<u64>, Option<u64>); 2]| {
+            let store = Store::open(&top.join(name)).unwrap();
+            for (id, (input, read, write)) in ["a", "b"].into_iter().zip(runs) {
+                let mut run = RunRecord::new(
+                    id.into(),
+                    Action::Ask,
+                    Mode::ReadOnly,
+                    "task".into(),
+                    "/tmp".into(),
+                );
+                run.provider = Some("login".into());
+                run.status = RunStatus::Succeeded;
+                run.finished_at = Some(now);
+                run.usage = Some(Usage {
+                    input_tokens: input,
+                    cached_tokens: read.unwrap_or_default(),
+                    cached_tokens_known: read.map(|_| true),
+                    cache_write_tokens: write,
+                    ..Usage::default()
+                });
+                ran(&store, &run, "provider");
+            }
+            let s = summary(&store, WEEK, By::Login);
+            (serde_json::to_value(&s.groups[0]).unwrap(), text(&s))
+        };
+        let one = (100, Some(10), Some(40));
+        let zero = (100, Some(0), Some(0));
+        let blank = (0, Some(0), Some(0));
+        let rest = |write| (900, Some(0), write);
+        // The same 40 written, of all the input and of a tenth of it.
+        let (total, _) = group("total", [one, rest(Some(0))]);
+        let (subtotal, said) = group("subtotal", [one, rest(None)]);
+        assert_ne!(total, subtotal, "a subtotal looks like a total: {said}");
+
+        let whole = "1000 input covered";
+        let part = "partial: 100 of 1000 input covered";
+        let nothing = "partial: 0 of 900 input covered";
+        for (name, runs, written, covered, label) in [
+            ("total", [one, rest(Some(0))], 40, 1000, whole),
+            ("subtotal", [one, rest(None)], 40, 100, part),
+            ("zero", [zero, rest(Some(0))], 0, 1000, whole),
+            ("some-zero", [zero, rest(None)], 0, 100, part),
+            // More than the input that was not read is no count.
+            ("excess", [one, (900, Some(890), Some(11))], 40, 100, part),
+            // A call that failed can report nothing but zeroes.
+            ("no-input", [blank, (900, None, None)], 0, 0, nothing),
+        ] {
+            // Runs settled again under the same name count once.
+            let (group, said) = group(name, runs);
+            assert_eq!(group["runs"], 2, "{name}");
+            assert_eq!(group["cache_write_tokens"], written, "{name}");
+            assert_eq!(group["cache_write_input"], covered, "{name}");
+            let line = format!("; {written} input tokens reported written to cache ({label})");
+            assert!(said.contains(&line), "{name}: {said}");
+        }
+        let (none, said) = group("none", [(100, Some(0), None), rest(None)]);
+        assert!(none["cache_write_tokens"].is_null(), "unknown is not zero");
+        assert_eq!(none["cache_write_input"], 0);
+        assert!(!said.contains("written to cache"), "{said}");
+        // A run corrected with its count joins the total and what it covers, once.
+        let (fixed, _) = group("subtotal", [one, rest(Some(7))]);
+        assert_eq!(fixed["input_tokens"], 1000);
+        assert_eq!(fixed["cache_write_tokens"], 47);
+        assert_eq!(fixed["cache_write_input"], 1000);
         let _ = fs::remove_dir_all(&top);
     }
 }

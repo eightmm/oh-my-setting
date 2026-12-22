@@ -658,6 +658,8 @@ export interface UsageGroup {
 	cached_tokens?: number | null;
 	cache_read_input?: number;
 	cache_write_tokens?: number | null;
+	/** Input of the runs with a known write count; less than `input_tokens` makes that a subtotal. Absent on older cores. */
+	cache_write_input?: number;
 	runs: number;
 	succeeded: number;
 	median_secs: number | null;

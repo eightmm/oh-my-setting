@@ -27,18 +27,24 @@ export function seconds(run: Run, now = Date.now() / 1000): number {
 }
 
 /** Cache counts are included in normalized input. Legacy run zeros were ambiguous. */
-export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" | "cached_tokens" | "cache_read_input" | "cache_write_tokens" | "credits"> & { cached_tokens_known?: boolean }): string {
+export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" | "cached_tokens" | "cache_read_input" | "cache_write_tokens" | "cache_write_input" | "credits"> & { cached_tokens_known?: boolean }): string {
 	const { input_tokens: input, output_tokens: output, cached_tokens: read, credits } = usage;
 	const parts: string[] = [];
 	if (input !== undefined && output !== undefined && (input > 0 || output > 0)) {
 		parts.push(`${input} tokens in, ${output} out`);
+		const partial = (n: number) => n < input ? ` (partial: ${n} of ${input} input covered)` : "";
 		const covered = usage.cache_read_input ?? input;
 		const known = usage.cached_tokens_known ?? (usage.cache_read_input != null || (read ?? 0) > 0);
 		if (known && read != null && read >= 0 && read <= covered && covered <= input) {
-			const share = covered ? ` (${(100 * read / covered).toFixed(1)}% of ${covered === input ? "input" : `${covered} reported input tokens`})` : "";
+			const share = covered ? ` (${(100 * read / covered).toFixed(1)}% of ${covered === input ? "input" : `${covered} reported input tokens`})` : partial(covered);
 			parts.push(`reported cache reads ${read}${share}`);
 		} else parts.push("cache reads unknown");
-		if (usage.cache_write_tokens != null) parts.push(`reported cache writes ${usage.cache_write_tokens}`);
+		if (usage.cache_write_tokens != null) {
+			// A run has this count only when all of its reports did. For a group, which alone
+			// has `cache_read_input`, an older core does not say how much of the input it covers.
+			const wrote = usage.cache_write_input ?? (usage.cache_read_input == null ? input : undefined);
+			parts.push(`reported cache writes ${usage.cache_write_tokens}${wrote === undefined ? " (coverage unknown)" : partial(wrote)}`);
+		}
 	}
 	if (credits != null) parts.push(`${credits} credits`);
 	return parts.join(" · ");

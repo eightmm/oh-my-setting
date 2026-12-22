@@ -14,6 +14,23 @@ test("worker cache shares exclude unreported inputs and keep reported zeroes", (
 	assert.doesNotMatch(spent({ ...usage, input_tokens: 0, cached_tokens_known: true }), /NaN|Infinity/);
 });
 
+test("a cache write total names the input it covers unless that is all of it", () => {
+	const group = { input_tokens: 1000, output_tokens: 20, cached_tokens: 10, cache_read_input: 1000 };
+	for (const n of [40, 0]) {
+		const writes = (cache_write_input?: number) => spent({ ...group, cache_write_tokens: n, cache_write_input }).split(" · ").at(-1);
+		assert.equal(writes(1000), `reported cache writes ${n}`);
+		assert.equal(writes(100), `reported cache writes ${n} (partial: 100 of 1000 input covered)`);
+		// An older core sends the count of a group without what it covers.
+		assert.equal(writes(), `reported cache writes ${n} (coverage unknown)`);
+	}
+	// Calls that failed can report zeroes only, which say nothing of the others.
+	const nothing = spent({ ...group, cached_tokens: 0, cache_read_input: 0, cache_write_tokens: 0, cache_write_input: 0 });
+	assert.match(nothing, /reads 0 \(partial: 0 of 1000 input covered\) · reported cache writes 0 \(partial: 0 of 1000 input covered\)$/);
+	assert.doesNotMatch(spent({ ...group, cache_write_tokens: null, cache_write_input: 0 }), /writes/, "unknown is not zero");
+	// A single run has a count only when all of its reports did.
+	assert.match(spent({ input_tokens: 100, output_tokens: 2, cached_tokens: 4, cached_tokens_known: true, cache_write_tokens: 0 }), / · reported cache writes 0$/);
+});
+
 const base: Run = {
 	id: "r1", action: "review", mode: "read_only", task: "check \u001b[31mthis", cwd: "/w", session: "s",
 	provider: "codex", model: "gpt-9-sol", served_model: null, effort: "high", status: "succeeded",
@@ -378,7 +395,7 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 	const usage = { summary: { by: "route", groups: [
 		{ ...group("codex/gpt-example", 5, 4, 12), input_tokens: 1200, output_tokens: 90, cached_tokens: 400, verified: { yes: 1, of: 2 }, adopted: { yes: 0, of: 1 } },
 		{ ...group("second/gpt-example", 3, 1, null), credits: 4.2, input_tokens: 0, output_tokens: 0 },
-		group("pi/openai-codex/gpt-example", 7, 6, 20),
+		{ ...group("pi/openai-codex/gpt-example", 7, 6, 20), input_tokens: 1000, output_tokens: 20, cached_tokens: 10, cache_read_input: 1000, cache_write_tokens: 0, cache_write_input: 100 },
 		group("pi/gpt-example", 99, 99, 99),
 	] }, text: "" };
 	const delayed = Promise.withResolvers<typeof usage>();
@@ -430,6 +447,7 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 	assert.match(h.text(), /second: logged in[^]*28d · 3 runs · success 1\/3 · median run unknown/);
 	assert.match(h.text(), /paid: logged in[^]*28d history unknown/);
 	assert.match(h.text(), /1200 tokens in, 90 out · reported cache reads 400 \(33\.3% of input\)/);
+	assert.match(h.text(160), /reported cache reads 10 \(1\.0% of input\) · reported cache writes 0 \(partial: 100 of 1000 input covered\)/);
 	assert.match(h.text(), /4\.2 credits/);
 	assert.doesNotMatch(h.text(), /\b0 tokens in|NaN/);
 	assert.doesNotMatch(h.text(), /99 runs|verified 0\/0|adopted 0\/0/);

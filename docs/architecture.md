@@ -499,6 +499,9 @@ The ledger records a read or write count, including zero, only when every
 usage event in that run reported a valid count for it. Otherwise that count is
 absent. A group's total is `null` if no run reported it. The Hub divides reads
 by `cache_read_input`, the input from runs with known reads, not all input.
+`cache_write_input` independently counts input from runs with known writes.
+When that is less than reported input, even a write count of zero is a
+subtotal. Neither measure covers input a provider never reported.
 Legacy positive reads still count; ambiguous legacy zeroes do not. A run may
 span several attempts. Route summaries group by login and model across
 backends; inspect the individual run for its backend. These figures are not
