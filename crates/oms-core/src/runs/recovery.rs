@@ -95,6 +95,9 @@ impl Manager {
         self: &Arc<Self>,
         orphans: Vec<(RunRecord, Vec<String>)>,
     ) -> Result<()> {
+        // One that cannot be recorded stays as it is for the next recovery, and the
+        // others are settled all the same.
+        let mut first_error = None;
         for (stale, mut facts) in orphans {
             // Its owner may have finished it between the listing and its exit.
             let Ok(mut run) = self.store.load(&stale.id) else {
@@ -185,6 +188,9 @@ impl Manager {
                     let why = "cancelled on request";
                     run.error = Some(Failure::new(FailureKind::Cancelled, why));
                 }
+                // Whoever asked for this recovery ends on its failure, and what is started
+                // again here would end with it. The next one finds the run still waiting.
+                None if run.resume_at.is_some() && first_error.is_some() => continue,
                 None => {
                     facts.push("its log has no end, so it counts as interrupted".into());
                     run.enter(RunStatus::Interrupted);
@@ -202,7 +208,11 @@ impl Manager {
                             FailureKind::Interrupted,
                             format!("{why}; recovery did not record whether a replacement started"),
                         ));
-                        self.store.save(&run)?;
+                        if let Err(e) = self.store.save(&run) {
+                            eprintln!("oms: cannot retire run {} before restart: {e}", run.id);
+                            first_error.get_or_insert(e);
+                            continue;
+                        }
                         match self.repark(&run.id, at, told).await {
                             Ok(next) => run
                                 .route
@@ -232,9 +242,15 @@ impl Manager {
             what.extend(happened(Some(&before), &run, false));
             // Its record ends it also without the entry, or the next core starts it again.
             let logged = self.store.log(&run.id, &mut run.seq, what);
-            self.store.save(&run)?;
-            logged?;
+            if let Err(e) = self.store.save(&run).and(logged) {
+                eprintln!("oms: cannot record how run {} ended: {e}", run.id);
+                first_error.get_or_insert(e);
+                continue;
+            }
             self.ledger(&run);
+        }
+        if let Some(first) = first_error {
+            return Err(first);
         }
         self.store.prune(self.cfg.limits.keep_runs);
         Ok(())

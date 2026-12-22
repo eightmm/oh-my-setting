@@ -804,6 +804,52 @@ fn a_cancel_of_a_waiting_run_holds_when_its_core_is_gone() {
 }
 
 #[test]
+fn one_unsaved_run_does_not_prevent_settling_other_dead_workers() {
+    use oms_core::{store::Store, types::RunStatus};
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (id, dir) = waiting(&rig, &mut c);
+    killed(c);
+    let store = Store::open(&rig.home.join(".local/state/oms")).unwrap();
+    let older = |age: i64, waiting: bool| {
+        let mut run = store.load(&id).unwrap();
+        run.id = store.new_id().unwrap();
+        run.created_at -= age;
+        if !waiting {
+            run.resume_at = None;
+            run.status = RunStatus::Running;
+        }
+        store.save(&run).unwrap();
+        run.id
+    };
+    let cancelled = older(10, true);
+    store.request_cancel(&cancelled).unwrap();
+    let worker = older(20, false);
+    let later = older(30, true);
+    let Some(held) = unwritable(&dir) else { return };
+    for _ in 0..2 {
+        let mut c = rig.serve_raw();
+        let error = c
+            .call("initialize", json!({"protocol_version": 5}))
+            .unwrap_err();
+        assert!(error.to_string().contains("Permission denied"), "{error}");
+        killed(c);
+        assert_eq!(store.load(&cancelled).unwrap().status, RunStatus::Cancelled);
+        assert_eq!(store.load(&worker).unwrap().status, RunStatus::Interrupted);
+        assert!(store.load(&later).unwrap().resume_at.is_some());
+        assert_eq!(store.list().unwrap().len(), 4);
+        assert!(rig.model_calls().is_empty());
+    }
+    drop(held);
+    store.request_cancel(&id).unwrap();
+    let mut c = rig.serve();
+    assert_eq!(listed(&mut c).len(), 4);
+    assert_eq!(store.load(&id).unwrap().status, RunStatus::Cancelled);
+    assert_eq!(store.load(&later).unwrap().status, RunStatus::Interrupted);
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
 fn a_waiting_run_is_started_again_once_and_only_if_that_can_be_saved() {
     let rig = Rig::new();
     let mut c = rig.serve();

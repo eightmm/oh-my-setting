@@ -316,6 +316,12 @@ there prove nothing else. Either way a `recovered` entry names
 what was found: the owner gone, the worker stopped or ended, the copy kept or
 discarded, and the end in the log or its absence.
 
+If a record or log cannot be saved, recovery still settles other interrupted and cancelled
+runs. It reports each affected run on stderr and returns the first error to the command or,
+within its two-second wait, to `initialize`. It skips pruning. After the first error, it leaves
+any further reset waits for the next recovery rather than starting replacements in a process
+that may exit.
+
 ## Groups of runs
 
 One call of `oms_team` can start several runs that belong together; the core drives them and keeps
