@@ -45,9 +45,9 @@ export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" |
 }
 
 /** The agent, or for a job what it runs. */
-export const who = (run: Run): string => {
-	if (run.action === "job") return (clean(run.name ?? run.task).trim().split("\n", 1)[0] ?? "").slice(0, 80);
-	if (run.action === "remote") return `${run.remote?.machine ?? "elsewhere"}: ${clean(run.task).trim().split("\n", 1)[0] ?? ""}`.slice(0, 80);
+export const who = (run: Run, limit = 80): string => {
+	if (run.action === "job") return (clean(run.name ?? run.task).trim().split("\n", 1)[0] ?? "").slice(0, limit);
+	if (run.action === "remote") return `${run.remote?.machine ?? "elsewhere"}: ${clean(run.task).trim().split("\n", 1)[0] ?? ""}`.slice(0, limit);
 	const paid = run.route.find((r) => r.endsWith("paid per use"));
 	return [run.provider ?? "unassigned", run.backend, run.model, run.effort, paid].filter(Boolean).join(" ");
 };

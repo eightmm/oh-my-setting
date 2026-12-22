@@ -398,7 +398,9 @@ test("above Pi the parts stand side by side, each in its place and within the si
 	assert.match(band(view, theme, 140, 20, now)[0] ?? "", /^ work +subscriptions +now$/);
 	assert.match(band(view, theme, 80, 9, now)[0] ?? "", /^ now +subscriptions$/);
 	// One row an account, names in a column.
-	const rows = band({ ...view, attention: [] }, theme, 140, 12, now).map((line) => / (계정-\S+) +<?\d+%/.exec(line)?.[1]).filter(Boolean);
+	const lowBand = band({ ...view, attention: [] }, theme, 140, 12, now).join("\n");
+	assert.match(lowBand, /more · \/oms quota[^]*\n agents · [^]*more · \/oms agents/);
+	const rows = band({ ...view, attention: [] }, theme, 140, 24, now).map((line) => / (계정-\S+) +<?\d+%/.exec(line)?.[1]).filter(Boolean);
 	assert.deepEqual(rows, ["계정-a", "계정-b", "계정-c", "계정-d", "계정-e"]);
 	// Where the pane is low, accounts with nothing to tell share a row; the others keep theirs.
 	const plans = [["codex", 88], ["claude", 79], ["agy", 50], ["kiro", 0], ["zed", 0]].map(([id, used]) => provider(id as string, [["weekly", null, used as number, null]]));
@@ -581,4 +583,53 @@ test("work on another computer shows its last known state, and never a guess", (
 	assert.match(elsewhere([cpu], [], now, true).join("\n"), /^Other computers \(`oms on NAME[^\n]*\n {2}lab: [^\n]*OMS may submit CPU-only jobs, ≤ 1 h, ≤ 2 at once$/);
 	assert.match(told, /\n {2}m1 on lab: job 101, RUNNING; seen 1m ago, the machine is offline now, which says nothing about the work; commit abc1234d and 2 uncommitted files: job\.sh$/);
 	assert.deepEqual(elsewhere([], []), []);
+});
+
+// The wide tmux layout: the columns above, every agent and job across the whole width below.
+const roomy = (runs: Run[]): View => ({ ...heavy(), git: git(), hosted: undefined, attention: [], doing: undefined, objective: "ship it", providers: heavy().providers?.slice(0, 2), elsewhere: undefined, runs });
+const lower = (lines: string[]) => {
+	const at = lines.findIndex((line) => line.startsWith(" agents"));
+	assert.ok(at > 0, lines.join("\n"));
+	return { head: lines.slice(0, at).join("\n"), rows: lines.slice(at + 1) };
+};
+
+test("a wide, tall pane lists agents and jobs across its width below every column", () => {
+	const view = roomy([
+		run(1, { provider: "claude", model: "opus", task: "refactor the login token refresh flow safely" }),
+		run(2, { provider: "codex", model: "gpt", task: "로그인 토큰 갱신 흐름을 안전하게 다시 정리" }),
+		run(3, { provider: "agy", model: "pro", action: "ask", task: "why does the cache miss after resume" }),
+		run(4, { action: "job", provider: null, model: null, name: "npm run test:integration --shard 2", status: "failed", started_at: now - 12, finished_at: now, exit_code: 2 }),
+	]);
+	view.elsewhere = { work: [job("RUNNING")], machines: [machine()] };
+	for (const width of [76, 107, 108, 140, 200]) {
+		const lines = band(view, theme, width, 24, now);
+		assert.ok(lines.length <= 24 && lines.every((line) => visibleWidth(line) <= width), `${width}:\n${lines.join("\n")}`);
+		const { head, rows } = lower(lines);
+		for (const part of [/\bnow\b/, /\bwork\b/, /\bsubscriptions\b/, /goal ship it/, /계정-b/]) assert.match(head, part, `${width}`);
+		assert.doesNotMatch(head, /[●✗] (claude|codex|agy|job|lab)\b/, `${width}`);
+		const text = rows.join("\n");
+		assert.match(text, /^ ● claude opus · refactor the login token refresh flow safely · 1m$/m, `${width}`);
+		assert.match(text, /^ ● codex gpt · 로그인 토큰 갱신 흐름을 안전하게 다시 정리 · 1m$/m, `${width}`);
+		assert.match(text, /^ ● agy pro · ask · why does the cache miss after resume · 1m$/m, `${width}`);
+		assert.match(text, /^ ✗ job npm run test:integration --shard 2 · 12s exit 2$/m, `${width}`);
+		assert.match(text, /^ ● lab job 101 running /m, `${width}`);
+	}
+	const long = roomy([run(1, { task: "아주 긴 한글 작업 설명 🚀 ".repeat(20), status: "failed", finished_at: now, exit_code: 3 })]);
+	const cut = lower(band(long, theme, 76, 20, now)).rows[0] ?? "";
+	assert.match(cut, /^ ✗ agent1 .*….* · 1m exit 3$/);
+	assert.ok(visibleWidth(cut) <= 76, cut);
+	assert.deepEqual(band(view, theme, 75, 24, now), column(view, theme, 75, 24, now), "narrow falls back to one column");
+});
+
+test("the full-width list counts the runs it has no row for", () => {
+	const view = roomy(Array.from({ length: 25 }, (_, i) => run(i)));
+	for (const width of [76, 140]) {
+		const lines = band(view, theme, width, 20, now);
+		assert.ok(lines.length <= 20, lines.join("\n"));
+		const { rows } = lower(lines);
+		const shown = rows.filter((row) => row.startsWith(" ● agent")).length;
+		const hidden = Number(/^ \+(\d+) more · \/oms agents$/.exec(rows.at(-1) ?? "")?.[1]);
+		assert.ok(shown > 0, lines.join("\n"));
+		assert.equal(shown + hidden, 25, lines.join("\n"));
+	}
 });

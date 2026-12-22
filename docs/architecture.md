@@ -657,8 +657,10 @@ pane keeps. Then comes Pi's own agent, `main` and what it does or how long it ha
 idle, with the goal below; its model and effort are in Pi's footer. Under an `agents` line follow the runs it started: running ones first, then those
 that ended in the last five minutes (dim when they went well). Each shows its provider, the
 model that answered (else the one chosen), its kind and its time; work on other computers
-follows. Rows that find no room are counted, with where to see them (`+3 more · /oms agents`). Above Pi the parts stand side by
-side in fixed shares of the width, beside Pi below each other. The lines above the input
+follows. Rows that find no room are counted, with where to see them (`+3 more · /oms agents`). Above Pi, repository, subscription and current activity summaries share the top
+of the pane. Agents and commands use full-width rows below them, so a long task
+can use space that would otherwise sit empty under another column. The pane beside
+Pi keeps a short task label and stacks the sections vertically. The lines above the input
 put the goal and what Pi does on one line and count the agents (`● agents 2 running`,
 `✓ 1 done`, `✗ 1 failed`). Who pays for Pi's model is shown only when it is not
 a known plan. Colour stands for state only, and a
