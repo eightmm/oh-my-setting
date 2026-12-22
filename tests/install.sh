@@ -69,13 +69,14 @@ for theirs in 'npm: pi-mobile@0.3.0' npm:pi-mobile@https://example.invalid/a.tgz
     grep -qxF "mobile: $theirs is yours; left alone" < <(PI_CODING_AGENT_DIR='~/else' scripts/install.sh --with mobile)
     cmp "$home/else/settings.json" "$home/before"
 done
-# No second tool surface in the main session, even with a user pin there.
+# No second tool surface in the main session, even with two user pins there.
 profile=$home/.local/share/oms/subagents
 mkdir "$profile"
 refute scripts/install.sh --with subagents >/dev/null 2>&1
 echo oms >"$profile/.oms-profile"
 printf '{"npmCommand":["%s"]}\n' "$home/.local/bin/npm" >"$profile/settings.json"
 pi install npm:pi-subagents@0.1.0 >/dev/null
+node -e 'const f=process.argv[1],j=require(f);j.packages.push({source:"npm:pi-subagents@0.91.0",skills:[]});require("fs").writeFileSync(f,JSON.stringify(j))' "$settings"
 cp "$settings" "$home/before"
 echo pi-subagents >"$home/npm.broken"
 refute scripts/install.sh --with subagents >/dev/null
@@ -237,6 +238,65 @@ refute test -e "$home/.local/share/oms/pi"
 refute grep -q '/oms/pi' "$settings"
 [ -d "$home/.local/state/oms/runs" ]
 [ "$(cat "$home/.local/share/oms/data")" = v1 ]
+
+# A package listed twice, by us and by the user. Pi replaces the first entry of a name and
+# removes them all, so it is not asked: both stay, in either order, with filters or without.
+twice=$home/twice
+(
+    settings=$twice/.pi/agent/settings.json owned=$twice/.local/state/oms/packages
+    old=npm:pi-mobile@0.3.0 new=npm:pi-mobile@0.4.0
+    run() { HOME=$twice scripts/install.sh "$@"; }
+    list() { printf '{"npmCommand":["%s"],"packages":[%s]}\n' "$home/.local/bin/npm" "$1" >"$settings"; }
+    listed() { node -p 'JSON.stringify(require(process.argv[1]).packages)' "$settings"; }
+    state() { cat "$settings" "$owned" "$twice/calls"; }
+    kept() { # OPTION...
+        local theirs both before said status
+        for theirs in "\"$old\"" "{\"source\":\"$old\",\"skills\":[]}" "{\"source\":\"$new\",\"skills\":[]}"; do
+            for both in "\"$new\",$theirs" "$theirs,\"$new\""; do
+                list "$both"
+                echo "$new" >"$owned"
+                before=$(state) status=0
+                said=$(run "$@") || status=$?
+                [[ "$status $said" = "1 "*": more than one entry in $settings and one may be yours; left alone;"* ]] ||
+                    { echo "install.sh $* with $both: exit $status: $said" >&2; exit 1; }
+                diff <(echo "$before") <(state)
+            done
+        done
+    }
+    mkdir -p "$twice/.pi/agent"
+    list ''
+    run --binary "$binary" --with mobile >/dev/null
+    kept --with mobile
+    kept --without mobile
+    # Two entries of the user's own leave no doubt.
+    list "\"$old\",{\"source\":\"npm:pi-mobile\",\"skills\":[]}"
+    before=$(state)
+    run --with mobile --without mobile >/dev/null
+    diff <(echo "$before") <(state)
+    kept --uninstall
+    refute test -e "$twice/.local/bin/oms"
+    # An upgrade interrupted before or after Pi's part leaves one entry and both pins on record:
+    # it goes on, and the entry keeps its filters.
+    for had in "$old" "$new"; do
+        list "{\"source\":\"$had\",\"skills\":[]}"
+        printf '%s\n' "$old" "$new" >"$owned"
+        run --binary "$binary" --with mobile >/dev/null
+        [ "$(listed)" = "[{\"source\":\"$new\",\"skills\":[]}]" ]
+    done
+    run --uninstall >/dev/null
+    [ "$(listed)" = '[]' ]
+    refute test -e "$owned"
+    # The private profile has settings and a record of its own; an entry added there stays too.
+    profile=$twice/.local/share/oms/subagents
+    settings=$profile/settings.json owned=$profile/packages
+    old=npm:pi-subagents@0.90.0 new=npm:pi-subagents@0.91.0
+    mkdir -p "$profile"
+    echo oms >"$profile/.oms-profile"
+    list ''
+    run --binary "$binary" --with subagents >/dev/null
+    kept --with subagents
+    kept --without subagents
+)
 
 # Upgrade with a pre-rename Pi registration and unrelated V1 config files.
 move=$home/upgrade

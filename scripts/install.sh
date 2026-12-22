@@ -131,6 +131,12 @@ package() { # with|without SOURCE LABEL
     have=$(listed "$name") || { echo "$label: settings.json is not valid JSON; left alone"; failed=1; return; }
     if [ "$act" = without ] && [ -z "$mine" ]; then echo "$label: not installed by this script; left alone"; return; fi
     if [ -n "$have" ] && ! grep -qxF -- "$have" <<<"$mine"; then echo "$label: $have is yours; left alone"; return; fi
+    # One line of ours satisfies grep, but Pi replaces the first entry of a name and removes them all.
+    if [[ $have = *$'\n'* ]]; then
+        echo "$label: more than one entry in $agent/settings.json" \
+            "and one may be yours; left alone; keep one and try again"
+        failed=1; return
+    fi
     if [ "$act" = with ] && [ "$have" = "$src" ]; then
         if ! versioned "$src" ||
             grep -qF -- "/${name#npm:}/" <<<"$(broken)"; then
