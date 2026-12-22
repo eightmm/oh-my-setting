@@ -12,7 +12,7 @@ use crate::{
     runs::{Manager, Notice, lock},
     scrub,
     store::{Store, write_atomic},
-    types::{Action, Failure, FailureKind, Result, RunStatus},
+    types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -54,6 +54,8 @@ const MIN_EVERY: u64 = 5;
 const MOST_TEXT: usize = 4000;
 /// A start whose run was never written down, as when its process died.
 const LOST: i64 = 600;
+/// Stop tracking unreadable runs after the usual scheduling window, not the worker itself.
+const UNREAD: i64 = DEFAULT_END;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -90,7 +92,7 @@ pub enum Outcome {
     Starting,
     Started,
     Ended,
-    /// The run of the fire before still went on.
+    /// The run of the fire before still went on, or nobody could tell.
     Skipped,
     Refused,
     /// Its condition can no longer come true, as checks that passed.
@@ -548,13 +550,21 @@ pub struct Change {
     pub approved: bool,
 }
 
+/// A run's record, or none once it is pruned, as only a run that has ended is. An error
+/// means that it is there and could not be read: the run may still go on.
+fn known(store: &Store, run: &str) -> Result<Option<RunRecord>> {
+    match store.load(run) {
+        Err(_) if !store.dir(run).try_exists()? => Ok(None),
+        found => found.map(Some),
+    }
+}
+
 /// Cancels a run that has not begun, also one whose owner died: the core that settles it
 /// looks for the same mark. Says why a run may start all the same.
 fn call_off(store: &Store, run: &str) -> std::result::Result<(), String> {
-    let found = match store.load(run) {
-        Ok(found) => found,
-        // Only a run that has ended is pruned.
-        Err(_) if matches!(store.dir(run).try_exists(), Ok(false)) => return Ok(()),
+    let found = match known(store, run) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(()),
         // It may be at work, which the mark would stop too.
         Err(e) => return Err(format!("its record could not be read ({})", e.message)),
     };
@@ -611,7 +621,7 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
                 s.end(State::Cancelled, "cancelled", now);
                 // A run of it that has not begun, as one waiting for a reset, goes too.
                 for f in &s.history {
-                    // A look calls a fire lost also when it could not read its run.
+                    // One given up as lost may still wait: nobody could read its record.
                     if matches!(f.outcome, Outcome::Started | Outcome::Lost)
                         && let Some(run) = &f.run
                         && let Err(why) = call_off(store, run)

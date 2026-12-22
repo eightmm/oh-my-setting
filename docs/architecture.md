@@ -1345,7 +1345,8 @@ What the core enforces:
 - Recurring agent work, and every condition, ends after 7 days unless `until` says otherwise.
   If a core dies, `after_run` waits for recovery to record a terminal outcome.
   A worker may still be running when its owner disappears. A recorded interruption
-  counts as an end, not as a success.
+  counts as an end, not as a success. A record that cannot be read is no end either:
+  `after_run` waits on, at most to its `until`. It fails only once that run was pruned.
 - Words that a redaction would change, or control characters, are refused, not altered.
 - A fire starts its run only as `agent.run` would, with the session of the schedule and through
   a manager whose config may pay nothing (`never_paying`: subscriptions only, whatever
@@ -1373,7 +1374,12 @@ request in that session, its fire is refused without linking the other schedule'
 Ordinary duplicate `agent.run` calls can still share a result.
 While the preceding run is starting, running or awaiting
 recovery after losing its owner, the next one is skipped and recorded; skips in a
-row are one entry with a count. Each schedule
+row are one entry with a count. So it is while the record of that run cannot be read: the
+fire stays `started`, its note says why, its session is told nothing, and the next look reads
+it again. If the record is unreadable more than seven days after the fire, the fire is
+reported as `lost` and an active or paused schedule fails. This stops further launches,
+not the worker: check the run before scheduling a replacement. A run whose directory was
+pruned had ended, and is `lost` at once. Each schedule
 keeps its last 50 fires, protecting live runs and the pending list (up to 20 due times
 per schedule). An ended schedule goes after 30 days, or when its directory is gone, and
 at most 100 are kept.
