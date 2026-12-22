@@ -1356,6 +1356,7 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Duration;
     let rig = Rig::new();
+    rig.config("[limits]\nmax_global_workers = 1\n");
     let loaded = AtomicBool::new(false);
     let (quit, stop) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|scope| {
@@ -1467,11 +1468,37 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
         let duplicate = core.finish("duplicate child-prompt", leaf.clone());
         assert_eq!(kind(&duplicate), "malformed_output", "{duplicate}");
 
-        let mut crashed = rig.serve();
-        let hung = crashed.run("hang-child child-prompt", leaf);
+        // Hold the only slot until the next child's instruction has been queued twice.
         let runs = rig.home.join(".local/state/oms/runs");
+        let blocker = core.run("hang-child child-prompt", leaf.clone());
+        crate::rig::eventually("slot taken", || {
+            runs.join(&blocker).join("child/ready").is_file()
+        });
+        let mut crashed = rig.serve();
+        let hung = crashed.run("queued hang-child child-prompt", leaf);
+        let steer = json!({"id":hung, "key":"k", "text":"mind b.txt"});
+        for duplicate in [false, true] {
+            let reply = crashed.call("agent.steer", steer.clone()).unwrap();
+            assert_eq!(reply["delivery"], "queued");
+            assert_eq!(reply["duplicate"], duplicate);
+        }
+        core.call("agent.cancel", json!({"id":blocker})).unwrap();
+        assert_eq!(core.wait(&blocker)["status"], "cancelled");
         let child_dir = runs.join(&hung).join("child");
         crate::rig::eventually("child host is up", || child_dir.join("ready").is_file());
+        let task: Value =
+            serde_json::from_slice(&fs::read(child_dir.join("ready")).unwrap()).unwrap();
+        assert_eq!(
+            task["task"].as_str().unwrap().matches("mind b.txt").count(),
+            1
+        );
+        let known = crashed.call("agent.steer", steer).unwrap();
+        assert_eq!(known["delivery"], "in_prompt");
+        assert_eq!(known["duplicate"], true);
+        let late = json!({"id":hung, "key":"late", "text":"mind d.txt"});
+        let reply = crashed.call("agent.steer", late).unwrap();
+        assert_eq!(reply["delivery"], "unsupported");
+        assert!(reply["why"].as_str().unwrap().contains("no resume"));
         let runs_before = fs::read_dir(&runs).unwrap().count();
         crashed.child.kill().unwrap();
         crashed.child.wait().unwrap();
