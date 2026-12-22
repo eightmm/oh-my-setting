@@ -9,7 +9,7 @@ import { Core, findCore, kept, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
 import { schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, EVENT_KINDS, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -59,7 +59,8 @@ test("the types agree with the shared protocol contract", () => {
 	assert.deepEqual(contract.run_status, RUN_STATUSES);
 	assert.deepEqual(contract.deliveries, DELIVERIES);
 	assert.deepEqual([contract.check_kinds, contract.check_scopes, contract.result_states, contract.failure_causes], [CHECK_KINDS, CHECK_SCOPES, RESULT_STATES, FAILURE_CAUSES]);
-	assert.deepEqual(contract.event_kinds, EVENT_KINDS);
+	const events: Record<TaskEvent["kind"], true> = { status: true, activity: true, instruction: true, recovered: true, truncated: true };
+	assert.deepEqual(contract.event_kinds, Object.keys(events));
 	assert.deepEqual([contract.schedule_states, contract.schedule_outcomes], [SCHEDULE_STATES, SCHEDULE_OUTCOMES]);
 });
 

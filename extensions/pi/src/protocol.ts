@@ -405,8 +405,6 @@ export type GoalOp =
 	/** `run`: the check's run, which the core verifies; CI it reads itself. */
 	| { op: "settle"; goal_id?: string; turn?: number; tools: number; tokens: number; continued: boolean; run?: string; said: string; signature: string };
 
-export const EVENT_KINDS = ["status", "activity", "instruction", "recovered", "truncated"] as const;
-
 /** One entry of a run's event log (`agent.events`). */
 export type TaskEvent = { seq: number; at: number } & (
 	| { kind: "status"; from?: RunStatus; to: RunStatus; error?: Failure; exit_code?: number }
