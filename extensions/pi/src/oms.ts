@@ -539,7 +539,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
 			if (params.query !== undefined) {
-				if (action !== "result" || !id || params.verdict || params.check_workspace) throw new Error("query needs result and id, without a verdict or workspace check");
+				if (action !== "result" || !id || params.verdict || params.check_workspace || params.transcript) throw new Error("query needs result and id, without a verdict, workspace check or transcript flag");
 				const { query, offset } = params;
 				const page = await core.call("agent.search", { id, cwd: ctx.cwd, query, ...(offset === undefined ? {} : { offset }) });
 				const lines = [`${id} · transcript byte offsets`];

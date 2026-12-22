@@ -335,6 +335,7 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 	const transcript = await r.tool("oms_agents", { action: "result", id: details.run.id, transcript: true });
 	assert.match(body(transcript), /line 3999/);
 	const find = { action: "result", id: details.run.id, query: "of a long report" };
+	await assert.rejects(r.tool("oms_agents", { ...find, transcript: true }), /transcript flag/);
 	const hits = await r.tool("oms_agents", find);
 	assert.match(body(hits), /Transcript excerpts up to \w{8}[^]*of a long report[^]*\[end \w{8}\]\n\[continue searching with offset \d+\]/);
 	const more = hits.details.next_actions[0].args;

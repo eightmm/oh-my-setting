@@ -134,7 +134,7 @@ impl Default for Limits {
             max_fallbacks: 2,
             timeout_secs: 1800,
             keep_runs: 200,
-            job_head_mib: 128,
+            job_head_mib: 16,
         }
     }
 }
@@ -573,6 +573,9 @@ impl Config {
         if self.billing.strict_no_overage && self.billing.allow_credit_overage {
             return Err("strict_no_overage and allow_credit_overage exclude each other".into());
         }
+        if !(3..=1024).contains(&self.limits.job_head_mib) {
+            return Err("limits.job_head_mib: expected 3 to 1024 MiB".into());
+        }
         if !(1..=64).contains(&self.local.workers) {
             return Err("local.workers: 1 to 64 runs per server".into());
         }
@@ -912,6 +915,12 @@ mod tests {
     fn an_account_that_cannot_work_is_refused_without_repeating_a_key() {
         let state = std::env::temp_dir().join(format!("oms-v2-accounts-{}", std::process::id()));
         let load = |text: &str| toml::from_str::<Config>(text).unwrap().checked(&state);
+        for n in [0, 2, 3, 1024, 1025] {
+            assert_eq!(
+                load(&format!("[limits]\njob_head_mib={n}")).is_ok(),
+                (3..=1024).contains(&n)
+            );
+        }
         for (text, said) in [
             (
                 "[accounts.codex]\nprovider = \"codex\"",

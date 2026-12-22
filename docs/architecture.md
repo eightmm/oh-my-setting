@@ -439,10 +439,11 @@ not when the core replies with its ID. Moving to a branch that lacks that entry
 before or after the start reply suppresses automatic
 result delivery; the run ID still works for an explicit lookup. A reload of the
 live extension keeps the pending batch; quitting Pi is not a durable message queue.
-Local background commands retain up to 128 MiB of redacted output before
+Local background commands retain up to 16 MiB of redacted output before
 rotating the tail in two 512 KiB parts. Set `[limits] job_head_mib = 3` for the
-old prefix size (range 3–1024 MiB, clamped). This is per job, not a global
-reservation: account for `[limits] keep_runs` and space to join rotated parts.
+old prefix size, or 128 for a 100 MiB log (range 3–1024 MiB). This is per job,
+not a global reservation: 200 large logs can occupy about 3.3 GiB by default,
+plus space to join rotated parts. Budget for `[limits] keep_runs` before raising it.
 A single unrotated file is renamed in place. Lines over 256 KiB are still
 shortened and progress redraws are collapsed. Worker transcripts and remote
 captures have separate limits. A summary of a large file samples whole lines
