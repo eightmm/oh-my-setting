@@ -203,13 +203,20 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
         let late = began.elapsed() > arrives;
         let over = seen.pull.as_ref().filter(|p| github::over(p));
         let open = seen.pull.as_ref().filter(|p| !github::over(p));
-        if let Some(pull) = open.filter(|p| !p.here && pushed && late) {
-            return Ok(Verdict::Good(format!(
+        let moved = open.filter(|p| !p.here && pushed && late).map(|pull| {
+            format!(
                 "PR #{} is at {} now, not at {short}; {short} is not followed any more",
                 pull.number,
                 scrub::head(&clean(&pull.commit, false), 8)
-            )));
+            )
+        });
+        if reviews && let Some(text) = moved {
+            return Ok(Verdict::Good(text));
         }
+        // Without --reviews only the checks count: a pull request that went on or ended
+        // meanwhile ends the wait for them, and vouches for none.
+        let ended = over.filter(|_| was_open && !reviews).map(state_of);
+        let gone = moved.or(ended).map(|text| text + ". ").unwrap_or_default();
         if reviews && let Some(pull) = open {
             // What was settled before the first watch is old. What is open is not.
             let waits = pull.unresolved > 0 || pull.review.as_deref() == Some("changes_requested");
@@ -228,22 +235,25 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
             CheckState::Failed | CheckState::Cancelled => {
                 let since = *failed.get_or_insert_with(Instant::now);
                 if seen.checks.pending == 0 || since.elapsed() > together {
-                    return Ok(Verdict::Bad(failures(here, &seen).await));
+                    return Ok(Verdict::Bad(gone + &failures(here, &seen).await));
                 }
             }
             CheckState::NoChecks if late && !reviews => {
                 return Ok(Verdict::Bad(format!(
-                    "{} has no checks for {short}",
+                    "{gone}{} has no checks for {short}",
                     clean(&seen.repo, false)
                 )));
             }
             CheckState::Unknown if pushed && late => {
-                return Ok(Verdict::Bad(line(&seen)));
+                return Ok(Verdict::Bad(gone + &line(&seen)));
+            }
+            CheckState::Pending if !gone.is_empty() => {
+                return Ok(Verdict::Bad(gone + &line(&seen)));
             }
             CheckState::Passed | CheckState::Skipped if !reviews => {
                 // Another workflow may not have shown up yet.
                 if passed.is_some_and(|at| at != reading.observed_at) {
-                    return Ok(Verdict::Good(line(&seen)));
+                    return Ok(Verdict::Good(gone + &line(&seen)));
                 }
                 passed = Some(reading.observed_at);
             }
@@ -253,10 +263,12 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
             }
             _ => {}
         }
-        if let Some(pull) = over
-            && (was_open || reviews && seen.checks.pending == 0)
+        if reviews
+            && let Some(pull) = over
+            && (was_open || seen.checks.pending == 0)
         {
-            return Ok(Verdict::Good(line_of(pull, &seen)));
+            let text = format!("{}. {}", state_of(pull), line(&seen));
+            return Ok(Verdict::Good(text));
         }
         was_open |= open.is_some();
         if reviews && let Some(pull) = open {
@@ -315,13 +327,8 @@ async fn now(store: &Store, here: &Here) -> Result<Verdict> {
     })
 }
 
-fn line_of(pull: &Pull, seen: &Hosted) -> String {
-    format!(
-        "PR #{} is {}. {}",
-        pull.number,
-        clean(&pull.state, false),
-        line(seen)
-    )
+fn state_of(pull: &Pull) -> String {
+    format!("PR #{} is {}", pull.number, clean(&pull.state, false))
 }
 
 fn line(seen: &Hosted) -> String {

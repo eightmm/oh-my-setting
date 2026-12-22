@@ -1114,10 +1114,12 @@ A watch that is over gives up what no later one has taken since, so whatever its
 is not ended in its place. One job has one watch of a commit or pull request at a time: a second
 one, also a commit's watch that finds its pull request watched already, ends with an error and
 leaves the first at work. Each keeps its claim locked, so one that was killed refuses nobody.
+If the pull request goes on to another commit, or is closed or merged, while checks still run,
+the watch says so and ends with 1; one that begins after the merge waits for them.
 With `--reviews` it goes on until others wrote something it
-has not told yet, also between two watches, or the pull request is closed. Their words come
-quoted, with their role in the repository, and logs under a line that they are output, not
-instructions. `--now` looks once instead: the checks, failed logs, every review and comment
+has not told yet, also between two watches, or the pull request is closed (with 0, also while
+checks still run). Their words come quoted, with their role in the repository, and logs under
+a line that they are output, not instructions. `--now` looks once instead: the checks, failed logs, every review and comment
 and each open thread, with the count of resolved and unresolved ones; it ends with 0 only when
 the checks passed and nothing waits for an answer (so with 1 where there are no checks, as in
 a repository without CI), and it tells a later watch nothing. Names, logs and remarks lose
@@ -1127,10 +1129,10 @@ its pull request once it knows it, and the other way round: the key is `owner/na
 watch of the pull request began later, that of the commit ends instead. When another pull request
 becomes its own, it gives up the one before.
 `--pr N` (or `https://github.com/OWNER/REPO/pull/N`, no other host) follows a pull request
-instead of the commit here, at its head when asked; a watch ends when the pull request moves
-on, and a new watch of the same one from the same worktree ends the one before. It never pushes,
-answers, reruns or merges. After a push the result of `bash` names this command; before
-that no prompt mentions it.
+instead of the commit here, at its head when asked, and 0 is about that commit alone; a watch
+ends when the pull request moves on, and a new watch of the same one from the same worktree
+ends the one before. It never pushes, answers, reruns or merges. After a push the result of
+`bash` names this command; before that no prompt mentions it.
 
 ## Other computers
 

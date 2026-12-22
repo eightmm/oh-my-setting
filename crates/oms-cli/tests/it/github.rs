@@ -64,7 +64,7 @@ fn answer(rig: &Rig, mut object: Value, pulls: &[Value]) {
     }
     let linked = json!({"associatedPullRequests": {"nodes": open}});
     // Asked by number, a pull request is itself; that of a fork no commit names.
-    let asked = open.first().cloned().unwrap_or_default();
+    let asked = open.first().or(pulls.first()).cloned().unwrap_or_default();
     let repo = json!({"nameWithOwner": "someone/thing", "ref": linked, "object": object, "pullRequest": asked});
     let reply = json!({"data": {"viewer": {"login": "me"}, "repository": repo}});
     rig.put("gh.json.new", &reply.to_string());
@@ -790,6 +790,123 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         !out.status.success() && said(&out).contains("has no checks"),
         "{out:?}"
     );
+}
+
+/// A watch that has looked for longer than it allows a push to show up.
+fn watching(rig: &Rig, args: &[&str]) -> Child {
+    let mut watch = rig.command();
+    watch.args(["ci", "--every", "1", "--timeout", "1"]);
+    let mut watch = watch.args(args).stdout(Stdio::piped()).spawn().unwrap();
+    eventually("it looks on", || {
+        let ended = watch.try_wait().unwrap();
+        assert!(ended.is_none(), "{args:?} ended early: {ended:?}");
+        calls(rig) >= 8
+    });
+    watch
+}
+
+#[test]
+fn a_pull_request_that_goes_on_or_ends_vouches_for_no_check_that_has_not_passed() {
+    let and_one_runs = |a: &str| on(&[done("a", a), check("b", "IN_PROGRESS", "", START)]);
+    // What the checks of the commit are by then, the exit code, and the words after those
+    // on the pull request. The head it goes on to is green each time.
+    let half = ". checks of @: 1 passed, 1 pending\n";
+    let runs = &(and_one_runs("SUCCESS"), 1, half);
+    let broke = ". checks of @: 1 failed, 1 pending\nfailed: a (ci) https://";
+    let broke = &(and_one_runs("FAILURE"), 1, broke);
+    let none = &(on(&[]), 1, ". someone/thing has no checks for @\n");
+    let mut many = on(&[done("a", "SUCCESS")]);
+    many["statusCheckRollup"]["contexts"]["totalCount"] = json!(150);
+    let many = &(many, 1, ". checks of @: 1 passed, 149 not looked at\n");
+    // Checks that passed did so wherever the pull request is.
+    let green = &(on(&[done("a", "SUCCESS")]), 0, ". checks of @: 1 passed\n");
+    let skipped = &(on(&[done("a", "SKIPPED")]), 0, ". checks of @: 1 skipped\n");
+    // With --reviews it is the pull request that is watched, and what came of it is told.
+    let (left, over) = (&(runs.0.clone(), 0, "\n"), &(runs.0.clone(), 0, half));
+
+    let (plain, number, reviews) = (&[][..], &["--pr", "5"][..], &["--reviews"][..]);
+    let [moved, merged, closed] = [("OPEN", OTHER), ("MERGED", "@HERE@"), ("CLOSED", "@HERE@")];
+    let cases = [
+        (plain, moved, runs),
+        (number, moved, runs),
+        (plain, merged, runs),
+        (number, closed, runs),
+        (plain, moved, broke),
+        (plain, merged, broke),
+        (plain, moved, none),
+        (plain, merged, none),
+        (plain, moved, many),
+        (plain, closed, many),
+        (number, moved, green),
+        (plain, merged, green),
+        (plain, moved, skipped),
+        (plain, closed, skipped),
+        (reviews, moved, left),
+        (reviews, merged, over),
+    ];
+    std::thread::scope(|s| {
+        for (args, (state, head), (checks, code, words)) in cases {
+            s.spawn(move || {
+                let rig = rig();
+                let here = rig.git(&["rev-parse", "HEAD"]);
+                let pr =
+                    json!({"data": {"repository": {"pullRequest": {"headRefOid": here.trim()}}}});
+                rig.put("gh-pr.json", &pr.to_string());
+                rig.put("gh.log", "");
+                let pending = on(&[check("a", "IN_PROGRESS", "", START)]);
+                answer(&rig, pending, &[pull(5, "OPEN", "@HERE@")]);
+                let watch = watching(&rig, args);
+                answer(&rig, checks.clone(), &[pull(5, state, head)]);
+                let out = watch.wait_with_output().unwrap();
+                let gone = match state {
+                    "OPEN" => "at 11111111 now, not at @; @ is not followed any more".into(),
+                    _ => state.to_lowercase(),
+                };
+                let text = format!("PR #5 is {gone}{words}").replace('@', &here[..8]);
+                assert!(
+                    said(&out).starts_with(&text) && out.status.code() == Some(*code),
+                    "{args:?} {state}, not {code} and {text}{out:?}"
+                );
+            });
+        }
+    });
+}
+
+#[test]
+fn a_merge_spares_the_checks_no_second_look_and_one_from_before_ends_no_watch() {
+    let runs = |name: &str| check(name, "IN_PROGRESS", "", START);
+    let green = || done("a", "SUCCESS");
+    let merged = || pull(5, "MERGED", "@HERE@");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let rig = rig();
+            // Another workflow shows up right after the first look that finds it merged.
+            answer(&rig, on(&[green(), runs("b")]), &[merged()]);
+            fs::rename(rig.home.join("gh.json"), rig.home.join("then.json")).unwrap();
+            let fake = fs::canonicalize(rig.home.join("bin/gh")).unwrap();
+            let script = format!(
+                "#!/bin/sh\nreply=$(sh '{}' \"$@\") || exit\nprintf '%s\\n' \"$reply\"\n\
+                 case $reply in *MERGED*) cp \"$HOME/then.json\" \"$HOME/gh.json\" ;; esac\n",
+                fake.display()
+            );
+            rig.program("bin/gh", &script);
+            answer(&rig, on(&[runs("a")]), &[pull(5, "OPEN", "@HERE@")]);
+            let watch = watching(&rig, &[]);
+            answer(&rig, on(&[green()]), &[merged()]);
+            let out = watch.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(said(&out).ends_with(": 1 passed, 1 pending\n"), "{out:?}");
+        });
+        s.spawn(|| {
+            let rig = rig();
+            answer(&rig, on(&[runs("a")]), &[merged()]);
+            let watch = watching(&rig, &[]);
+            answer(&rig, on(&[green()]), &[merged()]);
+            let out = watch.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(said(&out).starts_with("checks of "), "{out:?}");
+        });
+    });
 }
 
 #[test]
