@@ -574,6 +574,9 @@ impl Manager {
 }
 
 fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
+    // The private child has no tools to find evidence with and joins no group that
+    // compares findings, so its task alone decides what the answer holds.
+    let isolated = req.requirements.backend == Some(crate::types::Backend::PiSubagents);
     // The lead also keeps a CLI from reading a task as one of its slash commands.
     let mut out = if follow_up {
         String::from("Follow-up from the calling agent:\n\n")
@@ -585,6 +588,9 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             }
         };
         let role = match req.action {
+            Action::Ask if isolated => {
+                "Answer only what the task below asks, following any output format it specifies. Never present a guess as fact; if you cannot tell, say so."
+            }
             Action::Ask => "Answer independently with evidence and limits.",
             Action::Delegate => {
                 "Complete the task. Summarize results, checks and remaining limits."
@@ -605,7 +611,7 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
         out.push_str("Re-review the current change. Say of each earlier finding whether it is fixed or still present, then list new ones. State limits.\n");
     }
     // Independent answers are compared by the locations of their findings.
-    if req.action == Action::Review || (!follow_up && req.action == Action::Ask) {
+    if req.action == Action::Review || (!follow_up && req.action == Action::Ask && !isolated) {
         out.push_str(
             "Defects, one per line: `- [high|medium|low] path:line what is wrong and why`.\n\n",
         );

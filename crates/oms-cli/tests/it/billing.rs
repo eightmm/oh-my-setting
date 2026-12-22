@@ -1507,7 +1507,8 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             runs.join(&blocker).join("child/ready").is_file()
         });
         let mut crashed = rig.serve();
-        let hung = crashed.run("queued hang-child child-prompt", leaf);
+        let closed = "queued hang-child child-prompt: reply with JSON only";
+        let hung = crashed.run(closed, leaf);
         let steer = json!({"id":hung, "key":"k", "text":"mind b.txt"});
         for duplicate in [false, true] {
             let reply = crashed.call("agent.steer", steer.clone()).unwrap();
@@ -1520,10 +1521,24 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
         crate::rig::eventually("child host is up", || child_dir.join("ready").is_file());
         let task: Value =
             serde_json::from_slice(&fs::read(child_dir.join("ready")).unwrap()).unwrap();
-        assert_eq!(
-            task["task"].as_str().unwrap().matches("mind b.txt").count(),
-            1
-        );
+        let sent = task["task"].as_str().unwrap();
+        assert_eq!(sent.matches("mind b.txt").count(), 1);
+        // Its task alone decides what a child answers and in what form. The native ask
+        // of the same model above still had to report evidence and defects.
+        let native = rig.read("task.pi");
+        for part in ["evidence", "limits", "Defects", "path:line"] {
+            assert!(native.contains(part), "{part}: {native}");
+            assert!(!sent.contains(part), "{part}: {sent}");
+        }
+        for part in [
+            "Read only; do not change files.",
+            "do not start other agents",
+            "following any output format it specifies",
+            "if you cannot tell, say so",
+            closed,
+        ] {
+            assert!(sent.contains(part), "{part}: {sent}");
+        }
         let known = crashed.call("agent.steer", steer).unwrap();
         assert_eq!(known["delivery"], "in_prompt");
         assert_eq!(known["duplicate"], true);
