@@ -481,14 +481,19 @@ logins offering the same model. Each key is `login/full-model-id`, ending in
 worker actions and measures execution time from start, excluding queue time.
 A successful exit is not a review verdict or an adopted patch.
 
-`usage.summary` reports `cached_tokens` **within** input, not in addition to
-it. Codex includes reads in input; Claude reports reads and creation separately,
-AGY separates reads, and Pi separates reads and writes. OMS normalizes those
-counts on ingestion. Kiro credit reports carry no token evidence. Only positive
-read counts no larger than input enter the ledger. A group without such a
-reading has `null`, not a measured zero. Older rows still contribute their
-original totals, so the reported cache subset may be incomplete. A run may span
-several attempts: do not interpret these figures as a per-login bill.
+`usage.summary` reports cache reads (`cached_tokens`) and writes
+(`cache_write_tokens`) **within** input. Codex reports inclusive input; Claude
+and Pi separate reads and writes, and AGY separates reads. OMS normalizes them
+on ingestion. Kiro credit reports carry no token evidence.
+
+The ledger records a read or write count, including zero, only when every
+usage event in that run reported a valid count for it. Otherwise that count is
+absent. A group's total is `null` if no run reported it. The Hub divides reads
+by `cache_read_input`, the input from runs with known reads, not all input.
+Legacy positive reads still count; ambiguous legacy zeroes do not. A run may
+span several attempts. Route summaries group by login and model across
+backends; inspect the individual run for its backend. These figures are not
+per-login bills, cache savings or evidence of future cache reuse.
 
 `oms_status` with `about: "recap"` tells where the work stands, to pick it up after `/resume`,
 a handoff, another model or a compaction. It is made of what is already kept and asks no
