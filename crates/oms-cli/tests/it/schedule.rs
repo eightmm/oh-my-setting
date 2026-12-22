@@ -1,5 +1,5 @@
 //! Work asked for later, through `schedule.*`, the timer's tick and the CLI.
-use crate::rig::{Client, ReadOnly, Rig, eventually};
+use crate::rig::{Client, ReadOnly, Rig, alive, eventually};
 use serde_json::{Value, json};
 use std::time::Instant;
 
@@ -630,12 +630,30 @@ fn a_schedule_cancel_names_a_waiting_run_it_could_not_cancel_and_leaves_a_worker
     let told = c.call("schedule.set", cancel).unwrap();
     assert_eq!(told["schedule"]["state"], "cancelled");
     drop(broken);
-    // The others wait for its place, in the tick that holds it.
-    for command in [false, true] {
-        let id = due(&mut c, &format!("waits, command: {command}"));
+    // The others wait for its place, in the tick that holds it. A cancel cannot be saved
+    // there, or nobody can read what the run does, for which a look calls it lost.
+    for (command, unread, looked) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (false, true, true),
+    ] {
+        let id = due(&mut c, &format!("waits: {command}, {unread}, {looked}"));
         assert!(rig.cli(&["schedule", "tick"]).status.success());
         let (run, dir) = reaches(&mut c, &id, "waiting");
-        let broken = ReadOnly::new(&[&dir]);
+        let record = dir.join("run.json");
+        let before = std::fs::read(&record).unwrap();
+        let broken = (!unread).then(|| ReadOnly::new(&[&dir]));
+        if unread {
+            std::fs::write(&record, "{").unwrap();
+        }
+        if looked {
+            let here = json!({"session": "s1", "cwd": cwd(&rig)});
+            c.call("schedule.list", here).unwrap();
+            eventually("a look calls it lost", || {
+                find(&id)["history"][0]["outcome"] == "lost"
+            });
+        }
         let text = if command {
             let out = rig.cli(&["schedule", "cancel", &id]);
             assert!(!out.status.success() && out.stdout.is_empty(), "{out:?}");
@@ -646,21 +664,30 @@ fn a_schedule_cancel_names_a_waiting_run_it_could_not_cancel_and_leaves_a_worker
             error["message"].as_str().unwrap().to_string()
         };
         drop(broken);
+        let why = match unread {
+            true => format!("its record could not be read (run {run}: "),
+            false => "its cancel could not be saved (Permission denied".into(),
+        };
         assert!(
             text.contains(&format!(
-                "schedule {id} is cancelled, but run {run} was not"
-            )) && text.contains("could not be saved (Permission denied")
-                && text.trim_end().ends_with("cancel it by its run ID"),
+                "schedule {id} is cancelled, but run {run} was not and may still start, as {why}"
+            )) && text.trim_end().ends_with("cancel it by its run ID"),
             "{text}"
         );
+        if unread {
+            // The mark would also stop a run at work, which this could have been.
+            assert!(!dir.join("cancel").exists());
+            std::fs::write(&record, before).unwrap();
+        }
         // The schedule's own part holds, and its run is as it was.
         let kept = find(&id);
         assert_eq!(kept["state"], "cancelled", "{kept}");
         assert_eq!(kept["next_due"], Value::Null, "{kept}");
         reaches(&mut c, &id, "waiting");
         c.call("agent.cancel", json!({"id": run})).unwrap();
+        reaches(&mut c, &id, "cancelled");
         eventually("the cancel of the run itself holds", || {
-            find(&id)["history"][0]["status"] == "cancelled"
+            unread || find(&id)["history"][0]["status"] == "cancelled"
         });
     }
     rig.put("open", "");
@@ -669,6 +696,81 @@ fn a_schedule_cancel_names_a_waiting_run_it_could_not_cancel_and_leaves_a_worker
     // Nothing that was cancelled began, and nothing fired twice.
     assert_eq!(rig.model_calls().len(), 1, "{:?}", rig.model_calls());
     assert!(rig.schedules().iter().all(|s| s["fires"] == 1));
+}
+
+#[test]
+fn a_schedule_cancel_reaches_a_reset_wait_whose_tick_died_but_not_its_worker_at_work() {
+    let rig = Rig::new();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let hour = now.unwrap().as_secs() + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    let mut c = rig.serve();
+    let ids = [
+        ("waits", "codex"),
+        ("waits and was found", "codex"),
+        ("waits and is gone", "codex"),
+        ("FAKE=gate is at work", "claude"),
+        ("has ended", "claude"),
+    ]
+    .map(|(task, provider)| {
+        let ask = json!({"session": "s1", "cwd": cwd(&rig), "every_minutes": 60, "task": task, "provider": provider});
+        c.approved(&ask)["id"].clone()
+    });
+    rig.due(1);
+    let mut tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    let fire = |at: usize| rig.schedules()[at]["history"][0].clone();
+    let runs = rig.home.join(".local/state/oms/runs");
+    let dir = |at: usize| runs.join(fire(at)["run"].as_str().unwrap_or("none"));
+    let record = |at: usize| -> Value {
+        let text = std::fs::read(dir(at).join("run.json")).unwrap_or_default();
+        serde_json::from_slice(&text).unwrap_or_default()
+    };
+    eventually("three wait, one works and one has ended", || {
+        (0..3).all(|at| record(at)["resume_at"] == hour)
+            && record(3)["status"] == "running"
+            && fire(4)["outcome"] == "ended"
+    });
+    tick.kill().unwrap();
+    tick.wait().unwrap();
+    // A recovery marks what it found, and can die before it settles that.
+    let mut found = record(1);
+    found["status"] = json!("orphaned");
+    std::fs::write(dir(1).join("run.json"), found.to_string()).unwrap();
+    // Neither a pruned run nor what an ended fire left is anything to report.
+    std::fs::remove_dir_all(dir(2)).unwrap();
+    std::fs::write(dir(4).join("run.json"), "{").unwrap();
+    for id in &ids {
+        let told = c.call("schedule.set", json!({"id": id, "op": "cancel"}));
+        assert_eq!(told.unwrap()["schedule"]["state"], "cancelled");
+    }
+    let marked = [0, 1, 3, 4].map(|at| dir(at).join("cancel").exists());
+    assert_eq!(marked, [true, true, false, false]);
+    let worker = record(3)["child"]["pid"].to_string();
+    assert!(alive(&worker), "a run at work goes on");
+    // The plan is free again, so whatever started one anew would call its model at once.
+    std::fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    let mut next = rig.serve();
+    eventually("the next core settles them", || {
+        [0, 1, 3]
+            .iter()
+            .all(|at| !record(*at)["finished_at"].is_null())
+    });
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    let states = [0, 1, 3].map(|at| record(at)["status"].clone());
+    assert_eq!(states, ["cancelled", "cancelled", "interrupted"]);
+    // Told as cancelled, it starts no turn in Pi.
+    next.call("schedule.list", json!({"session": "s1", "cwd": cwd(&rig)}))
+        .unwrap();
+    let told =
+        next.until(|n| n["method"] == "schedule.fired" && n["params"]["schedule"]["id"] == ids[0]);
+    assert_eq!(told["params"]["fire"]["status"], "cancelled", "{told}");
+    let left = std::fs::read_dir(&runs).unwrap().count();
+    assert_eq!((left, rig.model_calls().len()), (4, 2));
 }
 
 #[test]
