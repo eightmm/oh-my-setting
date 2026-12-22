@@ -10,6 +10,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
@@ -141,13 +142,13 @@ pub fn read_value(text: &str, metric: &str) -> Option<f64> {
     let name = regex::escape(metric);
     let pattern =
         format!(r#"(?m)(?:^|[^A-Za-z0-9_]){name}(["']?[ \t]*[:=]?[ \t]*["']?)({number})"#);
-    let found = Regex::new(&pattern)
+    // Nothing between the name and the digits means the name goes on: `loss12`.
+    Regex::new(&pattern)
         .ok()?
         .captures_iter(text)
-        .collect::<Vec<_>>();
-    // Nothing between the name and the digits means the name goes on: `loss12`.
-    let found = found.iter().filter(|c| !c[1].is_empty());
-    found.filter_map(|c| c[2].parse().ok()).next_back()
+        .filter(|c| !c[1].is_empty())
+        .filter_map(|c| c[2].parse().ok())
+        .last()
 }
 
 /// The value of a finished command and the exit code `bench` gives, with a word
@@ -233,8 +234,7 @@ fn scalar(value: &Value) -> Option<String> {
     }
 }
 
-/// The conditions in a results file, those asked for by path, and the metric's value
-/// when the file has it. A reason for the reader when it cannot be used.
+/// Read conditions and an optional metric from a JSON results file.
 pub fn read_meta(
     text: &str,
     metric: &str,
@@ -244,18 +244,18 @@ pub fn read_meta(
 }
 
 fn parse_meta(text: &str) -> std::result::Result<Value, String> {
-    serde_json::from_str::<Value>(text).or_else(|e| {
+    serde_json::from_str(text).or_else(|e| {
         // Python writes NaN where JSON has none; only the fields read must be finite.
-        serde_json::from_str(&mark_not_finite(text))
-            .ok()
-            .ok_or(match () {
-                () if text.trim().is_empty() => "is empty".to_string(),
-                () if e.is_eof() => "ends too early: the output is incomplete".to_string(),
-                () => format!("is no JSON ({e})"),
-            })
+        serde_json::from_str(&mark_not_finite(text)).map_err(|marked| match () {
+            () if text.trim().is_empty() => "is empty".into(),
+            () if marked.is_eof() => "ends too early: the output is incomplete".into(),
+            () => format!("is no JSON ({e})"),
+        })
     })
 }
 
+/// The conditions in a results file, those asked for by path, and the metric's value
+/// when the file has it. A reason for the reader when it cannot be used.
 fn read_fields(
     json: &Value,
     metric: &str,
@@ -287,22 +287,20 @@ fn read_fields(
             .map(String::from)
     };
     let mut found = BTreeMap::new();
-    let wanted = KNOWN
-        .iter()
-        .map(|(k, p)| (k.to_string(), p.to_string(), false));
-    let picked = picks.iter().map(|(k, p)| (k.clone(), p.clone(), true));
+    let wanted = KNOWN.iter().map(|&(k, p)| (k, p, false));
+    let picked = picks.iter().map(|(k, p)| (&k[..], &p[..], true));
     for (key, path, needed) in wanted.chain(picked) {
-        let v = field(json, &path);
+        let v = field(json, path);
         if let Some(word) = v.and_then(not_finite) {
             return Err(format!("has {path} = {word}, not a finite number"));
         }
         match v.and_then(scalar) {
-            Some(v) => found.insert(key, v),
+            Some(v) => found.insert(key.to_string(), v),
             None if needed => return Err(format!("has no value at `{path}`")),
             None => None,
         };
     }
-    let value = field(json, metric).or(field(json, &format!("metrics.{metric}")));
+    let value = field(json, metric).or_else(|| field(json, &format!("metrics.{metric}")));
     let number = |v: &Value| match v {
         Value::Number(n) => n.as_f64(),
         Value::String(s) => s.strip_prefix(NOT_FINITE).unwrap_or(s).trim().parse().ok(),
@@ -313,7 +311,11 @@ fn read_fields(
         Some(v) => match number(v) {
             Some(n) if n.is_finite() => Some(n),
             _ => {
-                let shown = not_finite(v).unwrap_or(v.to_string());
+                // It can be a list as long as the file, or hold a credential.
+                let shown = not_finite(v).unwrap_or_else(|| {
+                    let safe = scrub::redact(&v.to_string()).into_owned();
+                    scrub::head(&safe, CONDITION_BYTES).to_owned()
+                });
                 return Err(format!("has {metric} = {shown}, not a finite number"));
             }
         },
@@ -510,12 +512,22 @@ pub fn at(r: &Record) -> String {
 
 /// The conditions of a run, with the GPUs Slurm gave where nobody said otherwise.
 pub fn conditions(r: &Record) -> BTreeMap<String, String> {
-    let mut all = r.conditions.clone();
+    comparison_fields(r)
+        .into_iter()
+        .map(|(k, v)| (k.to_owned(), v.into_owned()))
+        .collect()
+}
+
+// Comparing a history need not copy every condition of every record.
+fn comparison_fields(r: &Record) -> BTreeMap<&str, Cow<'_, str>> {
+    let given = r.conditions.iter().map(|(k, v)| (&k[..], v.into()));
+    let mut all: BTreeMap<_, Cow<_>> = given.collect();
     if let Some(n) = r.gpus {
-        all.entry("gpu_count".into()).or_insert(n.to_string());
+        all.entry("gpu_count")
+            .or_insert_with(|| n.to_string().into());
     }
     if let Some(kind) = &r.gpu_type {
-        all.entry("gpu_model".into()).or_insert(kind.clone());
+        all.entry("gpu_model").or_insert(kind.into());
     }
     all
 }
@@ -594,9 +606,9 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
         }
         (_, b) => b,
     };
-    let (a, b) = (conditions(then), conditions(now));
-    let keys: BTreeSet<&str> = a.keys().chain(b.keys()).map(String::as_str).collect();
-    let no_gpu = |c: &BTreeMap<_, _>| c.get("gpu_count").is_some_and(|n: &String| n == "0");
+    let (a, b) = (comparison_fields(then), comparison_fields(now));
+    let keys: BTreeSet<&str> = a.keys().chain(b.keys()).copied().collect();
+    let no_gpu = |c: &BTreeMap<_, _>| c.get("gpu_count").is_some_and(|n: &Cow<str>| n == "0");
     let hardware = if no_gpu(&a) && no_gpu(&b) {
         "cpu_model"
     } else {
@@ -619,39 +631,27 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
             &[],
         ),
     };
-    let uncertain = |x: &String, y: &String| !known(x) || !known(y);
-    for &key in &required {
+    let rest = keys
+        .difference(&required)
+        .filter(|k| **k != "seed" && !ignored.contains(k));
+    for &key in required.iter().chain(rest) {
+        let must = required.contains(key);
+        // What a value that differs, and one that is not known, make of the pair.
+        let (differs, open) = if must || decisive.contains(&key) {
+            (Incomparable, Unknown)
+        } else {
+            (PartiallyComparable, PartiallyComparable)
+        };
         match (a.get(key), b.get(key)) {
-            (Some(x), Some(y)) if uncertain(x, y) => {
-                j.say(Unknown, format!("{key} not fully known"))
+            (Some(x), Some(y)) if !known(x) || !known(y) => {
+                j.say(open, format!("{key} not fully known"));
             }
             (Some(x), Some(y)) if x.eq_ignore_ascii_case(y) => {}
-            (Some(x), Some(_)) => j.say(Incomparable, format!("other {key} ({x})")),
-            (None, None) => j.say(Unknown, format!("{key} unknown for both")),
-            (None, _) => j.say(Unknown, format!("{key} unknown for the earlier run")),
-            (_, None) => j.say(Unknown, format!("{key} unknown for this run")),
-        }
-    }
-    for key in keys {
-        if key == "seed" || required.contains(key) || ignored.contains(&key) {
-            continue;
-        }
-        match (a.get(key), b.get(key)) {
-            (Some(x), Some(y)) if uncertain(x, y) => {
-                let level = if decisive.contains(&key) {
-                    Unknown
-                } else {
-                    PartiallyComparable
-                };
-                j.say(level, format!("{key} not fully known"));
-            }
-            (Some(x), Some(y)) if x.eq_ignore_ascii_case(y) => {}
-            (Some(x), Some(_)) if decisive.contains(&key) => {
-                j.say(Incomparable, format!("other {key} ({x})"));
-            }
-            (Some(x), Some(_)) => j.say(PartiallyComparable, format!("other {key} ({x})")),
-            _ if decisive.contains(&key) => j.say(Unknown, format!("{key} known for one run only")),
-            _ => j.say(PartiallyComparable, format!("{key} known for one run only")),
+            (Some(x), Some(_)) => j.say(differs, format!("other {key} ({x})")),
+            _ if !must => j.say(open, format!("{key} known for one run only")),
+            (None, None) => j.say(open, format!("{key} unknown for both")),
+            (None, _) => j.say(open, format!("{key} unknown for the earlier run")),
+            (_, None) => j.say(open, format!("{key} unknown for this run")),
         }
     }
     // Without a kind, the place stands for what nobody wrote down.
@@ -756,11 +756,8 @@ fn complete(value: &str, cap: usize) -> bool {
 }
 
 fn known(value: &str) -> bool {
-    complete(value, CONDITION_BYTES)
-        && !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "unknown" | "n/a" | "?"
-        )
+    let is = |word| value.trim().eq_ignore_ascii_case(word);
+    complete(value, CONDITION_BYTES) && !["unknown", "n/a", "?"].into_iter().any(is)
 }
 
 fn by_seed<'a>(runs: &[(f64, &'a Record)]) -> BTreeMap<Option<&'a String>, Vec<f64>> {
@@ -840,6 +837,14 @@ fn paired(pairs: &[(&str, f64)], lower: bool) -> String {
     text
 }
 
+/// `a - b` for the means of `runs` values in all, zero where it is only roundoff: don't
+/// call (0.1 + 0.2) / 2 a win over 0.15. The bound is relative to the values, not a
+/// fixed tolerance in metric units.
+fn difference(a: f64, b: f64, runs: usize) -> f64 {
+    let roundoff = a.abs().max(b.abs()) * (f64::EPSILON * runs as f64);
+    if (a - b).abs() > roundoff { a - b } else { 0.0 }
+}
+
 /// Compare the same seeds once each, even when their repetition counts differ.
 fn matched_seeds(
     ours: &BTreeMap<Option<&String>, Vec<f64>>,
@@ -853,19 +858,14 @@ fn matched_seeds(
     for (seed, values) in ours {
         let before = &theirs[seed];
         let (a, b) = (mean(values), mean(before));
-        // Don't call (0.1 + 0.2) / 2 a win over 0.15. Bound roundoff
-        // relative to the values, not a fixed tolerance in metric units.
-        let tolerance = f64::EPSILON * (values.len() + before.len()) as f64;
-        let difference = if (a - b).abs() > a.abs().max(b.abs()) * tolerance {
-            let won = (a < b) == lower;
+        let d = difference(a, b, values.len() + before.len());
+        if d != 0.0 {
+            let won = (d < 0.0) == lower;
             wins += usize::from(won);
             losses += usize::from(!won);
-            a - b
-        } else {
-            0.0
-        };
+        }
         if let Some(label) = seed {
-            pairs.push((label.as_str(), difference));
+            pairs.push((label.as_str(), d));
         }
         current.push(a);
         previous.push(b);
@@ -891,7 +891,7 @@ fn frontier<'a>(
     if now.kind != Some(Kind::Quality) || now.secs <= 0 || !disagreements(now).is_empty() {
         return String::new();
     }
-    let same = conditions(now);
+    let same = comparison_fields(now);
     let Some(gpus) = same.get("gpu_count").and_then(|s| s.parse::<u64>().ok()) else {
         return String::new();
     };
@@ -908,7 +908,10 @@ fn frontier<'a>(
     let score = |v: f64| if now.lower { -v } else { v };
     let mut points: Vec<_> = earlier
         .filter(|(_, r)| {
-            r.kind == now.kind && r.secs > 0 && conditions(r) == same && disagreements(r).is_empty()
+            r.kind == now.kind
+                && r.secs > 0
+                && comparison_fields(r) == same
+                && disagreements(r).is_empty()
         })
         .chain([(value, now)])
         .map(|(v, r)| (r.secs, v))
@@ -944,8 +947,9 @@ fn frontier<'a>(
 
 /// What `now` makes of the records before it, a line each. Its repeats are the runs
 /// of the same files under the same conditions; the last is the latest other code
-/// that can be compared, with its own repeats. Only the median paired difference
-/// gets an interval, never the pooled mean.
+/// that can be compared, with its own repeats. Without one, the closest run that is no
+/// repeat is named with the reasons. Only the median paired difference gets an
+/// interval, never the pooled mean.
 pub fn compare(earlier: &[Record], now: &Record) -> String {
     use Level::*;
     let valid = |r: &Record| {
@@ -974,19 +978,18 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
         .map(|s| (s.0, s.1))
         .chain([(value, now)])
         .collect();
-    let usable = |level: Level| level >= PartiallyComparable;
-    let last = seen
-        .iter()
-        .rev()
-        .find(|(_, r, (level, _))| usable(*level) && (mine.is_none() || code(r) != mine));
-    let Some((then, last, (level, why))) = last else {
+    let last = seen.iter().rev().find(|(_, r, (level, _))| {
+        *level >= PartiallyComparable && (mine.is_none() || code(r) != mine)
+    });
+    let Some((_, last, (level, why))) = last else {
         let mut lines = Vec::new();
         if ours.len() > 1 {
             let values: Vec<_> = ours.iter().map(|o| o.0).collect();
             lines.push(format!("{head}: this code: {}", describe(&values)));
         }
-        let closest = seen.iter().filter(|s| !usable(s.2.0)).max_by_key(|s| s.2.0);
-        if let Some((then, r, (level, why))) = closest {
+        // Every comparable run is in `ours`; a partial match of the same code is not.
+        let others = seen.iter().filter(|s| s.2.0 < Comparable);
+        if let Some((then, r, (level, why))) = others.max_by_key(|s| s.2.0) {
             let what = format!(
                 "{} against {then} at {}: {}",
                 level.words(),
@@ -1036,26 +1039,32 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
             matched = matched_seeds(&shared, &baseline, now.lower);
         }
     }
-    let how = match ma {
-        v if v == mb => "the same as".to_string(),
-        v => {
-            let word = if better(v, mb) { "better" } else { "worse" };
-            let delta = (v - mb).abs();
-            let percent = if delta.is_finite() {
-                delta / mb.abs()
-            } else {
-                (v / mb - 1.0).abs()
-            } * 100.0;
-            if percent.is_finite() {
-                format!("{percent:.1}% {word} than")
-            } else {
-                format!("{word} than")
-            }
+    // Single observations were never averaged. Compare them exactly, like the ranking.
+    let delta = if va.len() == 1 && vb.len() == 1 {
+        ma - mb
+    } else {
+        difference(ma, mb, va.len() + vb.len())
+    };
+    let how = if delta == 0.0 {
+        "the same as".to_string()
+    } else {
+        let word = if better(ma, mb) { "better" } else { "worse" };
+        let percent = if delta.is_finite() {
+            (delta / mb).abs()
+        } else {
+            (ma / mb - 1.0).abs()
+        } * 100.0;
+        if percent < 0.05 {
+            format!("<0.1% {word} than")
+        } else if percent.is_finite() {
+            format!("{percent:.1}% {word} than")
+        } else {
+            format!("{word} than")
         }
     };
-    let side = |values: &[f64], one: f64| match values.len() {
-        1 => num(one),
-        n => format!("mean {} of {n} runs", num(mean(values))),
+    let last_side = match vb.len() {
+        1 => num(mb),
+        n => format!("mean {} of {n} runs", num(mb)),
     };
     let mine_side = match va.len() {
         1 => String::new(),
@@ -1100,8 +1109,7 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
         ),
     };
     format!(
-        "{head}{mine_side}: {how} the last ({} at {}){best}\n{verdict}{matched}\n{spread}{tradeoff}",
-        side(&vb, *then),
+        "{head}{mine_side}: {how} the last ({last_side} at {}){best}\n{verdict}{matched}\n{spread}{tradeoff}",
         which(last)
     )
 }
@@ -1286,6 +1294,24 @@ mod tests {
                 .contains("the same as the last (1200 at 77aa01cd)")
         );
         assert!(compare(&before[..1], &rec(900.0, "x")).contains("25.0% worse than the last"));
+        let tiny = compare(&[rec(1.0, "old")], &rec(1.0_f64.next_up(), "x"));
+        assert!(
+            first(&tiny).contains("<0.1% better than the last")
+                && first(&tiny).ends_with("the best so far"),
+            "{tiny}"
+        );
+        // What averaging equal numbers rounds off makes them neither better nor worse.
+        for lower in [false, true] {
+            let at = |commit| Record {
+                lower,
+                ..rec(0.1, commit)
+            };
+            let text = compare(&[at("old"), at("x"), at("x")], &at("x"));
+            assert_eq!(
+                first(&text),
+                "b 0.1 at x, mean 0.1 of 3 runs of this code: the same as the last (0.1 at old)"
+            );
+        }
         let mut other = rec(1.0, "x");
         other.machine = "lab".into();
         other.command = "other".into();
@@ -1441,6 +1467,16 @@ mod tests {
                 vec!["cuda known for one run only".into()]
             )
         );
+        // On the same code a partial match is no repeat, and no other code to compare
+        // with. It is still named, before a run that cannot be compared at all.
+        let again = |r: &Record| Record {
+            tree: a.tree.clone(),
+            ..r.clone()
+        };
+        assert_eq!(
+            compare(&[a.clone(), again(&other_gpu)], &again(&cuda)),
+            "b 2 at t2: partially_comparable against 1 at t1: cuda known for one run only"
+        );
         // What would decide against it, known on one side only, leaves it open.
         let batch = with(
             speed,
@@ -1593,6 +1629,16 @@ mod tests {
             at(0.2, "new", "1"),
         ];
         assert!(compare(&decimal, &at(1.0, "new", "2")).contains("0 better, 0 worse, 2 tied"));
+        // The first line follows the same rule as the seeds under it.
+        let text = compare(
+            &[decimal[0].clone(), decimal[0].clone(), decimal[2].clone()],
+            &decimal[3],
+        );
+        assert!(
+            first(&text).contains("the same as the last (mean 0.15 of 2 runs at old)")
+                && text.contains("1 matched seed: 0.15 vs 0.15, 0 better, 0 worse, 1 tied"),
+            "{text}"
+        );
         let huge = [
             at(f64::MAX, "old", "1"),
             at(f64::MAX, "old", "2"),
@@ -1955,9 +2001,31 @@ mod tests {
             (r#"{"auc": null}"#, "not a finite number"),
             (r#"{"auc": "inf"}"#, "not a finite number"),
             ("[1, 2", "incomplete"),
+            // The NaN before the end is not what is wrong with the file.
+            (r#"{"curve": [NaN, 1], "auc": 0.9"#, "incomplete"),
         ] {
             let got = read_meta(text, "auc", &[]).unwrap_err();
             assert!(got.contains(why), "{text}: {got}");
+        }
+        // The metric may name a whole list, or what must not be shown.
+        let key = ["ghp", "_", &"a".repeat(30)].concat();
+        // Redact before clipping: a partial token may no longer be recognizable.
+        let pad = "x".repeat(CONDITION_BYTES - 18);
+        let crossed =
+            read_meta(&format!(r#"{{"auc":["{pad}","{key}"]}}"#), "auc", &[]).unwrap_err();
+        assert!(crossed.contains("[redacted]"));
+        for (value, shown) in [
+            (
+                format!("[{}1]", "0.5, ".repeat(9999)),
+                "has auc = [0.5,0.5,",
+            ),
+            (
+                format!(r#"{{"by": "{key}"}}"#),
+                r#"has auc = {"by":"[redacted]"}, not a finite number"#,
+            ),
+        ] {
+            let got = read_meta(&format!(r#"{{"auc": {value}}}"#), "auc", &[]).unwrap_err();
+            assert!(got.starts_with(shown) && got.len() < 300, "{shown}: {got}");
         }
         assert!(
             read_meta("{}", "auc", &picks)
