@@ -311,6 +311,64 @@ fn address(url: &str, own: Option<&str>) -> Option<(String, String, String)> {
 
 /// Sessions share one reading per commit.
 pub async fn status(store: &Store, here: &Here, refresh: bool) -> Result<Reading<Hosted>> {
+    Ok(read(store, here, refresh, Hosted::fresh).await?.0)
+}
+
+/// What the base of the pull request that was last seen open at a commit requires of it. A
+/// later one takes its place; nothing is added up.
+#[derive(Default)]
+struct Due {
+    /// The address of that pull request, and the name of its base.
+    of: (String, String),
+    /// That base as `checks` takes it: the names it requires, each with its app if it has one.
+    base: Value,
+}
+
+impl Due {
+    /// Whether a reading that another session made is not enough. It counts the checks, and
+    /// names neither those that are required nor those that passed.
+    fn asks_more_than(&self, seen: &Hosted) -> bool {
+        let open = seen.pull.as_ref().filter(|p| p.here && !over(p));
+        let new = open.is_some_and(|p| (&p.url, &p.base) != (&self.of.0, &self.of.1));
+        let good = matches!(seen.checks.state, CheckState::Passed | CheckState::Skipped);
+        new || good && self.base["branchProtectionRule"]["requiresStatusChecks"] == true
+    }
+}
+
+/// Follows the checks of one commit. What the base of its pull request required while that was
+/// open there stays due when the pull request goes on or ends, or when its base is gone, though
+/// GitHub then shows no such requirement. Only this watch knows it: the reading that sessions
+/// share is without it.
+pub struct Watch<'a> {
+    store: &'a Store,
+    here: &'a Here,
+    due: Due,
+}
+
+impl<'a> Watch<'a> {
+    pub fn new(store: &'a Store, here: &'a Here) -> Self {
+        let due = Due::default();
+        Self { store, here, due }
+    }
+    /// As `status`, but where another session's answer is not enough it asks `gh` itself. One
+    /// look is one question at most.
+    pub async fn look(&mut self, refresh: bool) -> Result<Reading<Hosted>> {
+        let usable = |seen: &Hosted, age| seen.fresh(age) && !self.due.asks_more_than(seen);
+        let (mut reading, reply) = read(self.store, self.here, refresh, usable).await?;
+        if let Some(reply) = reply {
+            reading.value = parse(&reply, self.here, reading.value, &mut self.due);
+        }
+        Ok(reading)
+    }
+}
+
+/// The shared reading, and what `gh` said if this call is the one that asked.
+async fn read(
+    store: &Store,
+    here: &Here,
+    refresh: bool,
+    fresh: impl Fn(&Hosted, i64) -> bool,
+) -> Result<(Reading<Hosted>, Option<Value>)> {
     let parts = [
         &here.host,
         &here.owner,
@@ -322,7 +380,8 @@ pub async fn status(store: &Store, here: &Here, refresh: bool) -> Result<Reading
     let by_number = here.number.map(|_| &*number);
     let parts: Vec<&str> = parts.iter().map(|p| p.as_str()).chain(by_number).collect();
     let name = cache::name("github", &parts);
-    let read = async |before: Option<Hosted>| {
+    let mut said = None;
+    let ask = async |before: Option<Hosted>| {
         let (branch, oid) = (
             format!("ref=refs/heads/{}", here.branch),
             format!("oid={}", here.commit),
@@ -341,12 +400,15 @@ pub async fn status(store: &Store, here: &Here, refresh: bool) -> Result<Reading
             more.extend(["-F", pr]);
         }
         let reply = graphql(here, &query, repo, &more).await?;
-        parse(&reply, here, before).ok_or_else(|| {
+        let seen = parse(&reply, here, before, &mut Due::default()).ok_or_else(|| {
             let text = "gh answered without a repository";
             Failure::new(FailureKind::MalformedOutput, text)
-        })
+        })?;
+        said = Some(reply);
+        Ok(seen)
     };
-    cache::shared(store, &name, refresh, Hosted::fresh, read).await
+    let reading = cache::shared(store, &name, refresh, fresh, ask).await?;
+    Ok((reading, said))
 }
 
 /// One question to the host of `here`. Values go as `-f`: `gh` would take some for
@@ -416,7 +478,8 @@ fn rows<'a>(row: &'a Value, path: &str) -> impl Iterator<Item = &'a Value> {
     found.into_iter().flatten()
 }
 
-fn parse(reply: &Value, here: &Here, before: Option<Hosted>) -> Option<Hosted> {
+/// `due` is what was known to be required before, and then what is required now.
+fn parse(reply: &Value, here: &Here, before: Option<Hosted>, due: &mut Due) -> Option<Hosted> {
     let repo = reply
         .pointer("/data/repository")
         .filter(|r| r.is_object())?;
@@ -440,20 +503,26 @@ fn parse(reply: &Value, here: &Here, before: Option<Hosted>) -> Option<Hosted> {
     };
     pulls.sort_by_key(|p| words(p, "/state") != Some("OPEN"));
     let name = words(repo, "/nameWithOwner")?;
-    let theirs = |p: &Value| {
-        head(p)
-            .map(|commit| checks(commit, &[&p["baseRef"]]))
-            .unwrap_or_default()
-    };
     // A PR on this branch can have a different head. Never import its base
     // requirements into an unrelated local commit or a past merge.
-    let mut refs = vec![&repo["ref"]];
     if let Some(p) = pulls
         .first()
         .filter(|p| this(p) && words(p, "/state") == Some("OPEN"))
     {
-        refs.push(&p["baseRef"]);
+        let text = |path: &str| words(p, path).unwrap_or_default().to_string();
+        let (of, base) = ((text("/url"), text("/baseRefName")), &p["baseRef"]);
+        // Of the same base, once that is gone, the last known requirements count.
+        if base.is_object() || due.of != of {
+            let base = base.clone();
+            *due = Due { of, base };
+        }
     }
+    let theirs = |p: &Value| {
+        let due = if this(&p) { &due.base } else { &Value::Null };
+        head(p)
+            .map(|commit| checks(commit, &[&p["baseRef"], due]))
+            .unwrap_or_default()
+    };
     let pull = pulls
         .first()
         .and_then(|p| Some((pull(p, here, me)?, theirs(p))));
@@ -463,7 +532,7 @@ fn parse(reply: &Value, here: &Here, before: Option<Hosted>) -> Option<Hosted> {
         commit: here.commit.clone(),
         pushed_at: object.map(|_| known.unwrap_or_else(crate::now)),
         checks: object
-            .map(|commit| checks(commit, &refs))
+            .map(|commit| checks(commit, &[&repo["ref"], &due.base]))
             .unwrap_or_default(),
         pull: None,
     };

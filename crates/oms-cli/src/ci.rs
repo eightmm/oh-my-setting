@@ -158,12 +158,21 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
     let mut taken: Option<Taken> = None;
     let commit = clean(&here.commit, false);
     let short = scrub::head(&commit, 8);
+    // With --reviews the end of the pull request is the end of the watch, whatever is due.
+    let mut watch = github::Watch::new(store, here);
+    let mut look = async |refresh: bool| {
+        if reviews {
+            github::status(store, here, refresh).await
+        } else {
+            watch.look(refresh).await
+        }
+    };
     loop {
-        let mut reading = github::status(store, here, !looked).await?;
+        let mut reading = look(!looked).await?;
         // Others may have looked meanwhile.
         let age = oms_core::now() - reading.observed_at;
         if looked && reading.error.is_none() && age >= step.as_secs() as i64 {
-            reading = github::status(store, here, true).await?;
+            reading = look(true).await?;
         }
         looked = true;
         if let Some(error) = reading.error {

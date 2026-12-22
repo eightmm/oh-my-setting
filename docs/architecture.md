@@ -1116,6 +1116,13 @@ one, also a commit's watch that finds its pull request watched already, ends wit
 leaves the first at work. Each keeps its claim locked, so one that was killed refuses nobody.
 If the pull request goes on to another commit, or is closed or merged, while checks still run,
 the watch says so and ends with 1; one that begins after the merge waits for them.
+What its base required while it was open at the followed commit stays due there after that, and
+also when the base is gone: each name, from its app where one is set, has to pass among the
+checks of that commit, not those of the pull request's new head. Another pull request that is
+open at the commit brings the requirements of its own base instead. Only this watch knows them,
+not the shared answer, `--now`, `--reviews` or a later watch. The shared answer counts checks
+without their names, so the watch asks for itself when another session's answer shows a pull
+request or base that is new to it, or a pass where checks are required.
 With `--reviews` it goes on until others wrote something it
 has not told yet, also between two watches, or the pull request is closed (with 0, also while
 checks still run). Their words come quoted, with their role in the repository, and logs under

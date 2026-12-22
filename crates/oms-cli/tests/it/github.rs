@@ -909,6 +909,239 @@ fn a_merge_spares_the_checks_no_second_look_and_one_from_before_ends_no_watch() 
     });
 }
 
+/// A check that the named app ran.
+fn by(app: &str, name: &str, conclusion: &str) -> Value {
+    let mut row = done(name, conclusion);
+    row["checkSuite"]["app"] = json!({"slug": app});
+    row
+}
+/// Its base requires `must` of the app `ours`, and `any` of whichever.
+fn guarded(mut pull: Value) -> Value {
+    let checks =
+        json!([{"context": "must", "app": {"slug": "ours"}}, {"context": "any", "app": null}]);
+    pull["baseRef"]["branchProtectionRule"] =
+        json!({"requiresStatusChecks": true, "requiredStatusChecks": checks});
+    pull
+}
+/// All that such a base asks for but `must`, which is as given, if at all.
+fn ran(must: &[Value]) -> Value {
+    let others = [done("a", "SUCCESS"), by("theirs", "any", "SUCCESS")];
+    on(&[&others, must].concat())
+}
+
+#[test]
+fn what_the_base_required_is_due_for_the_commit_after_its_pull_request_went_on_or_ended() {
+    let green = || on(&[done("a", "SUCCESS")]);
+    // What the commit itself has by then, the exit code, and the words on that.
+    let all = &(ran(&[by("ours", "must", "SUCCESS")]), 0, "3 passed\n");
+    let none = &(green(), 1, "1 passed, 1 pending\n");
+    let name = by("ours", "must-not", "SUCCESS");
+    let name = &(ran(&[name]), 1, "3 passed, 1 pending\n");
+    let app = by("theirs", "must", "SUCCESS");
+    let app = &(ran(&[app]), 1, "3 passed, 1 pending\n");
+    let skipped = by("ours", "must", "SKIPPED");
+    let skipped = &(ran(&[skipped]), 1, "2 passed, 1 pending, 1 skipped\n");
+    let broke = "2 passed, 1 failed\nfailed: must (ci) https://";
+    let broke = &(ran(&[by("ours", "must", "FAILURE")]), 1, broke);
+    // With --reviews it is told what the checks are, as before.
+    let told = &(green(), 0, "1 passed\n");
+
+    let (plain, number, reviews) = (&[][..], &["--pr", "5"][..], &["--reviews"][..]);
+    let [moved, merged, closed] = [("OPEN", OTHER), ("MERGED", "@HERE@"), ("CLOSED", "@HERE@")];
+    let cases = [
+        (plain, moved, all),
+        (plain, merged, all),
+        (plain, closed, all),
+        (number, moved, all),
+        (number, merged, all),
+        (plain, moved, none),
+        (plain, merged, none),
+        (number, closed, none),
+        (plain, moved, name),
+        (number, merged, name),
+        (plain, closed, name),
+        (number, moved, app),
+        (plain, merged, app),
+        (plain, closed, app),
+        (plain, merged, skipped),
+        (plain, merged, broke),
+        (reviews, merged, told),
+    ];
+    std::thread::scope(|s| {
+        for (args, (state, head), (checks, code, words)) in cases {
+            s.spawn(move || {
+                let rig = rig();
+                let here = rig.git(&["rev-parse", "HEAD"]);
+                let pr =
+                    json!({"data": {"repository": {"pullRequest": {"headRefOid": here.trim()}}}});
+                rig.put("gh-pr.json", &pr.to_string());
+                rig.put("gh.log", "");
+                answer(&rig, green(), &[guarded(pull(5, "OPEN", "@HERE@"))]);
+                let watch = watching(&rig, args);
+                // The pull request vouches for nothing: its own checks are old, or of the
+                // commit it went on to. Its base may be gone or not.
+                let mut after = pull(5, state, head);
+                if *code != 0 {
+                    after["commits"]["nodes"][0]["commit"] = all.0.clone();
+                    after = guarded(after);
+                }
+                answer(&rig, checks.clone(), &[after]);
+                let out = watch.wait_with_output().unwrap();
+                let gone = match state {
+                    "OPEN" => "at 11111111 now, not at @; @ is not followed any more".into(),
+                    _ => state.to_lowercase(),
+                };
+                let text = format!("PR #5 is {gone}. checks of @: {words}");
+                let text = text.replace('@', &here[..8]);
+                assert!(
+                    said(&out).starts_with(&text) && out.status.code() == Some(*code),
+                    "{args:?} {state}, not {code} and {text}{out:?}"
+                );
+                // What it knows is not in the answer it leaves for the others, who ask for
+                // the commit and not by number.
+                if !args.is_empty() {
+                    return;
+                }
+                let before = calls(&rig);
+                let kept = ask(&mut rig.serve(), &rig, false)["reading"]["value"].take();
+                assert_eq!(kept["checks"]["pending"], 0, "{kept}");
+                assert_eq!(calls(&rig), before, "that was the answer it left");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_base_that_is_gone_still_counts_and_that_of_an_open_pull_request_counts_instead() {
+    let green = || on(&[done("a", "SUCCESS")]);
+    let all = || ran(&[by("ours", "must", "SUCCESS")]);
+    let open = |number: u64| pull(number, "OPEN", "@HERE@");
+    // A watch that saw the pull request open, with its base, while a required check was due.
+    let begun = |edit: &dyn Fn(Value) -> Value, object: Value| {
+        let rig = rig();
+        answer(&rig, object, &[edit(guarded(open(5)))]);
+        let watch = watching(&rig, &[]);
+        (rig, watch)
+    };
+    let same = |pull: Value| pull;
+    let ends = |rig: &Rig, watch: Child, code: i32, text: &str| {
+        let out = watch.wait_with_output().unwrap();
+        let text = text.replace('@', &rig.git(&["rev-parse", "HEAD"])[..8]);
+        let good = said(&out) == text && out.status.code() == Some(code);
+        assert!(good, "not {code} and {text}{out:?}");
+    };
+    let goes_on = |rig: &Rig, watch: &mut Child| {
+        let seen = calls(rig);
+        eventually("it looks on", || {
+            calls(rig) >= seen + 4 || watch.try_wait().unwrap().is_some()
+        });
+        assert!(watch.try_wait().unwrap().is_none(), "it ended early");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // Open still, and only its base is gone.
+            let (rig, mut watch) = begun(&same, green());
+            answer(&rig, green(), &[open(5)]);
+            goes_on(&rig, &mut watch);
+            answer(&rig, all(), &[open(5)]);
+            ends(&rig, watch, 0, "checks of @: 3 passed\n");
+        });
+        s.spawn(|| {
+            // The base asks for something else by now, or for nothing.
+            let (rig, watch) = begun(&same, green());
+            let mut free = open(5);
+            free["baseRef"]["branchProtectionRule"] = Value::Null;
+            answer(&rig, green(), &[free]);
+            ends(&rig, watch, 0, "checks of @: 1 passed\n");
+        });
+        s.spawn(|| {
+            // Another one of this commit has its own base, and nothing of the one before.
+            let (rig, watch) = begun(&same, green());
+            answer(&rig, green(), &[pull(5, "CLOSED", "@HERE@"), open(6)]);
+            ends(&rig, watch, 0, "checks of @: 1 passed\n");
+        });
+        s.spawn(|| {
+            // One that was merged long ago is none of those.
+            let (rig, watch) = begun(&same, green());
+            let both = [3, 5].map(|n| pull(n, "MERGED", "@HERE@"));
+            answer(&rig, green(), &both);
+            let text = "PR #3 is merged. checks of @: 1 passed, 1 pending\n";
+            ends(&rig, watch, 1, text);
+        });
+        for (checks, code, words) in [(all(), 0, "3 passed"), (green(), 1, "1 passed, 1 pending")] {
+            s.spawn(move || {
+                // Work in a fork: the checks are where the pull request is.
+                let there = |mut pull: Value| {
+                    pull["repository"]["nameWithOwner"] = json!("upstream/thing");
+                    pull
+                };
+                let (rig, watch) = begun(&there, on(&[]));
+                let mut after = there(pull(5, "MERGED", "@HERE@"));
+                after["commits"]["nodes"][0]["commit"] = checks;
+                answer(&rig, on(&[]), &[after]);
+                let text = format!("PR #5 is merged. checks of @: {words}\n");
+                ends(&rig, watch, code, &text);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_watch_takes_no_green_of_another_session_for_what_it_knows_to_be_required() {
+    let rig = rig();
+    let short = rig.git(&["rev-parse", "HEAD"])[..8].to_string();
+    let green = || on(&[done("a", "SUCCESS")]);
+    // Marks what the watch itself was told of the base, and not the other session.
+    let fake = fs::canonicalize(rig.home.join("bin/gh")).unwrap();
+    let script = format!(
+        "#!/bin/sh\nreply=$(sh '{}' \"$@\") || exit\nprintf '%s\\n' \"$reply\"\n\
+         case $WATCH$reply in yes*must*) : >\"$HOME/knows-main\" ;; yes*dev*) : >\"$HOME/knows-dev\" ;; esac\n",
+        fake.display()
+    );
+    rig.program("bin/gh", &script);
+    // Its base asks for nothing at first. GitHub gives it the next one when that is merged.
+    let mut stacked = pull(5, "OPEN", "@HERE@");
+    stacked["baseRefName"] = json!("dev");
+    answer(
+        &rig,
+        on(&[check("a", "IN_PROGRESS", "", START)]),
+        &[stacked],
+    );
+    // The other one looks all the time, so its answer is always the newest.
+    let mut other = rig.serve();
+    let mut watch = rig.command();
+    watch.args(["ci", "--every", "2", "--timeout", "1"]);
+    watch.env("WATCH", "yes").stdout(Stdio::piped());
+    let mut watch = watch.spawn().unwrap();
+    let mut knows = |base: &str| {
+        eventually("it asks what the base requires", || {
+            ask(&mut other, &rig, true);
+            rig.home.join(format!("knows-{base}")).exists()
+        });
+    };
+    knows("dev");
+    answer(&rig, green(), &[guarded(pull(5, "OPEN", "@HERE@"))]);
+    knows("main");
+    answer(&rig, green(), &[pull(5, "MERGED", "@HERE@")]);
+    eventually("it ends", || {
+        ask(&mut other, &rig, true);
+        watch.try_wait().unwrap().is_some()
+    });
+    let out = watch.wait_with_output().unwrap();
+    let text = format!("PR #5 is merged. checks of {short}: 1 passed, 1 pending\n");
+    assert_eq!((said(&out), out.status.code()), (text, Some(1)));
+
+    // Nobody else knows of that: not the other session, nor a look or a watch after it.
+    let seen = ask(&mut other, &rig, true)["reading"]["value"].take();
+    assert_eq!(seen["checks"]["state"], "passed", "{seen}");
+    let now = format!("PR #5 is merged. checks of {short}: 1 passed\n");
+    let later = format!("checks of {short}: 1 passed\n");
+    for (args, text) in [(&["--now"][..], now), (&["--every", "1"], later)] {
+        let out = rig.cli(&[&["ci"][..], args].concat());
+        assert_eq!((said(&out), out.status.code()), (text, Some(0)), "{args:?}");
+    }
+}
+
 #[test]
 fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
     let rig = rig();
