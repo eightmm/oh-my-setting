@@ -322,10 +322,15 @@ pub fn compare(parts: &[Part], runs: &[Option<&RunRecord>], main: Option<&str>) 
     let mut out = Comparison::default();
     let caller = main.and_then(provider::vendor);
     let mut seen = Vec::<(String, &str)>::new();
+    let mut answered = Vec::new();
     for (part, run) in parts.iter().zip(runs) {
+        let success = run.filter(|r| r.status == RunStatus::Succeeded);
+        if let Some(r) = success {
+            answered.push((part.label.as_str(), r));
+        }
         let model = run.and_then(|r| r.served_model.clone().or(r.model.clone()));
         let mut same_model_as = None;
-        if let Some(key) = run.and_then(served::identity) {
+        if let Some(key) = success.and_then(served::identity) {
             if let Some((_, first)) = seen.iter().find(|(k, _)| *k == key) {
                 same_model_as = Some((*first).to_owned());
             } else {
@@ -348,14 +353,6 @@ pub fn compare(parts: &[Part], runs: &[Option<&RunRecord>], main: Option<&str>) 
             tools: run.map_or(0, |r| r.tools),
         });
     }
-    let answered: Vec<(&str, &RunRecord)> = parts
-        .iter()
-        .zip(runs)
-        .filter_map(|(p, r)| {
-            r.filter(|r| r.status == RunStatus::Succeeded)
-                .map(|r| (&*p.label, r))
-        })
-        .collect();
     for answer in &out.answers {
         if let Some(first) = &answer.same_model_as {
             out.notes.push(format!(
@@ -1713,6 +1710,24 @@ mod tests {
         let notes = found.notes.join("\n");
         assert!(notes.contains("pi and codex are the same model"), "{notes}");
         assert!(notes.contains("claude used no tool"), "{notes}");
+        // Keep the failed run visible, but never count it as another opinion.
+        for status in [
+            RunStatus::Failed,
+            RunStatus::Cancelled,
+            RunStatus::Interrupted,
+        ] {
+            let mut missing = a.clone();
+            missing.status = status;
+            for pair in [[&missing, &b], [&b, &missing]] {
+                let partial = compare(&parts(&["first", "second"]), &pair.map(Some), None);
+                assert_eq!(partial.answers.len(), 2);
+                assert!(
+                    partial.answers.iter().all(|a| a.same_model_as.is_none()),
+                    "{partial:?}"
+                );
+                assert!(partial.differences.is_empty());
+            }
+        }
         // Kiro and AGY can report one underlying model with different punctuation.
         let mut agy = answer("r4", "claude-sonnet-5-5", &[], 1);
         agy.served_model = Some("claude-sonnet-5-5-medium".into());
