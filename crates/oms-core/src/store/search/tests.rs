@@ -195,6 +195,115 @@ fn scan_cap_at_segment_end_resumes_across_gap() {
     let _ = fs::remove_dir_all(dir);
 }
 
+/// Lists, one byte of `log` at a time from `at` on, occurrences that do not
+/// overlap and runs of `None`, which stands for a byte that was not kept.
+fn naive_scan(log: &[Option<u8>], query: &str, mut at: usize) -> (Vec<u64>, Vec<(u64, u64)>) {
+    let query: Vec<_> = query.bytes().map(Some).collect();
+    let (mut found, mut gaps) = (Vec::new(), Vec::new());
+    while at < log.len() {
+        let from = at as u64;
+        if log[at..].starts_with(&query) {
+            found.push(from);
+            at += query.len();
+        } else if log[at].is_some() {
+            at += 1;
+        } else {
+            at += log[at..].iter().take_while(|b| b.is_none()).count();
+            gaps.push((from, at as u64));
+        }
+    }
+    (found, gaps)
+}
+
+/// Follows the cursor from `start` to the end, as a caller does. Every page must
+/// move it forward, and together they must list what `naive_scan` does.
+fn check_pages(
+    parts: &[Part],
+    log: &[Option<u8>],
+    query: &str,
+    start: usize,
+    limit: usize,
+    cap: usize,
+    chunk: usize,
+) {
+    let layout: Vec<_> = parts.iter().map(|p| (p.at, p.size)).collect();
+    let case =
+        format!("{query:?} in {layout:?} at {start}, limit {limit}, cap {cap}, read {chunk}");
+    let again = |p: &Part| Part {
+        file: p.file.try_clone().unwrap(),
+        ..*p
+    };
+    let (mut found, mut gaps, mut cursor) = (Vec::new(), Vec::new(), Some(start as u64));
+    while let Some(at) = cursor {
+        let parts = parts.iter().map(again).collect();
+        let page = search_with_bounds(parts, query, at, limit, cap as u64, chunk).expect(&case);
+        cursor = page.next;
+        let ahead = cursor.is_none_or(|next| at < next && next < log.len() as u64);
+        assert!(ahead, "{case}: cursor {at} to {cursor:?}");
+        let end = cursor.unwrap_or(log.len() as u64);
+        for m in &page.matches {
+            assert!(
+                at <= m.offset && m.offset + query.len() as u64 <= end,
+                "{case}: match outside page"
+            );
+        }
+        for gap in &page.gaps {
+            assert!(
+                at <= gap.from && gap.from < gap.to && gap.to <= end,
+                "{case}: gap outside page"
+            );
+        }
+        let seen = &log[at as usize..end as usize];
+        let bounded = page.matches.len() <= limit && seen.iter().flatten().count() <= cap;
+        assert!(bounded, "{case}: too much from {at} to {cursor:?}");
+        found.extend(page.matches.iter().map(|m| m.offset));
+        gaps.extend(page.gaps.iter().map(|g| (g.from, g.to)));
+    }
+    let whole = |at: &u64| !log[*at as usize..][..query.len()].contains(&None);
+    assert!(found.iter().all(whole), "{case}: {found:?} crosses a gap");
+    assert_eq!((found, gaps), naive_scan(log, query, start), "{case}");
+}
+
+#[test]
+fn pages_agree_with_a_naive_scan_across_small_log_splits() {
+    // A cap or a read shorter than the query cannot hold a match, so the small
+    // ones below start at its length. Those of production are never shorter.
+    const { assert!(SCAN_CAP >= MAX_QUERY as u64 && CHUNK_SIZE >= MAX_QUERY) };
+    let dir = temp_dir("naive");
+    for (text, query) in [
+        ("aaa", "a"),
+        ("aaaaa", "aa"),
+        ("aaaaaaa", "aaa"),
+        ("aaabaab", "aab"),
+        ("각가가", "가"),
+        ("🔴🔴", "🔴"),
+    ] {
+        let (bytes, len, q) = (text.as_bytes(), text.len(), query.len());
+        let kept: Vec<_> = text.bytes().map(Some).collect();
+        let lost = [None; 3];
+        // A head and two tail parts, cut anywhere, `g` and `h` bytes apart.
+        for (a, b) in (0..len).flat_map(|a| (a + 1..=len).map(move |b| (a, b))) {
+            for (g, h) in [(0, 0), (0, 1), (1, 0), (2, 3)] {
+                let log = [&kept[..a], &lost[..g], &kept[a..b], &lost[..h], &kept[b..]].concat();
+                let parts = [
+                    make_part(&dir, "p0", 0, 0, None, &bytes[..a]),
+                    make_part(&dir, "p1", (a + g) as u64, 0, None, &bytes[a..b]),
+                    make_part(&dir, "p2", (b + g + h) as u64, 0, None, &bytes[b..]),
+                ];
+                // The second start can be inside a match, a character or a gap.
+                for start in [0, a + g / 2] {
+                    for limit in 1..=3 {
+                        for (cap, chunk) in [(q, q), (2 * q + 1, q + 1), (64, q), (64, 64)] {
+                            check_pages(&parts, &log, query, start, limit, cap, chunk);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 #[test]
 fn multi_chunk_single_line_matches_across_64k_boundary() {
     let dir = temp_dir("64k");
