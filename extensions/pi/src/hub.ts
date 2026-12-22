@@ -48,6 +48,14 @@ export function terminals(): Promise<TerminalSession[]> {
 	});
 }
 
+/**
+ * The facts of a run, also while it is at work: where it was tried before and why it moved on, the
+ * model chosen and the one its provider names. Findings come when a worker ends, so those of a live
+ * run are of one before.
+ */
+const sofar = (run: Run): string =>
+	facts(isLive(run) ? { ...run, findings: [], served_model: run.served_model && format.flat(run.served_model) } : run);
+
 export class Hub implements Component {
 	private readonly host: HubHost;
 	private tab: Tab;
@@ -242,14 +250,16 @@ export class Hub implements Component {
 				this.host.core.call("agent.events", { id: run.id }).then(({ events }) => events, () => []),
 			]);
 			if (this.closed || this.reader !== reader) return;
-			const head = [facts(full), format.timeline(events)].filter(Boolean).join("\n");
+			const head = [sofar(full), format.timeline(events)].filter(Boolean).join("\n");
 			const comparison = format.workspaceComparison(workspace_comparison);
 			// The candidates hold what the route says of the chosen one and the skipped.
 			const chosen = new Set(full.candidates?.find((c) => c.outcome === "chosen")?.reasons);
 			const notes = full.candidates?.length ? full.route.filter((r) => !chosen.has(r) && !r.startsWith("skipped ")) : full.route;
 			const route = [...format.why(full.candidates ?? []), format.clean(notes.join("; "))].filter(Boolean).join("\n");
 			const body = format.clean(text || said(full));
-			const output = body.trim() ? heading(full) + body : isLive(full) ? "No output yet." : "No output captured.";
+			// The core keeps a worker's text when it ends: after a failed attempt, not that of the one at work.
+			const whose = isLive(full) && full.attempts.length ? "Output of the last worker that ended:\n" : heading(full);
+			const output = body.trim() ? whose + body : isLive(full) ? "No output yet." : "No output captured.";
 			reader.text = [head, comparison, route].filter(Boolean).join("\n") + "\n\n" + output;
 		}
 		await this.load();
@@ -553,10 +563,11 @@ export class Hub implements Component {
 		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
 		const marked = this.runs.find((r) => r.id === this.marked);
 		const known = current.route.filter((r) => r.startsWith("overlap: "));
-		// The lines of an isolated child begin with its status.
-		const child = current.backend ? facts(current) : "";
-		const activity = this.cancelling.has(current.id) ? "Cancel requested; waiting for the run to stop." : format.activity(current) ?? (child ? "" : current.status);
-		const note = isLive(current) ? [activity, ...known, child].filter(Boolean).join("\n") : detail(current, patch, marked);
+		// A worker's facts begin with its status and would repeat the overlaps; a command has neither attempts nor a model.
+		const command = current.action === "job" || current.action === "remote";
+		const worker = command || !isLive(current) ? "" : sofar({ ...current, route: current.route.filter((r) => !r.startsWith("overlap: ")) });
+		const activity = this.cancelling.has(current.id) ? "Cancel requested; waiting for the run to stop." : format.activity(current) ?? (worker ? "" : current.status);
+		const note = isLive(current) ? [activity, ...known, worker].filter(Boolean).join("\n") : detail(current, patch, marked);
 		const below = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}

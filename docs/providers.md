@@ -767,8 +767,8 @@ OMS strips the suffix, a `provider/` prefix and a date stamp, then compares with
 the model it asked for. The same model says nothing. Another model of the same
 vendor adds a note ("served X instead of Y") to the run record and result. A model
 of another vendor (asked for Gemini, served Claude) sets `served_mismatch`, is
-said plainly in the result, shows as `≠model` in the Agent Hub, and does not clear
-the provider's recent failures. If you named the model, the run fails with
+flagged in the result and Agent Hub report, shows as `≠model` in the HUD, and
+does not clear the provider's recent failures. If you named the model, the run fails with
 `model_substituted` and keeps the text; without a named model it stays a success of
 what ran, never of Gemini. The check applies to every provider that reports a served model.
 
