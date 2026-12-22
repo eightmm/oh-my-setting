@@ -30,8 +30,12 @@ start. `oms doctor --deep` shows that as `conflict` on the `Pi extensions` line.
 
 On Pi 1.10.0 the default adapter wrote `-builtin:mcp` to a disposable
 profile. An explicit `createMcpAdapter({config})` instance answered a local
-stdio echo without changing settings. This does not establish that servers
-registered by other extensions will start only once or inherit OMS policy.
+stdio echo without changing settings. On a cold profile the adapter's `lazy`
+server started once for discovery and again for the call. `lazy-keep-alive`
+used one connection. With a separate server registered by another extension,
+we saw one initialization per server and one echo call. The adapter still
+reads Pi's registered servers, so a supplied config alone is not an isolation
+boundary or an OMS approval policy.
 
 In a network-isolated test of the web package's stdio server, retrieval-only
 mode and a SearXNG allowlist rejected other providers. Even with only
