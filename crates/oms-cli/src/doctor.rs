@@ -21,9 +21,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The packages `scripts/install.sh --with` installs; a test keeps both in step.
-const PACKAGES: [(&str, &str, &str); 4] = [
-    ("Pi subagents", "pi-subagents", child::VERSION),
+/// The packages `scripts/install.sh --with` installs in Pi; a test keeps both in step.
+const PACKAGES: [(&str, &str, &str); 3] = [
     ("Pi lsp", "@ian-pascoe/pi-lsp", "0.15.6"),
     ("Pi mobile", "pi-mobile", "0.4.0"),
     ("Pi charts", "@howaboua/pi-unicode-charts", "0.1.7"),
@@ -151,6 +150,7 @@ pub async fn tools(paths: &Paths, deep: bool) -> Vec<Tool> {
         ),
     );
     all.extend(oms);
+    all.push(child_profile(paths));
     if let Some(listed) = &listed {
         all.extend(packages(paths, &agent, listed));
     }
@@ -612,7 +612,8 @@ fn npm_name(source: &str) -> Option<&str> {
 
 /// The child profile as a run would find it. Pi's settings have no say there, so they are
 /// not asked: neither those of the main session nor its own.
-fn child_profile(paths: &Paths, name: &str, install: &str) -> Tool {
+fn child_profile(paths: &Paths) -> Tool {
+    let (name, install) = ("Pi subagents", "scripts/install.sh --with subagents");
     let (state, note) = match child::installed(paths) {
         Ok(_) => {
             let note = "isolated child profile; runtime not probed";
@@ -625,8 +626,11 @@ fn child_profile(paths: &Paths, name: &str, install: &str) -> Tool {
         Err(Fault::Absent) => ("available", format!("install it: {install}")),
         Err(e @ Fault::Unreadable(_)) => (NOT_CONFIGURED, e.to_string()),
         Err(e @ Fault::Unowned(_)) => (NOT_CONFIGURED, format!("unmanaged child profile: {e}")),
+        Err(e @ Fault::Interrupted) => (
+            NOT_INSTALLED,
+            format!("{e}; possible interrupted upgrade; run {install}"),
+        ),
         Err(e @ Fault::Damaged(_)) => {
-            // Alone, --with can take a damaged one for installed.
             let again = "scripts/install.sh --without subagents, then --with subagents";
             (NOT_INSTALLED, format!("{e}; run {again}"))
         }
@@ -639,9 +643,6 @@ fn packages(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Vec<Tool>
     let ours = std::fs::read_to_string(paths.state.join("packages")).unwrap_or_default();
     let one = |(display, name, tested): (&'static str, &str, &str)| {
         let install = format!("scripts/install.sh --with {}", &display["Pi ".len()..]);
-        if name == "pi-subagents" {
-            return child_profile(paths, display, &install);
-        }
         let Some((source, on)) = listed.iter().find(|(s, _)| npm_name(s) == Some(name)) else {
             return Tool::new(display, "available", format!("install it: {install}"));
         };
@@ -886,7 +887,8 @@ mod tests {
     #[test]
     fn the_pins_are_the_ones_the_installer_installs() {
         let script = include_str!("../../../scripts/install.sh");
-        for (display, name, version) in super::PACKAGES {
+        let child = ("Pi subagents", "pi-subagents", super::child::VERSION);
+        for (display, name, version) in super::PACKAGES.into_iter().chain([child]) {
             let line = format!("{}) echo npm:{name}@{version} ;;", &display[3..]);
             assert!(script.contains(&line), "{line}");
         }

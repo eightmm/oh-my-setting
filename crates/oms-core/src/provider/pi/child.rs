@@ -37,6 +37,8 @@ pub enum Fault {
     Unowned(&'static str),
     /// The installer's, of this version instead of [`VERSION`].
     Version(String),
+    /// Two valid pins are recorded while the installer upgrades its private copy.
+    Interrupted,
     /// The installer's, but not whole.
     Damaged(&'static str),
     /// Our own extension is missing, which comes with OMS and not with the package.
@@ -49,7 +51,7 @@ impl std::fmt::Display for Fault {
             Self::Absent => "pi-subagents is not installed",
             Self::Unreadable(why) => why,
             Self::Unowned(why) | Self::Damaged(why) => why,
-            Self::Version(_) => "the subagents packages are not the pinned one",
+            Self::Version(_) | Self::Interrupted => "the subagents packages are not the pinned one",
             Self::Host => "an extension of the child host is not installed",
         })
     }
@@ -240,22 +242,27 @@ pub fn installed(paths: &Paths) -> std::result::Result<Installed, Fault> {
     let manifest = read(&package.join("package.json"), 65536)?;
     // The whole file, so a second package is a mismatch.
     let record = read(&root.join("packages"), 256)?.unwrap_or_default();
-    let record = record.trim_end();
-    match record.strip_prefix("npm:pi-subagents@") {
-        Some(VERSION) => {}
-        Some(other)
-            if !other.is_empty() && other.bytes().all(|b| b.is_ascii_digit() || b == b'.') =>
-        {
-            return Err(Fault::Version(other.into()));
-        }
-        None if record.is_empty() && manifest.is_none() => return Err(Fault::Absent),
-        None if record.is_empty() => {
+    // Match the installer's ownership checks on the same bounded read, even for doctor.
+    fn pin(line: &str) -> Option<&str> {
+        let version = line.strip_prefix("npm:pi-subagents@")?;
+        let mut parts = version.split('.');
+        (parts.clone().count() == 3
+            && parts.all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())))
+        .then_some(version)
+    }
+    let mut pins = record.split_terminator('\n').map(pin);
+    match (pins.next(), pins.next(), pins.next()) {
+        (Some(Some(VERSION)), None, None) => {}
+        (Some(Some(other)), None, None) => return Err(Fault::Version(other.into())),
+        (Some(Some(_)), Some(Some(_)), None) => return Err(Fault::Interrupted),
+        (None, _, _) if manifest.is_none() => return Err(Fault::Absent),
+        (None, _, _) => {
             return Err(Fault::Unowned(
                 "the pi-subagents there is not recorded as installed by OMS",
             ));
         }
         _ => {
-            return Err(Fault::Damaged(
+            return Err(Fault::Unowned(
                 "the subagents packages are not the pinned one",
             ));
         }

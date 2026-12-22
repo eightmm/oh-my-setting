@@ -225,7 +225,9 @@ fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
     let all = deep(&rig);
     assert!(line(&all, "Pi settings").contains("cannot read settings.json"));
     assert!(line(&all, "Pi ").contains("unsupported version"));
-    assert!(!all.iter().any(|l| l.contains("install it: scripts")));
+    // The child profile is none of Pi's packages, so what is known of it is still said.
+    let offered = all.iter().filter(|l| l.contains("install it: scripts"));
+    assert_eq!(offered.collect::<Vec<_>>(), [line(&all, "Pi subagents")]);
 
     rig.put(
         "else/settings.json",
@@ -252,6 +254,7 @@ fn a_child_profile_is_installed_only_where_a_run_would_take_it() {
     let ask = json!({"action": "ask", "task": "x", "cwd": rig.repo, "details": true,
         "provider": "pi", "model": "loop/m",
         "requirements": {"backend": "pi-subagents", "preference": "local-only"}});
+    let again = "--without subagents, then --with";
     // The same files, as `doctor` shows them and as the check before a run takes them.
     let mut look = |what: &str, state: &str, words: &str| {
         let tools = rig.json(&["doctor"])["tools"].clone();
@@ -260,6 +263,9 @@ fn a_child_profile_is_installed_only_where_a_run_would_take_it() {
         let note = row["note"].as_str().unwrap();
         assert_eq!(row["state"], state, "{what}: {row}");
         assert!(note.contains(words), "{what}: {row}");
+        // Only damaged files of ours are to be taken out first.
+        let damaged = [again, "entry missing"].contains(&words);
+        assert_eq!(note.contains("--without"), damaged, "{what}: {row}");
         let routes = core.call("route.resolve", ask.clone()).unwrap()["routes"].take();
         let said = routes[0]["excluded"].as_str().unwrap_or_default();
         let refused = said.strip_prefix("no private child host: ");
@@ -307,12 +313,17 @@ fn a_child_profile_is_installed_only_where_a_run_would_take_it() {
     look("linked profile", "not configured", "unmanaged");
     fs::remove_file(&profile).unwrap();
     fs::rename(&moved, &profile).unwrap();
-    // A run reads no settings of this profile, so they decide nothing.
+    // A run reads no settings of this profile or of the main session, so they decide nothing.
     put("subagents/settings.json", "{ // mine\n}");
+    rig.put(".pi/agent/settings.json", "{ // mine\n}");
     look("whole", "installed", "runtime not probed");
 
-    let again = "--without subagents, then --with";
-    let two = format!("{pin}npm:mine@1.0.0\n");
+    // Records that the installer refuses, whatever it is asked.
+    let mixed = format!("{pin}npm:mine@1.0.0\n");
+    let latest = "npm:pi-subagents@latest\n";
+    let theirs = "unmanaged";
+    let malformed = format!("{pin}npm:pi-subagents@0..2\n");
+    let three = pin.repeat(3);
     let long = format!("{pin}{}npm:mine@1.0.0\n", "\n".repeat(256));
     let other = [
         named("pi-other", "0.91.0", "./bundle/index.js"),
@@ -324,7 +335,10 @@ fn a_child_profile_is_installed_only_where_a_run_would_take_it() {
         (mark, None, "not configured", "unmanaged"),
         (mark, Some("mine\n"), "not configured", "unmanaged"),
         (record, None, "not configured", "unmanaged"),
-        (record, Some(&two), "not installed", again),
+        (record, Some(&mixed), "not configured", theirs),
+        (record, Some(latest), "not configured", theirs),
+        (record, Some(&malformed), "not configured", theirs),
+        (record, Some(&three), "not configured", theirs),
         (record, Some(&long), "not configured", "cannot read"),
         (manifest, None, "not installed", again),
         (manifest, Some("{"), "not installed", again),
@@ -346,6 +360,13 @@ fn a_child_profile_is_installed_only_where_a_run_would_take_it() {
     let version = look("older", "unsupported version", "tested with 0.91.0; run");
     assert_eq!(version, "0.90.0");
     install();
+    // Both pins, as the installer keeps them during an upgrade. If Pi was done with it, all
+    // that `--with` has left to do is this record.
+    put(record, &format!("npm:pi-subagents@0.90.0\n{pin}"));
+    let finish = "possible interrupted upgrade; run scripts/install.sh --with subagents";
+    look("interrupted", "not installed", finish);
+    put(record, pin);
+    look("finished", "installed", "runtime not probed");
 
     // There, but not to be read, is not the same as not there. A pipe keeps nobody waiting.
     for file in [mark, record, manifest, entry, ours] {
