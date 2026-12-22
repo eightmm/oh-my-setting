@@ -221,7 +221,7 @@ impl Manager {
             }
         };
         self.feed(call.id, None);
-        if isolated && std::fs::remove_dir_all(self.store.dir(call.id).join("child")).is_err() {
+        if isolated && child::cleanup(&self.store.dir(call.id)).is_err() {
             self.update(call.id, |run| {
                 run.route
                     .push("could not remove the private child profile".into())

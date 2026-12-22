@@ -1464,8 +1464,27 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             "pi-subagents: original child failure"
         );
         assert!(failed["usage"].is_null());
-        let duplicate = core.finish("duplicate child-prompt", leaf);
+        let duplicate = core.finish("duplicate child-prompt", leaf.clone());
         assert_eq!(kind(&duplicate), "malformed_output", "{duplicate}");
+
+        let mut crashed = rig.serve();
+        let hung = crashed.run("hang-child child-prompt", leaf);
+        let runs = rig.home.join(".local/state/oms/runs");
+        let child_dir = runs.join(&hung).join("child");
+        crate::rig::eventually("child host is up", || child_dir.join("ready").is_file());
+        let runs_before = fs::read_dir(&runs).unwrap().count();
+        crashed.child.kill().unwrap();
+        crashed.child.wait().unwrap();
+        let mut recovered = rig.serve();
+        let interrupted = recovered.wait(&hung);
+        assert_eq!(interrupted["status"], "interrupted", "{interrupted}");
+        assert_eq!(fs::read_dir(&runs).unwrap().count(), runs_before);
+        assert_eq!(rig.model_calls().len(), 3);
+        assert_eq!(
+            fs::read_to_string(runs.join(&hung).join("fixture-starts")).unwrap(),
+            "started\n"
+        );
+        assert!(!child_dir.exists(), "{}", child_dir.display());
         drop(quit);
     });
 }

@@ -567,8 +567,14 @@ uses only this model, thinking off and a tool-free built-in delegate. Supply all
 necessary information in the task. No file tools, writes, profile, effort,
 resume, live steering, nested delegation or supervisor calls. This is not an OS
 sandbox. An explicit backend request does not fall back to a native worker.
+Before dispatch, an instruction can be `queued` for the initial prompt, then
+`in_prompt`. Neither means a running child accepted or acted on a direction.
 The child ID in `provider_session` identifies the package run, not a resumable
 login session. OMS counts the terminal usage once, not Pi's mirrored entry.
+On exit or recovery after an interrupted run, OMS tries to remove the temporary
+`child` home. Its marker must match the run and directory identity. Unmarked,
+moved or replaced profiles are left alone; check the run's route or recovery
+events for a cleanup failure. Recovery does not repeat the request.
 
 **History.** With a `task_kind`, `quality-first` or `latency-first`, automatic
 choices are compared independently using the same minimum of 8 adoption

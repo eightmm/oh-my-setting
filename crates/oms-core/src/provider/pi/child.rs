@@ -3,7 +3,7 @@
 use super::*;
 use std::fs;
 use std::io::Read;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
 pub(crate) const VERSION: &str = "0.91.0";
 const ENTRY: &str = "./bundle/index.js";
@@ -50,6 +50,12 @@ pub(crate) fn prepare(
     }
     // Not recursive: a folder, file or link already at `dir` is an error.
     fs::DirBuilder::new().mode(0o700).create(dir)?;
+    // The backend choice alone does not prove creation: a run can die before
+    // prepare(), or be refused because a profile already exists.
+    if let Err(e) = ownership_marker(dir).and_then(|path| fs::File::create_new(path).map(drop)) {
+        let _ = fs::remove_dir(dir);
+        return Err(e.into());
+    }
 
     let settings = serde_json::json!({
         "subagents": {
@@ -117,6 +123,37 @@ pub(crate) fn prepare(
             .into_bytes(),
         env: env.map(|(k, v)| (k.to_string(), v.to_string())).into(),
     })
+}
+
+fn ownership_marker(dir: &Path) -> std::io::Result<PathBuf> {
+    let run = dir
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    let meta = fs::symlink_metadata(dir)?;
+    if !meta.is_dir() || meta.mode() & 0o077 != 0 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(dir.join(format!(".oms-{}-{}-{}", run, meta.dev(), meta.ino())))
+}
+
+/// Only the per-run HOME, never the package profile. Refuse links, moves and
+/// unknown directories, including profiles made before ownership was recorded.
+pub(crate) fn cleanup(run: &Path) -> std::io::Result<bool> {
+    if !fs::symlink_metadata(run)?.is_dir() {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    let dir = run.join("child");
+    let marker = match ownership_marker(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        result => result?,
+    };
+    if !fs::symlink_metadata(marker).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(true)
 }
 
 fn host<'a>(paths: &Paths, model: &'a ModelInfo) -> crate::types::Result<Host<'a>> {
@@ -268,6 +305,39 @@ pub(crate) fn events(row: &Value, owner: &str, model: &str) -> Vec<Event> {
     events.push(Event::Text(text(&reply["result"], "text").into()));
     events.push(Event::Done(None));
     events
+}
+
+#[test]
+fn cleanup_requires_the_original_private_directory_in_the_same_run() {
+    let root = std::env::temp_dir().join(format!("oms-child-cleanup-{}", std::process::id()));
+    let create = |dir: &Path| fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
+    create(&root);
+    let first = root.join("a");
+    let other = root.join("b");
+    create(&first);
+    create(&other);
+    let dir = first.join("child");
+    assert!(!cleanup(&first).unwrap());
+    create(&dir);
+    fs::write(dir.join("keep"), "user").unwrap();
+    assert!(cleanup(&first).is_err());
+    let mark = ownership_marker(&dir).unwrap();
+    fs::write(&mark, "").unwrap();
+    let moved = other.join("child");
+    fs::rename(&dir, &moved).unwrap();
+    assert!(cleanup(&other).is_err());
+    std::os::unix::fs::symlink(&moved, &dir).unwrap();
+    assert!(cleanup(&first).is_err());
+    fs::remove_file(&dir).unwrap();
+    create(&dir);
+    fs::write(mark, "").unwrap();
+    assert!(cleanup(&first).is_err());
+    fs::remove_dir_all(&dir).unwrap();
+    fs::rename(moved, &dir).unwrap();
+    assert_eq!(fs::read_to_string(dir.join("keep")).unwrap(), "user");
+    assert!(cleanup(&first).unwrap());
+    assert!(!dir.exists());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
