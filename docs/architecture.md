@@ -1110,6 +1110,9 @@ Watches take over one at a time, under `cache/work.lock`, so of
 several that start at once one stays; one that waits two seconds for its turn in vain ends
 with an error. If the one before may still be at work and cannot be told, as its cancel cannot
 be saved, it stays the only watch, and the new one ends with an error that names it.
+A watch refuses to start if its run directory exists but the record is unreadable or names a
+different run. `--now` still works. With no local run directory, as for a command started on
+another computer, the watch runs independently and cannot replace another watch.
 A watch that is over gives up what no later one has taken since, so whatever its job does next
 is not ended in its place. One job has one watch of a commit or pull request at a time: a second
 one, also a commit's watch that finds its pull request watched already, ends with an error and

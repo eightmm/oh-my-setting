@@ -92,7 +92,7 @@ pub(crate) fn newest_first(runs: &mut [RunRecord]) {
     runs.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
 }
 
-fn plain_id(id: &str) -> bool {
+pub fn plain_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
@@ -259,7 +259,7 @@ impl Store {
     }
     /// Only a missing run directory means the record is gone. A read failure alone
     /// says nothing about whether the run is still at work.
-    pub(crate) fn known(&self, id: &str) -> Result<Option<RunRecord>> {
+    pub fn known(&self, id: &str) -> Result<Option<RunRecord>> {
         match self.load(id) {
             Err(_) if plain_id(id) && !self.dir(id).try_exists()? => Ok(None),
             found => found.map(Some),

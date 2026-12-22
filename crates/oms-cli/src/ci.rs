@@ -81,11 +81,7 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
             }
         });
     }
-    // In a worker the mark names the worker, which nobody may end for this.
-    let me = std::env::var(RUN_ENV)
-        .or_else(|_| std::env::var(OLD_RUN_ENV))
-        .ok();
-    let me = me.filter(|me| store.load(me).is_ok_and(|run| run.action == Action::Job));
+    let me = own_job(&store)?;
     let place = here.worktree.display().to_string();
     let mut taken = None;
     if let Some(me) = &me {
@@ -125,6 +121,28 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
     };
     say!("{text}");
     Ok(code)
+}
+
+/// The job this watch runs in, by whose name a later watch ends it. None in a shell, or in a
+/// worker: the mark names that one, and nobody may end it for this. None also where this store
+/// has no such run, as for a command that `oms on` started from another computer. A record that
+/// is there but cannot be trusted is an error: nobody could end the watch, or know of it.
+fn own_job(store: &Store) -> Result<Option<String>> {
+    let mark = std::env::var(RUN_ENV).or_else(|_| std::env::var(OLD_RUN_ENV));
+    let Some(id) = mark.ok().filter(|id| oms_core::store::plain_id(id)) else {
+        return Ok(None);
+    };
+    let why = match store.known(&id) {
+        Ok(None) => return Ok(None),
+        Ok(Some(run)) if run.id == id => return Ok((run.action == Action::Job).then_some(id)),
+        Ok(Some(_)) => "it is of another run".into(),
+        Err(e) => e.message,
+    };
+    let text = format!(
+        "cannot verify the record of run {id}, in which this watch began ({why}). No later watch \
+         could end it, so it ends now; nothing was cancelled. `oms ci --now` still looks once"
+    );
+    Err(Failure::new(FailureKind::Unknown, text))
 }
 
 /// Others' text as it may be shown. The whole of it comes through here, once, before

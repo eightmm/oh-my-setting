@@ -1,9 +1,10 @@
 //! What GitHub says, through a stand-in for `gh`.
 use crate::rig::{Client, ReadOnly, Rig, alive, eventually};
+use oms_core::store::Store;
 use serde_json::{Value, json};
 use std::{
     fs,
-    os::unix::fs::symlink,
+    os::unix::fs::{PermissionsExt, symlink},
     path::Path,
     process::{Child, Output, Stdio},
     time::Instant,
@@ -1324,6 +1325,118 @@ fn a_second_watch_of_the_same_in_one_job_is_refused_and_the_first_keeps_its_work
     for id in [&job, &last] {
         c.call("agent.cancel", json!({"id": id})).unwrap();
     }
+}
+
+#[test]
+fn a_watch_whose_job_cannot_be_verified_ends_at_once_and_one_outside_of_a_job_goes_on_alone() {
+    let rig = rig();
+    // Checks that passed end a watch, but not one that waits for reviews.
+    let five = [pull(5, "OPEN", "@HERE@")];
+    answer(&rig, on(&[done("a", "SUCCESS")]), &five);
+    let none = json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": {}}}});
+    rig.put("gh-reviews.json", &none.to_string());
+    let store = Store::open(&rig.home.join(".local/state/oms")).unwrap();
+    let record = |id: &str| store.dir(id).join("run.json");
+    let mut c = rig.serve();
+    let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
+    let watch = format!("{} ci --every 1", env!("CARGO_BIN_EXE_oms"));
+    let start = |c: &mut Client, command: &str| {
+        let params = json!({
+            "command": command, "cwd": rig.repo.display().to_string(),
+            "env": {"PATH": &path, "HOME": rig.home.display().to_string()}
+        });
+        let run = c.call("job.start", params).unwrap()["run"].take();
+        run["id"].as_str().unwrap().to_string()
+    };
+    let worker = c.finish("look", json!({}))["id"].take();
+    let worker = worker.as_str().unwrap();
+    // It is over, so nothing but this test writes its record.
+    let job = start(&mut c, "true");
+    c.wait(&job);
+    let whole = fs::read(record(&job)).unwrap();
+
+    let ask = |mark: Option<(&str, &str)>, how: &str| {
+        let out = rig.command().args(["ci", how]).envs(mark).output().unwrap();
+        let why = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), said(&out), why)
+    };
+    let now = ask(None, "--now");
+    assert_eq!(now.0, Some(0), "{now:?}");
+    let at_work = |id: &str| {
+        let place = rig.repo.to_str().unwrap();
+        let has = |work: &[&str]| store.recall("work", work).as_deref() == Some(id);
+        has(&["ci", place]) && has(&["ci", place, "someone/thing#5"]) && !store.cancel_requested(id)
+    };
+    // A core from before the new name sets only the old one.
+    for name in ["OMS_RUN", "OMS_V2_RUN"] {
+        let before = start(&mut c, &format!("{watch} --reviews"));
+        eventually("it has the work", || at_work(&before));
+        let cut = whole[..whole.len() / 2].to_vec();
+        let of = |id: &str| Some(fs::read(record(id)).unwrap());
+        for (found, why) in [
+            (Some(cut), "EOF while parsing"),
+            (None, "No such file"),
+            (of(&before), "of another run"),
+            (of(worker), "of another run"),
+        ] {
+            match found {
+                Some(found) => fs::write(record(&job), found).unwrap(),
+                None => fs::remove_file(record(&job)).unwrap(),
+            }
+            let mark = Some((name, &*job));
+            let (code, text, said) = ask(mark, "--every=1");
+            assert_eq!((code, &*text), (Some(1), ""), "{name} {why}: {said}");
+            assert!(said.contains(&format!("run {job}")), "{said}");
+            assert!(said.contains(why), "not {why}: {said}");
+            assert_eq!(ask(mark, "--now"), now, "{name} {why}");
+            assert!(at_work(&before), "{name} {why}");
+        }
+        fs::write(record(&job), &whole).unwrap();
+
+        // In a shell, in a worker, and in what `oms on` started from another computer.
+        std::thread::scope(|s| {
+            for mark in [None, Some(""), Some(worker), Some("m1")] {
+                s.spawn(move || {
+                    let (code, text, why) = ask(mark.map(|id| (name, id)), "--every=1");
+                    let good = code == Some(0) && text.ends_with(": 1 passed\n");
+                    assert!(good, "{name} {mark:?}: {text}{why}");
+                });
+            }
+        });
+        assert!(
+            at_work(&before),
+            "{name}: a watch outside of a job ends no other"
+        );
+        // With its record whole, that of the job does.
+        let (code, _, why) = ask(Some((name, &*job)), "--every=1");
+        assert_eq!(code, Some(0), "{name}: {why}");
+        assert_eq!(c.wait(&before)["status"], "cancelled", "{name}");
+    }
+    // Where nobody may look for a run, none is known to be missing. That stops no root.
+    if !rustix::process::geteuid().is_root() {
+        let runs = rig.home.join(".local/state/oms/runs");
+        let allow = |mode| fs::set_permissions(&runs, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o600);
+        let (code, text, why) = ask(Some(("OMS_RUN", &*job)), "--every=1");
+        allow(0o700);
+        assert_eq!((code, &*text), (Some(1), ""), "{why}");
+        assert!(why.contains("Permission denied"), "{why}");
+    }
+
+    // In the job's own shell: it says why, and what waits for the checks does not run.
+    let go = "n=100; until [ -e ~/go ]; do n=$((n-1)); [ $n -gt 0 ] || exit 2; sleep 0.1; done";
+    let last = start(&mut c, &format!("{go}; {watch} && echo >~/went-on"));
+    let on_record = || store.load(&last).is_ok_and(|run| run.child.is_some());
+    eventually("its process is on record", on_record);
+    fs::write(record(&last), "{").unwrap();
+    rig.put("go", "");
+    let run = c.wait(&last);
+    let text = run["summary"].as_str().unwrap();
+    assert!(
+        run["status"] == "failed" && text.contains(&format!("run {last}")),
+        "{run}"
+    );
+    assert!(!rig.home.join("went-on").exists());
 }
 
 #[test]
