@@ -41,6 +41,26 @@ enum Verdict {
     Bad(String),
 }
 
+/// Work that this watch has taken over, given up when the watch ends in whatever way: what
+/// its job does after that is no watch, and no later one is to end it.
+struct Taken<'a> {
+    store: &'a Store,
+    me: &'a str,
+    place: &'a str,
+    pull: Option<String>,
+    /// Locked while this watch lives, so that no other of its job takes the same.
+    _held: std::fs::File,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        let pull = self.pull.as_deref();
+        let key: Vec<&str> = ["ci", self.place].into_iter().chain(pull).collect();
+        // Should that fail, what the watch found counts all the same.
+        let _ = self.store.release(&key, self.me);
+    }
+}
+
 pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
     let store = Store::open(&Paths::from_env()?.state)?;
     let here = match &asked.pr {
@@ -67,15 +87,23 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
         .ok();
     let me = me.filter(|me| store.load(me).is_ok_and(|run| run.action == Action::Job));
     let place = here.worktree.display().to_string();
+    let mut taken = None;
     if let Some(me) = &me {
         // A later watch of the same worktree, or of the same pull request from there, ends
         // this one without a word: `owner/name#N` stands for a pull request, which a watch
         // of a commit takes as well once it knows its own.
         let pull = here.asked();
         let key: Vec<&str> = ["ci", &*place].into_iter().chain(pull.as_deref()).collect();
-        if !store.take_over(&key, None, me)? {
+        let Some(held) = store.take_over(&key, None, me)? else {
             return Ok(ExitCode::from(REPLACED));
-        }
+        };
+        taken = Some(Taken {
+            store: &store,
+            me,
+            place: &place,
+            pull,
+            _held: held,
+        });
     }
     let verdict = tokio::select! {
         verdict = wait(&store, &here, &asked, me.as_deref()) => verdict?,
@@ -87,7 +115,8 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
     };
     // The mark may have come after the last look for it. Then the later watch tells the
     // verdict, also a good one: what waits for that would run twice.
-    if me.is_some_and(|me| store.cancel_requested(&me)) {
+    drop(taken);
+    if me.as_deref().is_some_and(|id| store.cancel_requested(id)) {
         return Ok(ExitCode::from(REPLACED));
     }
     let (code, text) = match verdict {
@@ -124,7 +153,9 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
     let mut failed: Option<Instant> = None;
     let (mut errors, mut tried) = (0, 0);
     let (mut looked, mut passed, mut was_open) = (false, None, false);
-    let mut claimed: Option<String> = None;
+    let place = here.worktree.display().to_string();
+    // Only the pull request that is its own now: the one before is given up for it.
+    let mut taken: Option<Taken> = None;
     let commit = clean(&here.commit, false);
     let short = scrub::head(&commit, 8);
     loop {
@@ -153,13 +184,19 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
         let Some(seen) = reading.value else { continue };
         if let (Some(me), Some(pull), None) = (me, &seen.pull, here.number) {
             let key = format!("{}#{}", pull.repo, pull.number).to_lowercase();
-            if claimed.as_ref() != Some(&key) {
-                let place = here.worktree.display().to_string();
-                if !store.take_over(&["ci", &place, &key], Some(&["ci", &place]), me)? {
-                    // `follow` sees the mark and says nothing. This is no success in any case.
+            if taken.as_ref().is_none_or(|t| t.pull.as_ref() != Some(&key)) {
+                let Some(held) =
+                    store.take_over(&["ci", &place, &key], Some(&["ci", &place]), me)?
+                else {
                     return Ok(Verdict::Bad("another watch goes on instead".into()));
-                }
-                claimed = Some(key);
+                };
+                taken = Some(Taken {
+                    store,
+                    me,
+                    place: &place,
+                    pull: Some(key),
+                    _held: held,
+                });
             }
         }
         let pushed = seen.pushed_at.is_some();

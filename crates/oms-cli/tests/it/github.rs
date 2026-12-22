@@ -1,7 +1,13 @@
 //! What GitHub says, through a stand-in for `gh`.
 use crate::rig::{Client, ReadOnly, Rig, alive, eventually};
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::symlink, path::Path, process::Output, time::Instant};
+use std::{
+    fs,
+    os::unix::fs::symlink,
+    path::Path,
+    process::{Child, Output, Stdio},
+    time::Instant,
+};
 
 const START: &str = "2026-01-01T00:00:00Z";
 const OTHER: &str = "1111111111111111111111111111111111111111";
@@ -835,6 +841,137 @@ fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
     assert_eq!(c.wait(&again)["status"], "cancelled");
     assert!(running(&mut c, &there) && running(&mut c, &last));
     for id in [there, last] {
+        c.call("agent.cancel", json!({"id": id})).unwrap();
+    }
+
+    // What a job does after its watch is no watch, however that ended: no later one ends it.
+    // Here that is a program which succeeds once it may end, and fails after some minutes.
+    let go_on = "for _ in $(seq 3000); do [ ! -e ~/go ] || exit 0; sleep 0.1; done; exit 1";
+    rig.program("bin/go-on", &format!("#!/bin/sh\n{go_on}\n"));
+    let mut rest = Vec::new();
+    let mut over = |c: &mut Client, watch: &str, code: &str| {
+        let ended = format!("ended-{}", rest.len());
+        rest.push(start(c, &format!("{watch}; echo $? >~/{ended}; go-on")));
+        eventually("its watch is over", || !rig.read(&ended).is_empty());
+        assert_eq!(rig.read(&ended).trim(), code, "{watch}");
+    };
+    let five = [pull(5, "OPEN", "@HERE@")];
+    answer(&rig, on(&[done("a", "SUCCESS")]), &five);
+    over(&mut c, &command, "0");
+    over(&mut c, &format!("{command} --pr 5"), "0");
+    rig.put("gh.fail", "4 please run: gh auth login");
+    over(&mut c, &command, "1");
+    fs::remove_file(rig.home.join("gh.fail")).unwrap();
+    let pending = on(&[check("a", "IN_PROGRESS", "", START)]);
+    answer(&rig, pending.clone(), &[]);
+    // Nor does one at work leave its pull request to a later watch of that which is over.
+    let work = start(&mut c, &command);
+    over(&mut c, &format!("{command} --pr 5 --timeout 0"), "1");
+    answer(&rig, pending, &five);
+    let seen = calls(&rig);
+    let looks_on = || calls(&rig) > seen + 2 || !running(&mut c, &work);
+    eventually("it learns of its pull request", looks_on);
+    assert!(running(&mut c, &work));
+    let last = start(&mut c, &format!("{command} --pr 5"));
+    assert_eq!(c.wait(&work)["status"], "cancelled");
+    rig.put("go", "");
+    let rest: Vec<_> = rest.iter().map(|id| c.wait(id)["status"].take()).collect();
+    assert_eq!(rest, ["succeeded"; 4]);
+    c.call("agent.cancel", json!({"id": last})).unwrap();
+}
+
+#[test]
+fn a_second_watch_of_the_same_in_one_job_is_refused_and_the_first_keeps_its_work() {
+    let rig = rig();
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let pr = json!({"data": {"repository": {"pullRequest": {"headRefOid": head.trim()}}}});
+    rig.put("gh-pr.json", &pr.to_string());
+    let its_own = |pr: Option<u64>| {
+        let open: Vec<_> = pr.iter().map(|n| pull(*n, "OPEN", "@HERE@")).collect();
+        answer(&rig, on(&[check("a", "IN_PROGRESS", "", START)]), &open);
+    };
+    its_own(None);
+    let mut c = rig.serve();
+    let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
+    let mut start = |command: &str| {
+        let params = json!({
+            "command": command, "cwd": rig.repo.display().to_string(),
+            "env": {"PATH": &path, "HOME": rig.home.display().to_string()}
+        });
+        let run = c.call("job.start", params).unwrap()["run"].take();
+        run["id"].as_str().unwrap().to_string()
+    };
+    let job = start("exec sleep 300");
+    // Its watches are started here, as its shell would with `&`, so that each has its work
+    // before the next one begins. All end by themselves, one that is to be refused at once.
+    let watch = |pr: Option<u64>, minutes: &str| {
+        let mut watch = rig.command();
+        watch.args(["ci", "--every", "1", "--timeout", minutes]);
+        watch.args(pr.iter().flat_map(|n| ["--pr".into(), n.to_string()]));
+        watch.env("OMS_RUN", &job).stdout(Stdio::null());
+        watch.stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let claim = |pr: Option<u64>| {
+        let (place, pull) = (rig.repo.to_str(), pr.map(|n| format!("someone/thing#{n}")));
+        let work = [Some("ci"), place, pull.as_deref()];
+        let work: Vec<_> = work.into_iter().flatten().collect();
+        let cache = rig.home.join(".local/state/oms/cache");
+        cache.join(oms_core::cache::name("work", &work))
+    };
+    let has = |pr| fs::read_to_string(claim(pr)).is_ok_and(|who| who == job);
+    let told = rig.home.join(format!(".local/state/oms/runs/{job}/cancel"));
+    let refused = |watch: Child| {
+        let out = watch.wait_with_output().unwrap();
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(why.contains(&format!("run {job} already watches")), "{why}");
+        assert_eq!((out.status.code(), told.exists()), (Some(1), false));
+    };
+    let at_work = |watch: &mut Child| watch.try_wait().unwrap().is_none();
+
+    let mut commit = watch(None, "5");
+    eventually("it has the commit", || has(None));
+    refused(watch(None, "0"));
+    let mut five = watch(Some(5), "5");
+    let five_id = oms_core::process::identify(five.id() as i32).unwrap();
+    eventually("it has the pull request", || has(Some(5)));
+    refused(watch(Some(5), "0"));
+    assert!(has(None) && has(Some(5)) && at_work(&mut commit) && at_work(&mut five));
+    // The commit's watch learns only now that this is its pull request.
+    its_own(Some(5));
+    refused(commit);
+    assert!(!has(None) && has(Some(5)) && at_work(&mut five));
+    // Here it learns that before the other one begins.
+    its_own(Some(6));
+    commit = watch(None, "5");
+    let commit_id = oms_core::process::identify(commit.id() as i32).unwrap();
+    eventually("it has its pull request", || has(Some(6)));
+    refused(watch(Some(6), "0"));
+    assert!(has(None) && has(Some(6)) && at_work(&mut commit));
+    // It keeps no more than the one that is its own now.
+    its_own(Some(7));
+    let moved = || has(Some(7)) && !has(Some(6));
+    eventually("it has the next one instead", moved);
+    assert!(has(None) && at_work(&mut commit));
+
+    // At a signal it gives up all of it. One that is killed cannot, but refuses nobody.
+    assert!(oms_core::process::is_alive(&commit_id));
+    let pid = rustix::process::Pid::from_child(&commit);
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    assert_eq!(commit.wait().unwrap().code(), Some(130));
+    assert!(!has(None) && !has(Some(7)));
+    assert!(oms_core::process::is_alive(&five_id));
+    five.kill().unwrap();
+    five.wait().unwrap();
+    let since = || fs::metadata(claim(Some(5))).unwrap().modified().unwrap();
+    let (killed, mut next) = (since(), watch(Some(5), "5"));
+    eventually("the next one has it", || since() > killed);
+    assert!(has(Some(5)) && !told.exists());
+    // Through all of this a later watch of another job finds the one at work, and ends it.
+    let command = format!("{} ci --every 1 --pr 5", env!("CARGO_BIN_EXE_oms"));
+    let last = start(&command);
+    next.wait().unwrap();
+    assert!(told.exists() && !has(Some(5)));
+    for id in [&job, &last] {
         c.call("agent.cancel", json!({"id": id})).unwrap();
     }
 }

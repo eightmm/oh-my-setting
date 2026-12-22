@@ -1110,6 +1110,10 @@ Watches take over one at a time, under `cache/work.lock`, so of
 several that start at once one stays; one that waits two seconds for its turn in vain ends
 with an error. If the one before may still be at work and cannot be told, as its cancel cannot
 be saved, it stays the only watch, and the new one ends with an error that names it.
+A watch that is over gives up what no later one has taken since, so whatever its job does next
+is not ended in its place. One job has one watch of a commit or pull request at a time: a second
+one, also a commit's watch that finds its pull request watched already, ends with an error and
+leaves the first at work. Each keeps its claim locked, so one that was killed refuses nobody.
 With `--reviews` it goes on until others wrote something it
 has not told yet, also between two watches, or the pull request is closed. Their words come
 quoted, with their role in the repository, and logs under a line that they are output, not
@@ -1120,7 +1124,8 @@ a repository without CI), and it tells a later watch nothing. Names, logs and re
 controls, line separators, direction marks and invisible characters before they are quoted,
 so none can hide words or start a line of OMS's own. A watch of a commit takes over the watch of
 its pull request once it knows it, and the other way round: the key is `owner/name#N`. If the
-watch of the pull request began later, that of the commit ends instead.
+watch of the pull request began later, that of the commit ends instead. When another pull request
+becomes its own, it gives up the one before.
 `--pr N` (or `https://github.com/OWNER/REPO/pull/N`, no other host) follows a pull request
 instead of the commit here, at its head when asked; a watch ends when the pull request moves
 on, and a new watch of the same one from the same worktree ends the one before. It never pushes,

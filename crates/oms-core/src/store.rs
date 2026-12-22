@@ -483,21 +483,37 @@ impl Store {
         self.root.join("history")
     }
 
-    /// Tells the watch that has this work to end and gives the work to `me`; false when it
+    /// Tells the watch that has this work to end and gives the work to `me`; none when it
     /// is `me` that has to end. One process at a time does all of it, so of several that
     /// start at once each finds the one before it. `first` is the work `me` began with, for
     /// one it learns of only later: a watch that took this one since is the later of the
     /// two and keeps it. So does one that may be at work and cannot be told; the error
     /// names it.
-    pub fn take_over(&self, work: &[&str], first: Option<&[&str]>, me: &str) -> Result<bool> {
+    ///
+    /// All watches of a job go by its name, `me`, so the first of two to end would give up
+    /// the work of both. That is why a second is refused. The file returned is locked until
+    /// its watch closes it or dies: a word that nobody has locked is of one that was killed.
+    pub fn take_over(
+        &self,
+        work: &[&str],
+        first: Option<&[&str]>,
+        me: &str,
+    ) -> Result<Option<fs::File>> {
         let busy = "is starting a watch; start this one again";
         let _turn = self.hold("cache/work.lock", busy)?;
         // Told to end itself, it ends no other.
         if self.cancel_requested(me) {
-            return Ok(false);
+            return Ok(None);
         }
         let file = |work: &[&str]| self.cache().join(crate::cache::name("work", work));
+        let word = format!("cache/{}", crate::cache::name("work", work));
         let old = match fs::read_to_string(file(work)) {
+            Ok(old) if old == me && self.lock(&word)?.is_none() => {
+                return Err(Failure::invalid(format!(
+                    "run {me} already watches this commit or pull request; that watch goes on, \
+                     and this one ends"
+                )));
+            }
             Ok(old) if old != me && plain_id(&old) && !self.cancel_requested(&old) => Some(old),
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                 let file = file(work);
@@ -529,7 +545,7 @@ impl Store {
             let taken = |work| fs::metadata(file(work)).and_then(|m| m.modified()).ok();
             if heard && first.is_some_and(|first| taken(work) > taken(first)) {
                 self.request_cancel(me)?;
-                return Ok(false);
+                return Ok(None);
             }
             if let Err(e) = self.request_cancel(&old)
                 && heard
@@ -544,7 +560,17 @@ impl Store {
             }
         }
         self.remember("work", work, me)?;
-        Ok(true)
+        self.hold(&word, busy).map(Some)
+    }
+
+    /// Gives up work that `me` took, as its watch is over while its job may go on. Work
+    /// that a later watch has taken since stays with that one.
+    pub fn release(&self, work: &[&str], me: &str) -> Result<()> {
+        let _turn = self.hold("cache/work.lock", "is starting a watch")?;
+        if self.recall("work", work).as_deref() == Some(me) {
+            self.forget("work", work)?;
+        }
+        Ok(())
     }
 
     /// One word about something, for every process of this user.
@@ -1083,7 +1109,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("oms-v2-work-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let watch = || watch(&store, RunStatus::Running);
-        let take = |work: &[&str], id: &str| store.take_over(work, None, id).unwrap();
+        let take = |work: &[&str], id: &str| store.take_over(work, None, id).unwrap().is_some();
         let has = |work: &[&str]| store.recall("work", work).unwrap();
         let told = |id: &str| store.cancel_requested(id);
 
@@ -1104,7 +1130,10 @@ mod tests {
         // The watch of a commit learns late which pull request is its own. It ends one
         // that was there before it began, and leaves the work to one that came since.
         let (commit, pull) = (["ci", "/late"], ["ci", "/late", "o/n#5"]);
-        let late = |id: &str| store.take_over(&pull, Some(&commit), id).unwrap();
+        let late = |id: &str| {
+            let held = store.take_over(&pull, Some(&commit), id).unwrap();
+            held.is_some()
+        };
         let (before, slow) = (watch(), watch());
         assert!(take(&pull, &before) && take(&commit, &slow) && late(&slow));
         assert!(told(&before) && !told(&slow));
@@ -1123,11 +1152,11 @@ mod tests {
 
     #[test]
     fn a_watch_ends_none_that_is_over_and_none_goes_unseen_that_may_be_at_work() {
-        let root = std::env::temp_dir().join(format!("oms-v2-over-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-v2-ended-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let running = || watch(&store, RunStatus::Running);
         let work = ["ci", "/p"];
-        let take = |id: &str| store.take_over(&work, None, id);
+        let take = |id: &str| store.take_over(&work, None, id).map(|held| held.is_some());
         let has = || store.recall("work", &work).unwrap();
 
         // One that ended is left alone, and one that was pruned does not come back.
@@ -1194,6 +1223,48 @@ mod tests {
         fs::create_dir(&file).unwrap();
         let unread = take(&running()).unwrap_err().message;
         assert!(unread.contains(&file.display().to_string()), "{unread}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_watch_that_is_over_gives_up_its_own_work_and_none_that_was_taken_since() {
+        let root = std::env::temp_dir().join(format!("oms-v2-release-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let (old, new) = (
+            watch(&store, RunStatus::Running),
+            watch(&store, RunStatus::Running),
+        );
+        let (commit, pull) = (["ci", "/p"], ["ci", "/p", "o/n#5"]);
+        let take = |work: &[&str], id: &str| store.take_over(work, None, id).unwrap().is_some();
+        let has = |work: &[&str]| store.recall("work", work);
+
+        // Its job goes on, and the next watch has nothing to end. Each work goes by itself.
+        assert!(take(&commit, &old) && take(&pull, &old));
+        store.release(&commit, &old).unwrap();
+        assert_eq!((has(&commit), has(&pull)), (None, Some(old.clone())));
+        assert!(take(&commit, &new) && !store.cancel_requested(&old));
+
+        // One that was taken over while it waited for its turn is late.
+        let turn = store.hold("cache/work.lock", "").unwrap();
+        std::thread::scope(|s| {
+            let late = s.spawn(|| store.release(&pull, &old));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            store.remember("work", &pull, &new).unwrap();
+            drop(turn);
+            late.join().unwrap().unwrap();
+        });
+        store.release(&commit, &old).unwrap();
+        let its = Some(new.clone());
+        assert_eq!((has(&commit), has(&pull)), (its.clone(), its.clone()));
+
+        // Nobody has locked that word, as after a watch that was killed. While one lives its
+        // job gets no second, nor one that learns of the work late, and is not told to end.
+        let held = store.take_over(&pull, None, &new).unwrap();
+        for began in [None, Some(&commit[..])] {
+            let why = store.take_over(&pull, began, &new).unwrap_err().message;
+            assert!(why.contains(&format!("run {new} already watches")), "{why}");
+        }
+        assert!(held.is_some() && has(&pull) == its && !store.cancel_requested(&new));
         fs::remove_dir_all(root).unwrap();
     }
 
