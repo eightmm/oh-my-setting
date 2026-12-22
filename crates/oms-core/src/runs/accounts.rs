@@ -490,11 +490,7 @@ impl Manager {
         let (req, size) = self.preview(req).await?;
         let (ids, wanted) = self.wanted(&req)?;
         let local = self.local(&req, |id| self.kept_status(id));
-        let only = req
-            .requirements
-            .preference
-            .unwrap_or(self.cfg.routing.preference)
-            == Preference::LocalOnly;
+        let only = self.local_only(&req);
         let names = if req.provider.is_some() {
             wanted.clone()
         } else if only {
@@ -832,12 +828,14 @@ impl Manager {
         Ok(Some(author))
     }
 
-    /// The logins a request may go to, each once, and what it named or `order`.
+    /// Whether the request or the config keeps it on this computer. Where the config
+    /// does, `wanted` refuses a request that names another preference.
     pub(super) fn local_only(&self, req: &RunRequest) -> bool {
         self.cfg.routing.preference == Preference::LocalOnly
             || req.requirements.preference == Some(Preference::LocalOnly)
     }
 
+    /// The logins a request may go to, each once, and what it named or `order`.
     fn wanted<'a>(&'a self, req: &'a RunRequest) -> Result<(&'a [String], Vec<&'a str>)> {
         match req.action {
             Action::Job => {
@@ -993,13 +991,7 @@ impl Manager {
                 ));
             }
         }
-        if req.provider.is_none()
-            && req
-                .requirements
-                .preference
-                .unwrap_or(self.cfg.routing.preference)
-                != Preference::LocalOnly
-        {
+        if req.provider.is_none() && !self.local_only(req) {
             // Never read: a login outside `order` is not asked about.
             let unlisted = self.ids().into_iter();
             let unlisted = unlisted.filter(|id| {

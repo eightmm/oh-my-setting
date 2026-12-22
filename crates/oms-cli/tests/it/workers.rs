@@ -898,15 +898,17 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         ],
     );
     has(1, &["--sandbox workspace-write", "features.apps=false"]);
+    // Claude's runs and its probe alike leave out user and project settings.
+    let isolated = "--input-format stream-json --output-format stream-json --verbose \
+                    --strict-mcp-config --setting-sources  ";
+    let run = format!("claude -p {isolated}--permission-prompts none --model ");
+    has(2, &[&run, "--tools Read,Grep,Glob "]);
     has(
-        2,
-        &[
-            "--tools Read,Grep,Glob ",
-            "--strict-mcp-config",
-            "--setting-sources  ",
-        ],
+        3,
+        &[&run, "Edit,Write,Bash", r#""sandbox":{"enabled":true"#],
     );
-    has(3, &["Edit,Write,Bash", r#""sandbox":{"enabled":true"#]);
+    let probe = format!("claude {isolated}--no-session-persistence -p\n");
+    assert!(rig.read("calls").contains(&probe));
     has(
         4,
         &[

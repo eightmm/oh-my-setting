@@ -224,23 +224,15 @@ impl Manager {
                     });
                     continue;
                 };
+                let status = statuses.iter().find(|s| s.id == name);
                 // A reading older than the run's place can predate a new login or a full plan.
-                let old = statuses
-                    .iter()
-                    .find(|s| s.id == name)
-                    .is_none_or(|s| s.read.is_none_or(|at| at < placed));
+                let old = status.is_none_or(|s| s.read.is_none_or(|at| at < placed));
+                // A previewed or local-only route is always checked again, also when named.
+                let strict = req.requirements.route_id.is_some() || self.local_only(&req);
                 // A server of the user's that OMS picked may have stopped since the answer
                 // routing went by, which can be a minute old.
-                let down = match req.provider {
-                    _ if choice.model.endpoint.is_some()
-                        && (req.provider.is_none()
-                            || req.requirements.route_id.is_some()
-                            || req
-                                .requirements
-                                .preference
-                                .unwrap_or(self.cfg.routing.preference)
-                                == crate::types::Preference::LocalOnly) =>
-                    {
+                let down = match choice.model.endpoint {
+                    Some(_) if req.provider.is_none() || strict => {
                         let health = crate::provider::pi::health(&self.store, &choice.model, true);
                         health.await.filter(|h| !h.up).map(|h| {
                             let why = h.why.unwrap_or_default();
@@ -250,26 +242,15 @@ impl Manager {
                     }
                     _ => None,
                 };
-                let program = statuses.iter().find(|s| s.id == name);
-                let local_config = choice.local_config(program.and_then(|s| s.version.as_deref()));
-                if at > 0
-                    || waited
-                    || old
-                    || down.is_some()
-                    || req.requirements.route_id.is_some()
-                    || req
-                        .requirements
-                        .preference
-                        .unwrap_or(self.cfg.routing.preference)
-                        == crate::types::Preference::LocalOnly
-                {
+                let local_config = choice.local_config(status.and_then(|s| s.version.as_deref()));
+                if at > 0 || waited || old || down.is_some() || strict {
                     let admitted = match down {
                         Some(e) => Err(e),
                         None => {
                             let fresh = self.statuses(&[name], true).await;
                             let provider = req.provider.as_ref().map(|_| name);
                             let want = Self::want(&req, provider, author.as_ref(), None, size);
-                            match (program, fresh.first()) {
+                            match (status, fresh.first()) {
                                 (Some(before), Some(after)) => Project::load(Path::new(&req.cwd))
                                     .and_then(|project| {
                                         choice.recheck(
@@ -325,7 +306,7 @@ impl Manager {
                         continue;
                     }
                 }
-                let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
+                let program = status.and_then(|s| s.program.clone()).unwrap_or_default();
                 let began = self.begin(id, &req, |run| {
                     run.enter(RunStatus::Starting);
                     run.started_at = run.started_at.or(Some(crate::now()));
@@ -412,7 +393,6 @@ impl Manager {
                 // How an isolated child fares says nothing of its login's native CLI.
                 let native = choice.backend.is_none();
                 // The version read before the run, unless its program changed since.
-                let status = statuses.iter().find(|s| s.id == name);
                 if let Some((status, version)) =
                     status.and_then(|s| Some((s, s.version.as_deref()?)))
                     && native

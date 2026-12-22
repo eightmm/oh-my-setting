@@ -204,11 +204,34 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     assert_eq!(result["total"], 1, "{result}");
     assert_eq!(result["routes"][0]["model"], "loop/m");
     assert!(result["refusal"].is_string());
+    // Nothing answers at its address. Named, it is asked first where the route was
+    // previewed or must stay here, which the config can say for every request.
+    let config = rig.read(".config/oms/config.toml");
+    rig.config(&format!("{config}[routing]\npreference = \"local-only\"\n"));
+    let mut bound = rig.serve();
+    let named =
+        |requirements: Value| json!({"provider":"pi","model":"loop/m","requirements":requirements});
+    let previewed = json!({"route_id":result["routes"][0]["route_id"]});
+    for run in [
+        c.finish("private", named(json!({"preference":"local-only"}))),
+        c.finish("private", named(previewed)),
+        bound.finish("private", named(json!({}))),
+    ] {
+        assert_eq!(kind(&run), "transport_error", "{run}");
+        let said = run["error"]["message"].as_str().unwrap();
+        assert!(said.starts_with("loop/m is down: "), "{run}");
+    }
+    let other = named(json!({"preference":"balanced"}));
+    let err = bound.try_run("private", other).unwrap_err().to_string();
+    assert!(err.contains("conflicts with routing.preference"), "{err}");
     let calls = rig.read("calls");
     for remote in ["codex ", "claude ", "agy ", "kiro-cli "] {
         assert!(!calls.contains(remote), "{calls}");
     }
     assert!(rig.model_calls().is_empty());
+    // Any other named route goes ahead on the caller's word.
+    let plain = c.finish("private", named(json!({})));
+    assert_eq!(plain["status"], "succeeded", "{plain}");
 }
 
 #[test]
@@ -1502,6 +1525,9 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             "{}",
             preview["refusal"]
         );
+        // Nor is a login that it rules out shown as one to name instead.
+        let looked = preview["candidates"].as_array().unwrap();
+        assert!(looked.iter().all(|c| c["provider"] == "pi"), "{preview}");
         loaded.store(true, Ordering::Relaxed);
         let run = core.finish(
             "choose",
@@ -2479,6 +2505,30 @@ fn a_login_that_became_a_key_since_the_last_look_is_not_used() {
     assert_eq!(c.wait(&held)["status"], "succeeded");
     assert_eq!(kind(&c.wait(&queued)), "billing_blocked");
     assert_eq!(rig.model_calls().len(), 1);
+
+    // After a run on it, routing reads a login anew for the next one. A previewed route
+    // is read once more before its call all the same; no other start waits for that.
+    fs::remove_file(rig.home.join("codex.account")).unwrap();
+    c.call("providers.list", json!({"refresh": true})).unwrap();
+    let review = |more: Value| json!({"action": "review", "provider": "codex", "model": "gpt-9-sol", "requirements": more});
+    let mut preview = review(json!({}));
+    (preview["task"], preview["cwd"]) = (json!("look"), json!(rig.repo));
+    preview["details"] = json!(true);
+    let route = c.call("route.resolve", preview).unwrap()["routes"][0]["route_id"].take();
+    let looks = || rig.read("calls").matches("codex --version").count();
+    for (requirements, expected) in [(json!({"route_id": route}), 2), (json!({}), 1)] {
+        fs::remove_file(rig.home.join("open")).unwrap();
+        let calls = rig.model_calls().len();
+        let held = c.run("FAKE=gate", json!({"provider": "codex"}));
+        crate::rig::eventually("codex works", || rig.model_calls().len() > calls);
+        let queued = c.run("look", review(requirements));
+        let before = looks();
+        rig.put("open", "");
+        for id in [&held, &queued] {
+            assert_eq!(c.wait(id)["status"], "succeeded");
+        }
+        assert_eq!(looks() - before, expected);
+    }
 }
 
 #[test]
