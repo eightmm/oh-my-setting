@@ -273,8 +273,9 @@ class Core:
         )
         self.start_ticks = identity(self.child.pid)[0]
         Core.live.add(self)
-        for work in (self._read, self._errors):
-            threading.Thread(target=work, daemon=True).start()
+        self.errors = threading.Thread(target=self._errors, daemon=True)
+        for reader in (self.errors, threading.Thread(target=self._read, daemon=True)):
+            reader.start()
         self.hello = self.call("initialize", protocol_version=PROTOCOL, client="soak")
         need(self.hello["protocol_version"] == PROTOCOL, "wrong_protocol")
         need({"agent.run", "goal.update", "schedule.set"} <= set(self.hello["methods"]), "wrong_methods")
@@ -381,6 +382,7 @@ class Core:
             with contextlib.suppress(OSError):
                 self.child.kill()
         self.child.wait(STOP)
+        self.errors.join(STOP)  # Its last words may be a panic, still in the pipe.
         with contextlib.suppress(OSError):
             self.child.stdin.close()
 
@@ -513,6 +515,7 @@ class Soak:
         done = self.main.run(f"FAKE=ok before restart {self.cycle}", "agy")
         self.main.wait(done, "succeeded")
         self.main.kill() if crash else self.main.close()
+        need(not self.main.panicked, "core_panicked")
         self.restarts += 1
         self.open_main()
         again = self.main.take_fire(name)
@@ -589,6 +592,7 @@ class Soak:
         waits = main.run(f"FAKE=ok after peer {self.cycle}", "codex")
         eventually("place_not_shared", lambda: main.get(waits)["status"] == "waiting")
         peer.kill()
+        need(not peer.panicked, "core_panicked")
         main.wait(waits, "succeeded")
         self.ok("stale_slot")
         heir = Core(rig)
@@ -630,6 +634,13 @@ class Soak:
         self.untouched()
         need(not self.main.panicked, "core_panicked")
         self.ok("cleanup")
+
+    def recount(self):
+        """The next cycle clears both counts. Since `run_cycle` checked them, an idle or
+        restarted core must have called no model and ended no run."""
+        calls, wanted = self.rig.calls(), 9 + (self.cycle % RESTART_EVERY == 1)  # A restart runs one.
+        need(calls == wanted, "wrong_model_calls", calls=calls, wanted=wanted)
+        need(not self.main.finished, "finished_twice")
 
     def sample(self, took):
         use = self.main.usage()
@@ -702,6 +713,7 @@ class Soak:
                 self.sample(took)
                 self.overruns += took > self.interval
                 self.idle(min(end, start + self.interval))
+                self.recount()
                 self.in_a_row = 0
             except Exception as error:
                 self.note(error)
