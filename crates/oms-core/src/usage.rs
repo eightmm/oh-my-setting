@@ -53,8 +53,8 @@ struct Ran {
     id: String,
     /// The login's name in OMS, such as `codex-work`; never the account behind it.
     login: String,
-    provider: String,
-    model: Option<String>,
+    provider: Box<str>,
+    model: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_config: Option<String>,
     action: Action,
@@ -74,6 +74,8 @@ struct Ran {
     output_tokens: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     cached_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_write_tokens: Option<u64>,
     credits: Option<f64>,
 }
 
@@ -218,7 +220,7 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
             .into_iter()
             .flatten()
             .find(|m| identifier(m))
-            .cloned(),
+            .map(|m| Box::from(m.as_str())),
         local_config: run.local_config.clone(),
         action: run.action,
         mode: run.mode,
@@ -237,9 +239,10 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         patch: run.patch.is_some(),
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
-        cached_tokens: (1..=usage.input_tokens)
-            .contains(&usage.cached_tokens)
-            .then_some(usage.cached_tokens),
+        cached_tokens: usage.cached_read_tokens(),
+        cache_write_tokens: usage
+            .cache_write_tokens
+            .filter(|n| *n <= usage.input_tokens.saturating_sub(usage.cached_tokens)),
         credits: usage.credits,
     });
     record(store, &row);
@@ -343,9 +346,11 @@ pub struct Group {
     pub patches: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
-    /// Positive provider cache reads, included in input. Missing or zero
-    /// cannot establish whether a provider reports cache usage at all.
+    /// Cache counts are part of input. None means no reports, not zero.
     pub cached_tokens: Option<u64>,
+    /// Only input from runs with a reported read count belongs in its denominator.
+    pub cache_read_input: u64,
+    pub cache_write_tokens: Option<u64>,
     pub credits: Option<f64>,
 }
 
@@ -745,7 +750,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
             continue;
         }
         let key = match by {
-            By::Provider => r.provider,
+            By::Provider => r.provider.into(),
             By::Login => r.login,
             // Login IDs cannot contain '/'. Never attribute an unnamed model
             // to a real model called `default`.
@@ -796,8 +801,20 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
         }
         g.input_tokens = g.input_tokens.saturating_add(r.input_tokens);
         g.output_tokens = g.output_tokens.saturating_add(r.output_tokens);
-        if let Some(read) = r.cached_tokens.filter(|n| (1..=r.input_tokens).contains(n)) {
+        let read = r.cached_tokens.filter(|n| *n <= r.input_tokens);
+        if let Some(read) = read {
             g.cached_tokens = Some(g.cached_tokens.unwrap_or_default().saturating_add(read));
+            g.cache_read_input = g.cache_read_input.saturating_add(r.input_tokens);
+        }
+        if let Some(write) = r
+            .cache_write_tokens
+            .filter(|n| *n <= r.input_tokens - read.unwrap_or_default())
+        {
+            g.cache_write_tokens = Some(
+                g.cache_write_tokens
+                    .unwrap_or_default()
+                    .saturating_add(write),
+            );
         }
         if let Some(c) = r.credits {
             g.credits = Usage::add_credits(g.credits, c);
@@ -906,7 +923,13 @@ pub fn text(s: &Summary) -> String {
                 g.input_tokens, g.output_tokens
             ));
             if let Some(read) = g.cached_tokens {
-                parts.push(format!("{read} input tokens reported read from cache"));
+                parts.push(format!(
+                    "{read} input tokens reported read from cache ({} input covered)",
+                    g.cache_read_input
+                ));
+            }
+            if let Some(write) = g.cache_write_tokens {
+                parts.push(format!("{write} input tokens reported written to cache"));
             }
         }
         if let Some(c) = g.credits {
@@ -1279,6 +1302,7 @@ mod tests {
             output_tokens: 5,
             cached_tokens: 4,
             credits: Some(f64::MAX),
+            ..Usage::default()
         });
         ran(&store, &run, "codex");
         // A run settled twice counts once.
@@ -1312,6 +1336,10 @@ mod tests {
         ran(&store, &other, "codex");
         let two = &summary(&store, WEEK, By::Login).groups[0];
         assert_eq!(two.cached_tokens, Some(4));
+        assert_eq!(
+            two.cache_read_input, 10,
+            "unknown reads do not lower the share"
+        );
         assert_eq!(two.credits, Some(f64::MAX));
         assert_eq!((two.median_secs, two.mean_wait_secs), (Some(20), Some(10)));
         other.provider = Some("pi".into());
@@ -1321,6 +1349,19 @@ mod tests {
         let queued = &summary(&store, WEEK, By::Login).groups[1];
         assert_eq!((queued.median_secs, queued.mean_wait_secs), (None, None));
         assert_eq!(queued.cached_tokens, None, "cannot exceed input");
+        // Correct the same run with an explicit zero read and a reported write.
+        other.usage = Some(Usage {
+            input_tokens: 7,
+            cached_tokens_known: Some(true),
+            cache_write_tokens: Some(5),
+            ..Usage::default()
+        });
+        ran(&store, &other, "pi");
+        let pi = &summary(&store, WEEK, By::Login).groups[1];
+        assert_eq!(
+            (pi.cached_tokens, pi.cache_read_input, pi.cache_write_tokens),
+            (Some(0), 7, Some(5))
+        );
         // Quota rows only on change.
         let mut q = crate::quota::Quota {
             windows: vec![crate::quota::Window {

@@ -236,7 +236,7 @@ impl Manager {
         let usage = seen.usage.clone();
         let mut run = self.update(call.id, |_| {}).expect("run is live");
         if let Some(usage) = usage {
-            run.usage.get_or_insert_default().add(&usage);
+            Usage::record(&mut run.usage, usage);
         }
         run.child = None;
         describe(&mut run, &text);
@@ -391,7 +391,7 @@ impl Collector<'_> {
                 self.tell(line, true);
             }
             Event::Usage(usage) => {
-                self.usage.get_or_insert_default().add(&usage);
+                Usage::record(&mut self.usage, usage);
             }
             Event::Resets(at) => self.resets_at = Some(at),
             Event::Overage => {

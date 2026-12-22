@@ -531,7 +531,7 @@ fn a_result_carries_summary_findings_evidence_and_usage() {
         assert_eq!(run["evidence"], json!(["a.txt:1"]));
         assert_eq!(
             run["usage"],
-            json!({"input_tokens": 10, "output_tokens": 5, "cached_tokens": 4})
+            json!({"input_tokens": 10, "output_tokens": 5, "cached_tokens": 4, "cached_tokens_known": true})
         );
         assert_eq!(run["provider_session"], format!("s-{provider}"));
     }

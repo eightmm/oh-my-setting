@@ -173,7 +173,7 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 
 Pi keeps its own footer by default. `/oms footer oms` takes the single custom footer slot. `↑` and `↓` are session input and output, `R` and `W` are cache reads and writes, and `CH` is the last assistant response's read share of its prompt, not a session average. `CTX` shows current context use. The estimated dollar amount is not a bill. Narrow terminals drop secondary fields first. Other extensions' status messages stay below these rows.
 
-The Hub counts OMS workers separately. Select a finished worker or open a model's 28-day route details for reported tokens. Cache reads there are already **included** in input. A missing cache report is not evidence of a miss; the percentage compares reported reads with all recorded input, not provider cache efficiency. Don't sum Hub figures and Pi session totals.
+The Hub counts OMS workers separately. Select a finished worker or open a model's 28-day route details for reported tokens. Cache reads and writes there are already **included** in input. The read percentage uses only input from runs reporting a read count, including explicit zeroes. Missing reports and ambiguous zeroes from older runs are excluded. This is not a measure of money saved. Don't sum Hub figures and Pi session totals.
 
 ## On the command line
 

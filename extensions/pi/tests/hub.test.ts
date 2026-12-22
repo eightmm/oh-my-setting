@@ -2,8 +2,17 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Hub, type HubHost } from "../src/hub.ts";
-import { clock, facts } from "../src/format.ts";
+import { clock, facts, spent } from "../src/format.ts";
 import type { Run } from "../src/protocol.ts";
+
+test("worker cache shares exclude unreported inputs and keep reported zeroes", () => {
+	const usage = { input_tokens: 100, output_tokens: 2, cached_tokens: 0 };
+	assert.match(spent(usage), /cache reads unknown/);
+	assert.match(spent({ ...usage, cached_tokens_known: true, cache_write_tokens: 0 }), /reads 0 \(0\.0% of input\) · reported cache writes 0/);
+	assert.match(spent({ ...usage, cached_tokens: 10, cache_read_input: 40 }), /25\.0% of 40 reported input tokens/);
+	assert.match(spent({ ...usage, cached_tokens: 3, cached_tokens_known: false }), /cache reads unknown/);
+	assert.doesNotMatch(spent({ ...usage, input_tokens: 0, cached_tokens_known: true }), /NaN|Infinity/);
+});
 
 const base: Run = {
 	id: "r1", action: "review", mode: "read_only", task: "check \u001b[31mthis", cwd: "/w", session: "s",

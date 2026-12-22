@@ -26,16 +26,19 @@ export function seconds(run: Run, now = Date.now() / 1000): number {
 	return Math.max(0, Math.round((run.finished_at ?? now) - (run.started_at ?? run.created_at)));
 }
 
-/** The ledger counts positive reads within input. Missing and zero reads
- * were indistinguishable, so this is not a provider cache hit rate. */
-export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" | "cached_tokens" | "credits">): string {
+/** Cache counts are included in normalized input. Legacy run zeros were ambiguous. */
+export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" | "cached_tokens" | "cache_read_input" | "cache_write_tokens" | "credits"> & { cached_tokens_known?: boolean }): string {
 	const { input_tokens: input, output_tokens: output, cached_tokens: read, credits } = usage;
 	const parts: string[] = [];
 	if (input !== undefined && output !== undefined && (input > 0 || output > 0)) {
 		parts.push(`${input} tokens in, ${output} out`);
-		parts.push(read && read > 0 && read <= input
-			? `reported cache reads ${read} (${(100 * read / input).toFixed(1)}% of input)`
-			: "cache reads unknown");
+		const covered = usage.cache_read_input ?? input;
+		const known = usage.cached_tokens_known ?? (usage.cache_read_input != null || (read ?? 0) > 0);
+		if (known && read != null && read >= 0 && read <= covered && covered <= input) {
+			const share = covered ? ` (${(100 * read / covered).toFixed(1)}% of ${covered === input ? "input" : `${covered} reported input tokens`})` : "";
+			parts.push(`reported cache reads ${read}${share}`);
+		} else parts.push("cache reads unknown");
+		if (usage.cache_write_tokens != null) parts.push(`reported cache writes ${usage.cache_write_tokens}`);
 	}
 	if (credits != null) parts.push(`${credits} credits`);
 	return parts.join(" · ");

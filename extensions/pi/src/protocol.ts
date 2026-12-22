@@ -222,7 +222,7 @@ export interface Run {
 	left_out: string[];
 	kept: string | null;
 	error: Failure | null;
-	usage: { input_tokens: number; output_tokens: number; cached_tokens: number; credits?: number } | null;
+	usage: { input_tokens: number; output_tokens: number; cached_tokens: number; cached_tokens_known?: boolean; cache_write_tokens?: number; credits?: number } | null;
 	route: string[];
 	/** Every login routing looked at, and why it ran, waited or did not; absent from a core built before it was added. */
 	candidates?: Candidate[];
@@ -656,6 +656,8 @@ export interface UsageGroup {
 	credits?: number | null;
 	/** Positive reported reads already included in input; absent on older cores. */
 	cached_tokens?: number | null;
+	cache_read_input?: number;
+	cache_write_tokens?: number | null;
 	runs: number;
 	succeeded: number;
 	median_secs: number | null;

@@ -118,13 +118,16 @@ pub fn command(job: &Job<'_>) -> Command {
 }
 
 fn tokens(usage: &Value) -> Usage {
-    let cached = count(usage, "cacheRead");
+    let cached = maybe_count(usage, "cacheRead");
+    let write = maybe_count(usage, "cacheWrite");
     Usage {
         input_tokens: count(usage, "input")
-            .saturating_add(count(usage, "cacheWrite"))
-            .saturating_add(cached),
+            .saturating_add(write.unwrap_or_default())
+            .saturating_add(cached.unwrap_or_default()),
         output_tokens: count(usage, "output"),
-        cached_tokens: cached,
+        cached_tokens: cached.unwrap_or_default(),
+        cached_tokens_known: cached.map(|_| true),
+        cache_write_tokens: write,
         ..Usage::default()
     }
 }
