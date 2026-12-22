@@ -90,6 +90,46 @@ fn claude_labels_show_current_aliases_without_inventing_selectors() {
 }
 
 #[test]
+fn an_alias_keeps_no_evidence_of_a_release_it_has_left() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("x", json!({"provider":"claude","model":"sonnet"}));
+    assert_eq!(c.wait(&id)["status"], "succeeded");
+    let file = format!(".local/state/oms/runs/{id}/run.json");
+    let mut record: Value = serde_json::from_str(&rig.read(&file)).unwrap();
+    record["tools"] = json!(1);
+    for (label, served, flagged, counts) in [
+        ("9.2", Some("claude-sonnet-9-2-20260301"), false, true),
+        ("9.3", Some("claude-sonnet-9-2-20260301"), false, false),
+        ("9.3", Some("claude-sonnet-9.3"), false, true),
+        // Unknown on either side is no sign of a change.
+        ("9.3", None, false, true),
+        ("9.3", Some("served"), false, true),
+        ("", Some("claude-sonnet-9-2"), false, true),
+        // What a record says was of another vendor stays out under any name.
+        ("9.3", Some("served"), true, false),
+    ] {
+        let models = json!([{"value":"sonnet","displayName":format!("Sonnet {label}")}]);
+        let catalog = json!({"type":"control_response","response":{"request_id":"0","response":{"models":models}}});
+        rig.put("claude.models", &catalog.to_string());
+        record["served_model"] = json!(served);
+        record["served_mismatch"] = json!(flagged);
+        rig.put(&file, &record.to_string());
+        let all = c.call("providers.list", json!({"refresh": true})).unwrap();
+        let model = &all["providers"][1]["models"][0];
+        assert_eq!(model["alias_version"].is_null(), label.is_empty());
+        let at = &model["last_verified_at"];
+        assert_eq!(at.is_i64(), counts, "{label} {served:?}");
+        // It meets a need for tools only as far as seen; named without, it is taken.
+        for (tools, taken) in [(true, counts), (false, true)] {
+            let ask = json!({"action":"ask", "task":"x", "cwd":rig.repo, "provider":"claude", "model":"sonnet", "requirements":{"tools":tools}});
+            let plan = c.call("route.resolve", ask);
+            assert_eq!(plan.is_ok(), taken, "{label} {served:?}: {plan:?}");
+        }
+    }
+}
+
+#[test]
 fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     let rig = Rig::new();
     rig.config(
@@ -1497,8 +1537,29 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             "pi-subagents: original child failure"
         );
         assert!(failed["usage"].is_null());
-        let duplicate = core.finish("duplicate child-prompt", leaf.clone());
-        assert_eq!(kind(&duplicate), "malformed_output", "{duplicate}");
+        for task in ["duplicate child-prompt", "duplicate child-prompt again"] {
+            let duplicate = core.finish(task, leaf.clone());
+            assert_eq!(kind(&duplicate), "malformed_output", "{duplicate}");
+        }
+        // Two failures of the child are none of the native Pi, which still ranks first
+        // and has shown what it did. The ledger counts the child's four runs apart.
+        let standing = |core: &mut crate::rig::Client| {
+            let ask = json!({"task":"x", "action":"ask", "cwd":rig.repo, "requirements":{"preference":"prefer-local"}});
+            let plan = core.call("route.resolve", ask).unwrap();
+            let all = core.call("providers.list", json!({})).unwrap();
+            let streams = &all["providers"][4]["capabilities"]["streaming"];
+            (plan["choices"][0]["provider"].clone(), streams.clone())
+        };
+        assert_eq!(standing(&mut core), (json!("pi"), json!("verified")));
+        let native = json!({"provider":"pi","model":"second/fixture", "requirements":{"preference":"local-only"}});
+        for (how, runs) in [(&leaf, json!(4)), (&native, Value::Null)] {
+            let mut ask = json!({"task":"x", "action":"ask", "cwd":rig.repo, "details":true});
+            for key in ["provider", "model", "requirements"] {
+                ask[key] = how[key].clone();
+            }
+            let row = core.call("route.resolve", ask).unwrap()["routes"][0].take();
+            assert_eq!(row["evidence_28d"]["runs"], runs, "{row}");
+        }
 
         // Hold the only slot until the next child's instruction has been queued twice.
         let runs = rig.home.join(".local/state/oms/runs");
@@ -1508,7 +1569,7 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
         });
         let mut crashed = rig.serve();
         let closed = "queued hang-child child-prompt: reply with JSON only";
-        let hung = crashed.run(closed, leaf);
+        let hung = crashed.run(closed, leaf.clone());
         let steer = json!({"id":hung, "key":"k", "text":"mind b.txt"});
         for duplicate in [false, true] {
             let reply = crashed.call("agent.steer", steer.clone()).unwrap();
@@ -1525,9 +1586,9 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
         assert_eq!(sent.matches("mind b.txt").count(), 1);
         // Its task alone decides what a child answers and in what form. The native ask
         // of the same model above still had to report evidence and defects.
-        let native = rig.read("task.pi");
+        let asked = rig.read("task.pi");
         for part in ["evidence", "limits", "Defects", "path:line"] {
-            assert!(native.contains(part), "{part}: {native}");
+            assert!(asked.contains(part), "{part}: {asked}");
             assert!(!sent.contains(part), "{part}: {sent}");
         }
         for part in [
@@ -1559,6 +1620,14 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             "started\n"
         );
         assert!(!child_dir.exists(), "{}", child_dir.display());
+
+        // Nor does a child that works make up for a native Pi that does not.
+        for task in ["FAKE=garbage", "FAKE=garbage again"] {
+            let garbage = core.finish(task, native.clone());
+            assert_eq!(kind(&garbage), "malformed_output", "{garbage}");
+        }
+        assert_eq!(core.finish("child-prompt", leaf)["status"], "succeeded");
+        assert_eq!(standing(&mut core), (json!("codex"), json!("supported")));
         drop(quit);
     });
 }

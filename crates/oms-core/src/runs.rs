@@ -51,12 +51,13 @@ const ACK_WAIT: Duration = Duration::from_secs(1);
 /// The longest a refused run, or a paused goal, waits for its plan to reset.
 pub const PARK_LIMIT: i64 = 24 * 3600;
 
-/// Login, model and, for a local model, its catalog configuration.
+/// Login, the model asked for and, for a local model, its catalog configuration.
 type Tried = (String, String, Option<String>);
 
 struct Observations {
     loaded: std::time::Instant,
-    models: HashMap<Tried, crate::provider::Observed>,
+    /// Each by the name it was served as: an alias moves from one release to another.
+    models: HashMap<Tried, HashMap<Option<String>, crate::provider::Observed>>,
 }
 
 #[derive(Clone, Debug, Serialize)]

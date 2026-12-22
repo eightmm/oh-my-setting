@@ -2592,6 +2592,24 @@ fn a_model_of_another_vendor_is_flagged_and_fails_only_when_it_was_named() {
         (Some("failed"), "model_substituted")
     );
     assert!(!named["summary"].as_str().unwrap().is_empty(), "{named}");
+    // Another one of the same vendor is no failure, but none of these is evidence for
+    // the model that was named: not in this core, and not from the records.
+    let other = run(
+        &mut c,
+        "SERVED=gemini-9-argon",
+        json!({"model": "gemini-9-neon"}),
+    );
+    assert_eq!(other["status"], "succeeded", "{other}");
+    let seen = |c: &mut Client| {
+        [false, true].map(|refresh| {
+            let all = c.call("providers.list", json!({"refresh": refresh}));
+            let models = all.unwrap()["providers"][2]["models"].take();
+            let mut models = models.as_array().unwrap().iter();
+            let model = models.find(|m| m["id"] == "gemini-9-neon").unwrap();
+            model["last_verified_at"].is_i64()
+        })
+    };
+    assert_eq!(seen(&mut c), [false, false]);
     // The same model with agy's effort suffix is no mismatch.
     let same = run(
         &mut c,
@@ -2606,6 +2624,7 @@ fn a_model_of_another_vendor_is_flagged_and_fails_only_when_it_was_named() {
         ),
         (Some("succeeded"), &json!(false), &Value::Null)
     );
+    assert_eq!(seen(&mut c), [true, true]);
 }
 
 pub fn group(c: &mut Client, method: &str, params: Value) -> Result<Value, Value> {

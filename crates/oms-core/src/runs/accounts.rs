@@ -1,15 +1,15 @@
 //! Login readings, routing and waiting for subscription resets.
 
-use super::{Cached, Call, Manager, Notice, PARK_LIMIT, lock, together};
+use super::{Cached, Call, Manager, Notice, Observations, PARK_LIMIT, lock, together};
 use crate::config::{Login, Project};
-use crate::provider::{Auth, Billing, Capability, Kind, ModelInfo, Status};
+use crate::provider::{Auth, Billing, Capability, Kind, ModelInfo, Observed, Status};
 use crate::quota::Overage;
 use crate::routing::{Plan, Want};
 use crate::types::{
     Action, Failure, FailureKind, Mode, Preference, Result, RunRecord, RunRequest, RunStatus,
 };
 use crate::usage::Recent;
-use crate::{billing, cache, routing, scrub, workspace};
+use crate::{billing, cache, catalog, routing, scrub, served, workspace};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -72,6 +72,36 @@ fn restrict_to_host(statuses: &mut [Status]) -> Result<()> {
     Ok(())
 }
 
+impl Observations {
+    /// A successful run counts for the model it asked for, unless another one served it.
+    pub(super) fn note(&mut self, run: &RunRecord, end: i64) {
+        let (Some(login), Some(model)) = (&run.provider, &run.model) else {
+            return;
+        };
+        let served = run.served_model.as_deref();
+        let other = |s| served::check(model, s) != served::Served::Same;
+        // Old successes prove nothing about today's local catalog.
+        let old = run.endpoint.is_some() && run.local_config.is_none();
+        if run.served_mismatch || served.is_some_and(other) || old {
+            return;
+        }
+        let key = (login.clone(), model.clone(), run.local_config.clone());
+        let seen = self.models.entry(key).or_default();
+        let seen = seen.entry(served.map(served::normalize)).or_default();
+        seen.record(run, end);
+    }
+
+    /// What runs showed of the model that this catalog entry stands for now.
+    fn of(&self, login: &str, model: &ModelInfo, version: Option<&str>) -> Option<Observed> {
+        let key = (login.into(), model.id.clone(), model.local_config(version));
+        let seen = self.models.get(&key)?.iter();
+        let moved = |s: &Option<String>| s.as_ref().is_some_and(|s| catalog::moved_from(model, s));
+        seen.filter(|(served, _)| !moved(served))
+            .map(|(_, seen)| *seen)
+            .reduce(Observed::latest)
+    }
+}
+
 impl Manager {
     /// Every login by its id, the CLIs' own ones first.
     pub fn ids(&self) -> Vec<&str> {
@@ -121,38 +151,21 @@ impl Manager {
             *seen = None;
         }
         let seen = seen.get_or_insert_with(|| {
-            let mut at = HashMap::new();
+            let mut seen = Observations {
+                loaded: Instant::now(),
+                models: HashMap::new(),
+            };
             for run in self.store.list().unwrap_or_default() {
-                if let (RunStatus::Succeeded, false, Some(login), Some(model), Some(end)) = (
-                    run.status,
-                    run.served_mismatch,
-                    run.provider.as_ref(),
-                    run.model.as_ref(),
-                    run.finished_at,
-                ) {
-                    if run.endpoint.is_some() && run.local_config.is_none() {
-                        continue; // Old successes prove nothing about today's local catalog.
-                    }
-                    let key = (login.clone(), model.clone(), run.local_config.clone());
-                    at.entry(key)
-                        .or_insert_with(crate::provider::Observed::default)
-                        .record(&run, end);
+                if let (RunStatus::Succeeded, Some(end)) = (run.status, run.finished_at) {
+                    seen.note(&run, end);
                 }
             }
-            super::Observations {
-                loaded: std::time::Instant::now(),
-                models: at,
-            }
+            seen
         });
-        let seen = &seen.models;
         for model in &mut status.models {
-            let key = (
-                status.id.clone(),
-                model.id.clone(),
-                model.local_config(status.version.as_deref()),
-            );
-            model.observed = seen.get(&key).copied().unwrap_or_default();
-            model.last_verified_at = seen.get(&key).map(|v| v.ran);
+            let found = seen.of(&status.id, model, status.version.as_deref());
+            model.observed = found.unwrap_or_default();
+            model.last_verified_at = found.map(|f| f.ran);
             model.health = crate::provider::pi::kept_health(&self.store, model);
         }
     }

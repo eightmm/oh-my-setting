@@ -382,7 +382,11 @@ client, and `claude` is there. A Google sign-in in Pi that does not work concern
 alone; agy has its own. One model through several routes stays several routes, each
 with its own account and limits; `vendor` says that they are one model. Each model
 also carries `last_verified_at`, when a run of that account on it last succeeded,
-taken from the run records. In the pane each provider in Pi has a row, such as
+taken from the run records. This and the observed tool and patch checks exclude
+known substitutions, including another release of a Claude alias when both
+versions are known. A missing version cannot establish that the alias moved.
+An isolated Pi child does not verify native Pi capabilities or change the native
+login's recent failure count. In the pane each provider in Pi has a row, such as
 `github-copilot  available · Pi reports no limits` or `ollama  local · qwen… · up` (`down`,
 or `not checked` before routing has looked at its server).
 

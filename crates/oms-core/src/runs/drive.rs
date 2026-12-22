@@ -411,10 +411,13 @@ impl Manager {
                         }
                     }
                 }
+                // How an isolated child fares says nothing of its login's native CLI.
+                let native = choice.backend.is_none();
                 // The version read before the run, unless its program changed since.
                 let status = statuses.iter().find(|s| s.id == name);
                 if let Some((status, version)) =
                     status.and_then(|s| Some((s, s.version.as_deref()?)))
+                    && native
                     && unchanged(status)
                 {
                     let run = snapshot();
@@ -433,19 +436,13 @@ impl Manager {
                     Some(_) => RunStatus::Failed,
                 };
                 // A run of another vendor's model says nothing of this one's health.
-                if !(mismatch && failure.is_none()) {
+                if native && !(mismatch && failure.is_none()) {
                     self.note_health(name, failure.as_ref());
                 }
                 if status == RunStatus::Succeeded
-                    && !mismatch
                     && let Some(seen) = &mut *lock(&self.verified)
                 {
-                    let model = &choice.model;
-                    let key = (name.to_string(), model.id.clone(), local_config);
-                    seen.models
-                        .entry(key)
-                        .or_default()
-                        .record(&ran, crate::now());
+                    seen.note(&ran, crate::now());
                 }
                 // The run changed this provider's quota; look again before routing.
                 if let Some(status) = &mut *cached.lock().await {
