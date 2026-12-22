@@ -175,6 +175,7 @@ export default function oms(pi: ExtensionAPI): void {
 			settings: () => core.notify(),
 			pi: (text, level) => context?.ui.notify(text, level),
 			watching: (id) => hub?.watching(id) ?? false,
+			departing: () => departing,
 			focused,
 			get write() {
 				return context?.mode === "tui" && process.stdout.isTTY ? (text: string) => void process.stdout.write(text) : undefined;
@@ -192,7 +193,7 @@ export default function oms(pi: ExtensionAPI): void {
 		minutes: () => core.approval(),
 		withdraw: (session, account) => void core.call("agent.withdraw", { session, account }).catch(() => {}),
 		asking: () =>
-			notifier.notify({
+			notifier.asks({
 				key: `paid:${process.pid}:${++asked}`,
 				title: "OMS: a paid run waits for your answer",
 				text: "Answer in Pi; this notice answers nothing.",
@@ -800,6 +801,7 @@ export default function oms(pi: ExtensionAPI): void {
 		leaving: () => passing.waiting,
 		changed: () => hud.paint(),
 		tell: (event) => notifier.notify(event),
+		asks: (event) => notifier.asks(event),
 	}, chosen.limited);
 
 	/** Uses an account for its provider until Pi quits; the provider's name goes back. */

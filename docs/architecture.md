@@ -723,9 +723,10 @@ only where `allow-passthrough` is on. In its own server OMS turns that on for Pi
 for 200 ms around each notice, since while it is on whatever runs in the pane can reach the
 terminal too; a pane the user let through stays as it is, and so does the user's own tmux.
 Each event is told once within one Pi process, also when a run's end comes again to the
-next session; ends within 1.5 s are one notice. When the session ends by /new or /reload a
-notice still due goes out at once; then the session's notifier is closed, and nothing waits
-or goes out after it. Nothing is told about a run the Hub shows,
+next session; ends within 1.5 s are one notice. A paid-run or goal approval drops out
+of the batch when its dialog closes, even during a focus check. On /new or /reload
+Pi flushes pending notices except approval questions before closing the notifier.
+A notice already handed to the desktop cannot be recalled. Nothing is told about a run the Hub shows,
 and nothing goes to the desktop while tmux knows the user looks at Pi: Pi's pane is the one
 shown and a client of its session has the terminal's focus, which tmux learns only with
 `focus-events` on. Pi takes the terminal's own focus reports for itself, so outside tmux

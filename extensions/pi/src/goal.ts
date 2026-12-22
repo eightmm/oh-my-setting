@@ -25,6 +25,8 @@ export interface GoalHost {
 	changed(): void;
 	/** Tells the user, also away from Pi, that the goal ended or waits for them. */
 	tell(event: Event): void;
+	/** The same of a question, while it waits: what it returns is called once it does not. */
+	asks(event: Event): () => void;
 }
 
 /** What Pi's model says when a limit that resets, not the request, is the trouble. */
@@ -384,14 +386,18 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 					const before = check && !ci && prefix ? [`shell prefix: ${prefix}`] : [];
 					const shown = [...before, ...commands, ...boxed].join("\n");
 					if (format.clean(shown) !== shown) throw new Error(`A command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
-					host.tell({
+					const answered = host.asks({
 						key: `goal:${session()}:ask:${Date.now()}:${++questions}`,
 						title: "OMS: a goal waits for your approval",
 						text: "Answer in Pi; this notice answers nothing.",
 					});
-					if (!(await ctx.ui.confirm("Run these commands for the goal?", shown, { signal }))) {
-						throw new Error(`The user did not approve the goal's commands: ${nobody}. Do not ask for them again on your own.`);
+					let yes = false;
+					try {
+						yes = await ctx.ui.confirm("Run these commands for the goal?", shown, { signal });
+					} finally {
+						answered();
 					}
+					if (!yes) throw new Error(`The user did not approve the goal's commands: ${nobody}. Do not ask for them again on your own.`);
 					current();
 					return start(true);
 				});

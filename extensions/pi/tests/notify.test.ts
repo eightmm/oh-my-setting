@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { Consent } from "../src/consent.ts";
-import { focused, type NotifyHost, type NotifySettings, Notifier, osc, passing } from "../src/notify.ts";
+import { goals } from "../src/goal.ts";
+import { type Event, focused, type NotifyHost, type NotifySettings, Notifier, osc, passing, TOGETHER_MS } from "../src/notify.ts";
 import type { Run } from "../src/protocol.ts";
 import { until } from "./rig.ts";
 
@@ -15,18 +19,20 @@ const run: Run = {
 
 function rig(settings: Partial<NotifySettings> = {}, told = new Set<string>()) {
 	const said = { pi: [] as string[], ran: [] as string[][], wrote: [] as string[] };
-	const state = { watching: new Set<string>(), focused: false };
+	const state = { watching: new Set<string>(), departing: false, focused: false };
 	const host: NotifyHost = {
 		settings: async () => ({ desktop: false, via: "notify-send", ...settings }),
 		pi: (text, level) => said.pi.push(`${level}: ${text}`),
 		watching: (id) => state.watching.has(id),
+		departing: () => state.departing,
 		focused: async () => state.focused,
 		write: (text) => said.wrote.push(text),
 		run: (program, args) => said.ran.push([program, ...args]),
 	};
-	return { notifier: new Notifier(host, told), said, state, told };
+	return { notifier: new Notifier(host, told), host, said, state, told };
 }
 const settled = () => new Promise((resolve) => setTimeout(resolve, 1700));
+const question: Event = { key: "q", title: "OMS: a question waits", text: "Answer in Pi." };
 
 test("desktop notices are off by default; what Pi does not show is still told in Pi", async () => {
 	const { notifier, said } = rig();
@@ -108,23 +114,103 @@ test("a notice of a paid question answers nothing: the question still waits for 
 	const { notifier, said } = rig({ desktop: true });
 	let answer: (picked: string) => void = () => {};
 	const ctx = { hasUI: true, ui: { select: () => new Promise<string>((resolve) => (answer = resolve)) } };
+	let asked = 0;
 	const consent = new Consent(new Map(), {
 		session: () => "s",
 		minutes: async () => 0,
 		withdraw: () => {},
-		asking: () => notifier.notify({ key: "paid:1", title: "OMS: a paid run waits for your answer", text: "Answer in Pi; this notice answers nothing." }),
+		asking: () => notifier.asks({ key: `paid:${++asked}`, title: "OMS: a paid run waits for your answer", text: "Answer in Pi; this notice answers nothing." }),
 	});
 	const paid = { account: "codex-api", provider: "codex", model: "m", cost: "paid per use" };
 	let started = 0;
-	const going = consent.start(ctx as never, { action: "ask", task: "x", cwd: "/" }, async (request) => {
+	const go = () => consent.start(ctx as never, { action: "ask", task: "x", cwd: "/" }, async (request) => {
 		if (!request.paid) throw Object.assign(new Error("paid"), { paid });
 		return ++started;
 	});
+	const going = go();
 	await until("the notice", () => said.ran.length === 1);
 	assert.equal(started, 0);
 	answer("No");
 	await assert.rejects(going, /declined/);
 	assert.equal(started, 0);
+	// One answered, or closed by an error, before its notice is due is not told.
+	for (const select of [async () => "No", () => Promise.reject(new Error("closed"))]) {
+		consent.heard();
+		ctx.ui.select = select;
+		await assert.rejects(go(), /declined|closed/);
+	}
+	await notifier.flush();
+	assert.deepEqual([asked, said.ran.length], [3, 1]);
+});
+
+test("a goal's commands are said to wait for approval only while they do", async () => {
+	const { notifier, said } = rig({ desktop: true });
+	const bash = { name: "bash", parameters: { properties: { background: {} } } };
+	const pi = { on: () => {}, registerTool: () => {}, getAllTools: () => [bash], getActiveTools: () => ["bash"], getSettings: () => ({}) };
+	const core = { call: () => Promise.reject(new Error("it starts once the user approved it")), sandbox: async () => false };
+	const { tool } = goals(pi as never, { core, sessionGuard: () => () => {}, asks: (event: Event) => notifier.asks(event) } as never);
+	const set = (confirm: () => Promise<boolean>) => {
+		const ctx = { cwd: "/", hasUI: true, sessionManager: { getSessionId: () => "s" }, ui: { confirm } };
+		return assert.rejects(tool.execute("call", { action: "set", objective: "o", check: "true" }, undefined, undefined, ctx as never), /did not approve|closed/);
+	};
+	await set(async () => false);
+	await set(() => Promise.reject(new Error("closed")));
+	await notifier.flush();
+	assert.deepEqual(said.ran, []);
+	const shown = Promise.withResolvers<void>();
+	const answer = Promise.withResolvers<boolean>();
+	const going = set(() => (shown.resolve(), answer.promise));
+	await shown.promise;
+	await notifier.flush();
+	assert.deepEqual(said.ran.map((args) => args[3]), ["OMS: a goal waits for your approval"]);
+	answer.resolve(false);
+	await going;
+});
+
+test("what is no longer true once a notice may go out is not told", async () => {
+	/** The titles told of a question and a run's end if `change` comes while their notice waits for `wait`. */
+	const told = async (wait: "settings" | "focused", change: (r: ReturnType<typeof rig>, answered: () => void) => void) => {
+		const r = rig({ desktop: true });
+		const reached = Promise.withResolvers<void>();
+		const go = Promise.withResolvers<void>();
+		const reply = r.host[wait];
+		r.host[wait] = (async () => (reached.resolve(), await go.promise, reply())) as never;
+		const answered = r.notifier.asks(question);
+		r.notifier.ended(run);
+		const sent = r.notifier.flush();
+		await reached.promise;
+		change(r, answered);
+		let focused = false;
+		if (wait === "settings") r.host.focused = async () => (focused = true, false);
+		go.resolve();
+		await sent;
+		if (wait === "settings") assert.equal(focused, r.said.ran.length > 0);
+		return r.said.ran.map((args) => args[3]);
+	};
+	const end = "OMS: delegate by codex gpt-9-sol succeeded";
+	for (const wait of ["settings", "focused"] as const) {
+		assert.deepEqual(await told(wait, () => {}), ["OMS: 2 updates"]);
+		assert.deepEqual(await told(wait, (_, answered) => answered()), [end]);
+		// A session that ends still tells what ended, but nobody can answer its question any more.
+		assert.deepEqual(await told(wait, ({ state }) => void (state.departing = true)), [end]);
+		assert.deepEqual(await told(wait, ({ notifier }) => notifier.close()), []);
+	}
+});
+
+test("a question asked after an answered one waits its whole time before it is told", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const { notifier, said } = rig({ desktop: true });
+	const pass = async (ms: number) => {
+		t.mock.timers.tick(ms);
+		await new Promise((resolve) => setImmediate(resolve));
+		return said.ran.length;
+	};
+	const answered = notifier.asks(question);
+	assert.equal(await pass(TOGETHER_MS - 1), 0);
+	answered();
+	notifier.asks({ ...question, key: "q2" });
+	assert.equal(await pass(TOGETHER_MS - 1), 0);
+	assert.equal(await pass(1), 1);
 });
 
 test("tmux lets a notice through only while it is written, and only where it did not already", async () => {
@@ -147,6 +233,35 @@ test("tmux lets a notice through only while it is written, and only where it did
 	await passing("%3", write, async () => Promise.reject(new Error("gone")), 1);
 	await passing("%3", write, async (...args) => (args[0] === "display" ? "off" : Promise.reject(new Error("no"))), 1);
 	assert.deepEqual(calls, []);
+});
+
+test("a question answered while tmux lets its notice through is not written, and the pane is put back", async () => {
+	const saved = { ...process.env };
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "oms-v2-notify-")));
+	try {
+		// OMS's own server, as far as a path tells, and a tmux that only notes what it is asked.
+		const server = join(dir, `tmux-${process.getuid?.() ?? 0}`);
+		mkdirSync(server);
+		writeFileSync(join(server, "oms-v2"), "");
+		writeFileSync(join(dir, "tmux"), `#!/bin/sh\necho "$*" >>"$TMUX_TMPDIR/asked"\n[ "$1" != display ] || echo off\n`, { mode: 0o755 });
+		Object.assign(process.env, { TMUX_TMPDIR: dir, TMUX: `${server}/oms-v2,1,0`, TMUX_PANE: "%3", PATH: `${dir}:${process.env.PATH}` });
+		const { notifier, host, said } = rig({ desktop: true, via: "terminal" });
+		const { write } = host;
+		let answered = notifier.asks(question);
+		// Pi's terminal is looked up right before tmux is asked.
+		Object.defineProperty(host, "write", { get: () => (answered(), write) });
+		await notifier.flush();
+		assert.deepEqual(said.wrote, []);
+		answered = () => {};
+		notifier.asks({ ...question, key: "q2" });
+		await notifier.flush();
+		assert.deepEqual(said.wrote, [osc(question.title, question.text, true)]);
+		const each = ["display -p -t %3 #{allow-passthrough}", "set-option -p -t %3 allow-passthrough on", "set-option -pu -t %3 allow-passthrough"];
+		assert.deepEqual(readFileSync(join(dir, "asked"), "utf8").trim().split("\n"), [...each, ...each]);
+	} finally {
+		process.env = saved;
+		rmSync(dir, { recursive: true, force: true });
+	}
 });
 
 test("Pi counts as looked at only when tmux says its pane is shown and its client has the focus", async () => {
