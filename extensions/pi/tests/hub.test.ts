@@ -279,6 +279,17 @@ test("a floating Claude selector shows the release reported by its login", async
 	assert.match(h.text(), /sonnet \(9\.10\)/);
 	await h.press(DOWN as string, ENTER as string);
 	assert.match(h.text(), /sonnet \(9\.10\) · subscription/);
+	h.hub.dispose();
+
+	const second = { ...provider, id: "second", models: [{ ...model, alias_version: "9.8" }] };
+	const mixed = open([], { "providers.list": { providers: [provider, second] } });
+	await mixed.settle();
+	await mixed.press(TAB as string, TAB as string, TAB as string);
+	assert.match(mixed.text(), /sonnet/);
+	assert.doesNotMatch(mixed.text(), /sonnet \(9\./);
+	await mixed.press(DOWN as string, ENTER as string);
+	assert.match(mixed.text(), /sonnet \(9\.10\)[^]*sonnet \(9\.8\)/);
+	mixed.hub.dispose();
 });
 
 test("panel refresh replaces a failed reading; duplicate shelves never re-pin older models", async () => {
