@@ -2,13 +2,12 @@
 // Whatever watches or blocks the call of `bash` therefore sees these commands
 // too, but not their output. Long output of any bash call is shortened by the
 // core before it enters the context.
-import { mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
-import { readFile, stat } from "node:fs/promises";
+import { constants, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, type Stats, writeFileSync } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
 	type BashOperations,
-	type BashToolDetails,
 	createBashToolDefinition,
 	DEFAULT_MAX_BYTES,
 	type ExtensionAPI,
@@ -271,32 +270,68 @@ async function shorten(event: ToolResultEvent, core: Core): Promise<ToolResultEv
 	if (event.content.length !== 1 || part?.type !== "text" || Buffer.byteLength(part.text) < LONG) return undefined;
 	if (!(await core.bash())) return undefined;
 	// Where Pi cut the output it saved the whole, and an early error may be only there.
-	const { whole, end, saved } = (await original(part.text, event.details)) ?? { whole: part.text, end: "", saved: undefined };
+	const { whole, end, all, saved, doubt } = await original(part.text, event);
 	const { text, dropped } = await core.call("output.digest", { text: whole });
 	const size = Buffer.byteLength(text);
 	if (!dropped || size > DEFAULT_MAX_BYTES || size >= Buffer.byteLength(part.text)) return undefined;
-	const fullOutputPath = saved ?? keep(whole);
-	const what = saved || !event.details?.fullOutputPath ? "Full output" : "This part";
-	const note = `[${dropped} routine lines are left out. ${what} with the same line numbers: ${fullOutputPath}]`;
+	// Pi's file stays the only copy, unless it went or changed since it was read.
+	const there = saved && (await lstat(saved.path).then(state, () => undefined)) === saved.state;
+	const fullOutputPath = there ? saved.path : keep(whole);
+	// Pi gives details only of an output it cut, also when it could not save it.
+	const full = all || !event.details;
+	const note = `[${dropped} routine lines are left out.${doubt ? " Pi's full output file may be gone or changed." : ""} ${full ? "Full output" : "This part"} with the same line numbers: ${fullOutputPath}]`;
 	return {
 		content: [{ type: "text", text: `${text.trimEnd()}${end}\n\n${note}` }],
-		...(saved || !event.details ? { details: { fullOutputPath } } : {}),
+		...(full ? { details: { fullOutputPath } } : {}),
 		// Pi drops this with the old text otherwise.
 		...(event.structuredContent === undefined ? {} : { structuredContent: event.structuredContent }),
 	};
 }
 
+/** Another file at the same path has another state, and so has a file that was written to. */
+const state = ({ dev, ino, size, ctimeMs }: Stats): string => [dev, ino, size, ctimeMs].join();
+
+/** A plain file of at most MAX_SAVED bytes, if it stays as it is while it is read. */
+async function steady(path: string): Promise<{ path: string; text: string; state: string } | undefined> {
+	// A link is not followed, and a pipe not waited for.
+	const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+	try {
+		const before = await file.stat();
+		if (!before.isFile() || before.nlink !== 1 || before.uid !== process.getuid?.() || before.size > MAX_SAVED) return undefined;
+		const bytes = Buffer.alloc(before.size);
+		const { bytesRead } = await file.read(bytes);
+		if (bytesRead !== before.size || state(await file.stat()) !== state(before)) return undefined;
+		return { path, text: new TextDecoder().decode(bytes), state: state(before) };
+	} finally {
+		await file.close();
+	}
+}
+
 /**
- * The saved output behind a text that Pi cut, or nothing if the text is not just
- * as Pi made it: what another extension took out of it would come back.
+ * What to shorten: `all` of the output if `text` is just what Pi showed of it, else
+ * `text`, as what another extension took out would come back. `saved` is Pi's file,
+ * if it holds the same; with `doubt` it is gone, replaced or not of the size Pi counted.
  */
-async function original(text: string, details: BashToolDetails | undefined) {
-	const { fullOutputPath: saved, truncation } = details ?? {};
-	if (!saved || !truncation?.truncated || !text.startsWith(`${truncation.content}\n\n[Showing `)) return undefined;
-	const footer = `Full output: ${saved}]`;
+async function original(
+	text: string,
+	{ details, structuredContent }: Extract<ToolResultEvent, { toolName: "bash" }>,
+): Promise<{ whole: string; end: string; all?: boolean; saved?: { path: string; state: string }; doubt?: boolean }> {
+	const shown = { whole: text, end: "" };
+	const { fullOutputPath: path = "", truncation } = details ?? {};
+	if (!truncation?.truncated || !Number.isSafeInteger(truncation.totalBytes) || truncation.totalBytes < 0 || truncation.totalBytes > MAX_SAVED) return shown;
+	if (!text.startsWith(`${truncation.content}\n\n[Showing `)) return shown;
+	const footer = `Full output: ${path}]`;
 	const close = text.indexOf(footer, truncation.content.length);
-	if (close < 0 || (await stat(saved)).size > MAX_SAVED) return undefined;
-	const whole = await readFile(saved, "utf8");
-	const same = [truncation.content, `${truncation.content}\n`].some((shown) => whole.endsWith(shown));
-	return same ? { whole, end: text.slice(close + footer.length), saved } : undefined;
+	if (close < 0) return shown;
+	// Where and as Pi names its files; no other is opened.
+	const named = path === join(tmpdir(), basename(path)) && /^pi-bash-[0-9a-f]{16}\.log$/.test(basename(path));
+	const file = named ? await steady(path).catch(() => undefined) : undefined;
+	const intact = file && Buffer.byteLength(file.text) === truncation.totalBytes;
+	// Up to 1 MiB scripts get all of it from Pi's memory, as other extensions left it.
+	const { output, truncated } = (structuredContent ?? {}) as { output?: unknown; truncated?: unknown };
+	const whole = truncated === false ? output : intact ? file.text : undefined;
+	const same = typeof whole === "string" && Buffer.byteLength(whole) <= MAX_SAVED &&
+		[truncation.content, `${truncation.content}\n`].some((tail) => whole.endsWith(tail));
+	if (!same) return { ...shown, doubt: named && !intact };
+	return { whole, end: text.slice(close + footer.length), all: true, saved: file?.text === whole ? file : undefined };
 }

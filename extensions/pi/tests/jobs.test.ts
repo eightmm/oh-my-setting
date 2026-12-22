@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Core } from "../src/core.ts";
 import { binary, onGitHub, type Rig, rig, until } from "./rig.ts";
 
 const body = (result: { content: { text: string }[] }) => result.content.map((part) => part.text).join("\n");
@@ -248,6 +250,9 @@ run("any part of a log can be read by its offset", async (r) => {
 });
 
 run("reading on gets past the part that was not kept", async (r) => {
+	// Force a gap in this small fixture regardless of the default retention.
+	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms/config.toml"), "[limits]\njob_head_mib = 3\n");
 	const id = await start(r, "seq -f 'row %.0f 0123456789012345678901234567890123456789' 1 200000", { wake: true });
 	await until("the end", () => r.messages.length > 0);
 	let [offset, seen] = [3 * 1024 * 1024 - 60_000, ""];
@@ -545,6 +550,82 @@ run("long routine output is shortened before the model sees it, and the whole is
 	assert.ok(existsSync(fullOutputPath), "it lasts as long as Pi");
 	await r.emit("session_shutdown", { reason: "quit" });
 	assert.ok(!existsSync(join(fullOutputPath, "..")));
+});
+
+run("Pi's file is read with bounds, and named only while it holds the output", async (r) => {
+	process.env.TMPDIR = r.home; // Pi and OMS save there, so it goes with the rig.
+	const log = `test suite::early ... FAILED\n${passing.repeat(8)}done\n`;
+	const source = join(r.home, "log");
+	const stray = join(r.repo, "pi-bash-0123456789abcdef.log");
+	for (const path of [source, stray]) writeFileSync(path, log);
+	const handle = await open(source);
+	const files = Object.getPrototypeOf(handle) as typeof handle;
+	await handle.close();
+	const [{ stat }, { call }] = [files, Core.prototype];
+	// biome-ignore lint: `given` is Pi's result, which the rig does not type.
+	type Change = (path: string, given: any) => void;
+	const names = (to: string, details: object): Change => (path, given) => {
+		given.content[0].text = given.content[0].text.replace(`Full output: ${path}`, to);
+		given.details = { truncation: given.details.truncation, ...details };
+	};
+	let most = 0;
+	/** What is told of a cut output once `change` got at Pi's file or result. */
+	const told = async (change: Change, structured: boolean): Promise<string> => {
+		// biome-ignore lint: the context is the rig's.
+		const given = (await createBashToolDefinition(r.repo).execute("c", { command: "cat ../log" }, undefined, undefined, r.ctx)) as any;
+		const path = given.details.fullOutputPath;
+		const reads = mock.method(files, "read");
+		let short: string, all: string;
+		try {
+			change(path, given);
+			all = given.structuredContent.output;
+			// Pi drops this where another extension replaced the text alone.
+			if (!structured) delete given.structuredContent;
+			short = body(await r.emit("tool_result", result(body(given), given)));
+		} finally {
+			mock.restoreAll();
+		}
+		const sizes = await Promise.all(reads.mock.calls.map(async (c) => (await c.result)?.bytesRead ?? 0));
+		most = Math.max(most, sizes.reduce((sum, size) => sum + size, 0));
+		const [, doubt, what, name = ""] = /left out\.( Pi's .* gone or changed\.)? (.*) with the same line numbers: (.*)\]$/.exec(short) ?? [];
+		const text = readFileSync(name, "utf8");
+		assert.equal(short.includes("early"), text.includes("early"));
+		return `${what}, ${name === path ? "Pi's" : "ours"} has ${text === all ? "all" : text === body(given) ? "what Pi shows" : "something else"}${doubt ? ", doubt" : ""}`;
+	};
+	const [pis, ours, part] = ["Full output, Pi's has all", "Full output, ours has all", "This part, ours has what Pi shows"];
+	for (const [change, structured, alone] of [
+		[() => {}, pis, pis],
+		[(path) => rmSync(path), ours, `${part}, doubt`],
+		[(path) => appendFileSync(path, "more\n"), ours, `${part}, doubt`],
+		[(path) => writeFileSync(path, log.slice(99)), ours, `${part}, doubt`],
+		// With its size and end kept, only what Pi has in memory tells.
+		[(path) => writeFileSync(path, log.replace("early", "EARLY")), ours],
+		[(path) => (rmSync(path), symlinkSync(source, path)), ours, `${part}, doubt`],
+		[(path) => (rmSync(path), linkSync(source, path)), ours, `${part}, doubt`],
+		[(path) => (rmSync(path), execFileSync("mkfifo", [path])), ours, `${part}, doubt`],
+		// It grows once its size is known.
+		[(path) => mock.method(files, "stat", async function (this: typeof handle) {
+			const known = await stat.call(this);
+			appendFileSync(path, passing.repeat(300));
+			return known;
+		}), ours, `${part}, doubt`],
+		// It goes between the reading and the answer.
+		[(path) => mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+			if (args[0] === "output.digest") rmSync(path);
+			return call.apply(this, args);
+		}), ours, ours],
+		// What another extension took out for scripts does not come back.
+		[(_path, given) => (given.structuredContent.output = log.replace("early", "[hidden]")), ours],
+		// Files that are not Pi's stay closed, and what Pi could not save is not called full.
+		[names(`Full output: ${source}`, { fullOutputPath: source }), ours, part],
+		[names(`Full output: ${stray}`, { fullOutputPath: stray }), ours, part],
+		[names("Could not save the full output: no space", { fullOutputError: "no space" }), part, part],
+	] satisfies [Change, string, string?][]) {
+		assert.equal(await told(change, true), structured, `${change}`);
+		if (alone) assert.equal(await told(change, false), alone, `${change}`);
+	}
+	assert.equal(most, log.length + 5, "never more than the size first seen");
+	for (const path of [source, stray]) assert.equal(readFileSync(path, "utf8"), log);
 });
 
 run("without a core Pi's bash stays as it is", async (r) => {

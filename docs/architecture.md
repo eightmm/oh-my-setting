@@ -408,10 +408,14 @@ Other extensions and `bash`:
   `session_start`. Of one registered later Pi tells nobody, and it uses the one
   of the extension it loaded first. Such a `bash` therefore works only if its
   extension is loaded before OMS.
-- Where Pi cut a long output, the shortened one is made from the file Pi saved,
-  but only if the text is still exactly Pi's; if a `tool_result` handler has
-  changed it, from the changed text. Lines from before the cut can appear that a
-  handler loaded before OMS never saw; one loaded after OMS sees them.
+- Where Pi cut a long output, OMS checks the displayed tail and Pi's footer.
+  For up to 3,500,000 bytes it prefers the complete structured output, then
+  a bounded read of Pi's temporary log if no complete result is supplied.
+  A missing or changing file need not lose the visible text. When only the
+  displayed part is available, the saved copy is labelled `This part`.
+  Size and tail checks cannot identify a replacement with the same size and
+  tail before the read. A handler loaded before OMS may never see earlier
+  lines that a handler loaded after OMS sees.
 
 `bash = false` in the [settings](providers.md#settings) turns all of this off:
 Pi's `bash` and its output stay as they are. A project cannot turn it on again,
