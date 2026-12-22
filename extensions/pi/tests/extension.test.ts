@@ -233,6 +233,7 @@ run("aborting the call cancels the worker", async (r) => {
 	await until("worker", () => r.calls().length > 0);
 	abort.abort();
 	assert.match(body(await pending), /cancelled/);
+	assert.deepEqual(r.notes, [], "a cancel that worked says nothing");
 });
 
 run("aborting a call of a group cancels every run of it", async (r) => {
@@ -241,7 +242,68 @@ run("aborting a call of a group cancels every run of it", async (r) => {
 	await until("workers", () => r.calls().length > 1);
 	abort.abort();
 	assert.match(body(await pending), /^\[g\w+ · independent · 2 answers requested · cancelled\][^]*cancelled[^]*cancelled/);
+	assert.deepEqual(r.notes, [], "a cancel that worked says nothing");
 });
+
+for (const [what, tool, params, workers, asks] of [
+	["run", "oms_agents", { action: "ask", task: "FAKE=hang" }, 1, ["agent.run", "agent.wait", "agent.cancel"]],
+	["group", "oms_team", { action: "independent", task: "FAKE=hang", accounts: ["codex", "claude"] }, 2, ["agent.independent", "agent.group", "agent.group"]],
+] as const) {
+	run(`a ${what} whose cancel failed after an abort is told to the user once, where the call was made`, async (r) => {
+		let path = ["root", "asked"];
+		r.ctx.sessionManager.getLeafId = () => path.at(-1);
+		r.ctx.sessionManager.getBranch = () => path.map((id) => ({ id }));
+		r.ctx.ui.notify = (note: string, level: string) => r.notes.push(`${level}: ${note}`);
+		// The core stops the workers all the same. What it says of that comes when the test wants it.
+		const call = Core.prototype.call;
+		const replies: PromiseWithResolvers<never>[] = [];
+		const core = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+			const answer = call.apply(this, args);
+			if (args[0] !== "agent.cancel" && !(args[1] as { cancel?: boolean }).cancel) return answer;
+			const reply = Promise.withResolvers<never>();
+			replies.push(reply);
+			return Promise.all([answer, reply.promise]);
+		});
+		/** Aborts a call at work, and lets the reply to its cancel arrive after `meanwhile`. */
+		const abort = async (why: string, meanwhile: () => unknown): Promise<string> => {
+			const [user, before] = [new AbortController(), r.calls().length];
+			const pending = r.tool(tool, params, user.signal);
+			await until("its workers", () => r.calls().length === before + workers);
+			user.abort();
+			const result = await pending;
+			assert.match(body(result), /cancelled/);
+			await meanwhile();
+			assert.equal(replies.length, 1, "it is asked for once");
+			replies.pop()?.reject(new Error(why));
+			await new Promise((go) => setImmediate(go));
+			return result.details.id;
+		};
+		try {
+			// The turn went on, so its leaf is another one on the same branch.
+			const long = `not cancelled in full: \u001b[31mrun r1\u001b[0m may\nstart again; ${"run r2 may go on; ".repeat(200)}cancel it again`;
+			const id = await abort(long, () => path.push("result"));
+			assert.equal(r.notes.length, 1);
+			const [note = ""] = r.notes;
+			assert.ok(note.startsWith(`warning: Could not confirm the cancel of ${id}: not cancelled in full: run r1 may start again; run r2`), note);
+			assert.match(note, /…[^…]*run r2 may go on; cancel it again\. \/oms agents shows what still runs\.$/, "what to do is at the end of what the core says");
+			assert.ok(note.length < 750, `${note.length} characters`);
+			assert.doesNotMatch(note, /[\u0000-\u001f\u007f-\u009f]/);
+			// It is no news on another branch, nor for the session that follows, also if that is a fork with the same entries.
+			await abort("left the branch", () => (path = ["root", "other"]));
+			const { getBranch } = r.ctx.sessionManager;
+			await abort("left the session", async () => {
+				await r.replace("fork", "session-2");
+				r.ctx.sessionManager.getBranch = getBranch;
+			});
+			assert.deepEqual(r.notes, [note]);
+			assert.deepEqual(r.messages, [], "no turn starts for it");
+			const asked = core.mock.calls.map(({ arguments: [method] }) => method).filter((method) => method.startsWith("agent."));
+			assert.deepEqual(asked, [...asks, ...asks, ...asks], "nothing is retried or polled");
+		} finally {
+			core.mock.restore();
+		}
+	});
+}
 
 run("a write run returns a patch and leaves the tree alone", async (r) => {
 	const result = await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true });

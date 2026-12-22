@@ -21,6 +21,7 @@ import { memory } from "./memory.ts";
 import { type Deferred, detached, focused, nextPrompt, Notifier } from "./notify.ts";
 import { schedules } from "./schedule.ts";
 import { bridge, later, status } from "./status.ts";
+import { middle } from "./view.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
@@ -362,6 +363,17 @@ export default function oms(pi: ExtensionAPI): void {
 		return calls;
 	}
 
+	/** Tells who aborted a call what its cancel could not do. The call's own end does not say it: a run that stops here can start again. */
+	function unconfirmed(ctx: ExtensionContext, leaf: string | null): (id: string, error: Error) => void {
+		const current = sessionGuard(ctx.sessionManager.getSessionId());
+		return (id, error) => {
+			// A late reply is no news for another session or branch, and the context of a session that left must not be used.
+			try { current(); } catch { return; }
+			if (leaf && !ctx.sessionManager.getBranch().some((entry) => entry.id === leaf)) return;
+			ctx.ui.notify(`Could not confirm the cancel of ${id}: ${middle(format.flat(error.message), 600)}. /oms agents shows what still runs.`, "warning");
+		};
+	}
+
 	/** The files of a job's repository when it began, to say at its end what changed meanwhile. */
 	const trees = new Map<string, string>();
 	/** What OMS adds to a result, by run, and the looks that may add it. */
@@ -606,6 +618,7 @@ export default function oms(pi: ExtensionAPI): void {
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;
+			const failed = unconfirmed(ctx, leaf);
 			const told = await tell(request, call);
 			if (told) return reply(told, live.get(id as string));
 			const { run, duplicate } = await consent.start(ctx, request, start, signal);
@@ -620,7 +633,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const { promise, resolve, reject } = Promise.withResolvers<Run | number | undefined>();
 			// An abort stops a run that this call started. One that it joined goes on for the call that did,
 			// and this one returns at once: Pi waits for it, also after Escape.
-			const stop = duplicate ? () => resolve(undefined) : () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
+			const stop = duplicate ? () => resolve(undefined) : () => void core.call("agent.cancel", { id: run.id }).catch((error: Error) => failed(run.id, error));
 			signal?.addEventListener("abort", stop, { once: true });
 			if (signal?.aborted) stop();
 			const waiter: Waiter = {
@@ -731,6 +744,7 @@ export default function oms(pi: ExtensionAPI): void {
 		});
 		if (stray.length) throw new Error(`${action} takes no ${stray.join(", ")}.`);
 		const leaf = ctx.sessionManager.getLeafId?.() ?? null;
+		const failed = unconfirmed(ctx, leaf);
 		if (verify !== undefined && !(await core.batchVerify?.())) throw new Error("The core cannot verify combined patches. Update OMS and reload before starting this batch.");
 		const started =
 			action === "independent"
@@ -745,7 +759,7 @@ export default function oms(pi: ExtensionAPI): void {
 			if (started.group.status !== "running") gone(await core.call("agent.group", { id }));
 			return text(`Started ${id} with ${started.group.parts.length} runs. Go on with other work; all their results arrive as one message.`);
 		}
-		const stop = () => void core.call("agent.group", { id, cancel: true }).catch(() => {});
+		const stop = () => void core.call("agent.group", { id, cancel: true }).catch((error: Error) => failed(id, error));
 		signal?.addEventListener("abort", stop, { once: true });
 		if (signal?.aborted) stop();
 		try {
