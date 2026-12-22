@@ -1,6 +1,6 @@
 // One tool that answers "how is everything going?", so that nobody has to type
 // a command for it. Everything is read, nothing is started.
-import { defineTool, estimateTokens, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, estimateTokens, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
@@ -348,8 +348,34 @@ async function clusters(
 	return text || "No machine has scheduler = \"slurm\" in the configuration.";
 }
 
+/**
+ * How many skills Pi loaded, whose descriptions cost the most, and how the user picks one. This
+ * only tells: the prompt keeps every skill. A manual-only one is counted but not named, because Pi
+ * hides it from the model.
+ */
+function offered(pi: ExtensionAPI, loaded: Skill[] | undefined, listed: boolean): string[] {
+	if (!loaded?.length) return [`Skills: ${loaded ? "none loaded" : "unknown until the next prompt"}.`];
+	let manual = 0;
+	const largest: Skill[] = [];
+	for (const skill of loaded) {
+		if (skill.disableModelInvocation) manual++;
+		else if (listed && (largest.length < 5 || skill.description.length > largest[4]!.description.length)) {
+			largest.push(skill);
+			largest.sort((a, b) => b.description.length - a.description.length);
+			if (largest.length > 5) largest.pop();
+		}
+	}
+	const menu = pi.getSettings().enableSkillCommands === false ? "" : "; Pi's / menu lists them all";
+	return [
+		`Skills: ${loaded.length} loaded, ${listed ? loaded.length - manual : 0} described in the prompt${manual ? `, ${manual} manual only (hidden from the model, so not named here)` : ""}.`,
+		...(largest.length ? ["Largest descriptions, same estimate:"] : []),
+		...largest.map((s) => `  ${size(s.description.length / 4)} ${oneLine(s.name, 64)}`),
+		`The user loads any of them with /skill:NAME${menu}.`,
+	];
+}
+
 /** The parts add up to what Pi would send, but only Pi's total is counted. */
-function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
+function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | undefined): string {
 	const active = new Set(pi.getActiveTools());
 	const tools = pi.getAllTools().filter((t) => active.has(t.name));
 	const schemas = JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters })));
@@ -416,6 +442,7 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext): string {
 		...[...parts].map(([name, tokens]) => `  ${name}: ${size(tokens)}`),
 		...(largest.length ? ["Largest items, same estimate:"] : []),
 		...largest.map(({ tokens, what }) => `  ${size(tokens)} ${oneLine(what, 80)}`),
+		...offered(pi, loaded, skills > 0),
 	].join("\n");
 }
 
@@ -495,6 +522,13 @@ const routeRow = (c: RouteRow): string =>
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
 	const abouts = ["work", "projects", "recap", "checks", "models", "all_models", "routes", "usage", "context"] as const;
+	// Pi tells of its skills when a run starts, not in a tool call. Handlers after this one may still
+	// change them, and Pi builds the prompt from this same object, so it is kept rather than copied.
+	let prompt: { skills: Skill[] } | undefined;
+	pi.on("before_agent_start", (event) => {
+		prompt = event.systemPromptOptions;
+	});
+	pi.on("session_shutdown", () => { prompt = undefined; });
 	const status = defineTool({
 		name: "oms_status",
 		label: "OMS status",
@@ -545,7 +579,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 			}
 			const text =
 				about === "context"
-					? context(pi, ctx)
+					? context(pi, ctx, prompt?.skills)
 					: about === "recap"
 						? await recap(host, ctx)
 					: about === "checks"

@@ -538,7 +538,10 @@ the user, the assistant, command output (`bash`, the user's shell, background co
 tool results, individual and team reports and summaries, with the five largest items.
 Retrieving a job by run ID still counts as command output. The total and what is
 left are Pi's count from the provider's last reply plus its estimate since; the parts are
-estimates of characters/4.
+estimates of characters/4. The report also counts skills from the current session's
+prompt options and lists up to five of the largest visible descriptions by name
+and estimated size. It reads no skill bodies, names no manual-only skills and
+never filters Pi's list. Use `/skill:NAME` to load one explicitly.
 
 The end of a background command's output that `oms_agents` `result` shows goes through `output.digest`
 like foreground output; a read from an offset is word for word.

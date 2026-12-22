@@ -914,6 +914,49 @@ run("the status names what waits, other sessions and what fills the context", as
 	assert.match(body(await r.tool("oms_status", { about: "context" })), /worker reports: 300\n {2}command output: 400\n {2}tool results: 50\n/);
 });
 
+run("the context report counts Pi's skills and names the costliest the model is shown, without touching them", async (r) => {
+	// Frozen: a change to Pi's own list would throw.
+	const skill = (name: string, length: number, disableModelInvocation = false) =>
+		Object.freeze({ name, description: "d".repeat(length), filePath: `/private/${name}/SKILL.md`, baseDir: `/private/${name}`, disableModelInvocation });
+	const begin = (systemPromptOptions: object) => r.emit("before_agent_start", { prompt: "hi", messageType: "user", systemPromptOptions });
+	const report = async (sections: object = { skills: "k".repeat(4000) }) => {
+		r.ctx.sessionManager.buildSessionProjection = () => ({ messages: [{ role: "system", content: "", sections }] });
+		const text = body(await r.tool("oms_status", { about: "context" }));
+		return text.slice(text.indexOf("\nSkills: ") + 1).split("\n");
+	};
+	const pick = "The user loads any of them with /skill:NAME; Pi's / menu lists them all.";
+
+	assert.deepEqual(await report(), ["Skills: unknown until the next prompt."]);
+	await begin({ skills: [] });
+	assert.deepEqual(await report({}), ["Skills: none loaded."]);
+
+	const loaded = [skill("a", 40), skill("by-hand", 1024, true), skill("f", 800), skill("b", 80), skill("e", 400), skill(`\u001b[2Jc\nc${"c".repeat(80)}`, 160), skill("d", 320)];
+	assert.equal(await begin(Object.freeze({ skills: Object.freeze(loaded) })), undefined, "the prompt is not answered with another");
+	assert.deepEqual(await report(), [
+		"Skills: 7 loaded, 6 described in the prompt, 1 manual only (hidden from the model, so not named here).",
+		"Largest descriptions, same estimate:",
+		"  200 f",
+		"  100 e",
+		"  80 d",
+		`  40 c ${"c".repeat(62)}…`,
+		"  20 b",
+		pick,
+	]);
+	// Pi shows the model no skill while no tool of it can read one.
+	assert.deepEqual(await report({}), ["Skills: 7 loaded, 0 described in the prompt, 1 manual only (hidden from the model, so not named here).", pick]);
+	// Out of the menu by the user's choice; the typed command still works.
+	r.settings.enableSkillCommands = false as never;
+	assert.equal((await report()).at(-1), "The user loads any of them with /skill:NAME.");
+
+	// Pi builds the prompt once all handlers are done, so what a later one leaves is what counts.
+	const options = { skills: [skill("a", 40), skill("b", 80)] };
+	await begin(options);
+	options.skills = [skill("a", 40)];
+	assert.deepEqual((await report()).slice(0, -1), ["Skills: 1 loaded, 1 described in the prompt.", "Largest descriptions, same estimate:", "  10 a"]);
+	await r.replace("new", "session-2");
+	assert.deepEqual(await report(), ["Skills: unknown until the next prompt."]);
+});
+
 run("the project's checks come from its files, framed as their text and never run", async (r) => {
 	writeFileSync(join(r.repo, "Makefile"), "lint:\n\ttouch linted\ntest:\n\ttouch tested\n");
 	writeFileSync(join(r.repo, "AGENTS.md"), "`make test` must pass before you finish.\n");
@@ -1239,7 +1282,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 	const mk = (id: string, session: string) => ({ id, action: "ask", mode: "read_only", task: "t", cwd: "/w", session, provider: "codex", status: "succeeded", created_at: 1, attempts: [], route: [], changed_files: [] }) as unknown as Run;
 	const all = [...Array.from({ length: 200 }, (_, i) => mk(`o${i}`, "other")), mk("mine", "session-1")];
 	let tool: { execute(...args: unknown[]): Promise<{ content: { text: string }[] }> } | undefined;
-	const pi = { registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;
+	const pi = { on() {}, registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;
 	const lists: (string | undefined)[] = [];
 	const core = {
 		// The core filters by session, then cuts to the limit, newest first.

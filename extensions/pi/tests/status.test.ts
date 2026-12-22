@@ -13,7 +13,7 @@ test("a write row that differs only in cost does not repeat why", async () => {
 	const call = async (method: string, params: { mode: "read_only" | "write" }) =>
 		method === "route.resolve" ? { candidates: routes[params.mode] } : { providers: [], models: [] };
 	const host = { core: { call }, base: () => ({}) } as never;
-	const tools = status({ registerTool() {} } as never, host);
+	const tools = status({ registerTool() {}, on() {} } as never, host);
 	const said = await tools.status.execute("c", { about: "models" }, undefined, undefined, { cwd: "/" } as never);
 	const text = (said.content[0] as { text: string }).text;
 	assert.equal(
