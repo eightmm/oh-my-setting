@@ -11,7 +11,7 @@ import { clock, group, HANDED, report } from "../src/format.ts";
 import { memory } from "../src/memory.ts";
 import { schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, FAILURE_CAUSES, KINDS, type Methods, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -2832,6 +2832,85 @@ run("a CI goal reads the checks of the commit here and waits on them without a t
 	await until("a legacy goal explains why it paused", () => r.notes.some((s) => s.includes("no starting commit")));
 	assert.equal(r.messages.length, 3, "no automatic turn on missing baseline");
 });
+
+/** What the core says of a commit whose checks GitHub still runs. */
+const RUNNING = {
+	reading: {
+		observed_at: 1,
+		value: { repo: "someone/thing", commit: "c", pushed_at: 1, checks: { state: "pending", passed: 0, failed: 0, pending: 1, cancelled: 0, skipped: 0, unseen: 0, bad: [] }, pull: null },
+		error: null,
+	},
+	again_secs: 77,
+} satisfies Methods["github.status"][1];
+
+for (const when of ["a later turn", "a usage limit", "a pause in the Agent Hub", "a reload", "a new session"]) {
+	run(`a late answer that GitHub's checks still run changes no goal and no timer after ${when}`, async (r) => {
+		Object.assign(r.ctx, { isIdle: () => true, hasPendingMessages: () => false });
+		// GitHub answers when the test wants it, and time passes when the test calls a timer.
+		const call = Core.prototype.call;
+		const asked: PromiseWithResolvers<unknown>[] = [];
+		const core = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+			if (args[0] !== "github.status") return call.apply(this, args);
+			asked.push(Promise.withResolvers());
+			return asked.at(-1)?.promise;
+		});
+		const [timers, cleared] = [mock.method(globalThis, "setTimeout"), mock.method(globalThis, "clearTimeout")];
+		const waits = () => timers.mock.calls.filter((c) => c.arguments[1] === 77_000);
+		/** Answers the last question; returns how many were asked, and how many waits for the next one began. */
+		const answer = async () => {
+			asked.at(-1)?.resolve(RUNNING);
+			// Until all that follows the answer has run too.
+			await new Promise((go) => setImmediate(go));
+			return [asked.length, waits().length];
+		};
+		try {
+			await r.tool("oms_goal", { action: "set", objective: "green CI", check: "ci" });
+			await goalTurn(r, 1);
+			assert.deepEqual(await answer(), [1, 1], "a running check is waited for");
+			waits()[0]?.arguments[0]();
+			assert.equal(asked.length, 2, "and looked at again");
+			if (when === "a later turn") {
+				await goalTurn(r, 1);
+				assert.deepEqual(await answer(), [3, 1], "that turn asks for itself");
+				assert.deepEqual(await answer(), [3, 2], "and waits");
+				waits()[1]?.arguments[0]();
+				assert.equal(asked.length, 4);
+			} else if (when === "a usage limit") {
+				await goalTurn(r, 1, { stopReason: "error", errorMessage: "Usage limit reached. Try again in ~42 min." });
+				await until("the pause", () => r.notes.some((note) => note.startsWith("goal paused:")));
+				const reset = timers.mock.calls.find((c) => Number(c.arguments[1]) > 2_000_000);
+				assert.ok(reset);
+				assert.deepEqual(await answer(), [2, 1]);
+				assert.ok(!cleared.mock.calls.some((c) => c.arguments[0] === reset.result), "the reset is still waited for");
+				reset.arguments[0]();
+				assert.ok(core.mock.calls.some(({ arguments: [method, params] }) => method === "goal.update" && "op" in params && params.op === "resume"), "and resumes the goal");
+			} else if (when === "a pause in the Agent Hub") {
+				await inHub(r, "g");
+				assert.deepEqual(await answer(), [2, 1]);
+				assert.equal(r.messages.length, 0);
+				await inHub(r, "g");
+				assert.match(r.messages[0]?.message.content ?? "", /^goal: resumed; /, "the Hub still knows that it is paused");
+			} else {
+				// The check of a turn that has ended meanwhile waits behind this one.
+				await goalTurn(r, 1);
+				const left = r.ctx;
+				const same = when === "a reload";
+				await r.replace(same ? "reload" : "new", same ? "session-1" : "session-2", () => {
+					r.ctx = { ...left };
+					// As Pi does where an extension still uses the context of a session that left.
+					for (const key of ["ui", "sessionManager", "isIdle"]) Object.defineProperty(left, key, { get() { throw new Error("stale context"); } });
+				});
+				// Or its tools: nobody would catch what a timer's check then throws.
+				if (!same) Object.defineProperty(r, "bash", { get() { throw new Error("stale tools"); } });
+				const told = [...r.notes];
+				assert.deepEqual(await answer(), [2, 1], "a session that left asks and waits no more");
+				assert.deepEqual([r.notes, r.messages], [told, []]);
+			}
+		} finally {
+			mock.restoreAll();
+		}
+	});
+}
 
 /** One turn as Pi reports it: the prompt, each tool call before it runs, the end. */
 async function turn(r: Rig, prompt: string, calls: [tool: string, input: object, work: () => void][]): Promise<void> {

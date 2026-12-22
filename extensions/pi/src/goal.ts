@@ -217,6 +217,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	async function check(ctx: ExtensionContext, mine: number): Promise<void> {
 		const g = goal;
 		if (g?.state !== "active" || judged === mine) return;
+		/** The goal was settled, changed or replaced while it was checked. */
+		const moved = () => judged === mine || goal?.started_at !== g.started_at || goal.id !== g.id || goal.turns !== g.turns || goal.state !== "active";
 		let said = "";
 		let checked: Run | undefined;
 		let proof: string | undefined;
@@ -253,16 +255,21 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			if (!met && run.summary) checked = run;
 			why = likely(run);
 		} else if (g.ci && g.head !== null) {
+			const current = host.sessionGuard(session());
 			const { reading, again_secs } = await core.call("github.status", { cwd: ctx.cwd, refresh: true });
+			current();
 			const hosted = reading?.error ? undefined : reading?.value;
 			const state = hosted?.checks.state;
 			// Past its deadline it is settled as it stands, which ends it.
 			const late = g.deadline !== null && g.deadline * 1000 <= Date.now();
 			if (state === "pending" && hosted?.pushed_at && !late) {
+				// A later turn checks for itself, and the timer of a paused goal is its plan's reset.
+				if (turn !== mine || moved()) return show(goal);
 				// GitHub's checks take their time; no model turn is spent on waiting.
-				show(g, "waiting for CI");
+				show(goal, "waiting for CI");
 				clearTimeout(timer);
-				timer = setTimeout(() => turn === mine && void judge(ctx, mine).catch(() => show(goal)), (again_secs ?? 30) * 1000);
+				// Pi can have left during that look; its tools are not to be used then.
+				timer = setTimeout(() => turn === mine && void judge(ctx, mine).catch(() => context && show(goal)), (again_secs ?? 30) * 1000);
 				timer.unref();
 				return;
 			}
@@ -270,7 +277,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			said = !hosted ? (reading?.error?.message ?? "no GitHub repository here") : !hosted.pushed_at ? "this commit is not on GitHub yet" : `CI ${state}${bad ? `: ${bad}` : ""}`;
 		}
 		// Another turn, or a change to the goal, while it was checked.
-		if (judged === mine || goal?.started_at !== g.started_at || goal.id !== g.id || goal.turns !== g.turns || goal.state !== "active") return show(goal);
+		if (moved()) return show(goal);
 		if (turn !== mine || !ctx.isIdle() || ctx.hasPendingMessages()) {
 			if (proof) return tell(await pause(`check ${proof} interrupted by another turn; inspect it before resuming`));
 			return show(goal);
