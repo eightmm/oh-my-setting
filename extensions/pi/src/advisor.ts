@@ -10,7 +10,9 @@ export type Mode = (typeof MODES)[number];
 /** Files where a second opinion rarely pays. */
 const PROSE = /\.(md|mdx|txt|rst|adoc|lock|svg|png|jpe?g|gif|pdf)$|(^|\/)(LICENSE|CHANGELOG)[^/]*$|[-.]lock\.(json|ya?ml)$/i;
 const CHECK = /\b(test|tests|pytest|jest|vitest|tox|ctest|clippy|check|lint|typecheck|tsc|mypy)\b/;
-const ASKED = /\breview|검토|리뷰/i;
+// A search miss in tests/ is not a failed check. Leave compound commands alone.
+const READS = /^(?:cat|head|tail|sed\s+-n|ls|rg|(?:git\s+)?grep|test)\s[^|&;<>$`\n]*$/;
+const ASKED = /\breview|검토|(?<!(?<![가-힣])[프트])리뷰/i;
 /** Below this many lines in one or two files a change counts as small. */
 const LINES = 30;
 const FILES = 3;
@@ -46,9 +48,12 @@ export class Advisor {
 
 	/** A red-to-green check is progress. Keep only turn-local fingerprints. */
 	ran(tool: string, input: unknown, isError: boolean): void {
-		const command = (input as { command?: unknown } | undefined)?.command;
-		if (!this.before || tool !== "bash" || typeof command !== "string" || !CHECK.test(command)) return;
-		const key = createHash("sha256").update(command.trim()).digest("hex");
+		const { command, background } = (input ?? {}) as { command?: unknown; background?: unknown };
+		// A background tool result reports admission, not the check's exit status.
+		if (!this.before || tool !== "bash" || background || typeof command !== "string" || !CHECK.test(command)) return;
+		const line = command.trim();
+		if (READS.test(line)) return;
+		const key = createHash("sha256").update(line).digest("hex");
 		if (isError) remember(this.failed, key, 32);
 		else this.failed.delete(key);
 	}

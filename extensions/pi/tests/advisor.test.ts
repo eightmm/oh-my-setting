@@ -5,7 +5,7 @@ import type { Changes } from "../src/protocol.ts";
 
 const file = (path = "a.ts", added = 1): Changes["files"] => [{ path, added, deleted: 0 }];
 const look = (tree: string, files = file()) => async (): Promise<Changes> => ({ tree, files });
-type Run = [command: string, isError: boolean, tool?: string];
+type Run = [command: string, isError: boolean, tool?: string, background?: boolean];
 const FAIL: Run = ["npm test", true];
 const PASS: Run = ["npm test", false];
 
@@ -17,7 +17,7 @@ function advisor(mode: Mode = "smart") {
 
 async function turn(a: Advisor, runs: Run[] = [], { from = "a", to = "b", files = file(), prompt = "fix it" } = {}) {
 	await a.begin(look(from), prompt);
-	for (const [command, isError, tool = "bash"] of runs) a.ran(tool, { command }, isError);
+	for (const [command, isError, tool = "bash", background] of runs) a.ran(tool, { command, background }, isError);
 	return a.settle(look(to, files));
 }
 
@@ -32,6 +32,27 @@ test("anything but a later pass of the same bash check keeps the failure", async
 	const others: Run[][] = [[FAIL], [PASS, FAIL], [FAIL, PASS, FAIL], [FAIL, ["npm run lint", false]],
 		[FAIL, ["npm  test", false]], [FAIL, ["npm test -- one", false]], [FAIL, ["npm test", false, "read"]]];
 	for (const runs of others) assert.deepEqual(await turn(advisor(), runs), failed, JSON.stringify(runs));
+});
+
+test("a background start is neither a passed nor a failed check", async () => {
+	const started: Run = ["npm test", false, "bash", true];
+	assert.deepEqual(await turn(advisor(), [FAIL, started]), failed);
+	assert.equal(await turn(advisor(), [FAIL, started, PASS]), undefined);
+	assert.equal(await turn(advisor(), [["npm test", true, "bash", true]]), undefined);
+});
+
+test("a search miss in tests is not a failed check; a compound command can be", async () => {
+	for (const cmd of ["rg calc tests", "git grep x -- tests", "ls tests", "head test.log", "test -f .env"]) {
+		assert.equal(await turn(advisor(), [[cmd, true]]), undefined, cmd);
+	}
+	for (const cmd of ["ls tests && npm test", "cat list | xargs npm test", "git diff --check"]) {
+		assert.deepEqual(await turn(advisor(), [[cmd, true]]), failed, cmd);
+	}
+});
+
+test("Korean preview and tree view are not review requests", async () => {
+	for (const prompt of ["프리뷰 창 고쳐줘", "트리뷰를 접어줘"]) assert.equal(await turn(advisor(), [], { prompt }), undefined);
+	assert.equal((await turn(advisor(), [], { prompt: "프리뷰 수정 후 코드리뷰 해줘" }))?.run, true);
 });
 
 test("independent check failures each need their own pass", async () => {

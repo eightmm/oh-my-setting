@@ -917,7 +917,10 @@ and work that was already there does not.
 - `smart`: reviews code when a check failed without a successful rerun of the
   same command in that turn (tracks up to 32 distinct unresolved checks), the request mentions a
   review, at least 3 code files or 30 lines changed. Prose, lock files and layout
-  do not count. It cannot tell that a short change is numerically delicate; use
+  do not count. Starting a background check is not a successful rerun, and a
+  simple search miss in `tests/` is not a failed check. The prompt match is
+  lexical, not an interpretation of intent. Use `off` to prevent automatic reviews.
+  It cannot tell that a short change is numerically delicate; use
   `now` for that.
 - `always`: reviews every turn that changed a file.
 
