@@ -502,10 +502,14 @@ impl Manager {
             Delivery::InPrompt => "was in the prompt its worker started with",
             _ => "was sent to its worker",
         };
+        let risk = if self.store.restarts(id) && self.store.hold_restart(id) {
+            "Automatic restart is blocked."
+        } else {
+            "The next OMS process may start a run that waited for its plan to reset anew as first asked, without it."
+        };
         e.message = format!(
-            "run {id} has this instruction, which {got}, but no file could keep it: {}. Only this \
-             OMS process knows of it: if that ends, the next one may start a run that waited for \
-             its plan to reset anew as first asked, without it. Make {} writable before OMS \
+            "run {id} has this instruction, which {got}, but no file could keep it: {}. \
+             {risk} Make {} writable before OMS \
              restarts; then repeat this with the key {key} while the run is live, which records \
              it and does not give it twice, or cancel the run",
             e.message,
@@ -515,11 +519,36 @@ impl Manager {
     }
 
     /// Stops one run. Cancelling a finished run changes nothing. A remote job is
-    /// stopped only by the user, with `oms attach <id> --stop`.
+    /// stopped only by the user, with `oms attach <id> --stop`. An error says what a
+    /// cancel that could not be saved leaves open.
     pub fn cancel(&self, id: &str) -> Result<RunRecord> {
-        if let Some(live) = lock(&self.live).get(id) {
+        let mark = |own: bool| {
+            self.store.request_cancel(id).map_err(|e| {
+                let state = if !own {
+                    "was not cancelled"
+                } else if self.store.hold_restart(id) {
+                    "stops here and automatic restart is blocked"
+                } else {
+                    "stops here, but the next OMS process may start it again"
+                };
+                let text = format!(
+                    "run {id} {state}, as the cancel could not be saved ({}); restore writable \
+                     storage, then cancel it again",
+                    e.message
+                );
+                Failure::new(e.kind, text)
+            })
+        };
+        let held = lock(&self.live).get(id).map(|live| {
             live.cancel.send_replace(true);
-            return Ok(live.run.clone());
+            live.run.clone()
+        });
+        if let Some(run) = held {
+            // Stopped here in any case. The next core goes by the disk alone.
+            if self.store.restarts(id) {
+                mark(true)?;
+            }
+            return Ok(run);
         }
         let run = self.store.load(id)?;
         if run.action == Action::Remote {
@@ -530,7 +559,7 @@ impl Manager {
         }
         if run.status.is_live() {
             // Another process owns it: leave a marker, then stop its worker.
-            self.store.request_cancel(id)?;
+            mark(false)?;
             process::stop_orphan(run.child.as_ref(), id);
         }
         Ok(run)

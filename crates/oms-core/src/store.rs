@@ -400,6 +400,23 @@ impl Store {
     pub fn cancel_requested(&self, id: &str) -> bool {
         self.dir(id).join("cancel").exists()
     }
+    /// Whether a later core may start this run again: its request is kept, as while it
+    /// waits for a reset. Where nobody can tell, it may.
+    pub(crate) fn restarts(&self, id: &str) -> bool {
+        let kept = self.dir(id).join("request.json");
+        kept.try_exists().unwrap_or(true)
+    }
+
+    // If a run's own directory refuses writes, its parent may still be writable.
+    // This empty marker inhibits recovery only; it is not a cancellation receipt.
+    pub(crate) fn hold_restart(&self, id: &str) -> bool {
+        plain_id(id) && write_atomic(&self.dir(id).with_extension("hold"), b"").is_ok()
+    }
+
+    pub(crate) fn restart_held(&self, id: &str) -> Result<bool> {
+        self.checked(id)?;
+        Ok(self.dir(id).with_extension("hold").try_exists()?)
+    }
 
     /// Live runs whose owner died. A remote job has no owner here: it runs there.
     pub fn orphans(&self) -> Result<Vec<RunRecord>> {
@@ -605,7 +622,9 @@ impl Store {
                 continue;
             }
             let _ = fs::remove_dir_all(copy);
-            let _ = fs::remove_dir_all(self.dir(&run.id));
+            if fs::remove_dir_all(self.dir(&run.id)).is_ok() && plain_id(&run.id) {
+                let _ = fs::remove_file(self.dir(&run.id).with_extension("hold"));
+            }
         }
     }
 
@@ -1183,7 +1202,10 @@ mod tests {
             );
         }
         // The verify still at work reads `ra`, so pruning keeps it; `rb` goes.
+        assert!(store.hold_restart("rb"));
+        assert!(store.restart_held("rb").unwrap());
         store.prune(0);
+        assert!(!store.dir("rb").with_extension("hold").exists());
         assert!(store.load("ra").is_ok());
         assert!(store.load("rb").is_err());
         assert!(store.load("rv").is_ok());

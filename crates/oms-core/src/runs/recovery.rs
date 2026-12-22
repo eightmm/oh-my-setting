@@ -170,6 +170,14 @@ impl Manager {
                     run.error = error;
                     run.exit_code = exit_code.or(run.exit_code);
                 }
+                // Its owner ended before it saw the cancel, or could not save its end.
+                None if run.resume_at.is_some() && self.store.cancel_requested(&run.id) => {
+                    facts.push("it was cancelled while it waited for its plan to reset".into());
+                    run.enter(RunStatus::Cancelled);
+                    run.finished_at = Some(crate::now());
+                    let why = "cancelled on request";
+                    run.error = Some(Failure::new(FailureKind::Cancelled, why));
+                }
                 None => {
                     facts.push("its log has no end, so it counts as interrupted".into());
                     run.enter(RunStatus::Interrupted);
@@ -181,6 +189,15 @@ impl Manager {
                             "the process that held it ended while it waited for its plan to reset"
                                 .into();
                         let told = logged.told || !run.instructions.is_empty();
+                        // Retire the old request before starting a replacement. Orphaned may
+                        // be left by an earlier recovery and says nothing about today's writes.
+                        run.resume_at = None;
+                        run.activity = None;
+                        run.error = Some(Failure::new(
+                            FailureKind::Interrupted,
+                            format!("{why}; recovery did not record whether a replacement started"),
+                        ));
+                        self.store.save(&run)?;
                         match self.repark(&run.id, at, told).await {
                             Ok(next) => run
                                 .route
@@ -209,8 +226,10 @@ impl Manager {
                 what.push(Happened::Recovered { facts });
             }
             what.extend(happened(Some(&before), &run, false));
-            self.store.log(&run.id, &mut run.seq, what)?;
+            // Its record ends it also without the entry, or the next core starts it again.
+            let logged = self.store.log(&run.id, &mut run.seq, what);
             self.store.save(&run)?;
+            logged?;
             self.ledger(&run);
         }
         self.store.prune(self.cfg.limits.keep_runs);
@@ -234,6 +253,9 @@ impl Manager {
             return Err(Some(
                 "it was given further instructions, of which its record keeps only the beginning, so it was not started again without them; start a new run with the task and all of them".into(),
             ));
+        }
+        if self.store.restart_held(id).map_err(|e| Some(e.message))? {
+            return Err(Some("automatic restart was blocked after a storage failure; check the task and its restrictions before starting a new run".into()));
         }
         if at - crate::now() > PARK_LIMIT {
             return Err(None);

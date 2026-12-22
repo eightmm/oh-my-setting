@@ -1,7 +1,7 @@
 //! What may run at all: login, billing source, quota and fallback.
-use crate::rig::{Client, ReadOnly, Rig};
+use crate::rig::{Client, ReadOnly, Rig, eventually};
 use serde_json::{Value, json};
-use std::fs;
+use std::{fs, path::PathBuf};
 
 fn kind(run: &Value) -> &str {
     run["error"]["kind"].as_str().unwrap_or("none")
@@ -670,6 +670,188 @@ fn a_waiting_run_that_was_given_instructions_is_not_started_again_without_them()
     assert_eq!(rig.model_calls().len(), 1, "{:?}", rig.model_calls());
 }
 
+/// A run that waits an hour for the one plan it may use, and its directory.
+fn waiting(rig: &Rig, c: &mut Client) -> (String, PathBuf) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let hour = now.unwrap().as_secs() + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    let id = c.run("look later", json!({"provider": "codex"}));
+    c.until(|n| n["params"]["id"] == *id && n["params"]["resume_at"] == hour);
+    let dir = rig.home.join(".local/state/oms/runs").join(&id);
+    (id, dir)
+}
+
+fn unwritable(dir: &std::path::Path) -> Option<ReadOnly> {
+    let held = ReadOnly::new(&[dir, &dir.join("events.jsonl")]);
+    fs::write(dir.join("probe"), "").is_err().then_some(held)
+}
+
+/// Ends a core that this test started, as a crash would.
+fn killed(mut c: Client) {
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+}
+
+fn listed(c: &mut Client) -> Vec<Value> {
+    let all = c.call("agent.list", json!({})).unwrap();
+    all["runs"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_cancel_of_a_waiting_run_that_cannot_be_saved_says_so_and_holds_once_it_is() {
+    let rig = Rig::new();
+    let (mut c, mut peer) = (rig.serve(), rig.serve());
+    let (id, dir) = waiting(&rig, &mut c);
+    let Some(broken) = unwritable(&dir) else {
+        return;
+    };
+    let ask = json!({"id": id});
+    let refused = |c: &mut Client, what: &str| {
+        let error = c.call("agent.cancel", ask.clone()).unwrap_err();
+        let text = error["message"].as_str().unwrap();
+        assert!(
+            text.contains(what)
+                && text.contains("could not be saved (Permission denied")
+                && text.ends_with("restore writable storage, then cancel it again"),
+            "{text}"
+        );
+    };
+    // Its core cannot hear of a cancel from another one, so it waits on.
+    refused(&mut peer, "was not cancelled");
+    let run = c.call("agent.get", ask.clone()).unwrap()["run"].take();
+    assert_eq!(run["status"], "waiting", "{run}");
+    // Its own core stops it, but nothing on disk tells the next one.
+    let parent = ReadOnly::new(&[dir.parent().unwrap()]);
+    refused(
+        &mut c,
+        "stops here, but the next OMS process may start it again",
+    );
+    drop(parent);
+    let next = "stops here and automatic restart is blocked";
+    let run = c.wait(&id);
+    assert_eq!(run["status"], "cancelled", "{run}");
+    assert!(run["route"].to_string().contains("incomplete recording"));
+    refused(&mut c, next);
+    drop(broken);
+    let kept = fs::read_to_string(dir.join("run.json")).unwrap();
+    assert!(kept.contains("\"waiting\"") && !dir.join("cancel").exists());
+    // Asked again it is saved now, and so it holds when this core is gone.
+    let again = c.call("agent.cancel", ask.clone()).unwrap();
+    assert_eq!(again["run"]["status"], "cancelled");
+    killed(c);
+    let runs = listed(&mut rig.serve());
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        (&runs[0]["status"], kind(&runs[0]), &runs[0]["resume_at"]),
+        (&json!("cancelled"), "cancelled", &Value::Null)
+    );
+    assert_eq!(rig.model_calls(), [""; 0]);
+}
+
+#[test]
+fn a_local_cancel_blocks_restart_even_if_only_the_parent_directory_takes_a_mark() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (id, dir) = waiting(&rig, &mut c);
+    let Some(broken) = unwritable(&dir) else {
+        return;
+    };
+    let err = c.call("agent.cancel", json!({"id": id})).unwrap_err();
+    assert!(err.to_string().contains("automatic restart is blocked"));
+    killed(c);
+    drop(broken);
+    let runs = listed(&mut rig.serve());
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["status"], "interrupted");
+    assert!(
+        runs[0]["error"]
+            .to_string()
+            .contains("automatic restart was blocked")
+    );
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn a_cancel_of_a_waiting_run_holds_when_its_core_is_gone() {
+    // By a core that was there before, or by a command, which recovers as it starts.
+    for command in [false, true] {
+        let rig = Rig::new();
+        let (mut c, mut peer) = (rig.serve(), rig.serve());
+        let (id, _) = waiting(&rig, &mut c);
+        killed(c);
+        if command {
+            let out = rig.cli(&["cancel", &id]);
+            assert!(
+                out.status.success() && out.stdout == b"cancelling\n",
+                "{out:?}"
+            );
+        } else {
+            peer.call("agent.cancel", json!({"id": id})).unwrap();
+        }
+        let runs = listed(&mut rig.serve());
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(
+            (&runs[0]["status"], &runs[0]["resume_at"]),
+            (&json!("cancelled"), &Value::Null)
+        );
+        assert_eq!(rig.model_calls(), [""; 0]);
+    }
+}
+
+#[test]
+fn a_waiting_run_is_started_again_once_and_only_if_that_can_be_saved() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (id, dir) = waiting(&rig, &mut c);
+    killed(c);
+    // Its plan is free again, so whatever starts it anew calls the model at once.
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+    // An earlier recovery logged that it found the run, and died before it saved the record.
+    let log = dir.join("events.jsonl");
+    let found = r#"{"seq":99,"at":1,"kind":"status","from":"waiting","to":"orphaned"}"#;
+    fs::write(&log, fs::read_to_string(&log).unwrap() + found + "\n").unwrap();
+    let Some(broken) = unwritable(&dir) else {
+        return;
+    };
+    let runs = || fs::read_dir(dir.parent().unwrap()).unwrap().count();
+    let refused = || {
+        let mut c = rig.serve_raw();
+        let hello = c.call("initialize", json!({"protocol_version": 5}));
+        let error = hello.unwrap_err().to_string();
+        assert!(error.contains("Permission denied"), "{error}");
+        c
+    };
+    for attempt in 0..2 {
+        if attempt == 1 {
+            // The earlier core got as far as marking it, then died.
+            let file = dir.join("run.json");
+            let mut run: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            run["status"] = json!("orphaned");
+            fs::write(file, run.to_string()).unwrap();
+        }
+        killed(refused());
+        assert_eq!(runs(), 1, "started anew with no way to note it");
+    }
+    // Where only its log takes no entry, its record still ends it.
+    drop(broken);
+    let _held = ReadOnly::new(&[&log]);
+    let c = refused();
+    eventually("the new run has ended", || {
+        rig.json(&["agents"])[0]["status"] == "succeeded"
+    });
+    killed(c);
+    let all = listed(&mut rig.serve());
+    let states: Vec<_> = all.iter().map(|r| &r["status"]).collect();
+    assert_eq!(states, ["succeeded", "interrupted"], "{all:?}");
+    let next = format!("for the reset as {}", all[0]["id"].as_str().unwrap());
+    assert!(all[1]["id"] == *id && all[1]["route"].to_string().contains(&next));
+    assert_eq!((runs(), rig.model_calls().len()), (2, 1));
+}
+
 #[test]
 fn a_waiting_run_never_calls_an_instruction_queued_that_no_file_could_keep() {
     // Nothing is read-only to root.
@@ -711,7 +893,7 @@ fn a_waiting_run_never_calls_an_instruction_queued_that_no_file_could_keep() {
             id,
             "Permission denied",
             "will be in its prompt when it starts",
-            "waited for its plan to reset anew as first asked, without it",
+            "Automatic restart is blocked",
             "with the key k",
         ] {
             assert!(why.contains(part), "{part}: {why}");
@@ -782,11 +964,11 @@ fn a_waiting_run_never_calls_an_instruction_queued_that_no_file_could_keep() {
         assert!(!route.contains("waits on"), "{route}");
         assert!(error.contains("not started again without them"), "{error}");
     }
-    // What the caller was told can happen does.
+    // No instruction text survived, but the hold alone prevents restarting without it.
     for id in [&lost, &full] {
         let (route, error) = route(id);
-        assert!(route.contains("it waits on for the reset as r"), "{route}");
-        assert!(!error.contains("further instructions"), "{error}");
+        assert!(!route.contains("waits on"), "{route}");
+        assert!(error.contains("automatic restart was blocked"), "{error}");
     }
     assert_eq!(rig.model_calls(), [""; 0]);
 }

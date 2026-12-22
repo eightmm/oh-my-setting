@@ -613,6 +613,11 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         return search::run(args, json);
     }
     let manager = Manager::open(None)?;
+    // First: the recovery starts one again that waited for a reset when its core died.
+    let cancelled = match &command {
+        Command::Cancel { id } => Some(manager.cancel(id)?),
+        _ => None,
+    };
     let (_, settled) = manager.recover()?;
     settled.await.map_err(std::io::Error::from)??;
     let show = |value: serde_json::Value| say!("{value:#}");
@@ -844,11 +849,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 _ => report(&run, &text),
             }
         }
-        Command::Cancel { id } => {
-            let run = manager.cancel(&id)?;
+        Command::Cancel { .. } => {
             say!(
                 "{}",
-                if run.status.is_live() {
+                if cancelled.is_some_and(|run| run.status.is_live()) {
                     "cancelling"
                 } else {
                     "already finished"

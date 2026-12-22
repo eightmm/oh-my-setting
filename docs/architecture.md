@@ -142,6 +142,21 @@ count across these restarts. One whose record or log holds an instruction
 record keeps only its first 200 bytes, and the rest may be what limits the run. It stays
 `interrupted`, and its error asks for a new run with the task and all of its instructions.
 
+A cancel of a waiting run is noted in its directory (`cancel`) before it is answered, by
+its own core too. The next core ends such a run `cancelled` instead of starting it anew,
+also if its owner died before it saw the note. Where the note cannot be saved
+`agent.cancel` fails: a run of this core stops, but the next one may start it again; one
+of another core waits on. Restore writable storage, then cancel it again. Before starting
+a replacement OMS saves the original as interrupted. If that fails it starts nothing;
+if recovery itself crashes after the save, check for a replacement before retrying.
+
+When a local cancel or instruction cannot be recorded for a parked run, OMS also
+tries to write an empty `runs/<id>.hold` beside its directory. This blocks automatic
+restart without claiming a saved cancellation or keeping extra instruction text.
+It is removed when the run is pruned. If even the parent directory refuses writes,
+no process can infer that request from the disk after a crash; the error warns of
+possible restart. The hold does not stop a live worker or an already started replacement.
+
 A write run may carry `verify` (`agent.run`, `oms run --verify`, `oms_agents`), a
 command to check its copy with once the worker has succeeded and its patch is taken. It
 runs code the worker wrote, so it runs only inside the OMS sandbox of a Pi worker's
