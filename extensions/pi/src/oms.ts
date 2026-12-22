@@ -1029,7 +1029,7 @@ export default function oms(pi: ExtensionAPI): void {
 		scheduling.begin(event.messageType === "user");
 		return advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx));
 	});
-	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError));
+	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError, event.content));
 	pi.on("agent_settled", async ({ aborted }, ctx) => {
 		try {
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;

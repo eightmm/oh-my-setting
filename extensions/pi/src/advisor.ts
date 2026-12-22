@@ -2,6 +2,7 @@
 // the files themselves, so shell commands, formatters, generators, Git and other
 // extensions count, and changes from before the turn do not.
 import { createHash } from "node:crypto";
+import type { ToolResultEvent } from "@earendil-works/pi-coding-agent";
 import type { Changes } from "./protocol.ts";
 
 export const MODES = ["off", "manual", "smart", "always"] as const;
@@ -18,6 +19,11 @@ function readsOnly(line: string): boolean {
 	if (/['"$`(<]/.test(bare)) return false;
 	return bare.split(/[|&;\n]+/).every(part => /^(?:cd|cat|head|tail|sed\s+-n|ls|rg|(?:git\s+)?grep|test)(?:\s|$)/.test(part.trim()));
 }
+/** A line of a failed check that says what failed, and one that only says how much. */
+const FAILURE = /^\W*(?:E +)?(?:(?:\w+\.)*\w*(?:error|exception)|fail(?:ed)?|not ok)\b|^\s*[✖✕✗✘×●]|[:\d-] +(?:\w+ )?\w*(?:error|exception)\b|\bpanicked at\b|\bfailed$/i;
+const TALLY = /\b\d+ (?:\w+ )?(?:error|fail|problem)|\bfail\w*[:=]? *\d/i;
+/** The words of a line, but for times, positions, ids and temporary paths, and in no order: those change while the failure does not. */
+const words = (line: string) => (line.replace(/\/tmp\/\S*/g, "").match(/[\p{L}\p{N}_-]+/gu) ?? []).filter((word) => !/\d|^m?s$/.test(word)).sort().join(" ");
 const ASKED = /\breview|검토|(?<!(?<![가-힣])[프트])리뷰/i;
 // A refusal fills its clause, so "do not skip a review" and "do not review the docs" are none.
 const REFUSED = [
@@ -44,10 +50,46 @@ const FILES = 3;
 export type Look = (since?: string) => Promise<Changes>;
 export type Verdict = { base: string; why: string; run: boolean };
 
-function remember(keys: Set<string>, key: string, limit: number) {
-	keys.add(key);
-	if (keys.size > limit) keys.delete(keys.values().next().value!);
+/** How far a failed check got. Of its output only counts and digests are kept. */
+type Reach = { passed: number; failed: number; lines: Set<string> };
+
+const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+
+function trim(kept: Set<string> | Map<string, unknown>, limit: number) {
+	if (kept.size > limit) kept.delete(kept.keys().next().value!);
 }
+
+/** Unknown unless the check ran to its end: one that was stopped or not found shows only a part of what fails. */
+function reach(content: ToolResultEvent["content"]): Reach | undefined {
+	const last = content.at(-1);
+	if (last?.type !== "text") return undefined;
+	const text = last.text.slice(-65_536).replace(/\u001b\[[\d;]*m/g, "").trimEnd();
+	const code = Number(/(?:^|\n)Command exited with code (\d+)$/.exec(text)?.[1]);
+	if (!(code > 0 && code < 124)) return undefined;
+	// "2 failed", "failures=2," and "fail 2", but not the seconds in "Failed 2.1 sec".
+	const told = (word: string): number | undefined => {
+		const counts = [...text.matchAll(new RegExp(`(?<![\\w.#])(\\d{1,6}) (?:tests? )?${word}|\\b${word}(?:ed|ures?)?[:=]? *(\\d{1,6})(?=[,)/]|\\.?$| of\\b)`, "gim"))];
+		return counts.length ? counts.reduce((sum, [, before, after]) => sum + Number(before ?? after), 0) : undefined;
+	};
+	const lines = new Set<string>();
+	for (const line of text.split(/[\r\n]+/)) {
+		if (line.length > 2048 || !FAILURE.test(line) || TALLY.test(line)) continue;
+		lines.add(digest(words(line)));
+		if (lines.size >= 32) return undefined;
+	}
+	const failed = told("fail");
+	if (failed === undefined && !lines.size) return undefined;
+	// Where no test ran, any that does is further.
+	return { passed: told("pass") ?? -(failed ?? Infinity), failed: failed ?? lines.size, lines };
+}
+
+/**
+ * Something that failed then is gone, and no fewer tests pass. Where fewer fail, more have to pass, if any ran:
+ * else those that failed may only be skipped, or no longer load.
+ */
+const further = (then: Reach, now: Reach) =>
+	now.passed >= then.passed &&
+	(now.failed < then.failed ? now.passed > then.passed || now.passed === -Infinity : [...then.lines].some((line) => !now.lines.has(line)));
 
 export class Advisor {
 	mode: Mode = "off";
@@ -55,7 +97,8 @@ export class Advisor {
 	/** The last change seen, reviewed or not, for `/oms advisor now`. */
 	last: string | undefined;
 	private before: string | undefined;
-	private readonly failed = new Set<string>();
+	/** Checks whose last run failed, and whether it got further than every earlier one. */
+	private readonly failed = new Map<string, { runs: Reach[]; moved: boolean }>();
 	private readonly seen = new Set<string>();
 
 	set(mode: Mode): void {
@@ -70,17 +113,25 @@ export class Advisor {
 		if (this.mode !== "off") this.before = (await look()).tree ?? undefined;
 	}
 
-	/** A red-to-green check is progress. Keep only turn-local fingerprints. */
-	ran(tool: string, input: unknown, isError: boolean): void {
+	/** A red-to-green check is progress, and so is a red one that got further. Keep only turn-local fingerprints. */
+	ran(tool: string, input: unknown, isError: boolean, content: ToolResultEvent["content"] = []): void {
 		const { command, background } = (input ?? {}) as { command?: unknown; background?: unknown };
 		// A background tool result reports admission, not the check's exit status.
 		if (!this.before || tool !== "bash" || background || typeof command !== "string") return;
 		// A comment above the command is no part of it, and often differs when it is run again.
 		const line = command.replace(/^(?:[ \t\n]*#.*\n)+/, "").trim();
 		if (!CHECK.test(line) || readsOnly(line)) return;
-		const key = createHash("sha256").update(line).digest("hex");
-		if (isError) remember(this.failed, key, 32);
-		else this.failed.delete(key);
+		const key = digest(line);
+		if (!isError) {
+			this.failed.delete(key);
+			return;
+		}
+		const now = reach(content);
+		const runs = this.failed.get(key)?.runs ?? [];
+		const moved = !!now && runs.length > 0 && runs.every((then) => further(then, now));
+		// One that got no further adds nothing to compare with.
+		if (now && (moved || !runs.length)) runs.push(now);
+		trim(this.failed.set(key, { runs: runs.slice(-8), moved }), 32);
 	}
 
 	async settle(look: Look): Promise<Verdict | undefined> {
@@ -97,7 +148,7 @@ export class Advisor {
 		if (run && refuses(this.prompt)) return undefined;
 		const why = this.mode === "always" ? "every change" : this.reason(files);
 		if (!why) return undefined;
-		if (run) remember(this.seen, base, 256);
+		if (run) trim(this.seen.add(base), 256);
 		return { base, why, run };
 	}
 
@@ -107,7 +158,7 @@ export class Advisor {
 		if (!code.length) return undefined;
 		const lines = code.reduce((sum, f) => sum + (f.added ?? 0) + (f.deleted ?? 0), 0);
 		if (ASKED.test(this.prompt)) return "the request mentions a review";
-		if (this.failed.size) return "a check failed without a successful rerun";
+		if ([...this.failed.values()].some(({ moved }) => !moved)) return "a check failed without a successful rerun";
 		if (code.length >= FILES) return `${code.length} code files changed`;
 		return lines >= LINES ? `${lines} lines of code changed` : undefined;
 	}

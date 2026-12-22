@@ -35,6 +35,26 @@ test("anything but a later pass of the same bash check keeps the failure", async
 	for (const runs of others) assert.deepEqual(await turn(advisor(), runs), failed, JSON.stringify(runs));
 });
 
+test("a failed rerun can make progress, but timing noise, skips, interruption and cycling do not", async () => {
+	const check = async (...outputs: string[]) => {
+		const a = advisor();
+		await a.begin(look("a"), "fix it");
+		for (const output of outputs) {
+			const text = output.includes("Command exited") ? output : `${output}\n\nCommand exited with code 1`;
+			a.ran("bash", { command: "npm test" }, true, [{ type: "text", text }]);
+		}
+		return a.settle(look("b"));
+	};
+	const first = "2 failed, 7 passed in 1.2s", better = "1 failed, 8 passed in 2.4s";
+	assert.equal(await check(first, better), undefined);
+	assert.equal(await check("error: missing module", "error: invalid syntax"), undefined);
+	assert.deepEqual(await check(first, "2 failed, 7 passed in 3.7s"), failed);
+	assert.deepEqual(await check(first, "1 failed, 7 passed, 1 skipped"), failed);
+	assert.deepEqual(await check(first, better, better), failed);
+	assert.deepEqual(await check(first, better, first, better), failed);
+	assert.deepEqual(await check(first, `${better}\nCommand exited with code 1\nCommand exited with code 124`), failed);
+});
+
 test("a background start is neither a passed nor a failed check", async () => {
 	const started: Run = ["npm test", false, "bash", true];
 	assert.deepEqual(await turn(advisor(), [FAIL, started]), failed);

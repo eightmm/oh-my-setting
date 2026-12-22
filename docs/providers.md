@@ -918,9 +918,13 @@ and work that was already there does not.
 
 - `off`: the default.
 - `manual`: says when a change is worth a review. `/oms advisor now` asks for one.
-- `smart`: reviews code when a check failed without a successful rerun of the
-  same command in that turn (tracks up to 32 distinct unresolved checks), the request mentions a
-  review, at least 3 code files or 30 lines changed. Prose, lock files and layout
+- `smart`: reviews code when a failed check has not passed or shown further
+  progress in the same turn, the request mentions a review, or at least 3 code
+  files or 30 lines changed. A failed rerun of the same command can defer that
+  check's hint when more tests pass and fewer fail, or a diagnostic disappears.
+  This heuristic is not a passing result. It compares counts and diagnostic
+  hashes from the last 64 Ki characters against up to 8 earlier snapshots per
+  command (32 unresolved commands). Unknown output keeps the hint. Prose, lock files and layout
   do not count. Starting a background check is not a successful rerun, and a
   simple search miss in `tests/` is not a failed check. The prompt match is
   lexical, not an interpretation of intent. Use `off` to prevent automatic reviews.
