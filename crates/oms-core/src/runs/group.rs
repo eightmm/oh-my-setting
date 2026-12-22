@@ -301,10 +301,34 @@ fn listed(items: &[String]) -> String {
 
 /// What a finding is about: a `path:line`, or a path, as its text begins.
 fn place(text: &str) -> Option<String> {
-    if let Some(found) = super::PLACE.find(text) {
-        return Some(found.as_str().to_string());
+    let mut lines = super::PLACE.find_iter(text);
+    if let Some(first) = lines.next() {
+        // Two separate code spans: keep the opening file as subject, not the
+        // incidental reference. A line for that same file is more precise.
+        let prefix = text[..first.start()].trim_start();
+        if let Some((file, rest)) = prefix.strip_prefix('`').and_then(|s| s.split_once('`'))
+            && rest.ends_with('`')
+            && text[first.end()..].starts_with('`')
+            && file.len() <= 120
+            // A bare dotted name can also be code (e.g. `self.lock`).
+            && let Some((reference, _)) = first.as_str().split_once(':')
+            && (file.contains('/') || Path::new(file).extension() == Path::new(reference).extension())
+            && file
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_./+-".contains(c))
+        {
+            let at = std::iter::once(first)
+                .chain(lines)
+                .map(|m| m.as_str())
+                .find(|at| {
+                    at.split_once(':').is_some_and(|(path, _)| {
+                        path.trim_start_matches("./") == file.trim_start_matches("./")
+                    })
+                });
+            return Some(at.unwrap_or(file).to_string());
+        }
+        return Some(first.as_str().to_string());
     }
-    // Else a path as the text begins: with a folder, or a file with an extension.
     let word = text
         .split_whitespace()
         .next()?
@@ -1823,6 +1847,24 @@ mod tests {
             ("Overall, it is fine.", None),
             ("e.g. the second call", None),
             ("Note: nothing else", None),
+            (
+                "`a.txt` is never closed after `b.txt:3` opens it",
+                Some("a.txt"),
+            ),
+            ("`a.txt`'s handle outlives `b.txt:3`", Some("a.txt")),
+            ("`a.txt` fails at `a.txt:7`", Some("a.txt:7")),
+            (
+                "`src/a.rs` reads `b.rs:2` at `src/a.rs:9`",
+                Some("src/a.rs:9"),
+            ),
+            ("[a.txt line 2](/w/a.txt:2) is wrong", Some("/w/a.txt:2")),
+            ("[a.txt:2](/w/a.txt) reads b.txt:3", Some("a.txt:2")),
+            ("Read/write race at b.txt:3", Some("b.txt:3")),
+            ("Node.js exits at b.txt:3", Some("b.txt:3")),
+            ("`self.lock` is held at b.txt:3", Some("b.txt:3")),
+            ("`self.lock` is held at `src/a.rs:3`", Some("src/a.rs:3")),
+            ("`a.txt` fails at `./a.txt:7`", Some("./a.txt:7")),
+            ("`res.json()` fails at `b.txt:3`", Some("b.txt:3")),
         ] {
             assert_eq!(place(text).as_deref(), at, "{text}");
         }
