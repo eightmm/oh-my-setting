@@ -3976,6 +3976,153 @@ fn a_group_final_save_failure_ends_local_and_foreign_waits_without_a_finished_no
     assert_eq!(done["group"]["status"], "cancelled", "{done}");
 }
 
+/// Asks `codex`, whose plan is used up for an hour, and `claude`. Returns the id of that call
+/// and, once it waits for the plan, the run on `codex`.
+fn half_waiting(rig: &Rig, c: &mut Client) -> (i64, Value) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let hour = now.unwrap().as_secs() + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    let ask = json!({"action": "ask", "task": "FAKE=gate", "cwd": rig.repo});
+    let both = json!({"request": ask, "accounts": ["codex", "claude"]});
+    let asked = c.send("agent.independent", both);
+    let waits = c.until(|n| n["params"]["resume_at"] == hour);
+    let id = json!({"id": waits["params"]["id"]});
+    (asked, c.call("agent.get", id).unwrap()["run"].take())
+}
+
+/// The runs as the next core has them. The plan is free again by then, so one that it
+/// started anew would be among them and call its model at once.
+fn next_core(rig: &Rig) -> Vec<Value> {
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+    let all = rig.serve().call("agent.list", json!({})).unwrap();
+    all["runs"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_group_cancel_that_a_waiting_run_could_not_keep_says_so_and_holds_once_repeated() {
+    // Nothing is read-only to root.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    // By the core that drives the group, by another one, and by that when the first is gone.
+    for (foreign, gone) in [(false, false), (true, false), (true, true)] {
+        let rig = Rig::new();
+        let (mut c, mut peer) = (rig.serve(), rig.serve());
+        let (asked, waits) = half_waiting(&rig, &mut c);
+        let started = c.reply(asked.into())["result"].take();
+        let works = started["runs"][1]["id"].as_str().unwrap().to_string();
+        c.until(|n| n["params"]["id"] == *works && n["params"]["status"] == "running");
+        let (waits, group) = (waits["id"].as_str().unwrap(), &waits["group"]);
+        let [one, two] = [waits, &works].map(|id| rig.home.join(".local/state/oms/runs").join(id));
+        let record: Value =
+            serde_json::from_slice(&fs::read(two.join("run.json")).unwrap()).unwrap();
+        let worker = record["child"]["pid"].to_string();
+        assert!(alive(&worker), "{record}");
+        let logs = [&one, &two].map(|dir| dir.join("events.jsonl"));
+        let broken = ReadOnly::new(&[&one, &logs[0], &two, &logs[1]]);
+        if gone {
+            c.child.kill().unwrap();
+            c.child.wait().unwrap();
+        }
+        let by = if foreign { &mut peer } else { &mut c };
+        let cancel = json!({"id": group, "cancel": true});
+        let refused = |by: &mut Client| {
+            let error = by.call("agent.group", cancel.clone()).unwrap_err();
+            let text = error["message"].as_str().unwrap();
+            assert!(
+                text.contains(&format!("run {waits} "))
+                    && text.contains("could not be saved (Permission denied")
+                    && text.contains(&format!("cancel {} again", group.as_str().unwrap())),
+                "{text}"
+            );
+            // No core starts the other one again, so it is named only if nobody stops it.
+            assert_eq!(text.contains(&works), gone, "{text}");
+        };
+        refused(by);
+        // Its end takes 7 s here, which one round without a dead core is enough for.
+        let ended = (!foreign || gone).then(|| {
+            let wait = json!({"id": group, "wait": true});
+            let ended = by.call("agent.group", wait).unwrap()["group"].take();
+            let status = if gone { "interrupted" } else { "cancelled" };
+            assert_eq!(ended["status"], status, "{ended}");
+            // A group that has ended says so all the same.
+            refused(by);
+            ended
+        });
+        drop(broken);
+        let again = by.call("agent.group", cancel.clone()).unwrap()["group"].take();
+        assert!(ended.is_none_or(|ended| ended == again), "{again}");
+        eventually("the other one was stopped", || !alive(&worker));
+        if !gone {
+            c.child.kill().unwrap();
+            c.child.wait().unwrap();
+        }
+        let runs = next_core(&rig);
+        let states = |id: &str| runs.iter().find(|r| r["id"] == *id).unwrap()["status"].clone();
+        assert_eq!((runs.len(), states(waits)), (2, json!("cancelled")));
+        assert_ne!(states(&works), "running", "{runs:?}");
+        assert_eq!(rig.model_calls().len(), 1, "{:?}", rig.model_calls());
+        // A run that was pruned since is nothing that goes on.
+        fs::remove_dir_all(&two).unwrap();
+        peer.call("agent.group", cancel).unwrap();
+    }
+}
+
+#[test]
+fn a_group_stop_alone_prevents_an_orphaned_member_from_starting_again() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let rig = Rig::new();
+    held(&rig, &["claude"]);
+    let (mut c, mut peer) = (rig.serve(), rig.serve());
+    let (_, waits) = half_waiting(&rig, &mut c);
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let id = waits["id"].as_str().unwrap();
+    let dir = rig.home.join(".local/state/oms/runs").join(id);
+    let broken = ReadOnly::new(&[&dir]);
+    let cancel = json!({"id": waits["group"], "cancel": true});
+    let err = peer.call("agent.group", cancel).unwrap_err();
+    assert!(err.to_string().contains(id), "{err}");
+    assert!(!dir.join("cancel").exists());
+    drop(broken);
+    let runs = next_core(&rig);
+    assert_eq!(
+        runs.len(),
+        1,
+        "a group cancellation must survive a missed member"
+    );
+    assert_eq!(runs[0]["status"], "cancelled");
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn a_group_cancel_holds_for_a_waiting_run_that_the_record_of_the_group_does_not_name() {
+    let rig = Rig::new();
+    // The login of the second one is still being read, and only then is that record saved.
+    held(&rig, &["claude"]);
+    let (mut c, mut peer) = (rig.serve(), rig.serve());
+    let (_, waits) = half_waiting(&rig, &mut c);
+    // Its core dies before it sees the stop: the next one has only what the peer saved.
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let cancel = json!({"id": waits["group"], "cancel": true});
+    let told = peer.call("agent.group", cancel).unwrap();
+    assert_eq!(told["group"]["parts"][0]["runs"], json!([]), "{told}");
+    let runs = next_core(&rig);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        (&runs[0]["id"], &runs[0]["status"]),
+        (&waits["id"], &json!("cancelled"))
+    );
+    assert_eq!(rig.model_calls(), [""; 0]);
+}
+
 #[test]
 fn an_end_that_cannot_be_logged_is_tried_again_before_anyone_hears_of_it() {
     let rig = Rig::new();

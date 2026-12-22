@@ -316,6 +316,11 @@ cancellation again after routing, before admission. If independent runs have
 started and saving their IDs fails, the initial reply still lists them and
 reports the save error. Other sessions may see stale progress until the final
 save; a crash in between may leave those IDs out of the group record.
+Explicit group cancellation also checks the members' own records. A failed
+cancel does not prevent attempts on other members. The error names runs that
+may still be active or restart; repeat the cancellation after restoring storage,
+even if the group has ended. A saved group stop prevents a member waiting for
+a plan reset from being restarted during recovery even without a per-run marker.
 If the final write fails, only the write is retried (after 1, 2 and 4 seconds),
 never the workers or their checks. No completion notice goes out on permanent
 failure. A waiter in this or another core rechecks the record after the lock is

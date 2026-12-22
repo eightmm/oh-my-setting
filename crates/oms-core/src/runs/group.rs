@@ -783,7 +783,7 @@ impl Manager {
         tokio::select! {
             _ = &mut ended => {}
             () = self.until_stopped(&group.id, &mut stopped) => {
-                // Whoever stopped it knows only the runs that its record named by then.
+                // Whoever stopped it may have missed a run that was just being admitted.
                 for id in &ids {
                     let _ = self.cancel(id);
                 }
@@ -1468,19 +1468,44 @@ impl Manager {
         }
     }
 
-    /// Stops what still runs of a group, also one driven by another core.
+    /// Stops what still runs of a group, also one driven by another core. An error names
+    /// what may go on or start again, once every run has been told. Asked again it tells
+    /// those again, also when the group has ended since.
     pub async fn cancel_group(&self, id: &str) -> Result<Report> {
         let group = self.load_group(id)?;
+        let (mut told, mut failed) = (false, Vec::new());
         if group.status == GroupStatus::Running {
             let marked = std::fs::write(self.store.group_dir(id).join("cancel"), "");
-            let told = lock(&self.groups).get(id).map(|s| s.send_replace(true));
-            for run in group.parts.iter().filter_map(|p| p.runs.last()) {
-                let _ = self.cancel(run);
-            }
+            let here = lock(&self.groups).get(id).map(|s| s.send_replace(true));
+            told = here.is_some() || marked.is_ok() && group.owner_live();
             // A driver in this core needs no marker, so a full disk cannot keep it going.
-            if told.is_none() {
-                marked?;
+            if let (None, Err(e)) = (here, marked) {
+                failed.push(format!("the core that drives it was not told ({e})"));
             }
+        }
+        // Also by their own records: the group's names a run only once others have started too.
+        let found = self.store.matching(|r| r.group.as_deref() == Some(id))?;
+        let named = group.parts.iter().filter_map(|p| p.runs.last().cloned());
+        let runs: BTreeSet<String> = found.into_iter().map(|r| r.id).chain(named).collect();
+        // A driver that was told stops a run all the same, but the next core goes by the disk.
+        let goes_on = |run: &str| {
+            let live = || self.store.load(run).is_ok_and(|r| r.status.is_live());
+            self.store.restarts(run) || !told && live()
+        };
+        for run in &runs {
+            if let Err(e) = self.cancel(run)
+                && goes_on(run)
+            {
+                failed.push(e.message);
+            }
+        }
+        if !failed.is_empty() {
+            let text = format!(
+                "group {id} was not cancelled in full: {}. Once storage is writable, cancel {id} \
+                 again: that covers every run of it",
+                failed.join("; ")
+            );
+            return Err(Failure::new(FailureKind::Unknown, text));
         }
         self.group(id).await
     }

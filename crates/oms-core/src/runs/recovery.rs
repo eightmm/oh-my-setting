@@ -171,7 +171,14 @@ impl Manager {
                     run.exit_code = exit_code.or(run.exit_code);
                 }
                 // Its owner ended before it saw the cancel, or could not save its end.
-                None if run.resume_at.is_some() && self.store.cancel_requested(&run.id) => {
+                // The group marker may be the only one saved if its driver died
+                // before recording member IDs or a member directory refused writes.
+                None if run.resume_at.is_some()
+                    && (self.store.cancel_requested(&run.id)
+                        || run.group.as_deref().is_some_and(|id| {
+                            self.store.group_file(id).is_ok() && self.told_to_stop(id)
+                        })) =>
+                {
                     facts.push("it was cancelled while it waited for its plan to reset".into());
                     run.enter(RunStatus::Cancelled);
                     run.finished_at = Some(crate::now());
