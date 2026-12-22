@@ -118,8 +118,8 @@ export function facts(run: Run): string {
 		else if (checked && !checked.passed) out.push("So it is not offered for applying; the user can still apply it in the Agent Hub (/oms).");
 		else if (run.root) {
 			out.push(
-				`To adopt it: oms_changes with id ${run.id} and action apply, from ${run.root}.`,
-				"If it does not fit, nothing is changed; merge by hand from the patch.",
+				`Inspect with oms_changes id ${run.id} from ${run.root}. If authorized, use action apply after review.`,
+				"If it does not fit, nothing is changed.",
 			);
 		}
 	}
@@ -328,7 +328,7 @@ export function group({ group: g, runs, comparison }: GroupReport): string {
 	}
 	const combined = g.combined;
 	if (combined) {
-		const apply = combined.verified ? `oms_changes shows whether the check still covers ${g.id}.` : `oms_changes apply ${g.id} adopts them at once.`;
+		const apply = combined.verified ? `oms_changes shows whether the check still covers ${g.id}.` : `inspect with oms_changes id ${g.id} before applying.`;
 		out.push("", combined.patch ? `${holds(g)} fit together: ${apply}` : "No combined patch.");
 		if (!combined.patch) out.push(...combined.omitted.map((o) => `Omitted part ${o.part}: ${o.why}`));
 		const check = combined.verified;

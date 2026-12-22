@@ -160,12 +160,18 @@ impl Manager {
     /// States of the wanted logins in that order, probed in parallel and reused
     /// while fresh. A provider nobody asks about is never started.
     pub async fn statuses(&self, wanted: &[&str], refresh: bool) -> Vec<Status> {
-        let asked = crate::now();
+        let asked = (crate::now(), Instant::now());
         let known = wanted.iter().filter_map(|id| self.login(id));
         together(known.map(|(login, cached)| self.look(login, cached, asked, refresh))).await
     }
 
-    async fn look(&self, login: &Login, cached: &Cached, asked: i64, refresh: bool) -> Status {
+    async fn look(
+        &self,
+        login: &Login,
+        cached: &Cached,
+        (asked, since): (i64, Instant),
+        refresh: bool,
+    ) -> Status {
         let mut slot = cached.lock().await;
         let failed = self
             .unread
@@ -176,8 +182,9 @@ impl Manager {
             .unwrap_or(0);
         let fresh = |s: &Status| {
             reusable(s, failed, asked)
-                // Callers that waited for the same probe share it.
-                && (!refresh || s.checked_at > asked)
+                // Share only a reading begun after the request, not a failed
+                // probe's stand-in stamped at completion.
+                && (!refresh || (!s.standing_in() && s.read.is_some_and(|at| at >= since)))
         };
         // A run that ended left its provider's limits changed (`checked_at` 0): ask anew.
         let stale = slot.as_ref().is_some_and(|s| s.checked_at == 0);
@@ -289,6 +296,7 @@ impl Manager {
         let ask = ask || self.notices.is_none();
         let key = billing::probe_key(&self.cfg, login);
         let name = key.map(|k| cache::name("provider", &[&k]));
+        let started = Instant::now();
         let shared = match &name {
             // Waiting for another session's reading counts too; a moment more lets a
             // probe of our own that ran out say so in the cache first.
@@ -307,7 +315,9 @@ impl Manager {
         let mut status = match shared {
             Ok(mut got) if got.error.is_none() && got.value.is_some() => {
                 let mut status = got.value.take().expect("checked");
-                status.read = Instant::now().checked_sub(got.tried_ago());
+                status.read = Instant::now()
+                    .checked_sub(got.tried_ago())
+                    .map(|at| at.min(started));
                 return status;
             }
             // It did not answer, now or a moment ago: no new reading.
@@ -320,7 +330,7 @@ impl Manager {
                 Err(why) => return self.late(login, Some(why)),
             },
         };
-        status.read = Some(Instant::now());
+        status.read = Some(started);
         status
     }
 

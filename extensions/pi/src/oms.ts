@@ -494,7 +494,7 @@ export default function oms(pi: ExtensionAPI): void {
 	function next(run: Run): Next[] {
 		if (isLive(run)) return [{ tool: "oms_agents", args: { action: "cancel", id: run.id }, why: "stop it" }];
 		const steps: Next[] = [];
-		if (run.patch && run.root && !run.of && !run.verdict) steps.push({ tool: "oms_changes", args: { id: run.id, action: "apply" }, why: "adopt its patch" });
+		if (run.patch && run.root && !run.of && !run.verdict) steps.push({ tool: "oms_changes", args: { id: run.id }, why: "inspect its patch" });
 		if (run.action !== "job" && !run.verdict) steps.push({ tool: "oms_agents", args: { action: "result", id: run.id }, why: "record your verdict" });
 		return steps;
 	}
@@ -553,11 +553,12 @@ export default function oms(pi: ExtensionAPI): void {
 				...(requirements !== undefined ? { requirements } : {}),
 				...(action === "verify" ? { of: id } : { continue_run: id }),
 				base: since,
-				...(write ? { mode: "write" as const, ...(verify ? { verify } : {}) } : {}),
+				...(write ? { mode: "write" as const } : {}),
+				...(verify !== undefined ? { verify } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;
-			const told = !write && (await tell(request, call));
+			const told = !write && verify === undefined && (await tell(request, call));
 			if (told) return reply(told, live.get(id as string));
 			const { run, duplicate } = await consent.start(ctx, request, start, signal);
 			// What it says when it has to wait for the run it follows up.
@@ -701,9 +702,7 @@ export default function oms(pi: ExtensionAPI): void {
 		const report: GroupReport = await core.call("agent.group", { id, ...how });
 		if (report.group.status !== "running" && groups.delete(id)) forget(id);
 		const batch = report.group.combined;
-		const steps = !batch?.patch ? [] : batch.verified
-			? [{ tool: "oms_changes", args: { id }, why: "review against the checked base" }]
-			: [{ tool: "oms_changes", args: { id, action: "apply" }, why: "adopt the parts it holds" }];
+		const steps = batch?.patch ? [{ tool: "oms_changes", args: { id }, why: "inspect the combined patch" }] : [];
 		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
 	}
 
