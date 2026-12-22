@@ -382,7 +382,19 @@ pub fn compare(parts: &[Part], runs: &[Option<&RunRecord>], main: Option<&str>) 
     for (label, run) in &answered {
         let mut mine = BTreeSet::new();
         for finding in &run.findings {
-            match place(&finding.text) {
+            // Compare from the worker's directory. Never fold `link/..`: it may
+            // be a symlink and the original checkout may no longer exist.
+            let at = place(&finding.text).map(|at| {
+                let path = Path::new(&at);
+                let relative = path
+                    .strip_prefix(&run.cwd)
+                    .or_else(|_| path.strip_prefix("."));
+                match relative {
+                    Ok(p) if !p.as_os_str().is_empty() => p.to_string_lossy().into_owned(),
+                    _ => at,
+                }
+            });
+            match at {
                 Some(at) if mine.insert(at.clone()) => {
                     named
                         .entry(at)
@@ -1635,7 +1647,7 @@ mod tests {
 
     fn answer(id: &str, model: &str, findings: &[(&str, &str)], tools: usize) -> RunRecord {
         let mut run: RunRecord = serde_json::from_value(serde_json::json!({
-            "id": id, "action": "ask", "mode": "read_only", "task": "q", "cwd": "/", "session": null,
+            "id": id, "action": "ask", "mode": "read_only", "task": "q", "cwd": "/repo", "session": null,
             "provider": id_provider(id), "model": model, "served_model": null, "effort": null, "status": "succeeded",
             "created_at": 0, "started_at": null, "finished_at": null, "activity": null, "summary": "",
             "findings": [], "evidence": [], "changed_files": [], "patch": null, "error": null, "usage": null,
@@ -1730,6 +1742,38 @@ mod tests {
                 .iter()
                 .any(|s| s.contains("pi and agy") && s.contains("same model family"))
         );
+        // However an answer spells a path, its place is the same; a file of that name
+        // elsewhere is another, and keeps the name it was given.
+        let same = "a.rs:1: severity differs, codex (high), claude (low)";
+        for (spelled, line) in [
+            ("./a.rs:1", same),
+            ("/repo/a.rs:1", same),
+            ("[a.rs](/repo/a.rs:1)", same),
+            (
+                "/repo2/a.rs:1",
+                "/repo2/a.rs:1: named by claude (low); not by codex",
+            ),
+            (
+                "../a.rs:1",
+                "../a.rs:1: named by claude (low); not by codex",
+            ),
+            (
+                "link/../a.rs:1",
+                "link/../a.rs:1: named by claude (low); not by codex",
+            ),
+            ("/repo", "/repo: named by claude (low); not by codex"),
+        ] {
+            let other = answer("r3", "sonnet", &[("low", &format!("{spelled} maybe"))], 1);
+            let found = compare(
+                &parts(&["codex", "claude"]),
+                &[Some(&a), Some(&other)],
+                None,
+            );
+            assert!(
+                found.differences.contains(&line.into()),
+                "{spelled}: {found:?}"
+            );
+        }
         // Nothing reads as a vote.
         let all = format!("{found:?}");
         assert!(
