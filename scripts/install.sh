@@ -18,6 +18,7 @@ usage: scripts/install.sh [--pi] [--binary FILE] [--with NAME]... [--without NAM
 Alone, --with and --without only handle packages of an installed oms; with
 --pi or --binary they run after the installation. A package you installed
 yourself, in any version, is never replaced or removed. Packages, each pinned:
+  subagents  isolated Pi child profile; no delegation tools in your main Pi
   lsp     language servers (starts none until `lsp` is set in Pi's settings;
           adds about 7,000 characters of tool descriptions to every session)
   mobile  Pi on the phone, for a machine with one user. Off until /remote, which
@@ -40,6 +41,7 @@ ops=()
 register=0 uninstall=0 built=
 pin() { # the tested packages: one line each
     case $1 in
+    subagents) echo npm:pi-subagents@0.91.0 ;;
     lsp) echo npm:@ian-pascoe/pi-lsp@0.15.6 ;;
     mobile) echo npm:pi-mobile@0.4.0 ;;
     *) return 1 ;;
@@ -116,7 +118,15 @@ package() { # with|without SOURCE LABEL
     have=$(listed "$name") || { echo "$label: settings.json is not valid JSON; left alone"; failed=1; return; }
     if [ "$act" = without ] && [ -z "$mine" ]; then echo "$label: not installed by this script; left alone"; return; fi
     if [ -n "$have" ] && ! grep -qxF -- "$have" <<<"$mine"; then echo "$label: $have is yours; left alone"; return; fi
-    if [ "$act" = with ] && [ "$have" = "$src" ]; then echo "$label: already installed ($src)"; return; fi
+    if [ "$act" = with ] && [ "$have" = "$src" ]; then
+        if ! node -e 'process.exit(require(process.argv[1]).version === process.argv[2] ? 0 : 1)' \
+            "$agent/npm/node_modules/${name#npm:}/package.json" "${src##*@}" 2>/dev/null ||
+            grep -qF -- "/${name#npm:}/" <<<"$(broken)"; then
+            echo "$label: damaged installation ($src); remove with --without $label before reinstalling"
+            failed=1; return
+        fi
+        echo "$label: already installed ($src)"; return
+    fi
     if [ -e "$agent/settings.json" ] && [ ! -w "$agent/settings.json" ]; then
         echo "$label: settings.json is read-only; left alone"; failed=1; return
     fi
@@ -147,13 +157,42 @@ package() { # with|without SOURCE LABEL
     record "$name" "$src"
     if [ -n "$have" ]; then echo "$label: upgraded from $have to $src"; else echo "$label: installed $src"; fi
 }
+# Never add a second delegation surface to the main session. Keep settings
+# and ownership separate even when the user already has pi-subagents.
+child_profile=${pi_dir%/pi}/subagents
+child_package() {
+    local agent=$child_profile owned=$child_profile/packages
+    local -x PI_CODING_AGENT_DIR=$agent
+    if [ "$1" = without ] && ! exists "$agent"; then
+        echo 'subagents: not installed by this script; left alone'; return
+    fi
+    if ! exists "$agent"; then
+        mkdir -m 700 "$agent"
+        echo oms >"$agent/.oms-profile"
+    fi
+    if [ -L "$agent" ] || [ ! -f "$agent/.oms-profile" ] || [ -L "$agent/.oms-profile" ] ||
+        ! grep -qxF oms "$agent/.oms-profile"; then conflict "$agent"; fi
+    local here=$PWD
+    cd "$agent"
+    package "$1" "$(pin subagents)" subagents
+    cd "$here"
+}
 packages() { # runs the --with and --without of the command line
     local op
     command -v pi >/dev/null && command -v node >/dev/null || { echo "packages need pi and node on PATH" >&2; exit 1; }
-    for op in "$@"; do package "${op%%:*}" "$(pin "${op#*:}")" "${op#*:}"; done
+    for op in "$@"; do
+        case ${op#*:} in
+        subagents) child_package "${op%%:*}" ;;
+        *) package "${op%%:*}" "$(pin "${op#*:}")" "${op#*:}" ;;
+        esac
+    done
 }
 
 if [ "$uninstall" = 1 ]; then
+    if [ -s "$child_profile/packages" ] && [ -f "$child_profile/.oms-profile" ]; then
+        if command -v pi >/dev/null && command -v node >/dev/null; then child_package without
+        else echo "kept the Pi child profile (no pi or node on PATH): $child_profile"; fi
+    fi
     if [ -s "$owned" ]; then
         if command -v pi >/dev/null && command -v node >/dev/null; then
             while read -r name; do package without "$name@" "$name"; done < <(sed 's/@[^@]*$//' "$owned" | sort -u)

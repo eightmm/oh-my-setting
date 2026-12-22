@@ -69,6 +69,30 @@ for theirs in 'npm: pi-mobile@0.3.0' npm:pi-mobile@https://example.invalid/a.tgz
     grep -qxF "mobile: $theirs is yours; left alone" < <(PI_CODING_AGENT_DIR='~/else' scripts/install.sh --with mobile)
     cmp "$home/else/settings.json" "$home/before"
 done
+# No second tool surface in the main session, even with a user pin there.
+profile=$home/.local/share/oms/subagents
+mkdir "$profile"
+refute scripts/install.sh --with subagents >/dev/null 2>&1
+echo oms >"$profile/.oms-profile"
+printf '{"npmCommand":["%s"]}\n' "$home/.local/bin/npm" >"$profile/settings.json"
+pi install npm:pi-subagents@0.1.0 >/dev/null
+cp "$settings" "$home/before"
+echo pi-subagents >"$home/npm.broken"
+refute scripts/install.sh --with subagents >/dev/null
+refute grep -q pi-subagents "$profile/settings.json"
+rm "$home/npm.broken"
+scripts/install.sh --with subagents >/dev/null
+n=$(installs)
+scripts/install.sh --with subagents >/dev/null
+[ "$(installs)" = "$n" ]
+grep -qxF npm:pi-subagents@0.91.0 "$profile/packages"
+refute grep -q pi-subagents "$owned"
+echo 'throw new Error("broken again")' >"$profile/npm/node_modules/pi-subagents/index.ts"
+refute scripts/install.sh --with subagents >/dev/null
+scripts/install.sh --without subagents >/dev/null
+refute test -e "$profile/npm/node_modules/pi-subagents"
+cmp "$settings" "$home/before"
+pi remove npm:pi-subagents >/dev/null
 # One package that Pi cannot load goes again; the other stays; the exit code tells.
 pi remove npm:pi-mobile >/dev/null
 scripts/install.sh --without lsp >/dev/null

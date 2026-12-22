@@ -19,7 +19,8 @@ use std::{
 };
 
 /// The packages `scripts/install.sh --with` installs; a test keeps both in step.
-const PACKAGES: [(&str, &str, &str); 2] = [
+const PACKAGES: [(&str, &str, &str); 3] = [
+    ("Pi subagents", "pi-subagents", "0.91.0"),
     ("Pi lsp", "@ian-pascoe/pi-lsp", "0.15.6"),
     ("Pi mobile", "pi-mobile", "0.4.0"),
 ];
@@ -606,8 +607,22 @@ fn npm_name(source: &str) -> Option<&str> {
 }
 
 fn packages(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Vec<Tool> {
-    let ours = std::fs::read_to_string(paths.state.join("packages")).unwrap_or_default();
+    let child = paths.data.join("subagents");
     let one = |(display, name, tested): (&'static str, &str, &str)| {
+        let profile;
+        let (agent, listed, owner_dir) = if name == "pi-subagents" {
+            let Some(entries) = settings(&child) else {
+                return Tool::new(
+                    display,
+                    NOT_CONFIGURED,
+                    "cannot read child profile settings.json",
+                );
+            };
+            profile = entries;
+            (child.as_path(), profile.as_slice(), &child)
+        } else {
+            (agent, listed, &paths.state)
+        };
         let install = format!("scripts/install.sh --with {}", &display["Pi ".len()..]);
         let Some((source, on)) = listed.iter().find(|(s, _)| npm_name(s) == Some(name)) else {
             return Tool::new(display, "available", format!("install it: {install}"));
@@ -621,10 +636,25 @@ fn packages(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Vec<Tool>
             let note = format!("{source} is in Pi's settings but its files are missing");
             return Tool::new(display, NOT_INSTALLED, note);
         };
-        let ours = ours.lines().any(|l| l == source);
+        let ours = std::fs::read_to_string(owner_dir.join("packages"))
+            .is_ok_and(|entries| entries.lines().any(|l| l == source));
         let owner = if ours { "installed by OMS" } else { "yours" };
         let (state, note) = if !on {
             ("disabled", owner.into())
+        } else if name == "pi-subagents" && version == tested {
+            if !ours || !child.join(".oms-profile").is_file() {
+                (NOT_CONFIGURED, "unmanaged child profile".into())
+            } else if !agent
+                .join("npm/node_modules/pi-subagents/bundle/index.js")
+                .is_file()
+            {
+                (NOT_INSTALLED, "child extension entry missing".into())
+            } else {
+                (
+                    "installed",
+                    "isolated child profile; runtime not probed".into(),
+                )
+            }
         } else if version == tested {
             (READY, owner.into())
         } else if ours {

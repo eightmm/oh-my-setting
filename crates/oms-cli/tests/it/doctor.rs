@@ -228,6 +228,24 @@ fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
 }
 
 #[test]
+fn a_main_session_package_is_not_a_managed_child_profile() {
+    let rig = rigged();
+    let settings = r#"{"packages":["npm:pi-subagents@0.91.0"]}"#;
+    rig.put(".pi/agent/settings.json", settings);
+    assert!(line(&deep(&rig), "Pi subagents").contains("available"));
+    let profile = ".local/share/oms/subagents";
+    let module = format!("{profile}/npm/node_modules/pi-subagents");
+    rig.put(&format!("{profile}/settings.json"), settings);
+    rig.put(&format!("{module}/package.json"), r#"{"version":"0.91.0"}"#);
+    assert!(line(&deep(&rig), "Pi subagents").contains("unmanaged"));
+    rig.put(&format!("{profile}/packages"), "npm:pi-subagents@0.91.0\n");
+    rig.put(&format!("{profile}/.oms-profile"), "oms\n");
+    assert!(line(&deep(&rig), "Pi subagents").contains("entry missing"));
+    rig.put(&format!("{module}/bundle/index.js"), "");
+    assert!(line(&deep(&rig), "Pi subagents").contains("runtime not probed"));
+}
+
+#[test]
 fn a_probe_that_hangs_does_not_hang_doctor() {
     let rig = rigged();
     stub(&rig, "ssh", "sleep 60");
