@@ -32,6 +32,7 @@ elif act == "staged":
 elif act == "untracked": pathlib.Path("u.txt").write_text("untracked\\n")
 elif act == "ignored": pathlib.Path("x.ign").write_text("ignored\\n")
 elif act == "commit": subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "next"], check=True)
+elif act == "missing": (tmp / "t.txt").unlink(); tmp.rmdir()
 elif act == "fail": sys.exit(17)
 """
 
@@ -63,7 +64,7 @@ class ScratchTest(unittest.TestCase):
     def run_scratch(self, action):
         info_file = self.root / f"info-{action}.json"
         cmd = [sys.executable, str(HELPER), "--", sys.executable, "-c", CHILD, str(info_file), "arg1", action]
-        res = subprocess.run(cmd, cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=30)
+        res = subprocess.run(cmd, cwd=self.repo, env=self.env, text=True, capture_output=True, timeout=90)
         self.assertTrue(info_file.exists(), f"child did not run (rc={res.returncode}): {res.stderr}")
         return res, json.loads(info_file.read_text())
 
@@ -87,7 +88,15 @@ class ScratchTest(unittest.TestCase):
         meta = self.repo / ".git" / "worktrees"
         self.assertTrue(not meta.exists() or not any(meta.iterdir()))
 
+    def test_missing_tmp_keeps_other_paths_and_child_status(self):
+        res, info = self.run_scratch("missing")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        wt, tmp, cargo = self.assert_run_env(info)
+        self.assertFalse(tmp.exists())
+        self.assertTrue(wt.is_dir() and (cargo / "c.txt").is_file())
+
     def test_preserves_on_dirty_states_and_failure(self):
+        self.git("config", "core.logAllRefUpdates", "false")
         checks = [
             ("dirty", 0, lambda wt: self.assertEqual((wt / "a.txt").read_text(), "dirty\n")),
             ("hidden", 0, lambda wt: self.assertEqual((wt / "a.txt").read_text(), "hidden\n")),

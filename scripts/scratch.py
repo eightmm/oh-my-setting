@@ -14,6 +14,13 @@ def git(repo, *args):
         subprocess.run(["git", "-C", repo, *args], stdin=subprocess.DEVNULL,
                        stdout=output, timeout=60, check=True)
         output.seek(0)
+        if args == ("ls-files", "-v"):
+            # Git quotes embedded newlines. Inspect index flags one path at
+            # a time, even for checkouts with millions of ordinary entries.
+            while row := output.readline(65536):
+                if not row.startswith(b"H ") or not row.endswith(b"\n"):
+                    return row
+            return b""
         data = output.read(4 * 1024 * 1024 + 1)
         if len(data) > 4 * 1024 * 1024:
             raise ValueError("git output too large to verify checkout")
@@ -49,12 +56,15 @@ def run(command):
         return code if code > 0 else 128 - code
     # Never discover victims by name or age. In particular, Git worktree remove
     # alone would discard ignored files. ls-files without excludes includes them.
-    if (any(identity(p) != original for p, original in owned.items())
+    try:
+        intact = all(identity(p) == original for p, original in owned.items())
+    except FileNotFoundError:
+        intact = False
+    if (not intact
             or git(tree, "rev-parse", "--abbrev-ref", "HEAD") != b"HEAD"
             or git(tree, "rev-parse", "HEAD").decode("ascii") != head
             or git(tree, "reflog", "show", "-1", "--format=%H %gs", "HEAD") != history
-            or any(row and not row.startswith(b"H ") for row in
-                   git(tree, "ls-files", "-v", "-z").split(b"\0"))
+            or git(tree, "ls-files", "-v")
             or git(tree, "status", "--porcelain=v1", "--untracked-files=no",
                    "--ignore-submodules=none")
             or git(tree, "ls-files", "--others", "--directory", "-z")):
