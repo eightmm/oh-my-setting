@@ -85,9 +85,10 @@ pub struct Entry {
     pub project: Option<String>,
     /// The host name, for machine notes: a home directory may be shared.
     pub machine: Option<String>,
-    /// The note this one took the place of.
+    /// The note this one took the place of, which may be gone since.
     pub replaces: Option<String>,
-    /// The note that took this one's place; set only within one scope and place.
+    /// The note that took this one's place; set only within one scope and place. `remove`
+    /// moves it on, but older versions did not: read it through `successor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
     /// Fields of a newer version, kept as they are when the file is rewritten.
@@ -198,10 +199,13 @@ fn load(store: &Store) -> Result<(Vec<Entry>, Vec<Vec<u8>>)> {
 
 /// Reads, changes and writes the notes while no other process does. It blocks: call it
 /// off the async workers.
-fn change<T>(store: &Store, work: impl FnOnce(&mut Vec<Entry>, usize) -> Result<T>) -> Result<T> {
+fn change<T>(
+    store: &Store,
+    work: impl FnOnce(&mut Vec<Entry>, &[Vec<u8>]) -> Result<T>,
+) -> Result<T> {
     let _turn = store.hold("memory/lock", "is writing the notes")?;
     let (mut all, other) = load(store)?;
-    let done = work(&mut all, other.len())?;
+    let done = work(&mut all, &other)?;
     let mut bytes = Vec::new();
     for line in other {
         bytes.extend(line);
@@ -217,6 +221,34 @@ fn change<T>(store: &Store, work: impl FnOnce(&mut Vec<Entry>, usize) -> Result<
         let _ = dir.sync_all();
     }
     Ok(done)
+}
+
+/// Takes a note out. Those it had taken the place of stay obsolete, and point to the note
+/// that took its own place, if any.
+fn remove(all: &mut Vec<Entry>, at: usize) -> Entry {
+    let gone = all.remove(at);
+    for e in all.iter_mut() {
+        if e.superseded_by.as_ref() == Some(&gone.id) {
+            e.superseded_by = gone.superseded_by.clone();
+            e.updated_at = Some(crate::now());
+        }
+    }
+    gone
+}
+
+/// The note a `superseded_by` stands for: the one it names while the file holds it, even on
+/// a line of a newer version. Older versions left the ID of a note they removed: then it is
+/// the note that replaced that one, if any.
+fn successor(all: &[Entry], other: &[Vec<u8>], id: &str) -> Option<String> {
+    let newer = |line: &Vec<u8>| {
+        serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|v| v["id"] == id)
+    };
+    if all.iter().any(|e| e.id == id) || other.iter().any(newer) {
+        return Some(id.to_owned());
+    }
+    all.iter()
+        .find(|e| e.replaces.as_deref() == Some(id))
+        .map(|e| e.id.clone())
 }
 
 /// The same words, whatever the case and spacing.
@@ -460,6 +492,12 @@ pub(crate) fn save_with_run(
                     .ok_or_else(|| Failure::invalid(format!("no note `{id}` here")))
             })
             .transpose()?;
+        // Before any rule below trusts the link: a note that is gone neither refuses a
+        // correction nor lets a guess replace the user's words. Kept only if this is saved.
+        if let Some(i) = prior {
+            let next = all[i].superseded_by.as_deref();
+            all[i].superseded_by = next.and_then(|id| successor(all, other, id));
+        }
         let old = prior.map(|i| &all[i]);
         let (scope, kind) = match (s.scope, s.kind, &old) {
             (Some(scope), Some(kind), _) => (scope, kind),
@@ -630,15 +668,15 @@ pub(crate) fn save_with_run(
                     mine.2
                 )));
             };
-            all.remove(at);
+            remove(all, at);
         }
-        while all.len() + other >= MOST_LINES {
+        while all.len() + other.len() >= MOST_LINES {
             let Some(at) = all.iter().position(|e| e.status == Status::Obsolete) else {
                 return Err(Failure::invalid(format!(
                     "{MOST_LINES} notes are kept already; forget some first"
                 )));
             };
-            all.remove(at);
+            remove(all, at);
         }
         all.push(entry.clone());
         Ok((entry, false))
@@ -759,7 +797,7 @@ pub fn forget(store: &Store, place: &Place, id: &str, delete: bool) -> Result<En
         let at = all.iter().position(|e| e.id == id && place.sees(e));
         let at = at.ok_or_else(|| Failure::invalid(format!("no note `{id}` here")))?;
         if delete {
-            return Ok(all.remove(at));
+            return Ok(remove(all, at));
         }
         if all[at].status != Status::Obsolete {
             all[at].status = Status::Obsolete;
@@ -1434,6 +1472,110 @@ mod tests {
                 old.id
             )
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_corrected_note_never_waits_for_a_note_that_is_gone() {
+        let root = std::env::temp_dir().join(format!("oms-memory-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let store = Store::open(&root).unwrap();
+        let here = place("/a/.git");
+        let user = Source::UserConfirmed;
+        let new = |words: &str| {
+            let note = note(Scope::Project, Kind::Fact, words, user);
+            save(&store, &here, note).unwrap().0.id
+        };
+        let fix = |id: &str, words: &str, source| {
+            let note = Save {
+                replace: Some(id.into()),
+                ..note(Scope::Project, Kind::Fact, words, source)
+            };
+            save(&store, &here, note).map(|(e, _)| e.id)
+        };
+        let link = |id: &str| {
+            let all = load(&store).unwrap().0;
+            let e = all.into_iter().find(|e| e.id == id).unwrap();
+            assert_eq!(e.status, Status::Obsolete, "never revived");
+            e.superseded_by
+        };
+        let set = |id: &str, to: Option<&str>| {
+            change(&store, |all, _| {
+                let e = all.iter_mut().find(|e| e.id == id).unwrap();
+                e.superseded_by = to.map(Into::into);
+                Ok(())
+            })
+            .unwrap()
+        };
+        // Neither a stale correction nor a guess gets through, and neither writes.
+        let refused = |id: &str, source, why: &str| {
+            let before = std::fs::read(file(&store)).unwrap();
+            let e = fix(id, "tests need a new machine", source).unwrap_err();
+            assert!(e.message.contains(why), "{e:?}");
+            assert_eq!(std::fs::read(file(&store)).unwrap(), before);
+        };
+        let (stale, ask) = ("already been corrected", "ask the user");
+
+        // The middle of three goes: the first is still corrected, by the last.
+        let a = new("tests need one core");
+        let b = fix(&a, "tests need two cores", user).unwrap();
+        let c = fix(&b, "tests need four cores", user).unwrap();
+        forget(&store, &here, &b, true).unwrap();
+        assert_eq!(link(&a).as_ref(), Some(&c));
+        refused(&a, user, stale);
+        // An older version left the first pointing at the middle: the last says it replaced that.
+        set(&a, Some(&b));
+        refused(&a, user, stale);
+        refused(&a, Source::Inferred, stale);
+        // A repeat of the correction that holds is harmless, and mends the link.
+        assert_eq!(fix(&a, "tests need four cores", user).unwrap(), c);
+        assert_eq!(link(&a).as_ref(), Some(&c));
+        // The last goes too: nothing stands for the first, whose words are still the user's.
+        forget(&store, &here, &c, true).unwrap();
+        assert_eq!(link(&a), None);
+        refused(&a, Source::Inferred, ask);
+        for left in [None, Some(c.as_str())] {
+            set(&a, left);
+            refused(&a, Source::Inferred, ask);
+        }
+        let d = fix(&a, "tests need eight cores", user).unwrap();
+        assert_eq!(link(&a).as_ref(), Some(&d));
+
+        // A correction on a line of a newer version is not gone.
+        let text = std::fs::read_to_string(file(&store)).unwrap();
+        let newer = |l: &str| match l.contains(&format!("\"id\":\"{d}\"")) {
+            true => l.replace("\"fact\"", "\"rumour\"") + "\n",
+            false => format!("{l}\n"),
+        };
+        std::fs::write(file(&store), text.lines().map(newer).collect::<String>()).unwrap();
+        assert_eq!(load(&store).unwrap().1.len(), 1);
+        refused(&a, user, stale);
+
+        // Room is made by dropping the oldest obsolete note, here one that a later note
+        // was merged into: that one follows to the correction being saved.
+        let kept = new("logs are in one file");
+        let merged = new("logs are in two files");
+        assert_eq!(fix(&merged, "logs are in one file", user).unwrap(), kept);
+        forget(&store, &here, &a, true).unwrap();
+        change(&store, |all, _| {
+            let like = all[0].clone();
+            all.extend((all.len()..PER_PROJECT).map(|n| Entry {
+                id: format!("x{n}"),
+                content: format!("fact number {n}"),
+                status: Status::Active,
+                replaces: None,
+                superseded_by: None,
+                ..like.clone()
+            }));
+            Ok(())
+        })
+        .unwrap();
+        let last = fix(&kept, "logs are in three files", user).unwrap();
+        let all = load(&store).unwrap().0;
+        assert_eq!(all.len(), PER_PROJECT);
+        assert!(all.iter().all(|e| e.id != kept), "the oldest one went");
+        assert_eq!(link(&merged).as_ref(), Some(&last));
+        refused(&merged, user, stale);
         let _ = std::fs::remove_dir_all(root);
     }
 

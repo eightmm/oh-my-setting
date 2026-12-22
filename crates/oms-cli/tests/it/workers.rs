@@ -4444,4 +4444,50 @@ fn memory_prompt_rechecks() {
     let kept = &listed["entries"][0];
     assert_eq!((&kept["id"], &kept["content"]), (&json!(id), &json!(said)));
     assert_eq!(listed["assessments"][id]["confidence"], "user_backed");
+    // The user corrects the note, then deletes the correction. The note stays obsolete and
+    // may be corrected again; so may one whose link an older core left to a deleted note.
+    let mut id = id.to_owned();
+    for (older_core, text) in [(false, "beta"), (true, "stable")] {
+        let fix = |c: &mut Client, text: &str, source: &str| {
+            let text = format!("the toolchain is {text}");
+            let fix = json!({"cwd": cwd, "content": text, "source": source, "replace": id});
+            c.call("memory.save", fix)
+        };
+        let why = |refused: Result<Value, Value>| refused.unwrap_err()["message"].to_string();
+        // What the file holds of the note, and nothing of the deleted words.
+        let row = || -> Value {
+            let rows = rig.read(book);
+            assert!(!rows.contains("withdrawn"), "{rows}");
+            let mut rows = rows.lines().map(|l| serde_json::from_str(l).unwrap());
+            rows.find(|r: &Value| r["id"] == *id).unwrap()
+        };
+        let gone = fix(&mut c, "withdrawn", "user_confirmed").unwrap()["entry"]["id"].clone();
+        let stale = why(fix(&mut c, text, "user_confirmed"));
+        assert!(stale.contains("already been corrected"), "{stale}");
+        let delete = json!({"cwd": cwd, "id": gone, "delete": true});
+        c.call("memory.forget", delete).unwrap();
+        drop(c);
+        let left = row();
+        assert_eq!(left["status"], "obsolete");
+        assert_eq!(left["superseded_by"], Value::Null, "{left}");
+        if older_core {
+            let own = format!("\"id\":\"{id}\"");
+            let linked = format!("{own},\"superseded_by\":{gone}");
+            rig.put(book, &rig.read(book).replace(&own, &linked));
+            assert_eq!(row()["superseded_by"], gone);
+        }
+        c = rig.serve();
+        let active = c.call("memory.recall", json!({"cwd": cwd})).unwrap();
+        assert_eq!(active["entries"], json!([]), "nothing comes back by itself");
+        let before = rig.read(book);
+        let guess = why(fix(&mut c, text, "inferred"));
+        assert!(guess.contains("ask the user"), "{guess}");
+        assert_eq!(rig.read(book), before);
+        let next = fix(&mut c, text, "user_confirmed").unwrap()["entry"].clone();
+        assert_eq!(next["replaces"], *id);
+        let left = row();
+        assert_eq!(left["status"], "obsolete");
+        assert_eq!(left["superseded_by"], next["id"]);
+        id = next["id"].as_str().unwrap().into();
+    }
 }

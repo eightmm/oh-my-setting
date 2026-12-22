@@ -1236,7 +1236,12 @@ the second is refused with the first, so that the model asks the user, then corr
 unless given. Correcting it to another existing note retires the original without creating
 a duplicate. Within the same scope the obsolete note's `superseded_by` points to its
 replacement, shown in the Hub while both notes are visible. Retrying the same correction
-is harmless; a different correction must name the current note. A correction across
+is harmless; a different correction must name the current note. Once the replacement is
+deleted, or dropped for room, the link moves on to the note that replaced it in turn, or
+goes. The old note stays obsolete, and without a link it may be corrected again, by the same
+rules: an inference never replaces the user's words. Older versions left the ID of
+the deleted note; it counts as no link, unless another note says it replaced that one or a
+line of a newer version holds it. A correction across
 scopes does not publish either ID in the other scope. A new note that shares at least
 half of its words with active notes of its
 scope is kept, and the reply names up to three of them, the most shared first, asking whether
