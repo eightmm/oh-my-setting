@@ -113,6 +113,13 @@ record() { # the sources of npm:NAME that are ours, none to forget it: record np
     { [ -z "$keep" ] || echo "$keep"; [ -z "${2-}" ] || echo "$2"; } >"$owned.new"
     if [ -s "$owned.new" ]; then mv "$owned.new" "$owned"; else rm -f "$owned.new" "$owned"; fi
 }
+# Whether the files of a source's package are there, in its version.
+versioned() { # npm:NAME@VERSION
+    local name=${1%@*}
+    node -e 'const p = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+        process.exit(p.name === process.argv[2] && p.version === process.argv[3] ? 0 : 1)' \
+        "$agent/npm/node_modules/${name#npm:}/package.json" "${name#npm:}" "${1##*@}" 2>/dev/null
+}
 # Settings say what exists; $owned says what is ours.
 package() { # with|without SOURCE LABEL
     local act=$1 src=$2 label=$3 name=${2%@*} have mine before log why
@@ -121,8 +128,7 @@ package() { # with|without SOURCE LABEL
     if [ "$act" = without ] && [ -z "$mine" ]; then echo "$label: not installed by this script; left alone"; return; fi
     if [ -n "$have" ] && ! grep -qxF -- "$have" <<<"$mine"; then echo "$label: $have is yours; left alone"; return; fi
     if [ "$act" = with ] && [ "$have" = "$src" ]; then
-        if ! node -e 'process.exit(require(process.argv[1]).version === process.argv[2] ? 0 : 1)' \
-            "$agent/npm/node_modules/${name#npm:}/package.json" "${src##*@}" 2>/dev/null ||
+        if ! versioned "$src" ||
             grep -qF -- "/${name#npm:}/" <<<"$(broken)"; then
             echo "$label: damaged installation ($src); remove with --without $label before reinstalling"
             failed=1; return
@@ -133,7 +139,7 @@ package() { # with|without SOURCE LABEL
         echo "$label: settings.json is read-only; left alone"; failed=1; return
     fi
     if [ "$act" = without ]; then
-        quiet remove "$name"
+        quiet remove "$name" --no-approve
         if [ -n "$(listed "$name")" ]; then echo "$label: could not remove $have"; failed=1; return; fi
         record "$name"; echo "$label: removed ${have:-$name}"; return
     fi
@@ -142,8 +148,12 @@ package() { # with|without SOURCE LABEL
     record "$name" "${have:+$have$'\n'}$src"
     log=$(NPM_CONFIG_IGNORE_SCRIPTS=true pi install "$src" --no-approve 2>&1 </dev/null) || true
     if [ "$(listed "$name")" = "$src" ]; then
-        why=$(comm -13 <(sort <<<"$before") <(sort <<<"$(broken)"))
-        why=${why%%$'\n'*}
+        if versioned "$src"; then
+            why=$(comm -13 <(sort <<<"$before") <(sort <<<"$(broken)"))
+            why=${why%%$'\n'*}
+        else
+            why="installed files are not version ${src##*@}"
+        fi
     else
         why=$(grep -m 3 '^npm error' <<<"$log" || tail -n 1 <<<"$log")
         why=${why:-pi install failed}
@@ -151,7 +161,11 @@ package() { # with|without SOURCE LABEL
     if [ -n "$why" ]; then # back to what was there
         [ -z "$have" ] || quiet install "$have" --no-approve
         # Nothing to go back to, or it is gone: a Pi that starts comes first.
-        case $(listed "$name") in "" | "$src") quiet remove "$name" ;; esac
+        # Without --no-approve Pi can load the rejected extension for project trust.
+        case $(listed "$name") in
+            "" | "$src") quiet remove "$name" --no-approve ;;
+            "$have") versioned "$have" || quiet remove "$name" --no-approve ;;
+        esac
         have=$(listed "$name") || true
         record "$name" "$have"
         echo "$label: not installed${have:+, $have stays}: $why"; failed=1; return

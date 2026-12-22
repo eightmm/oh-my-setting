@@ -114,6 +114,32 @@ grep -q 'network request failed' <<<"$out"
 cmp "$settings" "$home/before"
 refute grep -q pi-mobile "$owned"
 rm "$home/npm.fail"
+# npm succeeds and settings name the pin, but the files are not that version.
+mobile=$home/.pi/agent/npm/node_modules/pi-mobile
+for fault in wrong bare; do
+    echo pi-mobile@0.4.0 >"$home/npm.$fault"
+    out=$(scripts/install.sh --with mobile) && exit 1
+    grep -qx 'mobile: not installed: installed files are not version 0.4.0' <<<"$out"
+    cmp "$settings" "$home/before"
+    refute grep -q pi-mobile "$owned"
+    refute test -e "$mobile"
+    pi install npm:pi-mobile@0.3.0 >/dev/null
+    echo npm:pi-mobile@0.3.0 >>"$owned"
+    out=$(scripts/install.sh --with mobile) && exit 1
+    grep -qx 'mobile: not installed, npm:pi-mobile@0.3.0 stays: installed files are not version 0.4.0' <<<"$out"
+    grep -q '"version":"0.3.0"' "$mobile/package.json"
+    grep -qx npm:pi-mobile@0.3.0 "$owned"
+    refute test -e "$home/loaded"
+    # A successful rollback command can also leave the wrong files behind.
+    echo pi-mobile@0.3.0 >>"$home/npm.$fault"
+    out=$(scripts/install.sh --with mobile) && exit 1
+    grep -q '^mobile: not installed: ' <<<"$out"
+    refute test -e "$mobile"
+    refute grep -q pi-mobile "$owned"
+    refute test -e "$home/loaded"
+    cmp "$settings" "$home/before"
+    rm "$home/npm.$fault"
+done
 # Settings that cannot be written: nothing is downloaded or deleted.
 n=$(installs)
 chmod 444 "$settings"

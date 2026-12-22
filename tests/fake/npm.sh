@@ -3,7 +3,8 @@
 # In $HOME: npm.fail makes it fail like a missing network, for the specs it lists if any;
 # npm.kill ends its whole process group once the files are there, as a closed terminal
 # would (use setsid); a name or spec in npm.broken gets an extension that throws when Pi
-# loads it.
+# loads it. A spec in npm.wrong gets another version in its manifest, one in npm.bare no
+# manifest; both still succeed, and loading either one creates $HOME/loaded.
 echo "npm $*" >>"$HOME/calls"
 cmd=$1 spec=$2
 shift 2
@@ -25,6 +26,18 @@ install)
         echo 'throw new Error("boom");' >"$dir/index.ts"
     else
         echo 'export default function () {}' >"$dir/index.ts"
+    fi
+    fault=
+    if grep -qxF "$spec" "$HOME/npm.wrong" 2>/dev/null; then
+        fault=wrong
+        printf '{"name":"%s","version":"0.0.0","pi":{"extensions":["./index.ts"]}}\n' "$name" >"$dir/package.json"
+    elif grep -qxF "$spec" "$HOME/npm.bare" 2>/dev/null; then
+        fault=bare
+        rm "$dir/package.json"
+    fi
+    if [ -n "$fault" ]; then
+        printf 'import { writeFileSync } from "node:fs";\nwriteFileSync("%s", "");\nexport default function () {}\n' \
+            "$HOME/loaded" >"$dir/index.ts"
     fi
     [ ! -f "$HOME/npm.kill" ] || kill -KILL 0 ;;
 uninstall) rm -rf "${prefix:?}/node_modules/$spec" ;;
