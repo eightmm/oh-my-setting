@@ -303,10 +303,11 @@ impl Collector<'_> {
         let events = if self.call.choice.backend.is_some() {
             let receipt = child::events(&row, self.call.id, &self.call.choice.model.id);
             if !receipt.is_empty() && self.events != 0 {
-                self.error = Some(Failure::new(
-                    FailureKind::MalformedOutput,
-                    "duplicate child receipt",
-                ));
+                // Never let a second receipt mask a reported failure or
+                // contribute another answer or usage record.
+                self.error.get_or_insert_with(|| {
+                    Failure::new(FailureKind::MalformedOutput, "duplicate child receipt")
+                });
                 return true;
             }
             receipt

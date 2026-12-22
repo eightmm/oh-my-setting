@@ -25,7 +25,7 @@ function totals(ctx: ExtensionContext) {
 		cost += u.cost.total;
 		if (entry.type === "message" && entry.message.role === "assistant") {
 			const prompt = u.input + u.cacheRead + u.cacheWrite;
-			hit = prompt && (u.cacheRead || u.cacheWrite) ? 100 * u.cacheRead / prompt : undefined;
+			hit = prompt > 0 ? 100 * u.cacheRead / prompt : undefined;
 		}
 	}
 	return { input, output, read, write, cost, hit };
@@ -73,7 +73,7 @@ export function installFooter(ctx: ExtensionContext, pi: Pick<ExtensionAPI, "get
 				const budget = used + (window && width >= 55 ? dim(` / ${count(window)}`) : "");
 				const incoming = `↑${count(input)}`;
 				const traffic = [`${incoming}  ↓${count(output)}`];
-				if (hit !== undefined) traffic.push(theme.fg("accent", `CH ${hit.toFixed(1)}%`));
+				if ((read || write) && hit !== undefined) traffic.push(theme.fg("accent", `CH ${hit.toFixed(1)}%`));
 				if (read || write) traffic.push([read && `R${count(read)}`, write && `W${count(write)}`].filter(Boolean).join("  "));
 				if (cost > 0) traffic.push(dim(`est $${cost.toFixed(3)}`));
 				// Drop whole secondary fields rather than showing a partial number.

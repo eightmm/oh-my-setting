@@ -1458,6 +1458,12 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             core.try_run("again", json!({"continue_run":child["id"]}))
                 .is_err()
         );
+        let failed = core.finish("error-first child-prompt", leaf.clone());
+        assert_eq!(
+            failed["error"]["message"],
+            "pi-subagents: original child failure"
+        );
+        assert!(failed["usage"].is_null());
         let duplicate = core.finish("duplicate child-prompt", leaf);
         assert_eq!(kind(&duplicate), "malformed_output", "{duplicate}");
         drop(quit);

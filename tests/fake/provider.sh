@@ -67,6 +67,7 @@ case "$me $*" in
     case "$request" in *child-prompt*) ;; *) exit 5;; esac
     echo '{"type":"entry_appended","entry":{"type":"usage","usage":{"input":11}}}'
     receipt='{"type":"entry_appended","entry":{"type":"custom","customType":"oms_child","data":{"reply":{"ownerRunId":"'"$OMS_RUN"'","nodeId":"leaf","runId":"fixture-child","status":"completed","model":"second/fixture:off","agent":"delegate","exitCode":0,"result":{"kind":"text","text":"answer"},"usage":{"input":4,"cacheRead":7,"output":3,"toolCalls":0}}}}}'
+    case "$request" in *error-first*) echo '{"type":"entry_appended","entry":{"type":"custom","customType":"oms_child","data":{"error":"original child failure"}}}';; esac
     echo "$receipt"
     case "$request" in *duplicate*) echo "$receipt";; esac
     exit 0 ;;

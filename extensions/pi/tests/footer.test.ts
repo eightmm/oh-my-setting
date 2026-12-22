@@ -46,7 +46,7 @@ function setup(opts: { cwd?: string; branch?: string | null; statuses?: [string,
 		},
 	};
 	const comp = factory({ requestRender: () => { renders++; } } as never, theme as never, footerData as never);
-	return { comp, setLeaf: (id: string | null) => { leaf = id; }, triggerBranch: () => onBranch?.(), stats: () => ({ scans, renders, subscribed, unsubscribed }) };
+	return { comp, entries, setLeaf: (id: string | null) => { leaf = id; }, triggerBranch: () => onBranch?.(), stats: () => ({ scans, renders, subscribed, unsubscribed }) };
 }
 
 test("footer stays within width bounds for Korean path and emoji, and counts usage once", () => {
@@ -64,6 +64,15 @@ test("footer stays within width bounds for Korean path and emoji, and counts usa
 	for (const pattern of [/프로젝트-🚀-work/, /↑61\b/, /↓44\b/, /R92\b/, /W60\b/, /est \$0\.060/]) assert.match(wide, pattern, wide);
 	assert.ok(wide.includes("CH 50.0%"), wide);
 	assert.ok(wide.includes("CTX 25.0%"), wide);
+	comp.dispose?.();
+});
+
+test("the latest response can have zero cache reads even when the session used cache", () => {
+	const { comp, entries, setLeaf } = setup();
+	comp.render(200);
+	entries.push({ type: "message", id: "m4", message: { role: "assistant", usage: usage(100, 1, 0, 0) } });
+	setLeaf("m4");
+	assert.match(comp.render(200).join("\n"), /CH 0\.0%.*R92/);
 	comp.dispose?.();
 });
 
