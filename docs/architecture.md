@@ -302,14 +302,21 @@ Alternatively, supply 2 to 5 `accounts`. Each is a named-provider run: an
 account that cannot run (logged out, at its limit, or paid) is reported
 as such and never replaced by another, and no model is chosen for all of them (agy's
 excluded models stay excluded, as for any named provider without a model). The same
-account twice runs twice. Once all have ended the core compares their reports by
-structure, never by counting: each answer's account, model and whether it is the
+account twice runs twice. Eligible named login checks can overlap, but admission
+keeps the requested order and each worker rechecks its account before dispatch.
+Once all have ended the core compares successful reports by structure, never by
+counting votes. Failed, cancelled and interrupted runs remain visible but contribute
+no opinion. The comparison shows each answer's account, model and whether it is the
 same model as an earlier answer (the provider prefix aside) or of the caller's vendor;
 then, place by place (`path:line` of the findings), who named it and who did not, and
-where severities differ. Answers of one model are said to be one view, an answer
+where severities differ. A leading `./` or the worker's own directory prefix does
+not split one location into two. The comparison does not resolve symlinks or
+collapse `..`. Answers of one model are said to be one view, an answer
 that used no tool is said to rest on the question alone, and without findings at
 places it says that nothing structured can be compared. No further model call
-merges them; the caller weighs the evidence. A group runs no paid account: a
+merges them; the caller weighs the evidence. The workers do not see one another's
+answers. For a second round the caller can ask about a specific disagreement,
+sharing only the evidence allowed for that worker. A group runs no paid account: a
 request that brings `paid` or `standing` is refused whole, since a yes to pay is
 given for one run, so a paid account runs only alone. Cancelling one answer leaves
 the others to end and be told; only cancelling the group ends it `cancelled`.
