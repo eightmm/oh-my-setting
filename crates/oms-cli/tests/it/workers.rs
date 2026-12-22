@@ -4173,4 +4173,19 @@ fn memory_prompt_rechecks() {
         aged,
         "recall must not renew or delete the note"
     );
+    // The user corrects only its letter case, as of a path or a name. The next session
+    // gets the words they agreed to, not the old ones with their yes and a new date.
+    let said = "the toolchain is Nightly";
+    let fix = json!({"cwd": cwd, "content": said, "source": "user_confirmed", "replace": id});
+    let fixed = c.call("memory.save", fix).unwrap();
+    assert_eq!(fixed["known"], true, "{fixed}");
+    drop(c);
+    let mut c = rig.serve();
+    let listed = c
+        .call("memory.recall", json!({"cwd": cwd, "obsolete": true}))
+        .unwrap();
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1, "{listed}");
+    let kept = &listed["entries"][0];
+    assert_eq!((&kept["id"], &kept["content"]), (&json!(id), &json!(said)));
+    assert_eq!(listed["assessments"][id]["confidence"], "user_backed");
 }

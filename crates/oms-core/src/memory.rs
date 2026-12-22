@@ -564,6 +564,11 @@ pub(crate) fn save_with_run(
             if source != Source::Inferred {
                 known.last_verified = now;
                 known.updated_at = Some(now);
+                if prior == Some(at) {
+                    // The yes was to these words. `same` overlooks letter case and
+                    // spacing, but a path, a name or a unit does not.
+                    known.content = clean.into_owned();
+                }
             }
             if known.source == Source::Inferred {
                 known.source = source;
@@ -1275,7 +1280,8 @@ mod tests {
         );
         let (b, known) = save(&store, &here, failure).unwrap();
         assert!(!known && a.id != b.id);
-        // A correction to the same words changes nothing; a yes makes the note the user's.
+        // A correction to the same words keeps the note; a yes makes it the user's, in the
+        // letter case and spacing they agreed to.
         let same = Save {
             replace: Some(a.id.clone()),
             source: Some(Source::UserConfirmed),
@@ -1288,6 +1294,7 @@ mod tests {
                 && c.status == Status::Active
                 && c.source == Source::UserConfirmed
         );
+        assert_eq!(c.content, "Tests take  long");
         // Half the words of another note of its scope make it look kept already; three at most, the most shared first.
         let (d, _) = save(&store, &here, fact("the tests take very long")).unwrap();
         let ids = |found: Vec<Entry>| found.into_iter().map(|e| e.id).collect::<Vec<_>>();
@@ -1354,8 +1361,10 @@ mod tests {
             let err = save(&store, &here, guess).unwrap_err();
             assert!(err.message.contains("user"), "{err:?}");
         }
+        // Nor does one respell the user's words.
         let repeat = Save {
             replace: Some(env.id.clone()),
+            content: "Toolchain is NIGHTLY".into(),
             ..environment(Source::Inferred)
         };
         assert!(save(&store, &here, repeat).unwrap().1);
