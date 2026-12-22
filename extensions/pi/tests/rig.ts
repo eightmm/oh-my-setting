@@ -171,6 +171,10 @@ export function rig(options: { bin?: string } = {}): Rig {
 		getSettings: () => self.settings,
 		sendMessage: (message: Any, options: Any) => self.messages.push({ message, options }),
 		sendUserMessage: (text: string) => self.notes.push(`sent ${text}`),
+		setModel: async (model: Any) => {
+			self.ctx.model = model;
+			return true;
+		},
 	} as unknown as ExtensionAPI;
 	oms(api);
 	void self.emit("session_start");

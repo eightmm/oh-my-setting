@@ -152,12 +152,15 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 			if (!model) throw new Error("No model is selected.");
 			if (params.fresh === false) {
 				if (!wanted) throw new Error("Name a model, or leave out fresh=false for a new session.");
-				const tokens = ctx.getContextUsage()?.tokens ?? 0;
-				if (tokens > model.contextWindow) {
-					throw new Error(`This conversation of ${tokens} tokens does not fit ${name(model)} (${model.contextWindow}). Use a new session.`);
+				const tokens = ctx.getContextUsage()?.tokens;
+				if (tokens == null || !Number.isSafeInteger(tokens) || tokens < 0 || !Number.isSafeInteger(model.contextWindow) || model.contextWindow <= 0) {
+					throw new Error("Context size or target window is unknown. Retry after Pi reports usage or request a new session.");
+				}
+				if (tokens >= model.contextWindow) {
+					throw new Error(`This conversation (about ${tokens} tokens) leaves no reply space on ${name(model)} (${model.contextWindow}). Use a new session.`);
 				}
 				if (!(await pi.setModel(model))) throw new Error(`${name(model)} has no login.`);
-				ctx.ui.notify(`This session goes on with ${name(model)}.`, "info");
+				ctx.ui.notify(`This session goes on with ${name(model)}. About ${tokens} context tokens; cache reuse is unknown.`, "info");
 				return { content: [{ type: "text", text: `${name(model)} goes on from here. Next: ${params.next}` }], details: { state: "switched", model: name(model) } };
 			}
 			const brief = [

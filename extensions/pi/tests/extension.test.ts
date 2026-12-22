@@ -1479,6 +1479,29 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	assert.match(r.notes.at(-1) ?? "", /Ask for it in your own words/);
 });
 
+run("a handoff in place needs known context and space for a reply", async (r) => {
+	r.ctx.mode = "rpc";
+	const current = r.ctx.model;
+	const target = { ...current, id: "fixture-small", contextWindow: 128_000 };
+	r.ctx.modelRegistry.getAvailable = () => [current, target];
+	const brief = { goal: "goal", next: "next", model: target.id };
+	const change = () => r.tool("oms_handoff", { ...brief, fresh: false });
+	for (const tokens of [undefined, null, -1, 128_000, 128_001]) {
+		r.ctx.getContextUsage = () => tokens === undefined ? undefined : { tokens, contextWindow: 400_000 };
+		await assert.rejects(change(), tokens == null || tokens < 0 ? /unknown/ : /no reply space/);
+		assert.equal(r.ctx.model, current);
+	}
+	r.ctx.getContextUsage = () => ({ tokens: 127_999, contextWindow: 400_000 });
+	assert.equal((await change()).details.state, "switched");
+	assert.equal(r.ctx.model, target);
+	assert.match(r.notes.at(-1) ?? "", /127999 context tokens; cache reuse is unknown/);
+	await r.emit("agent_settled", { aborted: false });
+	assert.ok(!r.notes.includes("sent /oms handoff"));
+	// A fresh session need not fit the old conversation.
+	r.ctx.getContextUsage = () => undefined;
+	assert.equal((await r.tool("oms_handoff", brief)).terminate, true);
+});
+
 run("a review can cover commits and says when there is nothing to see", async (r) => {
 	const git = (...args: string[]) =>
 		execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: r.repo });

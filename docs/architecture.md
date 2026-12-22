@@ -23,6 +23,12 @@ Pi starts one core per Pi process, on first use. It outlives `/new`, `/resume`,
 asked for it, or the one a handoff passed it to. Handoff and compaction use the
 same branch check. A worker started on a sibling branch stays behind: neither its
 task in the brief nor its eventual result goes to the new session automatically.
+An explicit model switch in the same session keeps the conversation. OMS
+checks Pi's context estimate before switching: an unknown estimate (for
+example after compaction), an unknown target window or no room for a reply
+stops the switch. The estimate is from the source session, not an exact
+retokenization for the target, a cache hit prediction or a billing figure.
+
 Leaving the calling branch before the queued handoff runs cancels it. The new
 session takes the goal and workers only when Pi presents the unchanged brief
 on the requested model at `before_agent_start`. If an input hook consumes or
