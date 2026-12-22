@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
-pub(crate) const VERSION: &str = "0.91.0";
+pub const VERSION: &str = "0.91.0";
 const ENTRY: &str = "./bundle/index.js";
 /// Pi reads one of these after the last `:` of `--model` as an effort.
 const EFFORTS: &[&str] = &["off", "minimal", "low", "medium", "high", "xhigh", "max"];
@@ -16,9 +16,43 @@ struct Host<'a> {
     name: &'a str,
     url: String,
     context: u64,
+    files: Installed,
+}
+
+/// What a run starts from the installation.
+pub struct Installed {
     npm: PathBuf,
     entry: PathBuf,
     child: PathBuf,
+}
+
+/// Why the installation cannot host a child. A run is refused with these words.
+#[derive(Debug)]
+pub enum Fault {
+    /// Never installed, or removed again.
+    Absent,
+    /// It is there, but what it holds is not known.
+    Unreadable(String),
+    /// Not a profile of the installer, or a package that it did not record.
+    Unowned(&'static str),
+    /// The installer's, of this version instead of [`VERSION`].
+    Version(String),
+    /// The installer's, but not whole.
+    Damaged(&'static str),
+    /// Our own extension is missing, which comes with OMS and not with the package.
+    Host,
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Absent => "pi-subagents is not installed",
+            Self::Unreadable(why) => why,
+            Self::Unowned(why) | Self::Damaged(why) => why,
+            Self::Version(_) => "the subagents packages are not the pinned one",
+            Self::Host => "an extension of the child host is not installed",
+        })
+    }
 }
 
 /// Whether this model and installation can host a private child. Writes nothing.
@@ -40,7 +74,7 @@ pub(crate) fn prepare(
 ) -> crate::types::Result<crate::provider::Command> {
     let host = host(paths, model)?;
     let home = text_path(dir)?;
-    let npm = text_path(&host.npm)?;
+    let npm = text_path(&host.files.npm)?;
     let private = dir.parent().is_some_and(|parent| {
         fs::symlink_metadata(parent)
             .is_ok_and(|m| m.is_dir() && m.permissions().mode() & 0o077 == 0)
@@ -106,7 +140,7 @@ pub(crate) fn prepare(
     ]
     .map(OsString::from)
     .into();
-    for file in [host.entry, host.child] {
+    for file in [host.files.entry, host.files.child] {
         args.extend(["-e".into(), file.into_os_string()]);
     }
     let env = [
@@ -177,49 +211,114 @@ fn host<'a>(paths: &Paths, model: &'a ModelInfo) -> crate::types::Result<Host<'a
             "requires a local openai-completions model with a known output limit",
         ));
     }
-    let root = paths.data.join("subagents");
-    let line = |file: &str| {
-        let mut s = String::new();
-        fs::File::open(root.join(file))
-            .ok()?
-            .take(256)
-            .read_to_string(&mut s)
-            .ok()?;
-        (s.len() < 256).then(|| s.trim_end().to_owned())
-    };
-    if line(".oms-profile").as_deref() != Some("oms") {
-        return Err(refused("the subagents folder is not an OMS profile"));
-    }
-    // The whole file, so a second package is a mismatch.
-    if line("packages") != Some(format!("npm:pi-subagents@{VERSION}")) {
-        return Err(refused("the subagents packages are not the pinned one"));
-    }
-    let npm = root.join("npm");
-    let package = npm.join("node_modules/pi-subagents");
-    let manifest: Value = fs::File::open(package.join("package.json"))
-        .ok()
-        .and_then(|file| serde_json::from_reader(file.take(65536)).ok())
-        .unwrap_or_default();
-    if manifest["name"] != "pi-subagents"
-        || manifest["version"] != VERSION
-        || manifest["pi"]["extensions"][0] != ENTRY
-    {
-        return Err(refused("the installed pi-subagents is not the pinned one"));
-    }
-    let entry = package.join("bundle/index.js");
-    let child = paths.data.join("pi/src/child.ts");
-    if !paths.data.is_absolute() || !entry.is_file() || !child.is_file() {
-        return Err(refused("an extension of the child host is not installed"));
-    }
+    let files = installed(paths).map_err(|e| refused(&e.to_string()))?;
     Ok(Host {
         provider,
         name,
         url,
         context,
-        npm,
-        entry,
-        child,
+        files,
     })
+}
+
+/// Whether the installation can host a child, for a run and for `oms doctor`. It says
+/// nothing of a model. Only files are read, each to a bound; nothing is started or written.
+pub fn installed(paths: &Paths) -> std::result::Result<Installed, Fault> {
+    let root = paths.data.join("subagents");
+    match fs::symlink_metadata(&root) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) => return Err(Fault::Unowned("expected an unlinked subagents directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Fault::Absent),
+        Err(e) => return Err(unreadable(&root, &e.to_string())),
+    }
+    match read(&root.join(".oms-profile"), 256)? {
+        Some(mark) if mark.trim_end() == "oms" => {}
+        _ => return Err(Fault::Unowned("the subagents folder is not an OMS profile")),
+    }
+    let npm = root.join("npm");
+    let package = npm.join("node_modules/pi-subagents");
+    let manifest = read(&package.join("package.json"), 65536)?;
+    // The whole file, so a second package is a mismatch.
+    let record = read(&root.join("packages"), 256)?.unwrap_or_default();
+    let record = record.trim_end();
+    match record.strip_prefix("npm:pi-subagents@") {
+        Some(VERSION) => {}
+        Some(other)
+            if !other.is_empty() && other.bytes().all(|b| b.is_ascii_digit() || b == b'.') =>
+        {
+            return Err(Fault::Version(other.into()));
+        }
+        None if record.is_empty() && manifest.is_none() => return Err(Fault::Absent),
+        None if record.is_empty() => {
+            return Err(Fault::Unowned(
+                "the pi-subagents there is not recorded as installed by OMS",
+            ));
+        }
+        _ => {
+            return Err(Fault::Damaged(
+                "the subagents packages are not the pinned one",
+            ));
+        }
+    }
+    let Some(manifest) = manifest else {
+        return Err(Fault::Damaged("the pi-subagents files are missing"));
+    };
+    let manifest: Value = serde_json::from_str(&manifest).unwrap_or_default();
+    if manifest["name"] != "pi-subagents"
+        || manifest["version"] != VERSION
+        || manifest["pi"]["extensions"][0] != ENTRY
+    {
+        return Err(Fault::Damaged(
+            "the installed pi-subagents is not the pinned one",
+        ));
+    }
+    let entry = package.join("bundle/index.js");
+    if open(&entry)?.is_none() {
+        return Err(Fault::Damaged("child extension entry missing"));
+    }
+    let child = paths.data.join("pi/src/child.ts");
+    if !paths.data.is_absolute() || open(&child)?.is_none() {
+        return Err(Fault::Host);
+    }
+    Ok(Installed { npm, entry, child })
+}
+
+/// Check the opened file, not a previous observation. Never wait for a pipe writer.
+fn open(path: &Path) -> std::result::Result<Option<fs::File>, Fault> {
+    use rustix::fs::{Mode, OFlags};
+    let flags =
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY;
+    let file = rustix::fs::open(path, flags, Mode::empty())
+        .map_err(std::io::Error::from)
+        .and_then(|fd| {
+            let file = fs::File::from(fd);
+            if !file.metadata()?.is_file() {
+                return Err(std::io::Error::other("not a regular file"));
+            }
+            Ok(file)
+        });
+    match file {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(unreadable(path, &e.to_string())),
+    }
+}
+
+/// The text of a file of less than `most` bytes; the rest of a longer one could say anything.
+fn read(path: &Path, most: u64) -> std::result::Result<Option<String>, Fault> {
+    let Some(file) = open(path)? else {
+        return Ok(None);
+    };
+    let mut text = String::new();
+    match file.take(most).read_to_string(&mut text) {
+        Ok(n) if (n as u64) < most => Ok(Some(text)),
+        Ok(_) => Err(unreadable(path, "it is too long")),
+        Err(e) => Err(unreadable(path, &e.to_string())),
+    }
+}
+
+fn unreadable(path: &Path, why: &str) -> Fault {
+    Fault::Unreadable(format!("cannot read {}: {why}", path.display()))
 }
 
 /// The address to write, for `http` to this computer with nothing that could carry a

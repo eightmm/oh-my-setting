@@ -1339,7 +1339,9 @@ before Pi installs, so what an interrupted run left is still known as ours.
 
 `oms doctor` ends with one line per tool: ready, available, not installed, not
 configured, unsupported version, login required, disabled, conflict, outdated, mismatch
-or timed out. It runs local probes in parallel and waits 0.7 s for each, and calls no
+or timed out. For the private subagents profile, `installed` means the files pass
+launch preflight, not that the extension ran or that a model qualifies.
+It runs local probes in parallel and waits 0.7 s for each, and calls no
 model and no network: providers are shown as a Pi session last read them. `--deep` asks
 the providers' CLIs and loads Pi's extensions, and waits 20 s for each; `--json` has the
 milliseconds of every check.

@@ -237,21 +237,140 @@ fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
 }
 
 #[test]
-fn a_main_session_package_is_not_a_managed_child_profile() {
-    let rig = rigged();
+fn a_child_profile_is_installed_only_where_a_run_would_take_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let put = |file: &str, text: &str| rig.put(&format!(".local/share/oms/{file}"), text);
+    // One in the main session is no child profile.
     let settings = r#"{"packages":["npm:pi-subagents@0.91.0"]}"#;
     rig.put(".pi/agent/settings.json", settings);
-    assert!(line(&deep(&rig), "Pi subagents").contains("available"));
-    let profile = ".local/share/oms/subagents";
-    let module = format!("{profile}/npm/node_modules/pi-subagents");
-    rig.put(&format!("{profile}/settings.json"), settings);
-    rig.put(&format!("{module}/package.json"), r#"{"version":"0.91.0"}"#);
-    assert!(line(&deep(&rig), "Pi subagents").contains("unmanaged"));
-    rig.put(&format!("{profile}/packages"), "npm:pi-subagents@0.91.0\n");
-    rig.put(&format!("{profile}/.oms-profile"), "oms\n");
-    assert!(line(&deep(&rig), "Pi subagents").contains("entry missing"));
-    rig.put(&format!("{module}/bundle/index.js"), "");
-    assert!(line(&deep(&rig), "Pi subagents").contains("runtime not probed"));
+    let model = json!({"provider": "loop", "id": "m", "baseUrl": "http://127.0.0.1:1/v1",
+        "api": "openai-completions", "contextWindow": 32768, "maxTokens": 1024});
+    let catalog = json!({"id": "1", "data": {"models": [model]}});
+    rig.put("pi.models", &catalog.to_string());
+    let mut core = rig.serve();
+    let ask = json!({"action": "ask", "task": "x", "cwd": rig.repo, "details": true,
+        "provider": "pi", "model": "loop/m",
+        "requirements": {"backend": "pi-subagents", "preference": "local-only"}});
+    // The same files, as `doctor` shows them and as the check before a run takes them.
+    let mut look = |what: &str, state: &str, words: &str| {
+        let tools = rig.json(&["doctor"])["tools"].clone();
+        let mut rows = tools.as_array().unwrap().iter();
+        let row = rows.find(|t| t["name"] == "Pi subagents").unwrap();
+        let note = row["note"].as_str().unwrap();
+        assert_eq!(row["state"], state, "{what}: {row}");
+        assert!(note.contains(words), "{what}: {row}");
+        let routes = core.call("route.resolve", ask.clone()).unwrap()["routes"].take();
+        let said = routes[0]["excluded"].as_str().unwrap_or_default();
+        let refused = said.strip_prefix("no private child host: ");
+        assert_eq!(routes[0]["backend"], "pi-subagents", "{what}: {routes}");
+        if state == "installed" {
+            // The files pass, but the fixture has no serving model. Installation
+            // must not override the independent health check.
+            assert_eq!(routes[0]["health"]["up"], false, "{what}: {routes}");
+            assert!(!said.is_empty() && refused.is_none(), "{what}: {routes}");
+            assert_eq!(routes[0]["health"]["why"], said, "{what}: {routes}");
+        } else {
+            let why = refused.unwrap_or_else(|| panic!("{what}: {routes}"));
+            if !["available", "unsupported version"].contains(&state) {
+                assert!(note.contains(why), "{note}: {said}");
+            }
+        }
+        row["version"].clone()
+    };
+    let share = rig.home.join(".local/share/oms");
+    let profile = share.join("subagents");
+    look("nothing", "available", "install.sh --with subagents");
+    assert!(!profile.exists(), "doctor made a profile");
+
+    let package = "subagents/npm/node_modules/pi-subagents";
+    let (mark, record) = ("subagents/.oms-profile", "subagents/packages");
+    let manifest = &format!("{package}/package.json");
+    let entry = &format!("{package}/bundle/index.js");
+    let named = |name: &str, version: &str, entry: &str| {
+        json!({"name": name, "version": version, "pi": {"extensions": [entry]}}).to_string()
+    };
+    let pinned = named("pi-subagents", "0.91.0", "./bundle/index.js");
+    let (pin, ours) = ("npm:pi-subagents@0.91.0\n", "pi/src/child.ts");
+    let install = || {
+        put(mark, "oms\n");
+        put(record, pin);
+        put(manifest, &pinned);
+        put(entry, "");
+        put(ours, "");
+    };
+    install();
+    assert_eq!(look("whole", "installed", "runtime not probed"), "0.91.0");
+    let moved = share.join("moved");
+    fs::rename(&profile, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &profile).unwrap();
+    look("linked profile", "not configured", "unmanaged");
+    fs::remove_file(&profile).unwrap();
+    fs::rename(&moved, &profile).unwrap();
+    // A run reads no settings of this profile, so they decide nothing.
+    put("subagents/settings.json", "{ // mine\n}");
+    look("whole", "installed", "runtime not probed");
+
+    let again = "--without subagents, then --with";
+    let two = format!("{pin}npm:mine@1.0.0\n");
+    let long = format!("{pin}{}npm:mine@1.0.0\n", "\n".repeat(256));
+    let other = [
+        named("pi-other", "0.91.0", "./bundle/index.js"),
+        named("pi-subagents", "0.90.0", "./bundle/index.js"),
+        named("pi-subagents", "0.91.0", "./index.ts"),
+        format!("{}{pinned}", " ".repeat(65536)),
+    ];
+    for (file, text, state, words) in [
+        (mark, None, "not configured", "unmanaged"),
+        (mark, Some("mine\n"), "not configured", "unmanaged"),
+        (record, None, "not configured", "unmanaged"),
+        (record, Some(&two), "not installed", again),
+        (record, Some(&long), "not configured", "cannot read"),
+        (manifest, None, "not installed", again),
+        (manifest, Some("{"), "not installed", again),
+        (manifest, Some(&other[0]), "not installed", again),
+        (manifest, Some(&other[1]), "not installed", again),
+        (manifest, Some(&other[2]), "not installed", again),
+        (manifest, Some(&other[3]), "not configured", "cannot read"),
+        (entry, None, "not installed", "entry missing"),
+        (ours, None, "not installed", "install.sh --pi"),
+    ] {
+        match text {
+            Some(text) => put(file, text),
+            None => fs::remove_file(share.join(file)).unwrap(),
+        }
+        look(&format!("{file} {text:.99?}"), state, words);
+        install();
+    }
+    put(record, "npm:pi-subagents@0.90.0\n");
+    let version = look("older", "unsupported version", "tested with 0.91.0; run");
+    assert_eq!(version, "0.90.0");
+    install();
+
+    // There, but not to be read, is not the same as not there. A pipe keeps nobody waiting.
+    for file in [mark, record, manifest, entry, ours] {
+        let path = share.join(file);
+        fs::remove_file(&path).unwrap();
+        let made = Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        look(file, "not configured", "cannot read");
+        fs::remove_file(&path).unwrap();
+        install();
+    }
+    let mode = |mode| fs::set_permissions(&profile, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    if fs::read_dir(&profile).is_err() {
+        look("closed", "not configured", "cannot read");
+    }
+    mode(0o700);
+
+    // As `--without subagents` leaves it.
+    fs::remove_file(share.join(record)).unwrap();
+    fs::remove_dir_all(share.join(package)).unwrap();
+    look("removed", "available", "install.sh --with subagents");
+    // Neither of the two loaded it or asked a model.
+    assert!(!rig.read("calls").contains("subagents"));
+    assert_eq!(rig.model_calls(), [""; 0]);
 }
 
 #[test]

@@ -2,7 +2,7 @@
 //! ids are `<pi provider>/<model>`, for example `openai-codex/gpt-6-luna`.
 use super::*;
 
-pub(crate) mod child;
+pub mod child;
 
 /// Account sign-ins that Pi documents as subscription plans, with the endpoint
 /// each belongs to. Anthropic is left out on purpose: its terms keep plan logins
