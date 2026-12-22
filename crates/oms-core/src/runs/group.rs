@@ -253,8 +253,12 @@ fn needs(parts: &[Part], a: usize, b: usize) -> bool {
 /// A scope entry from where the caller is to the repository's root; None if it
 /// leaves the repository.
 fn scoped(entry: &str, inner: &Path) -> Option<String> {
+    let entry = entry.trim();
+    if entry.is_empty() {
+        return None;
+    }
     let mut out = inner.to_path_buf();
-    for part in Path::new(entry.trim()).components() {
+    for part in Path::new(entry).components() {
         match part {
             Component::Normal(name) => out.push(name),
             Component::CurDir => {}
@@ -1628,6 +1632,11 @@ mod tests {
     #[test]
     fn a_scope_is_a_path_in_the_repository() {
         let inner = Path::new("app");
+        for blank in ["", " \t"] {
+            assert!(scoped(blank, inner).is_none());
+            assert!(scoped(blank, Path::new("")).is_none());
+        }
+        assert_eq!(scoped(".", inner).unwrap(), "app");
         assert_eq!(scoped("src/", inner).unwrap(), "app/src");
         assert_eq!(scoped("../lib", inner).unwrap(), "lib");
         assert!(scoped("../../etc", inner).is_none());
