@@ -53,10 +53,19 @@ pub fn hide(keys: impl Iterator<Item = String>) {
 
 pub fn redact(text: &str) -> Cow<'_, str> {
     if CONTROL.is_match(text) {
-        let plain = CONTROL.replace_all(text, "$1");
-        return Cow::Owned(secrets(&plain).into_owned());
+        return Cow::Owned(secrets(&plain(text)).into_owned());
     }
     secrets(text)
+}
+
+/// Without terminal control but with its secrets: to match against, never to keep or show.
+pub(crate) fn plain(text: &str) -> Cow<'_, str> {
+    // Only CRLF needs a capture. Single redraws never contain a line break.
+    if text.contains('\n') {
+        CONTROL.replace_all(text, "$1")
+    } else {
+        CONTROL.replace_all(text, "")
+    }
 }
 
 fn secrets(text: &str) -> Cow<'_, str> {
@@ -219,6 +228,10 @@ mod tests {
     fn terminal_control_is_removed() {
         let text = "a\u{1b}[2Jb\u{1b}]52;c;aGk=\u{7}c\u{1b}]0;t\u{1b}\\d\re\u{9b}f\u{1b}(Bg";
         assert_eq!(redact(text), "abcdefg");
+        // It goes first, so that a colour does not hide a secret.
+        let text = "password=\u{1b}[31mhunter2";
+        assert_eq!(plain(text), "password=hunter2");
+        assert_eq!(redact(text), format!("password={MARK}"));
     }
 
     #[test]

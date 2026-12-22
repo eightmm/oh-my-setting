@@ -5,7 +5,7 @@ use crate::scrub;
 use regex::{Regex, RegexSet};
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::LazyLock,
 };
 
@@ -222,7 +222,18 @@ fn significant(line: &str, progress: bool) -> bool {
         || (progress && MILESTONE.is_match(line))
 }
 
-/// The last state of a line that was drawn several times, and how many went.
+/// Whether a coloured state says more than progress. A colour code ends in a letter,
+/// which hides where the word after it starts, so it is read without its codes.
+fn coloured(state: &str) -> bool {
+    state.contains('\u{1b}') && {
+        let plain = scrub::plain(state);
+        // A milestone in a routine state is only a name, as in `Compiling best`.
+        significant(&plain, !ROUTINE.is_match(&plain))
+    }
+}
+
+/// The last state of a line that was drawn several times, and how many went. None
+/// goes if that would lose a coloured diagnostic, which then speaks for the line.
 fn settled(line: &str) -> (&str, usize) {
     let body = bare(line);
     match body.rsplit_once('\r') {
@@ -232,8 +243,21 @@ fn settled(line: &str) -> (&str, usize) {
                 "" => before.rsplit('\r').find(|s| !s.trim().is_empty()),
                 _ => Some(last),
             };
-            let states = body.matches('\r').count();
-            (last.unwrap_or_default(), states)
+            let last = last.unwrap_or_default();
+            // Without a colour, `significant` has read every state.
+            if before.contains('\u{1b}') {
+                let mut seen = last;
+                for state in before.split('\r') {
+                    // One is often drawn again as it was; that needs no second look.
+                    if state != seen && state != last && coloured(state) {
+                        // That state, not the whole line: `noise` redacts what it gets, which takes
+                        // the returns out and would join the last word of a state to the next one.
+                        return (state, 0);
+                    }
+                    seen = state;
+                }
+            }
+            (last, body.matches('\r').count())
         }
         _ => (body, 0),
     }
@@ -248,7 +272,8 @@ fn is_step(line: &str) -> bool {
 }
 
 /// Which lines are noise. Nothing is said about rows too short to matter.
-fn noise(lines: &[&str]) -> Vec<bool> {
+fn noise(output: &Output<'_>) -> Vec<bool> {
+    let lines = &output.lines;
     let mut noise = vec![false; lines.len()];
     let mut steps: Vec<usize> = Vec::new();
     let mut shape = String::new();
@@ -260,8 +285,8 @@ fn noise(lines: &[&str]) -> Vec<bool> {
         }
         steps.clear();
     };
-    for (at, line) in lines.iter().enumerate() {
-        let shown = settled(line).0;
+    for at in 0..lines.len() {
+        let shown = output.shown(at).0;
         if shown.len() < 4 {
             // Too short for any pattern, and some outputs have millions of them.
             if !shown.trim().is_empty() {
@@ -350,6 +375,9 @@ fn marker(from: usize, to: usize) -> String {
 pub struct Output<'a> {
     text: &'a str,
     lines: Vec<&'a str>,
+    /// Cache long redraws only: one line may have thousands of states, but
+    /// allocating a tree entry for every tiny bar can dwarf the entire log.
+    settled: BTreeMap<usize, (&'a str, usize)>,
     noise: Vec<bool>,
     /// Nothing in it may change.
     diff: bool,
@@ -359,16 +387,33 @@ impl<'a> Output<'a> {
     pub fn new(text: &'a str) -> Self {
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
         let diff = DIFF.is_match(text);
-        let noise = match diff {
-            true => vec![false; lines.len()],
-            false => noise(&lines),
-        };
-        Self {
+        let settled = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.len() > MAX_LINE && bare(line).contains('\r'))
+            .take(4096)
+            .map(|(at, line)| (at, settled(line)))
+            .collect();
+        let mut out = Self {
             text,
             lines,
-            noise,
+            settled,
+            noise: Vec::new(),
             diff,
-        }
+        };
+        out.noise = if diff {
+            vec![false; out.lines.len()]
+        } else {
+            noise(&out)
+        };
+        out
+    }
+
+    fn shown(&self, at: usize) -> (&'a str, usize) {
+        self.settled
+            .get(&at)
+            .copied()
+            .unwrap_or_else(|| settled(self.lines[at]))
     }
 
     /// Everything but the noise.
@@ -388,7 +433,7 @@ impl<'a> Output<'a> {
                 out.push_str(&marker(from, at));
                 continue;
             }
-            let (shown, states) = settled(lines[at]);
+            let (shown, states) = self.shown(at);
             if states > 0 {
                 dropped += states;
                 out.push_str(shown);
@@ -417,9 +462,10 @@ impl<'a> Output<'a> {
             return short;
         }
         let Self { lines, noise, .. } = self;
+        let settled = |at: usize| self.shown(at).0;
         let cut = |at: usize| match side(lines, at) {
             Some(shown) => Cow::Owned(shown),
-            None => Cow::Borrowed(scrub::head(settled(lines[at]).0, MAX_LINE)),
+            None => Cow::Borrowed(scrub::head(settled(at), MAX_LINE)),
         };
         let mut chosen = BTreeSet::new();
         // Each line may open a gap, so it pays for a marker unless it has a neighbour.
@@ -448,7 +494,7 @@ impl<'a> Output<'a> {
         }
         room += end;
         let matches = |at: usize, pattern: &Regex| {
-            !noise[at] && pattern.is_match(&NONE_FAILED.replace_all(settled(lines[at]).0, ""))
+            !noise[at] && pattern.is_match(&NONE_FAILED.replace_all(settled(at), ""))
         };
         let take_near = |at: usize,
                          before: usize,
@@ -480,22 +526,22 @@ impl<'a> Output<'a> {
             take(at, &mut room, &mut chosen);
         }
         if let Some(at) = (0..lines.len()).find(|&at| {
-            let line = settled(lines[at]).0;
+            let line = settled(at);
             !noise[at] && (NOT_FINITE.is_match(line) || DIVERGED.is_match(line))
         }) {
             take(at, &mut room, &mut chosen);
         }
         for pattern in [&*CHECKPOINT, &*THROUGHPUT, &*WALL_TIME] {
             if let Some(at) =
-                (0..lines.len()).rfind(|&at| !noise[at] && pattern.is_match(settled(lines[at]).0))
+                (0..lines.len()).rfind(|&at| !noise[at] && pattern.is_match(settled(at)))
             {
                 take(at, &mut room, &mut chosen);
             }
         }
         let mut seen = HashSet::new();
         for (pattern, before, after) in [(&ASSERTED, 3, 60), (&FAILED, 3, 5), (&WARNED, 0, 2)] {
-            for (at, raw) in lines.iter().enumerate() {
-                if !matches(at, pattern) || !seen.insert(settled(raw).0.trim()) {
+            for at in 0..lines.len() {
+                if !matches(at, pattern) || !seen.insert(settled(at).trim()) {
                     continue;
                 }
                 if !take_near(at, before, after, &mut room, &mut chosen) {
@@ -515,7 +561,7 @@ impl<'a> Output<'a> {
             if at > next {
                 out.push_str(&format!("[lines {}-{at} left out]\n", next + 1));
             }
-            let line = settled(lines[at]).0;
+            let line = settled(at);
             out.push_str(&cut(at));
             out.push_str(if line.len() > MAX_LINE { "…\n" } else { "\n" });
             next = at + 1;
@@ -742,6 +788,54 @@ mod tests {
             assert!(short.text.contains(line), "missing {line}: {}", short.text);
         }
         assert_eq!(short.dropped, 100);
+
+        // Colour does not hide them: the raw line stays, whatever the states next to
+        // the diagnostic end and start with. If nothing is lost, the last state will do.
+        let around = rows(9, "   Compiling dep-§");
+        let (bar, next) = (" 57%|██  | 57/100", "58%|██  | 58/100");
+        let error = "\u{1b}[31merror\u{1b}[0m: shard 3";
+        let green = "\u{1b}[32m57%\u{1b}[0m|██  | 57/100";
+        for (line, last) in [
+            (format!("{bar}\r{error}\r{next}"), None),
+            (
+                format!("{bar} \u{1b}[K\u{1b}[1;31mFAILED\u{1b}[0m\r{next}"),
+                None,
+            ),
+            (
+                format!("{bar}\r\u{1b}[33mWARN\u{1b}[0m 느린 디스크\r{error}"),
+                None,
+            ),
+            (format!("{bar} loss=\u{1b}[31mnan\u{1b}[0m\r{next}"), None),
+            (
+                format!("{bar} \u{1b}[32meval_loss\u{1b}[0m=0.0381\r{next}"),
+                None,
+            ),
+            // States that are drawn again as they were hide none either.
+            (format!("{green}\r{green}\r{error}\r{error}\r{next}"), None),
+            (format!("{green}\r{error}\r{green}\r{error}"), Some(error)),
+            (format!("{bar}\r{next}\r{error}"), Some(error)),
+            (format!("{bar}\r{error}\r      "), Some(error)),
+            (
+                "   Compiling 3/10 \u{1b}[1mbest\u{1b}[0m\r2 shards lost".into(),
+                Some("2 shards lost"),
+            ),
+        ] {
+            let short = reduce(&format!("{around}{line}\r\n{around}"));
+            let states = last.map_or(0, |_| line.matches('\r').count());
+            let shown = last.unwrap_or(&line);
+            let want = format!("{}{shown}\r\n{}", marker(0, 9), marker(10, 19));
+            assert_eq!((short.text, short.dropped), (want, 18 + states));
+        }
+        // Coloured progress alone settles as any, and a summary stays in its bound.
+        let bars: String = (0..100)
+            .map(|n| format!("\r\u{1b}[32m{n}%\u{1b}[0m|██  | {n}/100"))
+            .collect();
+        let last = "\u{1b}[32m100%\u{1b}[0m|████| 100/100\r\nsaved\n";
+        let short = reduce(&format!("{bars}\r{last}"));
+        assert_eq!((short.text.as_str(), short.dropped), (last, 101));
+        let log = format!("{bars}\r{error}{bars}\n") + &rows(200, "worker § is up");
+        let short = summary(&log, 1000);
+        assert!(short.starts_with(error) && short.len() <= 1000, "{short}");
 
         let warned = "start\n".to_string()
             + &"/x/y.py:3: UserWarning: slow path\n  warnings.warn(text)\n".repeat(80)
