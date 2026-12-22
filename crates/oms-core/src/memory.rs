@@ -536,6 +536,16 @@ pub(crate) fn save_with_run(
                 "that note has already been corrected; recall the current note before updating it",
             ));
         }
+        // Even merging into an existing note retires the old one. A guess
+        // may repeat a user's note or retry an existing link, not replace it.
+        if source == Source::Inferred
+            && known != prior
+            && old.is_some_and(|e| e.source != Source::Inferred && e.superseded_by.is_none())
+        {
+            return Err(Failure::invalid(
+                "ask the user before replacing a user-backed note",
+            ));
+        }
         if let Some(at) = known {
             if let Some(r) = run
                 && all[at].related_run.as_ref() != Some(&r.id)
@@ -1333,6 +1343,23 @@ mod tests {
         let (again, known) = save(&store, &here, environment(Source::Inferred)).unwrap();
         assert!(known && again.id == env.id);
         assert_eq!(again.last_verified, past);
+        // Changing kind or folding into another active note must
+        // not let a guess supersede the user's evidence, even when stale.
+        let before = std::fs::read(file(&store)).unwrap();
+        for words in ["a different environment", &a.content] {
+            let guess = Save {
+                replace: Some(env.id.clone()),
+                ..fact(words)
+            };
+            let err = save(&store, &here, guess).unwrap_err();
+            assert!(err.message.contains("user"), "{err:?}");
+        }
+        let repeat = Save {
+            replace: Some(env.id.clone()),
+            ..environment(Source::Inferred)
+        };
+        assert!(save(&store, &here, repeat).unwrap().1);
+        assert_eq!(std::fs::read(file(&store)).unwrap(), before);
         let boundary = past + 30 * 86_400;
         assert_eq!(again.confidence(boundary), "user_backed");
         for now in [past - 1, boundary + 1] {

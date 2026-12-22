@@ -1147,8 +1147,10 @@ segments of letters, digits, `.`, `_` and `-`, none random-looking, and no `+` o
 base64 with `/` is still refused) are not taken for secrets. The refusal names the likely cause. The dialog shows the note as it will be kept,
 without control characters, with the note a correction replaces.
 
-The same words, kind and key again only confirm the note (a yes makes an inferred one the
-user's). Two active notes of one `key` and scope that say different things are a conflict:
+The same words, kind and key reuse the note. User confirmation renews it and makes
+an inferred note user-backed. An inference cannot renew or replace a user-backed
+note, even by changing its kind or merging it into an existing note. Two active
+notes of one `key` and scope that say different things are a conflict:
 the second is refused with the first, so that the model asks the user, then corrects one with
 `update` and its id, which makes the old note obsolete and keeps its scope, kind and key
 unless given. Correcting it to another existing note retires the original without creating
