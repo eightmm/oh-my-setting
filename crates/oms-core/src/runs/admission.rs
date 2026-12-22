@@ -188,6 +188,14 @@ impl Manager {
             .as_ref()
             .map(|(id, max)| self.goal_place(id, *max))
             .transpose();
+        // A login probe may have outlived the group cancellation. Its record
+        // cannot yet name this run, so the cancelling core could not stop it.
+        if member.as_ref().is_some_and(|m| self.told_to_stop(&m.group)) {
+            return Err(Failure::new(
+                FailureKind::Cancelled,
+                "group cancelled before admission",
+            ));
+        }
         let (run, place) = {
             // No await between the duplicate check and the insert.
             let mut live = lock(&self.live);

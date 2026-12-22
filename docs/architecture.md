@@ -278,7 +278,11 @@ Each member is an ordinary run with `group` set, routed and billed as any other.
 The driver holds `driver.lock` from before publication through the last save.
 While it holds the lock, pruning leaves both the group and its finished members
 alone: a later part may still need their patches. They become eligible for
-normal cleanup after the driver releases the lock.
+normal cleanup after the driver releases the lock. A member checks for group
+cancellation again after routing, before admission. If independent runs have
+started and saving their IDs fails, the initial reply still lists them and
+reports the save error. Other sessions may see stale progress until the final
+save; a crash in between may leave those IDs out of the group record.
 If the final write fails, only the write is retried (after 1, 2 and 4 seconds),
 never the workers or their checks. No completion notice goes out on permanent
 failure. A waiter in this or another core rechecks the record after the lock is

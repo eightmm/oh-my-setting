@@ -2614,6 +2614,17 @@ pub fn group(c: &mut Client, method: &str, params: Value) -> Result<Value, Value
         .unwrap())
 }
 
+/// Keeps every call of a provider's CLI waiting until the rig has the file `ready`.
+fn held(rig: &Rig, name: &str) {
+    let own = rig.home.join("own");
+    fs::create_dir(&own).unwrap();
+    fs::rename(rig.home.join("bin").join(name), own.join(name)).unwrap();
+    let gate = format!(
+        "#!/bin/sh\nn=300; while [ ! -e ~/ready ]; do n=$((n-1)); [ $n -gt 0 ] || exit 1; sleep 0.05; done\nexec ~/own/{name} \"$@\"\n"
+    );
+    rig.program(&format!("bin/{name}"), &gate);
+}
+
 #[test]
 fn independent_answers_are_compared_by_place_and_labelled_by_model() {
     let rig = Rig::new();
@@ -2898,6 +2909,9 @@ fn an_active_group_keeps_its_record_and_parts_past_keep_runs() {
         parts[0]["state"] == json!("succeeded") && parts[1]["state"] == json!("running")
     });
     let member = group_of(&mut c)["parts"][0]["runs"][0].clone();
+    let record = groups.join(id.as_str().unwrap()).join("group.json");
+    let written = || fs::metadata(&record).unwrap().modified().unwrap();
+    let last = written();
     // Force pruning from a different core; wait for its post-pruning notice.
     let mut peer = rig.serve();
     let second = group(
@@ -2917,6 +2931,9 @@ fn an_active_group_keeps_its_record_and_parts_past_keep_runs() {
             .join("group.json")
             .exists()
     );
+    // Nor is the record written again while nothing in it changes.
+    c.drain(Duration::from_millis(1200));
+    assert_eq!(written(), last);
     let kept = c.call("agent.get", json!({"id": &member})).unwrap()["run"].take();
     assert_eq!(kept["status"], "succeeded");
     assert!(Path::new(kept["patch"].as_str().unwrap()).is_file());
@@ -3310,13 +3327,61 @@ fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_tw
             .unwrap_err();
         assert!(error["message"].to_string().contains(why), "{error}");
     }
+    // Nor does one refused for its files, here without a commit, leave a directory:
+    // without a record in it, nothing would ever prune it.
+    let groups = || {
+        let all = fs::read_dir(rig.home.join(".local/state/oms/groups"));
+        all.unwrap().count()
+    };
+    let before = groups();
+    rig.git(&["init", "-q", "../empty"]);
+    let request = json!({"action": "delegate", "task": "", "cwd": rig.home.join("empty")});
+    let tasks = json!([{"task": "a"}, {"task": "b"}]);
+    c.call("agent.batch", json!({"request": request, "tasks": tasks}))
+        .unwrap_err();
+    assert_eq!(groups(), before);
 }
 
 #[test]
 fn a_cancelled_group_stops_every_run_and_one_left_by_its_core_says_so() {
     let rig = Rig::new();
+    held(&rig, "claude");
     let mut c = rig.serve();
     let request = json!({"action": "delegate", "task": "FAKE=gate", "cwd": rig.repo});
+    // Told to stop while it waits to start a run, so before its record names any, a group
+    // of either kind stops what it has started and starts nothing after that.
+    let tasks = json!([{"task": "a"}, {"task": "b"}]);
+    let started = c
+        .call("agent.batch", json!({"request": request, "tasks": tasks}))
+        .unwrap();
+    let batch = &started["group"]["id"];
+    let ask = json!({"action": "ask", "task": "FAKE=gate", "cwd": rig.repo});
+    let accounts = json!(["codex", "claude", "agy"]);
+    let asked = c.send(
+        "agent.independent",
+        json!({"request": ask, "accounts": accounts}),
+    );
+    let first = c.until(|n| n["method"] == "agent.started");
+    let answers = &first["params"]["run"]["group"];
+    assert_ne!(answers, batch);
+    eventually("the first model started", || !rig.model_calls().is_empty());
+    for id in [batch, answers] {
+        c.call("agent.group", json!({"id": id, "cancel": true}))
+            .unwrap();
+    }
+    rig.put("ready", "");
+    c.reply(asked.into());
+    // No member still probing a login at cancellation may be admitted.
+    for (id, runs) in [(batch, 0), (answers, 1)] {
+        let done = c
+            .call("agent.group", json!({"id": id, "wait": true}))
+            .unwrap();
+        assert_eq!(done["group"]["status"], "cancelled", "{done}");
+        let parts = done["group"]["parts"].as_array().unwrap();
+        assert!(parts.iter().all(|p| p["state"] == "cancelled"), "{done}");
+        assert_eq!(done["runs"].as_array().unwrap().len(), runs, "{done}");
+    }
+    assert_eq!(rig.model_calls().len(), 1);
     let tasks = json!([{"task": "a"}, {"task": "b"}, {"task": "c", "after": [1]}]);
     let started = c
         .call("agent.batch", json!({"request": request, "tasks": tasks}))
@@ -3441,17 +3506,20 @@ fn a_group_final_save_failure_ends_local_and_foreign_waits_without_a_finished_no
     }
 
     let rig = Rig::new();
+    held(&rig, "claude");
     let mut c = rig.serve();
     let mut peer = rig.serve();
     let ask = json!({"action":"ask", "task":"FAKE=gate", "cwd":rig.repo});
-    let started = c
-        .call(
-            "agent.independent",
-            json!({"request":ask, "accounts":["codex","claude"]}),
-        )
-        .unwrap();
-    let id = started["group"]["id"].as_str().unwrap();
-    let dir = rig.home.join(".local/state/oms/groups").join(id);
+    let accounts = json!(["codex", "claude"]);
+    let asked = c.send(
+        "agent.independent",
+        json!({"request":ask, "accounts":accounts}),
+    );
+    // One run works already, and the record does not name it yet.
+    let first = c.until(|n| n["method"] == "agent.started");
+    let id = first["params"]["run"]["group"].as_str().unwrap();
+    let groups = rig.home.join(".local/state/oms/groups");
+    let dir = groups.join(id);
     let saved = dir.join("group.json");
     let before = fs::read(&saved).unwrap();
     let wait = json!({"id":id, "wait":true});
@@ -3467,9 +3535,20 @@ fn a_group_final_save_failure_ends_local_and_foreign_waits_without_a_finished_no
     // A privileged test runner can bypass directory permissions.
     if fs::write(dir.join("probe"), "").is_ok() {
         drop(restore);
+        rig.put("ready", "");
         rig.put("open", "");
         return;
     }
+    // An error now would have both runs, already at work, asked for a second time.
+    rig.put("ready", "");
+    let started = c.reply(asked.into())["result"].take();
+    assert_eq!(started["runs"].as_array().unwrap().len(), 2, "{started}");
+    assert!(
+        started["group"]["notes"]
+            .to_string()
+            .contains("could not save group progress"),
+        "{started}"
+    );
     rig.put("open", "");
     // Keep group.json readable but prevent its atomic replacement. The runs
     // themselves can finish and the owning core stays alive throughout.
@@ -3500,6 +3579,29 @@ fn a_group_final_save_failure_ends_local_and_foreign_waits_without_a_finished_no
             .any(|n| n["method"] == "agent.group_finished")
     );
     assert_eq!(rig.model_calls().len(), 2);
+    // A stop reaches a driver in the same core also where it can leave no marker.
+    let ask = json!({"action":"ask", "task":"FAKE=hang", "cwd":rig.repo});
+    let started = c
+        .call(
+            "agent.independent",
+            json!({"request":ask, "accounts":accounts}),
+        )
+        .unwrap();
+    let id = &started["group"]["id"];
+    let dir = groups.join(id.as_str().unwrap());
+    let restore = Restore(&dir, fs::metadata(&dir).unwrap().permissions());
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    c.call("agent.group", json!({"id":id, "cancel":true}))
+        .unwrap();
+    for run in started["runs"].as_array().unwrap() {
+        let run = c.wait(run["id"].as_str().unwrap());
+        assert_eq!(run["status"], "cancelled", "{run}");
+    }
+    drop(restore);
+    let done = c
+        .call("agent.group", json!({"id":id, "wait":true}))
+        .unwrap();
+    assert_eq!(done["group"]["status"], "cancelled", "{done}");
 }
 
 #[test]

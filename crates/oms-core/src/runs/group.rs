@@ -444,12 +444,68 @@ impl Manager {
         crate::store::write_atomic(&file, &text)
     }
 
-    /// A driver holds this until its last save attempt. The file persists so
+    /// Publishes a group, with what stops it, before any of its runs starts. Its
+    /// driver holds the lock until its last save attempt. The file persists so
     /// a reader can distinguish a departed driver from one in another live core.
-    fn group_driver(&self, id: &str) -> Result<File> {
-        self.store
+    fn publish(&self, group: &Group) -> Result<(File, watch::Receiver<bool>)> {
+        let id = &group.id;
+        let driver = self
+            .store
             .lock(&format!("groups/{id}/driver.lock"))?
-            .ok_or_else(|| Failure::invalid(format!("group {id} already has a driver")))
+            .ok_or_else(|| Failure::invalid(format!("group {id} already has a driver")))?;
+        self.save_group(group)?;
+        let (stop, stopped) = watch::channel(false);
+        lock(&self.groups).insert(id.clone(), stop);
+        Ok((driver, stopped))
+    }
+
+    /// Whether a group was told to stop, here or by the marker of another core.
+    pub(super) fn told_to_stop(&self, id: &str) -> bool {
+        let stopped = lock(&self.groups).get(id).is_some_and(|s| *s.borrow());
+        stopped || self.store.group_dir(id).join("cancel").exists()
+    }
+
+    /// Returns once a group is told to stop.
+    async fn until_stopped(&self, id: &str, stopped: &mut watch::Receiver<bool>) {
+        while !self.told_to_stop(id) {
+            tokio::select! {
+                Ok(()) = stopped.changed() => {}
+                () = tokio::time::sleep(Duration::from_secs(1)) => {}
+            }
+        }
+    }
+
+    /// Starts the next run of a part and returns its id, or fails the part.
+    async fn start_member(
+        self: &Arc<Self>,
+        group: &mut Group,
+        at: usize,
+        req: RunRequest,
+        from: Option<Base>,
+    ) -> Option<String> {
+        let part = &mut group.parts[at];
+        let member = Member {
+            group: group.id.clone(),
+            salt: format!("{at}.{}", part.runs.len()),
+            from,
+        };
+        match self.start_in(req, Some(member)).await {
+            Ok(started) => {
+                part.runs.push(started.run.id.clone());
+                part.state = PartState::Running;
+                part.error = None;
+                Some(started.run.id)
+            }
+            Err(e) => {
+                part.state = if e.kind == FailureKind::Cancelled {
+                    PartState::Cancelled
+                } else {
+                    PartState::Failed
+                };
+                part.error = Some(e);
+                None
+            }
+        }
     }
 
     fn load_group(&self, id: &str) -> Result<Group> {
@@ -615,9 +671,13 @@ impl Manager {
                 c.effort.as_deref().unwrap_or("default")
             ));
         }
-        let driver = self.group_driver(&group.id)?;
-        self.save_group(&group)?;
+        let (driver, stopped) = self.publish(&group)?;
         for (at, account) in accounts.iter().enumerate() {
+            // The start before this one may have waited long for its account's status.
+            if self.told_to_stop(&group.id) {
+                group.parts[at].state = PartState::Cancelled;
+                continue;
+            }
             let mut one = req.clone();
             one.provider = Some(account.clone());
             if let Some(two) = &picked {
@@ -628,46 +688,45 @@ impl Manager {
                 // The route already applied the session's account switch.
                 one.accounts.clear();
             }
-            let member = Member {
-                group: group.id.clone(),
-                salt: at.to_string(),
-                from: None,
-            };
-            let part = &mut group.parts[at];
-            match self.start_in(one, Some(member)).await {
-                Ok(started) => {
-                    part.runs.push(started.run.id);
-                    part.state = PartState::Running;
-                }
-                Err(e) => {
-                    part.state = PartState::Failed;
-                    part.error = Some(e);
-                }
-            }
+            self.start_member(&mut group, at, one, None).await;
         }
-        self.save_group(&group)?;
-        let (me, id) = (self.clone(), group.id.clone());
-        let (stop, stopped) = watch::channel(false);
-        lock(&self.groups).insert(id.clone(), stop);
-        tokio::spawn(async move {
-            let _driver = driver;
-            me.answers(group, stopped).await;
-        });
-        self.group(&id).await
+        // Its runs are at work: an error here would abandon them and invite the same
+        // request again. They go on, as in a batch, and the last save is retried.
+        if let Err(e) = self.save_group(&group) {
+            group.notes.push(format!(
+                "could not save group progress: {e}; inspect the individual runs before retrying"
+            ));
+        }
+        let report = self.report(group.clone());
+        tokio::spawn(self.clone().answers(group, driver, stopped));
+        Ok(report)
     }
 
-    async fn answers(self: Arc<Self>, mut group: Group, stopped: watch::Receiver<bool>) {
+    async fn answers(
+        self: Arc<Self>,
+        mut group: Group,
+        _driver: File,
+        mut stopped: watch::Receiver<bool>,
+    ) {
         let ids: Vec<_> = group
             .parts
             .iter()
             .filter_map(|p| p.runs.last().cloned())
             .collect();
-        // Cancelling the group cancels each run, so waiting for them is enough.
-        super::together(ids.iter().map(|id| self.wait(id))).await;
+        let mut ended = std::pin::pin!(super::together(ids.iter().map(|id| self.wait(id))));
+        tokio::select! {
+            _ = &mut ended => {}
+            () = self.until_stopped(&group.id, &mut stopped) => {
+                // Whoever stopped it knows only the runs that its record named by then.
+                for id in &ids {
+                    let _ = self.cancel(id);
+                }
+                ended.await;
+            }
+        }
         settle(&mut group.parts, |id| self.get(id).ok());
         // Only a cancel of the group ends it cancelled; one of its runs is its own.
-        let cancelled =
-            *stopped.borrow() || self.store.group_dir(&group.id).join("cancel").exists();
+        let cancelled = self.told_to_stop(&group.id);
         self.end_group(group, cancelled).await;
     }
 
@@ -697,14 +756,9 @@ impl Manager {
             return;
         }
         self.store.prune_groups(self.cfg.limits.keep_runs);
-        if let (Some(tx), Ok(report)) = (&self.notices, self.group(&group.id).await)
-            && report.group.status != GroupStatus::Running
-        {
-            let _ = tx
-                .send(Notice::GroupFinished {
-                    report: Box::new(report),
-                })
-                .await;
+        if let Some(tx) = &self.notices {
+            let report = Box::new(self.report(group));
+            let _ = tx.send(Notice::GroupFinished { report }).await;
         }
     }
 
@@ -777,12 +831,13 @@ impl Manager {
                 outside: Vec::new(),
             });
         }
-        let mut group = self.new_group(GroupKind::Batch, &req, parts)?;
-        let index = self.store.group_dir(&group.id).join("index");
-        let (repo, base) = Base::take(&cwd, &index).await?;
-        if group.check_required {
+        // Before the group has a directory: one without a record is never pruned.
+        let index = history::Temp::new(&self.store.history());
+        let (repo, base) = Base::take(&cwd, &index.0).await?;
+        if req.verify.is_some() {
             base.ensure_head(&repo).await?;
         }
+        let mut group = self.new_group(GroupKind::Batch, &req, parts)?;
         group.root = Some(repo.display().to_string());
         if !base.skipped.is_empty() {
             group.notes.push(format!(
@@ -819,30 +874,24 @@ impl Manager {
                 }
             }
         }
-        let driver = self.group_driver(&group.id)?;
-        self.save_group(&group)?;
-        let (me, id) = (self.clone(), group.id.clone());
-        let (stop, stopped) = watch::channel(false);
-        lock(&self.groups).insert(id.clone(), stop);
-        tokio::spawn(async move {
-            let _driver = driver;
-            me.drive_batch(group, req, order, stopped).await;
-        });
-        self.group(&id).await
+        let (driver, stopped) = self.publish(&group)?;
+        let report = self.report(group.clone());
+        tokio::spawn(self.clone().drive_batch(group, driver, req, order, stopped));
+        Ok(report)
     }
 
     async fn drive_batch(
         self: Arc<Self>,
         mut group: Group,
+        _driver: File,
         req: RunRequest,
         order: Vec<usize>,
         mut stopped: watch::Receiver<bool>,
     ) {
         let (done, mut ended) = mpsc::channel::<usize>(MAX_PARTS * 2);
         let mut cancelled = false;
-        loop {
-            cancelled |=
-                *stopped.borrow() || self.store.group_dir(&group.id).join("cancel").exists();
+        'pass: loop {
+            cancelled |= self.told_to_stop(&group.id);
             if cancelled {
                 for part in &mut group.parts {
                     match part.state {
@@ -877,15 +926,21 @@ impl Manager {
                     continue;
                 }
                 self.start_part(&mut group, &req, &order, at, &done).await;
+                // That may have waited long for Git or for the accounts' status.
+                if self.told_to_stop(&group.id) {
+                    continue 'pass;
+                }
             }
-            let _ = self.save_group(&group);
+            let saved = self.save_group(&group).is_ok();
             if !group.parts.iter().any(|p| p.state == PartState::Running) {
                 break;
             }
+            // Each save syncs the disk and holds up this core, so without a change
+            // only one that failed is repeated.
             let at = tokio::select! {
                 at = ended.recv() => at,
-                _ = stopped.changed() => None,
-                _ = tokio::time::sleep(Duration::from_secs(1)) => None,
+                () = self.until_stopped(&group.id, &mut stopped), if !cancelled => None,
+                () = tokio::time::sleep(Duration::from_secs(1)), if !saved => None,
             };
             let Some(at) = at else { continue };
             let part = &mut group.parts[at];
@@ -922,8 +977,7 @@ impl Manager {
         if !cancelled {
             let check = req.verify.as_deref().map(|cmd| (cmd, stopped.clone()));
             group.combined = Some(self.combine(&group, &order, check).await);
-            cancelled =
-                *stopped.borrow() || self.store.group_dir(&group.id).join("cancel").exists();
+            cancelled = self.told_to_stop(&group.id);
             if cancelled {
                 group.combined = None;
             }
@@ -1067,31 +1121,14 @@ impl Manager {
                 }
             }
         }
-        let prompt = part_prompt(&req.task, &group.parts[at], total, &needed, &hints);
-        let part = &mut group.parts[at];
         let mut one = req.clone();
-        one.task = prompt;
-        let member = Member {
-            group: group.id.clone(),
-            salt: format!("{at}.{}", part.runs.len()),
-            from,
-        };
-        match self.start_in(one, Some(member)).await {
-            Ok(started) => {
-                let id = started.run.id;
-                part.runs.push(id.clone());
-                part.state = PartState::Running;
-                part.error = None;
-                let (me, done) = (self.clone(), done.clone());
-                tokio::spawn(async move {
-                    let _ = me.wait(&id).await;
-                    let _ = done.send(at).await;
-                });
-            }
-            Err(e) => {
-                part.state = PartState::Failed;
-                part.error = Some(e);
-            }
+        one.task = part_prompt(&req.task, &group.parts[at], total, &needed, &hints);
+        if let Some(id) = self.start_member(group, at, one, from).await {
+            let (me, done) = (self.clone(), done.clone());
+            tokio::spawn(async move {
+                let _ = me.wait(&id).await;
+                let _ = done.send(at).await;
+            });
         }
     }
 
@@ -1257,7 +1294,7 @@ impl Manager {
         let dir = self.store.group_dir(&group.id);
         let at = dir.join("integration");
         let cwd = Path::new(&group.cwd);
-        let cancelled = || *stop.borrow() || dir.join("cancel").exists();
+        let cancelled = || self.told_to_stop(&group.id);
         if cancelled() {
             return Err(Failure::invalid("cancelled"));
         }
@@ -1312,6 +1349,10 @@ impl Manager {
             group.finished_at = Some(crate::now());
             self.save_group(&group)?;
         }
+        Ok(self.report(group))
+    }
+
+    fn report(&self, group: Group) -> Report {
         let runs: Vec<Option<RunRecord>> = group
             .parts
             .iter()
@@ -1323,11 +1364,11 @@ impl Manager {
                 let refs: Vec<Option<&RunRecord>> = runs.iter().map(Option::as_ref).collect();
                 compare(&group.parts, &refs, group.main_provider.as_deref())
             });
-        Ok(Report {
+        Report {
             group,
             runs: runs.into_iter().flatten().collect(),
             comparison,
-        })
+        }
     }
 
     /// Waits until the group has ended.
@@ -1365,12 +1406,14 @@ impl Manager {
     pub async fn cancel_group(&self, id: &str) -> Result<Report> {
         let group = self.load_group(id)?;
         if group.status == GroupStatus::Running {
-            std::fs::write(self.store.group_dir(id).join("cancel"), "")?;
-            if let Some(stop) = lock(&self.groups).get(id) {
-                stop.send_replace(true);
-            }
+            let marked = std::fs::write(self.store.group_dir(id).join("cancel"), "");
+            let told = lock(&self.groups).get(id).map(|s| s.send_replace(true));
             for run in group.parts.iter().filter_map(|p| p.runs.last()) {
                 let _ = self.cancel(run);
+            }
+            // A driver in this core needs no marker, so a full disk cannot keep it going.
+            if told.is_none() {
+                marked?;
             }
         }
         self.group(id).await
