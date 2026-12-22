@@ -184,7 +184,7 @@ impl Manager {
             run.resume_at = None;
             run.activity = None;
             if run.action == Action::Job {
-                self.conclude(&mut run);
+                self.conclude(&mut run, None);
             } else if run.summary.is_empty() {
                 match self.store.transcript(&run.id, None, store::PAGE) {
                     Ok((text, _)) => run.summary = scrub::tail(&text, 1500).to_string(),

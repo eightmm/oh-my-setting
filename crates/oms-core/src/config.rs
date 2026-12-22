@@ -120,6 +120,8 @@ pub struct Limits {
     pub max_fallbacks: usize,
     pub timeout_secs: u64,
     pub keep_runs: usize,
+    /// Per command, plus up to 1 MiB of rotating tail after this prefix fills.
+    pub job_head_mib: u64,
 }
 
 impl Default for Limits {
@@ -132,6 +134,7 @@ impl Default for Limits {
             max_fallbacks: 2,
             timeout_secs: 1800,
             keep_runs: 200,
+            job_head_mib: 128,
         }
     }
 }

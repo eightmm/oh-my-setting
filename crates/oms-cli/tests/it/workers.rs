@@ -149,6 +149,10 @@ fn every_method_and_notification_keeps_its_contract() {
         ("agent.get", id.clone()),
         ("agent.result", id.clone()),
         ("agent.output", id.clone()),
+        (
+            "agent.search",
+            json!({"id":id["id"],"cwd":cwd,"query":"answer"}),
+        ),
         ("agent.events", id.clone()),
         ("agent.cancel", id.clone()),
         ("agent.verdict", judged),

@@ -868,6 +868,7 @@ max_nested_depth = 1
 max_fallbacks = 2
 timeout_secs = 1800                 # an agent run, a verify command, a goal's check
 keep_runs = 200
+job_head_mib = 128                 # local command log prefix (3–1024), plus up to 1 MiB tail
 
 [goal]
 check_sandbox = true                # a goal's check: no network, an empty home

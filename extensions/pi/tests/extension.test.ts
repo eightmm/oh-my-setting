@@ -334,6 +334,15 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 	assert.notEqual(next.slice(0, 5000), first.slice(0, 5000));
 	const transcript = await r.tool("oms_agents", { action: "result", id: details.run.id, transcript: true });
 	assert.match(body(transcript), /line 3999/);
+	const find = { action: "result", id: details.run.id, query: "of a long report" };
+	const hits = await r.tool("oms_agents", find);
+	assert.match(body(hits), /Transcript excerpts up to \w{8}[^]*of a long report[^]*\[end \w{8}\]\n\[continue searching with offset \d+\]/);
+	const more = hits.details.next_actions[0].args;
+	assert.ok(more.offset > 0);
+	assert.deepEqual(more, { ...find, offset: more.offset });
+	const following = body(await r.tool("oms_agents", more));
+	assert.ok(Number(/^(\d+): /m.exec(following)?.[1]) >= more.offset);
+	await assert.rejects(r.tool("oms_agents", { ...find, verdict: "accepted" }), /without a verdict/);
 	// A verify's id names the run whose result it checks; it follows up nothing.
 	const checked = await r.tool("oms_agents", { action: "verify", task: "FAKE=clean is it so", id: details.run.id });
 	assert.equal(checked.details.run.of, details.run.id);

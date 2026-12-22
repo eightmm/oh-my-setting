@@ -719,6 +719,9 @@ export interface Methods {
 		},
 	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
+	"agent.search": [{ id: string; cwd: string; query: string; offset?: number; limit?: number }, {
+		matches: { offset: number; text: string }[]; gaps: { from: number; to: number }[]; next: number | null;
+	}];
 	/** Its event log after `after`, oldest first, and its `seq` now. */
 	"agent.events": [{ id: string; after?: number; limit?: number }, { events: TaskEvent[]; seq: number }];
 	"agent.patch": [{ id: string }, Patch];

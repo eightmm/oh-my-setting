@@ -439,9 +439,21 @@ not when the core replies with its ID. Moving to a branch that lacks that entry
 before or after the start reply suppresses automatic
 result delivery; the run ID still works for an explicit lookup. A reload of the
 live extension keeps the pending batch; quitting Pi is not a durable message queue.
-Of the output the first 3 MiB and at least the
-last 512 KiB are kept. An offset counts from the beginning of the whole output,
-so it stays right when the middle is dropped.
+Local background commands retain up to 128 MiB of redacted output before
+rotating the tail in two 512 KiB parts. Set `[limits] job_head_mib = 3` for the
+old prefix size (range 3–1024 MiB, clamped). This is per job, not a global
+reservation: account for `[limits] keep_runs` and space to join rotated parts.
+A single unrotated file is renamed in place. Lines over 256 KiB are still
+shortened and progress redraws are collapsed. Worker transcripts and remote
+captures have separate limits. A summary of a large file samples whole lines
+from the first 3 MiB and last 1 MiB and labels the omitted file bytes.
+
+Use `oms_agents` with `action: "result"`, `id` and `query` for a case-sensitive
+literal search of the retained transcript in the current project. It returns
+up to five excerpts and, when needed, a byte offset for the next search. Use
+`transcript: true` without `query` to read from a match. Offsets count bytes
+of the redacted stream before rotation, so a missing middle does not shift
+later results. A missing region is not evidence that a query never occurred.
 
 `output.digest` leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
@@ -1344,6 +1356,7 @@ type `/reload` once they have finished.
 | `projects.overview` | `cwd`, `sessions` (as `oms sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
 | `agent.result` | `id` | `run`, full `text`; `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
+| `agent.search` | `id`, `cwd`, `query`, optional `offset`, `limit` | project-local `matches` with byte offsets, `gaps`, `next` cursor or null |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |

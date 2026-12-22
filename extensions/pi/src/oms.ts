@@ -89,7 +89,7 @@ interface Next {
 /** The text is what the model reads; `details` stay with Pi's session and its clients. */
 const text = (body: string, run?: Run, next: Next[] = []): AgentToolResult<{ id?: string; state?: string; next_actions?: Next[]; run?: Run }> => ({
 	content: [{ type: "text", text: body }],
-	details: run ? { id: run.id, state: run.status, next_actions: next, run } : {},
+	details: run ? { id: run.id, state: run.status, next_actions: next, run } : next.length ? { next_actions: next } : {},
 });
 
 export default function oms(pi: ExtensionAPI): void {
@@ -527,6 +527,7 @@ export default function oms(pi: ExtensionAPI): void {
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			transcript: Type.Optional(Type.Boolean()),
+			query: Type.Optional(Type.String({ description: "result: literal transcript search in this project; offset in bytes" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
 			check_workspace: Type.Optional(Type.Boolean({ description: "result: compare Git with what a job recorded" })),
@@ -537,6 +538,17 @@ export default function oms(pi: ExtensionAPI): void {
 			const { action, task, id, provider, model, effort, profile, requirements, base: since } = params;
 			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
+			if (params.query !== undefined) {
+				if (action !== "result" || !id || params.verdict || params.check_workspace) throw new Error("query needs result and id, without a verdict or workspace check");
+				const { query, offset } = params;
+				const page = await core.call("agent.search", { id, cwd: ctx.cwd, query, ...(offset === undefined ? {} : { offset }) });
+				const lines = [`${id} · transcript byte offsets`];
+				for (const gap of page.gaps) lines.push(`Not retained: bytes ${gap.from}–${gap.to - 1}`);
+				const excerpts = page.matches.map(m => `${m.offset}: ${m.text}`).join("\n");
+				lines.push(excerpts ? format.quote(excerpts, "transcript") : "No match in the scanned bytes.");
+				if (page.next !== null) lines.push(`[continue searching with offset ${page.next}]`);
+				return reply(lines.join("\n"), undefined, page.next === null ? [] : [{ tool: "oms_agents", args: { action, id, query, offset: page.next }, why: "continue searching" }]);
+			}
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
 				if (action === "cancel") return cancel(id);

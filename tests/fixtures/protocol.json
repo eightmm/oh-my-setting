@@ -10,6 +10,7 @@
     "agent.get": ["run"],
     "agent.result": ["run", "text"],
     "agent.output": ["next", "text"],
+    "agent.search": ["gaps", "matches", "next"],
     "agent.events": ["events", "seq"],
     "agent.patch": ["cut", "files", "text"],
     "agent.steer": ["delivery", "duplicate", "run", "why"],

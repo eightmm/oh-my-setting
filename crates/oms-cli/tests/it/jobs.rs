@@ -1184,8 +1184,42 @@ fn what_cannot_be_a_job_is_refused() {
 }
 
 #[test]
+fn the_middle_of_a_ten_mib_job_survives_by_default() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let run = finish(
+        &mut c,
+        &rig,
+        "awk 'BEGIN { for(i=0;i<10240;i++) {if(i==5120) print \"CUDA kernel.cu:73\"; printf \"%01023d\\n\", i} }'; exit 17",
+        json!({}),
+    );
+    assert_eq!(run["exit_code"], 17);
+    let query = json!({"cwd":rig.repo,"id":run["id"],"query":"CUDA kernel.cu:73"});
+    let found = c.call("agent.search", query.clone()).unwrap();
+    assert_eq!(found["matches"][0]["offset"], 5 * 1024 * 1024);
+    assert!(found["next"].is_null());
+    assert_eq!(found["gaps"], json!([]));
+    for other in [json!(rig.repo.parent().unwrap()), json!("."), Value::Null] {
+        let mut outside = query.clone();
+        outside["cwd"] = other;
+        let error = c.call("agent.search", outside).unwrap_err();
+        assert!(!error.to_string().contains("CUDA"));
+    }
+    let page = c
+        .call("agent.output", json!({"id":run["id"],"offset":5*1024*1024}))
+        .unwrap();
+    assert!(
+        page["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("CUDA kernel.cu:73\n")
+    );
+}
+
+#[test]
 fn the_end_of_a_long_log_survives_and_any_part_can_be_read() {
     let rig = Rig::new();
+    rig.config("[limits]\njob_head_mib = 3\n");
     let mut c = rig.serve();
     let command =
         "seq -f 'line %.0f of a long log' 1 300000; echo 'boom: error in the last part'; exit 1";

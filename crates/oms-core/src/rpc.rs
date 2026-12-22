@@ -28,6 +28,7 @@ pub const METHODS: &[&str] = &[
     "agent.get",
     "agent.result",
     "agent.output",
+    "agent.search",
     "agent.events",
     "agent.patch",
     "agent.steer",
@@ -216,6 +217,16 @@ struct ResultRequest {
 struct Output {
     id: String,
     offset: Option<u64>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    id: String,
+    cwd: String,
+    query: String,
+    offset: Option<u64>,
+    limit: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -658,6 +669,27 @@ impl Server {
                 let limit = if p.offset.is_some() { PART } else { PAGE };
                 let (text, next) = manager.store.transcript(&p.id, p.offset, limit)?;
                 json!({"text": text, "next": next})
+            }
+            "agent.search" => {
+                let p: Search = parse(params)?;
+                let run = manager.get(&p.id)?;
+                let store = manager.store.clone();
+                blocking(move || {
+                    let cwd = Path::new(&p.cwd);
+                    let origin = Path::new(&run.cwd);
+                    // A remote display name alone is not a project identity.
+                    if !cwd.is_absolute()
+                        || !cwd.is_dir()
+                        || !origin.is_absolute()
+                        || projects::place(cwd).0 != projects::place(origin).0
+                    {
+                        return Err(Failure::invalid(
+                            "search requires a local run in this project",
+                        ));
+                    }
+                    store.search_log(&p.id, &p.query, p.offset.unwrap_or(0), p.limit.unwrap_or(5))
+                })
+                .await?
             }
             "agent.events" => {
                 let p: Events = parse(params)?;
