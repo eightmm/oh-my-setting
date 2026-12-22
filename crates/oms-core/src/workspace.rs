@@ -509,9 +509,8 @@ fn private(name: &str) -> bool {
     is_private(&unquote(name).to_string_lossy())
 }
 
-/// Names that hold secrets more often than code. Only new files are judged by
-/// them: one that is in Git already is everywhere the project is.
-fn is_private(name: &str) -> bool {
+/// Names that hold secrets more often than code or logs.
+pub(crate) fn is_private(name: &str) -> bool {
     let lower = name.to_lowercase();
     let mut dirs = lower.split('/').rev().skip(1);
     if dirs.any(|dir| dir == ".ssh" || dir == ".gnupg") {

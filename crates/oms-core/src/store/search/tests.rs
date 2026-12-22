@@ -7,7 +7,7 @@ use std::{
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn temp_dir(name: &str) -> PathBuf {
+pub(super) fn temp_dir(name: &str) -> PathBuf {
     let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
         "oms-search-test-{}-{}-{seq}",
@@ -153,7 +153,7 @@ fn matches_across_read_chunk_and_scan_cap_boundaries_without_duplication() {
         calls += 1;
         assert!(calls < 20, "cursor did not advance");
         let p = make_part(&dir, "p0", 0, 0, None, &data);
-        let res = search_with_bounds(vec![p], "NEEDLE", off, 20, 512, 256).unwrap();
+        let res = search_with_bounds(vec![p], "NEEDLE", off, 20, 512, 256, false).unwrap();
         for m in res.matches {
             found_offsets.push(m.offset);
             assert!(m.text.contains("NEEDLE"));
@@ -178,14 +178,14 @@ fn scan_cap_at_segment_end_resumes_across_gap() {
 
     let p0 = make_part(&dir, "p0", 0, 0, None, &d0);
     let p1 = make_part(&dir, "p1", 1000, 0, None, d1);
-    let r1 = search_with_bounds(vec![p0, p1], "NEEDLE", 0, 10, 512, 256).unwrap();
+    let r1 = search_with_bounds(vec![p0, p1], "NEEDLE", 0, 10, 512, 256, false).unwrap();
     assert!(r1.matches.is_empty());
     assert!(r1.gaps.is_empty());
     assert_eq!(r1.next, Some(512));
 
     let p0 = make_part(&dir, "p0", 0, 0, None, &d0);
     let p1 = make_part(&dir, "p1", 1000, 0, None, d1);
-    let r2 = search_with_bounds(vec![p0, p1], "NEEDLE", 512, 10, 512, 256).unwrap();
+    let r2 = search_with_bounds(vec![p0, p1], "NEEDLE", 512, 10, 512, 256, false).unwrap();
     assert_eq!(r2.matches.len(), 1);
     assert_eq!(r2.matches[0].offset, 1003);
     assert_eq!(r2.gaps.len(), 1);
@@ -236,7 +236,8 @@ fn check_pages(
     let (mut found, mut gaps, mut cursor) = (Vec::new(), Vec::new(), Some(start as u64));
     while let Some(at) = cursor {
         let parts = parts.iter().map(again).collect();
-        let page = search_with_bounds(parts, query, at, limit, cap as u64, chunk).expect(&case);
+        let page =
+            search_with_bounds(parts, query, at, limit, cap as u64, chunk, false).expect(&case);
         cursor = page.next;
         let ahead = cursor.is_none_or(|next| at < next && next < log.len() as u64);
         assert!(ahead, "{case}: cursor {at} to {cursor:?}");
@@ -401,6 +402,89 @@ fn handles_invalid_utf8_in_haystack_gracefully() {
     assert_eq!(matches[0]["offset"].as_u64().unwrap(), at);
     assert!(matches[0]["text"].as_str().unwrap().contains("needle"));
 
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_raw_excerpt_is_redacted_before_it_is_cut() {
+    let dir = temp_dir("raw");
+    let mark = scrub::MARK;
+    let dots = ".".repeat(110);
+    let token = format!("sk-ant-{}", "a1".repeat(100));
+    let value = "ab12".repeat(9);
+    let edge = |what: &str| format!("-----{what} RSA {} KEY-----", "PRIVATE");
+    let open = format!("{}\n{}", edge("BEGIN"), "MIIabc+/=\n".repeat(30));
+    let key = format!("{open}{}\n", edge("END"));
+    let password = "password=hunter2 x".to_string();
+    let hidden = format!("password={mark} x");
+    for (log, query, want) in [
+        // What a token is known by lies too far away to be shown.
+        (
+            format!("{token} needle"),
+            "needle",
+            format!("{mark} needle"),
+        ),
+        // Of these only a harmless looking start is near enough.
+        (
+            format!("needle {dots} {token}"),
+            "needle",
+            format!("needle {dots} {mark}"),
+        ),
+        (
+            format!("needle {dots} token={value}"),
+            "needle",
+            format!("needle {dots} token={mark}"),
+        ),
+        // Lines of a key, also of one that has not ended yet, and the line after it.
+        (key.clone(), "MIIabc", mark.into()),
+        (open, "MIIabc", mark.into()),
+        (format!("{key}needle\n"), "needle", "needle".into()),
+        // A match in a secret shows where one is, and not what it is.
+        (password.clone(), "hunter2", hidden.clone()),
+        (password.clone(), "ter2 x", hidden.clone()),
+        (password, "password", hidden),
+        // Colour hides no secret, and a sequence cut short hides no later line.
+        (
+            "password=\u{1b}[31mhunter2\u{1b}[0m needle".into(),
+            "needle",
+            format!("password={mark} needle"),
+        ),
+        (
+            "\u{1b}]0;title\nneedle here\n".into(),
+            "needle",
+            "needle here".into(),
+        ),
+        (
+            "one\r\na needle\r\ntwo\r\n".into(),
+            "needle",
+            "a needle".into(),
+        ),
+    ] {
+        let part = make_part(&dir, "p", 0, 0, None, log.as_bytes());
+        let page = search_with_bounds(vec![part], query, 0, 1, SCAN_CAP, CHUNK_SIZE, true);
+        let found = &page.unwrap().matches[0];
+        assert_eq!(found.offset, log.find(query).unwrap() as u64, "{log:?}");
+        assert_eq!(found.text, want, "{log:?}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[test]
+fn a_raw_log_without_secrets_reads_as_a_redacted_one() {
+    let dir = temp_dir("raw_same");
+    // Cut on both sides of a match, also within characters of two to four bytes.
+    for shift in 0..12 {
+        let line = format!("{}{}", "x".repeat(shift), "é가🔴 ".repeat(40));
+        let log = format!("needle{line}needle{line}\nneedle\n{line}needle");
+        let page = |raw| {
+            let part = make_part(&dir, "p", 0, 0, None, log.as_bytes());
+            let page =
+                search_with_bounds(vec![part], "needle", 0, 20, SCAN_CAP, CHUNK_SIZE, raw).unwrap();
+            serde_json::json!(page)
+        };
+        assert_eq!(page(true)["matches"].as_array().unwrap().len(), 4);
+        assert_eq!(page(true), page(false));
+    }
     let _ = fs::remove_dir_all(dir);
 }
 

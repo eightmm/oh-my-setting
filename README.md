@@ -194,6 +194,7 @@ oms run --dry-run --candidates --preference local-only x  # inspect loopback cho
 oms cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms agents                                       # recent runs and their IDs
 oms result ID --patch                            # inspect a worker's patch
+oms search 'loss=NaN' logs/train.log             # search a local project log, not a run transcript
 oms schedule                                     # list work scheduled in Pi
 oms status --usage --days 30 --by login           # group by provider, login, model or action
 oms ci                                           # waits for GitHub's checks of this commit

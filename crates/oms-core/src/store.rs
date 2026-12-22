@@ -746,6 +746,7 @@ impl Store {
 }
 
 mod search;
+pub use search::project::search_project_log;
 
 /// A piece of a log: where it begins in the whole output and in its file.
 struct Part {

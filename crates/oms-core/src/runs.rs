@@ -218,8 +218,7 @@ impl Manager {
             cfg.never_paying();
         }
         let store = Store::open(&paths.state)?;
-        let names = cfg.accounts.values().filter_map(|a| a.key_env.as_ref());
-        scrub::hide(names.filter_map(|name| std::env::var(name).ok()));
+        cfg.hide_account_keys();
         // A legacy worker cannot reset the nesting limit with a lower alias.
         let depth = [DEPTH_ENV, OLD_DEPTH_ENV]
             .into_iter()

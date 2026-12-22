@@ -569,6 +569,11 @@ impl Config {
         }
     }
 
+    pub(crate) fn hide_account_keys(&self) {
+        let names = self.accounts.values().filter_map(|a| a.key_env.as_ref());
+        crate::scrub::hide(names.filter_map(|name| std::env::var(name).ok()));
+    }
+
     fn checked(mut self, state: &Path) -> std::result::Result<Self, String> {
         if self.billing.strict_no_overage && self.billing.allow_credit_overage {
             return Err("strict_no_overage and allow_credit_overage exclude each other".into());

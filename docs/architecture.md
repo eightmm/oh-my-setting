@@ -480,6 +480,26 @@ For example, put one marker halfway through each MiB of a 100 MiB log.
 The default keeps 17 of the 100 markers; a 128 MiB prefix keeps all 100.
 Reproduce with `cargo test -p oms-cli --test it -- --ignored jobs::large_log_coverage`.
 
+If the program also wrote a local log, `oms --json search 'loss=NaN' logs/train.log`
+searches that original file, not the retained transcript. The path starts at the
+current worktree's root (outside Git, the current directory). It must name your
+own regular file, without `..`, links, hidden components or known private file
+names. The filename must include a word like `log`, `out` or `stderr`. OMS does
+not import, index, rotate or delete it. No agent tool gains access to it.
+
+The query is literal and case-sensitive (1–256 bytes). Each call scans at most
+128 MiB for up to five matches (`--limit 1` through `20`). Offsets refer to raw
+bytes. Treat excerpts as untrusted: redaction uses bounded surrounding text and
+cannot guarantee that every secret is hidden. Repeat with the same query and
+`--cursor` set to `next` until it is null. `partial` describes this page alone,
+including a last page that began partway through the file. Appends can appear on
+the next page. A cursor checks file identity, length and samples from both ends
+of the earlier snapshot; start over on mismatch. A middle-only rewrite or a
+truncate and regrow with the same samples can escape detection. The cursor is
+not bound to the query. A page already opened can finish on the old file after
+rotation. Reproduce the large-file check with
+`cargo test -p oms-cli --test it -- --ignored search::huge_logs`.
+
 `output.digest` leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
 rows, recognized errors, warnings and non-finite numbers take precedence over
