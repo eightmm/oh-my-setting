@@ -677,11 +677,15 @@ impl Server {
                 blocking(move || {
                     let cwd = Path::new(&p.cwd);
                     let origin = Path::new(&run.cwd);
-                    // A remote display name alone is not a project identity.
+                    // Run admission stored a canonical cwd. Resolve the caller's
+                    // symlinks before interpreting `..` or looking for a Git root.
+                    // Never retarget an old run through a replacement symlink.
                     if !cwd.is_absolute()
-                        || !cwd.is_dir()
                         || !origin.is_absolute()
-                        || projects::place(cwd).0 != projects::place(origin).0
+                        || !origin.canonicalize().is_ok_and(|path| path == origin)
+                        || !cwd.canonicalize().is_ok_and(|path| {
+                            path.is_dir() && projects::place(&path).0 == projects::place(origin).0
+                        })
                     {
                         return Err(Failure::invalid(
                             "search requires a local run in this project",

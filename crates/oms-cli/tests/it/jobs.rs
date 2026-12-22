@@ -1199,7 +1199,21 @@ fn the_middle_of_a_ten_mib_job_survives_by_default() {
     assert_eq!(found["matches"][0]["offset"], 5 * 1024 * 1024);
     assert!(found["next"].is_null());
     assert_eq!(found["gaps"], json!([]));
-    for other in [json!(rig.repo.parent().unwrap()), json!("."), Value::Null] {
+    let alias = rig.home.join("project-alias");
+    std::os::unix::fs::symlink(&rig.repo, &alias).unwrap();
+    let mut linked = query.clone();
+    linked["cwd"] = json!(alias);
+    assert_eq!(c.call("agent.search", linked).unwrap(), found);
+    let outside_dir = rig.home.join("outside/child");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let link = rig.repo.join("linked-dir");
+    std::os::unix::fs::symlink(&outside_dir, &link).unwrap();
+    for other in [
+        json!(rig.repo.parent().unwrap()),
+        json!(link.join("..")),
+        json!("."),
+        Value::Null,
+    ] {
         let mut outside = query.clone();
         outside["cwd"] = other;
         let error = c.call("agent.search", outside).unwrap_err();
