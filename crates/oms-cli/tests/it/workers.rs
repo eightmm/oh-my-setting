@@ -1,5 +1,5 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
-use crate::rig::{Client, Rig, WORKER, alive, boundary, eventually};
+use crate::rig::{Client, ReadOnly, Rig, WORKER, alive, boundary, eventually};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -1885,6 +1885,64 @@ fn a_run_takes_only_so_many_instructions_each_once_and_from_its_session() {
         (&late["delivery"], &late["duplicate"]),
         (&json!("acknowledged"), &json!(true))
     );
+}
+
+#[test]
+fn an_instruction_a_worker_got_but_no_file_kept_is_told_as_both_and_sent_once() {
+    // Nothing is read-only to root.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=gate", json!({"provider": "claude", "session": "s1"}));
+    c.until(|n| n["params"]["id"] == *id && n["params"]["status"] == "running");
+    let dir = rig.home.join(".local/state/oms/runs").join(&id);
+    let held = ReadOnly::new(&[&dir, &dir.join("events.jsonl")]);
+    let steer = |c: &mut Client, key: Option<&str>, session: &str, text: &str| {
+        let told = json!({"id": id, "text": text, "key": key, "session": session});
+        c.call("agent.steer", told)
+    };
+    // The key that OMS makes for a second call without one, which so repeats the first.
+    let key = format!("{id}-1");
+    let key = Some(key.as_str());
+    for key in [key, key, None] {
+        let error = steer(&mut c, key, "s1", "more").unwrap_err();
+        let why = error["message"].as_str().unwrap();
+        assert!(
+            why.contains("was sent to its worker")
+                && why.contains("Permission denied")
+                && why.contains("as first asked, without it"),
+            "{why}"
+        );
+    }
+    // Whose run it is and what its keys stand for come first, as before.
+    for (session, text, part) in [
+        ("s2", "more", "another session"),
+        ("s1", "less", "another instruction with the key"),
+    ] {
+        let reply = steer(&mut c, key, session, text).unwrap();
+        assert_eq!(reply["delivery"], "rejected", "{reply}");
+        assert!(reply["why"].as_str().unwrap().contains(part), "{reply}");
+    }
+    drop(held);
+    let reply = steer(&mut c, key, "s1", "more").unwrap();
+    assert_eq!(
+        (&reply["delivery"], &reply["duplicate"], &reply["why"]),
+        (&json!("sent"), &json!(true), &Value::Null)
+    );
+    let kept = fs::read_to_string(dir.join("run.json")).unwrap();
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept["instructions"][0]["delivery"], "sent", "{kept}");
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!(run["status"], "succeeded", "{run}");
+    let told = run["instructions"].as_array().unwrap();
+    assert_eq!(
+        (told.len(), &told[0]["delivery"]),
+        (1, &json!("acknowledged"))
+    );
+    assert_eq!(rig.read("late.claude").lines().count(), 1);
 }
 
 /// Tries until the worker has read the earlier ones; a burst can outrun its pipe.

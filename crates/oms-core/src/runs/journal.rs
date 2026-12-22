@@ -3,7 +3,10 @@
 use super::{Manager, Notice, lock};
 use crate::scrub;
 use crate::store::Store;
-use crate::types::{Delivery, Happened, Result, RunRecord, RunStatus, TaskEvent};
+use crate::types::{
+    Delivery, Failure, FailureKind, Happened, Result, RunRecord, RunStatus, TaskEvent,
+};
+use std::fs::File;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -250,6 +253,41 @@ impl Manager {
             live.writer.clone()
         };
         self.flush(id, &writer).1
+    }
+
+    /// Makes sure that the record or the log of `run` holds an instruction, or says what
+    /// keeps it out of both: the core that takes over looks nowhere else. They are read,
+    /// as no write tells: the one that failed can be another change's that took this one
+    /// along, and a full log leaves an instruction out without an error.
+    pub(super) fn noted(&self, run: &RunRecord, key: &str) -> Result<()> {
+        let id = &run.id;
+        let saved = |run: RunRecord| run.instructions.iter().any(|told| told.key == key);
+        let entry = |event: &TaskEvent| match &event.what {
+            Happened::Instruction { key: of, .. } => of == key,
+            _ => false,
+        };
+        let logged = |all: Vec<TaskEvent>| {
+            // The record is synced as it is saved, an instruction in the log is not.
+            let log = self.store.dir(id).join("events.jsonl");
+            all.iter().any(entry) && File::open(log).is_ok_and(|log| log.sync_data().is_ok())
+        };
+        let held = || {
+            self.store.load(id).is_ok_and(saved)
+                || self.store.events(id, 0, usize::MAX).is_ok_and(logged)
+        };
+        if held() {
+            return Ok(());
+        }
+        // Once more, with what is still in line. An ended run is saved by `settle` alone.
+        let tried = match run.status.is_live() {
+            true => self.save_live(id),
+            false => Ok(()),
+        };
+        if held() {
+            return Ok(());
+        }
+        let unsaved = Failure::new(FailureKind::Unknown, "its record is not saved");
+        tried.and(Err(unsaved))
     }
 
     /// A run's event log after `after`, and its `seq` now.

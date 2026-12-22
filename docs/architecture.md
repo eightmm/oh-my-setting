@@ -137,10 +137,10 @@ wait only the plans that refused are read again. The request of a waiting run is
 in its directory, with its waits so far: a core that ends meanwhile leaves the run
 `interrupted`, and the next one starts it anew as a run of its own (its route says
 which), without the consent to pay, if the reset is still within 24 h; the 3 waits
-count across these restarts. One that was given an instruction (`agent.steer`), however
-far that got, is not started anew: the kept request lacks it, the record keeps only its
-first 200 bytes, and the rest may be what limits the run. It stays `interrupted`, and
-its error asks for a new run with the task and all of its instructions.
+count across these restarts. One whose record or log holds an instruction
+(`agent.steer`), however far that got, is not started anew: the kept request lacks it, the
+record keeps only its first 200 bytes, and the rest may be what limits the run. It stays
+`interrupted`, and its error asks for a new run with the task and all of its instructions.
 
 A write run may carry `verify` (`agent.run`, `oms run --verify`, `oms_agents`), a
 command to check its copy with once the worker has succeeded and its patch is taken. It
@@ -243,6 +243,11 @@ bytes) is delivered once: asked again, also after the run ended, it answers with
 the first delivery and `duplicate`, and with another text under it, `rejected`.
 An instruction still `queued` when its run ended (cancelled, or unable to launch)
 was written to no worker, and asking again answers `rejected`.
+One that neither the run's record nor its log could keep is an error, not a delivery,
+also when asked again with its `key`. The run still has it and it is delivered once, so
+the error says how far it got, and that the next core, which finds it nowhere, may start
+a run that waited for a reset anew without it. Once the run's directory is writable, the
+same `key` puts it on disk and answers as above.
 A run that has a `session` takes instructions only from that session.
 
 When a write run starts and ends, its route names files that another write run of

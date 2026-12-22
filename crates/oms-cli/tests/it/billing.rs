@@ -1,5 +1,5 @@
 //! What may run at all: login, billing source, quota and fallback.
-use crate::rig::Rig;
+use crate::rig::{Client, ReadOnly, Rig};
 use serde_json::{Value, json};
 use std::fs;
 
@@ -668,6 +668,127 @@ fn a_waiting_run_that_was_given_instructions_is_not_started_again_without_them()
     let waits = (&json!(next), &json!("look later"), &json!("waiting"));
     assert_eq!(live, [waits], "{all:?}");
     assert_eq!(rig.model_calls().len(), 1, "{:?}", rig.model_calls());
+}
+
+#[test]
+fn a_waiting_run_never_calls_an_instruction_queued_that_no_file_could_keep() {
+    // Nothing is read-only to root.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let hour = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    let runs = rig.home.join(".local/state/oms/runs");
+    let mut waits = |task: &str| {
+        let id = c.run(task, json!({"provider": "codex"}));
+        c.until(|n| n["params"]["id"] == *id && n["params"]["resume_at"] == hour);
+        let dir = runs.join(&id);
+        (id, dir.join("events.jsonl"), dir)
+    };
+    let (lost, lost_log, lost_dir) = waits("change what you like");
+    let (full, full_log, full_dir) = waits("change the rest");
+    let (mended, mended_log, mended_dir) = waits("change more");
+    let (logged, _, logged_dir) = waits("change less");
+    let (saved, saved_log, _) = waits("change nothing");
+    let steer = |c: &mut Client, id: &str| {
+        let told = json!({"id": id, "key": "k", "text": "only a.txt"});
+        c.call("agent.steer", told)
+    };
+    // It says why, what the next core would do, and that this one has it all the same.
+    let unkept = |c: &mut Client, id: &str| {
+        let error = steer(c, id).unwrap_err();
+        let why = error["message"].as_str().unwrap();
+        for part in [
+            id,
+            "Permission denied",
+            "will be in its prompt when it starts",
+            "waited for its plan to reset anew as first asked, without it",
+            "with the key k",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+        let told = run["instructions"].as_array().unwrap();
+        assert_eq!((told.len(), &told[0]["delivery"]), (1, &json!("queued")));
+        assert_eq!(run["status"], "waiting", "{run}");
+    };
+    let queued = |c: &mut Client, id: &str, duplicate: bool| {
+        let reply = steer(c, id).unwrap();
+        assert_eq!(
+            (&reply["delivery"], &reply["duplicate"], &reply["why"]),
+            (&json!("queued"), &json!(duplicate), &Value::Null)
+        );
+    };
+    let request = fs::read(lost_dir.join("request.json")).unwrap();
+    let held = ReadOnly::new(&[&lost_dir, &lost_log]);
+    // Asked again it is as little on disk, and still the one instruction.
+    unkept(&mut c, &lost);
+    unkept(&mut c, &lost);
+    // A full log leaves an instruction out without an error.
+    let line = json!({"seq": 9, "at": 0, "kind": "activity", "text": "x".repeat(256 * 1024)});
+    let mut text = fs::read_to_string(&full_log).unwrap();
+    text.push_str(&format!("{line}\n"));
+    fs::write(&full_log, text).unwrap();
+    fs::write(full_dir.join("events.truncated"), "").unwrap();
+    let held_full = ReadOnly::new(&[&full_dir]);
+    unkept(&mut c, &full);
+    // Once its files can be written again, asking again puts it there.
+    let held_mended = ReadOnly::new(&[&mended_dir, &mended_log]);
+    unkept(&mut c, &mended);
+    drop(held_mended);
+    queued(&mut c, &mended, true);
+    // One of the two files is enough: the next core looks in both.
+    let held_logged = ReadOnly::new(&[&logged_dir]);
+    queued(&mut c, &logged, false);
+    let held_saved = ReadOnly::new(&[&saved_log]);
+    queued(&mut c, &saved, false);
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    drop((held, held_full, held_logged, held_saved));
+    let told = |id: &str, name: &str| {
+        let text = fs::read_to_string(runs.join(id).join(name)).unwrap();
+        text.matches("\"key\"").count()
+    };
+    let files = ["run.json", "events.jsonl"];
+    for (id, kept) in [(&lost, [0, 0]), (&full, [0, 0]), (&mended, [1, 1])] {
+        assert_eq!(files.map(|name| told(id, name)), kept, "{id}");
+    }
+    assert_eq!(files.map(|name| told(&logged, name)), [0, 1]);
+    assert_eq!(files.map(|name| told(&saved, name)), [1, 0]);
+    // The request that is started again is the one the user made.
+    assert_eq!(fs::read(lost_dir.join("request.json")).unwrap(), request);
+
+    let mut c = rig.serve();
+    let mut route = |id: &str| {
+        let mut run = Value::Null;
+        crate::rig::eventually("it is settled", || {
+            run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+            run["status"] != "orphaned"
+        });
+        assert_eq!(run["status"], "interrupted", "{run}");
+        (run["route"].to_string(), run["error"].to_string())
+    };
+    for id in [&mended, &logged, &saved] {
+        let (route, error) = route(id);
+        assert!(!route.contains("waits on"), "{route}");
+        assert!(error.contains("not started again without them"), "{error}");
+    }
+    // What the caller was told can happen does.
+    for id in [&lost, &full] {
+        let (route, error) = route(id);
+        assert!(route.contains("it waits on for the reset as r"), "{route}");
+        assert!(!error.contains("further instructions"), "{error}");
+    }
+    assert_eq!(rig.model_calls(), [""; 0]);
 }
 
 #[test]

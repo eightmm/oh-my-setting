@@ -323,7 +323,8 @@ impl Manager {
     /// prompt of a run that has not started, sent to a worker that reads during
     /// its turn, or refused with what to do instead. The same `key` is delivered
     /// once, also when asked again after the run ended; a run that has a session
-    /// takes instructions only from it.
+    /// takes instructions only from it. One that the run has but no file could keep
+    /// is an error each time it is asked: see `on_record`.
     pub async fn steer(
         &self,
         id: &str,
@@ -383,8 +384,10 @@ impl Manager {
         {
             return refuse(run, Delivery::Rejected, "belongs to another session");
         }
-        if let Some(reply) = key.and_then(|k| earlier(run.clone(), k)) {
-            return reply;
+        if let Some(key) = key
+            && let Some(reply) = earlier(run.clone(), key)
+        {
+            return self.on_record(key, reply?);
         }
         if run.action == Action::Remote {
             return refuse(run, Delivery::Unsupported, "runs on another computer");
@@ -406,7 +409,8 @@ impl Manager {
             };
             let key = key.map_or_else(|| format!("{id}-{}", live.added.len()), Into::into);
             if let Some(reply) = earlier(live.run.clone(), &key) {
-                return reply;
+                drop(all);
+                return self.on_record(&key, reply?);
             }
             if live.added.len() >= MAX_ADDED {
                 let why = format!("has had {MAX_ADDED} instructions already");
@@ -453,6 +457,7 @@ impl Manager {
                 .queue(happened(Some(&before), &live.run, false), &live.run, false);
             (delivery, key, live.writer.clone())
         };
+        // Whether that worked is looked at last, in what is on disk by then.
         let _ = self.flush(id, &writer);
         if let Ok(mut log) = self.store.open_transcript(id) {
             log.line(&format!("» {text}"));
@@ -472,12 +477,41 @@ impl Manager {
             }
         }
         let (delivery, run) = state().unwrap_or((delivery, self.get(id)?));
-        Ok(Steered {
+        let steered = Steered {
             run,
             delivery,
             why: None,
             duplicate: false,
-        })
+        };
+        self.on_record(&key, steered)
+    }
+
+    /// Passes on how far an instruction got if it is on disk. This core delivers one that
+    /// is not all the same, but the next one would start a run that waits for a reset
+    /// again without it: so that is an error, which says both.
+    fn on_record(&self, key: &str, steered: Steered) -> Result<Steered> {
+        if steered.why.is_some() {
+            return Ok(steered);
+        }
+        let Err(mut e) = self.noted(&steered.run, key) else {
+            return Ok(steered);
+        };
+        let id = &steered.run.id;
+        let got = match steered.delivery {
+            Delivery::Queued => "will be in its prompt when it starts",
+            Delivery::InPrompt => "was in the prompt its worker started with",
+            _ => "was sent to its worker",
+        };
+        e.message = format!(
+            "run {id} has this instruction, which {got}, but no file could keep it: {}. Only this \
+             OMS process knows of it: if that ends, the next one may start a run that waited for \
+             its plan to reset anew as first asked, without it. Make {} writable before OMS \
+             restarts; then repeat this with the key {key} while the run is live, which records \
+             it and does not give it twice, or cancel the run",
+            e.message,
+            self.store.dir(id).display()
+        );
+        Err(e)
     }
 
     /// Stops one run. Cancelling a finished run changes nothing. A remote job is
