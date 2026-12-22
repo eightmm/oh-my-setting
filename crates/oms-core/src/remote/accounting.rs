@@ -168,8 +168,12 @@ pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading
         let all = records(link.store).into_iter();
         all.filter(|r| r.live() && r.machine == link.name)
     };
+    let mut queried = std::collections::HashSet::new();
     let read = async |_| {
         let (jobs, runs): (Vec<_>, Vec<_>) = live().partition(|r| r.slurm.is_some());
+        if now {
+            queried.extend(jobs.iter().chain(&runs).map(|r| r.id.clone()));
+        }
         let runs: Vec<_> = runs
             .iter()
             .map(|r| format!("{}/runs/{}", r.place, r.id))
@@ -220,10 +224,12 @@ pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading
     let name = cache::name("machine", &[link.name]);
     let reading = cache::shared(link.store, &name, now, |_, old| old < age, read).await?;
     if let Some(found) = reading.value.as_ref().filter(|_| reading.error.is_none()) {
-        // Only records older than the reading learn from it. One that was asked for just
-        // now began after the record was written, also within the same second.
-        let until = reading.observed_at + i64::from(now);
-        for mut record in live().filter(|r| r.seen_at < until) {
+        // A record can reopen while the answer is in flight. Within the same
+        // second, only the caller that actually queried it knows it was live.
+        let asked = reading.tried_at / 1000;
+        for mut record in
+            live().filter(|r| r.seen_at < asked || (r.seen_at == asked && queried.contains(&r.id)))
+        {
             if learn(&mut record, found) {
                 record.seen_at = reading.observed_at;
                 save(link.store, &record)?;
@@ -237,6 +243,7 @@ pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading
 fn learn(record: &mut Record, found: &Found) -> bool {
     // Its number alone may be another job's by now.
     let owned: Vec<_> = found.jobs.iter().filter(|j| record.owns(j)).collect();
+    let listed = found.jobs.iter().take(found.queued).any(|j| record.owns(j));
     let Some(slurm) = &mut record.slurm else {
         let mine = found.runs.iter().find(|(id, _)| *id == record.id);
         if let Some((_, code)) = mine {
@@ -266,6 +273,18 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         slurm.covers(before.iter(), count(&before));
     }
     let covered = slurm.covers(rows.iter().copied(), seen);
+    // A requeue submits a job anew. A slow reading, or an accounting that lags behind,
+    // may still name the run before it, whose end is not the end of the job.
+    let newer = |row: &Job| {
+        before.iter().find(|b| {
+            b.task == row.task
+                && row
+                    .submitted_at
+                    .zip(b.submitted_at)
+                    .is_some_and(|(at, last)| at < last)
+        })
+    };
+    let earlier = rows.iter().any(|row| newer(row).is_some());
     slurm.state = match &states.iter().collect::<Vec<_>>()[..] {
         [] => "no longer known to Slurm".into(),
         [((_, state), 1)] => state.to_string(),
@@ -280,7 +299,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         let mut worst = worst.min().unwrap_or(Phase::Unknown);
         // Failure of one task does not tell us that all its siblings ended.
         if !rows.is_empty()
-            && (!covered || states.keys().any(|(phase, _)| *phase == Phase::Unknown))
+            && (!covered || earlier || states.keys().any(|(phase, _)| *phase == Phase::Unknown))
         {
             slurm.state.push_str("; incomplete accounting");
             worst = Phase::Unknown;
@@ -291,12 +310,14 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         {
             worst = Phase::Failed;
         }
-        // The accounting may lag behind, and Slurm may start a job again.
+        // The accounting may lag behind, and Slurm may start a job again. While the queue
+        // still lists some of an array, nobody has asked the accounting for the rest.
         let sure = !matches!(worst, Phase::Unknown | Phase::Broken);
+        let unasked = listed && seen < slurm.task_ids.len() as u64;
         slurm.unsure = if sure {
             0
         } else {
-            slurm.unsure.saturating_add(1)
+            slurm.unsure.saturating_add(u32::from(!unasked))
         };
         if sure || slurm.unsure >= SURE {
             let code = rows
@@ -315,7 +336,10 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     }
     // Only the queue names the file of the output, and it forgets a job in minutes.
     let named = |row: &Job| before.iter().find(|b| b.task == row.task)?.output.clone();
-    let rows = rows.into_iter().take(MOST_ROWS);
+    let rows = rows
+        .into_iter()
+        .take(MOST_ROWS)
+        .map(|row| newer(row).unwrap_or(row));
     slurm.rows = rows
         .map(|row| Job {
             output: row.output.clone().or_else(|| named(row)),
@@ -324,7 +348,8 @@ fn learn(record: &mut Record, found: &Found) -> bool {
             ..row.clone()
         })
         .collect();
-    // What Slurm last said of it tells its job from another of the same number later.
+    // What Slurm last said of it tells its job from another of the same number later,
+    // and its last run from an earlier one.
     if slurm.rows.is_empty() {
         slurm.rows = before;
     }
@@ -603,6 +628,14 @@ mod tests {
         let mut oversized = array();
         observe(&mut oversized, vec![completed("0-4294967295")]);
         assert!(oversized.live());
+        // A queue that lists it for good does not keep open what nobody can count.
+        let listed = Found {
+            jobs: vec![completed("0-4294967295")],
+            queued: 1,
+            ..Default::default()
+        };
+        (1..SURE).for_each(|_| assert!(learn(&mut oversized, &listed)));
+        assert_eq!(oversized.progress, Progress::Lost);
         assert!(oversized.slurm.unwrap().task_ids.is_empty());
     }
 }
