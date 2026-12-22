@@ -113,6 +113,25 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		assert.doesNotMatch(requests[3].messages[0].content, /내 GPU 작업 확인해 줘/);
 		// Its word finds oms_goal alone; "goal" would load the handoff too, whose brief has a goal.
 		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_goal", "oms_machines", "oms_status"]);
+
+		// Search each advertised word in a fresh session. Already loaded tools could mask a second match.
+		const hints = new Map<string, string>();
+		for (const [, name, word] of String(requests[3].messages[0].content).matchAll(/(oms_\w+) by "(\w+)"/g)) {
+			hints.set(name!, word!);
+		}
+		assert.deepEqual([...hints.keys()].sort(), ["oms_changes", "oms_goal", "oms_handoff", "oms_machines", "oms_memory", "oms_schedule", "oms_team"]);
+		for (const [name, word] of hints) {
+			session.send({ id: word, type: "new_session" });
+			await session.until(new RegExp(`"id":"${word}"[^\\n]*"success":true`));
+			const first = requests.length;
+			turns[first + 1] = [search(word)];
+			const settled = () => session.seen.out.split('"type":"agent_settled"').length;
+			const before = settled();
+			session.send({ type: "prompt", message: `find ${word}` });
+			await until(word, () => settled() > before);
+			assert.deepEqual(names(requests[first]).filter(t => t.startsWith("oms_")).sort(), ["oms_agents", "oms_status"]);
+			assert.deepEqual(names(requests[first + 1]).filter(t => t.startsWith("oms_")).sort(), ["oms_agents", "oms_status", name].sort(), word);
+		}
 	} finally {
 		await session.stop();
 		close();
