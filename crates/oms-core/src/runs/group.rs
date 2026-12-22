@@ -671,15 +671,9 @@ impl Manager {
                 c.effort.as_deref().unwrap_or("default")
             ));
         }
-        let (driver, stopped) = self.publish(&group)?;
-        for (at, account) in accounts.iter().enumerate() {
-            // The start before this one may have waited long for its account's status.
-            if self.told_to_stop(&group.id) {
-                group.parts[at].state = PartState::Cancelled;
-                continue;
-            }
-            let mut one = req.clone();
-            one.provider = Some(account.clone());
+        let mut asks = vec![req.clone(); accounts.len()];
+        for (at, one) in asks.iter_mut().enumerate() {
+            one.provider = Some(accounts[at].clone());
             if let Some(two) = &picked {
                 let (choice, identity) = &two[at];
                 one.model = Some(choice.model.id.clone());
@@ -688,7 +682,39 @@ impl Manager {
                 // The route already applied the session's account switch.
                 one.accounts.clear();
             }
-            self.start_member(&mut group, at, one, None).await;
+        }
+        let (driver, mut stopped) = self.publish(&group)?;
+        let id = group.id.clone();
+        let starts = async {
+            for (at, one) in asks.iter().enumerate() {
+                // The start before this one may have waited long for its account's status.
+                if self.told_to_stop(&id) {
+                    break;
+                }
+                self.start_member(&mut group, at, one.clone(), None).await;
+            }
+        };
+        // Automatic picks have already read their logins. Reviews with a base must
+        // validate it before any probe; leave that to admission, without a second diff.
+        let prefetch = picked.is_none() && req.base.is_none() && req.verify.is_none();
+        let ahead = async {
+            self.read_ahead(&asks).await;
+            // Warming the cache must not end or restart admission.
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            // In this order: what a start refuses without waiting, it refuses before any
+            // login is read.
+            biased;
+            () = starts => {}
+            // Starts and readings end together, so that none of them asks a CLI again.
+            () = self.until_stopped(&id, &mut stopped) => {}
+            () = ahead, if prefetch => {}
+        }
+        for part in &mut group.parts {
+            if part.state == PartState::Waiting {
+                part.state = PartState::Cancelled;
+            }
         }
         // Its runs are at work: an error here would abandon them and invite the same
         // request again. They go on, as in a batch, and the last save is retried.

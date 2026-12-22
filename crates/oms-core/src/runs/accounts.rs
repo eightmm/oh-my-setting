@@ -165,6 +165,17 @@ impl Manager {
         together(known.map(|(login, cached)| self.look(login, cached, asked, refresh))).await
     }
 
+    /// Reads side by side the logins of requests that start one after another, so that
+    /// each start finds its own and the waits do not add up. One that `wanted` refuses
+    /// is not read here either.
+    pub(super) async fn read_ahead(&self, asks: &[RunRequest]) {
+        let found = asks.iter().filter_map(|ask| self.wanted(ask).ok());
+        let mut ids: Vec<&str> = found.flat_map(|(_, ids)| ids).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        self.statuses(&ids, false).await;
+    }
+
     async fn look(
         &self,
         login: &Login,
@@ -188,7 +199,9 @@ impl Manager {
         };
         // A run that ended left its provider's limits changed (`checked_at` 0): ask anew.
         let stale = slot.as_ref().is_some_and(|s| s.checked_at == 0);
-        let mut status = match slot.take().filter(fresh) {
+        // The last one stays until then: a stopped group gives up its readings midway,
+        // and a run at work still watches its plan by what is here.
+        let status = match slot.as_mut().filter(|s| fresh(s)) {
             Some(status) => status,
             None => {
                 let mut status = self.read(login, refresh || stale).await;
@@ -199,13 +212,12 @@ impl Manager {
                 } else {
                     unread.remove(&login.id);
                 }
-                status
+                slot.insert(status)
             }
         };
-        status.state = billing::state(&self.cfg, &status);
-        self.verify(&mut status);
-        *slot = Some(status.clone());
-        status
+        status.state = billing::state(&self.cfg, status);
+        self.verify(status);
+        status.clone()
     }
 
     /// A new reading, or the one another session of this user took less than

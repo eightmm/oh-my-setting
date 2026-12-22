@@ -106,6 +106,18 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     );
     let mut c = rig.serve();
     let mut req = json!({"action":"ask","task":"private","cwd":rig.repo,"requirements":{"preference":"local-only"}});
+    // A group reads none of the cloud logins it names beside Pi's. It comes first: with
+    // Pi's known already, no start would wait and nothing could be read meanwhile.
+    let group = json!({"request": req, "accounts": ["pi", "codex", "claude", "agy"]});
+    let done = crate::workers::group(&mut c, "agent.independent", group).unwrap();
+    let parts = done["group"]["parts"].as_array().unwrap();
+    let kinds: Vec<_> = parts.iter().map(kind).collect();
+    let denied = "permission_denied";
+    assert_eq!(
+        kinds,
+        ["unsupported_model", denied, denied, denied],
+        "{done}"
+    );
     let child = json!({"action":"ask","task":"private","cwd":rig.repo,"provider":"pi","model":"loop/m",
         "requirements":{"backend":"pi-subagents","preference":"local-only"}});
     for change in [
@@ -2679,6 +2691,94 @@ fn a_group_keeps_the_billing_rules_of_each_run() {
     );
     assert_eq!(refused.unwrap_err()["data"]["kind"], "billing_blocked");
     assert_eq!(rig.model_calls().len(), 1, "only agy answered");
+}
+
+#[test]
+fn a_group_reads_only_logins_it_may_use_and_each_again_before_its_call() {
+    let mut rig = Rig::new();
+    rig.env.push(("MY_KEY".into(), KEY.into()));
+    rig.config(&format!("[limits]\nmax_parallel_workers = 1\n{ACCOUNTS}"));
+    // Notes for which login codex is called; its own has no directory set.
+    let (bin, own) = (rig.home.join("bin/codex"), rig.home.join("own-codex"));
+    fs::create_dir(&own).unwrap();
+    fs::rename(&bin, own.join("codex")).unwrap();
+    let noted = "#!/bin/sh\necho \"${CODEX_HOME##*/}\" >>~/logins\nexec ~/own-codex/codex \"$@\"\n";
+    rig.program("bin/codex", noted);
+    let logins = || {
+        let mut all: Vec<_> = rig.read("logins").lines().map(String::from).collect();
+        all.dedup();
+        all
+    };
+    let mut c = rig.serve();
+    let request = |task: &str, switched: &[&str]| {
+        let ask = json!({"action": "ask", "task": task, "cwd": rig.repo, "accounts": switched});
+        json!({"request": ask, "accounts": ["claude", "codex"]})
+    };
+    // A switch to a paid account leaves neither login of codex to look at.
+    let paid = request("x", &["codex-api"]);
+    let done = crate::workers::group(&mut c, "agent.independent", paid).unwrap();
+    let parts = &done["group"]["parts"];
+    assert_eq!(parts[0]["state"], "succeeded", "{done}");
+    assert_eq!(kind(&parts[1]), "billing_blocked", "{done}");
+    assert_eq!(logins(), [""; 0]);
+    // One to a second plan has that one read, not the login it stands for.
+    let plan = request("y", &["codex-work"]);
+    let done = crate::workers::group(&mut c, "agent.independent", plan).unwrap();
+    assert_eq!(done["runs"][1]["provider"], "codex-work", "{done}");
+    assert_eq!(done["runs"][1]["status"], "succeeded", "{done}");
+    assert_eq!(logins(), ["codex-work"]);
+
+    // Admitted on the reading they share, it waits for the only place meanwhile.
+    let before = rig.model_calls().len();
+    let gate = request("FAKE=gate@claude", &[]);
+    let started = c.call("agent.independent", gate).unwrap();
+    assert_eq!(started["runs"].as_array().unwrap().len(), 2, "{started}");
+    let called = || rig.model_calls().len() - before;
+    crate::rig::eventually("claude works", || called() == 1);
+    turns_into_a_key(&rig);
+    rig.put("open", "");
+    let id = json!({"id": started["group"]["id"], "wait": true});
+    let done = c.call("agent.group", id).unwrap();
+    assert_eq!(done["runs"][0]["status"], "succeeded", "{done}");
+    assert_eq!(kind(&done["runs"][1]), "billing_blocked", "{done}");
+    assert_eq!(called(), 1);
+}
+
+#[test]
+fn a_run_goes_on_watching_its_plan_after_a_group_stops_reading_it() {
+    let rig = Rig::new();
+    let limits = |used: u32| {
+        json!({"id": 3, "result": {"rateLimits": {"credits": {"hasCredits": true}, "primary":
+            {"usedPercent": used, "windowDurationMins": 10080, "resetsAt": 4102444800u32}}}})
+        .to_string()
+    };
+    rig.config("[billing]\nrecheck_secs = 1\n");
+    rig.put("codex.limits", &limits(97));
+    rig.put("ready", "");
+    crate::workers::held(&rig, &["codex", "claude"]);
+    let mut c = rig.serve();
+    let id = c.run(
+        "FAKE=editgate",
+        json!({"provider": "codex", "mode": "write"}),
+    );
+    crate::rig::eventually("it is at work", || !rig.read("edited").is_empty());
+    // One that ends leaves the reading to be made anew, so the group starts one.
+    let other = c.finish("x", json!({"provider": "codex"}));
+    assert_eq!(other["status"], "succeeded", "{other}");
+    let before = crate::workers::readings(&rig).len();
+    fs::remove_file(rig.home.join("ready")).unwrap();
+    let ask = json!({"action": "ask", "task": "y", "cwd": rig.repo});
+    let params = json!({"request": ask, "accounts": ["claude", "codex"]});
+    let asked = c.send("agent.independent", params);
+    crate::rig::eventually("both logins are asked", || {
+        crate::workers::readings(&rig).len() == before + 2
+    });
+    crate::workers::stopped_reading(&rig, &mut c, asked);
+    // The plan fills up: credits would pay for what the run does from here.
+    rig.put("codex.limits", &limits(98));
+    rig.put("ready", "");
+    let run = c.wait(&id);
+    assert_eq!(kind(&run), "quota_exhausted", "{run}");
 }
 
 #[test]

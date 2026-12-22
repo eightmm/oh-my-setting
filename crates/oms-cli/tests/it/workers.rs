@@ -2614,15 +2614,151 @@ pub fn group(c: &mut Client, method: &str, params: Value) -> Result<Value, Value
         .unwrap())
 }
 
-/// Keeps every call of a provider's CLI waiting until the rig has the file `ready`.
-fn held(rig: &Rig, name: &str) {
+/// Keeps every call of these CLIs waiting until the rig has the file `ready`. Each is
+/// noted in `held` as it begins: its process, name and first word.
+pub fn held(rig: &Rig, names: &[&str]) {
     let own = rig.home.join("own");
     fs::create_dir(&own).unwrap();
-    fs::rename(rig.home.join("bin").join(name), own.join(name)).unwrap();
-    let gate = format!(
-        "#!/bin/sh\nn=300; while [ ! -e ~/ready ]; do n=$((n-1)); [ $n -gt 0 ] || exit 1; sleep 0.05; done\nexec ~/own/{name} \"$@\"\n"
+    for name in names {
+        fs::rename(rig.home.join("bin").join(name), own.join(name)).unwrap();
+        let gate = format!(
+            "#!/bin/sh\necho \"$$ {name} $1\" >>~/held\nn=300; while [ ! -e ~/ready ]; do n=$((n-1)); [ $n -gt 0 ] || exit 1; sleep 0.05; done\nexec ~/own/{name} \"$@\"\n"
+        );
+        rig.program(&format!("bin/{name}"), &gate);
+    }
+}
+
+/// Which CLIs were asked for their version, as each reading of a login begins.
+pub fn readings(rig: &Rig) -> Vec<String> {
+    let held = rig.read("held");
+    let begun = held.lines().filter(|l| l.ends_with(" --version"));
+    let mut names: Vec<_> = begun.map(|l| l.split(' ').nth(1).unwrap().into()).collect();
+    names.sort();
+    names
+}
+
+/// Stops the rig's only group while its logins are read, so before a run names it.
+/// Returns the reply to the request that started it, and the group's id.
+pub fn stopped_reading(rig: &Rig, c: &mut Client, asked: i64) -> (Value, Value) {
+    let mut groups = fs::read_dir(rig.home.join(".local/state/oms/groups")).unwrap();
+    let id = json!(
+        groups
+            .next()
+            .unwrap()
+            .unwrap()
+            .file_name()
+            .to_str()
+            .unwrap()
     );
-    rig.program(&format!("bin/{name}"), &gate);
+    c.call("agent.group", json!({"id": id, "cancel": true}))
+        .unwrap();
+    (c.reply(asked.into()), id)
+}
+
+#[test]
+fn named_logins_are_read_at_once_and_a_stop_ends_that() {
+    let rig = Rig::new();
+    held(&rig, &["codex", "claude", "agy"]);
+    rig.put(
+        "claude.auth",
+        r#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#,
+    );
+    let mut c = rig.serve();
+    let ask = json!({"action": "ask", "task": "is it right?", "cwd": rig.repo});
+    let accounts = json!(["codex", "claude", "codex", "agy"]);
+    let params = json!({"request": ask, "accounts": accounts});
+    let all = ["agy", "claude", "codex"];
+    let asked = c.send("agent.independent", params.clone());
+    // Each login once, before any has answered.
+    eventually("every login is asked", || readings(&rig) == all);
+    // It ends without their answers: the CLIs are ended, and none is asked again.
+    let (stopped, id) = stopped_reading(&rig, &mut c, asked);
+    assert_eq!(stopped["result"]["runs"], json!([]), "{stopped}");
+    let done = c
+        .call("agent.group", json!({"id": id, "wait": true}))
+        .unwrap();
+    assert_eq!(done["group"]["status"], "cancelled", "{done}");
+    let parts = done["group"]["parts"].as_array().unwrap();
+    assert!(parts.iter().all(|p| p["state"] == "cancelled"), "{done}");
+    let begun = rig.read("held");
+    eventually("the CLIs ended", || {
+        begun.lines().all(|l| !alive(l.split(' ').next().unwrap()))
+    });
+    rig.put("ready", "");
+    c.drain(Duration::from_millis(300));
+    assert_eq!((rig.read("held"), rig.read("calls")), (begun, "".into()));
+
+    // The logins are free again. One that cannot run is told apart, in its place.
+    let done = group(&mut c, "agent.independent", params).unwrap();
+    let parts = done["group"]["parts"].as_array().unwrap();
+    let told: Vec<_> = parts
+        .iter()
+        .map(|p| (p["label"].as_str().unwrap(), p["state"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            ("codex", "succeeded"),
+            ("claude", "failed"),
+            ("codex #2", "succeeded"),
+            ("agy", "succeeded")
+        ],
+        "{done}"
+    );
+    assert_eq!(parts[1]["error"]["kind"], "auth_required", "{done}");
+    let runs = done["runs"].as_array().unwrap();
+    let who: Vec<_> = runs
+        .iter()
+        .map(|r| r["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(who, ["codex", "codex", "agy"]);
+    // Read once to be admitted, and again for its place before a model is called.
+    let calls = rig.read("calls");
+    let count = |call: &str| calls.lines().filter(|l| l.starts_with(call)).count();
+    assert_eq!(count("claude auth status"), 1, "{calls}");
+    assert_eq!(count("agy usage"), 2, "{calls}");
+    assert!((2..=3).contains(&count("codex app-server")), "{calls}");
+    assert_eq!(rig.model_calls().len(), 3);
+    assert_eq!(count("kiro-cli") + count("pi"), 0, "{calls}");
+}
+
+#[test]
+fn a_group_refused_for_its_request_reads_no_login() {
+    let mut rig = Rig::new();
+    let ask = |action: &str, extra: Value| {
+        let mut ask = json!({"action": action, "task": "x", "cwd": rig.repo});
+        ask.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        json!({"request": ask, "accounts": ["codex", "claude", "agy"]})
+    };
+    let table = [
+        (ask("ask", json!({"task": " "})), "task must be"),
+        (ask("ask", json!({"of": "r1"})), "belongs to a verify"),
+        (ask("ask", json!({"base": "HEAD"})), "belongs to a review"),
+        (ask("ask", json!({"verify": "true"})), "belongs to a write"),
+        (
+            ask("review", json!({"verify": "true"})),
+            "belongs to a write",
+        ),
+        (ask("review", json!({"base": "nowhere"})), "not a commit"),
+    ];
+    let nested = ask("review", json!({}));
+    let refused = |rig: &Rig, c: &mut Client, params: Value, why: &str| {
+        let done = group(c, "agent.independent", params).unwrap();
+        for part in done["group"]["parts"].as_array().unwrap() {
+            assert_eq!(part["state"], "failed", "{done}");
+            assert!(part["error"]["message"].to_string().contains(why), "{done}");
+        }
+        assert_eq!(rig.read("calls"), "", "{why}");
+    };
+    let mut c = rig.serve();
+    for (params, why) in table {
+        refused(&rig, &mut c, params, why);
+    }
+    // A worker's own core starts nothing, and asks no CLI to find that out.
+    rig.env.push(("OMS_DEPTH".into(), "1".into()));
+    refused(&rig, &mut rig.serve(), nested, "max_nested_depth");
 }
 
 #[test]
@@ -3345,7 +3481,7 @@ fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_tw
 #[test]
 fn a_cancelled_group_stops_every_run_and_one_left_by_its_core_says_so() {
     let rig = Rig::new();
-    held(&rig, "claude");
+    held(&rig, &["claude"]);
     let mut c = rig.serve();
     let request = json!({"action": "delegate", "task": "FAKE=gate", "cwd": rig.repo});
     // Told to stop while it waits to start a run, so before its record names any, a group
@@ -3506,7 +3642,7 @@ fn a_group_final_save_failure_ends_local_and_foreign_waits_without_a_finished_no
     }
 
     let rig = Rig::new();
-    held(&rig, "claude");
+    held(&rig, &["claude"]);
     let mut c = rig.serve();
     let mut peer = rig.serve();
     let ask = json!({"action":"ask", "task":"FAKE=gate", "cwd":rig.repo});
