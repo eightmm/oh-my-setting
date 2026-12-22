@@ -924,6 +924,16 @@ and work that was already there does not.
   `now` for that.
 - `always`: reviews every turn that changed a file.
 
+In `smart` and `always`, a plain refusal stops automatic reviews until your next
+prompt, even after a failed check or a large change: "do not review this", "no
+review needed", "skip the review", "리뷰는 하지 마", "리뷰 없이 진행해". `manual` still
+gives its hints, and `/oms advisor now` still asks.
+
+These are phrase matches, not a guarantee. “Fix it without a review” stops
+automatic reviews; “do not skip a review”, “no merge without a review” and
+“do not review the docs” do not. Unrecognized wording may still trigger a
+review. Use `/oms advisor off` to disable automatic reviews explicitly.
+
 The advisor skips duplicates of the last 256 automatic review requests.
 Advice waits for your next prompt and starts no
 turn of its own, so it cannot trigger another review.

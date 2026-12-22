@@ -76,7 +76,7 @@ const ADVISOR: Record<Mode, string> = {
 	off: "no reviews.",
 	manual: "says when a change is worth a review; /oms advisor now asks for one.",
 	smart: "another model reviews larger code changes, on its subscription.",
-	always: "another model reviews every turn that changes files, on its subscription.",
+	always: "another model reviews each change on its subscription unless you decline. Use /oms advisor off to disable automatic reviews.",
 };
 
 /** A call that can follow a result: the tool and its arguments. */

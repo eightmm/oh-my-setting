@@ -677,6 +677,8 @@ run("the advisor looks at what a turn changed, however it was changed", async (r
 	assert.deepEqual(r.calls(), [], "off by default");
 
 	await r.command("advisor smart");
+	await turn("리뷰 없이 고쳐줘", () => file("declined.py", 40));
+	assert.deepEqual(r.calls(), [], "no automatic review despite a large edit");
 	await turn("nothing", () => {});
 	await turn("docs", () => file("README.md", 90));
 	await turn("typo", () => file("small.py", 2));
@@ -721,6 +723,8 @@ run("the advisor looks at what a turn changed, however it was changed", async (r
 	assert.equal(r.messages.length, 3, "nothing to say, nothing said");
 
 	await r.command("advisor always");
+	await turn("Do not review this.", () => file("declined.py", 41));
+	assert.equal(r.calls().length, 4);
 	await r.replace("new", "session-2");
 	await turn("third FAKE=crash", () => file("small.py", 4));
 	await until("a word about the failure", () => r.notes.some((n) => /Advisor: no review/.test(n)));

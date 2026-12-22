@@ -77,6 +77,30 @@ test("manual, always and off modes", async () => {
 	assert.equal(await turn(advisor("off"), [FAIL]), undefined);
 });
 
+test("a plain refusal stops automatic reviews until the next prompt; anything less plain changes nothing", async () => {
+	const big = file("a.ts", 99);
+	for (const prompt of ["Do not review this.", "Fix the review page, no code review needed", "I don’t want a review",
+		"Skip the review and commit", "Fix it without a review", "파서만 고치고 리뷰는 하지 마", "검토 없이 진행해 주세요",
+		"리뷰 없이 고쳐줘", "리뷰하지는 마", "검토가 필요 없어"]) {
+		for (const mode of ["smart", "always"] as const) assert.equal(await turn(advisor(mode), [FAIL], { prompt, files: big }), undefined, prompt);
+		assert.equal((await turn(advisor("manual"), [FAIL], { prompt, files: big }))?.run, false, prompt);
+	}
+	// Conditions, double negatives and narrower instructions are not blanket refusals.
+	for (const prompt of ["do not skip a review", "no merge without a review", "No review, no merge.", "no please review it",
+		"If it passes, skip the review", "Do not review the docs", "리뷰 없이 머지하지 마", "리뷰를 건너뛰지 마", "대충 리뷰하지 마",
+		"Never ship without a review", "리뷰만 하지 말고 고쳐줘", "No tests, no review"]) {
+		assert.deepEqual(await turn(advisor(), [], { prompt }), { ...failed, why: "the request mentions a review" }, prompt);
+		assert.equal(await turn(advisor(), [], { prompt, files: file("README.md", 99) }), undefined, prompt);
+	}
+	const a = advisor();
+	assert.equal(await turn(a, [FAIL], { prompt: "no review" }), undefined);
+	assert.equal(a.last, "a..b", "still there for /oms advisor now");
+	await a.begin(look("b"));
+	assert.equal(await a.settle(look("c", big)), undefined, "a continuation has no prompt of its own");
+	assert.deepEqual(await turn(a, [FAIL]), failed, "the next prompt ends it, and the change was never marked as seen");
+	assert.equal(await turn(a, [FAIL]), undefined, "then it is reviewed once");
+});
+
 test("a failure does not carry into the next turn, nor does a pass", async () => {
 	const a = advisor();
 	await turn(a, [FAIL]);

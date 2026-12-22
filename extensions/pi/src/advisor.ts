@@ -13,6 +13,24 @@ const CHECK = /\b(test|tests|pytest|jest|vitest|tox|ctest|clippy|check|lint|type
 // A search miss in tests/ is not a failed check. Leave compound commands alone.
 const READS = /^(?:cat|head|tail|sed\s+-n|ls|rg|(?:git\s+)?grep|test)\s[^|&;<>$`\n]*$/;
 const ASKED = /\breview|검토|(?<!(?<![가-힣])[프트])리뷰/i;
+// A refusal fills its clause, so "do not skip a review" and "do not review the docs" are none.
+const REFUSED = [
+	/^(?:please |so )?(?:do not|don['’]?t|no need to) review(?: (?:it|this|the|my|code|changes?|PR|yet|now|again|please)){0,3}$/i,
+	/^(?:please |so )?(?:no|skip|skip the)(?: code)? review(?: (?:is|needed|required|for|this|change|time|now|please)){0,4}$/i,
+	/^(?:please |I |we )?(?:do not|don['’]?t) (?:run|want|need) (?:a|any)(?: code)? review(?: (?:for|this|change|time|now|please)){0,3}$/i,
+	/^(?:please )?(?:fix|implement|proceed|continue|do|ship|commit)\b.{0,80} without (?:a |any )?(?:code )?review$/i,
+	/^(?:(?:이번에는|이번엔|지금은|그냥|절대|따로|자동|코드) ?){0,2}(?:리뷰|검토)[는를도가]? ?(?:하지(?:는)? ?[마말]|필요 ?없[어습]|생략해|건너뛰어)[^?면]{0,6}$/,
+	/^(?:코드 ?)?(?:리뷰|검토) ?없이 (?:진행해|.{0,32}고쳐)(?: ?(?:줘|주세요))?$/,
+];
+// Korean joins clauses by an ending such as 고: "고치고 리뷰는 하지 마".
+const CLAUSE = /[.,;!—]|[-*] |\b(?:and|but)\b|(?<=고|줘|니까|지 ?마) /i;
+// Elsewhere in the sentence, "if it passes" or "no merge" leaves "no review" in doubt.
+const DOUBT = /\b(?:if|when|unless|until|once|no|not|cannot|dont|never)\b|n['’]t\b|면$/i;
+const plain = (clause: string) => REFUSED.some((r) => r.test(clause.trim()));
+const refuses = (prompt: string) => ASKED.test(prompt) && prompt.split(/(?<=[.!?])\s|\n/).some((sentence) => {
+	const clauses = sentence.split(CLAUSE);
+	return clauses.some(plain) && clauses.every((c) => !DOUBT.test(c) || plain(c));
+});
 /** Below this many lines in one or two files a change counts as small. */
 const LINES = 30;
 const FILES = 3;
@@ -67,9 +85,11 @@ export class Advisor {
 		const base = `${before}..${tree}`;
 		this.last = base;
 		if (this.seen.has(base)) return undefined;
+		const run = this.mode !== "manual";
+		// Not marked as seen: a later turn or `/oms advisor now` can still have it reviewed.
+		if (run && refuses(this.prompt)) return undefined;
 		const why = this.mode === "always" ? "every change" : this.reason(files);
 		if (!why) return undefined;
-		const run = this.mode !== "manual";
 		if (run) remember(this.seen, base, 256);
 		return { base, why, run };
 	}
