@@ -316,20 +316,21 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
             State::Met | State::Stopped => {}
         }
     }
-    for changes in changes(store) {
-        let Some(g) = all.get_mut(&place(&changes.root).0) else {
-            continue;
-        };
-        let at = changes.entries.iter().map(|e| e.at);
-        g.changed_at = at.clone().max().max(g.changed_at);
-        g.changes += at.filter(|at| *at >= now - DAY).count() as u32;
-    }
     for session in sessions {
         let g = all
             .entry(place(Path::new(&session.directory)).0)
             .or_default();
         g.active_at = g.active_at.max(session.used_at);
         g.sessions.push(session);
+    }
+    // Last, as sessions list projects too; a change alone lists none.
+    for changes in changes(store, |root| all.contains_key(&place(root).0)) {
+        let Some(g) = all.get_mut(&place(&changes.root).0) else {
+            continue;
+        };
+        let at = changes.entries.iter().map(|e| e.at);
+        g.changed_at = at.clone().max().max(g.changed_at);
+        g.changes += at.filter(|at| *at >= now - DAY).count() as u32;
     }
     // A remote job joins the project here of its name, where only one has it.
     let away: Vec<PathBuf> = all.keys().filter(|k| k.is_relative()).cloned().collect();
@@ -469,6 +470,8 @@ fn goals(store: &Store) -> Vec<(Aim, bool)> {
     };
     let all = all.filter_map(|e| e.ok());
     let mine = all.filter(|e| e.file_name().to_string_lossy().starts_with("goal-"));
+    // While one is saved its next version lies beside it, with an extension.
+    let mine = mine.filter(|e| e.path().extension().is_none());
     let read = |e: fs::DirEntry| {
         let age = e
             .metadata()
@@ -477,24 +480,46 @@ fn goals(store: &Store) -> Vec<(Aim, bool)> {
             .ok()?
             .elapsed()
             .unwrap_or_default();
-        Some((
-            serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?,
-            age < ABANDONED,
-        ))
+        let aim = serde_json::from_slice(&fs::read(e.path()).ok()?).ok()?;
+        Some((aim, age < ABANDONED))
     };
     mine.filter_map(read).collect()
 }
 
-/// What each repository's history recorded, read only for its times.
-fn changes(store: &Store) -> Vec<Changes> {
+/// Histories normally start with their root. Skip the rest after a 4 KiB
+/// preview when the project is absent from the overview.
+fn changes(store: &Store, shown: impl Fn(&Path) -> bool) -> Vec<Changes> {
     let Ok(all) = fs::read_dir(store.history()) else {
         return Vec::new();
     };
     let all = all.filter_map(|e| e.ok()).map(|e| e.path());
     let lists = all.filter(|p| p.extension().is_some_and(|x| x == "json"));
-    lists
-        .filter_map(|p| serde_json::from_slice(&fs::read(p).ok()?).ok())
-        .collect()
+    let read = |path: PathBuf| {
+        use rustix::fs::{Mode, OFlags};
+        let flags =
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty()).ok()?);
+        let meta = file.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mut file = file.take(meta.len());
+        // Only skip on a complete root in the writer's usual layout. Older
+        // layouts and longer paths use the normal parser on the same file.
+        let mut bytes = Vec::new();
+        file.by_ref().take(4096).read_to_end(&mut bytes).ok()?;
+        if let Some(rest) = bytes.strip_prefix(br#"{"root":"#)
+            && let Ok(root) = PathBuf::deserialize(&mut serde_json::Deserializer::from_slice(rest))
+            && !shown(&root)
+        {
+            return None;
+        }
+        if file.limit() > 0 {
+            file.read_to_end(&mut bytes).ok()?;
+        }
+        serde_json::from_slice(&bytes).ok()
+    };
+    lists.filter_map(read).collect()
 }
 
 /// Whether a run directory has anything since `since`: made since then, by the time
@@ -666,6 +691,7 @@ mod tests {
         fs::write(store.cache().join("goal-3"), goal(&plain, "met")).unwrap();
         // Paused three days ago and left: shown, but no longer waiting for the user.
         fs::write(store.cache().join("goal-4"), goal(&near, "paused")).unwrap();
+        fs::write(store.cache().join("goal-1.tmp-1-0"), goal(&tree, "paused")).unwrap();
         let old = SystemTime::now() - Duration::from_secs(3 * 86_400);
         let file = fs::File::options()
             .write(true)
@@ -729,6 +755,43 @@ mod tests {
                 && !text.contains("\"active_at\"")
                 && !text.contains("\"worktrees\""),
             "{text}"
+        );
+        // A project known only by its session shows its last change too, and one whose
+        // goal ended this week is still there. A history is read past its root only for
+        // a project that is shown, or where something else comes first.
+        let (open, ended) = (top.join("open"), top.join("ended"));
+        repo_at(&open);
+        repo_at(&ended);
+        fs::write(store.cache().join("goal-6"), goal(&ended, "stopped")).unwrap();
+        let root = format!(r#""root":"{}""#, s(&open));
+        let entries = |ago: i64| format!(r#""entries":[{{"at":{}}}]"#, now - ago);
+        for (name, text) in [
+            ("first.json", format!("{{{root},{}}}", entries(40))),
+            ("last.json", format!("{{{},{root}}}", entries(90))),
+        ] {
+            fs::write(store.history().join(name), text).unwrap();
+        }
+        let there = Session {
+            directory: s(&open),
+            ..session.clone()
+        };
+        let all = overview(&store, &s(&plain), vec![there], now);
+        let said = |dir: &Path| {
+            let row = all.iter().find(|p| p.root == s(dir));
+            row.map(|p| (p.changes, p.summary.as_str()))
+        };
+        assert_eq!(said(&open), Some((2, "1 session · changed 40s ago")));
+        assert_eq!(said(&ended), Some((0, "quiet")));
+        let read = |dir: &Path| changes(&store, |root| root == dir).len();
+        assert_eq!((read(&open), read(&plain)), (2, 1));
+        // A root longer than the preview still reaches the full parser.
+        let long = "x".repeat(4096);
+        let saved = format!(r#"{{"root":"{long}",{}}}"#, entries(30));
+        fs::write(store.history().join("long.json"), saved).unwrap();
+        assert!(
+            changes(&store, |_| false)
+                .iter()
+                .any(|c| c.root == Path::new(&long))
         );
         // A project's run list takes its worktrees and its remote job along, not a
         // directory that only starts like it.
