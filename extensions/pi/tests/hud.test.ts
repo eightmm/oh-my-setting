@@ -367,6 +367,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	const narrow = (width: number) => column({ ...named, runs: [run(4, { status: "failed", exit_code: 12345, finished_at: now })] }, theme, width, 200, now);
 	assert.ok(narrow(20).some((row) => /✗ · 1m exit 12345$/.test(row)), narrow(20).join("\n"));
 	assert.ok(narrow(18).some((row) => /· 1m exit 12345$/.test(row)), narrow(18).join("\n"));
+	assert.ok(narrow(14).some((row) => row.endsWith("1m exit 12345")), narrow(14).join("\n"));
 	for (const width of [20, 18, 14]) {
 		const rows = narrow(width);
 		assert.ok(rows.some((row) => row.endsWith("exit 12345")), rows.join("\n"));
@@ -381,6 +382,18 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	const calm = column({ ...view, elsewhere: undefined, attention: [], runs: [], objective: undefined, doing: undefined, settled: now - 1320 }, theme, 38, 200, now).join("\n");
 	assert.match(calm, /^ now\n main · idle · 22m\n \n work\n/);
 	assert.doesNotMatch(calm.split("\n \n")[0] ?? "", /[●○✓✗]/);
+});
+
+test("short bands count hidden jobs; long Slurm reasons never displace the last observation", () => {
+	const view: View = { cwd: "/w", using: [], attention: [], providers: [], runs: Array.from({ length: 5 }, (_, i) => run(i)) };
+	const low = band(view, theme, 140, 4, now).join("\n");
+	assert.match(low, /\+4 more[^]*● agent0/, low);
+	const name = "연구실-클러스터-테스트";
+	view.runs = [];
+	view.elsewhere = { work: [job("PENDING", { machine: name }, { reason: "Resources".repeat(12) })], machines: [machine({ name, state: "offline" })] };
+	const last = band(view, theme, 76, 12, now).at(-1)!;
+	assert.match(last, /job 101 pending.*offline, seen 1m ago$/, last);
+	assert.ok(visibleWidth(last) <= 76);
 });
 
 test("above Pi the parts stand side by side, each in its place and within the size", () => {

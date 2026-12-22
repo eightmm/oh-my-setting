@@ -478,11 +478,16 @@ function away(work: Work, machines: Machine[], theme: Paint, now: number, width?
 	const said = slurm ? flat(`${slurm.held ? "on hold" : slurm.state.toLowerCase()}${waits && reason ? ` (${reason})` : ""}`) : failed ? (progress.state === "ended" ? `exit ${progress.code}` : progress.state) : "";
 	const gpus = slurm?.rows.length === 1 && slurm.rows[0]?.gpus ? `${slurm.rows[0].gpus} GPU` : "";
 	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span((lives(work) ? now : work.seen_at) - work.started_at);
-	const tail = [said && theme.fg(failed ? "error" : "muted", truncateToWidth(said, 40, "…")), gpus, theme.fg(quiet ? "warning" : "muted", age)];
 	const prefix = `${theme.fg(color, icon)} ${middle(flat(work.machine), 16)}`;
-	const suffix = tail.filter(Boolean).join(" ");
-	const room = width ? Math.max(1, width - visibleWidth(prefix + suffix) - 2) : 24;
-	const what = slurm ? `job ${flat(slurm.job ?? "?")}` : truncateToWidth(flat(work.command), room, "…");
+	const tail = [gpus, theme.fg(quiet ? "warning" : "muted", age)].filter(Boolean).join(" ");
+	const job = slurm ? `job ${flat(slurm.job ?? "?")}` : "";
+	// Shorten the reason before the job ID, never the last observation.
+	const room = width ? width - visibleWidth(prefix + tail) - 2 : Infinity;
+	const stateWidth = Math.min(40, Math.max(10, room - visibleWidth(job) - 1));
+	const state = said && theme.fg(failed ? "error" : "muted", truncateToWidth(said, stateWidth, "…"));
+	const suffix = [state, tail].filter(Boolean).join(" ");
+	const available = Math.max(1, room - (state ? visibleWidth(state) + 1 : 0));
+	const what = truncateToWidth(job || flat(work.command), width ? available : job ? visibleWidth(job) : 24, "…");
 	return `${prefix} ${what} ${suffix}`;
 }
 
@@ -574,6 +579,7 @@ function runRows(view: View, theme: Paint, inner: number, now: number, room: num
 	for (const work of afar.slice(0, count + 1 - out.length)) out.push(away(work, machines, theme, now, wide ? inner : undefined));
 	const hidden = total + 1 - out.length;
 	if (hidden && out.length < room) out.push(theme.fg("muted", `+${hidden} more · /oms agents`));
+	else if (hidden) out[0] += theme.fg("muted", `${SEP}+${hidden} more`);
 	return out;
 }
 
@@ -637,7 +643,8 @@ function stack(groups: string[][], theme: Paint, height: number): string[] {
 
 /** The pane beside Pi: what happens first, because a low terminal cuts off its end. */
 export function column(view: View, theme: Paint, width: number, height: number, now: number): string[] {
-	const inner = width - 2;
+	// Only the left margin is mandatory on a very narrow sidebar.
+	const inner = width - (width < 18 ? 1 : 2);
 	const work = titled("work", workRows(view, theme, inner), theme);
 	const limits = titled("subscriptions", limitRows(view, theme, inner, now, Math.max(1, height - 1)), theme);
 	const doing = titled("now", nowRows(view, theme, inner, now), theme);
