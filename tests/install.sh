@@ -34,7 +34,7 @@ commands=$(echo '{"id":"1","type":"get_commands"}' | (cat; sleep 4) | pi --mode 
 grep -q '"name":"oms"' <<<"$commands"
 # A bare oms opens Pi, on a terminal only.
 mkdir "$home/stub"
-printf '#!/bin/sh\necho "opened $*"\n' >"$home/stub/pi"
+printf '#!/bin/sh\necho "opened $*" | tee -a "%s"\n' "$home/calls" >"$home/stub/pi"
 chmod +x "$home/stub/pi"
 mkdir -p "$home/.config/oms"
 echo 'tmux = false' >"$home/.config/oms/config.toml"
@@ -204,7 +204,26 @@ refute grep -q pi-unicode-charts "$settings" "$owned"
 pi install npm:@howaboua/pi-unicode-charts@0.1.6 >/dev/null
 grep -q 'pi-unicode-charts@0.1.6 is yours; left alone' < <(scripts/install.sh --with charts)
 grep -q '^charts: not installed by this script' < <(scripts/install.sh --without charts)
-refute scripts/install.sh --with nonsense 2>/dev/null
+# mcp and web are not offered (docs/extensions.md). Such a name refuses the whole command:
+# the options beside it do nothing, no file changes, and neither Pi nor npm is called.
+files() { find "$home" -printf '%P %i %C@\n' | sort; } # a written file, "calls" too, has a new ctime
+refused() { # ANSWER OPTION...
+    local answer=$1 said status=0
+    shift
+    said=$(PATH=$home/stub:$PATH scripts/install.sh "$@" 2>&1) || status=$?
+    [[ "$status $said" = "2 $answer"* ]] || { echo "install.sh $*: exit $status: $said" >&2; exit 1; }
+}
+before=$(files)
+for name in mcp web nonsense; do
+    for flag in --with --without; do
+        refused "unknown package: $name" --with lsp "$flag" "$name" --without mobile
+        refused "unknown package: $name" --pi --binary "$binary" "$flag" "$name"
+        refused "unknown package: $name" --uninstall "$flag" "$name"
+        refused "unknown package: $name" "$flag" "$name"
+    done
+done
+refused usage: --uninstall --without mobile
+diff <(echo "$before") <(files)
 scripts/install.sh --uninstall >/dev/null
 grep -q 'npm:mine@1.0.0' "$settings"
 grep -q 'pi-unicode-charts@0.1.6' "$settings"

@@ -28,6 +28,10 @@ start. `oms doctor --deep` shows that as `conflict` on the `Pi extensions` line.
 
 ## Why MCP and web search are not installer options
 
+`--with` and `--without` refuse `mcp` and `web` like any name they do not know.
+One such name stops the whole command before Pi or npm starts, so nothing
+beside it is installed, upgraded or removed either.
+
 On Pi 1.10.0 the default adapter wrote `-builtin:mcp` to a disposable
 profile. An explicit `createMcpAdapter({config})` instance answered a local
 stdio echo without changing settings. On a cold profile the adapter's `lazy`
@@ -45,6 +49,10 @@ in isolation; this was not a successful external fetch. Search-only use
 would need to restrict arguments and destinations as well as tools. Neither
 package is an OMS fallback for local-only work.
 
+A copy you add yourself with `pi install` is yours: OMS neither replaces nor
+removes it, and does not limit what its tools reach. `local-only` covers workers,
+which load neither package, not the tools of your main session.
+
 ## Language servers only where they are used
 
 pi-lsp's own settings (`lsp` in Pi's `settings.json` or a trusted project's
@@ -58,7 +66,8 @@ projects that have a language server, as a project package:
 
 ```bash
 cd my-project
-pi install -l npm:@ian-pascoe/pi-lsp@0.15.6   # writes .pi/settings.json
+# Without npm's install scripts, as the installer does it; writes .pi/settings.json.
+NPM_CONFIG_IGNORE_SCRIPTS=true pi install -l npm:@ian-pascoe/pi-lsp@0.15.6
 ```
 
 Pi loads project packages only after you trust the project. Requests in that project
