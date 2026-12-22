@@ -1,5 +1,6 @@
 // Pi tools, commands and status for the OMS core. Nothing runs until a tool
 // or command needs it, and no policy is decided here.
+import { createHash } from "node:crypto";
 import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -108,8 +109,10 @@ export default function oms(pi: ExtensionAPI): void {
 	const away = new Set<string>();
 	// A start reply can arrive after a tree switch. Bind it to the entry at
 	// invocation, and catch up if the switch happened before we knew the id.
+	// What another branch began is told where it was asked for last.
 	function anchor(id: string, leaf: string | null): void {
-		if (!leaf || anchors.has(id)) return;
+		if (!leaf || (anchors.has(id) && !away.has(id))) return;
+		away.delete(id);
 		anchors.set(id, leaf);
 		if (context && context.sessionManager.getLeafId?.() !== leaf) branch(context);
 	}
@@ -359,14 +362,19 @@ export default function oms(pi: ExtensionAPI): void {
 		return `[While it ran, files of its repository changed, by it or by other work: ${format.clean(named)}${more}. Its result may not reflect them.]`;
 	}
 
-	/** Hands a follow-up to its run if that still works and takes instructions; it starts as a run of its own otherwise. */
+	/** Hands a follow-up to its run if that still works and takes instructions; otherwise it starts as a run of its own, except after a write run. */
 	async function tell(
-		{ continue_run: id, task, provider, model, effort, profile, requirements, base, session }: Partial<RunRequest>,
-		key: string,
+		{ continue_run: id, task, mode, provider, model, effort, profile, requirements, base, verify, timeout_secs, session }: Partial<RunRequest>,
+		call: string,
 	): Promise<string | undefined> {
+		const target = live.get(id ?? "");
 		// A core of an older protocol does not know these fields; the run starts as a follow-up, or is refused.
-		if (stale || !id || !task || !live.has(id) || provider || model || effort || profile || requirements !== undefined || base) return undefined;
-		const { run, delivery } = await core.call("agent.steer", { id, text: task, key, session });
+		if (stale || !target || target.action === "job" || !task || (mode && mode !== target.mode) || provider || model || effort || profile || requirements !== undefined || base || verify !== undefined || timeout_secs !== undefined) return undefined;
+		// Pi's id of a call can be longer than a key may be, and two can differ in their last characters only.
+		const key = createHash("sha256").update(call).digest("hex");
+		const { run, delivery, why } = await core.call("agent.steer", { id: target.id, text: task, key, session });
+		// No follow-up waits for a write run. That refusal says to start a new run, which is wrong while this one works.
+		if (why && run.mode === "write" && isLive(run)) throw new Error(why);
 		return {
 			queued: `Queued for ${run.id}, which has not started: its prompt will carry it.`,
 			in_prompt: `${run.id} has it in its prompt, written when it started.`,
@@ -451,11 +459,12 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!goal.limited()) goal.idle();
 	}
 
-	/** The model has read how this run ended, so no message needs to tell it. */
-	function known(id: string): void {
-		background.delete(id);
-		ready.delete(id);
-		forget(id);
+	/** The model has read how this run ended, so no message needs to tell it. A session that takes over has not. */
+	function known(run: Run): void {
+		if (isLive(run) || passing.waiting) return;
+		background.delete(run.id);
+		ready.delete(run.id);
+		forget(run.id);
 	}
 	function forget(id: string): void {
 		anchors.delete(id);
@@ -572,13 +581,13 @@ export default function oms(pi: ExtensionAPI): void {
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;
-			const told = !write && verify === undefined && (await tell(request, call));
+			const told = await tell(request, call);
 			if (told) return reply(told, live.get(id as string));
 			const { run, duplicate } = await consent.start(ctx, request, start, signal);
 			// What it says when it has to wait for the run it follows up.
 			const after = run.status === "waiting" && id ? ` It is queued: it starts on that session when ${id} has ended, and ${id}'s own result does not cover it.` : "";
 			if (detached) {
-				if (!duplicate) announce(run.id, "result", leaf);
+				if (!duplicate || away.has(run.id)) announce(run.id, "result", leaf);
 				const note = duplicate ? "An identical run is already working" : "Started";
 				const wait = run.activity ? `, ${run.activity}` : "";
 				return reply(`${note}: ${run.id}${wait}.${after} Go on with other work; its result will arrive as a message.`, run);
@@ -599,6 +608,8 @@ export default function oms(pi: ExtensionAPI): void {
 					announce(run.id, "result", leaf);
 					return reply(`${run.id} waits for its plan to reset at ${format.clock(done)}; its result will arrive as a message. Go on with other work.`, run);
 				}
+				// It may have joined one that an earlier call started in the background.
+				known(done);
 				return reply(format.report(done), done);
 			} finally {
 				progress.delete(run.id);
@@ -725,14 +736,15 @@ export default function oms(pi: ExtensionAPI): void {
 	async function result(id: string, { transcript, offset, verdict, check_workspace }: { transcript?: boolean; offset?: number; verdict?: Verdict; check_workspace?: boolean }) {
 		if (verdict) await core.call("agent.verdict", { id, verdict });
 		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, ...(check_workspace ? { check_workspace } : {}) });
-		// The session that takes over has not read it.
-		if (!isLive(run) && !passing.waiting) known(id);
+		known(run);
 		if (transcript) {
 			const { page, more } = await output(run, offset);
 			return reply(`${format.line(run)}\n${page}`, run, more === undefined ? next(run) : [{ tool: "oms_agents", args: { action: "result", id, transcript: true, offset: more }, why: "the next part" }]);
 		}
 		if (isLive(run)) {
-			const how = background.has(id) ? "Its result will arrive as a message; do not ask again." : "Ask again later.";
+			// Another session or branch than the one that is told has to ask.
+			const comes = background.has(id) && !away.has(id) && owner(run) === activeSession();
+			const how = comes ? "Its result will arrive as a message; do not ask again." : "Ask again later.";
 			return reply(`${format.line(run)}\nStill working. ${how}`, run);
 		}
 		const from = offset ?? 0;

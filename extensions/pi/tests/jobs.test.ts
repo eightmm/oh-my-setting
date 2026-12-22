@@ -209,6 +209,7 @@ run("what was cancelled or already read is not told again", async (r) => {
 	const early = body(await r.tool("oms_agents", { action: "result", id, transcript: true }));
 	assert.match(early, /^r\w+ running job echo begun; sleep 60 \ds begun\n[^]*\nbegun\n/);
 	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /Still working.*do not ask again/);
+	await assert.rejects(r.tool("oms_agents", { action: "ask", task: "why?", id }), /is a command, no agent/);
 	assert.match(body(await r.tool("oms_agents", { action: "cancel", id })), /Cancelling/);
 	const second = await start(r, "echo no; exit 1");
 	let read = "";

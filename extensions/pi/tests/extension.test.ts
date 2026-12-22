@@ -840,6 +840,7 @@ run("agents go on over /new; their result waits for the session that asked", asy
 	rmSync(join(r.home, "open"));
 	const third = (await hold("three")).details.run.id;
 	await r.replace("new", "session-3");
+	assert.match(body(await r.tool("oms_agents", { action: "result", id: third })), /Still working\. Ask again later\.$/);
 	writeFileSync(join(r.home, "open"), "");
 	await until("a notice", () => r.notes.some((n) => n.includes(third)));
 	assert.equal(told().length, 2, "not told to a session that did not ask");
@@ -1667,6 +1668,82 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	const got = body(await later);
 	assert.match(got, new RegExp(`^r\\w+ waits for its plan to reset at ${clock(reset)}; its result will arrive as a message\\.`));
 	await until("its result after the reset", () => r.messages.some((m) => /and then\?/.test(JSON.stringify(m.message.details))));
+});
+
+run("a follow-up to a write run that still works is told to it, or refused with the reason", async (r) => {
+	const write = { action: "delegate", write: true, background: true };
+	const start = async (provider: string, task: string) => {
+		const { details } = await r.tool("oms_agents", { ...write, task, provider });
+		await until(`${provider} works`, () => existsSync(join(r.home, `task.${provider}`)) && r.status.some((s) => s?.includes(provider)));
+		return details.run.id as string;
+	};
+	const claude = await start("claude", "FAKE=steer");
+	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
+	// A steering message cannot change the existing worker's timeout.
+	await assert.rejects(r.tool("oms_agents", { ...write, task: "different deadline", timeout_minutes: 2, id: claude }), /a follow-up continues a read-only run only/);
+	assert.ok(!existsSync(join(r.home, "more.claude")), "the rejected deadline did not reach the worker");
+	const told = await r.tool("oms_agents", { ...write, task: "and b.txt", id: claude });
+	assert.match(body(told), new RegExp(`^${claude} acknowledged it: its CLI took it in`));
+	assert.match(readFileSync(join(r.home, "more.claude"), "utf8"), /and b\.txt/);
+	await until("one result", () => r.messages.length === 1);
+
+	// Told only to start a new run, a model would put a second writer beside this one.
+	const codex = await start("codex", "FAKE=gate");
+	const why = new RegExp(`run ${codex} is on codex, which takes no instruction during a run; cancel it, or start a new run when it has ended$`);
+	for (const asked of [write, { action: "delegate" }]) await assert.rejects(r.tool("oms_agents", { ...asked, task: "and c.txt", id: codex }), why);
+	writeFileSync(join(r.home, "open"), "");
+	await until("its own result", () => r.messages.length === 2);
+	assert.equal(r.calls().length, 2, "no follow-up started a worker");
+});
+
+run("a follow-up arrives under any id Pi gives a call, once for each", async (r) => {
+	const { id } = (await r.tool("oms_agents", { action: "ask", task: "FAKE=listen", provider: "claude", background: true })).details.run;
+	await until("it reads", () => r.status.some((s) => s?.includes("listening")));
+	// Of OpenAI's Responses Pi joins the ids of the call and the item, which can have over 400 characters. Two can share all but the end.
+	const tell = (end: string, task: string) =>
+		r.tools.oms_agents.execute(`call_${"c".repeat(24)}|${"i".repeat(420)}${end}`, { action: "ask", task, id }, undefined, undefined, r.ctx);
+	for (const [end, task] of [["1", "and b.txt"], ["2", "and c.txt"], ["2", "and c.txt"]] as const) {
+		assert.match(body(await tell(end, task)), new RegExp(`^${id} acknowledged it: its CLI took it in`));
+	}
+	const { details } = await r.tool("oms_agents", { action: "result", id });
+	assert.deepEqual(details.run.instructions.map(({ text }: { text: string }) => text), ["and b.txt", "and c.txt"]);
+	assert.equal(r.calls().length, 1);
+});
+
+run("a call that waits for a run already at work in the background hears of its end once, and a follow-up resumes it", async (r) => {
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
+	const { details } = await r.tool("oms_agents", { ...ask, background: true });
+	const waiting = r.tool("oms_agents", ask);
+	await until("it works", () => r.calls().length === 1);
+	writeFileSync(join(r.home, "open"), "");
+	const got = await waiting;
+	assert.equal(got.details.run.id, details.run.id);
+	assert.match(body(got), /let through/);
+	await new Promise((done) => setTimeout(done, 700));
+	assert.deepEqual(r.messages.map(({ message }) => message.content), [], "the same report again would cost another turn");
+	assert.equal(r.calls().length, 1);
+	const more = await r.tool("oms_agents", { action: "ask", task: "and why?", id: details.run.id });
+	assert.notEqual(more.details.run.id, details.run.id);
+	assert.equal(r.calls().length, 2);
+	assert.match(r.calls()[1] ?? "", /--resume s-claude/);
+});
+
+run("a run asked for again on another branch reports there, and none is promised where it does not", async (r) => {
+	let leaf = "first";
+	r.ctx.sessionManager.getLeafId = () => leaf;
+	r.ctx.sessionManager.getBranch = () => [{ id: "root" }, { id: leaf }];
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude", background: true };
+	const { id } = (await r.tool("oms_agents", ask)).details.run;
+	leaf = "other";
+	await r.emit("session_tree", { oldLeafId: "first", newLeafId: leaf });
+	const look = async () => body(await r.tool("oms_agents", { action: "result", id }));
+	assert.match(await look(), /Still working\. Ask again later\.$/);
+	assert.match(body(await r.tool("oms_agents", ask)), new RegExp(`^An identical run is already working: ${id}.* its result will arrive as a message`));
+	assert.match(await look(), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+	writeFileSync(join(r.home, "open"), "");
+	await until("its end", () => r.messages.length > 0 || r.notes.some((note) => note.includes(id)));
+	assert.equal(r.messages[0]?.message.details.run.id, id);
+	assert.equal(r.calls().length, 1);
 });
 
 /** What Pi gives a TUI: a widget slot, a theme and the context share. */
