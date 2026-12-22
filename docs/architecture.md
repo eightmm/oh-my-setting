@@ -1104,7 +1104,11 @@ the reason, and the pause before the next try doubles up to 15 minutes.
 `oms ci` is the one that waits, as a background command like any other. It ends
 with the failed checks and the end of their logs, so one failure is one message. It follows
 the commit it began with, whatever is committed meanwhile; a new watch in the same worktree
-ends the one before silently. With `--reviews` it goes on until others wrote something it
+ends the one before silently. Watches take over one at a time, under `cache/work.lock`, so of
+several that start at once one stays; one that waits two seconds for its turn in vain ends
+with an error. If the one before may still be at work and cannot be told, as its cancel cannot
+be saved, it stays the only watch, and the new one ends with an error that names it.
+With `--reviews` it goes on until others wrote something it
 has not told yet, also between two watches, or the pull request is closed. Their words come
 quoted, with their role in the repository, and logs under a line that they are output, not
 instructions. `--now` looks once instead: the checks, failed logs, every review and comment
@@ -1113,7 +1117,8 @@ the checks passed and nothing waits for an answer (so with 1 where there are no 
 a repository without CI), and it tells a later watch nothing. Names, logs and remarks lose
 controls, line separators, direction marks and invisible characters before they are quoted,
 so none can hide words or start a line of OMS's own. A watch of a commit takes over the watch of
-its pull request once it knows it, and the other way round: the key is `owner/name#N`.
+its pull request once it knows it, and the other way round: the key is `owner/name#N`. If the
+watch of the pull request began later, that of the commit ends instead.
 `--pr N` (or `https://github.com/OWNER/REPO/pull/N`, no other host) follows a pull request
 instead of the commit here, at its head when asked; a watch ends when the pull request moves
 on, and a new watch of the same one from the same worktree ends the one before. It never pushes,

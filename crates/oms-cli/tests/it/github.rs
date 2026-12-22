@@ -1,5 +1,5 @@
 //! What GitHub says, through a stand-in for `gh`.
-use crate::rig::{Client, Rig, eventually};
+use crate::rig::{Client, ReadOnly, Rig, alive, eventually};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::symlink, path::Path, process::Output, time::Instant};
 
@@ -809,18 +809,24 @@ fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
         let run = c.call("agent.get", json!({"id": id})).unwrap();
         run["run"]["status"] == "running"
     };
-    assert!(running(&mut c, &second));
-    c.call("agent.cancel", json!({"id": second})).unwrap();
-    assert_eq!(c.wait(&second)["status"], "cancelled");
     // A pull request is owner/name#N: another repository's #5 is another one.
     let head = rig.git(&["rev-parse", "HEAD"]);
     let pr = json!({"data": {"repository": {"pullRequest": {"headRefOid": head.trim()}}}});
     rig.put("gh-pr.json", &pr.to_string());
-    let pending = on(&[check("a", "IN_PROGRESS", "", START)]);
-    answer(&rig, pending, &[pull(5, "OPEN", "@HERE@")]);
     let here = start(&mut c, &format!("{command} --pr 5"));
     let other = format!("{command} --pr https://github.com/other/thing/pull/5");
     let there = start(&mut c, &other);
+    // Before a watch looks at the checks, it takes the work.
+    let asked = ["owner=someone", "oid=", "pr=5"];
+    let looks = |call: &str| asked.iter().all(|word| call.contains(word));
+    let looked = || rig.read("gh-calls").lines().any(looks);
+    eventually("it has the work", looked);
+    assert!(running(&mut c, &second) && running(&mut c, &here));
+    // The commit's watch learns only now that this is its pull request, and that a later
+    // watch follows it.
+    let pending = on(&[check("a", "IN_PROGRESS", "", START)]);
+    answer(&rig, pending, &[pull(5, "OPEN", "@HERE@")]);
+    assert_eq!(c.wait(&second)["status"], "cancelled");
     assert!(running(&mut c, &here) && running(&mut c, &there));
     // The commit's watch knows its pull request, and so ends that one's; and back.
     let again = start(&mut c, &command);
@@ -831,6 +837,110 @@ fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
     for id in [there, last] {
         c.call("agent.cancel", json!({"id": id})).unwrap();
     }
+}
+
+#[test]
+fn a_watch_that_cannot_end_the_one_before_leaves_the_work_to_it_unless_that_is_over() {
+    // Nothing is read-only to root.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let rig = rig();
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let pr = json!({"data": {"repository": {"pullRequest": {"headRefOid": head.trim()}}}});
+    rig.put("gh-pr.json", &pr.to_string());
+    let says = |check: Value| answer(&rig, on(&[check]), &[pull(5, "OPEN", "@HERE@")]);
+    says(check("a", "IN_PROGRESS", "", START));
+    let (mut c, mut peer) = (rig.serve(), rig.serve());
+    let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
+    let start = |c: &mut Client, more: &str| {
+        let params = json!({
+            "command": format!("{} ci --every 1 {more}", env!("CARGO_BIN_EXE_oms")),
+            "cwd": rig.repo.display().to_string(),
+            "env": {"PATH": &path, "HOME": rig.home.display().to_string()}
+        });
+        let run = c.call("job.start", params).unwrap()["run"].take();
+        run["id"].as_str().unwrap().to_string()
+    };
+    let status = |c: &mut Client, id: &str| {
+        let mut run = c.call("agent.get", json!({"id": id})).unwrap();
+        run["run"]["status"].take()
+    };
+    let runs = rig.home.join(".local/state/oms/runs");
+    let record = |id: &str| -> Value {
+        serde_json::from_slice(&fs::read(runs.join(id).join("run.json")).unwrap()).unwrap()
+    };
+    let pid = |id: &str| {
+        let on_record = || record(id)["child"]["pid"].is_i64();
+        eventually("its process is on record", on_record);
+        record(id)["child"]["pid"].to_string()
+    };
+
+    let first = start(&mut c, "--pr 5");
+    pid(&first);
+    // One call for its head, and one for the checks once the work is its own.
+    eventually("it looks", || calls(&rig) >= 2);
+    let held = ReadOnly::new(&[&runs.join(&first)]);
+    let there = start(&mut c, "--pr https://github.com/other/thing/pull/5");
+    // They wait in `gh` for the head of the pull request, and take the work all at once.
+    let at_once = |c: &mut Client| -> Vec<String> {
+        let asked = || rig.read("gh-calls").matches("{headRefOid}").count();
+        eventually("the others have asked", || asked() >= 2);
+        let before = asked();
+        rig.put("gh.hold-", "");
+        let all: Vec<_> = (0..6).map(|_| start(c, "--pr 5")).collect();
+        eventually("all ask", || asked() == before + all.len());
+        fs::remove_file(rig.home.join("gh.hold-")).unwrap();
+        all
+    };
+    let mut later = at_once(&mut c);
+    // The commit's watch learns only from its first look that this is its pull request.
+    later.push(start(&mut c, ""));
+    for id in later {
+        let run = c.wait(&id);
+        let text = run["summary"].as_str().unwrap();
+        assert_eq!(run["status"], "failed", "{text}");
+        assert!(
+            text.contains(&format!("run {first} goes on"))
+                && text.contains("could not be saved (Permission denied")
+                && text.contains("Cancel that run, then start this watch again"),
+            "{text}"
+        );
+    }
+    assert_eq!(status(&mut c, &first), "running");
+    drop(held);
+    // It kept the work through all of that, so the next ones find it, and one stays.
+    let all = at_once(&mut c);
+    assert_eq!(c.wait(&first)["status"], "cancelled");
+    let left = |c: &mut Client| {
+        let running = all.iter().filter(|id| status(c, id) == "running");
+        running.count()
+    };
+    eventually("one stays", || left(&mut c) == 1);
+    let next = start(&mut c, "");
+    eventually("the next one ends it", || left(&mut c) == 0);
+    for id in [&next, &there] {
+        assert_eq!(status(&mut c, id), "running");
+    }
+
+    // Nobody would hear of one whose core is gone, so it holds up no other.
+    let held = ReadOnly::new(&[&runs.join(&next)]);
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    assert!(alive(&pid(&next)));
+    let last = start(&mut peer, "");
+    let its = pid(&last);
+    // Nor does one that ended, though its record could not say so.
+    let also = ReadOnly::new(&[&runs.join(&last)]);
+    says(done("a", "SUCCESS"));
+    eventually("it ends", || !alive(&its));
+    assert_eq!(record(&last)["status"], "running");
+    let end = start(&mut peer, "");
+    let run = peer.wait(&end);
+    assert_eq!(run["status"], "succeeded", "{run}");
+    drop((held, also));
+    let run = peer.wait(&last);
+    assert_eq!(run["status"], "succeeded", "{run}");
 }
 
 #[test]

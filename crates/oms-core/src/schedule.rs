@@ -12,7 +12,7 @@ use crate::{
     runs::{Manager, Notice, lock},
     scrub,
     store::{Store, write_atomic},
-    types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus},
+    types::{Action, Failure, FailureKind, Result, RunStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -550,19 +550,10 @@ pub struct Change {
     pub approved: bool,
 }
 
-/// A run's record, or none once it is pruned, as only a run that has ended is. An error
-/// means that it is there and could not be read: the run may still go on.
-fn known(store: &Store, run: &str) -> Result<Option<RunRecord>> {
-    match store.load(run) {
-        Err(_) if !store.dir(run).try_exists()? => Ok(None),
-        found => found.map(Some),
-    }
-}
-
 /// Cancels a run that has not begun, also one whose owner died: the core that settles it
 /// looks for the same mark. Says why a run may start all the same.
 fn call_off(store: &Store, run: &str) -> std::result::Result<(), String> {
-    let found = match known(store, run) {
+    let found = match store.known(run) {
         Ok(Some(found)) => found,
         Ok(None) => return Ok(()),
         // It may be at work, which the mark would stop too.

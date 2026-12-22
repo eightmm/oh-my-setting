@@ -2,7 +2,7 @@
 
 use super::{
     CiOn, Do, ENDED, Fire, KEEP, LATE, LOST, Offset, Outcome, PASS, Schedule, State, UNREAD, When,
-    known, load, local_offset, settled, tick_lock, under_lock,
+    load, local_offset, settled, tick_lock, under_lock,
 };
 use crate::{
     blocking,
@@ -30,7 +30,7 @@ pub struct Going {
 /// A run's status, and whether it still goes on: one whose owner died does not,
 /// though no core has settled it yet. None once it is pruned; an error says nothing of it.
 pub(super) fn going(store: &Store, id: &str) -> Result<Option<Going>> {
-    let Some(run) = known(store, id)? else {
+    let Some(run) = store.known(id)? else {
         return Ok(None);
     };
     let why = run.error.as_ref().map(|e| e.message.clone());

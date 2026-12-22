@@ -3,6 +3,7 @@ use super::{
     clock::daily,
     dispatch::{agent_due, going},
 };
+use crate::types::RunRecord;
 use std::process::Command;
 
 /// New York's rules of 2026: EDT from 8 March 07:00 UTC to 1 November 06:00 UTC.

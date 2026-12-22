@@ -65,9 +65,14 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
     let me = me.filter(|me| store.load(me).is_ok_and(|run| run.action == Action::Job));
     let place = here.worktree.display().to_string();
     if let Some(me) = &me {
+        // A later watch of the same worktree, or of the same pull request from there, ends
+        // this one without a word: `owner/name#N` stands for a pull request, which a watch
+        // of a commit takes as well once it knows its own.
         let pull = here.asked();
         let key: Vec<&str> = ["ci", &*place].into_iter().chain(pull.as_deref()).collect();
-        replace(&store, &key, me)?;
+        if !store.take_over(&key, None, me)? {
+            return Ok(ExitCode::SUCCESS);
+        }
     }
     let verdict = tokio::select! {
         verdict = wait(&store, &here, &asked, me.as_deref()) => verdict?,
@@ -89,17 +94,6 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
 /// anything is left out or quoted: `redact` knows a key by its first line.
 fn clean(text: &str, lines: bool) -> String {
     scrub::redact(&scrub::visible(text, lines)).into_owned()
-}
-
-/// A later watch of the same worktree, or of the same pull request from there, ends
-/// this one without a word: `["ci", worktree]` for a commit, with `owner/name#N` for a
-/// pull request, which a watch of a commit takes as well once it knows its own.
-fn replace(store: &Store, key: &[&str], me: &str) -> Result<()> {
-    if let Some(old) = store.take_over(key, me)? {
-        // It may be long gone.
-        let _ = store.request_cancel(&old);
-    }
-    Ok(())
 }
 
 async fn replaced(store: &Store, me: Option<&str>) {
@@ -153,7 +147,9 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
             let key = format!("{}#{}", pull.repo, pull.number).to_lowercase();
             if claimed.as_ref() != Some(&key) {
                 let place = here.worktree.display().to_string();
-                replace(store, &["ci", &place, &key], me)?;
+                if !store.take_over(&["ci", &place, &key], Some(&["ci", &place]), me)? {
+                    return Ok(Verdict::Good("another watch goes on instead".into()));
+                }
                 claimed = Some(key);
             }
         }

@@ -2,7 +2,7 @@
 //! `result.md`, `transcript.txt` and `change.patch`. Files are private to the user.
 use crate::{
     process,
-    types::{Action, Failure, FailureKind, Happened, Result, RunRecord, TaskEvent},
+    types::{Action, Failure, FailureKind, Happened, ProcessId, Result, RunRecord, TaskEvent},
 };
 use std::{
     fs,
@@ -257,6 +257,14 @@ impl Store {
     pub fn load(&self, id: &str) -> Result<RunRecord> {
         read_record(id, self.checked(id)?)
     }
+    /// Only a missing run directory means the record is gone. A read failure alone
+    /// says nothing about whether the run is still at work.
+    pub(crate) fn known(&self, id: &str) -> Result<Option<RunRecord>> {
+        match self.load(id) {
+            Err(_) if plain_id(id) && !self.dir(id).try_exists()? => Ok(None),
+            found => found.map(Some),
+        }
+    }
     pub fn put(&self, id: &str, name: &str, text: &str) -> Result<()> {
         write_atomic(&self.dir(id).join(name), text.as_bytes())
     }
@@ -475,11 +483,68 @@ impl Store {
         self.root.join("history")
     }
 
-    /// Makes `me` the run that does this work from now on, and names the one before.
-    pub fn take_over(&self, work: &[&str], me: &str) -> Result<Option<String>> {
-        let old = self.recall("work", work).filter(|old| old != me);
+    /// Tells the watch that has this work to end and gives the work to `me`; false when it
+    /// is `me` that has to end. One process at a time does all of it, so of several that
+    /// start at once each finds the one before it. `first` is the work `me` began with, for
+    /// one it learns of only later: a watch that took this one since is the later of the
+    /// two and keeps it. So does one that may be at work and cannot be told; the error
+    /// names it.
+    pub fn take_over(&self, work: &[&str], first: Option<&[&str]>, me: &str) -> Result<bool> {
+        let busy = "is starting a watch; start this one again";
+        let _turn = self.hold("cache/work.lock", busy)?;
+        // Told to end itself, it ends no other.
+        if self.cancel_requested(me) {
+            return Ok(false);
+        }
+        let file = |work: &[&str]| self.cache().join(crate::cache::name("work", work));
+        let old = match fs::read_to_string(file(work)) {
+            Ok(old) if old != me && plain_id(&old) && !self.cancel_requested(&old) => Some(old),
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                let file = file(work);
+                let text = format!("cannot tell who watches here: {}: {e}", file.display());
+                return Err(Failure::new(FailureKind::Unknown, text));
+            }
+            _ => None,
+        };
+        if let Some(old) = old
+            && let Some(run) = self.known(&old).map_err(|e| {
+                Failure::new(
+                    e.kind,
+                    format!(
+                        "run {old} may go on watching here; cannot read its record ({})",
+                        e.message
+                    ),
+                )
+            })?
+            && run.status.is_live()
+        {
+            if run.action != Action::Job || run.id != old {
+                return Err(Failure::invalid(format!(
+                    "cannot verify the watch job {old}; nothing was cancelled"
+                )));
+            }
+            // Its end may not have been saved, and one whose core is gone tells nobody.
+            let alive = |p: &Option<ProcessId>| p.as_ref().is_none_or(process::is_alive);
+            let heard = alive(&run.owner) && alive(&run.child);
+            let taken = |work| fs::metadata(file(work)).and_then(|m| m.modified()).ok();
+            if heard && first.is_some_and(|first| taken(work) > taken(first)) {
+                self.request_cancel(me)?;
+                return Ok(false);
+            }
+            if let Err(e) = self.request_cancel(&old)
+                && heard
+            {
+                let text = format!(
+                    "run {old} goes on watching here, with the commit it began with, as its \
+                     cancel could not be saved ({}), so this watch ends. Cancel that run, then \
+                     start this watch again",
+                    e.message
+                );
+                return Err(Failure::new(e.kind, text));
+            }
+        }
         self.remember("work", work, me)?;
-        Ok(old.filter(|old| self.checked(old).is_ok()))
+        Ok(true)
     }
 
     /// One word about something, for every process of this user.
@@ -973,6 +1038,7 @@ impl Tail {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::RunStatus;
 
     #[test]
     fn a_legacy_group_survives_pruning_while_its_owner_is_running() {
@@ -998,6 +1064,136 @@ mod tests {
         fs::write(&file, record.to_string()).unwrap();
         store.prune_groups(0);
         assert!(!file.exists() && !store.keep_group(&id));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A record of `status` whose owner and process are this test, in a store.
+    fn watch(store: &Store, status: RunStatus) -> String {
+        let id = store.new_id().unwrap();
+        let (action, mode) = (Action::Job, crate::types::Mode::ReadOnly);
+        let mut run = RunRecord::new(id.clone(), action, mode, "ci".into(), "/p".into());
+        let me = process::identify(std::process::id() as i32);
+        (run.status, run.owner, run.child) = (status, me.clone(), me);
+        store.save(&run).unwrap();
+        id
+    }
+
+    #[test]
+    fn of_all_watches_of_one_work_the_latest_stays_and_no_two_end_each_other() {
+        let root = std::env::temp_dir().join(format!("oms-v2-work-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let watch = || watch(&store, RunStatus::Running);
+        let take = |work: &[&str], id: &str| store.take_over(work, None, id).unwrap();
+        let has = |work: &[&str]| store.recall("work", work).unwrap();
+        let told = |id: &str| store.cancel_requested(id);
+
+        let work = ["ci", "/at-once"];
+        let all: Vec<_> = (0..4).map(|_| watch()).collect();
+        let gate = std::sync::Barrier::new(all.len());
+        std::thread::scope(|s| {
+            for id in &all {
+                s.spawn(|| {
+                    gate.wait();
+                    assert!(take(&work, id));
+                });
+            }
+        });
+        let left: Vec<_> = all.into_iter().filter(|id| !told(id)).collect();
+        assert_eq!(left, [has(&work)]);
+
+        // The watch of a commit learns late which pull request is its own. It ends one
+        // that was there before it began, and leaves the work to one that came since.
+        let (commit, pull) = (["ci", "/late"], ["ci", "/late", "o/n#5"]);
+        let late = |id: &str| store.take_over(&pull, Some(&commit), id).unwrap();
+        let (before, slow) = (watch(), watch());
+        assert!(take(&pull, &before) && take(&commit, &slow) && late(&slow));
+        assert!(told(&before) && !told(&slow));
+        let (next, since) = (watch(), watch());
+        assert!(take(&commit, &next) && told(&slow));
+        // More than a tick of the clock that dates files.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(take(&pull, &since) && !late(&next));
+        assert!(told(&next) && !told(&since));
+        // One that was told to end may be slow to notice. It takes no other along.
+        assert!(!late(&slow) && !take(&commit, &slow) && !take(&pull, &next));
+        assert!(!told(&since));
+        assert_eq!((has(&commit), has(&pull)), (next, since));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_watch_ends_none_that_is_over_and_none_goes_unseen_that_may_be_at_work() {
+        let root = std::env::temp_dir().join(format!("oms-v2-over-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let running = || watch(&store, RunStatus::Running);
+        let work = ["ci", "/p"];
+        let take = |id: &str| store.take_over(&work, None, id);
+        let has = || store.recall("work", &work).unwrap();
+
+        // One that ended is left alone, and one that was pruned does not come back.
+        let (ended, pruned) = (watch(&store, RunStatus::Succeeded), running());
+        assert!(take(&ended).unwrap() && take(&pruned).unwrap());
+        assert!(!store.cancel_requested(&ended));
+        fs::remove_dir_all(store.dir(&pruned)).unwrap();
+        let old = running();
+        assert!(take(&old).unwrap() && !store.dir(&pruned).exists());
+
+        // While another process is at it, nothing changes, and the wait has an end.
+        let turn = store.hold("cache/work.lock", "").unwrap();
+        let (me, began) = (running(), std::time::Instant::now());
+        let busy = take(&me).unwrap_err().message;
+        assert!(
+            busy.contains("another process is starting a watch"),
+            "{busy}"
+        );
+        assert!(began.elapsed().as_secs() < 20 && has() == old && !store.cancel_requested(&old));
+        drop(turn);
+
+        // Nothing is read-only to root.
+        if !rustix::process::geteuid().is_root() {
+            let dir = store.dir(&old);
+            let mode = |mode| {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            };
+            // Whose record nobody can read may be at work, if no cancel reaches it.
+            store.put(&old, "run.json", "{").unwrap();
+            mode(0o500);
+            let unsure = take(&me).unwrap_err().message;
+            assert!(unsure.contains(&format!("run {old} may go on")), "{unsure}");
+            assert_eq!(has(), old);
+            // One that was told before needs no other word.
+            mode(0o700);
+            store.request_cancel(&old).unwrap();
+            mode(0o500);
+            assert!(take(&me).unwrap() && has() == me);
+            mode(0o700);
+        }
+
+        // A missing record is not a pruned run. A damaged claim must never cancel a worker.
+        let worker = running();
+        let mut record = store.load(&worker).unwrap();
+        record.action = Action::Ask;
+        store.save(&record).unwrap();
+        store.remember("work", &work, &worker).unwrap();
+        let next = running();
+        let result = take(&next);
+        assert!(
+            !store.cancel_requested(&worker),
+            "cancelled an unrelated worker"
+        );
+        assert!(result.is_err());
+        fs::remove_file(store.dir(&worker).join("run.json")).unwrap();
+        assert!(take(&next).is_err());
+        assert_eq!(has(), worker);
+        assert!(!store.cancel_requested(&worker));
+
+        // Nor is the work free because nobody can read whose it is.
+        let file = store.cache().join(crate::cache::name("work", &work));
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        let unread = take(&running()).unwrap_err().message;
+        assert!(unread.contains(&file.display().to_string()), "{unread}");
         fs::remove_dir_all(root).unwrap();
     }
 
