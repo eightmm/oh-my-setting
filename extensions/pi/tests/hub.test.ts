@@ -364,8 +364,8 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 		key, runs, succeeded, median_secs, verified: { yes: 0, of: 0 }, adopted: { yes: 0, of: 0 },
 	});
 	const usage = { summary: { by: "route", groups: [
-		{ ...group("codex/gpt-example", 5, 4, 12), verified: { yes: 1, of: 2 }, adopted: { yes: 0, of: 1 } },
-		group("second/gpt-example", 3, 1, null),
+		{ ...group("codex/gpt-example", 5, 4, 12), input_tokens: 1200, output_tokens: 90, cached_tokens: 400, verified: { yes: 1, of: 2 }, adopted: { yes: 0, of: 1 } },
+		{ ...group("second/gpt-example", 3, 1, null), credits: 4.2, input_tokens: 0, output_tokens: 0 },
 		group("pi/openai-codex/gpt-example", 7, 6, 20),
 		group("pi/gpt-example", 99, 99, 99),
 	] }, text: "" };
@@ -417,6 +417,9 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 	assert.match(h.text(), /pi: logged in[^]*28d · 7 runs · success 6\/7 · median run 20s/);
 	assert.match(h.text(), /second: logged in[^]*28d · 3 runs · success 1\/3 · median run unknown/);
 	assert.match(h.text(), /paid: logged in[^]*28d history unknown/);
+	assert.match(h.text(), /1200 tokens in, 90 out · reported cache reads 400 \(33\.3% of input\)/);
+	assert.match(h.text(), /4\.2 credits/);
+	assert.doesNotMatch(h.text(), /\b0 tokens in|NaN/);
 	assert.doesNotMatch(h.text(), /99 runs|verified 0\/0|adopted 0\/0/);
 	await h.press(ESC as string);
 	for (const width of [25, 40, 80]) {
@@ -523,7 +526,8 @@ test("the projects tab shows each project in counts, and enter lists that projec
 	assert.match(shown, /enter its runs/);
 	await h.press(ENTER as string);
 	assert.deepEqual(h.calls.filter(([m]) => m === "agent.list").at(-1)?.[1], { limit: 50, cwd: "/p/api" });
-	assert.match(h.text(), /OMS {2}in api {2}agents[^]*esc all projects/);
+	assert.match(h.text(), /OMS {2}› agents .*  in api[^]*esc all projects/);
+	assert.match(h.hub.render(32).join("\n"), /OMS  › agents  in api/);
 	// Escape lists every project's runs again; a second one closes.
 	await h.press(ESC as string);
 	assert.deepEqual(h.calls.filter(([m]) => m === "agent.list").at(-1)?.[1], { limit: 50 });
@@ -553,7 +557,7 @@ const patch = {
 test("a patch is read file by file, whatever its text tries", async () => {
 	const h = open([written, base], { "agent.patch": patch });
 	await h.settle();
-	assert.match(h.text(), /tokens in, 7 out · verdict: not judged yet\n +\+2 -2 +a\.ts\n +\+0 -0 +new\.ts\n +binary +logo\.png/);
+	assert.match(h.text(), /tokens in, 7 out · cache reads unknown · verdict: not judged yet\n +\+2 -2 +a\.ts\n +\+0 -0 +new\.ts\n +binary +logo\.png/);
 	assert.match(h.text(), /Not in a patch as written .*data\/\. Kept in/);
 	assert.doesNotMatch(h.text(), /git -C|No file was changed/);
 	await h.hub.load();

@@ -1,7 +1,7 @@
 // Plain text for the model, the footer and non-TUI modes.
 import { randomBytes } from "node:crypto";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
-import { type Candidate, type GroupReport, isLive, type Methods, type Provider, type Run, type Shelf, type TaskEvent } from "./protocol.ts";
+import { type Candidate, type GroupReport, isLive, type Methods, type Provider, type Run, type Shelf, type TaskEvent, type UsageGroup } from "./protocol.ts";
 
 /** Worker text is untrusted: no escape sequence of it may reach the terminal. */
 export const clean = (text: string): string =>
@@ -24,6 +24,21 @@ export const flat = (text: string): string => clean(text).replace(/\s+/g, " ").t
 
 export function seconds(run: Run, now = Date.now() / 1000): number {
 	return Math.max(0, Math.round((run.finished_at ?? now) - (run.started_at ?? run.created_at)));
+}
+
+/** The ledger counts positive reads within input. Missing and zero reads
+ * were indistinguishable, so this is not a provider cache hit rate. */
+export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" | "cached_tokens" | "credits">): string {
+	const { input_tokens: input, output_tokens: output, cached_tokens: read, credits } = usage;
+	const parts: string[] = [];
+	if (input !== undefined && output !== undefined && (input > 0 || output > 0)) {
+		parts.push(`${input} tokens in, ${output} out`);
+		parts.push(read && read > 0 && read <= input
+			? `reported cache reads ${read} (${(100 * read / input).toFixed(1)}% of input)`
+			: "cache reads unknown");
+	}
+	if (credits != null) parts.push(`${credits} credits`);
+	return parts.join(" · ");
 }
 
 /** The agent, or for a job what it runs. */

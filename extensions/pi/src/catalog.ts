@@ -77,7 +77,7 @@ function history({ p, m }: Route, usage?: UsageGroup[]): string[] {
 	return [[`28d · ${row.runs} run${row.runs === 1 ? "" : "s"} · success ${row.succeeded}/${row.runs} · median run ${median}`,
 		...(row.verified.of ? [`verified ${row.verified.yes}/${row.verified.of}`] : []),
 		...(row.adopted.of ? [`adopted ${row.adopted.yes}/${row.adopted.of}`] : []),
-	].join(" · ")];
+	].join(" · "), fmt.spent(row)].filter(Boolean);
 }
 
 function details({ p, m }: Route, usage?: UsageGroup[]): string {

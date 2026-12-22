@@ -13,6 +13,7 @@ import { goals } from "./goal.ts";
 import { command, jobs, type Told, within } from "./jobs.ts";
 import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, ROUTE_PREFERENCES, type RouteRequirements, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
 import { Hud, type HudHeight, type HudMode } from "./hud.ts";
+import { installFooter } from "./footer.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
@@ -68,7 +69,7 @@ const KEPT = Symbol.for("oms-v2.kept");
 const CHOSEN = Symbol.for("oms-v2.chosen");
 const shelf = globalThis as {
 	[KEPT]?: Kept;
-	[CHOSEN]?: { advisor: Mode; deferred?: Deferred[]; limited?: boolean; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
+	[CHOSEN]?: { advisor: Mode; deferred?: Deferred[]; limited?: boolean; footer?: boolean; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
 };
 
 const ADVISOR: Record<Mode, string> = {
@@ -872,9 +873,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off [account]], footer oms|pi, hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "projects", "quota", "models", "models all", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "projects", "quota", "models", "models all", "doctor", "cancel", "use", "paid", "paid off", "footer oms", "footer pi", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -886,6 +887,11 @@ export default function oms(pi: ExtensionAPI): void {
 					await use(ctx, value);
 				} else if (verb === "paid") {
 					paidCommand(ctx, value, args.trim().split(/\s+/)[2]);
+				} else if (verb === "footer" && (value === "oms" || value === "pi")) {
+					if (ctx.mode !== "tui") throw new Error("Footer selection needs an interactive terminal");
+					if (value === "oms") installFooter(ctx, pi);
+					else if (chosen.footer) ctx.ui.setFooter(undefined);
+					chosen.footer = value === "oms";
 				} else if (verb === "hud" && HUDS.includes(value as HudMode)) {
 					const note = await hud.set(ctx, (chosen.hud = value as HudMode));
 					if (note) ctx.ui.notify(note, "info");
@@ -906,7 +912,7 @@ export default function oms(pi: ExtensionAPI): void {
 					if (TABS.includes(tab as Tab) && tab !== "memory" && tab !== "schedules") {
 						await open(ctx, tab as Tab, tab === "models" && value === "all");
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off], footer oms|pi, hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -950,6 +956,7 @@ export default function oms(pi: ExtensionAPI): void {
 			hud.height = chosen.height ?? height;
 			hud.mouse = mouse;
 			hud.start(ctx);
+			if (chosen.footer && ctx.mode === "tui") installFooter(ctx, pi);
 			hud.pointer();
 		});
 		const handed = await passing.arrive(ctx, (from) => goal.arrive(ctx, from));

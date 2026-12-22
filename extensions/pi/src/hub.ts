@@ -480,10 +480,9 @@ export class Hub implements Component {
 	render(width: number): string[] {
 		const { theme } = this.host;
 		const rule = theme.fg("borderMuted", "─".repeat(width));
-		const tabs = TABS.flatMap((t) => {
-			const name = t === "providers" ? "subscriptions" : t;
-			return t === this.tab ? [theme.bold(theme.fg("accent", name))] : width < 68 ? [] : [theme.fg("dim", name)];
-		});
+		const label = (tab: Tab) => tab === "providers" ? "subscriptions" : tab;
+		const active = theme.bold(theme.fg("accent", `› ${label(this.tab)}`));
+		const tabs = TABS.map((tab) => tab === this.tab ? active : theme.fg("dim", label(tab))).join("  ");
 		const run = this.current;
 		// A patch whose verify command failed is not offered; `a` still applies it. What a
 		// verify of a run wrote is never applied.
@@ -510,11 +509,12 @@ export class Hub implements Component {
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
 		// After the body, which knows where a diff is scrolled to.
 		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
-		const title = this.reader ? theme.fg("accent", place + this.reader.title) : [
-			this.tab === "agents" && this.host.session ? (this.sessionOnly ? "Started here (s)" : "All sessions (s)") : "",
-			this.tab === "agents" && this.only ? theme.fg("accent", `in ${format.clean(this.only.name)}`) : "",
-			...tabs,
-		].filter(Boolean).join("  ");
+		const scope = this.tab === "agents" ? [
+			this.host.session ? (this.sessionOnly ? "Started here (s)" : "All sessions (s)") : "",
+			this.only ? `in ${format.flat(this.only.name)}` : "",
+		].filter(Boolean).join("  ") : "";
+		const nav = visibleWidth(tabs) + visibleWidth(scope) + 8 <= width ? tabs : active;
+		const title = this.reader ? theme.fg("accent", place + this.reader.title) : nav + (scope ? `  ${theme.fg("muted", scope)}` : "");
 		const foot = this.problem
 			? [theme.fg("error", format.clean(this.problem))]
 			: this.deleting
@@ -526,7 +526,7 @@ export class Hub implements Component {
 				: this.said
 					? [theme.fg("success", format.clean(this.said))]
 					: [theme.fg("dim", keys)];
-		return [rule, ` OMS  ${title}`, "", ...body, "", ...foot.map((line) => ` ${line}`), rule].map((l) =>
+		return [rule, ` ${theme.bold("OMS")}  ${title}`, "", ...body, "", ...foot.map((line) => ` ${line}`), rule].map((l) =>
 			truncateToWidth(l, width),
 		);
 	}

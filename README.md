@@ -163,9 +163,14 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models (current releases; `/oms models all` expands variants), login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |
+| `/oms footer oms`, `/oms footer pi` | two aligned rows below the editor, or restore Pi's own footer; lasts until Pi quits |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
 | `/oms hud height auto`, `/oms hud height N` | the pane above Pi follows its content again, or keeps N rows |
 | `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
+
+Pi keeps its own footer by default. `/oms footer oms` takes the single custom footer slot. `↑` and `↓` are session input and output, `R` and `W` are cache reads and writes, and `CH` is the last assistant response's read share of its prompt, not a session average. `CTX` shows current context use. The estimated dollar amount is not a bill. Narrow terminals drop secondary fields first. Other extensions' status messages stay below these rows.
+
+The Hub counts OMS workers separately. Select a finished worker or open a model's 28-day route details for reported tokens. Cache reads there are already **included** in input. A missing cache report is not evidence of a miss; the percentage compares reported reads with all recorded input, not provider cache efficiency. Don't sum Hub figures and Pi session totals.
 
 ## On the command line
 

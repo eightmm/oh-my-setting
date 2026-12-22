@@ -118,7 +118,7 @@ export function detail(run: Run, patch?: Patch, other?: Run): string {
 	// The Hub has keys in place of the advice on patches for the main model.
 	const out = [format.facts(run.patch ? { ...run, patch: null, mode: "read_only" } : run)];
 	const { usage } = run;
-	const spent = usage && (usage.credits === undefined ? `${usage.input_tokens} tokens in, ${usage.output_tokens} out` : `${usage.credits} credits`);
+	const spent = usage && format.spent(usage);
 	const verdict = run.verdict?.replace("_", " ") ?? (run.patch ? "not judged yet" : undefined);
 	const line = [spent, verdict && `verdict: ${verdict}`].filter(Boolean).join(" · ");
 	if (line) out.push(line);

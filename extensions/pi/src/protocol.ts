@@ -649,6 +649,9 @@ export interface Candidate {
 
 export interface UsageGroup {
 	key: string;
+	input_tokens?: number;
+	output_tokens?: number;
+	credits?: number | null;
 	/** Positive reported reads already included in input; absent on older cores. */
 	cached_tokens?: number | null;
 	runs: number;
