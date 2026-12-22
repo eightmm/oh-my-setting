@@ -19,10 +19,11 @@ use std::{
 };
 
 /// The packages `scripts/install.sh --with` installs; a test keeps both in step.
-const PACKAGES: [(&str, &str, &str); 3] = [
+const PACKAGES: [(&str, &str, &str); 4] = [
     ("Pi subagents", "pi-subagents", "0.91.0"),
     ("Pi lsp", "@ian-pascoe/pi-lsp", "0.15.6"),
     ("Pi mobile", "pi-mobile", "0.4.0"),
+    ("Pi charts", "@howaboua/pi-unicode-charts", "0.1.7"),
 ];
 const LANGUAGE_SERVERS: [&str; 4] = [
     "rust-analyzer",

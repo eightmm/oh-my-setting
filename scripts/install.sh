@@ -19,8 +19,9 @@ Alone, --with and --without only handle packages of an installed oms; with
 --pi or --binary they run after the installation. A package you installed
 yourself, in any version, is never replaced or removed. Packages, each pinned:
   subagents  isolated Pi child profile; no delegation tools in your main Pi
+  charts  render chart blocks as Unicode in Pi; adds a short UI prompt
   lsp     language servers (starts none until `lsp` is set in Pi's settings;
-          adds about 7,000 characters of tool descriptions to every session)
+          adds about 8,500 characters of tool descriptions to every session)
   mobile  Pi on the phone, for a machine with one user. Off until /remote, which
           stays on for every later session and starts `tailscale serve` unless
           `tailscale` is false in ~/.pi/agent/pi-mobile/config.json; removing
@@ -44,6 +45,7 @@ pin() { # the tested packages: one line each
     subagents) echo npm:pi-subagents@0.91.0 ;;
     lsp) echo npm:@ian-pascoe/pi-lsp@0.15.6 ;;
     mobile) echo npm:pi-mobile@0.4.0 ;;
+    charts) echo npm:@howaboua/pi-unicode-charts@0.1.7 ;;
     *) return 1 ;;
     esac
 }
@@ -192,6 +194,8 @@ if [ "$uninstall" = 1 ]; then
     if [ -s "$child_profile/packages" ] && [ -f "$child_profile/.oms-profile" ]; then
         if command -v pi >/dev/null && command -v node >/dev/null; then child_package without
         else echo "kept the Pi child profile (no pi or node on PATH): $child_profile"; fi
+    elif [ -d "$child_profile/npm/node_modules/pi-subagents" ]; then
+        echo "subagents: ownership not recorded; left alone: $child_profile" >&2
     fi
     if [ -s "$owned" ]; then
         if command -v pi >/dev/null && command -v node >/dev/null; then

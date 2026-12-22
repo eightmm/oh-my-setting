@@ -151,9 +151,21 @@ grep -q 'npm:@ian-pascoe/pi-lsp@0.15.5 is yours; left alone' < <(scripts/install
 sed -i 's/pi-lsp@0.15.5/pi-lsp@0.15.6/' "$settings"
 grep -q '^lsp: removed' < <(scripts/install.sh --without lsp)
 refute grep -q pi-lsp "$settings"
+# charts comes only when asked for, and a version the user chose stays theirs.
+refute grep -q pi-unicode-charts "$settings"
+grep -q '^charts: installed npm:@howaboua/pi-unicode-charts@0.1.7$' < <(scripts/install.sh --with charts)
+n=$(installs)
+grep -q '^charts: already installed' < <(scripts/install.sh --with charts)
+[ "$(installs)" = "$n" ]
+grep -q '^charts: removed' < <(scripts/install.sh --without charts)
+refute grep -q pi-unicode-charts "$settings" "$owned"
+pi install npm:@howaboua/pi-unicode-charts@0.1.6 >/dev/null
+grep -q 'pi-unicode-charts@0.1.6 is yours; left alone' < <(scripts/install.sh --with charts)
+grep -q '^charts: not installed by this script' < <(scripts/install.sh --without charts)
 refute scripts/install.sh --with nonsense 2>/dev/null
 scripts/install.sh --uninstall >/dev/null
 grep -q 'npm:mine@1.0.0' "$settings"
+grep -q 'pi-unicode-charts@0.1.6' "$settings"
 refute grep -q pi-mobile "$settings"
 refute test -e "$owned"
 

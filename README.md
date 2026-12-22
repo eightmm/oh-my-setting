@@ -65,10 +65,11 @@ options OMS sets stay away from your tmux; a plain `tmux ls` does not list them,
 
 ### Optional Pi packages
 
-Two packages that were tried with this version can be installed, each at one exact
-version, with Pi's own `pi install`:
+These optional packages use Pi's own `pi install`, each at a pinned version:
 
 ```bash
+scripts/install.sh --with subagents # optional tool-free local Pi backend, in a separate profile
+scripts/install.sh --with charts   # Unicode charts in the main Pi terminal
 scripts/install.sh --with lsp      # language servers; add --pi on a first install
 scripts/install.sh --with mobile   # Pi on the phone and voice, for a machine with one user
 scripts/install.sh --without lsp   # remove one again
@@ -77,8 +78,10 @@ scripts/install.sh --without lsp   # remove one again
 Alone, `--with` and `--without` only handle packages and never rebuild. A package you
 installed yourself, in any version, is left as it is and said so; `--without` and
 `--uninstall` remove only what this script added and recorded in
-`~/.local/state/oms/packages`, and only while the entry in Pi's settings is still
-the same. A package that Pi cannot load is removed again, or goes back to the version
+`~/.local/state/oms/packages` (or `packages` in the isolated `subagents` profile),
+and only while the corresponding entry in Pi's settings is still the same.
+Installing `subagents` does not switch workers automatically. See the
+[local-only example](docs/providers.md#optional-isolated-pi-child). A package that Pi cannot load is removed again, or goes back to the version
 before, and the others go on. Each needs a network and npm; a run that was interrupted
 can be repeated or taken back with `--without`. `mobile` does nothing until you use it:
 `/remote` opens a local port and starts `tailscale serve`, then and in every later

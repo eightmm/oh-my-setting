@@ -547,6 +547,8 @@ cannot be combined with paid consent, never waits for a plan's reset, and is ref
 when a Pi login lists the same model ID twice. It restricts the endpoint OMS calls;
 it cannot tell whether a server or tunnel there forwards requests elsewhere.
 
+<a id="optional-isolated-pi-child"></a>
+
 **Optional isolated Pi child.** `scripts/install.sh --with subagents` installs
 `pi-subagents@0.91.0` in an OMS profile, not in your main Pi session. Use
 `--without subagents` to remove that copy. A personal Pi installation of the

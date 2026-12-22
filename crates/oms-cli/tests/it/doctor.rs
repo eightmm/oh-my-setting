@@ -69,11 +69,15 @@ esac"#,
         ),
     );
     let settings = format!(
-        r#"{{"packages":["{}","npm:@ian-pascoe/pi-lsp@0.15.6","npm:pi-mobile@0.3.0"]}}"#,
+        r#"{{"packages":["{}","npm:@ian-pascoe/pi-lsp@0.15.6","npm:pi-mobile@0.3.0","npm:@howaboua/pi-unicode-charts@0.1.6"]}}"#,
         share.display()
     );
     rig.put(".pi/agent/settings.json", &settings);
-    for (name, version) in [("@ian-pascoe/pi-lsp", "0.15.6"), ("pi-mobile", "0.3.0")] {
+    for (name, version) in [
+        ("@ian-pascoe/pi-lsp", "0.15.6"),
+        ("pi-mobile", "0.3.0"),
+        ("@howaboua/pi-unicode-charts", "0.1.6"),
+    ] {
         let file = format!(".pi/agent/npm/node_modules/{name}/package.json");
         rig.put(&file, &format!(r#"{{"version":"{version}"}}"#));
     }
@@ -137,6 +141,10 @@ fn doctor_names_what_runs_beside_oms_and_keeps_secrets_off_the_screen() {
         "Pi mobile",
         &["unsupported version", "0.3.0", "tested with 0.4.0", "yours"],
     );
+    seen(
+        "Pi charts",
+        &["unsupported version", "0.1.6", "tested with 0.1.7", "yours"],
+    );
     seen("tmux", &["ready", "3.4"]);
     seen("git", &["ready", "2.43.0"]);
     seen("ssh", &["ready", "9.6"]);
@@ -187,6 +195,7 @@ fn doctor_says_what_is_wrong_and_never_fails_for_a_missing_tool() {
     assert!(line(&all, "OMS extension").contains("unsupported version"));
     assert!(line(&all, "OMS extension").contains("protocol 1; oms is"));
     assert!(line(&all, "Pi lsp").contains("available"));
+    assert!(line(&all, "Pi charts").contains("scripts/install.sh --with charts"));
     assert!(
         line(&all, "Pi mobile").contains("0.4.0"),
         "settings name it, its files are those of 0.3.0"
