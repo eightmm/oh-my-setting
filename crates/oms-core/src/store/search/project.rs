@@ -34,7 +34,8 @@ pub struct LogPage {
     /// Whether the log has more than that part, so that no match here is not yet none.
     pub partial: bool,
     pub matches: Vec<Match>,
-    /// Goes on at `to` as long as the log was only added to; none at its end.
+    /// Goes on at `to` with the same query, as long as the log was only added to; none at
+    /// its end.
     pub next: Option<String>,
 }
 
@@ -146,7 +147,7 @@ fn page(
     limit: usize,
     cap: u64,
 ) -> Result<LogPage> {
-    let from = cursor.map_or(Ok(0), |cursor| resume(file, cursor))?;
+    let from = cursor.map_or(Ok(0), |cursor| resume(file, query, cursor))?;
     let before = mark(file, size)?;
     let part = Part {
         at: 0,
@@ -170,12 +171,16 @@ fn page(
         to,
         partial: from > 0 || to < size,
         matches: found.matches,
-        next: found.next.map(|offset| write_cursor(offset, size, mark)),
+        next: found
+            .next
+            .map(|offset| write_cursor(offset, size, mark, query)),
     })
 }
 
 fn again(why: &str) -> Failure {
-    Failure::invalid(format!("{why}; search it again from the start"))
+    Failure::invalid(format!(
+        "{why}; search it again from the start, without a cursor"
+    ))
 }
 
 /// What stays the same in a log that is only added to: where it is kept, and both ends
@@ -197,25 +202,29 @@ fn mark(file: &fs::File, size: u64) -> Result<Option<u64>> {
     Ok(Some(hash.finish()))
 }
 
-fn write_cursor(offset: u64, size: u64, mark: u64) -> String {
+/// The query is only part of the check, so that the cursor does not show it.
+fn write_cursor(offset: u64, size: u64, mark: u64, query: &str) -> String {
     let mut hash = DefaultHasher::new();
     for number in [offset, size, mark] {
         hash.write_u64(number);
     }
+    hash.write(query.as_bytes());
     format!("{offset}-{size}-{:016x}", hash.finish())
 }
 
-/// Where a cursor goes on, if the log is still the one it was given out for.
-fn resume(file: &fs::File, cursor: &str) -> Result<u64> {
+/// Where a cursor goes on, if the log is still the one it was given out for, and so is
+/// the query: what another one matches before that place would be missed.
+fn resume(file: &fs::File, query: &str, cursor: &str) -> Result<u64> {
     let mut numbers = cursor.split('-').map_while(|n| n.parse().ok());
     let (Some(offset), Some(size)) = (numbers.next(), numbers.next()) else {
         return Err(Failure::invalid("this is no cursor of an earlier page"));
     };
     match mark(file, size)? {
         // Written anew it is the same, or a digit was lost in copying it.
-        Some(mark) if write_cursor(offset, size, mark) == cursor => Ok(offset),
+        Some(mark) if write_cursor(offset, size, mark, query) == cursor => Ok(offset),
         Some(_) => Err(again(
-            "the log was replaced or rewritten since that page, or this is not its cursor",
+            "the cursor is not of this exact query on this log, \
+             or the log was replaced or rewritten since that page",
         )),
         None => Err(again(
             "the log is shorter than at that page, so it was truncated or replaced",

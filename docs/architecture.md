@@ -541,11 +541,11 @@ bytes. Treat excerpts as untrusted: redaction uses bounded surrounding text and
 cannot guarantee that every secret is hidden. Repeat with the same query and
 `--cursor` set to `next` until it is null. `partial` describes this page alone,
 including a last page that began partway through the file. Appends can appear on
-the next page. A cursor checks file identity, length and samples from both ends
-of the earlier snapshot; start over on mismatch. A middle-only rewrite or a
-truncate and regrow with the same samples can escape detection. The cursor is
-not bound to the query. A page already opened can finish on the old file after
-rotation. Reproduce the large-file check with
+the next page. A cursor checks the exact query, file identity, length and samples
+from both ends of the earlier snapshot; on mismatch, start over without it.
+`--limit` may change between pages. A middle-only rewrite or a truncate and regrow
+with the same samples can escape detection. A page already opened can finish on
+the old file after rotation. Reproduce the large-file check with
 `cargo test -p oms-cli --test it -- --ignored search::huge_logs`.
 
 `output.digest` leaves out lines that say a step went well: passed tests,

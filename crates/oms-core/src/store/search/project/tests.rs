@@ -18,13 +18,17 @@ fn pages_that_end_at_the_scan_cap_add_up_while_the_log_grows() {
     add(&path, &".".repeat(CAP as usize - 3));
     add(&path, &format!("MARKER\n{}", filler(9_000)));
     add(&path, &format!("MARKER\n{}", filler(9_000)));
-    let look = |cursor: Option<&str>| {
+    let ask = |query: &str, cursor: Option<&str>| {
         let file = fs::File::open(&path).unwrap();
         let size = file.metadata().unwrap().len();
-        page(&file, size, "MARKER", cursor, 20, CAP).unwrap()
+        page(&file, size, query, cursor, 20, CAP)
     };
+    let look = |cursor: Option<&str>| ask("MARKER", cursor).unwrap();
     let mut pages = vec![look(None)];
     assert!(pages[0].matches.is_empty() && pages[0].partial);
+    // That page has no match, but it is full of what another query looks for.
+    let error = ask("...", pages[0].next.as_deref()).unwrap_err();
+    assert!(error.message.contains("not of this exact query"), "{error}");
     while let Some(next) = pages.last().unwrap().next.clone() {
         if pages.len() == 2 {
             add(&path, &format!("MARKER {}", filler(5_000)));

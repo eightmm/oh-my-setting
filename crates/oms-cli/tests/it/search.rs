@@ -86,15 +86,47 @@ fn a_page_says_that_it_is_a_part_and_the_next_goes_on_though_the_log_grew() {
     assert_eq!(part(&last), json!([19, 32, 32, true]));
     assert!(last["next"].is_null());
 
+    rig.put("repo/run.out", "hit\nmiss\n");
     let text = said(&rig, &["hit", "run.out", "--limit", "1"]);
     let next = text
-        .strip_prefix("0: hit\n[partial: bytes 0 to 3 of 32; continue with --cursor ")
+        .strip_prefix("0: hit\n[partial: bytes 0 to 3 of 9; continue with --cursor ")
         .and_then(|text| text.strip_suffix("]\n"))
         .unwrap_or_else(|| panic!("{text}"));
     assert_eq!(
-        said(&rig, &["miss", "run.out", "--cursor", next]),
-        "No match in the searched bytes.\n[partial: bytes 3 to 32 of 32, the end of the log]\n"
+        said(&rig, &["hit", "run.out", "--cursor", next]),
+        "No match in the searched bytes.\n[partial: bytes 3 to 9 of 9, the end of the log]\n"
     );
+}
+
+#[test]
+fn a_cursor_goes_on_only_with_its_own_query_so_no_earlier_match_is_missed() {
+    let rig = Rig::new();
+    rig.put("repo/run.log", "CUDA error\nloss=NaN\nloss=NaN\n");
+    let first = rig.json(&["search", "loss=NaN", "run.log", "--limit", "1"]);
+    assert_eq!(offsets(&first), [11]);
+    // Two numbers and a check of fixed length: no text of the query or of the log.
+    let next = first["next"].as_str().unwrap();
+    let check = next.strip_prefix("19-29-").unwrap_or_default();
+    let hex = check.bytes().all(|b| b.is_ascii_hexdigit());
+    assert!(hex && check.len() == 16, "{next}");
+
+    // The first of these stands in front of where the cursor goes on.
+    for other in ["CUDA error", "loss=nan", "loss=", "loss=NaN\n"] {
+        let said = refusal(&rig, &[other, "run.log", "--cursor", next]);
+        assert!(said.starts_with("oms: invalid_request: "), "{said}");
+        assert!(said.contains("not of this exact query"), "{said}");
+        assert!(said.contains("from the start, without a cursor"), "{said}");
+        assert!(!said.contains("CUDA") && !said.contains("loss"), "{said}");
+    }
+    // Doing what the refusal says finds it.
+    let again = rig.json(&["search", "CUDA error", "run.log"]);
+    assert_eq!(offsets(&again), [0]);
+
+    // Neither a longer page nor a longer log makes it another search.
+    append(&rig, "repo/run.log", "loss=NaN\n");
+    let ask = ["search", "loss=NaN", "run.log", "--limit", "20", "--cursor"];
+    let rest = rig.json(&[&ask[..], &[next]].concat());
+    assert_eq!(offsets(&rest), [20, 29]);
 }
 
 #[test]
