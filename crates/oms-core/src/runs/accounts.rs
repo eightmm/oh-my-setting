@@ -24,7 +24,7 @@ const STANDS: &str = "this reading failed (";
 
 /// Whether a session may answer with a reading it holds, asked at `asked`.
 fn reusable(s: &Status, failed: u32, asked: i64) -> bool {
-    let unsure = s.installed() && s.billing == Billing::Unknown;
+    let unsure = s.installed() && (s.billing == Billing::Unknown || s.auth == Auth::Unknown);
     let expired = s
         .quota
         .as_ref()
@@ -1155,6 +1155,14 @@ mod tests {
         });
         assert!(reusable(&s, 3, 10_099));
         assert!(!reusable(&s, 3, 10_100));
+        // A configured payer does not make a failed catalog probe conclusive.
+        let mut pi = Status::new("pi", "pi");
+        pi.program = Some("pi".into());
+        pi.billing = Billing::Metered;
+        assert!(reusable(&pi, 0, pi.checked_at + 15));
+        assert!(!reusable(&pi, 0, pi.checked_at + 16));
+        pi.auth = Auth::Ok;
+        assert!(reusable(&pi, 0, pi.checked_at + 16));
         let secs = |k: Kind| k.probe_limit().as_secs();
         assert_eq!((secs(Kind::Codex), secs(Kind::Kiro)), (15, 25));
     }

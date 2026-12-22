@@ -204,10 +204,16 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
     }
     let only = p.login.account.pi_provider.as_deref();
     s.models_source = "pi get_available_models".into();
-    let rows = catalog(p).await.unwrap_or_else(|e| {
-        s.notes.push(format!("model catalog: {e}"));
-        Vec::new()
-    });
+    // Only a successful, empty catalog is evidence of missing logins.
+    let rows = match probe_list(p, "get_available_models", "models", &[]).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            s.capabilities.unavailable();
+            s.notes
+                .push(format!("cannot run here: model catalog: {error}"));
+            return;
+        }
+    };
     let rows: Vec<_> = rows
         .iter()
         .filter(|row| only.is_none_or(|only| text(row, "provider") == only))
@@ -375,28 +381,10 @@ async fn loads(p: &Probe<'_>) -> std::result::Result<(), String> {
     let missing = "Pi runs need the OMS Pi extension; run scripts/install.sh";
     let file = worker(p.paths);
     let file = file.to_str().filter(|_| file.is_file()).ok_or(missing)?;
-    let args = [
-        "--mode",
-        "rpc",
-        "--no-session",
-        "--offline",
-        "--no-extensions",
-        "--no-skills",
-        "--no-mcp",
-        "--no-approve",
-        "-e",
-        file,
-    ];
-    let ask = "{\"id\":\"1\",\"type\":\"get_commands\"}\n";
-    let reply = p.ask::<1>(&args, ask, |row| {
-        (text(row, "id") == "1").then(|| (0, row.get("data").cloned().unwrap_or_default()))
-    });
-    let commands = reply.await.map_err(|e| format!("Pi did not start: {e}"))?;
-    let rows = commands[0].get("commands").and_then(Value::as_array);
-    let listed = rows
-        .into_iter()
-        .flatten()
-        .any(|row| text(row, "name") == "oms-worker");
+    let commands = probe_list(p, "get_commands", "commands", &["-e", file])
+        .await
+        .map_err(|e| format!("Pi did not start: {e}"))?;
+    let listed = commands.iter().any(|row| text(row, "name") == "oms-worker");
     listed
         .then_some(())
         .ok_or_else(|| "the OMS Pi extension does not load; run scripts/install.sh".into())
@@ -512,9 +500,13 @@ pub fn server(endpoint: &str) -> String {
     }
 }
 
-/// Every model Pi can use now, without asking a network.
-async fn catalog(p: &Probe<'_>) -> Result<Vec<Value>> {
-    // Pi lowers an effort that a model lacks without a word, so it must be known.
+/// Offline Pi discovery. An RPC failure is not an empty list.
+async fn probe_list(
+    p: &Probe<'_>,
+    method: &str,
+    field: &str,
+    extra: &[&str],
+) -> Result<Vec<Value>> {
     let args = [
         "--mode",
         "rpc",
@@ -525,14 +517,26 @@ async fn catalog(p: &Probe<'_>) -> Result<Vec<Value>> {
         "--no-mcp",
         "--no-approve",
     ];
-    let ask = "{\"id\":\"1\",\"type\":\"get_available_models\"}\n";
-    let [data] = p
-        .ask::<1>(&args, ask, |row| {
-            (text(row, "id") == "1").then(|| (0, row.get("data").cloned().unwrap_or_default()))
+    let ask = format!("{{\"id\":\"1\",\"type\":\"{method}\"}}\n");
+    let [mut reply] = p
+        .ask::<1>(&[&args[..], extra].concat(), &ask, |row| {
+            (text(row, "id") == "1").then(|| (0, row.clone()))
         })
         .await?;
-    let rows = data.get("models").and_then(Value::as_array);
-    Ok(rows.cloned().unwrap_or_default())
+    if reply["success"] == false || !reply["error"].is_null() {
+        return Err(classify(text(&reply, "error"), 1));
+    }
+    reply
+        .get_mut("data")
+        .and_then(|data| data.get_mut(field))
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .ok_or_else(|| {
+            Failure::new(
+                FailureKind::TransportError,
+                format!("Pi {method}: missing {field}"),
+            )
+        })
 }
 
 /// An address without user name, password, query or fragment, any of which may hold a key.

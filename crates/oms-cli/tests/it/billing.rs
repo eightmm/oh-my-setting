@@ -903,6 +903,26 @@ fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
 }
 
 #[test]
+fn pi_catalog_errors_are_not_login_verdicts() {
+    let rig = Rig::new();
+    for (reply, why) in [
+        (
+            r#"{"id":"1","success":false,"error":"catalog read failed","data":{"models":[]}}"#,
+            "catalog read failed",
+        ),
+        (r#"{"id":"1","data":{}}"#, "missing models"),
+    ] {
+        rig.put("pi.models", reply);
+        let pi = &rig.json(&["status"])["providers"][4];
+        assert_eq!(pi["auth"], "unknown", "{pi}");
+        assert!(pi["notes"].to_string().contains(why), "{pi}");
+    }
+    rig.put("pi.models", r#"{"id":"1","data":{"models":[]}}"#);
+    assert_eq!(rig.json(&["status"])["providers"][4]["auth"], "required");
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
 fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     let rig = Rig::new();
     // A server of the user's that lists its model, as `GET /v1/models` does, until it stops.
