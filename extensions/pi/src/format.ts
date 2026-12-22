@@ -334,21 +334,28 @@ export function group({ group: g, runs, comparison }: GroupReport): string {
 	// Even one-line diagnostics can claim approval. Keep them together in a
 	// marked block, apart from the status and verification facts above it.
 	const diagnostics: string[] = [];
-	const out = [`[${g.id} · ${g.kind} · ${g.parts.length} ${g.kind === "batch" ? "parts" : "answers"} · ${g.status}]`];
+	const out = [`[${g.id} · ${g.kind} · ${g.parts.length} ${g.kind === "batch" ? "parts" : "answers requested"} · ${g.status}]`];
 	for (const [index, part] of g.parts.entries()) {
-		const run = byId.get(part.runs.at(-1) ?? "");
-		const answer = comparison?.answers[index];
-		const same = answer?.same_model_as ? `, the same model as ${answer.same_model_as}` : "";
+		const last = part.runs.at(-1);
+		const run = byId.get(last ?? "");
+		const first = comparison?.answers[index]?.same_model_as;
+		const earlier = byId.get(comparison?.answers.find((a) => a.label === first)?.run ?? "");
+		// Where a provider reported no model, the core compared the selected one.
+		const reported = run?.served_model && earlier?.served_model;
+		const same = first ? `, the same model as ${first}${reported ? "" : " (by selection)"}` : "";
 		const tried = part.runs.length > 1 ? `, tried ${part.runs.length} times` : "";
-		const head = g.kind === "batch" ? `Part ${part.label}: ${part.state}${tried}` : `Answer of ${part.label}${same}`;
+		// Without a run to show, a bare heading would read as an empty answer.
+		const missing = run ? "" : `: ${part.state}, ${last ? `run ${last} unavailable` : "no run recorded"}`;
+		const head = g.kind === "batch" ? `Part ${part.label}: ${part.state}${tried}` : `Answer of ${part.label}${same}${missing}`;
 		out.push("", head);
 		if (part.error && !run) diagnostics.push(`${part.label} · ${part.error.kind}: ${flat(part.error.message)}`);
 		if (part.outside.length) diagnostics.push(`${part.label} · Changed outside its scope: ${part.outside.map(flat).join(", ")}`);
 		if (run) out.push(g.kind === "batch" ? shortRun(run, true) : report(run));
 	}
 	if (comparison) {
-		const differ = comparison.differences.length ? comparison.differences.map((d) => `- ${flat(d)}`) : ["- none at the places they name"];
-		out.push("", "Where they differ, by the places their findings name (no vote; weigh the evidence):", ...differ);
+		// An empty list may mean nothing was comparable, not that the answers agree.
+		const differ = comparison.differences.map((d) => `- ${flat(d)}`);
+		if (differ.length) out.push("", "Where they differ, by the places their findings name (no vote; weigh the evidence):", ...differ);
 		diagnostics.push(...comparison.notes.map(flat));
 	}
 	const combined = g.combined;

@@ -370,7 +370,7 @@ pub fn compare(parts: &[Part], runs: &[Option<&RunRecord>], main: Option<&str>) 
     }
     if answered.len() < 2 {
         out.notes
-            .push("Fewer than two answers came back, so there is nothing to compare.".into());
+            .push("Fewer than two answers are available, so there is nothing to compare.".into());
         return out;
     }
     // Place, then who names it and how severe.
@@ -428,6 +428,9 @@ pub fn compare(parts: &[Part], runs: &[Option<&RunRecord>], main: Option<&str>) 
             continue;
         };
         out.differences.push(line);
+    }
+    if out.differences.is_empty() {
+        out.notes.push("No differences in the locations and severities compared; the conclusions may still differ.".into());
     }
     let shown = out.differences.len().min(MAX_LINES);
     if out.differences.len() > shown {
@@ -1710,6 +1713,12 @@ mod tests {
         let notes = found.notes.join("\n");
         assert!(notes.contains("pi and codex are the same model"), "{notes}");
         assert!(notes.contains("claude used no tool"), "{notes}");
+        let same = compare(&parts(&["one", "two"]), &[Some(&a), Some(&a)], None);
+        assert!(
+            same.notes
+                .iter()
+                .any(|n| n.contains("conclusions may still differ"))
+        );
         // Keep the failed run visible, but never count it as another opinion.
         for status in [
             RunStatus::Failed,

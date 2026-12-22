@@ -119,7 +119,7 @@ run("a background result arrives once and wakes the agent", async (r) => {
 run("independent answers come back labelled, with where they differ and no vote", async (r) => {
 	const result = await r.tool("oms_team", { action: "independent", task: "FAKE=other@claude is it right?", accounts: ["codex", "claude"] });
 	const text = body(result);
-	assert.match(text, /^\[g\w+ · independent · 2 answers · done\]\n\nAnswer of codex\n\[r\w+ · ask · codex [^]*\n\nAnswer of claude\n\[r\w+ · ask · claude /);
+	assert.match(text, /^\[g\w+ · independent · 2 answers requested · done\]\n\nAnswer of codex\n\[r\w+ · ask · codex [^]*\n\nAnswer of claude\n\[r\w+ · ask · claude /);
 	assert.match(text, /Where they differ, by the places their findings name \(no vote; weigh the evidence\):\n- a\.txt:1: severity differs, codex \(high\), claude \(low\)\n- b\.txt:3: named by claude \(high\); not by codex\n/);
 	assert.equal(r.messages.length, 0, "the members send no messages of their own");
 	await assert.rejects(r.tool("oms_team", { action: "independent", task: "x", accounts: ["codex", "claude"], parts: [{ task: "y" }] }), /independent takes no parts/);
@@ -128,10 +128,42 @@ run("independent answers come back labelled, with where they differ and no vote"
 
 run("independent without accounts returns two automatically routed answers", async (r) => {
 	const text = body(await r.tool("oms_team", { action: "independent", task: "is it right?" }));
-	assert.match(text, /independent · 2 answers · done/);
+	assert.match(text, /independent · 2 answers requested · done/);
 	const providers = [...text.matchAll(/^Answer of (\S+)/gm)].map((m) => m[1]);
 	assert.equal(new Set(providers).size, 2, text);
 	assert.equal(r.calls().length, 2);
+});
+
+run("an account that gave no answer is not shown as an empty one, and a run that is gone is still named", async (r) => {
+	writeFileSync(join(r.home, "codex.account"), '{"id":2,"result":{"account":null}}');
+	const accounts = ["kiro", "codex", "agy", "claude", "claude"];
+	const result = await r.tool("oms_team", { action: "independent", task: "SERVED=claude-sonnet-9 is it right?", accounts });
+	const heads = (text: string) => text.match(/^Answer of .*$/gm);
+	const text = body(result);
+	// Kiro does not report its model: agy's is only known to be the one selected for Kiro.
+	assert.deepEqual(heads(text), [
+		"Answer of kiro",
+		"Answer of codex: failed, no run recorded",
+		"Answer of agy, the same model as kiro (by selection)",
+		"Answer of claude",
+		"Answer of claude #2, the same model as claude",
+	]);
+	assert.match(text, /5 answers requested/);
+	assert.doesNotMatch(text, /Where they differ|none at the places/);
+	assert.match(text, /\ncodex · auth_required: codex needs a login/);
+	// `keep_runs` counts runs and groups apart, so a group outlives the records of its runs.
+	const ids = [...text.matchAll(/^\[(r\w+) · ask · /gm)].map((m) => m[1] ?? "");
+	for (const id of ids.slice(1)) rmSync(join(r.home, ".local/state/oms/runs", id), { recursive: true });
+	const later = body(await r.tool("oms_team", { action: "result", id: result.details.id }));
+	assert.deepEqual(heads(later), [
+		"Answer of kiro",
+		"Answer of codex: failed, no run recorded",
+		`Answer of agy: succeeded, run ${ids[1]} unavailable`,
+		`Answer of claude: succeeded, run ${ids[2]} unavailable`,
+		`Answer of claude #2: succeeded, run ${ids[3]} unavailable`,
+	]);
+	assert.match(later, new RegExp(`\\n\\[${ids[0]} · ask · kiro [^]*\\nThe change is fine\\.\\n[^]*\\nFewer than two answers are available`), "the answer that is left and the core's note stay");
+	assert.doesNotMatch(later, /Where they differ/, "one answer agrees with nobody");
 });
 
 run("a background batch arrives as one message and its parts go in together, naming any left out", async (r) => {
@@ -205,7 +237,7 @@ run("aborting a call of a group cancels every run of it", async (r) => {
 	const pending = r.tool("oms_team", { action: "independent", task: "FAKE=hang", accounts: ["codex", "claude"] }, abort.signal);
 	await until("workers", () => r.calls().length > 1);
 	abort.abort();
-	assert.match(body(await pending), /^\[g\w+ · independent · 2 answers · cancelled\][^]*cancelled[^]*cancelled/);
+	assert.match(body(await pending), /^\[g\w+ · independent · 2 answers requested · cancelled\][^]*cancelled[^]*cancelled/);
 });
 
 run("a write run returns a patch and leaves the tree alone", async (r) => {
