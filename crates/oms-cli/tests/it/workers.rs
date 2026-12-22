@@ -2476,6 +2476,57 @@ fn cancelling_while_the_copy_is_made_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_missing_copy_link_never_resets_an_enclosing_repository() {
+    let rig = Rig::new();
+    // A missing .git must not let the checkout step discover a parent repository.
+    rig.program(
+        "bin/git",
+        r#"#!/bin/sh
+set -eu
+/usr/bin/git "$@"
+case "$*" in *'worktree add'*)
+    cd "$HOME/.local/state/oms/worktrees"
+    /usr/bin/git init -q
+    echo base > mine
+    /usr/bin/git add mine
+    /usr/bin/git -c user.name=t -c user.email=t@example.invalid commit -qm base
+    echo edited > mine
+    rm r*/.git
+;; esac
+"#,
+    );
+    let mut c = rig.serve();
+    let run = c.finish("x", json!({"provider": "codex", "mode": "write"}));
+    assert_eq!(rig.read(".local/state/oms/worktrees/mine"), "edited\n");
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn a_run_cancelled_with_its_worktree_half_added_costs_another_core_nothing() {
+    let rig = Rig::new();
+    // For an instant Git itself has an entry whose way to the repository is still
+    // empty, on which every other `git worktree` fails. That of the first run lasts.
+    let slow = "#!/bin/sh\n/usr/bin/git \"$@\" || exit\n\
+                case \"$*\" in *'worktree add'*) mkdir \"$HOME/once\" 2>/dev/null || exit 0 ;; *) exit ;; esac\n\
+                link=$(echo \"$HOME\"/repo/.git/worktrees/*/commondir)\n\
+                : >\"$link\"; echo x >\"$HOME/half\"; sleep 1; echo ../.. >\"$link\"\n";
+    rig.program("bin/git", slow);
+    let (mut a, mut b) = (rig.serve(), rig.serve());
+    let write = json!({"provider": "codex", "mode": "write"});
+    let cut = a.run("x", write.clone());
+    eventually("half an entry is there", || !rig.read("half").is_empty());
+    let other = b.run("y", write);
+    a.call("agent.cancel", json!({"id": cut})).unwrap();
+    assert_eq!(a.wait(&cut)["status"], "cancelled");
+    let other = b.wait(&other);
+    assert_eq!(other["status"], "succeeded", "{other}");
+    assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
+    let left = fs::read_dir(rig.home.join(".local/state/oms/worktrees"));
+    assert_eq!(left.unwrap().count(), 0);
+}
+
+#[test]
 fn sessions_share_their_places_and_a_dead_one_gives_them_back() {
     let rig = Rig::new();
     rig.config("[limits]\nmax_global_workers = 2\nmax_provider_workers = 1\n");

@@ -254,6 +254,14 @@ When a write run starts and ends, its route names files that another write run o
 the last day, not judged yet, or the user changed as well (`overlap: …`). That is
 a hint; nothing is locked.
 
+OMS cores lock the common Git directory while registering or removing a worker
+worktree. Registration waits at most 130 seconds for the lock and fails if the
+filesystem cannot take it. Git gets up to three seconds to finish a metadata
+change after cancellation. Checking out the files runs separately, in parallel,
+with the Git directory and worktree set explicitly so a missing `.git` link
+cannot reset a parent repository. This coordinates participating OMS cores,
+not unrelated Git commands or older versions of OMS.
+
 Cancel and timeout send TERM to the group, then KILL after three seconds. The
 leader is reaped last, so its group id cannot have been reused. Agent CLIs start
 tools in sessions of their own; on Linux those are found by the run id in their
