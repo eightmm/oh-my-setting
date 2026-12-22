@@ -10,8 +10,14 @@ export type Mode = (typeof MODES)[number];
 /** Files where a second opinion rarely pays. */
 const PROSE = /\.(md|mdx|txt|rst|adoc|lock|svg|png|jpe?g|gif|pdf)$|(^|\/)(LICENSE|CHANGELOG)[^/]*$|[-.]lock\.(json|ya?ml)$/i;
 const CHECK = /\b(test|tests|pytest|jest|vitest|tox|ctest|clippy|check|lint|typecheck|tsc|mypy)\b/;
-// A search miss in tests/ is not a failed check. Leave compound commands alone.
-const READS = /^(?:cat|head|tail|sed\s+-n|ls|rg|(?:git\s+)?grep|test)\s[^|&;<>$`\n]*$/;
+// A search miss in `cd pi && rg "a|b" tests` is not a failed check.
+// Only skip simple reads. Leave substitutions and ambiguous quoting to CHECK.
+function readsOnly(line: string): boolean {
+	if (/\\['"\n]|#/.test(line)) return false;
+	const bare = line.replace(/'[^'\n]*'|"(?:\\.|[^"\\$`\n])*"/g, "arg");
+	if (/['"$`(<]/.test(bare)) return false;
+	return bare.split(/[|&;\n]+/).every(part => /^(?:cd|cat|head|tail|sed\s+-n|ls|rg|(?:git\s+)?grep|test)(?:\s|$)/.test(part.trim()));
+}
 const ASKED = /\breview|검토|(?<!(?<![가-힣])[프트])리뷰/i;
 // A refusal fills its clause, so "do not skip a review" and "do not review the docs" are none.
 const REFUSED = [
@@ -68,9 +74,10 @@ export class Advisor {
 	ran(tool: string, input: unknown, isError: boolean): void {
 		const { command, background } = (input ?? {}) as { command?: unknown; background?: unknown };
 		// A background tool result reports admission, not the check's exit status.
-		if (!this.before || tool !== "bash" || background || typeof command !== "string" || !CHECK.test(command)) return;
-		const line = command.trim();
-		if (READS.test(line)) return;
+		if (!this.before || tool !== "bash" || background || typeof command !== "string") return;
+		// A comment above the command is no part of it, and often differs when it is run again.
+		const line = command.replace(/^(?:[ \t\n]*#.*\n)+/, "").trim();
+		if (!CHECK.test(line) || readsOnly(line)) return;
 		const key = createHash("sha256").update(line).digest("hex");
 		if (isError) remember(this.failed, key, 32);
 		else this.failed.delete(key);

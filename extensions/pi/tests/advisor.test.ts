@@ -23,13 +23,14 @@ async function turn(a: Advisor, runs: Run[] = [], { from = "a", to = "b", files 
 
 const failed = { base: "a..b", why: "a check failed without a successful rerun", run: true };
 
-test("the same check passing clears its failure, compared after trimming", async () => {
-	const cases: Run[][] = [[FAIL, PASS], [["  npm test\n", true], PASS], [FAIL, [" npm test ", false]], [FAIL, FAIL, PASS]];
+test("the same check passing clears its failure, compared without the space around it and a comment above", async () => {
+	const cases: Run[][] = [[FAIL, PASS], [["  npm test\n", true], PASS], [FAIL, [" npm test ", false]], [FAIL, FAIL, PASS],
+		[["# run the tests\nnpm test", true], ["# 고친 뒤 다시\n\n# once more\nnpm test", false]]];
 	for (const runs of cases) assert.equal(await turn(advisor(), runs), undefined, JSON.stringify(runs));
 });
 
 test("anything but a later pass of the same bash check keeps the failure", async () => {
-	const others: Run[][] = [[FAIL], [PASS, FAIL], [FAIL, PASS, FAIL], [FAIL, ["npm run lint", false]],
+	const others: Run[][] = [[FAIL], [PASS, FAIL], [FAIL, PASS, FAIL], [FAIL, ["npm run lint", false]], [FAIL, ["# npm test\nnpm run lint", false]],
 		[FAIL, ["npm  test", false]], [FAIL, ["npm test -- one", false]], [FAIL, ["npm test", false, "read"]]];
 	for (const runs of others) assert.deepEqual(await turn(advisor(), runs), failed, JSON.stringify(runs));
 });
@@ -41,11 +42,16 @@ test("a background start is neither a passed nor a failed check", async () => {
 	assert.equal(await turn(advisor(), [["npm test", true, "bash", true]]), undefined);
 });
 
-test("a search miss in tests is not a failed check; a compound command can be", async () => {
-	for (const cmd of ["rg calc tests", "git grep x -- tests", "ls tests", "head test.log", "test -f .env"]) {
+test("a line that only reads is not a failed check, however quoted and joined; with any other command it can be", async () => {
+	for (const cmd of ["rg calc tests", "git grep x -- tests", "ls tests", "head test.log", "test -f .env", "ls my\\ tests",
+		'rg "expect|assert" tests', 'grep -rn "실패\\|오류" tests', "rg '^done;$' tests", "cd pi && rg 계산 tests", "ls tests 2>/dev/null | grep 검토",
+		"# check whether it is there\nls app.json", "# 설정 check\ncat app.json"]) {
 		assert.equal(await turn(advisor(), [[cmd, true]]), undefined, cmd);
 	}
-	for (const cmd of ["ls tests && npm test", "cat list | xargs npm test", "git diff --check"]) {
+	for (const cmd of ["ls tests && npm test", "cat list | xargs npm test", "git diff --check", "ls\nnpm test", "cat tests/1.in | node solve.ts",
+		'npm test -- -t "expect|assert"', 'npm test -- -t "실패|오류"', 'rg "실패|오류" tests; npm test', 'bash -lc "cd pi && npm test"',
+		"ls # it's\nnpm test # that's", 'ls # "a\nnpm test # b"', "rg don\\'t tests; npm test; rg won\\'t tests",
+		'test -z "$(npm run lint)"', 'grep "`npm test`" log', "grep ok <(npm test)", "! rg TODO tests"]) {
 		assert.deepEqual(await turn(advisor(), [[cmd, true]]), failed, cmd);
 	}
 });
