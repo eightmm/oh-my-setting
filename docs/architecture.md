@@ -160,6 +160,13 @@ It is removed when the run is pruned. If even the parent directory refuses write
 no process can infer that request from the disk after a crash; the error warns of
 possible restart. The hold does not stop a live worker or an already started replacement.
 
+A run whose wait ends at its reset starts no worker while the next core could start it
+too. Where its kept request cannot be removed, it goes on only once it has that hold. If
+its core then ends before the record can be saved, the next one ends it `interrupted`,
+noting that a worker may have started since the last saved wait. Where the hold
+cannot be written either, the run fails without a worker, and its error says that the next
+core may start it. To start it again yourself, restore writable storage and cancel it first.
+
 A write run may carry `verify` (`agent.run`, `oms run --verify`, `oms_agents`), a
 command to check its copy with once the worker has succeeded and its patch is taken. It
 runs code the worker wrote, so it runs only inside the OMS sandbox of a Pi worker's

@@ -192,9 +192,7 @@ impl Manager {
                     let mut why =
                         "the process that ran this worker ended before it finished".to_string();
                     if let Some(at) = run.resume_at {
-                        why =
-                            "the process that held it ended while it waited for its plan to reset"
-                                .into();
+                        why = "the last saved record says it waited for its plan to reset".into();
                         let told = logged.told || !run.instructions.is_empty();
                         // Retire the old request before starting a replacement. Orphaned may
                         // be left by an earlier recovery and says nothing about today's writes.
@@ -262,7 +260,7 @@ impl Manager {
             ));
         }
         if self.store.restart_held(id).map_err(|e| Some(e.message))? {
-            return Err(Some("automatic restart was blocked after a storage failure; check the task and its restrictions before starting a new run".into()));
+            return Err(Some("automatic restart was blocked after a storage failure; a worker may have started since that record. Check the transcript, task and restrictions before retrying".into()));
         }
         if at - crate::now() > PARK_LIMIT {
             return Err(None);

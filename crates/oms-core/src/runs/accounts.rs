@@ -1077,7 +1077,7 @@ impl Manager {
 
     /// Holds a queued run that a used-up plan refused until that plan resets, within
     /// [`PARK_LIMIT`] of its first refusal. Ok(true): try again; Ok(false): end it with
-    /// the refusal; Err: it was cancelled meanwhile.
+    /// `refused`, which then says why; Err: it was cancelled meanwhile.
     pub(super) async fn park(
         &self,
         id: &str,
@@ -1140,8 +1140,24 @@ impl Manager {
             run.resume_at = None;
         });
         let _ = self.save_live(id);
-        let _ = std::fs::remove_file(self.store.dir(id).join("request.json"));
+        let left = std::fs::remove_file(self.store.dir(id).join("request.json")).err();
         if woke.is_ok() {
+            // From a request that is still there the next core would start this run anew, so
+            // that is held back first. Where no file can say so, nothing starts here.
+            if let Some(e) = left
+                && self.store.restarts(id)
+                && !self.store.hold_restart(id)
+            {
+                *refused = Failure::from(e);
+                refused.message = format!(
+                    "its plan has reset, but it was not started here, as the request kept for \
+                     its wait could not be removed ({}): until this end is saved, the next OMS \
+                     process may start it. Restore writable storage, then cancel run {id} before \
+                     starting it again",
+                    refused.message
+                );
+                return Ok(false);
+            }
             self.reset(req, true).await;
         }
         woke

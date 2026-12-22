@@ -539,6 +539,8 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
         (&run["status"], &run["provider"], &run["resume_at"]),
         (&json!("succeeded"), &json!("codex"), &Value::Null)
     );
+    // Its request went with the wait, so nothing had to hold back the next core.
+    assert!(!kept.exists() && !kept.parent().unwrap().with_extension("hold").exists());
     assert_eq!(c.wait(&fresh)["status"], "succeeded");
     assert_eq!(rig.model_calls().len(), 5);
     // Once that time has passed, the model may go on with it.
@@ -850,6 +852,98 @@ fn a_waiting_run_is_started_again_once_and_only_if_that_can_be_saved() {
     let next = format!("for the reset as {}", all[0]["id"].as_str().unwrap());
     assert!(all[1]["id"] == *id && all[1]["route"].to_string().contains(&next));
     assert_eq!((runs(), rig.model_calls().len()), (2, 1));
+}
+
+/// A run that waits seconds for the reset of its last plan, and its directory. Its first
+/// worker left a transcript there, which is all that the next one needs to start.
+fn resetting(rig: &Rig, c: &mut Client) -> (String, PathBuf) {
+    let id = c.run("look FAKE=gatequota@claude", json!({}));
+    eventually("the first worker is up", || rig.model_calls().len() == 1);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let soon = now.unwrap().as_secs() + 10;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": soon},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    let usage = json!({"type": "control_response", "response": {"request_id": "1", "response": {
+        "rate_limits": {"limits": [
+            {"kind": "weekly_all", "percent": 100, "resets_at": "2099-01-01T00:00:00Z"}]}}}});
+    rig.put("claude.usage", &usage.to_string());
+    rig.put("open", "");
+    c.until(|n| n["params"]["id"] == *id && n["params"]["resume_at"] == soon);
+    let dir = rig.home.join(".local/state/oms/runs").join(&id);
+    assert!(dir.join("transcript.txt").is_file());
+    (id, dir)
+}
+
+#[test]
+fn a_run_that_goes_on_after_a_reset_nobody_could_save_is_not_started_again() {
+    let rig = Rig::new();
+    rig.config("order = [\"claude\", \"codex\"]\n");
+    let mut c = rig.serve();
+    let (id, dir) = resetting(&rig, &mut c);
+    let Some(broken) = unwritable(&dir) else {
+        return;
+    };
+    eventually("its plan has reset", || rig.model_calls().len() == 2);
+    killed(c);
+    drop(broken);
+    // To the next core it still waits for that reset, with the request to start it from.
+    let kept: Value = serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
+    assert!(kept["status"] == "waiting" && kept["resume_at"].is_u64());
+    assert!(dir.join("request.json").is_file());
+    let runs = listed(&mut rig.serve());
+    assert_eq!(runs.len(), 1, "started twice: {runs:?}");
+    assert_eq!(
+        (&runs[0]["id"], &runs[0]["status"]),
+        (&json!(id), &json!("interrupted"))
+    );
+    let why = runs[0]["error"]["message"].as_str().unwrap();
+    assert!(why.contains("automatic restart was blocked"), "{why}");
+    assert!(why.contains("a worker may have started"), "{why}");
+    assert_eq!(rig.model_calls().len(), 2, "{:?}", rig.model_calls());
+}
+
+#[test]
+fn a_run_whose_plan_reset_does_not_start_while_the_next_core_could_start_it_too() {
+    let rig = Rig::new();
+    rig.config("order = [\"claude\", \"codex\"]\n");
+    let mut c = rig.serve();
+    let (id, dir) = resetting(&rig, &mut c);
+    let Some(broken) = unwritable(&dir) else {
+        return;
+    };
+    let parent = ReadOnly::new(&[dir.parent().unwrap()]);
+    let mut run = Value::Null;
+    eventually("its wait is over", || {
+        run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+        !run["finished_at"].is_null()
+    });
+    assert_eq!(rig.model_calls().len(), 1, "{:?} {run}", rig.model_calls());
+    assert_eq!(run["status"], "failed", "{run}");
+    let why = run["error"]["message"].as_str().unwrap();
+    for part in [
+        "its plan has reset",
+        "not started",
+        "Permission denied",
+        "the next OMS process may start it",
+        &id,
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    killed(c);
+    drop((broken, parent));
+    // As it said: the work is done once, by the next core.
+    let mut c = rig.serve();
+    let runs = listed(&mut c);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(
+        (&runs[1]["id"], &runs[1]["status"]),
+        (&json!(id), &json!("interrupted"))
+    );
+    let next = c.wait(runs[0]["id"].as_str().unwrap());
+    assert_eq!(next["status"], "succeeded", "{next}");
+    assert_eq!(rig.model_calls().len(), 2, "{:?}", rig.model_calls());
 }
 
 #[test]
