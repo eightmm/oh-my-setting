@@ -17,6 +17,8 @@ export interface GoalHost {
 	core: Pick<Core, "call" | "started" | "sandbox">;
 	/** Starts a command as `bash` with background would; nobody is told of its end. */
 	command(ctx: ExtensionContext, line: string, expected: CheckTurn, timeout: number): Promise<Run>;
+	/** Returns what tells the user that a cancel failed. It says nothing once the session or branch that is open now was left. */
+	unconfirmed(ctx: ExtensionContext): (id: string, error: Error) => void;
 	/** Work of this session whose end starts a turn or is told anyway. */
 	waiting(): boolean;
 	/** A handoff takes over when this turn has ended. */
@@ -94,7 +96,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	/** The turn whose result was settled: idle() and settled() can both ask for it. */
 	let judged: number | undefined;
 	/** The check command running now. */
-	let job: { id: string; session: string; goal_id: string; turn: number } | undefined;
+	let job: { id: string; owner: { session: string; goal_id: string; turn: number }; failed: ReturnType<GoalHost["unconfirmed"]> } | undefined;
 	/** The user began this turn, so the model may set a goal over a paused or stopped one. */
 	let unlocked = false;
 	/** The user began this turn, so the model may end an active goal. */
@@ -150,10 +152,11 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		return parts.filter(Boolean).join(" ");
 	};
 
-	/** Stops a check that runs, whose result nobody waits for any more. */
+	/** Stops a check that runs, whose result nobody waits for any more. If that fails it may go on beside the next turn. */
 	const halt = () => {
-		if (job) void core.call("agent.cancel", { id: job.id }).catch(() => {});
+		const check = job;
 		job = undefined;
+		if (check) void core.call("agent.cancel", { id: check.id }).catch((error: Error) => check.failed(`goal check ${check.id}`, error));
 	};
 	/** A paused goal goes on at the reset of its plan, while this session is open. */
 	function arm(): void {
@@ -228,6 +231,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			}
 			const owner = session();
 			const current = host.sessionGuard(owner);
+			const failed = host.unconfirmed(ctx);
 			const started = await host.command(ctx, g.check, { id: g.id, turn: g.turns }, Math.max(1, Math.ceil(Math.min(g.check_secs || 1800, left))));
 			current();
 			// job.start returns the initial running snapshot for new checks.
@@ -236,7 +240,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				if (goal?.id === g.id && goal.turns === g.turns && goal.state === "active") tell(await pause(`check ${started.id} belongs to an earlier turn; inspect it before resuming`));
 				return;
 			}
-			job = { id: started.id, session: owner, goal_id: g.id, turn: g.turns };
+			job = { id: started.id, owner: { session: owner, goal_id: g.id, turn: g.turns }, failed };
 			if (turn !== mine) halt();
 			const { run } = await core.call("agent.wait", { id: started.id }).finally(() => {
 				if (job?.id === started.id) job = undefined;
@@ -520,7 +524,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			if (check) {
 				// The UI has retired. Only this session's original reservation
 				// can be paused; never update the incoming UI or start a turn.
-				const { id, ...owner } = check;
+				const { id, owner } = check;
 				await core.call("goal.update", { ...owner, op: "pause", reason: `check ${id} interrupted when Pi left; inspect it before resuming` }).catch(() => {});
 			}
 		},
@@ -544,6 +548,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				if (ctx.hasPendingMessages() || host.waiting() || host.leaving()) return;
 				await judge(ctx, mine);
 			} catch (error) {
+				// Pi left while it was checked: neither its tools nor this context may be used now.
+				if (!context) return;
 				show(goal);
 				ctx.ui.notify(`goal: ${(error as Error).message}`, "warning");
 			}
@@ -553,7 +559,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		idle(): void {
 			const ctx = context;
 			if (goal?.state !== "active" || !ctx?.isIdle() || ctx.hasPendingMessages() || host.waiting()) return;
-			void judge(ctx, turn).catch((error: Error) => ctx.ui.notify(`goal: ${error.message}`, "warning"));
+			void judge(ctx, turn).catch((error: Error) => context?.ui.notify(`goal: ${error.message}`, "warning"));
 		},
 	};
 }

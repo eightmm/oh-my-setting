@@ -279,15 +279,15 @@ for (const [what, tool, params, workers, asks] of [
 			return result.details.id;
 		};
 		try {
-			// The turn went on, so its leaf is another one on the same branch.
-			const long = `not cancelled in full: \u001b[31mrun r1\u001b[0m may\nstart again; ${"run r2 may go on; ".repeat(200)}cancel it again`;
+			// The turn went on, so its leaf is another one on the same branch. What takes no column counts too.
+			const long = `not cancelled in full: \u001b[31mrun r1\u001b[0m may\nstart again; ${"run r2 may go on; ".repeat(200)}${"\u200b\u202e".repeat(2000)}cancel it again`;
 			const id = await abort(long, () => path.push("result"));
 			assert.equal(r.notes.length, 1);
 			const [note = ""] = r.notes;
 			assert.ok(note.startsWith(`warning: Could not confirm the cancel of ${id}: not cancelled in full: run r1 may start again; run r2`), note);
 			assert.match(note, /…[^…]*run r2 may go on; cancel it again\. \/oms agents shows what still runs\.$/, "what to do is at the end of what the core says");
 			assert.ok(note.length < 750, `${note.length} characters`);
-			assert.doesNotMatch(note, /[\u0000-\u001f\u007f-\u009f]/);
+			assert.doesNotMatch(note, /[\u0000-\u001f\u007f-\u009f]|\p{Default_Ignorable_Code_Point}/u);
 			// It is no news on another branch, nor for the session that follows, also if that is a fork with the same entries.
 			await abort("left the branch", () => (path = ["root", "other"]));
 			const { getBranch } = r.ctx.sessionManager;
@@ -2435,6 +2435,63 @@ for (const interruption of ["next turn", "reload", "earlier receipt"]) {
 			assert.equal(r.messages.length, 0);
 		} finally {
 			await peer.close();
+		}
+	});
+}
+
+/** With how many notes follow it: that the goal is paused, and that the cancel failed. */
+for (const [when, count] of [["in the next turn", 2], ["in a turn that began as it started", 2], ["on another branch", 1], ["after a reload", 0]] as const) {
+	run(`a goal check whose cancel failed is ${count === 2 ? "told to the user once" : "no news"} ${when}`, async (r) => {
+		Object.assign(r.ctx, { mode: "rpc", isIdle: () => true, hasPendingMessages: () => false, hasUI: true });
+		r.ctx.ui.confirm = async () => true;
+		let path = ["root", "asked"];
+		const entries = { getLeafId: () => path.at(-1), getBranch: () => path.map((id) => ({ id })) };
+		Object.assign(r.ctx.sessionManager, entries);
+		const next = async () => {
+			path.push("prompt");
+			await r.emit("before_agent_start", { messageType: "user", prompt: "and this" });
+		};
+		// The core stops the check all the same. What it says of that comes when the test wants it.
+		const call = Core.prototype.call;
+		const reply = Promise.withResolvers<never>();
+		const core = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+			const answer = call.apply(this, args);
+			if (args[0] === "job.start" && when === "in a turn that began as it started") return answer.then((started) => next().then(() => started));
+			return args[0] === "agent.cancel" ? Promise.all([answer, reply.promise]) : answer;
+		});
+		const asked = () => core.mock.calls.map(({ arguments: [method] }) => method).filter((method) => /^(job\.start|agent\.(wait|cancel))$/.test(method));
+		try {
+			await r.tool("oms_goal", { action: "set", objective: "test a failed cancel", check: "sleep 30" });
+			await goalTurn(r, 1);
+			await until("the check", () => asked().includes("agent.wait"));
+			if (when === "after a reload") {
+				const left = r.ctx;
+				await r.replace("reload", "session-1", () => {
+					r.ctx = { ...left };
+					// As Pi does where an extension still uses the context of a session that left.
+					for (const key of ["ui", "sessionManager"]) Object.defineProperty(left, key, { get() { throw new Error("stale context"); } });
+				});
+				Object.assign(r.ctx.sessionManager, entries);
+			} else {
+				if (!asked().includes("agent.cancel")) await next();
+				await until("the pause", () => r.notes.some((note) => note.startsWith("goal paused: check")));
+				if (when === "on another branch") path = ["root", "other"];
+			}
+			reply.reject(new Error(`not cancelled: e${"\u0301".repeat(5000)}; cancel it again`));
+			// Until all that follows the end of the check has run too.
+			await Promise.resolve(core.mock.calls.find((c) => c.arguments[0] === "agent.wait")?.result).catch(() => undefined);
+			await new Promise((go) => setImmediate(go));
+			const [, paused = "", failed = ""] = r.notes;
+			assert.equal(r.notes.length, 1 + count, r.notes.join("\n").slice(0, 2000));
+			if (count > 0) assert.match(paused, /^goal paused: check r\w+ interrupted by another turn/);
+			if (count > 1) assert.match(failed, /^Could not confirm the cancel of goal check r\w+: not cancelled: e\u0301+…\u0301+; cancel it again\. \/oms agents shows what still runs\.$/);
+			assert.ok(failed.length < 750, `${failed.length} characters`);
+			// It changes nothing else: the check is retired as before, without a turn, a retry or a poll.
+			assert.match(body(await r.tool("oms_goal", { action: "status" })), /\npaused \(check r\w+ interrupted [^\n]*; inspect it before resuming\) · turn 1\/20\n/);
+			assert.deepEqual(asked().sort(), ["agent.cancel", "agent.wait", "job.start"]);
+			assert.deepEqual(r.messages, []);
+		} finally {
+			core.mock.restore();
 		}
 	});
 }

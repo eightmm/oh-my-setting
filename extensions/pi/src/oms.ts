@@ -21,7 +21,6 @@ import { memory } from "./memory.ts";
 import { type Deferred, detached, focused, nextPrompt, Notifier } from "./notify.ts";
 import { schedules } from "./schedule.ts";
 import { bridge, later, status } from "./status.ts";
-import { middle } from "./view.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
 const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type: "string", enum: values });
@@ -363,14 +362,17 @@ export default function oms(pi: ExtensionAPI): void {
 		return calls;
 	}
 
-	/** Tells who aborted a call what its cancel could not do. The call's own end does not say it: a run that stops here can start again. */
-	function unconfirmed(ctx: ExtensionContext, leaf: string | null): (id: string, error: Error) => void {
+	/** Tells who aborted a call, or stopped a goal's check, what the cancel could not do. The run's own end does not say it: one that stops here can start again. */
+	function unconfirmed(ctx: ExtensionContext, leaf = ctx.sessionManager.getLeafId?.() ?? null): (id: string, error: Error) => void {
 		const current = sessionGuard(ctx.sessionManager.getSessionId());
 		return (id, error) => {
 			// A late reply is no news for another session or branch, and the context of a session that left must not be used.
 			try { current(); } catch { return; }
 			if (leaf && !ctx.sessionManager.getBranch().some((entry) => entry.id === leaf)) return;
-			ctx.ui.notify(`Could not confirm the cancel of ${id}: ${middle(format.flat(error.message), 600)}. /oms agents shows what still runs.`, "warning");
+			// Cut by length: characters without a width pass any limit in columns. What to do is at the end.
+			const said = format.flat(error.message.replace(/\p{Default_Ignorable_Code_Point}/gu, ""));
+			const why = said.length > 600 ? `${said.slice(0, 300)}…${said.slice(-299)}`.toWellFormed() : said;
+			ctx.ui.notify(`Could not confirm the cancel of ${id}: ${why}. /oms agents shows what still runs.`, "warning");
 		};
 	}
 
@@ -844,7 +846,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 
 	const goal = goals(pi, {
-		core, sessionGuard,
+		core, sessionGuard, unconfirmed,
 		command: async (ctx, line, expected, timeout) => {
 			const run = await command(pi, core, ctx, line, expected, timeout);
 			checks.add(run.id);
