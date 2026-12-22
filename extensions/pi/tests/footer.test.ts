@@ -76,6 +76,47 @@ test("the latest response can have zero cache reads even when the session used c
 	comp.dispose?.();
 });
 
+test("a wider terminal never loses a usage field", () => {
+	const { comp, entries } = setup();
+	entries.push({ type: "message", id: "m4", message: { role: "assistant", usage: usage(123_400, 45_600, 12_300_000, 845_600, 12.3) } });
+	let before: string[] = [];
+	// The size of the context window joins at 55 columns; from there on only the room grows.
+	for (const width of WIDTHS.slice(54)) {
+		const metrics = comp.render(width)[1] ?? "";
+		const fields: string[] = metrics.match(/[↑↓]|CH|\b[RW](?=\d)|est|CTX/g) ?? [];
+		assert.deepEqual(before.filter((field) => !fields.includes(field)), [], `lost at width ${width}: ${metrics}`);
+		before = fields;
+	}
+	assert.equal(before.length, 7, "every field has room in the end");
+	comp.dispose?.();
+});
+
+test("a missing or impossible count is unknown and leaves the other figures alone", () => {
+	const { comp, entries, setLeaf } = setup();
+	const after = (role: string, reported: unknown) => {
+		const id = `e${entries.length}`;
+		entries.push({ type: "message", id, message: { role, usage: reported as never } });
+		setLeaf(id);
+		return comp.render(200)[1] ?? "";
+	};
+	assert.match(after("toolResult", { input: 4 }), /partial ↑65  ↓44 .* CH 50\.0% .* R92  W60 .* est \$0\.060/);
+	// CH is of the latest response: neither an earlier share nor a made-up one stands in for it.
+	for (const reported of [undefined, { output: 1 }, { ...usage(1, 1, 0, 0), cacheRead: null }, usage(-50, 1, 100, 0)]) {
+		const metrics = after("assistant", reported);
+		assert.doesNotMatch(metrics, /CH|NaN|-/, metrics);
+		assert.match(metrics, /R\d+  W60/, metrics);
+	}
+	assert.match(after("assistant", usage(50, 1, 50, 0)), /CH 50\.0%/);
+	comp.dispose?.();
+});
+
+test("tiny positive estimates do not look free", () => {
+	const { comp, entries } = setup();
+	entries.splice(0, entries.length, { type: "message", id: "a", message: { role: "assistant", usage: usage(2, 1, 0, 0, 0.0001) } });
+	assert.match(comp.render(200)[1] ?? "", /est <\$0\.001/);
+	comp.dispose?.();
+});
+
 test("footer sanitizes terminal controls in branch and extension status", () => {
 	const { comp } = setup({
 		branch: "feat/\x1b[31mred\x1b[0m\r\n\x07\x1b]0;pwn\x07main",

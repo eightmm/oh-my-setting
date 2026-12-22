@@ -7,28 +7,38 @@ import { level, middle } from "./view.ts";
 
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const count = (n: number) => compact.format(n);
+/** A missing or impossible count is unknown, not zero: NaN gives no share, and `|| 0` keeps it out of a sum. */
+const known = (n: number | undefined) => (typeof n === "number" && n >= 0 && n < Infinity ? n : Number.NaN);
 
 // Like Pi's footer, count the entire session (including pre-compaction usage),
 // but compute CH only for the most recent assistant response. Never add OMS's
 // separate worker ledger to Pi's entries.
 function totals(ctx: ExtensionContext) {
 	let input = 0, output = 0, read = 0, write = 0, cost = 0, hit: number | undefined;
+	let partial = false;
 	for (const entry of ctx.sessionManager.getEntries()) {
+		const response = entry.type === "message" && entry.message.role === "assistant";
+		// An earlier response's share must not stand for one without usage.
+		if (response) hit = undefined;
 		const u = entry.type === "message"
 			? (entry.message.role === "assistant" || entry.message.role === "toolResult") && entry.message.usage
 			: (entry.type === "usage" || entry.type === "compaction" || entry.type === "branch_summary") && entry.usage;
-		if (!u) continue;
-		input += u.input;
-		output += u.output;
-		read += u.cacheRead;
-		write += u.cacheWrite;
-		cost += u.cost.total;
-		if (entry.type === "message" && entry.message.role === "assistant") {
-			const prompt = u.input + u.cacheRead + u.cacheWrite;
-			hit = prompt > 0 ? 100 * u.cacheRead / prompt : undefined;
+		if (!u) {
+			if (response) partial = true;
+			continue;
 		}
+		const incoming = known(u.input), outgoing = known(u.output);
+		const cached = known(u.cacheRead), written = known(u.cacheWrite), price = known(u.cost?.total);
+		const prompt = incoming + cached + written;
+		if (!Number.isFinite(prompt + outgoing + price)) partial = true;
+		input += incoming || 0;
+		output += outgoing || 0;
+		read += cached || 0;
+		write += written || 0;
+		cost += price || 0;
+		if (response && Number.isFinite(prompt) && prompt > 0) hit = cached / prompt * 100;
 	}
-	return { input, output, read, write, cost, hit };
+	return { input, output, read, write, cost, hit, partial };
 }
 
 export function installFooter(ctx: ExtensionContext, pi: Pick<ExtensionAPI, "getThinkingLevel">): void {
@@ -71,17 +81,18 @@ export function installFooter(ctx: ExtensionContext, pi: Pick<ExtensionAPI, "get
 				const window = context?.contextWindow ?? model?.contextWindow;
 				const used = percent == null ? dim("CTX ?") : theme.fg(level(100 - percent), `CTX ${percent.toFixed(1)}%`);
 				const budget = used + (window && width >= 55 ? dim(` / ${count(window)}`) : "");
-				const incoming = `↑${count(input)}`;
+				const incoming = `${stats.partial ? "partial " : ""}↑${count(input)}`;
 				const traffic = [`${incoming}  ↓${count(output)}`];
 				if ((read || write) && hit !== undefined) traffic.push(theme.fg("accent", `CH ${hit.toFixed(1)}%`));
 				if (read || write) traffic.push([read && `R${count(read)}`, write && `W${count(write)}`].filter(Boolean).join("  "));
-				if (cost > 0) traffic.push(dim(`est $${cost.toFixed(3)}`));
-				// Drop whole secondary fields rather than showing a partial number.
-				const gap = width < 75 ? "  " : sep;
-				while (traffic.length > 1 && visibleWidth(traffic.join(gap)) + visibleWidth(budget) + 2 > width) traffic.pop();
+				if (cost > 0) traffic.push(dim(cost < 0.0005 ? "est <$0.001" : `est $${cost.toFixed(3)}`));
 				const room = width - visibleWidth(budget) - 2;
-				const trafficLine = traffic.join(gap);
-				const shown = visibleWidth(trafficLine) <= room ? trafficLine : visibleWidth(incoming) <= room ? incoming : "";
+				const fits = (gap: string) => visibleWidth(traffic.join(gap)) <= room;
+				// Separators give way before a field does.
+				const gap = fits(sep) ? sep : "  ";
+				// Drop whole secondary fields rather than showing a partial number.
+				while (traffic.length > 1 && !fits(gap)) traffic.pop();
+				const shown = fits(gap) ? traffic.join(gap) : visibleWidth(incoming) <= room ? incoming : "";
 				const lines = [pair(left, right), pair(shown, visibleWidth(budget) > width ? dim("CTX") : budget)];
 				const statuses = [...data.getExtensionStatuses().values()].map(flat).filter(Boolean);
 				if (statuses.length) lines.push(truncateToWidth(statuses.join(sep), width));
