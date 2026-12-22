@@ -100,7 +100,10 @@ tools and their rules grows.
    at admission (including text past the prompt cutoff). This is not a workspace
    snapshot: untracked contents, for example, are not part of that diff. A
    queued review reads the current changes again when it starts. No completed
-   answer is reused on this basis.
+   answer is reused on this basis. In Pi, callers waiting on the same run share
+   one `agent.wait`. Aborting a caller that joined only stops its wait. Aborting
+   the foreground caller that started the run requests cancellation for everyone,
+   as does an explicit cancel by run ID.
    These variants share the original retry budget and cross-process claim
    until the last variant finishes. Another core for that session refuses
    even a different variant instead of promising a

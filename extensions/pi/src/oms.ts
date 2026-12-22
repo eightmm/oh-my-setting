@@ -87,6 +87,13 @@ interface Next {
 	why: string;
 }
 
+/** A call that waits for a run: what it does with news of it, and with its end. */
+interface Waiter {
+	heard(activity: string, resumeAt: number | null): void;
+	resolve(run: Run): void;
+	reject(error: Error): void;
+}
+
 /** The text is what the model reads; `details` stay with Pi's session and its clients. */
 const text = (body: string, run?: Run, next: Next[] = []): AgentToolResult<{ id?: string; state?: string; next_actions?: Next[]; run?: Run }> => ({
 	content: [{ type: "text", text: body }],
@@ -132,7 +139,8 @@ export default function oms(pi: ExtensionAPI): void {
 	const missed = kept?.missed ?? [];
 	/** The latest ended runs: a quick one can end before its start is handled. */
 	const ended = new Map<string, Run>();
-	const progress = new Map<string, (activity: string, resumeAt?: number | null) => void>();
+	/** The calls that wait now, for each run whose end the core was asked for. Several can wait for one run, and leave apart. */
+	const waiters = new Map<string, Set<Waiter>>();
 	let context: ExtensionContext | undefined;
 	// Retire the dialog before any shutdown hook can await a flush. The
 	// outgoing context itself still serves notifications during the flush.
@@ -274,7 +282,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const { id, activity, status, seq, resume_at = null } = notice.params;
 			const run = live.get(id);
 			if (run) Object.assign(run, { activity, resume_at }, status && { status }, seq && { seq });
-			progress.get(id)?.(format.clean(activity), resume_at);
+			for (const waiter of waiters.get(id) ?? []) waiter.heard(format.clean(activity), resume_at);
 			// The hub has its own clock while something runs.
 			if (hud.shown) hud.paint();
 			else context?.ui.setStatus("oms", format.footer([...live.values()]));
@@ -335,6 +343,23 @@ export default function oms(pi: ExtensionAPI): void {
 	/** The first notice of a run can be late, or far off while it waits for a slot. */
 	function track(run: Run): void {
 		if (!live.has(run.id) && !ended.has(run.id)) live.set(run.id, run);
+	}
+
+	/** Keep one non-cancellable wait RPC per run. A shared Promise.race would retain a reaction for every aborted join until the run ends. */
+	function waitingFor(id: string): Set<Waiter> {
+		const shared = waiters.get(id);
+		if (shared) return shared;
+		const calls = new Set<Waiter>();
+		waiters.set(id, calls);
+		const tell = (end: (waiter: Waiter) => void) => {
+			waiters.delete(id);
+			calls.forEach(end);
+		};
+		core.call("agent.wait", { id }).then(
+			({ run }) => tell((waiter) => waiter.resolve(run)),
+			(error: Error) => tell((waiter) => waiter.reject(error)),
+		);
+		return calls;
 	}
 
 	/** The files of a job's repository when it began, to say at its end what changed meanwhile. */
@@ -592,18 +617,25 @@ export default function oms(pi: ExtensionAPI): void {
 				const wait = run.activity ? `, ${run.activity}` : "";
 				return reply(`${note}: ${run.id}${wait}.${after} Go on with other work; its result will arrive as a message.`, run);
 			}
-			const stop = () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
+			const { promise, resolve, reject } = Promise.withResolvers<Run | number | undefined>();
+			// An abort stops a run that this call started. One that it joined goes on for the call that did,
+			// and this one returns at once: Pi waits for it, also after Escape.
+			const stop = duplicate ? () => resolve(undefined) : () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
 			signal?.addEventListener("abort", stop, { once: true });
 			if (signal?.aborted) stop();
-			// One that waits for its plan to reset goes on in the background.
-			let parked = (_at: number) => {};
-			const park = new Promise<number>((resolve) => (parked = resolve));
-			progress.set(run.id, (activity, resumeAt) => {
-				onUpdate?.(text(activity, run));
-				if (resumeAt) parked(resumeAt);
-			});
+			const waiter: Waiter = {
+				heard(activity, resumeAt) {
+					onUpdate?.(text(activity, run));
+					// One that waits for its plan to reset goes on in the background.
+					if (resumeAt) resolve(resumeAt);
+				},
+				resolve,
+				reject,
+			};
+			const calls = waitingFor(run.id).add(waiter);
 			try {
-				const done = await Promise.race([core.call("agent.wait", { id: run.id }).then((answer) => answer.run), park]);
+				const done = await promise;
+				if (!done) return reply(`Stopped waiting for ${run.id} without cancelling it: an earlier call started it, and its result arrives as that call said.`, live.get(run.id) ?? run);
 				if (typeof done === "number") {
 					announce(run.id, "result", leaf);
 					return reply(`${run.id} waits for its plan to reset at ${format.clock(done)}; its result will arrive as a message. Go on with other work.`, run);
@@ -612,7 +644,7 @@ export default function oms(pi: ExtensionAPI): void {
 				known(done);
 				return reply(format.report(done), done);
 			} finally {
-				progress.delete(run.id);
+				calls.delete(waiter);
 				signal?.removeEventListener("abort", stop);
 			}
 		},

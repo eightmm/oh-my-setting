@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mock, test } from "node:test";
+import { queryObjects } from "node:v8";
 import { Notifier } from "../src/notify.ts";
 import { Consent } from "../src/consent.ts";
 import { Core, findCore, kept, stateRoot } from "../src/core.ts";
@@ -1788,6 +1789,183 @@ run("a call that waits for a run already at work in the background hears of its 
 	assert.notEqual(more.details.run.id, details.run.id);
 	assert.equal(r.calls().length, 2);
 	assert.match(r.calls()[1] ?? "", /--resume s-claude/);
+});
+
+/** A call that has joined a run at work and waits for its end. */
+async function joined(r: Rig, ask: object, signal?: AbortSignal, onUpdate?: Parameters<Rig["tool"]>[3]) {
+	const calls = mock.method(Core.prototype, "call");
+	const asked = () => calls.mock.calls.find((call) => call.arguments[0] === "agent.run");
+	const next = () => new Promise((go) => setImmediate(go));
+	const done = r.tool("oms_agents", ask, signal, onUpdate);
+	try {
+		await next();
+		await until("it asked", () => asked() !== undefined);
+		assert.equal(((await asked()?.result) as { duplicate: boolean }).duplicate, true);
+	} finally {
+		// `mock` would keep what each call returned.
+		calls.mock.resetCalls();
+		calls.mock.restore();
+	}
+	await next();
+	return { done };
+}
+
+run("aborting a call that joined a background run leaves the run and its one report alone", async (r) => {
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
+	const { id } = (await r.tool("oms_agents", { ...ask, background: true })).details.run;
+	await until("it works", () => r.calls().length === 1);
+	const left = new RegExp(`^Stopped waiting for ${id} without cancelling it`);
+	// Before it can know that it joined one.
+	const early = new AbortController();
+	const pending = r.tool("oms_agents", ask, early.signal);
+	await new Promise((go) => setImmediate(go));
+	early.abort();
+	assert.match(body(await pending), left);
+	// Later, and more often than the core takes requests at once. Each returns while the run works,
+	// which can take hours, and leaves nothing in memory until then.
+	const promises = () => Number(queryObjects(Promise));
+	const before = promises();
+	for (let time = 0; time < 70; time++) {
+		const abort = new AbortController();
+		const { done } = await joined(r, ask, abort.signal);
+		abort.abort();
+		assert.match(body(await done), left);
+	}
+	const held = promises() - before;
+	assert.ok(held < 35, `${held} promises are left of 70 calls`);
+	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+	assert.equal(r.messages.length, 0);
+	writeFileSync(join(r.home, "open"), "");
+	await until("its result", () => r.messages.length > 0);
+	await new Promise((done) => setTimeout(done, 700));
+	assert.equal(r.messages.length, 1);
+	assert.match(r.messages[0]?.message.content, /succeeded[^]*let through/);
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.equal(r.calls().length, 1);
+});
+
+run("one request for a run's end serves the calls that still wait, and one that fails is no trouble once they left", async (r) => {
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
+	const { id } = (await r.tool("oms_agents", { ...ask, background: true })).details.run;
+	await until("it works", () => r.calls().length === 1);
+	// The core answers when the run ends. Until then a request can fail, as when too many are open.
+	const call = Core.prototype.call;
+	const requests: PromiseWithResolvers<never>[] = [];
+	const core = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		const answer = call.apply(this, args);
+		if (args[0] !== "agent.wait") return answer;
+		const failure = Promise.withResolvers<never>();
+		requests.push(failure);
+		return Promise.race([answer, failure.promise]);
+	});
+	const fail = async (why: string) => {
+		requests.at(-1)?.reject(new Error(why));
+		await new Promise((go) => setImmediate(go));
+	};
+	const unhandled: unknown[] = [];
+	const hear = (reason: unknown) => void unhandled.push(reason);
+	process.on("unhandledRejection", hear);
+	/** Joins, and returns what makes it leave. */
+	const visit = async () => {
+		const abort = new AbortController();
+		const { done } = await joined(r, ask, abort.signal);
+		return async () => {
+			abort.abort();
+			assert.match(body(await done), new RegExp(`^Stopped waiting for ${id} without cancelling it`));
+		};
+	};
+	try {
+		// The call that asked has left; the one that stayed hears why there is no answer.
+		const leave = await visit();
+		const refused = assert.rejects((await joined(r, ask)).done, /^Error: 64 requests are already open$/);
+		await leave();
+		await fail("64 requests are already open");
+		await refused;
+		// The next one asks anew, and is gone when that fails too.
+		await (await visit())();
+		await fail("nobody waits for this");
+		assert.deepEqual(unhandled, []);
+		// The end reaches all that are there, whoever asked and left.
+		const go = await visit();
+		const stay = [await joined(r, ask), await joined(r, ask)];
+		await go();
+		assert.equal(requests.length, 3);
+		writeFileSync(join(r.home, "open"), "");
+		for (const { done } of stay) assert.match(body(await done), /succeeded[^]*let through/);
+	} finally {
+		process.off("unhandledRejection", hear);
+		core.mock.restore();
+	}
+	await new Promise((done) => setTimeout(done, 700));
+	assert.deepEqual([r.messages.length, r.calls().length], [0, 1], "they have read it, so no message starts a turn");
+});
+
+run("only the call that started a run, or a cancel by its id, ends it for the calls that joined", async (r) => {
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
+	const open = join(r.home, "open");
+	// A script gives each of its calls a signal of its own.
+	const other = new AbortController();
+	const seen: string[] = [];
+	const gone: string[] = [];
+	const owner = r.tool("oms_agents", ask, undefined, (u) => seen.push(body(u)));
+	await until("it works", () => r.calls().length === 1);
+	const leaves = await joined(r, ask, other.signal, (u) => gone.push(body(u)));
+	other.abort();
+	assert.match(body(await leaves.done), /^Stopped waiting for r\w+ without cancelling it/);
+	const before = { seen: seen.length, gone: gone.length };
+	// The core leaves out news that follows the last within 250 ms.
+	await new Promise((done) => setTimeout(done, 300));
+	writeFileSync(open, "");
+	assert.match(body(await owner), /succeeded[^]*let through/);
+	assert.ok(seen.length > before.seen, "the call that stayed still hears of the progress");
+	assert.equal(gone.length, before.gone, "the one that left does not");
+
+	rmSync(open);
+	const own = new AbortController();
+	const stopped = r.tool("oms_agents", ask, own.signal);
+	await until("it works again", () => r.calls().length === 2);
+	const stays = await joined(r, ask);
+	own.abort();
+	for (const call of [stopped, stays.done]) assert.match(body(await call), /cancelled/);
+
+	const { id } = (await r.tool("oms_agents", { ...ask, background: true })).details.run;
+	await until("it works in the background", () => r.calls().length === 3);
+	const waits = await joined(r, ask);
+	assert.match(body(await r.tool("oms_agents", { action: "cancel", id })), new RegExp(`^Cancelling ${id}`));
+	assert.match(body(await waits.done), /cancelled/);
+	await new Promise((done) => setTimeout(done, 700));
+	assert.equal(r.messages.length, 0);
+});
+
+run("a run that an aborted call had joined goes along in a handoff and reports there once", async (r) => {
+	r.ctx.mode = "rpc";
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
+	const { id } = (await r.tool("oms_agents", { ...ask, background: true })).details.run;
+	await until("it works", () => r.calls().length === 1);
+	const abort = new AbortController();
+	const { done } = await joined(r, ask, abort.signal);
+	await r.tool("oms_handoff", { goal: "GOAL", next: "NEXT" });
+	abort.abort();
+	assert.match(body(await done), new RegExp(`^Stopped waiting for ${id} without cancelling it`));
+	await r.emit("agent_settled", { aborted: false });
+	let brief = "";
+	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+		await r.replace("new", "session-2");
+		const sendUserMessage = async (prompt: string) => {
+			brief = prompt;
+			await r.emit("before_agent_start", { prompt, messageType: "user" });
+			await r.emit("agent_start");
+		};
+		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });
+		return { cancelled: false };
+	};
+	await r.command("handoff");
+	assert.match(brief, new RegExp(`Still working; their results will arrive here as messages:\\n- ${id} ask`));
+	writeFileSync(join(r.home, "open"), "");
+	await until("its result", () => r.messages.length > 0);
+	await new Promise((done) => setTimeout(done, 700));
+	assert.deepEqual(r.messages.map(({ message }) => message.details.run.id), [id]);
+	assert.equal(r.calls().length, 1);
 });
 
 run("a run asked for again on another branch reports there, and none is promised where it does not", async (r) => {
