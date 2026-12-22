@@ -16,6 +16,19 @@ A fake CLI behaves as the task says: `FAKE=crash`, or `FAKE=quota@codex` for one
 provider only. `tests/fixtures/streams` holds real captured streams with ids and
 paths removed; the Pi one is written after Pi's documentation.
 
+**Disposable implementation checks:** from a Git checkout, run e.g.
+`python3 scripts/scratch.py -- cargo test --locked -p oms-core --lib`.
+It checks out committed HEAD, not your working edits. The foreground command
+gets its own worktree, `TMPDIR` and `CARGO_TARGET_DIR` under
+`$XDG_CACHE_HOME/oms/scratch` (default `~/.cache/oms/scratch`). Keep anything
+you need outside the two disposable output directories. Only run trusted,
+synchronous commands; this isn't a sandbox or a launcher for services.
+After a successful command the helper removes its own clean detached checkout
+and both outputs. On failure, changed HEAD, staged, unstaged, ignored or new
+files it leaves the directory at the printed path for inspection. Save edits
+before disposing of it. No earlier worktree, shared cache, or system temp
+directory is swept. `git worktree list` includes retained worktrees.
+
 **One Node:** `.node-version` names the only version that is tested, the newest
 LTS. The gate and CI refuse any other. It matters only for the extension; the
 core does not use Node.

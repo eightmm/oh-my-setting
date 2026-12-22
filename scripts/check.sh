@@ -12,6 +12,7 @@ if [ "$have" != "$want" ]; then
 fi
 
 bash -n scripts/*.sh tests/*.sh
+python3 -I tests/scratch.py
 sh -n tests/fake/provider.sh
 sh -n tests/fake/bwrap.sh
 sh -n tests/fake/gh.sh
