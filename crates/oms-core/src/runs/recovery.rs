@@ -84,6 +84,7 @@ impl Manager {
                     }
                 }
                 Happened::Recovered { .. } => logged.recovered = true,
+                Happened::Instruction { .. } => logged.told = true,
                 _ => {}
             }
         }
@@ -179,7 +180,8 @@ impl Manager {
                         why =
                             "the process that held it ended while it waited for its plan to reset"
                                 .into();
-                        match self.repark(&run.id, at).await {
+                        let told = logged.told || !run.instructions.is_empty();
+                        match self.repark(&run.id, at, told).await {
                             Ok(next) => run
                                 .route
                                 .push(format!("it waits on for the reset as {next}")),
@@ -218,13 +220,21 @@ impl Manager {
     /// Starts a run that waited for a reset when its core ended once more, as it was
     /// asked, if that reset is still within [`PARK_LIMIT`]; returns the new id. It
     /// carries no consent to pay, which belonged to its first start. A schedule's, held
-    /// where nothing may be paid, is never started again by a core that may pay.
-    /// Says why when it was held back for what it might cost.
+    /// where nothing may be paid, is never started again by a core that may pay. Nor is
+    /// one that was `told` more, however far that got: its request lacks it, its record
+    /// keeps only the beginning, and the rest may be what limits the run.
+    /// Says why when it was held back for either.
     async fn repark(
         self: &Arc<Self>,
         id: &str,
         at: i64,
+        told: bool,
     ) -> std::result::Result<String, Option<String>> {
+        if told {
+            return Err(Some(
+                "it was given further instructions, of which its record keeps only the beginning, so it was not started again without them; start a new run with the task and all of them".into(),
+            ));
+        }
         if at - crate::now() > PARK_LIMIT {
             return Err(None);
         }
@@ -268,6 +278,8 @@ struct Logged {
     ended: Option<Ended>,
     /// A recovery was logged after the last live status.
     recovered: bool,
+    /// It was given an instruction, which its record can lack.
+    told: bool,
 }
 
 impl Logged {

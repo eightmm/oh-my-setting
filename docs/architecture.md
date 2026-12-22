@@ -137,7 +137,10 @@ wait only the plans that refused are read again. The request of a waiting run is
 in its directory, with its waits so far: a core that ends meanwhile leaves the run
 `interrupted`, and the next one starts it anew as a run of its own (its route says
 which), without the consent to pay, if the reset is still within 24 h; the 3 waits
-count across these restarts.
+count across these restarts. One that was given an instruction (`agent.steer`), however
+far that got, is not started anew: the kept request lacks it, the record keeps only its
+first 200 bytes, and the rest may be what limits the run. It stays `interrupted`, and
+its error asks for a new run with the task and all of its instructions.
 
 A write run may carry `verify` (`agent.run`, `oms run --verify`, `oms_agents`), a
 command to check its copy with once the worker has succeeded and its patch is taken. It

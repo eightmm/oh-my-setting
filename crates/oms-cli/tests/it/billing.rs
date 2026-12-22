@@ -577,6 +577,100 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
 }
 
 #[test]
+fn a_waiting_run_that_was_given_instructions_is_not_started_again_without_them() {
+    let rig = Rig::new();
+    rig.config("order = [\"claude\", \"codex\"]\n");
+    let mut c = rig.serve();
+    let codex = json!({"provider": "codex"});
+    // Its first worker had taken the instruction when the last plan was used up.
+    let begun = c.run("change it FAKE=gatequota@claude", json!({}));
+    crate::rig::eventually("the first worker is up", || rig.model_calls().len() == 1);
+    crate::rig::eventually("it takes the instruction", || {
+        let told = c.call("agent.steer", json!({"id": begun, "text": "only a.txt"}));
+        told.unwrap()["delivery"] == "sent"
+    });
+    let hour = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    rig.put("open", "");
+    let long = c.run("change what you like", codex.clone());
+    let lost = c.run("change the rest", codex.clone());
+    let plain = c.run("look later", codex);
+    for id in [&begun, &long, &lost, &plain] {
+        c.until(|n| n["params"]["id"] == **id && n["params"]["resume_at"] == hour);
+    }
+    // What narrows it comes after the part of it that the record keeps.
+    let limit = "Never touch b.txt.";
+    let text = format!("{}{limit}", "Keep to the plan. ".repeat(40));
+    for (id, text) in [(&long, text.as_str()), (&lost, "only a.txt")] {
+        let told = c.call("agent.steer", json!({"id": id, "text": text}));
+        assert_eq!(told.unwrap()["delivery"], "queued");
+    }
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    // As if it had ended between the entry in the log and the record.
+    let runs = rig.home.join(".local/state/oms/runs");
+    let record = runs.join(&lost).join("run.json");
+    let mut kept: Value = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+    assert_eq!(kept["instructions"].as_array().unwrap().len(), 1);
+    kept["instructions"] = json!([]);
+    fs::write(&record, kept.to_string()).unwrap();
+
+    let mut c = rig.serve();
+    let mut settled = |id: &str| {
+        let mut run = Value::Null;
+        crate::rig::eventually("it is settled", || {
+            run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+            run["status"] != "orphaned"
+        });
+        assert_eq!(
+            (&run["status"], kind(&run), &run["resume_at"]),
+            (&json!("interrupted"), "interrupted", &Value::Null),
+            "{run}"
+        );
+        run
+    };
+    for id in [&begun, &long, &lost] {
+        let run = settled(id);
+        assert!(!run["route"].to_string().contains("waits on"), "{run}");
+        let why = run["error"]["message"].as_str().unwrap();
+        assert!(
+            why.contains("waited for its plan to reset")
+                && why.contains("not started again without them")
+                && why.contains("start a new run with the task and all of them"),
+            "{why}"
+        );
+        // What it was asked, and what is left of what it was told, stay with it.
+        assert!(runs.join(id).join("request.json").is_file());
+        if id == &long {
+            let told = run["instructions"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(told) && !told.contains(limit), "{told}");
+        }
+    }
+    // One that was told nothing still waits on, as the only new run.
+    let route = settled(&plain)["route"].to_string();
+    let next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+    c.until(|n| n["params"]["id"] == *next && n["params"]["resume_at"] == hour);
+    let all = c.call("agent.list", json!({})).unwrap()["runs"].take();
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 5, "{all:?}");
+    let live: Vec<_> = all
+        .iter()
+        .filter(|r| r["status"] != "interrupted")
+        .map(|r| (&r["id"], &r["task"], &r["status"]))
+        .collect();
+    let waits = (&json!(next), &json!("look later"), &json!("waiting"));
+    assert_eq!(live, [waits], "{all:?}");
+    assert_eq!(rig.model_calls().len(), 1, "{:?}", rig.model_calls());
+}
+
+#[test]
 fn a_reading_that_stands_in_routes_only_where_credits_cannot_take_over() {
     let rig = Rig::new();
     let status = |id: &str| {
