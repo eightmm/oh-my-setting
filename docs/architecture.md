@@ -23,6 +23,12 @@ Pi starts one core per Pi process, on first use. It outlives `/new`, `/resume`,
 asked for it, or the one a handoff passed it to. Handoff and compaction use the
 same branch check. A worker started on a sibling branch stays behind: neither its
 task in the brief nor its eventual result goes to the new session automatically.
+An explicit model switch in the same session keeps the conversation. OMS
+checks Pi's context estimate before switching: an unknown estimate (for
+example after compaction), an unknown target window or no room for a reply
+stops the switch. The estimate is from the source session, not an exact
+retokenization for the target, a cache hit prediction or a billing figure.
+
 Leaving the calling branch before the queued handoff runs cancels it. The new
 session takes the goal and workers only when Pi presents the unchanged brief
 on the requested model at `before_agent_start`. If an input hook consumes or
@@ -272,7 +278,11 @@ Each member is an ordinary run with `group` set, routed and billed as any other.
 The driver holds `driver.lock` from before publication through the last save.
 While it holds the lock, pruning leaves both the group and its finished members
 alone: a later part may still need their patches. They become eligible for
-normal cleanup after the driver releases the lock.
+normal cleanup after the driver releases the lock. A member checks for group
+cancellation again after routing, before admission. If independent runs have
+started and saving their IDs fails, the initial reply still lists them and
+reports the save error. Other sessions may see stale progress until the final
+save; a crash in between may leave those IDs out of the group record.
 If the final write fails, only the write is retried (after 1, 2 and 4 seconds),
 never the workers or their checks. No completion notice goes out on permanent
 failure. A waiter in this or another core rechecks the record after the lock is
@@ -292,14 +302,21 @@ Alternatively, supply 2 to 5 `accounts`. Each is a named-provider run: an
 account that cannot run (logged out, at its limit, or paid) is reported
 as such and never replaced by another, and no model is chosen for all of them (agy's
 excluded models stay excluded, as for any named provider without a model). The same
-account twice runs twice. Once all have ended the core compares their reports by
-structure, never by counting: each answer's account, model and whether it is the
+account twice runs twice. Eligible named login checks can overlap, but admission
+keeps the requested order and each worker rechecks its account before dispatch.
+Once all have ended the core compares successful reports by structure, never by
+counting votes. Failed, cancelled and interrupted runs remain visible but contribute
+no opinion. The comparison shows each answer's account, model and whether it is the
 same model as an earlier answer (the provider prefix aside) or of the caller's vendor;
 then, place by place (`path:line` of the findings), who named it and who did not, and
-where severities differ. Answers of one model are said to be one view, an answer
+where severities differ. A leading `./` or the worker's own directory prefix does
+not split one location into two. The comparison does not resolve symlinks or
+collapse `..`. Answers of one model are said to be one view, an answer
 that used no tool is said to rest on the question alone, and without findings at
 places it says that nothing structured can be compared. No further model call
-merges them; the caller weighs the evidence. A group runs no paid account: a
+merges them; the caller weighs the evidence. The workers do not see one another's
+answers. For a second round the caller can ask about a specific disagreement,
+sharing only the evidence allowed for that worker. A group runs no paid account: a
 request that brings `paid` or `standing` is refused whole, since a yes to pay is
 given for one run, so a paid account runs only alone. Cancelling one answer leaves
 the others to end and be told; only cancelling the group ends it `cancelled`.
@@ -402,10 +419,14 @@ Other extensions and `bash`:
   `session_start`. Of one registered later Pi tells nobody, and it uses the one
   of the extension it loaded first. Such a `bash` therefore works only if its
   extension is loaded before OMS.
-- Where Pi cut a long output, the shortened one is made from the file Pi saved,
-  but only if the text is still exactly Pi's; if a `tool_result` handler has
-  changed it, from the changed text. Lines from before the cut can appear that a
-  handler loaded before OMS never saw; one loaded after OMS sees them.
+- Where Pi cut a long output, OMS checks the displayed tail and Pi's footer.
+  For up to 3,500,000 bytes it prefers the complete structured output, then
+  a bounded read of Pi's temporary log if no complete result is supplied.
+  A missing or changing file need not lose the visible text. When only the
+  displayed part is available, the saved copy is labelled `This part`.
+  Size and tail checks cannot identify a replacement with the same size and
+  tail before the read. A handler loaded before OMS may never see earlier
+  lines that a handler loaded after OMS sees.
 
 `bash = false` in the [settings](providers.md#settings) turns all of this off:
 Pi's `bash` and its output stay as they are. A project cannot turn it on again,
@@ -439,9 +460,25 @@ not when the core replies with its ID. Moving to a branch that lacks that entry
 before or after the start reply suppresses automatic
 result delivery; the run ID still works for an explicit lookup. A reload of the
 live extension keeps the pending batch; quitting Pi is not a durable message queue.
-Of the output the first 3 MiB and at least the
-last 512 KiB are kept. An offset counts from the beginning of the whole output,
-so it stays right when the middle is dropped.
+Local background commands retain up to 16 MiB of redacted output before
+rotating the tail in two 512 KiB parts. Set `[limits] job_head_mib = 3` for the
+old prefix size, or 128 for a 100 MiB log (range 3–1024 MiB). This is per job,
+not a global reservation: 200 large logs can occupy about 3.3 GiB by default,
+plus space to join rotated parts. Budget for `[limits] keep_runs` before raising it.
+A single unrotated file is renamed in place. Lines over 256 KiB are still
+shortened and progress redraws are collapsed. Worker transcripts and remote
+captures have separate limits. A summary of a large file samples whole lines
+from the first 3 MiB and last 1 MiB and labels the omitted file bytes.
+
+Use `oms_agents` with `action: "result"`, `id` and `query` for a case-sensitive
+literal search of the retained transcript in the current project. It returns
+up to five excerpts and, when needed, a byte offset for the next search. Use
+`transcript: true` without `query` to read from a match. Offsets count bytes
+of the redacted stream before rotation, so a missing middle does not shift
+later results. A missing region is not evidence that a query never occurred.
+For example, put one marker halfway through each MiB of a 100 MiB log.
+The default keeps 17 of the 100 markers; a 128 MiB prefix keeps all 100.
+Reproduce with `cargo test -p oms-cli --test it -- --ignored jobs::large_log_coverage`.
 
 `output.digest` leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
@@ -468,14 +505,22 @@ logins offering the same model. Each key is `login/full-model-id`, ending in
 worker actions and measures execution time from start, excluding queue time.
 A successful exit is not a review verdict or an adopted patch.
 
-`usage.summary` reports `cached_tokens` **within** input, not in addition to
-it. Codex includes reads in input; Claude reports reads and creation separately,
-AGY separates reads, and Pi separates reads and writes. OMS normalizes those
-counts on ingestion. Kiro credit reports carry no token evidence. Only positive
-read counts no larger than input enter the ledger. A group without such a
-reading has `null`, not a measured zero. Older rows still contribute their
-original totals, so the reported cache subset may be incomplete. A run may span
-several attempts: do not interpret these figures as a per-login bill.
+`usage.summary` reports cache reads (`cached_tokens`) and writes
+(`cache_write_tokens`) **within** input. Codex reports inclusive input; Claude
+and Pi separate reads and writes, and AGY separates reads. OMS normalizes them
+on ingestion. Kiro credit reports carry no token evidence.
+
+The ledger records a read or write count, including zero, only when every
+usage event in that run reported a valid count for it. Otherwise that count is
+absent. A group's total is `null` if no run reported it. The Hub divides reads
+by `cache_read_input`, the input from runs with known reads, not all input.
+`cache_write_input` independently counts input from runs with known writes.
+When that is less than reported input, even a write count of zero is a
+subtotal. Neither measure covers input a provider never reported.
+Legacy positive reads still count; ambiguous legacy zeroes do not. A run may
+span several attempts. Route summaries group by login and model across
+backends; inspect the individual run for its backend. These figures are not
+per-login bills, cache savings or evidence of future cache reuse.
 
 `oms_status` with `about: "recap"` tells where the work stands, to pick it up after `/resume`,
 a handoff, another model or a compaction. It is made of what is already kept and asks no
@@ -504,7 +549,10 @@ the user, the assistant, command output (`bash`, the user's shell, background co
 tool results, individual and team reports and summaries, with the five largest items.
 Retrieving a job by run ID still counts as command output. The total and what is
 left are Pi's count from the provider's last reply plus its estimate since; the parts are
-estimates of characters/4.
+estimates of characters/4. The report also counts skills from the current session's
+prompt options and lists up to five of the largest visible descriptions by name
+and estimated size. It reads no skill bodies, names no manual-only skills and
+never filters Pi's list. Use `/skill:NAME` to load one explicitly.
 
 The end of a background command's output that `oms_agents` `result` shows goes through `output.digest`
 like foreground output; a read from an offset is word for word.
@@ -639,8 +687,10 @@ pane keeps. Then comes Pi's own agent, `main` and what it does or how long it ha
 idle, with the goal below; its model and effort are in Pi's footer. Under an `agents` line follow the runs it started: running ones first, then those
 that ended in the last five minutes (dim when they went well). Each shows its provider, the
 model that answered (else the one chosen), its kind and its time; work on other computers
-follows. Rows that find no room are counted, with where to see them (`+3 more · /oms agents`). Above Pi the parts stand side by
-side in fixed shares of the width, beside Pi below each other. The lines above the input
+follows. Rows that find no room are counted, with where to see them (`+3 more · /oms agents`). Above Pi, repository, subscription and current activity summaries share the top
+of the pane. Agents and commands use full-width rows below them, so a long task
+can use space that would otherwise sit empty under another column. The pane beside
+Pi keeps a short task label and stacks the sections vertically. The lines above the input
 put the goal and what Pi does on one line and count the agents (`● agents 2 running`,
 `✓ 1 done`, `✗ 1 failed`). Who pays for Pi's model is shown only when it is not
 a known plan. Colour stands for state only, and a
@@ -680,9 +730,10 @@ only where `allow-passthrough` is on. In its own server OMS turns that on for Pi
 for 200 ms around each notice, since while it is on whatever runs in the pane can reach the
 terminal too; a pane the user let through stays as it is, and so does the user's own tmux.
 Each event is told once within one Pi process, also when a run's end comes again to the
-next session; ends within 1.5 s are one notice. When the session ends by /new or /reload a
-notice still due goes out at once; then the session's notifier is closed, and nothing waits
-or goes out after it. Nothing is told about a run the Hub shows,
+next session; ends within 1.5 s are one notice. A paid-run or goal approval drops out
+of the batch when its dialog closes, even during a focus check. On /new or /reload
+Pi flushes pending notices except approval questions before closing the notifier.
+A notice already handed to the desktop cannot be recalled. Nothing is told about a run the Hub shows,
 and nothing goes to the desktop while tmux knows the user looks at Pi: Pi's pane is the one
 shown and a client of its session has the terminal's focus, which tmux learns only with
 `focus-events` on. Pi takes the terminal's own focus reports for itself, so outside tmux
@@ -867,7 +918,13 @@ the core to cancel its live check, even on another client. Leaving Pi cancels
 its local check. This is not a detached execution service for shell commands. The core then applies the
 rules in `goal.rs`: count the turn and its tokens; met; 3 continuations in a row
 without a tool call; the same failed check (its result and the end of its output,
-numbers aside, kept only as a digest) 6 times in a row; the turn, token or time limit. The extension goes on with a message
+numbers aside, kept only as a digest) 6 times in a row; the turn, token or time limit.
+A failed command run already in the last ten checks spends another turn if
+reported again, but is not a new attempt. A distinct failure starts a new streak
+if its starting workspace differs from both the start and end of the previous
+failed check, using complete snapshots on the same machine. Progress notes
+alone do not reset a streak. CI and older clients without run IDs still use
+the failure signature alone. The extension goes on with a message
 the user sees (`goal: not met yet (cargo test: exit 1); continue toward: …`), which
 names the criteria not verified, each with its command, and warns of a coming stop. When the goal ends the
 model is asked once to report. A turn that ended in an error pauses the goal; for a
@@ -1102,8 +1159,10 @@ segments of letters, digits, `.`, `_` and `-`, none random-looking, and no `+` o
 base64 with `/` is still refused) are not taken for secrets. The refusal names the likely cause. The dialog shows the note as it will be kept,
 without control characters, with the note a correction replaces.
 
-The same words, kind and key again only confirm the note (a yes makes an inferred one the
-user's). Two active notes of one `key` and scope that say different things are a conflict:
+The same words, kind and key reuse the note. User confirmation renews it and makes
+an inferred note user-backed. An inference cannot renew or replace a user-backed
+note, even by changing its kind or merging it into an existing note. Two active
+notes of one `key` and scope that say different things are a conflict:
 the second is refused with the first, so that the model asks the user, then corrects one with
 `update` and its id, which makes the old note obsolete and keeps its scope, kind and key
 unless given. Correcting it to another existing note retires the original without creating
@@ -1137,7 +1196,10 @@ or reloaded session has them already. `oms_memory`, which `tool_search` loads, r
 rest by words of two or more letters, its query redacted the same way. Words match whole,
 against a note's text, key and kind, so "in" finds no note with "inside". A nonblank search that leaves no words
 of at least two letters or digits after redaction returns nothing, not every
-note. Omitting the search lists notes; prompt ranking still fills unused places.
+note. Omitting the search lists notes. Automatic prompt ranking fills unused
+places except with inferred environment notes due for rechecking. They are
+suggested only on a word match, even when the prompt is empty or too short to
+match. This never hides a user-backed note or changes explicit recall or history.
 A note not confirmed for over 30 days says
 how long ago that was, in days, months or years (`[project fact, inferred, 4 months]`).
 Repeating an inference does not renew a verification date. Old environment notes
@@ -1298,7 +1360,9 @@ before Pi installs, so what an interrupted run left is still known as ours.
 
 `oms doctor` ends with one line per tool: ready, available, not installed, not
 configured, unsupported version, login required, disabled, conflict, outdated, mismatch
-or timed out. It runs local probes in parallel and waits 0.7 s for each, and calls no
+or timed out. For the private subagents profile, `installed` means the files pass
+launch preflight, not that the extension ran or that a model qualifies.
+It runs local probes in parallel and waits 0.7 s for each, and calls no
 model and no network: providers are shown as a Pi session last read them. `--deep` asks
 the providers' CLIs and loads Pi's extensions, and waits 20 s for each; `--json` has the
 milliseconds of every check.
@@ -1344,6 +1408,7 @@ type `/reload` once they have finished.
 | `projects.overview` | `cwd`, `sessions` (as `oms sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
 | `agent.result` | `id` | `run`, full `text`; `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
+| `agent.search` | `id`, `cwd`, `query`, optional `offset`, `limit` | project-local `matches` with byte offsets, `gaps`, `next` cursor or null |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |

@@ -10,6 +10,7 @@
     "agent.get": ["run"],
     "agent.result": ["run", "text"],
     "agent.output": ["next", "text"],
+    "agent.search": ["gaps", "matches", "next"],
     "agent.events": ["events", "seq"],
     "agent.patch": ["cut", "files", "text"],
     "agent.steer": ["delivery", "duplicate", "run", "why"],
@@ -54,7 +55,7 @@
     "schedule.fired": ["earlier", "fire", "schedule"]
   },
   "run": [
-    "action", "activity", "attempts", "candidates", "changed_files", "created_at", "cwd", "effort", "error",
+    "action", "activity", "attempts", "backend", "candidates", "changed_files", "created_at", "cwd", "effort", "error",
     "evidence", "exit_code", "findings", "finished_at", "group", "id", "instructions", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
     "provider_session", "root", "route", "served_mismatch", "served_model", "served_note", "seq", "session", "started_at", "status", "summary",
     "task", "tools", "usage", "verdict"
@@ -69,7 +70,7 @@
   "project_counts": ["done", "failed", "patches", "running", "waiting"],
   "usage_summary": ["by", "groups", "quota", "since"],
   "usage_group": [
-    "adopted", "cached_tokens", "cancelled", "credits", "failed", "failures", "fell_back", "input_tokens", "key", "mean_secs", "mean_wait_secs", "median_secs",
+    "adopted", "cache_read_input", "cache_write_input", "cache_write_tokens", "cached_tokens", "cancelled", "credits", "failed", "failures", "fell_back", "input_tokens", "key", "mean_secs", "mean_wait_secs", "median_secs",
     "output_tokens", "patches", "runs", "succeeded", "verified"
   ],
   "usage_trend": ["first_at", "first_used", "last_at", "last_used", "login", "readings", "resets_at", "window"],

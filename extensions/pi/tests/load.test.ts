@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { sandboxed } from "../src/worker.ts";
-import { binary, type Call, model, onCluster, type Request, rig, start, until } from "./rig.ts";
+import { binary, type Call, launch, model, onCluster, type Request, rig, start, until } from "./rig.ts";
 
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
 
@@ -383,6 +383,58 @@ test("a handoff opens a new session on the chosen model and its agents follow", 
 		assert.match(session.seen.out, /not done because you went on/);
 	} finally {
 		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("the context report tells of the skills Pi loaded, leaves Pi's list as it is and points to a command that works", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, (_turn, { messages }) => {
+		const last = messages.at(-1);
+		return last.role === "user" && JSON.stringify(last).includes("what fills it") ? [["oms_status", { about: "context" }]] : "fine";
+	});
+	const skill = (name: string, description: string, more = "") => {
+		const dir = join(r.home, ".pi/agent/skills", name);
+		mkdirSync(dir, { recursive: true });
+		writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: ${description}\n${more}---\n\nBODY of ${name}\n`);
+	};
+	skill("short-one", "Use for short things.");
+	skill("long-one", `Use for long things${", and more".repeat(38)}.`);
+	skill("by-hand", "Only when the user asks.", "disable-model-invocation: true\n");
+	const say = async (messages: string[], args: string[] = [], oms = true): Promise<Request[]> => {
+		const before = requests.length;
+		const session = launch(r.repo, ["--model", "local/local", ...args], { oms });
+		try {
+			for (const [i, message] of messages.entries()) {
+				session.send({ type: "prompt", message });
+				await until(`the end of ${message}`, () => session.seen.out.split('"type":"agent_settled"').length > i + 1);
+			}
+		} finally {
+			await session.stop();
+		}
+		return requests.slice(before);
+	};
+	const listed = (sent: Request): string | undefined => /<skills>[^]*<\/skills>/.exec(sent.messages[0].content)?.[0];
+	try {
+		const [alone] = await say(["hello"], [], false);
+		const [asked, told, picked] = await say(["what fills it", "/skill:by-hand go"]);
+		const answer: string = told.messages.at(-1).content;
+		assert.match(answer, /\n {2}skills: [1-9]\d*\n[^]*\nSkills: 3 loaded, 2 described in the prompt, 1 manual only [^\n]*\nLargest descriptions, same estimate:\n {2}100 long-one\n {2}5 short-one\nThe user loads any of them with \/skill:NAME; [^\n]*\.$/);
+		assert.doesNotMatch(answer, /by-hand|SKILL\.md|\.pi\/|BODY of/, "no hidden name, path or content");
+		// The model is shown what Pi alone shows it, before and after the report.
+		assert.match(listed(alone) ?? "", /<name>long-one<[^]*<name>short-one</);
+		assert.doesNotMatch(listed(alone) ?? "", /by-hand/);
+		for (const sent of [asked, told, picked]) assert.equal(listed(sent), listed(alone));
+		// The command the report names loads even the skill it does not name, and only then.
+		assert.doesNotMatch(JSON.stringify([asked, told]), /BODY of/);
+		assert.match(JSON.stringify(picked.messages.at(-1)), /BODY of by-hand[^]*go/);
+
+		// Without a tool that reads files Pi shows the model none of them.
+		const [bare, said] = await say(["what fills it"], ["--tools", "oms_status"]);
+		assert.equal(listed(bare), undefined);
+		assert.match(said.messages.at(-1).content, /\nSkills: 3 loaded, 0 described in the prompt, 1 manual only [^\n]*\nThe user loads /);
+	} finally {
 		close();
 		await r.close();
 	}

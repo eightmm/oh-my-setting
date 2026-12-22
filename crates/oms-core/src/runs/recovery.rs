@@ -102,6 +102,15 @@ impl Manager {
             if !run.status.is_live() {
                 continue;
             }
+            if run.backend == Some(crate::types::Backend::PiSubagents) {
+                match crate::provider::pi::child::cleanup(&self.store.dir(&run.id)) {
+                    Ok(true) => facts.push("its private child profile was removed".into()),
+                    Ok(false) => {}
+                    Err(e) => {
+                        facts.push(format!("could not remove its private child profile: {e}"))
+                    }
+                }
+            }
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
                 if self.store.is_collected(&run.id) {
@@ -184,7 +193,7 @@ impl Manager {
             run.resume_at = None;
             run.activity = None;
             if run.action == Action::Job {
-                self.conclude(&mut run);
+                self.conclude(&mut run, None);
             } else if run.summary.is_empty() {
                 match self.store.transcript(&run.id, None, store::PAGE) {
                     Ok((text, _)) => run.summary = scrub::tail(&text, 1500).to_string(),

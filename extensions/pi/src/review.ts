@@ -2,7 +2,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import * as format from "./format.ts";
-import type { Patch, Run } from "./protocol.ts";
+import { type Delivery, isLive, type Patch, type Run } from "./protocol.ts";
 
 /** A longer line is cut; generated files have lines of a megabyte. */
 const MAX_LINE = 2000;
@@ -113,12 +113,51 @@ export class Diff {
 /** Both sides of a rename count. */
 const paths = (run: Run): string[] => run.changed_files.flatMap((row) => row.split("\t").slice(1));
 
+/** What OMS knows of a run. An isolated child has no session or input of a CLI, so its lines say what holds instead. */
+export function facts(run: Run): string {
+	if (!run.backend) return format.facts(run);
+	// The private child reports its identity only in its terminal receipt.
+	const live = isLive(run) && run.status !== "orphaned";
+	// It names itself and its model, so neither may begin a line of its own.
+	const id = run.provider_session ? format.flat(run.provider_session)
+		: live ? "pending receipt" : "not reported";
+	const count = (delivery: Delivery) => run.instructions?.filter((t) => t.delivery === delivery).length;
+	const [queued, prompted] = [count("queued"), count("in_prompt")];
+	const out = format.facts({
+		...run,
+		// Follows the word "child" on the line of its backend.
+		provider_session: `ID ${id} · OMS run ID ${run.id}`,
+		served_model: run.served_model && format.flat(run.served_model),
+		instructions: run.instructions?.filter((t) => t.delivery !== "queued" && t.delivery !== "in_prompt"),
+	}).split("\n").map(visible);
+	// Its receipt names no account.
+	if (run.provider) out.push(`Selected account: ${run.provider} · backend-reported account: not reported`);
+	if (queued) out.push(`Instructions queued, delivery unconfirmed: ${queued}`);
+	if (prompted) out.push(`Instructions in prompt, compliance unknown: ${prompted}`);
+	out.push("No resumable session: start a new run with the full task.");
+	return out.join("\n");
+}
+
+/**
+ * A run's own words. A child's answer comes with its ID; without one, or once interrupted,
+ * recovery has put the end of the transcript here, which holds prompts and raw lines.
+ */
+export const said = (run: Run): string => (run.backend && (!run.provider_session || run.status === "interrupted") ? "" : run.summary);
+
+/** Stands above a run's own words: how far they go, and that a child's are no facts of OMS. */
+export function heading(run: Run): string {
+	if (isLive(run)) return "Output so far:\n";
+	const cut = run.status === "cancelled" || run.status === "timed_out" || run.status === "interrupted"
+		|| (run.status === "failed" && !!run.error && run.exit_code === null);
+	return cut ? "Partial output:\n" : run.backend ? "Child response (unverified):\n" : "";
+}
+
 /** The lines below the list for a run that ended; `other` is the marked one. */
 export function detail(run: Run, patch?: Patch, other?: Run): string {
 	// The Hub has keys in place of the advice on patches for the main model.
-	const out = [format.facts(run.patch ? { ...run, patch: null, mode: "read_only" } : run)];
+	const out = [facts(run.patch ? { ...run, patch: null, mode: "read_only" } : run)];
 	const { usage } = run;
-	const spent = usage && (usage.credits === undefined ? `${usage.input_tokens} tokens in, ${usage.output_tokens} out` : `${usage.credits} credits`);
+	const spent = usage && format.spent(usage);
 	const verdict = run.verdict?.replace("_", " ") ?? (run.patch ? "not judged yet" : undefined);
 	const line = [spent, verdict && `verdict: ${verdict}`].filter(Boolean).join(" · ");
 	if (line) out.push(line);
@@ -132,5 +171,6 @@ export function detail(run: Run, patch?: Patch, other?: Run): string {
 		const both = paths(run).filter((path) => theirs.has(path));
 		out.push(both.length ? `Also changed by ${other.id}: ${both.join(", ")}` : `No file in common with ${other.id}.`);
 	}
-	return [...out, run.summary].join("\n");
+	const words = said(run);
+	return [...out, run.backend && words ? heading(run) + words : words].join("\n");
 }

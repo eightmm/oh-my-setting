@@ -1,7 +1,9 @@
 // Capture two requests from the pinned Pi, not the tool definitions before Pi
 // prepares them. Only synthetic fixtures. Run `node tests/context.ts` for sizes,
 // or append `--tokenize http://127.0.0.1:8000/tokenize MODEL` for template counts.
+// `tests/context-compare.ts` compares saved reports of two builds.
 import assert from "node:assert/strict";
+import type { Report } from "./context-compare.ts";
 import { type Request, launch, model, rig } from "./rig.ts";
 
 interface Tool {
@@ -141,4 +143,4 @@ console.log(JSON.stringify({
 	declared: both.requests[0].tools.map((t: Tool) => t.function.name),
 	first: await compare(alone.requests[0], both.requests[0]),
 	afterRead: await compare(alone.requests[1], both.requests[1]),
-}, null, 2));
+} satisfies Report, null, 2));

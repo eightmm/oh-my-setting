@@ -274,6 +274,78 @@ including 3,063 / 3,050 ms of measured pacing; median per-case wall minus
 pacing was 837 / 875 ms. The unpaired file was correct before the next
 request was refused. This is a partial trial, not a speed or quality win.
 
+### Comparing two builds (A09)
+
+One run of `node tests/context.ts` is one pair of requests. To check a change, save
+at least three runs per build, each from `extensions/pi` of its own checkout with
+its own core built, all with the same `--tokenize` arguments or all without:
+
+```bash
+node tests/context.ts > base-1.json    # to base-3.json; new-1.json to new-3.json in the other checkout
+node tests/context-compare.ts --baseline base-*.json --candidate new-*.json
+```
+
+The second command only reads those files: no Pi, core, tokenizer or model runs. For
+the first request and the one after a `read` it prints each build's median overhead
+and the difference, also as a percentage of the baseline's **overhead**, not of the
+whole request. It exits 1 if either grew by more than 5% (exactly 5% passes), and 2,
+without numbers, if the reports cannot be compared:
+
+- outside 3–64 reports per build, identical timings, or incomplete or oversized files (64 KiB maximum);
+- another unit or model, another list or order of tools, or other parts added by OMS;
+- tools or earlier messages that changed after the read (`stableAfterRead`);
+- an overhead of zero, or values over 5% apart that should agree: the overhead in
+  runs of one build, or the requests without OMS in all runs.
+
+Tool names alone are not enough: without its core OMS leaves `bash` as Pi has it.
+If both builds lack the core, a comparison can still pass. Record the binary and
+extension revisions separately; the reports do not identify them. A lower number is a smaller request in this
+fixture, not a saving in billed tokens, cache hits or time, for any model.
+
+### Checking the route matrix (A09)
+
+In `extensions/pi`, `tests/route-matrix.ts` ([arms and protocol](routing-evaluation.md#collaboration-protocol))
+runs the real Pi with fake worker CLIs. A script plays the main: it asks for one worker
+in every arm but A, then writes the right answer itself. So neither the files nor `calls`,
+the CLIs that started, show that a worker succeeded: a run can fail after its CLI started,
+or run on another account because the first choice was busy.
+
+`workers` in each row holds every worker the main asked for as Pi last showed it: the
+core's status as `state`, with `provider`, earlier `attempts` and `error`. Two states are
+not the core's: `error`, a call that failed without a run, such as a refused one, with its
+message; and `unknown`, when nothing says. A cell passes only if its one worker
+`succeeded` at the first attempt, and arm A only without one. The row of a cell that
+fails keeps what was seen and says why.
+
+A range, or a run that stopped at a failure, leaves only some of the 360 rows. To check
+that saved rows are the whole matrix:
+
+```bash
+node tests/route-matrix.ts /path/to/baseline-checkout 0 180 > rows-1.jsonl    # 180 360 > rows-2.jsonl
+node tests/route-matrix.ts --check rows-1.jsonl rows-2.jsonl
+```
+
+The second command only reads those files: no Pi, core or model runs. It exits 1 unless
+each cell has one row and that row passed, and prints:
+
+- `groups`: how many of the 60 groups of one task and block can be compared in all six arms;
+- `unusable`: the cells without such a row, as ranges like those of the first command, and
+  why. A failed cell that was run again stays here, since it has two rows;
+- `workers`: how many were `requested` and how they ended, by who asked: the `script`, the
+  `prompt` of arm F, or the `main` model itself. A success after failed attempts is a
+  `fallback`.
+
+Only `main` counts decisions of a model. This script never asks one, so its rows have no
+`main`. In rows of a live main (`"scripted": false`) asking for nobody, or for a worker that
+fails, is a result and passes. Reading a result, instructing or cancelling a worker asks for
+no other. An `oms_team` call is one `unknown`, since Pi's events do not say how its runs
+ended, and a background worker keeps the state it had when the main last saw it.
+
+Rows saved before they had `workers` fail the check. The [dispatches reported
+earlier](routing-evaluation.md#development-results-not-final-head-performance) come from such
+rows: they count started CLIs, not successes. Arm B needs a baseline whose `oms_agents`
+returns its run, as `020c59a0` does. The rows do not identify the two builds.
+
 ### Worker instructions
 
 The fake Codex CLI captured the task text for `Check a.txt.` before and after

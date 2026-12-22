@@ -148,8 +148,11 @@ has forgotten is looked up in the accounting; without accounting it ends as `los
 failed, and while the accounting is out of reach it stays open. For an array, OMS
 remembers observed task indices across restarts, even when the display retains only
 20 rows. A new or duplicate task cannot stand in for a missing one. Even a failed
-task cannot establish that its missing siblings ended. After three uncertain readings
-the result is `lost`, not success. If accounting catches up, `attach` can recover a
+task cannot establish that its missing siblings ended. While `squeue` still lists
+only part of a known array, OMS has not yet asked `sacct` about the rest. Those
+partial listings do not count toward the three uncertain readings that mark a
+job `lost`. For retained rows, a terminal result with an older submit time for
+the same task cannot confirm how a requeued attempt ended. If accounting catches up, `attach` can recover a
 definitive result for the same recorded submission time and working directory.
 Older attempts or missing timestamps don't qualify. This explicit check does not
 resubmit work or replay a scheduled follow-up. To bound memory, OMS cannot

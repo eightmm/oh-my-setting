@@ -5,7 +5,7 @@ use crate::scrub;
 use regex::{Regex, RegexSet};
 use std::{
     borrow::Cow,
-    collections::{BTreeSet, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     sync::LazyLock,
 };
 
@@ -25,6 +25,10 @@ const MAX_LINE: usize = 300;
 fn set(patterns: &[&str]) -> RegexSet {
     RegexSet::new(patterns).expect("static pattern")
 }
+/// `\b` makes the engine crawl from the first character beyond ASCII on, such as the `✔`
+/// of a passed test or the `█` of a bar. A pattern that has to read whole lines spells the
+/// ends of a word `(^|\W)` and `(\W|$)` instead, which match the same lines. One that starts
+/// with fixed words skips to them and may keep `\b`.
 fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("static pattern")
 }
@@ -35,7 +39,7 @@ static ROUTINE: LazyLock<RegexSet> = LazyLock::new(|| {
     set(&[
         // cargo, which aligns its verbs to the right, and cargo test.
         r"^ {1,9}(Compiling|Checking|Building|Downloading|Downloaded|Fresh|Documenting|Updating|Locking|Adding|Unpacking|Installing|Running|Dirty|Blocking|Packaging|Verifying|Scraping|Doc-tests) \S",
-        r"^test\S*( .+)? \.\.\. (ok|(ignored|skipped)\b.*)$",
+        r"^test\S*( .+)? \.\.\. (ok|(ignored|skipped)(\W.*)?)$",
         r"^running \d+ tests?$",
         r"^test result: ok\. 0 passed; 0 failed;",
         r"^ +PASS \[ *[\d.]+s\] ",
@@ -46,7 +50,7 @@ static ROUTINE: LazyLock<RegexSet> = LazyLock::new(|| {
         r"^ *(Collecting|Downloading|Using cached|Requirement already satisfied:|Preparing metadata|Getting requirements|Installing build|Building wheel for) ?\S",
         // node --test as text and as TAP, jest and vitest.
         r"^\s*[✔✓√▶] ",
-        r"^\s*(ok \d+\b|# Subtest: )",
+        r"^\s*(ok \d+(\W|$)|# Subtest: )",
         r"^\s+(---|\.\.\.|duration_ms: [\d.]+|type: '\w+')$",
         r"^\s*PASS +\S+\.\w+",
         r"^npm (http|timing|sill|verb) ",
@@ -74,9 +78,9 @@ static BAR: LazyLock<Regex> = LazyLock::new(|| {
 static STEP: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
         r"\d{1,3}%\|[^|]*\| *\d+/",
-        r"|(?i)(\b|_)(epoch|step|iter|iteration|batch)s?\b[\s:=\[('\x22#]*\d.*",
-        r"(\b|_)(loss|lr|acc|accuracy|ppl|perplexity|grad_norm|eta|it/s|s/it|tok/s|samples/s|learning_rate)\b",
-        r"|(?i)(\b|_)(loss|lr|learning_rate)\b.*(\b|_)(epoch|step|iter|iteration|batch)s?\b[\s:=\[('\x22#]*\d",
+        r"|(?i)(^|\W|_)(epoch|step|iter|iteration|batch)s?[\s:=\[('\x22#]+\d.*",
+        r"(\W|_)(loss|lr|acc|accuracy|ppl|perplexity|grad_norm|eta|it/s|s/it|tok/s|samples/s|learning_rate)(\W|$)",
+        r"|(?i)(^|\W|_)(loss|lr|learning_rate)\W(.*(\W|_))?(epoch|step|iter|iteration|batch)s?[\s:=\[('\x22#]+\d",
     ))
 });
 /// A step row only holds plain training steps. Anything about evaluation, a best
@@ -84,7 +88,7 @@ static STEP: LazyLock<Regex> = LazyLock::new(|| {
 /// data written as JSON, is not one: it stays, even if it sits inside a step line.
 static MILESTONE: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i)\b(best|saved|saving|checkpoint\w*|early.stop\w*|diverge\w*|overflow\w*|skipp\w*|reduc\w*)\b",
+        r"(?i)(^|\W)((best|saved|saving)(\W|$)|checkpoint|early.stop|diverge|overflow|skipp|reduc)",
         r"|(?i:(?:^|[^a-z])(?:eval|val|valid|test|f1|auc|bleu|rouge|precision|recall|restor))",
         r#"|[{\[]\s*["']"#,
     ))
@@ -92,8 +96,8 @@ static MILESTONE: LazyLock<Regex> = LazyLock::new(|| {
 // `INF message` is a log level, not the first non-finite measurement.
 static NOT_FINITE: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i)^\s*(?:[+-]?nan\b|[+-]inf\b|inf(?:\s*$|[,;\]]))",
-        r#"|(?:\S\s+|[:=(\["',])[+-]?(?:inf|nan)\b"#,
+        r"(?i)^\s*(?:(?:[+-]?nan|[+-]inf)(\W|$)|inf(?:\s*$|[,;\]]))",
+        r#"|(?:\S\s+|[:=(\["',])[+-]?(?:inf|nan)(\W|$)"#,
     ))
 });
 /// What differs between two steps of one series is a number or a bar.
@@ -115,16 +119,16 @@ static PROBE_BAD: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// A carriage return is progress only between states like these.
 static PROGRESS: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?i)\d ?%|\d+/\d+|\d ?[kmg]i?b\b|\beta\b|it/s|--:--"));
+    LazyLock::new(|| pattern(r"(?i)\d ?%|\d+/\d+|\d ?[kmg]i?b(\W|$)|(^|\W)eta(\W|$)|it/s|--:--"));
 /// A difference shows lines of other texts; none of them is noise here.
 static DIFF: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?m)^diff (--git|-\w+) |^--- .+\n\+\+\+ "));
 
 static FAILED: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i:\b(error|errors|fatal|panicked|exception|segmentation fault|undefined reference|out of memory|killed|failed|failures?|not ok|no such file|command not found|assertion)\b)",
-        r"|(?i:\b(illegal memory access|device.side assert|oom[_ -]?kill\w*|out_of_memory|time limit exceeded)\b)",
-        r"|\w(Error|Exception)\b|^E {2,}|\bFAIL\b|^\s*[✖✗×] |^Traceback |^---- .+ ----$",
+        r"(?i:(^|\W)(error|errors|fatal|panicked|exception|segmentation fault|undefined reference|out of memory|killed|failed|failures?|not ok|no such file|command not found|assertion)(\W|$))",
+        r"|(?i:(^|\W)(illegal memory access|device.side assert|oom[_ -]?kill\w*|out_of_memory|time limit exceeded)(\W|$))",
+        r"|\w(Error|Exception)(\W|$)|^E {2,}|(^|\W)FAIL(\W|$)|^\s*[✖✗×] |^Traceback |^---- .+ ----$",
     ))
 });
 /// A failed check comes first, with what was expected and what came up to the next blank line.
@@ -156,16 +160,17 @@ static CHECKPOINT: LazyLock<Regex> = LazyLock::new(|| {
 /// Numeric throughput rates, avoiding prose mentions of throughput.
 static THROUGHPUT: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i)\b\d+(?:\.\d+)?\s*(?:tok(?:ens?)?|samples?|examples?|steps?|iters?|it|img|images?|frames?|rows?|items?|req(?:uests?)?)/(?:s|sec)\b",
-        r"|(?i)\b\d+(?:\.\d+)?\s*(?:s/it|ms/step|ms/iter|tflops|gflops|fps|[mgk]b/s)\b",
-        r"|(?i)\bthroughput\b[\s:=]+\d+(?:\.\d+)?",
+        r"(?i)(^|\W)\d+(?:\.\d+)?\s*(?:tok(?:ens?)?|samples?|examples?|steps?|iters?|it|img|images?|frames?|rows?|items?|req(?:uests?)?)/(?:s|sec)(\W|$)",
+        r"|(?i)(^|\W)\d+(?:\.\d+)?\s*(?:s/it|ms/step|ms/iter|tflops|gflops|fps|[mgk]b/s)(\W|$)",
+        r"|(?i)(^|\W)throughput[\s:=]+\d",
     ))
 });
-/// Wall-clock or elapsed durations with explicit units or clock format.
+/// Wall-clock or elapsed durations with explicit units or clock format. `done` and `in`
+/// are at most 60 characters apart, counting the two beside them.
 static WALL_TIME: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i)\b(?:wall[_ -]?time|elapsed(?:[_ -]?time)?|total[_ -]?time|train(?:ing)?[_ -]?time|runtime|duration)\b[\s:=]+\d+(?:\.\d+)?(?:\s*(?:ms|s|sec|m|min|h|hr)\b|:\d{2})",
-        r"|(?i)\b(?:done|finished|completed)\b.{0,60}\bin\s+(?:\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h|hr)\b|\d{1,2}:\d{2}(?::\d{2})?)",
+        r"(?i)(^|\W)(?:wall[_ -]?time|elapsed(?:[_ -]?time)?|total[_ -]?time|train(?:ing)?[_ -]?time|runtime|duration)[\s:=]+\d+(?:\.\d+)?(?:\s*(?:ms|s|sec|m|min|h|hr)(\W|$)|:\d{2})",
+        r"|(?i)(^|\W)(?:done|finished|completed)\W(?:.{0,58}\W)?in\s+(?:\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h|hr)(\W|$)|\d{1,2}:\d{2}(?::\d{2})?)",
     ))
 });
 
@@ -217,7 +222,18 @@ fn significant(line: &str, progress: bool) -> bool {
         || (progress && MILESTONE.is_match(line))
 }
 
-/// The last state of a line that was drawn several times, and how many went.
+/// Whether a coloured state says more than progress. A colour code ends in a letter,
+/// which hides where the word after it starts, so it is read without its codes.
+fn coloured(state: &str) -> bool {
+    state.contains('\u{1b}') && {
+        let plain = scrub::plain(state);
+        // A milestone in a routine state is only a name, as in `Compiling best`.
+        significant(&plain, !ROUTINE.is_match(&plain))
+    }
+}
+
+/// The last state of a line that was drawn several times, and how many went. None
+/// goes if that would lose a coloured diagnostic, which then speaks for the line.
 fn settled(line: &str) -> (&str, usize) {
     let body = bare(line);
     match body.rsplit_once('\r') {
@@ -227,22 +243,37 @@ fn settled(line: &str) -> (&str, usize) {
                 "" => before.rsplit('\r').find(|s| !s.trim().is_empty()),
                 _ => Some(last),
             };
-            let states = body.matches('\r').count();
-            (last.unwrap_or_default(), states)
+            let last = last.unwrap_or_default();
+            // Without a colour, `significant` has read every state.
+            if before.contains('\u{1b}') {
+                let mut seen = last;
+                for state in before.split('\r') {
+                    // One is often drawn again as it was; that needs no second look.
+                    if state != seen && state != last && coloured(state) {
+                        // That state, not the whole line: `noise` redacts what it gets, which takes
+                        // the returns out and would join the last word of a state to the next one.
+                        return (state, 0);
+                    }
+                    seen = state;
+                }
+            }
+            (last, body.matches('\r').count())
         }
         _ => (body, 0),
     }
 }
 
 fn is_step(line: &str) -> bool {
-    STEP.is_match(line)
-        && !MILESTONE.is_match(line)
-        && !FAILED.is_match(&NONE_FAILED.replace_all(line, ""))
-        && !WARNED.is_match(&NONE_FAILED.replace_all(line, ""))
+    if !STEP.is_match(line) || MILESTONE.is_match(line) {
+        return false;
+    }
+    let line = NONE_FAILED.replace_all(line, "");
+    !FAILED.is_match(&line) && !WARNED.is_match(&line)
 }
 
 /// Which lines are noise. Nothing is said about rows too short to matter.
-fn noise(lines: &[&str]) -> Vec<bool> {
+fn noise(output: &Output<'_>) -> Vec<bool> {
+    let lines = &output.lines;
     let mut noise = vec![false; lines.len()];
     let mut steps: Vec<usize> = Vec::new();
     let mut shape = String::new();
@@ -254,8 +285,8 @@ fn noise(lines: &[&str]) -> Vec<bool> {
         }
         steps.clear();
     };
-    for (at, line) in lines.iter().enumerate() {
-        let shown = settled(line).0;
+    for at in 0..lines.len() {
+        let shown = output.shown(at).0;
         if shown.len() < 4 {
             // Too short for any pattern, and some outputs have millions of them.
             if !shown.trim().is_empty() {
@@ -271,9 +302,9 @@ fn noise(lines: &[&str]) -> Vec<bool> {
         if plain.trim().is_empty() {
             continue;
         }
-        let probe = PROBE_OK.is_match(&plain) && !PROBE_BAD.is_match(&plain);
         let bar = plain.contains('%') && BAR.is_match(&plain);
-        if bar || probe || ROUTINE.is_match(&plain) {
+        let probe = || PROBE_OK.is_match(&plain) && !PROBE_BAD.is_match(&plain);
+        if bar || ROUTINE.is_match(&plain) || probe() {
             if significant(&plain, bar) {
                 row(&mut steps, &mut noise);
             } else {
@@ -344,6 +375,9 @@ fn marker(from: usize, to: usize) -> String {
 pub struct Output<'a> {
     text: &'a str,
     lines: Vec<&'a str>,
+    /// Cache long redraws only: one line may have thousands of states, but
+    /// allocating a tree entry for every tiny bar can dwarf the entire log.
+    settled: BTreeMap<usize, (&'a str, usize)>,
     noise: Vec<bool>,
     /// Nothing in it may change.
     diff: bool,
@@ -353,16 +387,33 @@ impl<'a> Output<'a> {
     pub fn new(text: &'a str) -> Self {
         let lines: Vec<&str> = text.split_inclusive('\n').collect();
         let diff = DIFF.is_match(text);
-        let noise = match diff {
-            true => vec![false; lines.len()],
-            false => noise(&lines),
-        };
-        Self {
+        let settled = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.len() > MAX_LINE && bare(line).contains('\r'))
+            .take(4096)
+            .map(|(at, line)| (at, settled(line)))
+            .collect();
+        let mut out = Self {
             text,
             lines,
-            noise,
+            settled,
+            noise: Vec::new(),
             diff,
-        }
+        };
+        out.noise = if diff {
+            vec![false; out.lines.len()]
+        } else {
+            noise(&out)
+        };
+        out
+    }
+
+    fn shown(&self, at: usize) -> (&'a str, usize) {
+        self.settled
+            .get(&at)
+            .copied()
+            .unwrap_or_else(|| settled(self.lines[at]))
     }
 
     /// Everything but the noise.
@@ -382,7 +433,7 @@ impl<'a> Output<'a> {
                 out.push_str(&marker(from, at));
                 continue;
             }
-            let (shown, states) = settled(lines[at]);
+            let (shown, states) = self.shown(at);
             if states > 0 {
                 dropped += states;
                 out.push_str(shown);
@@ -411,9 +462,10 @@ impl<'a> Output<'a> {
             return short;
         }
         let Self { lines, noise, .. } = self;
+        let settled = |at: usize| self.shown(at).0;
         let cut = |at: usize| match side(lines, at) {
             Some(shown) => Cow::Owned(shown),
-            None => Cow::Borrowed(scrub::head(settled(lines[at]).0, MAX_LINE)),
+            None => Cow::Borrowed(scrub::head(settled(at), MAX_LINE)),
         };
         let mut chosen = BTreeSet::new();
         // Each line may open a gap, so it pays for a marker unless it has a neighbour.
@@ -442,7 +494,7 @@ impl<'a> Output<'a> {
         }
         room += end;
         let matches = |at: usize, pattern: &Regex| {
-            !noise[at] && pattern.is_match(&NONE_FAILED.replace_all(settled(lines[at]).0, ""))
+            !noise[at] && pattern.is_match(&NONE_FAILED.replace_all(settled(at), ""))
         };
         let take_near = |at: usize,
                          before: usize,
@@ -474,22 +526,22 @@ impl<'a> Output<'a> {
             take(at, &mut room, &mut chosen);
         }
         if let Some(at) = (0..lines.len()).find(|&at| {
-            let line = settled(lines[at]).0;
+            let line = settled(at);
             !noise[at] && (NOT_FINITE.is_match(line) || DIVERGED.is_match(line))
         }) {
             take(at, &mut room, &mut chosen);
         }
         for pattern in [&*CHECKPOINT, &*THROUGHPUT, &*WALL_TIME] {
             if let Some(at) =
-                (0..lines.len()).rfind(|&at| !noise[at] && pattern.is_match(settled(lines[at]).0))
+                (0..lines.len()).rfind(|&at| !noise[at] && pattern.is_match(settled(at)))
             {
                 take(at, &mut room, &mut chosen);
             }
         }
         let mut seen = HashSet::new();
         for (pattern, before, after) in [(&ASSERTED, 3, 60), (&FAILED, 3, 5), (&WARNED, 0, 2)] {
-            for (at, raw) in lines.iter().enumerate() {
-                if !matches(at, pattern) || !seen.insert(settled(raw).0.trim()) {
+            for at in 0..lines.len() {
+                if !matches(at, pattern) || !seen.insert(settled(at).trim()) {
                     continue;
                 }
                 if !take_near(at, before, after, &mut room, &mut chosen) {
@@ -509,7 +561,7 @@ impl<'a> Output<'a> {
             if at > next {
                 out.push_str(&format!("[lines {}-{at} left out]\n", next + 1));
             }
-            let line = settled(lines[at]).0;
+            let line = settled(at);
             out.push_str(&cut(at));
             out.push_str(if line.len() > MAX_LINE { "…\n" } else { "\n" });
             next = at + 1;
@@ -736,6 +788,54 @@ mod tests {
             assert!(short.text.contains(line), "missing {line}: {}", short.text);
         }
         assert_eq!(short.dropped, 100);
+
+        // Colour does not hide them: the raw line stays, whatever the states next to
+        // the diagnostic end and start with. If nothing is lost, the last state will do.
+        let around = rows(9, "   Compiling dep-§");
+        let (bar, next) = (" 57%|██  | 57/100", "58%|██  | 58/100");
+        let error = "\u{1b}[31merror\u{1b}[0m: shard 3";
+        let green = "\u{1b}[32m57%\u{1b}[0m|██  | 57/100";
+        for (line, last) in [
+            (format!("{bar}\r{error}\r{next}"), None),
+            (
+                format!("{bar} \u{1b}[K\u{1b}[1;31mFAILED\u{1b}[0m\r{next}"),
+                None,
+            ),
+            (
+                format!("{bar}\r\u{1b}[33mWARN\u{1b}[0m 느린 디스크\r{error}"),
+                None,
+            ),
+            (format!("{bar} loss=\u{1b}[31mnan\u{1b}[0m\r{next}"), None),
+            (
+                format!("{bar} \u{1b}[32meval_loss\u{1b}[0m=0.0381\r{next}"),
+                None,
+            ),
+            // States that are drawn again as they were hide none either.
+            (format!("{green}\r{green}\r{error}\r{error}\r{next}"), None),
+            (format!("{green}\r{error}\r{green}\r{error}"), Some(error)),
+            (format!("{bar}\r{next}\r{error}"), Some(error)),
+            (format!("{bar}\r{error}\r      "), Some(error)),
+            (
+                "   Compiling 3/10 \u{1b}[1mbest\u{1b}[0m\r2 shards lost".into(),
+                Some("2 shards lost"),
+            ),
+        ] {
+            let short = reduce(&format!("{around}{line}\r\n{around}"));
+            let states = last.map_or(0, |_| line.matches('\r').count());
+            let shown = last.unwrap_or(&line);
+            let want = format!("{}{shown}\r\n{}", marker(0, 9), marker(10, 19));
+            assert_eq!((short.text, short.dropped), (want, 18 + states));
+        }
+        // Coloured progress alone settles as any, and a summary stays in its bound.
+        let bars: String = (0..100)
+            .map(|n| format!("\r\u{1b}[32m{n}%\u{1b}[0m|██  | {n}/100"))
+            .collect();
+        let last = "\u{1b}[32m100%\u{1b}[0m|████| 100/100\r\nsaved\n";
+        let short = reduce(&format!("{bars}\r{last}"));
+        assert_eq!((short.text.as_str(), short.dropped), (last, 101));
+        let log = format!("{bars}\r{error}{bars}\n") + &rows(200, "worker § is up");
+        let short = summary(&log, 1000);
+        assert!(short.starts_with(error) && short.len() <= 1000, "{short}");
 
         let warned = "start\n".to_string()
             + &"/x/y.py:3: UserWarning: slow path\n  warnings.warn(text)\n".repeat(80)
@@ -992,6 +1092,51 @@ mod tests {
             }
         }
         assert_eq!(at, raw.len());
+    }
+
+    #[test]
+    fn a_word_ends_where_a_boundary_would_be() {
+        // What the patterns for whole lines spell out, and what it stands for.
+        let spelled = [
+            (r"\W(?:.{0,58}\W)?in", r"\b.{0,60}\bin"),
+            (r"\W(.*(\W|_))?", r"\b.*(\b|_)"),
+            (r"s?[\s:=\[('\x22#]+\d", r"s?\b[\s:=\[('\x22#]*\d"),
+            (r"(\W.*)?", r"\b.*"),
+            (r"(^|\W|_)", r"(\b|_)"),
+            (r"(\W|_)", r"(\b|_)"),
+            (r"(^|\W)", r"\b"),
+            (r"(\W|$)", r"\b"),
+        ];
+        let whole = [&FAILED, &NOT_FINITE, &MILESTONE, &STEP, &PROGRESS]
+            .into_iter()
+            .chain([&THROUGHPUT, &WALL_TIME])
+            .map(|pattern| pattern.as_str())
+            .chain(ROUTINE.patterns().iter().map(String::as_str));
+        let whole: Vec<&str> = whole.collect();
+        for (edge, _) in spelled {
+            assert!(whole.iter().any(|text| text.contains(edge)), "no {edge}");
+        }
+
+        let words = "error|KeyError|FAIL|oom_killer|nan|-inf|best|early stopping|eta|2 MB|ok 3|\
+            12.5 tok/s|throughput: 3|runtime=4 s|step 5 loss|steps5 loss|lr epoch 7|lr_epoch 7|\
+            test a ... ignored";
+        let apart = [60, 61].map(|count| format!("done{}in 5 s", ".".repeat(count)));
+        // Nothing, a space, parts of a word and other characters, in ASCII and beyond.
+        let beside = ["", " ", "_", "7", "é", "\u{301}", "✔", "\r"];
+        let lines: Vec<String> = (words.split('|').chain(apart.iter().map(String::as_str)))
+            .flat_map(|word| beside.map(|a| beside.map(|b| format!("{a}{word}{b}"))))
+            .flatten()
+            .collect();
+        for text in whole {
+            assert!(!text.contains(r"\b"), "slow beyond ASCII: {text}");
+            let twin = (spelled.iter()).fold(text.to_string(), |t, (a, b)| t.replace(a, b));
+            let (is, was) = (pattern(text), pattern(&twin));
+            for line in &lines {
+                assert_eq!(is.is_match(line), was.is_match(line), "{line:?}: {text}");
+            }
+            let found = lines.iter().filter(|line| is.is_match(line)).count();
+            assert!(twin == text || found > 0, "never matched: {text}");
+        }
     }
 
     #[test]

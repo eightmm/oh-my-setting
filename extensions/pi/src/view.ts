@@ -420,7 +420,7 @@ export function activity(text: string): string {
  * what kind of work, and for how long. The time and an exit code always stay; the
  * rest is cut to `width`. Ended ones that went well are dim.
  */
-function agent(run: Run, theme: Paint, now: number, width: number): string {
+function agent(run: Run, theme: Paint, now: number, width: number, wide: boolean): string {
 	const [icon, color] = ICONS[run.status];
 	const time = span(seconds(run, now));
 	const exit = run.exit_code ? ` exit ${run.exit_code}` : "";
@@ -433,11 +433,13 @@ function agent(run: Run, theme: Paint, now: number, width: number): string {
 		return visibleWidth(time + exit) <= width ? done : theme.fg(color, exit.trim() || time);
 	}
 	const head = (text: string) => truncateToWidth(text, room, "…");
-	if (run.action === "job" || run.action === "remote") return `${theme.fg(color, icon)} ${head(`${run.action} ${flat(who(run))}`)}${SEP}${done}`;
+	if (run.action === "job" || run.action === "remote") return `${theme.fg(color, icon)} ${head(`${run.action} ${flat(who(run, width))}`)}${SEP}${done}`;
 	const model = run.served_model ?? run.model;
-	const words = flat(run.task).split(" ").slice(0, 3).join(" ");
+	const task = flat(run.task);
+	const words = wide ? task : task.split(" ").slice(0, 3).join(" ");
 	const parked = run.resume_at && isLive(run) ? `waiting for reset ${clock(run.resume_at, now)}` : "";
-	const kind = parked || (run.action === "delegate" && words ? truncateToWidth(words, 24, "…") : run.action);
+	const kind = parked || (run.action === "delegate" && words ? (wide ? words : truncateToWidth(words, 24, "…"))
+		: wide && task ? `${run.action}${SEP}${task}` : run.action);
 	const by = flat(run.provider ?? "…");
 	// A model of another vendor than asked for shows as such, and is never calm.
 	const short = model ? `${run.served_mismatch ? "≠" : ""}${middle(flat(model), 24)}` : "";
@@ -466,19 +468,27 @@ function fate(work: Work, machines: Machine[]): Run["status"] {
 }
 
 /** One command or job on another computer; its state is the last one that was seen. */
-function away(work: Work, machines: Machine[], theme: Paint, now: number): string {
+function away(work: Work, machines: Machine[], theme: Paint, now: number, width?: number): string {
 	const { progress, slurm } = work;
 	const quiet = silent(work, machines);
 	const waits = slurm && (slurm.held || /^\d* ?(PENDING|REQUEUED|on hold)/.test(slurm.state));
 	const failed = !lives(work) && !(progress.state === "ended" && progress.code === 0);
 	const [icon, color] = ICONS[fate(work, machines)];
-	const what = slurm ? `job ${flat(slurm.job ?? "?")}` : truncateToWidth(flat(work.command), 24, "…");
 	const reason = slurm?.rows.find((row) => row.reason)?.reason;
 	const said = slurm ? flat(`${slurm.held ? "on hold" : slurm.state.toLowerCase()}${waits && reason ? ` (${reason})` : ""}`) : failed ? (progress.state === "ended" ? `exit ${progress.code}` : progress.state) : "";
 	const gpus = slurm?.rows.length === 1 && slurm.rows[0]?.gpus ? `${slurm.rows[0].gpus} GPU` : "";
 	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span((lives(work) ? now : work.seen_at) - work.started_at);
-	const tail = [said && theme.fg(failed ? "error" : "muted", truncateToWidth(said, 40, "…")), gpus, theme.fg(quiet ? "warning" : "muted", age)];
-	return [theme.fg(color, icon), middle(flat(work.machine), 16), what, ...tail].filter(Boolean).join(" ");
+	const prefix = `${theme.fg(color, icon)} ${middle(flat(work.machine), 16)}`;
+	const tail = [gpus, theme.fg(quiet ? "warning" : "muted", age)].filter(Boolean).join(" ");
+	const job = slurm ? `job ${flat(slurm.job ?? "?")}` : "";
+	// Shorten the reason before the job ID, never the last observation.
+	const room = width ? width - visibleWidth(prefix + tail) - 2 : Infinity;
+	const stateWidth = Math.min(40, Math.max(10, room - visibleWidth(job) - 1));
+	const state = said && theme.fg(failed ? "error" : "muted", truncateToWidth(said, stateWidth, "…"));
+	const suffix = [state, tail].filter(Boolean).join(" ");
+	const available = Math.max(1, room - (state ? visibleWidth(state) + 1 : 0));
+	const what = truncateToWidth(job || flat(work.command), width ? available : job ? visibleWidth(job) : 24, "…");
+	return `${prefix} ${what} ${suffix}`;
 }
 
 /**
@@ -548,27 +558,28 @@ function agentsTitle(view: View, theme: Paint): string {
 	return theme.fg("dim", ["agents", live && `${live} running`, failed && `${failed} failed`, done && `${done} done`].filter(Boolean).join(SEP));
 }
 
-/**
- * Rows of the now part: what spends money or needs the user, then Pi's own agent and
- * its goal, then the agents it started, running ones first; `room` rows at most.
- */
-function nowRows(view: View, theme: Paint, inner: number, now: number, room = Number.POSITIVE_INFINITY): string[] {
+/** Warnings, then Pi's own agent and its goal. */
+function nowRows(view: View, theme: Paint, inner: number, now: number): string[] {
 	const out = urgent(view, theme, inner);
 	const fit = (text: string) => truncateToWidth(text, inner, "…");
 	out.push(fit(mainRow(view, theme, now)));
 	if (view.goal) out.push(fit(`${theme.fg("dim", "goal")}${SEP}${flat(view.goal)}`));
 	else if (view.objective) out.push(fit(`${theme.fg("dim", "goal")} ${goal(view.objective)}`));
+	return out;
+}
+
+function runRows(view: View, theme: Paint, inner: number, now: number, room: number, wide = false): string[] {
 	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
-	// As many as the pane has rows for; a pane is never as high as this.
-	const rows = [...view.runs.slice(0, 50).map((run) => agent(run, theme, now, inner)), ...afar.slice(0, 50).map((work) => away(work, machines, theme, now))];
-	if (!rows.length) return out;
 	const total = view.runs.length + afar.length;
-	// The title and one row at least; the rest is counted where it finds no room.
-	const space = room - out.length - 1;
-	const all = rows.length + (total > rows.length ? 1 : 0) <= space;
-	const shown = all ? rows : rows.slice(0, Math.max(1, space - 1));
-	out.push(agentsTitle(view, theme), ...shown.map(fit));
-	if (shown.length < total) out.push(theme.fg("muted", `+${total - shown.length} more · /oms agents`));
+	if (!total || room < 1) return [];
+	const out = [agentsTitle(view, theme)];
+	const space = Math.min(100, room - 1);
+	const count = total > space && space > 1 ? space - 1 : space;
+	for (const run of view.runs.slice(0, count)) out.push(agent(run, theme, now, inner, wide));
+	for (const work of afar.slice(0, count + 1 - out.length)) out.push(away(work, machines, theme, now, wide ? inner : undefined));
+	const hidden = total + 1 - out.length;
+	if (hidden && out.length < room) out.push(theme.fg("muted", `+${hidden} more · /oms agents`));
+	else if (hidden) out[0] += theme.fg("muted", `${SEP}+${hidden} more`);
 	return out;
 }
 
@@ -623,15 +634,6 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 /** A part under its dim one-word name; a part with nothing to say has none. */
 const titled = (name: string, rows: string[], theme: Paint): string[] => (rows.length ? [theme.fg("dim", name), ...rows] : []);
 
-/** The three parts, each a list of rows that fit `inner`. */
-function parts(view: View, theme: Paint, inner: number, now: number, height: number) {
-	return {
-		work: titled("work", workRows(view, theme, inner), theme),
-		limits: titled("subscriptions", limitRows(view, theme, inner, now, Math.max(1, height - 1)), theme),
-		now: titled("now", nowRows(view, theme, inner, now, height - 1), theme),
-	};
-}
-
 /** Parts below each other, cut where the pane ends. */
 function stack(groups: string[][], theme: Paint, height: number): string[] {
 	const out = groups.filter((part) => part.length).flatMap((part, at) => (at ? ["", ...part] : part));
@@ -641,25 +643,36 @@ function stack(groups: string[][], theme: Paint, height: number): string[] {
 
 /** The pane beside Pi: what happens first, because a low terminal cuts off its end. */
 export function column(view: View, theme: Paint, width: number, height: number, now: number): string[] {
-	const inner = width - 2;
-	const { work, limits, now: doing } = parts(view, theme, inner, now, height);
+	// Only the left margin is mandatory on a very narrow sidebar.
+	const inner = width - (width < 18 ? 1 : 2);
+	const work = titled("work", workRows(view, theme, inner), theme);
+	const limits = titled("subscriptions", limitRows(view, theme, inner, now, Math.max(1, height - 1)), theme);
+	const doing = titled("now", nowRows(view, theme, inner, now), theme);
+	doing.push(...runRows(view, theme, inner, now, height - doing.length));
 	return stack([doing, work, limits], theme, height).map((line) => ` ${truncateToWidth(line, inner)}`);
 }
 
 /** A share of the width for each column, so that none jumps when another grows or empties. */
 const SHARES: Record<2 | 3, number[]> = { 2: [0.5, 0.5], 3: [0.28, 0.36, 0.36] };
 
-/** The pane above Pi: the same parts side by side. */
+/** Keep status columns stable; tasks use the whole band below them. */
 export function band(view: View, theme: Paint, width: number, height: number, now: number): string[] {
 	const count = width >= 108 ? 3 : width >= 76 ? 2 : 1;
 	if (count === 1) return column(view, theme, width, height, now);
 	const widths = SHARES[count].map((share, at, all) => (at === all.length - 1 ? width - all.slice(0, -1).reduce((sum, s) => sum + Math.floor(width * s), 0) : Math.floor(width * share)));
-	const built = widths.map((w) => parts(view, theme, w - 2, now, height));
-	const groups = count === 3 ? [[built[0]?.work], [built[1]?.limits], [built[2]?.now]] : [[built[0]?.now, built[0]?.work], [built[1]?.limits]];
-	const columns = groups.map((group) => stack(group.map((g) => g ?? []), theme, height));
-	return Array.from({ length: Math.max(...columns.map((lines) => lines.length)) }, (_, row) =>
+	const work = titled("work", workRows(view, theme, widths[0]! - 2), theme);
+	const doing = titled("now", nowRows(view, theme, widths[count === 3 ? 2 : 0]! - 2, now), theme);
+	const runs = view.runs.length + (view.elsewhere?.work.length ?? 0);
+	const reserve = runs ? Math.min(runs + 1, Math.max(3, Math.ceil(height / 2))) : 0;
+	const top = Math.min(height, Math.max(doing.length, height - reserve));
+	const limits = titled("subscriptions", limitRows(view, theme, widths[1]! - 2, now, Math.max(1, top - 1)), theme);
+	const groups = count === 3 ? [[work], [limits], [doing]] : [[doing, work], [limits]];
+	const columns = groups.map((group) => stack(group, theme, top));
+	const lines = Array.from({ length: Math.max(...columns.map((lines) => lines.length)) }, (_, row) =>
 		columns.map((lines, at) => ` ${truncateToWidth(lines[row] ?? "", (widths[at] ?? 2) - 2, "…", true)} `).join("").trimEnd(),
 	);
+	for (const row of runRows(view, theme, width - 2, now, height - lines.length, true)) lines.push(` ${truncateToWidth(row, width - 2)}`);
+	return lines;
 }
 
 /** The rows the pane above Pi needs to show it all at this width. */

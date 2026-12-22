@@ -188,6 +188,14 @@ impl Manager {
             .as_ref()
             .map(|(id, max)| self.goal_place(id, *max))
             .transpose();
+        // A login probe may have outlived the group cancellation. Its record
+        // cannot yet name this run, so the cancelling core could not stop it.
+        if member.as_ref().is_some_and(|m| self.told_to_stop(&m.group)) {
+            return Err(Failure::new(
+                FailureKind::Cancelled,
+                "group cancelled before admission",
+            ));
+        }
         let (run, place) = {
             // No await between the duplicate check and the insert.
             let mut live = lock(&self.live);
@@ -327,6 +335,11 @@ impl Manager {
     ) -> Result<Option<String>> {
         let old = self.get(id)?;
         requirements.inherit_locality(&old)?;
+        if old.backend.is_some() {
+            return Err(Failure::invalid(
+                "this isolated Pi child has no resumable session",
+            ));
+        }
         if old.action == Action::Job {
             return Err(Failure::invalid(format!("run {id} is a command, no agent")));
         }
@@ -396,6 +409,7 @@ impl Manager {
             owner: self.me.clone(),
             of: req.of.clone(),
             task_kind: req.requirements.task_kind.clone(),
+            backend: req.requirements.backend,
             local_only: self.local_only(req),
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)
         })

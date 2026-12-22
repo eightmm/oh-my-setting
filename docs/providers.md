@@ -513,9 +513,10 @@ travel with the run through fallbacks and group parts. Unknown fields are refuse
 | JSON field | `oms run` flag | Meaning |
 |---|---|---|
 | `preference` | `--preference` | one of the values below; unset uses `[routing] preference` |
+| `backend` | `--backend` | `pi-subagents` explicitly requests the optional isolated Pi child described below; omit for the native CLI |
 | `task_kind` | `--task-kind` | a category to match history: starts with a letter, at most 32 ASCII letters, digits, `_`, `-`. It is recorded, so put no task text or private data in it |
 | `tools` | `--tools` | only models with a recorded successful run that used tools in the last 28 days |
-| `input_tokens`, `output_tokens` | `--input-tokens`, `--output-tokens` | your size estimates. The context window must be known; input (or the byte estimate, if larger) may take at most half of it, and input plus output must fit |
+| `input_tokens`, `output_tokens` | `--input-tokens`, `--output-tokens` | your size estimates. The context window must be known; input (or the byte estimate, if larger) may take at most half of it, and input plus output must fit. When the diff size is known, route reasons show both remaining context before overhead and how much more input would pass these checks. A zero output reservation is not a prediction of reply length. |
 | `route_id` | `--route-id` | require the previewed account, model, billing, local configuration and effort. Needs the explicit provider and model; if anything changed, preview again |
 
 | Preference | Effect |
@@ -545,6 +546,35 @@ A named one must be a loopback model of a Pi login without a key or `metered`. I
 cannot be combined with paid consent, never waits for a plan's reset, and is refused
 when a Pi login lists the same model ID twice. It restricts the endpoint OMS calls;
 it cannot tell whether a server or tunnel there forwards requests elsewhere.
+
+<a id="optional-isolated-pi-child"></a>
+
+**Optional isolated Pi child.** `scripts/install.sh --with subagents` installs
+`pi-subagents@0.91.0` in an OMS profile, not in your main Pi session. Use
+`--without subagents` to remove that copy. A personal Pi installation of the
+package is separate and its tools do not go through OMS.
+
+```sh
+oms run --backend pi-subagents --preference local-only --provider pi \
+  --model "$LOCAL_PI_MODEL" --action ask 'What is 54 times 67?'
+```
+
+Set `LOCAL_PI_MODEL` to an exact `provider/model` from the Pi catalog. This
+requires an unauthenticated `openai-completions` server on a numeric HTTP
+loopback address with known context and output limits. Try `--dry-run` first;
+a preview checks eligibility, not that the child will launch. A fresh Pi host
+uses only this model, thinking off and a tool-free built-in delegate. Supply all
+necessary information in the task. No file tools, writes, profile, effort,
+resume, live steering, nested delegation or supervisor calls. This is not an OS
+sandbox. An explicit backend request does not fall back to a native worker.
+Before dispatch, an instruction can be `queued` for the initial prompt, then
+`in_prompt`. Neither means a running child accepted or acted on a direction.
+The child ID in `provider_session` identifies the package run, not a resumable
+login session. OMS counts the terminal usage once, not Pi's mirrored entry.
+On exit or recovery after an interrupted run, OMS tries to remove the temporary
+`child` home. Its marker must match the run and directory identity. Unmarked,
+moved or replaced profiles are left alone; check the run's route or recovery
+events for a cleanup failure. Recovery does not repeat the request.
 
 **History.** With a `task_kind`, `quality-first` or `latency-first`, automatic
 choices are compared independently using the same minimum of 8 adoption
@@ -844,6 +874,7 @@ max_nested_depth = 1
 max_fallbacks = 2
 timeout_secs = 1800                 # an agent run, a verify command, a goal's check
 keep_runs = 200
+job_head_mib = 16                  # local command log prefix (3–1024), plus up to 1 MiB tail
 
 [goal]
 check_sandbox = true                # a goal's check: no network, an empty home
@@ -883,11 +914,26 @@ and work that was already there does not.
 
 - `off`: the default.
 - `manual`: says when a change is worth a review. `/oms advisor now` asks for one.
-- `smart`: reviews code when a check failed on the way, the request mentions a
+- `smart`: reviews code when a check failed without a successful rerun of the
+  same command in that turn (tracks up to 32 distinct unresolved checks), the request mentions a
   review, at least 3 code files or 30 lines changed. Prose, lock files and layout
-  do not count. It cannot tell that a short change is numerically delicate; use
+  do not count. Starting a background check is not a successful rerun, and a
+  simple search miss in `tests/` is not a failed check. The prompt match is
+  lexical, not an interpretation of intent. Use `off` to prevent automatic reviews.
+  It cannot tell that a short change is numerically delicate; use
   `now` for that.
 - `always`: reviews every turn that changed a file.
 
-The same change is reviewed once. Advice waits for your next prompt and starts no
+In `smart` and `always`, a plain refusal stops automatic reviews until your next
+prompt, even after a failed check or a large change: "do not review this", "no
+review needed", "skip the review", "리뷰는 하지 마", "리뷰 없이 진행해". `manual` still
+gives its hints, and `/oms advisor now` still asks.
+
+These are phrase matches, not a guarantee. “Fix it without a review” stops
+automatic reviews; “do not skip a review”, “no merge without a review” and
+“do not review the docs” do not. Unrecognized wording may still trigger a
+review. Use `/oms advisor off` to disable automatic reviews explicitly.
+
+The advisor skips duplicates of the last 256 automatic review requests.
+Advice waits for your next prompt and starts no
 turn of its own, so it cannot trigger another review.

@@ -536,6 +536,16 @@ pub(crate) fn save_with_run(
                 "that note has already been corrected; recall the current note before updating it",
             ));
         }
+        // Even merging into an existing note retires the old one. A guess
+        // may repeat a user's note or retry an existing link, not replace it.
+        if source == Source::Inferred
+            && known != prior
+            && old.is_some_and(|e| e.source != Source::Inferred && e.superseded_by.is_none())
+        {
+            return Err(Failure::invalid(
+                "ask the user before replacing a user-backed note",
+            ));
+        }
         if let Some(at) = known {
             if let Some(r) = run
                 && all[at].related_run.as_ref() != Some(&r.id)
@@ -646,7 +656,8 @@ fn words(text: &str, least: usize) -> Vec<String> {
 /// With a query only those that share a word with it, the most shared words first, and
 /// with `fill` the rest after them. Words match whole; `fill` is for a prompt, whose words
 /// of one or two letters (in, is, to) would match most notes, so they do not count.
-/// A secret in the query is redacted before it is matched.
+/// Automatic suggestions omit unverified environment guesses needing a recheck
+/// unless the prompt matches. A secret in the query is redacted before matching.
 pub fn recall(
     store: &Store,
     place: &Place,
@@ -685,6 +696,8 @@ pub(crate) fn ranked(
         Scope::Machine => 2,
         Scope::User => 3,
     };
+    // One reading of the clock for this ranking, as `confidence` sees it.
+    let now = crate::now();
     // Newest first among equals: a stable sort keeps this order.
     let mut found: Vec<_> = load(store)?
         .0
@@ -693,6 +706,14 @@ pub(crate) fn ranked(
         .filter(|e| place.sees(e) && (obsolete || e.status == Status::Active))
         .map(|e| ((!words.is_empty()).then(|| hits(&e)), e))
         .filter(|(n, _)| !asked || fill || n.is_some_and(|hits| hits > 0))
+        .filter(|(n, e)| {
+            !(fill
+                && !obsolete
+                && n.unwrap_or_default() == 0
+                && e.kind == Kind::Environment
+                && e.source == Source::Inferred
+                && e.confidence(now) == "recheck")
+        })
         .collect();
     found.sort_by_key(|(n, e)| {
         (
@@ -1322,6 +1343,23 @@ mod tests {
         let (again, known) = save(&store, &here, environment(Source::Inferred)).unwrap();
         assert!(known && again.id == env.id);
         assert_eq!(again.last_verified, past);
+        // Changing kind or folding into another active note must
+        // not let a guess supersede the user's evidence, even when stale.
+        let before = std::fs::read(file(&store)).unwrap();
+        for words in ["a different environment", &a.content] {
+            let guess = Save {
+                replace: Some(env.id.clone()),
+                ..fact(words)
+            };
+            let err = save(&store, &here, guess).unwrap_err();
+            assert!(err.message.contains("user"), "{err:?}");
+        }
+        let repeat = Save {
+            replace: Some(env.id.clone()),
+            ..environment(Source::Inferred)
+        };
+        assert!(save(&store, &here, repeat).unwrap().1);
+        assert_eq!(std::fs::read(file(&store)).unwrap(), before);
         let boundary = past + 30 * 86_400;
         assert_eq!(again.confidence(boundary), "user_backed");
         for now in [past - 1, boundary + 1] {
@@ -1386,6 +1424,88 @@ mod tests {
                 "- {} [project fact, inferred, 4 months] tests take long",
                 old.id
             )
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_prompt_does_not_fill_its_places_with_a_guess_that_asks_for_recheck() {
+        let root = std::env::temp_dir().join(format!("oms-memory-recheck-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let store = Store::open(&root).unwrap();
+        let here = place("/a/.git");
+        let environment =
+            |content: &str, source| note(Scope::Project, Kind::Environment, content, source);
+        let (stale, _) = save(
+            &store,
+            &here,
+            environment("the toolchain is nightly", Source::Inferred),
+        )
+        .unwrap();
+        let (forward, _) = save(
+            &store,
+            &here,
+            environment("the toolchain is beta", Source::Inferred),
+        )
+        .unwrap();
+        let (fresh, _) = save(
+            &store,
+            &here,
+            environment("the tests need a GPU", Source::Inferred),
+        )
+        .unwrap();
+        let (user, _) = save(
+            &store,
+            &here,
+            environment("the toolchain is stable", Source::UserConfirmed),
+        )
+        .unwrap();
+        // One guess unconfirmed for over a month, one dated in the future, and the
+        // user's own note: each asks for a recheck.
+        let past = crate::now() - 40 * 86_400;
+        change(&store, |entries, _| {
+            for (id, at) in [
+                (&stale.id, past),
+                (&forward.id, crate::now() + 86_400),
+                (&user.id, past),
+            ] {
+                entries
+                    .iter_mut()
+                    .find(|e| e.id == *id)
+                    .unwrap()
+                    .last_verified = at;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let ids = |found: Vec<Entry>| found.into_iter().map(|e| e.id).collect::<Vec<_>>();
+
+        // A prompt sharing no word with them gets the fresh guess and the user's
+        // own note, not the guesses that ask for a recheck.
+        let filled = ids(recall(&store, &here, Some("deploy database"), false, true).unwrap());
+        assert!(!filled.contains(&stale.id) && !filled.contains(&forward.id));
+        assert!(filled.contains(&fresh.id) && filled.contains(&user.id));
+        // One sharing a word is still offered, with its recheck label.
+        let matched = recall(&store, &here, Some("nightly beta"), false, true).unwrap();
+        let got = ids(matched.clone());
+        assert!(got.contains(&stale.id) && got.contains(&forward.id));
+        let text = lines_at(&matched, 9, 2000, crate::now());
+        assert!(text.contains("recheck before use"), "{text}");
+        // An explicit recall is untouched: a word match finds the old guess too.
+        assert_eq!(
+            ids(recall(&store, &here, Some("nightly"), false, false).unwrap()),
+            [stale.id.as_str()]
+        );
+        // Blank and short prompts have no matches. Explicit lists still show everything.
+        for blank in [Some(""), Some("  "), Some("go")] {
+            assert_eq!(recall(&store, &here, blank, false, true).unwrap().len(), 2);
+        }
+        assert_eq!(recall(&store, &here, None, false, false).unwrap().len(), 4);
+        assert_eq!(
+            recall(&store, &here, Some("other"), true, true)
+                .unwrap()
+                .len(),
+            4
         );
         let _ = std::fs::remove_dir_all(root);
     }

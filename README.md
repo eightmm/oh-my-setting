@@ -65,10 +65,11 @@ options OMS sets stay away from your tmux; a plain `tmux ls` does not list them,
 
 ### Optional Pi packages
 
-Two packages that were tried with this version can be installed, each at one exact
-version, with Pi's own `pi install`:
+These optional packages use Pi's own `pi install`, each at a pinned version:
 
 ```bash
+scripts/install.sh --with subagents # optional tool-free local Pi backend, in a separate profile
+scripts/install.sh --with charts   # Unicode charts in the main Pi terminal
 scripts/install.sh --with lsp      # language servers; add --pi on a first install
 scripts/install.sh --with mobile   # Pi on the phone and voice, for a machine with one user
 scripts/install.sh --without lsp   # remove one again
@@ -77,8 +78,10 @@ scripts/install.sh --without lsp   # remove one again
 Alone, `--with` and `--without` only handle packages and never rebuild. A package you
 installed yourself, in any version, is left as it is and said so; `--without` and
 `--uninstall` remove only what this script added and recorded in
-`~/.local/state/oms/packages`, and only while the entry in Pi's settings is still
-the same. A package that Pi cannot load is removed again, or goes back to the version
+`~/.local/state/oms/packages` (or `packages` in the isolated `subagents` profile),
+and only while the corresponding entry in Pi's settings is still the same.
+Installing `subagents` does not switch workers automatically. See the
+[local-only example](docs/providers.md#optional-isolated-pi-child). A package that Pi cannot load is removed again, or goes back to the version
 before, and the others go on. Each needs a network and npm; a run that was interrupted
 can be repeated or taken back with `--without`. `mobile` does nothing until you use it:
 `/remote` opens a local port and starts `tailscale serve`, then and in every later
@@ -163,9 +166,14 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models (current releases; `/oms models all` expands variants), login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |
+| `/oms footer oms`, `/oms footer pi` | two aligned rows below the editor, or restore Pi's own footer; lasts until Pi quits |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
 | `/oms hud height auto`, `/oms hud height N` | the pane above Pi follows its content again, or keeps N rows |
 | `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
+
+Pi keeps its own footer by default. `/oms footer oms` takes the single custom footer slot. `↑` and `↓` are session input and output, `R` and `W` are cache reads and writes, and `CH` is the last assistant response's read share of its prompt, not a session average. `CTX` shows current context use. The estimated dollar amount is not a bill. Narrow terminals drop secondary fields first. Other extensions' status messages stay below these rows.
+
+The Hub counts OMS workers separately. Select a finished worker or open a model's 28-day route details for reported tokens. Cache reads and writes there are already **included** in input. The read percentage uses only input from runs reporting a read count, including explicit zeroes. Missing reports and ambiguous zeroes from older runs are excluded. This is not a measure of money saved. Don't sum Hub figures and Pi session totals.
 
 ## On the command line
 

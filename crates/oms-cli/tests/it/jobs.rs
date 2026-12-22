@@ -333,6 +333,106 @@ fn a_goal_needs_the_checked_workspace_at_completion() {
     }
 }
 
+/// Settles a turn as a client to which every failure of the check looks alike.
+/// Returns what comes next and how often the failure repeated.
+fn settle_alike(c: &mut Client, run: &Value) -> (Value, Value) {
+    let settle = json!({"session":"s","op":"settle","run":run["id"],"signature":"alike","tools":1,"tokens":0});
+    let mut out = c.call("goal.update", settle).unwrap();
+    (out["next"].take(), out["goal"]["same"].take())
+}
+
+#[test]
+fn new_work_between_failed_checks_is_no_stall_where_it_was_fully_seen() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let goal = c.call("goal.update", json!({"session":"s","op":"start","cwd":rig.repo,"objective":"green","approved":true,"check":"exit 1"})).unwrap()["goal"].take();
+    let edit = |text: &str| fs::write(rig.repo.join("a.txt"), text).unwrap();
+    let mut turn = 0;
+    let mut attempt = |work: &str| {
+        edit(work);
+        let check = json!({"session":"s","goal_check":{"id":goal["id"],"turn":turn}});
+        let run = finish(&mut c, &rig, "exit 1", check);
+        turn += 1;
+        (settle_alike(&mut c, &run), run)
+    };
+    let going = |same: u32| (json!("continue"), json!(same));
+    let mut last = Value::Null;
+    for n in 0..6 {
+        let (after, run) = attempt(&format!("try {n}"));
+        assert_eq!(after, going(0), "attempt {n}");
+        last = run;
+    }
+    // Edits go on, but a snapshot of another machine or without some of the files
+    // does not prove them: only the failures are left to judge by.
+    let id = last["id"].as_str().unwrap();
+    let path = rig
+        .home
+        .join(format!(".local/state/oms/runs/{id}/run.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    record["workspace_observation"]["machine"] = json!("elsewhere");
+    fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert_eq!(attempt("seen from two machines").0, going(1));
+    rig.git(&["init", "-q", "nested"]);
+    assert_eq!(attempt("this one is incomplete").0, going(2));
+    fs::remove_dir_all(rig.repo.join("nested")).unwrap();
+    assert_eq!(attempt("the one before was").0, going(3));
+    assert_eq!(attempt("both are complete again").0, going(0));
+    // Nor is there a snapshot where an older client names no run.
+    edit("not named");
+    assert_eq!(settle_alike(&mut c, &Value::Null), going(1));
+}
+
+#[test]
+fn only_distinct_failed_checks_of_unchanged_work_stop_a_goal() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    // What the check itself writes is no work toward the goal.
+    let check = "i=0; until [ -e ../open ]; do i=$((i+1)); [ $i -lt 500 ] || exit 2; sleep 0.02; done; echo x >> log.txt; exit 1";
+    let session = json!({"session":"s"});
+    c.call("goal.update", json!({"session":"s","op":"start","cwd":rig.repo,"objective":"green","approved":true,"check":check})).unwrap();
+    let going = |same: u32| (json!("continue"), json!(same));
+    // Settled while it still runs, it has yet to fail.
+    let first = start(&mut c, &rig, check, session.clone()).unwrap();
+    assert_eq!(settle_alike(&mut c, &first), going(0));
+    rig.put("open", "");
+    assert_eq!(c.wait(first["id"].as_str().unwrap())["exit_code"], 1);
+    assert_eq!(settle_alike(&mut c, &first), going(0));
+    let mut last = first.clone();
+    for same in 1..6 {
+        // None of this is work either.
+        match same {
+            // Cleaned up this once; from here on it stays as the check left it.
+            1 => fs::remove_file(rig.repo.join("log.txt")).unwrap(),
+            3 => {
+                for run in [&last, &first, &last, &last, &last, &last] {
+                    assert_eq!(settle_alike(&mut c, run), going(2), "settled again");
+                }
+            }
+            4 => {
+                drop(c);
+                c = rig.serve();
+            }
+            _ => {}
+        }
+        let note = json!({"session":"s","op":"update","progress":format!("closer: {same}")});
+        c.call("goal.update", note).unwrap();
+        last = finish(&mut c, &rig, check, session.clone());
+        let next = if same == 5 { "stopped" } else { "continue" };
+        assert_eq!(
+            settle_alike(&mut c, &last),
+            (json!(next), json!(same)),
+            "failure {same}"
+        );
+    }
+    // Every turn counted: one while it ran, six failures and six settled again.
+    let goal = c.call("goal.get", session).unwrap()["goal"].take();
+    assert_eq!(goal["turns"], 13);
+    assert_eq!(
+        goal["reason"],
+        "the check failed the same way 6 times in a row"
+    );
+}
+
 #[test]
 fn a_goal_never_drops_a_criterion_or_continues_the_same_turn_twice() {
     let rig = Rig::new();
@@ -1184,8 +1284,111 @@ fn what_cannot_be_a_job_is_refused() {
 }
 
 #[test]
+fn the_middle_of_a_ten_mib_job_survives_by_default() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let run = finish(
+        &mut c,
+        &rig,
+        "awk 'BEGIN { for(i=0;i<10240;i++) {if(i==5120) print \"CUDA kernel.cu:73\"; printf \"%01023d\\n\", i} }'; exit 17",
+        json!({}),
+    );
+    assert_eq!(run["exit_code"], 17);
+    let query = json!({"cwd":rig.repo,"id":run["id"],"query":"CUDA kernel.cu:73"});
+    let found = c.call("agent.search", query.clone()).unwrap();
+    assert_eq!(found["matches"][0]["offset"], 5 * 1024 * 1024);
+    assert!(found["next"].is_null());
+    assert_eq!(found["gaps"], json!([]));
+    let alias = rig.home.join("project-alias");
+    std::os::unix::fs::symlink(&rig.repo, &alias).unwrap();
+    let mut linked = query.clone();
+    linked["cwd"] = json!(alias);
+    assert_eq!(c.call("agent.search", linked).unwrap(), found);
+    let outside_dir = rig.home.join("outside/child");
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    let link = rig.repo.join("linked-dir");
+    std::os::unix::fs::symlink(&outside_dir, &link).unwrap();
+    for other in [
+        json!(rig.repo.parent().unwrap()),
+        json!(link.join("..")),
+        json!("."),
+        Value::Null,
+    ] {
+        let mut outside = query.clone();
+        outside["cwd"] = other;
+        let error = c.call("agent.search", outside).unwrap_err();
+        assert!(!error.to_string().contains("CUDA"));
+    }
+    let page = c
+        .call("agent.output", json!({"id":run["id"],"offset":5*1024*1024}))
+        .unwrap();
+    assert!(
+        page["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("CUDA kernel.cu:73\n")
+    );
+}
+
+#[test]
+#[ignore = "writes two 100 MiB logs to check retention and paginated search"]
+fn large_log_coverage() {
+    const MIB: u64 = 1024 * 1024;
+    for expanded in [false, true] {
+        let rig = Rig::new();
+        if expanded {
+            rig.config("[limits]\njob_head_mib = 128\n");
+        }
+        let mut c = rig.serve();
+        let run = finish(
+            &mut c,
+            &rig,
+            r#"awk 'BEGIN {for (i=0;i<102400;i++) printf "%-1023s\n", (i%1024==512 ? "failure at stage " int(i/1024) : "progress") }'; exit 17"#,
+            json!({"timeout_secs": 120}),
+        );
+        assert_eq!(run["exit_code"], 17);
+        assert!(run["summary"].as_str().unwrap().len() <= 2500);
+        let mut offsets = Vec::new();
+        let mut gaps = Vec::new();
+        let mut offset = 0;
+        for _ in 0..=20 {
+            let page = c
+                .call(
+                    "agent.search",
+                    json!({"cwd":rig.repo, "id":run["id"],
+                "query":"failure at stage", "offset":offset, "limit":5}),
+                )
+                .unwrap();
+            let hits = page["matches"].as_array().unwrap();
+            assert!(hits.len() <= 5);
+            offsets.extend(hits.iter().map(|hit| hit["offset"].as_u64().unwrap()));
+            gaps.extend_from_slice(page["gaps"].as_array().unwrap());
+            if page["next"].is_null() {
+                offset = 0;
+                break;
+            }
+            let next = page["next"].as_u64().unwrap();
+            assert!(next > offset);
+            offset = next;
+        }
+        assert_eq!(offset, 0, "search did not reach the end");
+        let expected: Vec<_> = (0..100)
+            .filter(|&i| expanded || i < 16 || i == 99)
+            .map(|i| i * MIB + MIB / 2)
+            .collect();
+        assert_eq!(offsets, expected);
+        if expanded {
+            assert!(gaps.is_empty());
+        } else {
+            assert_eq!(gaps, [json!({"from":16*MIB,"to":99*MIB})]);
+        }
+    }
+}
+
+#[test]
 fn the_end_of_a_long_log_survives_and_any_part_can_be_read() {
     let rig = Rig::new();
+    rig.config("[limits]\njob_head_mib = 3\n");
     let mut c = rig.serve();
     let command =
         "seq -f 'line %.0f of a long log' 1 300000; echo 'boom: error in the last part'; exit 1";

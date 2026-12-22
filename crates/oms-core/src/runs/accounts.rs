@@ -24,7 +24,7 @@ const STANDS: &str = "this reading failed (";
 
 /// Whether a session may answer with a reading it holds, asked at `asked`.
 fn reusable(s: &Status, failed: u32, asked: i64) -> bool {
-    let unsure = s.installed() && s.billing == Billing::Unknown;
+    let unsure = s.installed() && (s.billing == Billing::Unknown || s.auth == Auth::Unknown);
     let expired = s
         .quota
         .as_ref()
@@ -165,6 +165,17 @@ impl Manager {
         together(known.map(|(login, cached)| self.look(login, cached, asked, refresh))).await
     }
 
+    /// Reads side by side the logins of requests that start one after another, so that
+    /// each start finds its own and the waits do not add up. One that `wanted` refuses
+    /// is not read here either.
+    pub(super) async fn read_ahead(&self, asks: &[RunRequest]) {
+        let found = asks.iter().filter_map(|ask| self.wanted(ask).ok());
+        let mut ids: Vec<&str> = found.flat_map(|(_, ids)| ids).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        self.statuses(&ids, false).await;
+    }
+
     async fn look(
         &self,
         login: &Login,
@@ -188,7 +199,9 @@ impl Manager {
         };
         // A run that ended left its provider's limits changed (`checked_at` 0): ask anew.
         let stale = slot.as_ref().is_some_and(|s| s.checked_at == 0);
-        let mut status = match slot.take().filter(fresh) {
+        // The last one stays until then: a stopped group gives up its readings midway,
+        // and a run at work still watches its plan by what is here.
+        let status = match slot.as_mut().filter(|s| fresh(s)) {
             Some(status) => status,
             None => {
                 let mut status = self.read(login, refresh || stale).await;
@@ -199,13 +212,12 @@ impl Manager {
                 } else {
                     unread.remove(&login.id);
                 }
-                status
+                slot.insert(status)
             }
         };
-        status.state = billing::state(&self.cfg, &status);
-        self.verify(&mut status);
-        *slot = Some(status.clone());
-        status
+        status.state = billing::state(&self.cfg, status);
+        self.verify(status);
+        status.clone()
     }
 
     /// A new reading, or the one another session of this user took less than
@@ -533,7 +545,13 @@ impl Manager {
                 }
                 let mut want = Self::want(&req, Some(&s.id), author.as_ref(), local, size);
                 want.model = Some(&m.id);
-                let choice = routing::candidate(&want, s, &self.cfg, &project, false);
+                let choice =
+                    routing::candidate(&want, s, &self.cfg, &project, false).and_then(|choice| {
+                        if req.requirements.backend.is_some() {
+                            crate::provider::pi::child::check(&self.paths, &choice.model)?;
+                        }
+                        Ok(choice)
+                    });
                 let selected = plan.as_ref().ok().and_then(|p| {
                     p.choices
                         .iter()
@@ -552,6 +570,11 @@ impl Manager {
                     "read":s.capabilities.get(Capability::ReadOnly),
                     "write":s.capabilities.get(Capability::Write), "rank":selected.map(|i|i+1)
                 });
+                if let Some(backend) = req.requirements.backend {
+                    row["backend"] = json!(backend);
+                    row["write"] = json!("unsupported");
+                    row["observed"] = json!(null);
+                }
                 if let Some(url) = m.endpoint.as_deref() {
                     row["server_workers"] = json!(self.cfg.local.workers);
                     let server = crate::provider::pi::server(url);
@@ -567,7 +590,8 @@ impl Manager {
                             "unavailable"
                         } else if sample.is_some_and(|e| e.adopted.of > 0) {
                             "quality-observed"
-                        } else if m.last_verified_at.is_some() {
+                        } else if req.requirements.backend.is_none() && m.last_verified_at.is_some()
+                        {
                             "task-tested"
                         } else if m.health.as_ref().is_some_and(|h| h.up) {
                             "reachable"
@@ -812,6 +836,20 @@ impl Manager {
             self.cfg.routing.preference,
         )?;
         let only = self.local_only(req);
+        if req.requirements.backend.is_some()
+            && (!only
+                || req.action != Action::Ask
+                || req.mode() != Mode::ReadOnly
+                || req.model.is_none()
+                || req.requirements.tools
+                || req.continue_run.is_some()
+                || req.profile.is_some()
+                || req.effort.is_some())
+        {
+            return Err(Failure::invalid(
+                "pi-subagents requires a named local-only Pi model and a fresh self-contained ask; no tools, profile, effort or resume",
+            ));
+        }
         if only && (req.paid.is_some() || req.standing.is_some()) {
             return Err(Failure::invalid("local-only conflicts with paid consent"));
         }
@@ -919,6 +957,14 @@ impl Manager {
             &shaky,
             Some(recent),
         )?;
+        if req.requirements.backend.is_some() {
+            let [choice] = plan.choices.as_slice() else {
+                return Err(Failure::invalid(
+                    "pi-subagents requires one unambiguous route",
+                ));
+            };
+            crate::provider::pi::child::check(&self.paths, &choice.model)?;
+        }
         if req.provider.is_none()
             && req
                 .requirements
@@ -1121,6 +1167,14 @@ mod tests {
         });
         assert!(reusable(&s, 3, 10_099));
         assert!(!reusable(&s, 3, 10_100));
+        // A configured payer does not make a failed catalog probe conclusive.
+        let mut pi = Status::new("pi", "pi");
+        pi.program = Some("pi".into());
+        pi.billing = Billing::Metered;
+        assert!(reusable(&pi, 0, pi.checked_at + 15));
+        assert!(!reusable(&pi, 0, pi.checked_at + 16));
+        pi.auth = Auth::Ok;
+        assert!(reusable(&pi, 0, pi.checked_at + 16));
         let secs = |k: Kind| k.probe_limit().as_secs();
         assert_eq!((secs(Kind::Codex), secs(Kind::Kiro)), (15, 25));
     }

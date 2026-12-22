@@ -19,7 +19,9 @@ fn ask(args: &[&str]) -> Option<String> {
 fn git() -> Option<String> {
     // A copy of the sources inside another repository is not that repository's commit.
     let top = std::fs::canonicalize(ask(&["rev-parse", "--show-toplevel"])?).ok()?;
-    let ours = std::fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).ok()?;
+    // A shared target may reuse a build script compiled in another worktree.
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR")?;
+    let ours = std::fs::canonicalize(Path::new(&manifest).join("../..")).ok()?;
     if top != ours {
         return None;
     }

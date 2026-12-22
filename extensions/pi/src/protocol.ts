@@ -27,6 +27,7 @@ export const ROUTE_PREFERENCES = ["balanced", "prefer-local", "local-only", "qua
 export type RoutePreference = (typeof ROUTE_PREFERENCES)[number];
 
 export interface RouteRequirements {
+	backend?: "pi-subagents";
 	preference?: RoutePreference;
 	task_kind?: string;
 	tools?: boolean;
@@ -191,6 +192,7 @@ interface WorkspacePoint {
 }
 
 export interface Run {
+	backend?: RouteRequirements["backend"] | null;
 	id: string;
 	action: (typeof RUN_ACTIONS)[number];
 	mode: "read_only" | "write";
@@ -220,7 +222,7 @@ export interface Run {
 	left_out: string[];
 	kept: string | null;
 	error: Failure | null;
-	usage: { input_tokens: number; output_tokens: number; cached_tokens: number; credits?: number } | null;
+	usage: { input_tokens: number; output_tokens: number; cached_tokens: number; cached_tokens_known?: boolean; cache_write_tokens?: number; credits?: number } | null;
 	route: string[];
 	/** Every login routing looked at, and why it ran, waited or did not; absent from a core built before it was added. */
 	candidates?: Candidate[];
@@ -649,8 +651,15 @@ export interface Candidate {
 
 export interface UsageGroup {
 	key: string;
+	input_tokens?: number;
+	output_tokens?: number;
+	credits?: number | null;
 	/** Positive reported reads already included in input; absent on older cores. */
 	cached_tokens?: number | null;
+	cache_read_input?: number;
+	cache_write_tokens?: number | null;
+	/** Input of the runs with a known write count; less than `input_tokens` makes that a subtotal. Absent on older cores. */
+	cache_write_input?: number;
 	runs: number;
 	succeeded: number;
 	median_secs: number | null;
@@ -712,6 +721,9 @@ export interface Methods {
 		},
 	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
+	"agent.search": [{ id: string; cwd: string; query: string; offset?: number; limit?: number }, {
+		matches: { offset: number; text: string }[]; gaps: { from: number; to: number }[]; next: number | null;
+	}];
 	/** Its event log after `after`, oldest first, and its `seq` now. */
 	"agent.events": [{ id: string; after?: number; limit?: number }, { events: TaskEvent[]; seq: number }];
 	"agent.patch": [{ id: string }, Patch];

@@ -5,7 +5,10 @@ use oms_core::{
     cluster::span,
     config::Paths,
     process::{self, Spec},
-    provider::{Status, find_program},
+    provider::{
+        Status, find_program,
+        pi::child::{self, Fault},
+    },
     routing::{Candidate, Outcome},
     runs::Manager,
     scrub,
@@ -18,10 +21,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// The packages `scripts/install.sh --with` installs; a test keeps both in step.
-const PACKAGES: [(&str, &str, &str); 2] = [
+/// The packages `scripts/install.sh --with` installs in Pi; a test keeps both in step.
+const PACKAGES: [(&str, &str, &str); 3] = [
     ("Pi lsp", "@ian-pascoe/pi-lsp", "0.15.6"),
     ("Pi mobile", "pi-mobile", "0.4.0"),
+    ("Pi charts", "@howaboua/pi-unicode-charts", "0.1.7"),
 ];
 const LANGUAGE_SERVERS: [&str; 4] = [
     "rust-analyzer",
@@ -146,6 +150,7 @@ pub async fn tools(paths: &Paths, deep: bool) -> Vec<Tool> {
         ),
     );
     all.extend(oms);
+    all.push(child_profile(paths));
     if let Some(listed) = &listed {
         all.extend(packages(paths, &agent, listed));
     }
@@ -605,30 +610,90 @@ fn npm_name(source: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
+/// The child profile as a run would find it. Pi's settings have no say there, so they are
+/// not asked: neither those of the main session nor its own.
+fn child_profile(paths: &Paths) -> Tool {
+    let (name, install) = ("Pi subagents", "scripts/install.sh --with subagents");
+    let (state, note) = match child::installed(paths) {
+        Ok(_) => {
+            let note = "isolated child profile; runtime not probed";
+            return Tool::new(name, "installed", note).version(child::VERSION);
+        }
+        Err(Fault::Version(version)) => {
+            let note = format!("tested with {}; run {install}", child::VERSION);
+            return Tool::new(name, UNSUPPORTED, note).version(&version);
+        }
+        Err(Fault::Absent) => ("available", format!("install it: {install}")),
+        Err(e @ Fault::Unreadable(_)) => (NOT_CONFIGURED, e.to_string()),
+        Err(e @ Fault::Unowned(_)) => (NOT_CONFIGURED, format!("unmanaged child profile: {e}")),
+        Err(e @ Fault::Interrupted) => (
+            NOT_INSTALLED,
+            format!("{e}; possible interrupted upgrade; run {install}"),
+        ),
+        Err(e @ Fault::Damaged(_)) => {
+            let again = "scripts/install.sh --without subagents, then --with subagents";
+            (NOT_INSTALLED, format!("{e}; run {again}"))
+        }
+        Err(e @ Fault::Host) => (NOT_INSTALLED, format!("{e}; run scripts/install.sh --pi")),
+    };
+    Tool::new(name, state, note)
+}
+
 fn packages(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Vec<Tool> {
-    let ours = std::fs::read_to_string(paths.state.join("packages")).unwrap_or_default();
+    let ours = child::read(&paths.state.join("packages"), 65536);
     let one = |(display, name, tested): (&'static str, &str, &str)| {
-        let install = format!("scripts/install.sh --with {}", &display["Pi ".len()..]);
-        let Some((source, on)) = listed.iter().find(|(s, _)| npm_name(s) == Some(name)) else {
+        let label = &display["Pi ".len()..];
+        let install = format!("scripts/install.sh --with {label}");
+        let mut entries = listed.iter().filter(|(s, _)| npm_name(s) == Some(name));
+        let Some((source, on)) = entries.next() else {
             return Tool::new(display, "available", format!("install it: {install}"));
         };
-        let manifest = agent
+        let ours = match &ours {
+            Ok(record) => record
+                .as_deref()
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l == source),
+            Err(e) => return Tool::new(display, NOT_CONFIGURED, e.to_string()),
+        };
+        // The installer refuses its own pin over other files until they are removed. It
+        // removes by name, so also a second entry, which may be the user's.
+        let fix = if entries.next().is_some() {
+            "Pi's settings name it more than once".into()
+        } else if *source == format!("npm:{name}@{tested}") {
+            format!("run scripts/install.sh --without {label}, then --with {label}")
+        } else {
+            format!("run {install}")
+        };
+        let file = agent
             .join("npm/node_modules")
             .join(name)
             .join("package.json");
-        let manifest = file_json(&manifest).unwrap_or_default();
-        let Some(version) = manifest["version"].as_str() else {
-            let note = format!("{source} is in Pi's settings but its files are missing");
+        let manifest: Value = match child::read(&file, 65536) {
+            Err(e) => return Tool::new(display, NOT_CONFIGURED, e.to_string()),
+            Ok(text) => {
+                serde_json::from_str(text.as_deref().unwrap_or_default()).unwrap_or_default()
+            }
+        };
+        // Only ours, and not where it is switched off: a new copy would be on.
+        let mend = ours && *on;
+        // To the installer, a manifest of another package is damage too.
+        let other = manifest["name"].as_str() != Some(name);
+        let Some(version) = manifest["version"].as_str().filter(|_| !other) else {
+            let mut note =
+                format!("{source} is in Pi's settings but its files are missing or damaged");
+            if mend {
+                note += &format!("; {fix}");
+            }
             return Tool::new(display, NOT_INSTALLED, note);
         };
-        let ours = ours.lines().any(|l| l == source);
         let owner = if ours { "installed by OMS" } else { "yours" };
         let (state, note) = if !on {
             ("disabled", owner.into())
         } else if version == tested {
             (READY, owner.into())
         } else if ours {
-            (UNSUPPORTED, format!("tested with {tested}; run {install}"))
+            (UNSUPPORTED, format!("tested with {tested}; {fix}"))
         } else {
             (UNSUPPORTED, format!("{owner}; tested with {tested}"))
         };
@@ -853,7 +918,8 @@ mod tests {
     #[test]
     fn the_pins_are_the_ones_the_installer_installs() {
         let script = include_str!("../../../scripts/install.sh");
-        for (display, name, version) in super::PACKAGES {
+        let child = ("Pi subagents", "pi-subagents", super::child::VERSION);
+        for (display, name, version) in super::PACKAGES.into_iter().chain([child]) {
             let line = format!("{}) echo npm:{name}@{version} ;;", &display[3..]);
             assert!(script.contains(&line), "{line}");
         }

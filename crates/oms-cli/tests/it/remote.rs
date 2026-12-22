@@ -1869,6 +1869,141 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
 }
 
 #[test]
+fn an_array_ends_only_with_the_last_run_of_every_task() {
+    let rig = rig();
+    cluster(&rig);
+    let words = ["--array=0-1", "--time=1:00:00", "job.sh"];
+    let submit = || rig.cli(&[&["on", "lab", "--submit", "--"], &words[..]].concat());
+    let array = id(&submit());
+    // Once they run, each task has a row of its own.
+    let row = rig.read("far/slurm/101").replace("PENDING", "RUNNING");
+    fs::remove_file(rig.home.join("far/slurm/101")).unwrap();
+    for task in ["101_0", "101_1"] {
+        rig.put(&format!("far/slurm/{task}"), &row);
+    }
+    let forgotten = |task: &str| rig.put(&format!("far/slurm/{task}.gone"), "");
+    let asked = |program: &str| rig.read("far/slurm/calls").matches(program).count();
+    let state = || rig.json(&["machines"])["running"][0]["slurm"]["state"].clone();
+    // Asks Slurm once, and gets no number from a job that has not ended.
+    let look = || {
+        let looked = rig.cli(&["bench", "speed", "--metric", "speed", "--from", &array]);
+        assert!(err(&looked).contains("has not ended"), "{looked:?}");
+    };
+    look();
+    assert_eq!(state(), "2 RUNNING");
+
+    // The queue has forgotten the first task and still lists the last one, which ended too.
+    // Until it forgets both, nobody asks the accounting, and no look tells that one is lost.
+    set(&rig, "101_0", 1, "COMPLETED");
+    forgotten("101_0");
+    set(&rig, "101_1", 1, "COMPLETED");
+    (0..4).for_each(|_| look());
+    assert_eq!(asked("sacct"), 0);
+    forgotten("101_1");
+    let done = rig.cli(&["attach", &array]);
+    assert_eq!(done.status.code(), Some(0), "{done:?}");
+    assert!(out(&done).contains("2 COMPLETED"), "{done:?}");
+
+    // The last task is requeued: seen to run again, the job is not submitted twice.
+    let first = rig.read("far/slurm/101_1");
+    let submitted: i64 = first.lines().nth(7).unwrap().parse().unwrap();
+    let requeued = (submitted + 100).to_string();
+    set(&rig, "101_1", 1, "RUNNING");
+    set(&rig, "101_1", 8, &requeued);
+    fs::remove_file(rig.home.join("far/slurm/101_1.gone")).unwrap();
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    rig.cli(&["jobs", "--machine", "lab"]);
+    look();
+    assert_eq!(state(), "RUNNING");
+    let twin = err(&submit());
+    let same = format!("the same job was submitted as {array}");
+    assert!(twin.contains(&same), "{twin}");
+
+    // It ends, and the accounting still names the run before. That is not how the job
+    // ended, and one answer counts once, however many sessions read it.
+    rig.put("far/slurm/101_1", &first);
+    forgotten("101_1");
+    look();
+    let mut server = rig.serve();
+    for _ in 0..3 {
+        let ask = json!({"cwd": rig.repo});
+        server.call("machines.status", ask).unwrap();
+    }
+    drop(server);
+    look();
+    let all = copies(&rig, &["cleanup", "--yes"]);
+    assert!(there(used_by(&all, &array)), "{all:?}");
+    // Out of reach, it tells nothing either. Then it has the last run, and once that is
+    // read the copy may go.
+    let down = "far/slurm/fail.sacct";
+    rig.put(down, "sacct: error: Connection refused\n");
+    look();
+    fs::remove_file(rig.home.join(down)).unwrap();
+    for (line, word) in [(1, "FAILED"), (5, "3:0"), (8, &*requeued)] {
+        set(&rig, "101_1", line, word);
+    }
+    let done = rig.cli(&["attach", &array]);
+    assert_eq!(done.status.code(), Some(3), "{done:?}");
+    assert!(out(&done).contains("1 FAILED, 1 COMPLETED"), "{done:?}");
+    let all = copies(&rig, &["cleanup"]);
+    assert_eq!(used_by(&all, &array)["keep"], Value::Null, "{all:?}");
+
+    // Out of reach after that answer, it cannot rule out one more run: the result stays,
+    // and counts as read when it was, not now.
+    let mark = format!(".local/state/oms/remote/{array}.read");
+    let read = format!("{} 1", rig.read(&mark).rsplit_once(' ').unwrap().0);
+    rig.put(&mark, &read);
+    rig.put(down, "sacct: error: Connection refused\n");
+    let done = rig.cli(&["attach", &array]);
+    assert_eq!(done.status.code(), Some(3), "{done:?}");
+    assert!(err(&done).contains("may be of an earlier run"), "{done:?}");
+    assert_eq!(rig.read(&mark), read);
+    assert_eq!((asked("sbatch"), asked("scancel")), (1, 0));
+}
+
+#[test]
+fn a_late_answer_from_before_a_requeue_ends_no_job() {
+    let rig = rig();
+    cluster(&rig);
+    let submit = |file: &str| rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", file]);
+    let (first, other) = (id(&submit("a.sh")), id(&submit("b.sh")));
+    set(&rig, "101", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &first]).status.success());
+    // `squeue` answers at once there, and one time that answer is long on its way.
+    fs::create_dir(rig.home.join("far/real")).unwrap();
+    let real = rig.home.join("far/real/squeue");
+    fs::rename(rig.home.join("far/modules/squeue"), real).unwrap();
+    tool(
+        &rig,
+        "squeue",
+        "#!/bin/sh\nall=$(~/real/squeue \"$@\")\n[ ! -e ~/pause ] || { mv ~/pause ~/paused; n=200; until [ -e ~/go ]; do n=$((n-1)); [ $n -gt 0 ] || exit 1; sleep 0.05; done; }\nprintf '%s\\n' \"$all\"\n",
+    );
+    rig.put("far/pause", "");
+    let mut look = rig.command();
+    look.args(["bench", "speed", "--metric", "speed", "--from", &other]);
+    look.stderr(std::process::Stdio::piped());
+    let look = look.spawn().unwrap();
+    eventually("squeue has answered", || {
+        rig.home.join("far/paused").exists()
+    });
+    // Meanwhile the first job is requeued, and seen to run again.
+    let job = rig.read("far/slurm/101");
+    let submitted: i64 = job.lines().nth(7).unwrap().parse().unwrap();
+    set(&rig, "101", 1, "RUNNING");
+    set(&rig, "101", 8, &(submitted + 100).to_string());
+    // Reopening may happen in the same second as the outstanding request.
+    assert!(rig.cli(&["jobs", "--machine", "lab"]).status.success());
+    rig.put("far/go", "");
+    let response = look.wait_with_output().unwrap();
+    assert!(err(&response).contains("has not ended"), "{response:?}");
+    let twin = err(&submit("a.sh"));
+    let same = format!("the same job was submitted as {first}");
+    assert!(twin.contains(&same), "{twin}");
+    let calls = rig.read("far/slurm/calls");
+    assert_eq!(calls.matches("sbatch").count(), 2, "{calls}");
+}
+
+#[test]
 fn a_remote_job_an_older_version_kept_becomes_a_run_and_keeps_its_rules() {
     // These jobs belong to another project: nothing looks for them there.
     let rig = rig();

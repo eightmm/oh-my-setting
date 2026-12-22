@@ -10,6 +10,7 @@ use crate::types::{
     RunStatus, WorkspaceObservation, WorkspacePoint,
 };
 use crate::{history, process, scrub, workspace};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -23,6 +24,11 @@ const SUMMARY: usize = 2500;
 const REPORT: usize = 20_000;
 /// More of one line is cut. Nobody reads it, and a log is made of lines.
 const MAX_LINE: usize = 256 * 1024;
+/// Preserve the old whole-log digest through the former limit plus markers.
+const WHOLE: u64 = SAMPLE_HEAD + SAMPLE_TAIL + 1024;
+/// What is read of a larger one.
+const SAMPLE_HEAD: u64 = 3 * 1024 * 1024;
+const SAMPLE_TAIL: u64 = 1024 * 1024;
 
 impl Manager {
     pub fn start_job(self: &Arc<Self>, mut job: JobRequest) -> Result<RunRecord> {
@@ -176,7 +182,10 @@ impl Manager {
                 });
                 let _ = me.save_live(&id);
             }
-            let outcome = me.supervise(&id, job, shell, cwd.clone(), cancelled).await;
+            let mut log_error = None;
+            let outcome = me
+                .supervise(&id, job, shell, cwd.clone(), cancelled, &mut log_error)
+                .await;
             let mut run = me.update(&id, |_| {}).expect("live until it is settled");
             run.child = None;
             let (code, failure) = match outcome {
@@ -198,7 +207,7 @@ impl Manager {
             let (core, before) = (me.clone(), run.clone());
             let why = failure.as_ref().map(|f| f.message.clone());
             let work = move || {
-                core.conclude(&mut run);
+                core.conclude(&mut run, log_error);
                 run.failure_cause = crate::verify::judge(&core.store, &run, status, why);
                 run
             };
@@ -329,6 +338,7 @@ impl Manager {
         shell: String,
         cwd: std::path::PathBuf,
         cancelled: watch::Receiver<bool>,
+        log_error: &mut Option<io::Error>,
     ) -> std::result::Result<i32, (Option<i32>, Failure)> {
         let limit = job.timeout_secs.unwrap_or(HARD_LIMIT).clamp(1, HARD_LIMIT);
         let boxed = match job.sandbox {
@@ -386,7 +396,10 @@ impl Manager {
         let mut out = Output {
             manager: self,
             id,
-            log: self.store.open_log(id).map_err(|e| (None, e))?,
+            log: self
+                .store
+                .open_log(id, self.cfg.limits.job_head_mib)
+                .map_err(|e| (None, e))?,
             line: Vec::new(),
             cut: 0,
             redrawn: false,
@@ -420,6 +433,8 @@ impl Manager {
         if !out.line.is_empty() {
             out.emit();
         }
+        out.log.flush();
+        *log_error = out.log.write_error;
         let fail = |code, kind, text: String| Err((code, Failure::new(kind, text)));
         match exit.end {
             End::Cancelled | End::Stopped => {
@@ -445,18 +460,94 @@ impl Manager {
     }
 
     /// Closes the log of an ended job and says what is in it.
-    pub(super) fn conclude(&self, run: &mut RunRecord) {
-        let Ok(path) = self.store.seal(&run.id) else {
-            return;
+    pub(super) fn conclude(&self, run: &mut RunRecord, log_error: Option<io::Error>) {
+        let (summary, report) = match self.store.seal(&run.id) {
+            Ok(path) => {
+                run.log = Some(path.display().to_string());
+                digest_log(&path)
+            }
+            Err(e) => unread(&e),
         };
-        let bytes = std::fs::read(&path).unwrap_or_default();
-        let text = String::from_utf8_lossy(&bytes);
-        let output = digest::Output::new(&text);
-        run.summary = output.summary(SUMMARY);
-        run.log = Some(path.display().to_string());
-        let report = output.summary(REPORT);
-        let _ = self.store.put(&run.id, "result.md", &report);
+        let warn = |text: String, max: usize| match &log_error {
+            Some(error) => {
+                scrub::head(&format!("[incomplete command log: {error}]\n{text}"), max).to_owned()
+            }
+            None => text,
+        };
+        run.summary = warn(summary, SUMMARY);
+        let _ = self.store.put(&run.id, "result.md", &warn(report, REPORT));
     }
+}
+
+/// The summary and the report of a sealed log.
+fn digest_log(path: &Path) -> (String, String) {
+    let (bytes, gap) = match sample(path) {
+        Ok(sample) => sample,
+        Err(e) => return unread(&e),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let output = digest::Output::new(&text);
+    // Said up front: a summary may leave out the marker in the sample.
+    let note = gap.map_or_else(String::new, |(from, to, size)| {
+        format!(
+            "[sample of a {size} byte log: transcript.txt bytes {from}..{to} were not read; \
+             line numbers count the sample]\n"
+        )
+    });
+    let say = |max: usize| format!("{note}{}", output.summary(max - note.len()));
+    (say(SUMMARY), say(REPORT))
+}
+
+fn unread(error: &dyn std::fmt::Display) -> (String, String) {
+    let text = format!("[the log of this command could not be read: {error}]");
+    (text.clone(), text)
+}
+
+/// What a sample lacks: the bytes `from..to` of a file of this size.
+type Gap = (u64, u64, u64);
+
+/// The whole log, or whole lines of its start and end around a marker.
+fn sample(path: &Path) -> io::Result<(Vec<u8>, Option<Gap>)> {
+    let mut file = std::fs::File::open(path)?;
+    let size = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    if size <= WHOLE {
+        file.take(WHOLE).read_to_end(&mut bytes)?;
+        return Ok((bytes, None));
+    }
+    (&mut file).take(SAMPLE_HEAD).read_to_end(&mut bytes)?;
+    let end = bytes
+        .iter()
+        .rposition(|b| *b == b'\n')
+        .map_or(0, |at| at + 1);
+    bytes.truncate(end);
+    // One byte more, to see whether the window begins a line.
+    let window = size - SAMPLE_TAIL - 1;
+    file.seek(SeekFrom::Start(window))?;
+    let mut tail = Vec::new();
+    file.take(SAMPLE_TAIL + 1).read_to_end(&mut tail)?;
+    let inner = &tail[..tail.len().saturating_sub(1)];
+    let (start, partial) = match inner.iter().position(|b| *b == b'\n') {
+        Some(at) => (at + 1, false),
+        // The last line alone is longer: its end is better than nothing.
+        None => {
+            let inside = |b: &&u8| **b & 0xc0 == 0x80;
+            let skip = tail.iter().skip(1).take(3).take_while(inside).count();
+            ((1 + skip).min(tail.len()), true)
+        }
+    };
+    let (from, to) = (end as u64, window + start as u64);
+    let cut = if partial {
+        "; the line below lacks its start"
+    } else {
+        ""
+    };
+    let marker = format!(
+        "[… not the original: bytes {from}..{to} of the {size} byte log are not in this sample{cut} …]\n"
+    );
+    bytes.extend_from_slice(marker.as_bytes());
+    bytes.extend_from_slice(&tail[start..]);
+    Ok((bytes, Some((from, to, size))))
 }
 
 /// Turns the bytes of a command into log lines.
@@ -550,6 +641,100 @@ impl Output<'_> {
                 resume_at: None,
                 seq: run.seq,
             });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file of these bytes, gone when `read` returns.
+    fn with<T>(name: &str, bytes: &[u8], read: impl FnOnce(&Path) -> T) -> T {
+        let path = std::env::temp_dir().join(format!("oms-v2-job-{name}-{}", std::process::id()));
+        use std::io::Write;
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .write_all(bytes)
+            .unwrap();
+        let seen = read(&path);
+        std::fs::remove_file(path).unwrap();
+        seen
+    }
+
+    /// Numbered lines of 64 bytes.
+    fn rows(bytes: u64) -> Vec<u8> {
+        (0..bytes / 64)
+            .flat_map(|n| format!("{n:>63}\n").into_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn a_log_within_the_limit_is_read_byte_for_byte() {
+        let mut log = vec![b'x'; WHOLE as usize];
+        log[..4].copy_from_slice(b"a\n\xff\r");
+        let (bytes, gap) = with("whole", &log, |path| sample(path).unwrap());
+        assert!(bytes == log && gap.is_none());
+        let short = b"first\nerror: no newline";
+        let (summary, report) = with("short", short, digest_log);
+        assert_eq!(summary.as_bytes(), short);
+        assert_eq!(report, summary);
+    }
+
+    #[test]
+    fn a_larger_log_keeps_whole_lines_of_both_ends_and_says_what_is_missing() {
+        // Lines that do not fall on either cut, and a last one without an end.
+        let mut log = b"start\n".to_vec();
+        log.extend(rows(6 * 1024 * 1024));
+        log.extend_from_slice(b"error: the last line");
+        let (bytes, gap) = with("large", &log, |path| sample(path).unwrap());
+        let (from, to, size) = gap.unwrap();
+        assert_eq!(size, log.len() as u64);
+        assert!(from <= SAMPLE_HEAD && from > SAMPLE_HEAD - 64);
+        assert!(size - to <= SAMPLE_TAIL && size - to > SAMPLE_TAIL - 64);
+        let (head, tail) = (&log[..from as usize], &log[to as usize..]);
+        assert!(head.ends_with(b"\n") && log[to as usize - 1] == b'\n');
+        assert!(bytes.starts_with(head) && bytes.ends_with(tail));
+        let marker = std::str::from_utf8(&bytes[head.len()..bytes.len() - tail.len()]).unwrap();
+        assert_eq!(marker.lines().count(), 1);
+        assert!(marker.contains(&format!("bytes {from}..{to} of the {size} byte log")));
+        assert!(!marker.contains("lacks its start"));
+        let (summary, report) = with("large-said", &log, digest_log);
+        for (text, max) in [(summary, SUMMARY), (report, REPORT)] {
+            assert!(text.len() <= max, "{}", text.len());
+            assert!(text.starts_with("[sample of a "), "{text}");
+            assert!(text.contains(&format!("bytes {from}..{to} were not read")));
+            assert!(text.ends_with("error: the last line"), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_cut_on_a_line_boundary_loses_no_line() {
+        let log = rows(6 * 1024 * 1024);
+        let (_, gap) = with("aligned", &log, |path| sample(path).unwrap());
+        let size = log.len() as u64;
+        assert_eq!(gap, Some((SAMPLE_HEAD, size - SAMPLE_TAIL, size)));
+    }
+
+    #[test]
+    fn a_line_longer_than_the_sample_keeps_its_end_and_is_marked() {
+        let mut log = "é".repeat(3 * 1024 * 1024).into_bytes();
+        log.extend_from_slice(b"END\n");
+        let (bytes, gap) = with("line", &log, |path| sample(path).unwrap());
+        let (from, to, size) = gap.unwrap();
+        assert_eq!(from, 0);
+        assert!(size - to <= SAMPLE_TAIL);
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains("lacks its start …]\né"), "cut a character");
+        assert!(text.ends_with("éEND\n"));
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_read_is_said_so() {
+        for path in [std::env::temp_dir(), "/nonexistent/oms-log".into()] {
+            let (summary, report) = digest_log(&path);
+            assert!(summary.contains("could not be read"), "{summary}");
+            assert_eq!(summary, report);
         }
     }
 }

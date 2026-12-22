@@ -421,7 +421,23 @@ pub async fn jobs(store: &Store, cfg: &Config, ask: &Ask<'_>) -> Result<Overview
         let cluster = looked.iter().find(|(c, _)| c.name == row.machine);
         let at = cluster.and_then(|(c, _)| c.observed_at);
         let ended = |r: &&remote::Record| {
-            row.oms.as_ref() == Some(&r.id) && !r.live() && at.is_some_and(|at| at > r.seen_at)
+            if row.oms.as_ref() != Some(&r.id) || r.live() {
+                return false;
+            }
+            // The local timestamps have only second precision. Break a tie
+            // only with a newer Slurm submission of the same task.
+            at.is_some_and(|at| {
+                at > r.seen_at
+                    || (at == r.seen_at
+                        && r.slurm
+                            .iter()
+                            .flat_map(|s| &s.rows)
+                            .filter(|j| j.task == row.task)
+                            .filter_map(|j| j.submitted_at)
+                            .max()
+                            .zip(row.submitted_at)
+                            .is_some_and(|(old, new)| new > old))
+            })
         };
         if let Some(record) = ours.values().find(ended) {
             let _ = remote::reopen(store, &record.id, &row.state);

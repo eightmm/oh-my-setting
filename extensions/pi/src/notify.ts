@@ -65,12 +65,19 @@ export interface NotifyHost {
 	pi(text: string, level: "info" | "warning"): void;
 	/** Whether the Hub shows this run now. */
 	watching(id: string): boolean;
+	/** Whether the session ends: nobody can answer a question of it any more. */
+	departing(): boolean;
 	/** True only when it is known that the user looks at Pi. */
 	focused(): Promise<boolean>;
 	/** The terminal Pi draws on; absent outside its interactive mode. */
 	write: ((text: string) => void) | undefined;
 	/** Starts a program and forgets it. */
 	run(program: string, args: string[]): void;
+}
+
+/** A notice on its way out; only a question has `open`, true while it waits. */
+interface Due extends Event {
+	open?: boolean;
 }
 
 /** Work this short is waited for in Pi; its end needs no notice away from it. */
@@ -84,7 +91,7 @@ const KEEP = 500;
 export class Notifier {
 	private readonly host: NotifyHost;
 	private readonly told: Set<string>;
-	private queued: Event[] = [];
+	private queued: Due[] = [];
 	private timer: NodeJS.Timeout | undefined;
 	/** One notice at a time: tmux lets each through on its own. */
 	private sending: Promise<void> = Promise.resolve();
@@ -108,6 +115,20 @@ export class Notifier {
 		this.queued.push(event);
 		this.timer ??= setTimeout(() => void this.flush(), TOGETHER_MS);
 		this.timer.unref();
+	}
+
+	/** Call the returned function when the approval dialog closes. */
+	asks(event: Event): () => void {
+		const question: Due = { ...event, open: true };
+		this.notify(question);
+		return () => {
+			question.open = false;
+			this.queued = this.queued.filter((e) => e !== question);
+			if (this.queued.length) return;
+			// The next question gets the whole time, not what this one left of it.
+			clearTimeout(this.timer);
+			this.timer = undefined;
+		};
 	}
 
 	/** What a run's end means for the user, if anything. */
@@ -151,22 +172,31 @@ export class Notifier {
 		this.queued = [];
 	}
 
-	private async send(all: Event[]): Promise<void> {
-		if (!all.length) return;
+	private async send(batch: Due[]): Promise<void> {
+		// An approval or the session can end during any await, including tmux setup.
+		const current = (e: Due) => e.open === undefined || (e.open && !this.host.departing());
+		const notice = () => {
+			const all = this.closed ? [] : batch.filter(current);
+			if (all.length < 2) return all[0];
+			return { title: `OMS: ${all.length} updates`, text: all.map((e) => e.title.replace(/^OMS: /, "")).join("; ") };
+		};
+		if (this.closed || !batch.some(current)) return;
 		const settings = await this.host.settings();
-		if (!settings.desktop || (await this.host.focused())) return;
-		const [one] = all;
-		const title = all.length === 1 && one ? one.title : `OMS: ${all.length} updates`;
-		const text = all.length === 1 && one ? one.text : all.map((e) => e.title.replace(/^OMS: /, "")).join("; ");
+		if (!settings.desktop || this.closed || !batch.some(current) || (await this.host.focused())) return;
+		const said = notice();
+		if (!said) return;
 		const via = settings.via === "auto" ? (local() && which("notify-send") ? "notify-send" : "terminal") : settings.via;
 		// The body of a notice may be markup to the notice daemon.
 		const markup = (text: string) => text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-		if (via === "notify-send") return this.host.run("notify-send", ["--app-name=OMS", "--", plain(title, 80), markup(plain(text, 300))]);
+		if (via === "notify-send") return this.host.run("notify-send", ["--app-name=OMS", "--", plain(said.title, 80), markup(plain(said.text, 300))]);
 		const write = this.host.write;
 		if (!write) return;
 		const where = inTmux();
-		if (where !== "ours") return write(osc(title, text, where !== undefined));
-		await passing(process.env.TMUX_PANE ?? "", () => write(osc(title, text, true)));
+		if (where !== "ours") return write(osc(said.title, said.text, where !== undefined));
+		await passing(process.env.TMUX_PANE ?? "", () => {
+			const now = notice();
+			if (now) write(osc(now.title, now.text, true));
+		});
 	}
 }
 

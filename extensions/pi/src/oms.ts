@@ -13,6 +13,7 @@ import { goals } from "./goal.ts";
 import { command, jobs, type Told, within } from "./jobs.ts";
 import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, ROUTE_PREFERENCES, type RouteRequirements, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
 import { Hud, type HudHeight, type HudMode } from "./hud.ts";
+import { installFooter } from "./footer.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
@@ -68,14 +69,14 @@ const KEPT = Symbol.for("oms-v2.kept");
 const CHOSEN = Symbol.for("oms-v2.chosen");
 const shelf = globalThis as {
 	[KEPT]?: Kept;
-	[CHOSEN]?: { advisor: Mode; deferred?: Deferred[]; limited?: boolean; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
+	[CHOSEN]?: { advisor: Mode; deferred?: Deferred[]; limited?: boolean; footer?: boolean; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
 };
 
 const ADVISOR: Record<Mode, string> = {
 	off: "no reviews.",
 	manual: "says when a change is worth a review; /oms advisor now asks for one.",
 	smart: "another model reviews larger code changes, on its subscription.",
-	always: "another model reviews every turn that changes files, on its subscription.",
+	always: "another model reviews each change on its subscription unless you decline. Use /oms advisor off to disable automatic reviews.",
 };
 
 /** A call that can follow a result: the tool and its arguments. */
@@ -88,7 +89,7 @@ interface Next {
 /** The text is what the model reads; `details` stay with Pi's session and its clients. */
 const text = (body: string, run?: Run, next: Next[] = []): AgentToolResult<{ id?: string; state?: string; next_actions?: Next[]; run?: Run }> => ({
 	content: [{ type: "text", text: body }],
-	details: run ? { id: run.id, state: run.status, next_actions: next, run } : {},
+	details: run ? { id: run.id, state: run.status, next_actions: next, run } : next.length ? { next_actions: next } : {},
 });
 
 export default function oms(pi: ExtensionAPI): void {
@@ -174,6 +175,7 @@ export default function oms(pi: ExtensionAPI): void {
 			settings: () => core.notify(),
 			pi: (text, level) => context?.ui.notify(text, level),
 			watching: (id) => hub?.watching(id) ?? false,
+			departing: () => departing,
 			focused,
 			get write() {
 				return context?.mode === "tui" && process.stdout.isTTY ? (text: string) => void process.stdout.write(text) : undefined;
@@ -191,7 +193,7 @@ export default function oms(pi: ExtensionAPI): void {
 		minutes: () => core.approval(),
 		withdraw: (session, account) => void core.call("agent.withdraw", { session, account }).catch(() => {}),
 		asking: () =>
-			notifier.notify({
+			notifier.asks({
 				key: `paid:${process.pid}:${++asked}`,
 				title: "OMS: a paid run waits for your answer",
 				text: "Answer in Pi; this notice answers nothing.",
@@ -526,6 +528,7 @@ export default function oms(pi: ExtensionAPI): void {
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			transcript: Type.Optional(Type.Boolean()),
+			query: Type.Optional(Type.String({ description: "result: literal transcript search in this project; offset in bytes" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
 			check_workspace: Type.Optional(Type.Boolean({ description: "result: compare Git with what a job recorded" })),
@@ -536,6 +539,17 @@ export default function oms(pi: ExtensionAPI): void {
 			const { action, task, id, provider, model, effort, profile, requirements, base: since } = params;
 			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
+			if (params.query !== undefined) {
+				if (action !== "result" || !id || params.verdict || params.check_workspace || params.transcript) throw new Error("query needs result and id, without a verdict, workspace check or transcript flag");
+				const { query, offset } = params;
+				const page = await core.call("agent.search", { id, cwd: ctx.cwd, query, ...(offset === undefined ? {} : { offset }) });
+				const lines = [`${id} · transcript byte offsets`];
+				for (const gap of page.gaps) lines.push(`Not retained: bytes ${gap.from}–${gap.to - 1}`);
+				const excerpts = page.matches.map(m => `${m.offset}: ${m.text}`).join("\n");
+				lines.push(excerpts ? format.quote(excerpts, "transcript") : "No match in the scanned bytes.");
+				if (page.next !== null) lines.push(`[continue searching with offset ${page.next}]`);
+				return reply(lines.join("\n"), undefined, page.next === null ? [] : [{ tool: "oms_agents", args: { action, id, query, offset: page.next }, why: "continue searching" }]);
+			}
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
 				if (action === "cancel") return cancel(id);
@@ -787,6 +801,7 @@ export default function oms(pi: ExtensionAPI): void {
 		leaving: () => passing.waiting,
 		changed: () => hud.paint(),
 		tell: (event) => notifier.notify(event),
+		asks: (event) => notifier.asks(event),
 	}, chosen.limited);
 
 	/** Uses an account for its provider until Pi quits; the provider's name goes back. */
@@ -872,9 +887,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off [account]], hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off [account]], footer oms|pi, hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
 		getArgumentCompletions: (prefix) =>
-			["agents", "projects", "quota", "models", "models all", "doctor", "cancel", "use", "paid", "paid off", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "projects", "quota", "models", "models all", "doctor", "cancel", "use", "paid", "paid off", "footer oms", "footer pi", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -886,6 +901,11 @@ export default function oms(pi: ExtensionAPI): void {
 					await use(ctx, value);
 				} else if (verb === "paid") {
 					paidCommand(ctx, value, args.trim().split(/\s+/)[2]);
+				} else if (verb === "footer" && (value === "oms" || value === "pi")) {
+					if (ctx.mode !== "tui") throw new Error("Footer selection needs an interactive terminal");
+					if (value === "oms") installFooter(ctx, pi);
+					else if (chosen.footer) ctx.ui.setFooter(undefined);
+					chosen.footer = value === "oms";
 				} else if (verb === "hud" && HUDS.includes(value as HudMode)) {
 					const note = await hud.set(ctx, (chosen.hud = value as HudMode));
 					if (note) ctx.ui.notify(note, "info");
@@ -906,7 +926,7 @@ export default function oms(pi: ExtensionAPI): void {
 					if (TABS.includes(tab as Tab) && tab !== "memory" && tab !== "schedules") {
 						await open(ctx, tab as Tab, tab === "models" && value === "all");
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off], hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off], footer oms|pi, hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -950,6 +970,7 @@ export default function oms(pi: ExtensionAPI): void {
 			hud.height = chosen.height ?? height;
 			hud.mouse = mouse;
 			hud.start(ctx);
+			if (chosen.footer && ctx.mode === "tui") installFooter(ctx, pi);
 			hud.pointer();
 		});
 		const handed = await passing.arrive(ctx, (from) => goal.arrive(ctx, from));

@@ -8,7 +8,7 @@ import { Catalog } from "./catalog.ts";
 import { type Core, findCore, panelSnapshot } from "./core.ts";
 import * as format from "./format.ts";
 import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession, type UsageGroup } from "./protocol.ts";
-import { Diff, detail } from "./review.ts";
+import { Diff, detail, facts, heading, said } from "./review.ts";
 import { fireLine, line } from "./schedule.ts";
 import { ICONS } from "./view.ts";
 
@@ -242,19 +242,14 @@ export class Hub implements Component {
 				this.host.core.call("agent.events", { id: run.id }).then(({ events }) => events, () => []),
 			]);
 			if (this.closed || this.reader !== reader) return;
-			const head = [format.facts(full), format.timeline(events)].filter(Boolean).join("\n");
+			const head = [facts(full), format.timeline(events)].filter(Boolean).join("\n");
 			const comparison = format.workspaceComparison(workspace_comparison);
 			// The candidates hold what the route says of the chosen one and the skipped.
 			const chosen = new Set(full.candidates?.find((c) => c.outcome === "chosen")?.reasons);
 			const notes = full.candidates?.length ? full.route.filter((r) => !chosen.has(r) && !r.startsWith("skipped ")) : full.route;
 			const route = [...format.why(full.candidates ?? []), format.clean(notes.join("; "))].filter(Boolean).join("\n");
-			const body = format.clean(text || full.summary);
-			const live = isLive(full);
-			const truncated = full.status === "cancelled" || full.status === "timed_out" || full.status === "interrupted"
-				|| (full.status === "failed" && !!full.error && full.exit_code === null);
-			const output = body.trim()
-				? (live ? "Output so far:\n" : truncated ? "Partial output:\n" : "") + body
-				: live ? "No output yet." : "No output captured.";
+			const body = format.clean(text || said(full));
+			const output = body.trim() ? heading(full) + body : isLive(full) ? "No output yet." : "No output captured.";
 			reader.text = [head, comparison, route].filter(Boolean).join("\n") + "\n\n" + output;
 		}
 		await this.load();
@@ -480,10 +475,9 @@ export class Hub implements Component {
 	render(width: number): string[] {
 		const { theme } = this.host;
 		const rule = theme.fg("borderMuted", "─".repeat(width));
-		const tabs = TABS.flatMap((t) => {
-			const name = t === "providers" ? "subscriptions" : t;
-			return t === this.tab ? [theme.bold(theme.fg("accent", name))] : width < 68 ? [] : [theme.fg("dim", name)];
-		});
+		const label = (tab: Tab) => tab === "providers" ? "subscriptions" : tab;
+		const active = theme.bold(theme.fg("accent", `› ${label(this.tab)}`));
+		const tabs = TABS.map((tab) => tab === this.tab ? active : theme.fg("dim", label(tab))).join("  ");
 		const run = this.current;
 		// A patch whose verify command failed is not offered; `a` still applies it. What a
 		// verify of a run wrote is never applied.
@@ -510,11 +504,12 @@ export class Hub implements Component {
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
 		// After the body, which knows where a diff is scrolled to.
 		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
-		const title = this.reader ? theme.fg("accent", place + this.reader.title) : [
-			this.tab === "agents" && this.host.session ? (this.sessionOnly ? "Started here (s)" : "All sessions (s)") : "",
-			this.tab === "agents" && this.only ? theme.fg("accent", `in ${format.clean(this.only.name)}`) : "",
-			...tabs,
-		].filter(Boolean).join("  ");
+		const scope = this.tab === "agents" ? [
+			this.host.session ? (this.sessionOnly ? "Started here (s)" : "All sessions (s)") : "",
+			this.only ? `in ${format.flat(this.only.name)}` : "",
+		].filter(Boolean).join("  ") : "";
+		const nav = visibleWidth(tabs) + visibleWidth(scope) + 8 <= width ? tabs : active;
+		const title = this.reader ? theme.fg("accent", place + this.reader.title) : nav + (scope ? `  ${theme.fg("muted", scope)}` : "");
 		const foot = this.problem
 			? [theme.fg("error", format.clean(this.problem))]
 			: this.deleting
@@ -526,7 +521,7 @@ export class Hub implements Component {
 				: this.said
 					? [theme.fg("success", format.clean(this.said))]
 					: [theme.fg("dim", keys)];
-		return [rule, ` OMS  ${title}`, "", ...body, "", ...foot.map((line) => ` ${line}`), rule].map((l) =>
+		return [rule, ` ${theme.bold("OMS")}  ${title}`, "", ...body, "", ...foot.map((line) => ` ${line}`), rule].map((l) =>
 			truncateToWidth(l, width),
 		);
 	}
@@ -558,8 +553,10 @@ export class Hub implements Component {
 		const patch = this.patch?.run === current.id ? this.patch.found : undefined;
 		const marked = this.runs.find((r) => r.id === this.marked);
 		const known = current.route.filter((r) => r.startsWith("overlap: "));
-		const activity = this.cancelling.has(current.id) ? "Cancel requested; waiting for the run to stop." : format.activity(current) ?? current.status;
-		const note = isLive(current) ? [activity, ...known].join("\n") : detail(current, patch, marked);
+		// The lines of an isolated child begin with its status.
+		const child = current.backend ? facts(current) : "";
+		const activity = this.cancelling.has(current.id) ? "Cancel requested; waiting for the run to stop." : format.activity(current) ?? (child ? "" : current.status);
+		const note = isLive(current) ? [activity, ...known, child].filter(Boolean).join("\n") : detail(current, patch, marked);
 		const below = format.clean(note).split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}

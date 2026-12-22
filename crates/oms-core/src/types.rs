@@ -221,10 +221,19 @@ pub enum Preference {
     LatencyFirst,
 }
 
+/// An explicitly required executor, distinct from the provider login.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Backend {
+    PiSubagents,
+}
+
 /// Optional constraints travel with the request, including retries and group parts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Requirements {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<Backend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preference: Option<Preference>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -440,13 +449,69 @@ pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cached_tokens: u64,
+    /// Whether `cached_tokens` is a complete observed read count (including
+    /// explicit `0`). Absent in older records, where positive counts within
+    /// `input_tokens` remain implicitly known and `0` stays unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens_known: Option<bool>,
+    /// Input tokens written to prompt cache, when the provider reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
     /// Plan credits, for providers that report those instead of tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credits: Option<f64>,
 }
 
 impl Usage {
+    /// Observed cache-read tokens when every contributing report had a valid
+    /// reading. Positive counts in older records without `cached_tokens_known`
+    /// stay known when within `input_tokens`; `0` without `Some(true)` stays
+    /// unknown.
+    pub fn cached_read_tokens(&self) -> Option<u64> {
+        if self.cached_tokens > self.input_tokens {
+            return None;
+        }
+        match self.cached_tokens_known {
+            Some(true) => Some(self.cached_tokens),
+            Some(false) => None,
+            None => (self.cached_tokens > 0).then_some(self.cached_tokens),
+        }
+    }
+
+    /// None means no event yet. An empty first event is still a missing report.
+    pub(crate) fn record(total: &mut Option<Self>, mut event: Self) {
+        if let Some(previous) = total {
+            previous.add(&event);
+        } else {
+            event.normalize();
+            *total = Some(event);
+        }
+    }
+
+    fn valid_write(&self) -> Option<u64> {
+        self.cache_write_tokens
+            .filter(|&w| w <= self.input_tokens.saturating_sub(self.cached_tokens))
+    }
+
+    fn normalize(&mut self) {
+        if self.cached_tokens > self.input_tokens {
+            self.cached_tokens = 0;
+            self.cached_tokens_known = None;
+        } else if self.cached_tokens == 0 && self.cached_tokens_known == Some(false) {
+            self.cached_tokens_known = None;
+        }
+        self.cache_write_tokens = self.valid_write();
+        if let Some(credits) = self.credits {
+            self.credits = Self::add_credits(None, credits);
+        }
+    }
+
     pub fn add(&mut self, more: &Usage) {
+        let self_read_known = self.cached_read_tokens().is_some();
+        let more_read_known = more.cached_read_tokens().is_some();
+        let self_write = self.valid_write();
+        let more_write = more.valid_write();
+
         // Reject impossible reads before combining reports: another call's
         // input must not make a bad cache count look plausible.
         if self.cached_tokens > self.input_tokens {
@@ -457,6 +522,15 @@ impl Usage {
         }
         self.input_tokens = self.input_tokens.saturating_add(more.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(more.output_tokens);
+        self.cached_tokens_known = match (self_read_known, more_read_known) {
+            (true, true) => Some(true),
+            _ if self.cached_tokens > 0 => Some(false),
+            _ => None,
+        };
+        self.cache_write_tokens = match (self_write, more_write) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            _ => None,
+        };
         if let Some(credits) = more.credits {
             self.credits = Self::add_credits(self.credits, credits);
         }
@@ -513,6 +587,8 @@ pub struct Verified {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRecord {
     pub id: String,
+    #[serde(default)]
+    pub backend: Option<Backend>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_kind: Option<String>,
     /// Follow-ups and checks may carry the original task and result.
@@ -660,6 +736,7 @@ impl RunRecord {
             candidates: vec![],
             attempts: vec![],
             provider_session: None,
+            backend: None,
             verdict: None,
             name: None,
             exit_code: None,
@@ -793,16 +870,20 @@ mod tests {
             output_tokens: u64::MAX,
             cached_tokens: 4,
             credits: Some(f64::MAX),
+            ..Default::default()
         };
         usage.add(&super::Usage {
             input_tokens: 2,
             output_tokens: 3,
             cached_tokens: 5,
             credits: Some(f64::MAX),
+            ..Default::default()
         });
         assert_eq!(usage.input_tokens, u64::MAX);
         assert_eq!(usage.output_tokens, u64::MAX);
         assert_eq!(usage.cached_tokens, 4);
+        assert_eq!(usage.cached_tokens_known, Some(false));
+        assert_eq!(usage.cached_read_tokens(), None);
         assert_eq!(usage.credits, Some(f64::MAX));
         usage.credits = Some(2.0);
         usage.add(&super::Usage {
@@ -812,7 +893,123 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(usage.cached_tokens, 5);
+        assert_eq!(usage.cached_tokens_known, Some(false));
+        assert_eq!(usage.cached_read_tokens(), None);
         assert_eq!(usage.credits, Some(2.0));
+    }
+
+    #[test]
+    fn usage_cache_telemetry_distinguishes_missing_explicit_zero_and_partial() {
+        // Historical JSON without optional cache indicators keeps positive reads known and 0 unknown.
+        let legacy_pos: super::Usage =
+            serde_json::from_str(r#"{"input_tokens":10,"output_tokens":5,"cached_tokens":4}"#)
+                .unwrap();
+        assert_eq!(legacy_pos.cached_tokens_known, None);
+        assert_eq!(legacy_pos.cache_write_tokens, None);
+        assert_eq!(legacy_pos.cached_read_tokens(), Some(4));
+
+        let legacy_zero: super::Usage =
+            serde_json::from_str(r#"{"input_tokens":10,"output_tokens":5,"cached_tokens":0}"#)
+                .unwrap();
+        assert_eq!(legacy_zero.cached_tokens_known, None);
+        assert_eq!(legacy_zero.cached_read_tokens(), None);
+        assert_eq!(
+            serde_json::to_value(&legacy_zero).unwrap(),
+            serde_json::json!({"input_tokens": 10, "output_tokens": 5, "cached_tokens": 0})
+        );
+
+        // Explicit zero roundtrips and stays distinct from missing.
+        let explicit_zero = super::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            cached_tokens: 0,
+            cached_tokens_known: Some(true),
+            cache_write_tokens: Some(0),
+            credits: None,
+        };
+        let encoded = serde_json::to_value(&explicit_zero).unwrap();
+        assert_eq!(
+            encoded,
+            serde_json::json!({
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cached_tokens": 0,
+                "cached_tokens_known": true,
+                "cache_write_tokens": 0,
+            })
+        );
+        let decoded: super::Usage = serde_json::from_value(encoded).unwrap();
+        assert_eq!(decoded, explicit_zero);
+        assert_eq!(decoded.cached_read_tokens(), Some(0));
+
+        let mut first = None;
+        super::Usage::record(&mut first, explicit_zero.clone());
+        let mut from_default = first.unwrap();
+        assert_eq!(from_default, explicit_zero);
+
+        // Combining two known events sums both read and write counts.
+        let known_pos = super::Usage {
+            input_tokens: 20,
+            output_tokens: 3,
+            cached_tokens: 6,
+            cached_tokens_known: Some(true),
+            cache_write_tokens: Some(4),
+            credits: None,
+        };
+        from_default.add(&known_pos);
+        assert_eq!(from_default.input_tokens, 30);
+        assert_eq!(from_default.cached_tokens, 6);
+        assert_eq!(from_default.cached_tokens_known, Some(true));
+        assert_eq!(from_default.cached_read_tokens(), Some(6));
+        assert_eq!(from_default.cache_write_tokens, Some(4));
+
+        // Combining known with missing must not produce a false known total.
+        let missing = super::Usage {
+            input_tokens: 8,
+            output_tokens: 2,
+            ..Default::default()
+        };
+        let mut zero_then_missing = explicit_zero.clone();
+        zero_then_missing.add(&missing);
+        assert_eq!(zero_then_missing.cached_tokens, 0);
+        assert_eq!(zero_then_missing.cached_tokens_known, None);
+        assert_eq!(zero_then_missing.cached_read_tokens(), None);
+        assert_eq!(zero_then_missing.cache_write_tokens, None);
+
+        let mut missing_then_zero = missing.clone();
+        missing_then_zero.add(&explicit_zero);
+        assert_eq!(missing_then_zero.cached_tokens, 0);
+        assert_eq!(missing_then_zero.cached_tokens_known, None);
+        assert_eq!(missing_then_zero.cached_read_tokens(), None);
+        assert_eq!(missing_then_zero.cache_write_tokens, None);
+
+        let mut pos_then_missing = known_pos.clone();
+        pos_then_missing.add(&missing);
+        assert_eq!(pos_then_missing.cached_tokens, 6);
+        assert_eq!(pos_then_missing.cached_tokens_known, Some(false));
+        assert_eq!(pos_then_missing.cached_read_tokens(), None);
+        assert_eq!(pos_then_missing.cache_write_tokens, None);
+
+        for reports in [
+            [super::Usage::default(), known_pos.clone()],
+            [known_pos.clone(), super::Usage::default()],
+        ] {
+            let mut total = None;
+            for event in reports {
+                super::Usage::record(&mut total, event);
+            }
+            let total = total.unwrap();
+            assert_eq!(
+                (total.cached_read_tokens(), total.cache_write_tokens),
+                (None, None)
+            );
+        }
+        let mut missing_then_pos = missing;
+        missing_then_pos.add(&known_pos);
+        assert_eq!(missing_then_pos.cached_tokens, 6);
+        assert_eq!(missing_then_pos.cached_tokens_known, Some(false));
+        assert_eq!(missing_then_pos.cached_read_tokens(), None);
+        assert_eq!(missing_then_pos.cache_write_tokens, None);
     }
 
     #[test]

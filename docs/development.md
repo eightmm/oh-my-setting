@@ -29,6 +29,13 @@ files it leaves the directory at the printed path for inspection. Save edits
 before disposing of it. No earlier worktree, shared cache, or system temp
 directory is swept. `git worktree list` includes retained worktrees.
 
+**Build identity:** keep a separate Cargo target directory per checkout for
+verification and installation. A reused build script reads the active checkout
+when it runs, but Cargo can also reuse the *entire* previous binary without
+running that script, for example after a docs-only commit in another worktree.
+For a clean release, leave `OMS_REVISION` unset and compare `oms --version`
+from the actual build output with `git rev-parse --short=12 HEAD` before use.
+
 **One Node:** `.node-version` names the only version that is tested, the newest
 LTS. The gate and CI refuse any other. It matters only for the extension; the
 core does not use Node.

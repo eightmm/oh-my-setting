@@ -2,7 +2,8 @@
 
 `scripts/soak.py` drives the real `oms serve` over its RPC for a day, with fake
 providers. Nothing else starts it: not the gate, CI or a hook. It needs Linux,
-Python 3.11 and Git, and no package.
+Python 3.11 and Git, and no package. The gate checks only its verdict, for one cycle
+with a stand-in core (`tests/soak.py`).
 
 ```bash
 cargo build --release --locked
@@ -34,7 +35,10 @@ is not cut off.
 - a second core killed while its worker runs: its provider place and its request come
   free, the next core settles the run as interrupted and no orphan is left
 - the exact number of model calls, one end notice per run, and no process or worktree
-  left over
+  left over; calls and notices once more after the wait for the next cycle, so that none
+  comes from an idle or restarted core
+- no panic of any core, those that are killed or stop included: it may end only a task,
+  and the core goes on
 
 In the first cycle and every 50th after it, the main core is replaced, by a normal
 stop and by `SIGKILL` in turn, while a goal is active and a reminder is unacknowledged.

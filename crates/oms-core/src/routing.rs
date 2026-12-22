@@ -87,6 +87,8 @@ impl Want<'_> {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Choice {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<crate::types::Backend>,
     pub provider: String,
     pub model: ModelInfo,
     #[serde(skip)]
@@ -108,6 +110,21 @@ impl Choice {
         }
     }
 
+    pub(crate) fn local_config(&self, version: Option<&str>) -> Option<String> {
+        let base = self.model.local_config(version)?;
+        Some(match self.backend {
+            None => base,
+            Some(crate::types::Backend::PiSubagents) => crate::cache::name(
+                "pi-subagents",
+                &[
+                    &base,
+                    crate::provider::pi::child::VERSION,
+                    &self.model.local_chat_max.unwrap_or_default().to_string(),
+                ],
+            ),
+        })
+    }
+
     pub(crate) fn identity(&self, s: &Status) -> String {
         let m = &self.model;
         crate::cache::name(
@@ -118,7 +135,7 @@ impl Choice {
                 s.account.as_deref().unwrap_or_default(),
                 &m.id,
                 &format!("{:?}", m.billing.unwrap_or(s.billing)),
-                m.local_config(s.version.as_deref())
+                self.local_config(s.version.as_deref())
                     .as_deref()
                     .unwrap_or_default(),
                 self.effort.as_deref().unwrap_or_default(),
@@ -130,7 +147,7 @@ impl Choice {
     pub(crate) fn route_key(&self, statuses: &[Status]) -> crate::usage::RouteKey {
         let local = self.model.endpoint.as_ref().and_then(|_| {
             let status = statuses.iter().find(|s| s.id == self.provider)?;
-            self.model.local_config(status.version.as_deref())
+            self.local_config(status.version.as_deref())
         });
         (
             self.provider.clone(),
@@ -164,10 +181,12 @@ impl Choice {
             || self.model.execution_location != fresh.model.execution_location
         {
             "endpoint or location"
+        } else if self.backend != fresh.backend {
+            "execution backend"
         } else if self.model.quota_group != fresh.model.quota_group
             || self.effort != fresh.effort
-            || self.model.local_config(before.version.as_deref())
-                != fresh.model.local_config(after.version.as_deref())
+            || self.local_config(before.version.as_deref())
+                != fresh.local_config(after.version.as_deref())
         {
             "version, limits or effort"
         } else {
@@ -834,13 +853,14 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
 
 /// A sizing estimate, not a tokenizer. Reserve half the window for instructions,
 /// file reads and the answer; a named local model needs the same headroom.
-fn context_budget(want: &Want<'_>, window: u64) -> std::result::Result<(), String> {
+fn context_budget(want: &Want<'_>, window: u64) -> std::result::Result<u64, String> {
     let tokens = want
         .task_bytes
         .saturating_add(want.diff_bytes.unwrap_or(0))
         .div_ceil(4);
     let tokens = (tokens as u64).max(want.requirements.input_tokens.unwrap_or_default());
-    if tokens.saturating_add(want.requirements.output_tokens.unwrap_or_default()) > window {
+    let output = want.requirements.output_tokens.unwrap_or_default();
+    if tokens > window || output > window - tokens {
         return Err(format!(
             "input and output exceed the {window} token context; split the task"
         ));
@@ -850,7 +870,7 @@ fn context_budget(want: &Want<'_>, window: u64) -> std::result::Result<(), Strin
             "the request, about {tokens} tokens, takes more than half of its {window} token context"
         ));
     }
-    Ok(())
+    Ok(tokens)
 }
 
 /// Eligible local alternatives, including other servers if the first is busy.
@@ -1044,7 +1064,7 @@ pub(crate) fn candidate(
         }
         _ => {}
     }
-    fits_task(want, &model, cost)?;
+    let budget = fits_task(want, &model, cost)?;
     if status
         .models
         .iter()
@@ -1062,14 +1082,28 @@ pub(crate) fn candidate(
     };
     let mut reasons = vec![by.into()];
     reasons.extend(why);
+    if let Some((input, window)) = budget {
+        let output = want.requirements.output_tokens.unwrap_or_default();
+        let left = window - input - output;
+        let more = (window / 2 - input).min(left);
+        reasons.push(format!(
+            "estimated input {input}, reserved output {output}: {left} of {window} tokens left before overhead; at most {more} more input"
+        ));
+    }
     if project.denies(&status.provider, &model.id) {
         return denied(&format!(" for {}", model.id));
     }
-    let effort = pick_effort(want, &model, &mut reasons)?;
+    let effort = if req.backend.is_some() {
+        reasons.push("pi-subagents · isolated delegate · fresh context, no tools".into());
+        Some("off".into())
+    } else {
+        pick_effort(want, &model, &mut reasons)?
+    };
     billing::admit(cfg, status, &model, fallback, want.agreed())?;
     reasons.extend(billing::cost(status, &model).map(Into::into));
     reasons.extend(billing::caveat(cfg, status, &model).map(Into::into));
     let choice = Choice {
+        backend: req.backend,
         provider: id.into(),
         evidence_rank: None,
         trial: false,
@@ -1089,7 +1123,8 @@ pub(crate) fn candidate(
     Ok(choice)
 }
 
-fn fits_task(want: &Want<'_>, model: &ModelInfo, cost: Billing) -> Result<()> {
+/// Return the admission estimate for explicitly sized requests with a known diff.
+fn fits_task(want: &Want<'_>, model: &ModelInfo, cost: Billing) -> Result<Option<(u64, u64)>> {
     let req = &want.requirements;
     if req.tools && !recent_observation(model.observed.tools, crate::now()) {
         return Err(Failure::new(
@@ -1102,11 +1137,12 @@ fn fits_task(want: &Want<'_>, model: &ModelInfo, cost: Billing) -> Result<()> {
         .context_window
         .filter(|_| sized || cost == Billing::Local)
     {
-        context_budget(want, window).map_err(Failure::invalid)?;
+        let input = context_budget(want, window).map_err(Failure::invalid)?;
+        return Ok((sized && want.diff_bytes.is_some()).then_some((input, window)));
     } else if sized {
         return Err(Failure::invalid("context window unknown"));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn pick_model(
@@ -1159,12 +1195,12 @@ fn pick_model(
     };
     // A verify passes over the model that made the result under check.
     let author = want.author.filter(|a| a.login == status.id);
-    let usable = |m: &&ModelInfo| {
-        own(m)
-            && !excluded.iter().any(|x| m.id.contains(x.as_str()))
-            && !want.made_by(&status.id, &m.id)
+    let omitted = |m: &ModelInfo| excluded.iter().any(|x| m.id.contains(x.as_str()));
+    let fits = |m: &ModelInfo| {
+        !want.made_by(&status.id, &m.id)
             && fits_task(want, m, m.billing.unwrap_or(status.billing)).is_ok()
     };
+    let usable = |m: &&ModelInfo| own(m) && !omitted(m) && fits(m);
     for fragment in settings.fragments(want.profile) {
         let hit = status
             .models
@@ -1182,7 +1218,9 @@ fn pick_model(
             }
             let mut why =
                 vec![format!("{:?} profile matches `{fragment}`", want.profile).to_lowercase()];
-            let out = status.models.iter().filter(|m| !usable(m) && own(m));
+            let out = status.models.iter().filter(|m| {
+                own(m) && omitted(m) && fits(m) && !project.denies(&status.provider, &m.id)
+            });
             let out: Vec<_> = out.map(|m| m.id.as_str()).collect();
             if !out.is_empty() {
                 why.push(format!("left out unless named: {}", out.join(", ")));
@@ -1474,9 +1512,35 @@ mod tests {
         cfg.providers.entry("claude".into()).or_default().balanced =
             Some(vec!["opus".into(), "sonnet".into()]);
         let pick = |w: &Want<'_>| plan(w, &statuses, &cfg, &Project::default(), &|_| false);
-        assert_eq!(pick(&req).unwrap().choices[0].model.id, "sonnet");
+        let choice = &pick(&req).unwrap().choices[0];
+        assert_eq!(choice.model.id, "sonnet");
+        assert!(!choice.reasons.join(" ").contains("unless named: opus"));
         req.model = Some("opus");
         assert!(pick(&req).is_err());
+    }
+
+    #[test]
+    fn explicit_estimates_use_the_same_limits_for_admission_and_remaining_input() {
+        let mut statuses = all();
+        statuses[1].models[1].context_window = Some(100);
+        let mut req = Want {
+            provider: Some("claude"),
+            model: Some("sonnet"),
+            ..want(Action::Ask)
+        };
+        let reason = |w: &Want<'_>| go(w, &statuses).unwrap().choices[0].reasons.join(" ");
+        assert!(!reason(&req).contains("estimated input"));
+        req.requirements.input_tokens = Some(1);
+        assert!(reason(&req).contains("estimated input 25, reserved output 0: 75 of 100 tokens left before overhead; at most 25 more input"));
+        req.requirements.output_tokens = Some(75);
+        assert!(reason(&req).contains("at most 0 more input"));
+        req.requirements.output_tokens = Some(76);
+        assert!(go(&req, &statuses).is_err());
+        req.requirements.output_tokens = Some(u64::MAX);
+        assert!(context_budget(&req, u64::MAX).is_err());
+        req.requirements.output_tokens = None;
+        req.diff_bytes = None;
+        assert!(!reason(&req).contains("estimated input"));
     }
 
     #[test]

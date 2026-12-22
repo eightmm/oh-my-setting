@@ -22,8 +22,8 @@ export interface ConsentHost {
 	minutes(): Promise<number>;
 	/** Tells the core that a session's yes to every run on an account ended: its runs that wait then do not start. */
 	withdraw(session: string, account: string): void;
-	/** The question is about to be asked; telling the user so answers nothing. */
-	asking?(account: string): void;
+	/** The question is about to be asked; telling the user so answers nothing. What it returns is called once the question waits no more. */
+	asking?(account: string): () => void;
 }
 
 export class Consent {
@@ -143,9 +143,14 @@ export class Consent {
 		// words come first, theirs are short and on one line.
 		const short = (text: string) => flat(text).slice(0, 160);
 		const title = `Pay for an agent on ${account}?\nIt is ${cost}. ${provider}, model ${short(model)}\nTask: ${short(task)}`;
-		this.host.asking?.(account);
-		// The first option is preselected: a stray Enter must not spend money.
-		const picked = await ctx.ui.select(title, ["No", once, always], { blockedKind: "permission", ...(signal ? { signal } : {}) });
+		const answered = this.host.asking?.(account);
+		let picked: string | undefined;
+		try {
+			// The first option is preselected: a stray Enter must not spend money.
+			picked = await ctx.ui.select(title, ["No", once, always], { blockedKind: "permission", ...(signal ? { signal } : {}) });
+		} finally {
+			answered?.();
+		}
 		this.checkSession(session, signal);
 		if (picked === always) {
 			this.granted.set(account, { session, given: this.now() * 1000, ...(minutes ? { until: this.now() + minutes * 60 } : {}) });

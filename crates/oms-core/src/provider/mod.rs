@@ -132,6 +132,9 @@ pub struct ModelInfo {
     pub quota_group: Option<String>,
     /// Tokens, where the catalog says so.
     pub context_window: Option<u64>,
+    /// Known output bound for an isolated local Pi chat-completions profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_chat_max: Option<u64>,
     /// Who made the model, the same through every route to it; unknown stays empty.
     #[serde(default)]
     pub vendor: Option<String>,
@@ -203,6 +206,7 @@ impl ModelInfo {
             default_effort: None,
             quota_group: None,
             context_window: None,
+            local_chat_max: None,
             billing: None,
             execution_location: None,
             last_verified_at: None,
@@ -776,7 +780,11 @@ fn text<'a>(row: &'a Value, key: &str) -> &'a str {
 }
 
 fn count(row: &Value, key: &str) -> u64 {
-    row.get(key).and_then(Value::as_u64).unwrap_or(0)
+    maybe_count(row, key).unwrap_or(0)
+}
+
+fn maybe_count(row: &Value, key: &str) -> Option<u64> {
+    row.get(key).and_then(Value::as_u64)
 }
 
 /// The most telling argument of a tool call, for one-line activity display.
@@ -805,30 +813,38 @@ mod tests {
 
     #[test]
     fn malformed_usage_reports_preserve_valid_counts() {
-        for (kind, row, cached) in [
+        for (kind, row, cached, known, write) in [
             (
                 Kind::Claude,
                 serde_json::json!({"type":"result","subtype":"success","usage":{
                 "input_tokens":u64::MAX,"cache_creation_input_tokens":1,"cache_read_input_tokens":2,"output_tokens":7}}),
                 2,
+                Some(true),
+                Some(1),
             ),
             (
                 Kind::Agy,
                 serde_json::json!({"event":"result","result":{"status":"SUCCESS","usage":{
                 "input_tokens":u64::MAX,"cache_read_tokens":2,"output_tokens":7}}}),
                 2,
+                Some(true),
+                None,
             ),
             (
                 Kind::Pi,
                 serde_json::json!({"type":"message_end","message":{"role":"assistant","usage":{
                 "input":u64::MAX,"cacheWrite":1,"cacheRead":2,"output":7}}}),
                 2,
+                Some(true),
+                Some(1),
             ),
             (
                 Kind::Codex,
                 serde_json::json!({"type":"turn.completed","usage":{
                 "input_tokens":-1,"cached_input_tokens":2,"output_tokens":7}}),
                 0,
+                None,
+                None,
             ),
         ] {
             let events = kind.events(&row);
@@ -844,8 +860,158 @@ mod tests {
                 if kind == Kind::Codex { 0 } else { u64::MAX }
             );
             assert_eq!(usage.cached_tokens, cached);
+            assert_eq!(usage.cached_tokens_known, known);
+            assert_eq!(usage.cache_write_tokens, write);
             assert_eq!(usage.output_tokens, 7);
         }
+    }
+
+    #[test]
+    fn provider_cache_telemetry_handles_missing_zero_positive_and_invalid() {
+        let fields = |kind: Kind, row: Value| {
+            let usages: Vec<_> = kind
+                .events(&row)
+                .into_iter()
+                .filter_map(|e| match e {
+                    Event::Usage(u) => Some(u),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(usages.len(), 1, "{kind:?} must emit one usage event");
+            let u = &usages[0];
+            (
+                u.input_tokens,
+                u.cached_tokens,
+                u.cached_tokens_known,
+                u.cache_write_tokens,
+            )
+        };
+
+        // Claude: input_tokens is uncached; total input = input + cache_creation + cache_read.
+        let claude = |u: Value| {
+            fields(
+                Kind::Claude,
+                serde_json::json!({"type":"result","subtype":"success","usage":u}),
+            )
+        };
+        assert_eq!(
+            claude(serde_json::json!({"input_tokens":10,"output_tokens":3})),
+            (10, 0, None, None)
+        );
+        assert_eq!(
+            claude(serde_json::json!({
+                "input_tokens":10,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":3
+            })),
+            (10, 0, Some(true), Some(0))
+        );
+        assert_eq!(
+            claude(serde_json::json!({
+                "input_tokens":10,"cache_read_input_tokens":4,"cache_creation_input_tokens":6,"output_tokens":3
+            })),
+            (20, 4, Some(true), Some(6))
+        );
+        assert_eq!(
+            claude(serde_json::json!({
+                "input_tokens":10,"cache_read_input_tokens":-1,"cache_creation_input_tokens":"bad","output_tokens":3
+            })),
+            (10, 0, None, None)
+        );
+
+        // Pi: input is uncached; total input = input + cacheWrite + cacheRead.
+        let pi = |u: Value| {
+            fields(
+                Kind::Pi,
+                serde_json::json!({"type":"message_end","message":{"role":"assistant","usage":u}}),
+            )
+        };
+        assert_eq!(
+            pi(serde_json::json!({"input":10,"output":3})),
+            (10, 0, None, None)
+        );
+        assert_eq!(
+            pi(serde_json::json!({"input":10,"cacheRead":0,"cacheWrite":0,"output":3})),
+            (10, 0, Some(true), Some(0))
+        );
+        assert_eq!(
+            pi(serde_json::json!({"input":10,"cacheRead":4,"cacheWrite":6,"output":3})),
+            (20, 4, Some(true), Some(6))
+        );
+        assert_eq!(
+            pi(serde_json::json!({"input":10,"cacheRead":null,"cacheWrite":-2,"output":3})),
+            (10, 0, None, None)
+        );
+
+        // Agy: input_tokens is uncached; no write field is inferred.
+        let agy = |u: Value| {
+            fields(
+                Kind::Agy,
+                serde_json::json!({"event":"result","result":{"status":"SUCCESS","usage":u}}),
+            )
+        };
+        assert_eq!(
+            agy(serde_json::json!({"input_tokens":10,"output_tokens":3})),
+            (10, 0, None, None)
+        );
+        assert_eq!(
+            agy(serde_json::json!({"input_tokens":10,"cache_read_tokens":0,"output_tokens":3})),
+            (10, 0, Some(true), None)
+        );
+        assert_eq!(
+            agy(serde_json::json!({"input_tokens":10,"cache_read_tokens":4,"output_tokens":3})),
+            (14, 4, Some(true), None)
+        );
+        assert_eq!(
+            agy(serde_json::json!({"input_tokens":10,"cache_read_tokens":-1,"output_tokens":3})),
+            (10, 0, None, None)
+        );
+
+        // Codex input includes reads and writes. Reject impossible combined counts.
+        let codex = |u: Value| {
+            fields(
+                Kind::Codex,
+                serde_json::json!({"type":"turn.completed","usage":u}),
+            )
+        };
+        assert_eq!(
+            codex(serde_json::json!({"input_tokens":10,"output_tokens":3})),
+            (10, 0, None, None)
+        );
+        assert_eq!(
+            codex(serde_json::json!({
+                "input_tokens":10,"cached_input_tokens":0,"output_tokens":3
+            })),
+            (10, 0, Some(true), None)
+        );
+        assert_eq!(
+            codex(serde_json::json!({
+                "input_tokens":10,"cached_input_tokens":4,"output_tokens":3
+            })),
+            (10, 4, Some(true), None)
+        );
+        assert_eq!(
+            codex(serde_json::json!({
+                "input_tokens":10,"cached_input_tokens":4,"cache_write_input_tokens":7
+            })),
+            (10, 4, Some(true), None)
+        );
+        assert_eq!(
+            codex(serde_json::json!({
+                "input_tokens":10,"cached_input_tokens":11,"cache_write_input_tokens":12,"output_tokens":3
+            })),
+            (10, 0, None, None)
+        );
+        assert_eq!(
+            codex(serde_json::json!({
+                "input_tokens":10,"cached_input_tokens":"bad","cache_write_input_tokens":-1,"output_tokens":3
+            })),
+            (10, 0, None, None)
+        );
+        assert_eq!(
+            codex(serde_json::json!({
+                "input_tokens":-1,"cached_input_tokens":0,"cache_write_input_tokens":0,"output_tokens":3
+            })),
+            (0, 0, None, None)
+        );
     }
 
     #[test]
@@ -916,10 +1082,60 @@ mod tests {
             let has = |f: fn(&Event) -> bool| events.iter().any(f);
             assert!(has(|e| matches!(e, Event::Session(_))), "{kind:?} session");
             assert!(has(|e| matches!(e, Event::Tool { .. })), "{kind:?} tool");
+            let usages: Vec<_> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::Usage(u) => Some(u),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(usages.len(), 1, "{kind:?} single usage event");
             assert!(
-                has(|e| matches!(e, Event::Usage(u) if u.output_tokens > 0 || u.credits.is_some())),
+                usages[0].output_tokens > 0 || usages[0].credits.is_some(),
                 "{kind:?} usage"
             );
+            match kind {
+                Kind::Claude => assert_eq!(
+                    (
+                        usages[0].input_tokens,
+                        usages[0].cached_tokens,
+                        usages[0].cached_tokens_known,
+                        usages[0].cache_write_tokens
+                    ),
+                    (20_925, 17_055, Some(true), Some(3_864))
+                ),
+                Kind::Codex => assert_eq!(
+                    (
+                        usages[0].input_tokens,
+                        usages[0].cached_tokens,
+                        usages[0].cached_tokens_known,
+                        usages[0].cache_write_tokens
+                    ),
+                    (50_867, 41_750, Some(true), Some(0))
+                ),
+                Kind::Agy => assert_eq!(
+                    (
+                        usages[0].input_tokens,
+                        usages[0].cached_tokens,
+                        usages[0].cached_tokens_known,
+                        usages[0].cache_write_tokens
+                    ),
+                    (59_736, 48_384, Some(true), None)
+                ),
+                Kind::Pi => assert_eq!(
+                    (
+                        usages[0].input_tokens,
+                        usages[0].cached_tokens,
+                        usages[0].cached_tokens_known,
+                        usages[0].cache_write_tokens
+                    ),
+                    (140, 40, Some(true), Some(0))
+                ),
+                Kind::Kiro => assert_eq!(
+                    (usages[0].cached_tokens_known, usages[0].cache_write_tokens),
+                    (None, None)
+                ),
+            }
             assert!(
                 !has(|e| matches!(e, Event::Error(_) | Event::Overage)),
                 "{kind:?} error"

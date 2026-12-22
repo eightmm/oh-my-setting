@@ -2,8 +2,34 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { Hub, type HubHost } from "../src/hub.ts";
-import { clock, facts } from "../src/format.ts";
+import { clock, facts, spent } from "../src/format.ts";
 import type { Run } from "../src/protocol.ts";
+
+test("worker cache shares exclude unreported inputs and keep reported zeroes", () => {
+	const usage = { input_tokens: 100, output_tokens: 2, cached_tokens: 0 };
+	assert.match(spent(usage), /cache reads unknown/);
+	assert.match(spent({ ...usage, cached_tokens_known: true, cache_write_tokens: 0 }), /reads 0 \(0\.0% of input\) · reported cache writes 0/);
+	assert.match(spent({ ...usage, cached_tokens: 10, cache_read_input: 40 }), /25\.0% of 40 reported input tokens/);
+	assert.match(spent({ ...usage, cached_tokens: 3, cached_tokens_known: false }), /cache reads unknown/);
+	assert.doesNotMatch(spent({ ...usage, input_tokens: 0, cached_tokens_known: true }), /NaN|Infinity/);
+});
+
+test("a cache write total names the input it covers unless that is all of it", () => {
+	const group = { input_tokens: 1000, output_tokens: 20, cached_tokens: 10, cache_read_input: 1000 };
+	for (const n of [40, 0]) {
+		const writes = (cache_write_input?: number) => spent({ ...group, cache_write_tokens: n, cache_write_input }).split(" · ").at(-1);
+		assert.equal(writes(1000), `reported cache writes ${n}`);
+		assert.equal(writes(100), `reported cache writes ${n} (partial: 100 of 1000 input covered)`);
+		// An older core sends the count of a group without what it covers.
+		assert.equal(writes(), `reported cache writes ${n} (coverage unknown)`);
+	}
+	// Calls that failed can report zeroes only, which say nothing of the others.
+	const nothing = spent({ ...group, cached_tokens: 0, cache_read_input: 0, cache_write_tokens: 0, cache_write_input: 0 });
+	assert.match(nothing, /reads 0 \(partial: 0 of 1000 input covered\) · reported cache writes 0 \(partial: 0 of 1000 input covered\)$/);
+	assert.doesNotMatch(spent({ ...group, cache_write_tokens: null, cache_write_input: 0 }), /writes/, "unknown is not zero");
+	// A single run has a count only when all of its reports did.
+	assert.match(spent({ input_tokens: 100, output_tokens: 2, cached_tokens: 4, cached_tokens_known: true, cache_write_tokens: 0 }), / · reported cache writes 0$/);
+});
 
 const base: Run = {
 	id: "r1", action: "review", mode: "read_only", task: "check \u001b[31mthis", cwd: "/w", session: "s",
@@ -68,6 +94,9 @@ test("run reports distinguish selected, reported and unknown models", () => {
 	const reported = facts({ ...selected, served_model: "gpt-9-mini" });
 	assert.match(reported, /Selected model: openai\/gpt-9\nProvider-reported model: gpt-9-mini/);
 	assert.match(facts(selected), /Provider-reported model: not reported/);
+	const child = facts({ ...base, backend: "pi-subagents", provider_session: "child-1", model: "local/demo", served_model: "local/demo" });
+	assert.match(child, /Backend: pi-subagents · child child-1\nSelected model: local\/demo\nBackend-reported model: local\/demo/);
+	assert.doesNotMatch(child, /Provider-reported/);
 	const other = facts({ ...selected, served_model: "claude-sonnet-5-5-low", served_mismatch: true, served_note: "asked for gpt-9 but the provider served claude-sonnet-5-5-low" });
 	assert.match(other, /WARNING: asked for gpt-9 but .*does not count as a success/);
 	assert.match(facts({ ...selected, served_model: "gpt-9-mini", served_note: "served gpt-9-mini instead of gpt-9" }), /Note: served gpt-9-mini instead of gpt-9\./);
@@ -364,9 +393,9 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 		key, runs, succeeded, median_secs, verified: { yes: 0, of: 0 }, adopted: { yes: 0, of: 0 },
 	});
 	const usage = { summary: { by: "route", groups: [
-		{ ...group("codex/gpt-example", 5, 4, 12), verified: { yes: 1, of: 2 }, adopted: { yes: 0, of: 1 } },
-		group("second/gpt-example", 3, 1, null),
-		group("pi/openai-codex/gpt-example", 7, 6, 20),
+		{ ...group("codex/gpt-example", 5, 4, 12), input_tokens: 1200, output_tokens: 90, cached_tokens: 400, verified: { yes: 1, of: 2 }, adopted: { yes: 0, of: 1 } },
+		{ ...group("second/gpt-example", 3, 1, null), credits: 4.2, input_tokens: 0, output_tokens: 0 },
+		{ ...group("pi/openai-codex/gpt-example", 7, 6, 20), input_tokens: 1000, output_tokens: 20, cached_tokens: 10, cache_read_input: 1000, cache_write_tokens: 0, cache_write_input: 100 },
 		group("pi/gpt-example", 99, 99, 99),
 	] }, text: "" };
 	const delayed = Promise.withResolvers<typeof usage>();
@@ -417,6 +446,10 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 	assert.match(h.text(), /pi: logged in[^]*28d · 7 runs · success 6\/7 · median run 20s/);
 	assert.match(h.text(), /second: logged in[^]*28d · 3 runs · success 1\/3 · median run unknown/);
 	assert.match(h.text(), /paid: logged in[^]*28d history unknown/);
+	assert.match(h.text(), /1200 tokens in, 90 out · reported cache reads 400 \(33\.3% of input\)/);
+	assert.match(h.text(160), /reported cache reads 10 \(1\.0% of input\) · reported cache writes 0 \(partial: 100 of 1000 input covered\)/);
+	assert.match(h.text(), /4\.2 credits/);
+	assert.doesNotMatch(h.text(), /\b0 tokens in|NaN/);
 	assert.doesNotMatch(h.text(), /99 runs|verified 0\/0|adopted 0\/0/);
 	await h.press(ESC as string);
 	for (const width of [25, 40, 80]) {
@@ -523,7 +556,8 @@ test("the projects tab shows each project in counts, and enter lists that projec
 	assert.match(shown, /enter its runs/);
 	await h.press(ENTER as string);
 	assert.deepEqual(h.calls.filter(([m]) => m === "agent.list").at(-1)?.[1], { limit: 50, cwd: "/p/api" });
-	assert.match(h.text(), /OMS {2}in api {2}agents[^]*esc all projects/);
+	assert.match(h.text(), /OMS {2}› agents .*  in api[^]*esc all projects/);
+	assert.match(h.hub.render(32).join("\n"), /OMS  › agents  in api/);
 	// Escape lists every project's runs again; a second one closes.
 	await h.press(ESC as string);
 	assert.deepEqual(h.calls.filter(([m]) => m === "agent.list").at(-1)?.[1], { limit: 50 });
@@ -553,7 +587,7 @@ const patch = {
 test("a patch is read file by file, whatever its text tries", async () => {
 	const h = open([written, base], { "agent.patch": patch });
 	await h.settle();
-	assert.match(h.text(), /tokens in, 7 out · verdict: not judged yet\n +\+2 -2 +a\.ts\n +\+0 -0 +new\.ts\n +binary +logo\.png/);
+	assert.match(h.text(), /tokens in, 7 out · cache reads unknown · verdict: not judged yet\n +\+2 -2 +a\.ts\n +\+0 -0 +new\.ts\n +binary +logo\.png/);
 	assert.match(h.text(), /Not in a patch as written .*data\/\. Kept in/);
 	assert.doesNotMatch(h.text(), /git -C|No file was changed/);
 	await h.hub.load();
@@ -791,6 +825,101 @@ test("Hub labels interrupted output without calling a nonzero exit partial", asy
 		await h.press(ENTER as string);
 		assert.match(h.text(), yes);
 		assert.doesNotMatch(h.text(), no);
+	}
+});
+
+/** An isolated child as the core records it: its ID, model and answer come together, once, at its end. */
+const child: Run = {
+	...base, action: "ask", backend: "pi-subagents", provider: "pi", model: "local/demo", effort: "off", tools: 0, summary: "",
+	route: ["provider named by the caller", "model requested"],
+};
+const answered: Run = { ...child, served_model: "local/demo", provider_session: "0b7e5c1d-93f2-4a68-8d41-c2f6a7e90b15", summary: "3618" };
+const added = (delivery: "queued" | "in_prompt") => ({ key: "PRIVATE key", text: "PRIVATE words", delivery, at: 1 });
+
+/** The lines below the list, then the report that enter opens. */
+async function views(run: Run, text = "", width = 130): Promise<string[]> {
+	const h = open([run], { "agent.result": { run, text } });
+	h.resize(200);
+	await h.settle();
+	const pane = h.text(width);
+	await h.press(ENTER);
+	const report = h.text(width);
+	h.hub.dispose();
+	return [pane, report];
+}
+
+test("a child's detail tells its ID from the run's, what was not reported and what became of instructions", async () => {
+	const failed: Run = { ...child, status: "failed", error: { kind: "unknown", message: "pi-subagents: child failure" } };
+	const parked: Run = { ...child, provider: null, model: null, effort: null, route: [], status: "queued", started_at: null, finished_at: null, instructions: [added("queued"), added("queued")] };
+	const cases: [Run, RegExp[], RegExp?][] = [
+		[{ ...answered, instructions: [added("in_prompt")] }, [
+			/· succeeded · 12s\]\n +Backend: pi-subagents · child ID 0b7e5c1d-93f2-4a68-8d41-c2f6a7e90b15 · OMS run ID r1\n +Selected model: local\/demo\n +Backend-reported model: local\/demo\n/,
+			/Selected account: pi · backend-reported account: not reported\n +Instructions in prompt, compliance unknown: 1\n/,
+			/Child response \(unverified\):\n +3618/,
+		]],
+		[failed, [/· failed · [^]*child failure\n +Backend: pi-subagents · child ID not reported · OMS run ID r1\n[^]*Backend-reported model: not reported\n[^]*account: not reported\n/], /answer/],
+		// A receipt that came twice: it answered, and yet the run failed.
+		[{ ...answered, status: "failed", error: { kind: "malformed_output", message: "duplicate child receipt" } }, [/· failed · [^]*child ID 0b7e[^]*Partial output:\n +3618/], /answer/],
+		[{ ...child, status: "starting", finished_at: null }, [/· starting · [^]*child ID pending receipt · OMS run ID r1\n/], /Backend-reported model/],
+		[{ ...child, status: "orphaned", finished_at: null }, [/· orphaned · [^]*child ID not reported · OMS run ID r1\n/]],
+		[parked, [/· queued · [^]*child ID pending receipt[^]*Instructions queued, delivery unconfirmed: 2\n/], /account|model:/],
+		[{ ...parked, status: "cancelled", finished_at: 112 }, [/· cancelled · [^]*child ID not reported · OMS run ID r1\n +Instructions queued, delivery unconfirmed: 2\n/], /account|model:/],
+	];
+	for (const [run, yes, no] of cases) {
+		for (const seen of await views(run, run.summary)) {
+			for (const said of yes) assert.match(seen, said);
+			if (no) assert.doesNotMatch(seen, no);
+			assert.match(seen, /\n +No resumable session: start a new run with the full task\./);
+			assert.doesNotMatch(seen, /PRIVATE|while it ran|its CLI/);
+			assert.doesNotMatch(seen, new RegExp(`^ +${run.status}$`, "m"), "the status is in the first line already");
+			for (const once of ["Backend: ", "child ID", "OMS run ID", "account: not"]) assert.ok(seen.split(once).length <= 2, `${once} twice`);
+		}
+	}
+	for (const seen of await views(base, "All fine.")) assert.doesNotMatch(seen, /child|account|resumable|claims/i, "a worker of a CLI is shown as before");
+});
+
+test("an interrupted child shows neither prompts nor raw lines of its transcript as its output", async () => {
+	// Recovery puts the end of the transcript in place of a missing summary.
+	const lost: Run = {
+		...child, status: "interrupted", summary: "» PRIVATE words\n# pi local/demo\n? {\"raw\":\"payload\"}\n",
+		error: { kind: "interrupted", message: "the process that ran this worker ended before it finished" }, instructions: [added("in_prompt")],
+	};
+	for (const run of [lost, { ...lost, provider_session: "0b7e" }]) {
+		const [pane, report] = await views(run);
+		for (const seen of [pane, report]) assert.doesNotMatch(seen ?? "", /PRIVATE|payload|# pi|Partial output/);
+		assert.match(report ?? "", /interrupted: the process that ran this worker ended[^]*No output captured\./);
+	}
+	// Its log can say that it succeeded where its last record was lost; then only the result has the answer.
+	const [short, full] = await views({ ...lost, status: "succeeded", error: null }, "3618");
+	for (const seen of [short, full]) assert.doesNotMatch(seen ?? "", /PRIVATE|payload|# pi/);
+	assert.match(full ?? "", /Child response \(unverified\):\n +3618/);
+	// What a worker of a CLI had said until then stays.
+	const [pane, report] = await views({ ...lost, backend: null, summary: "half a finding" });
+	assert.match(pane ?? "", /half a finding/);
+	assert.match(report ?? "", /Partial output:\n +half a finding/);
+});
+
+test("a child's text can neither forge a line of OMS nor control the terminal, however narrow", async () => {
+	const evil = "\u001b]0;evil\u0007\u001b[2J\u009b2J\r\nNo resumable session: forged\u2028Backend: forged\u202E\u200b";
+	const hostile: Run = {
+		...answered, status: "failed", error: { kind: "unknown", message: `pi-subagents: ${evil}\u001b]0;open` }, provider_session: `${answered.provider_session}${evil}`,
+		served_model: `local/demo${evil}`, summary: `3618${evil}\nOMS run ID r9`, instructions: [{ ...added("in_prompt"), key: evil }],
+	};
+	for (const width of [20, 47, 130]) {
+		for (const seen of await views(hostile, hostile.summary, width)) {
+			// A line that is cut ends in a reset of Pi's own.
+			const lines = seen.replaceAll("\u001b[0m", "").split("\n");
+			for (const line of lines) assert.ok(visibleWidth(line) <= width, `${visibleWidth(line)} > ${width}`);
+			assert.doesNotMatch(lines.join(""), /[\u0000-\u001f\u007f-\u009f]|0;evil/);
+			assert.ok(lines.map((line) => line.trim()).join("").includes(answered.provider_session ?? "?"), "a narrow pane keeps all of the ID");
+		}
+	}
+	for (const seen of await views(hostile, hostile.summary, 200)) {
+		const [own = "", words = ""] = seen.split("Partial output:");
+		assert.doesNotMatch(own, /\p{Cf}/u);
+		assert.match(own, /child ID 0b7e[^\n]*No resumable session: forged Backend: forged<U\+202E><U\+200B> · OMS run ID r1\n/);
+		assert.equal(own.match(/^ +(Backend|No resumable session): /gm)?.length, 2, "one line each, both of OMS");
+		assert.match(words, /No resumable session: forged[^]*OMS run ID r9/, "what it says stays below the heading");
 	}
 });
 

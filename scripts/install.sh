@@ -18,8 +18,10 @@ usage: scripts/install.sh [--pi] [--binary FILE] [--with NAME]... [--without NAM
 Alone, --with and --without only handle packages of an installed oms; with
 --pi or --binary they run after the installation. A package you installed
 yourself, in any version, is never replaced or removed. Packages, each pinned:
+  subagents  isolated Pi child profile; no delegation tools in your main Pi
+  charts  render chart blocks as Unicode in Pi; adds a short UI prompt
   lsp     language servers (starts none until `lsp` is set in Pi's settings;
-          adds about 7,000 characters of tool descriptions to every session)
+          adds about 8,500 characters of tool descriptions to every session)
   mobile  Pi on the phone, for a machine with one user. Off until /remote, which
           stays on for every later session and starts `tailscale serve` unless
           `tailscale` is false in ~/.pi/agent/pi-mobile/config.json; removing
@@ -40,8 +42,10 @@ ops=()
 register=0 uninstall=0 built=
 pin() { # the tested packages: one line each
     case $1 in
+    subagents) echo npm:pi-subagents@0.91.0 ;;
     lsp) echo npm:@ian-pascoe/pi-lsp@0.15.6 ;;
     mobile) echo npm:pi-mobile@0.4.0 ;;
+    charts) echo npm:@howaboua/pi-unicode-charts@0.1.7 ;;
     *) return 1 ;;
     esac
 }
@@ -103,11 +107,22 @@ for (const p of json.packages ?? []) {
 broken() { pi --help --offline 2>&1 >/dev/null </dev/null | grep 'Failed to load extension' || true; }
 quiet() { NPM_CONFIG_IGNORE_SCRIPTS=true pi "$@" >/dev/null 2>&1 </dev/null || true; }
 record() { # the sources of npm:NAME that are ours, none to forget it: record npm:NAME [LINES]
-    local keep
+    local keep new
     mkdir -p "$state"
     keep=$(grep -vF -- "$1@" "$owned" 2>/dev/null || true)
-    { [ -z "$keep" ] || echo "$keep"; [ -z "${2-}" ] || echo "$2"; } >"$owned.new"
-    if [ -s "$owned.new" ]; then mv "$owned.new" "$owned"; else rm -f "$owned.new" "$owned"; fi
+    new=$(mktemp "$owned.XXXXXXXX")
+    { [ -z "$keep" ] || echo "$keep"; [ -z "${2-}" ] || echo "$2"; } >"$new"
+    if [ -s "$new" ]; then mv "$new" "$owned"; else rm -f "$new" "$owned"; fi
+}
+# Whether the files of a source's package are there, in its version.
+versioned() { # npm:NAME@VERSION
+    local name=${1%@*}
+    node -e 'const fs = require("fs"), file = process.argv[1];
+        const p = JSON.parse(fs.readFileSync(file, "utf8"));
+        if (p.name !== process.argv[2] || p.version !== process.argv[3]) process.exit(1);
+        if (p.name === "pi-subagents" && (p.pi?.extensions?.[0] !== "./bundle/index.js" ||
+            !fs.lstatSync(require("path").resolve(file, "../bundle/index.js")).isFile())) process.exit(1)' \
+        "$agent/npm/node_modules/${name#npm:}/package.json" "${name#npm:}" "${1##*@}" 2>/dev/null
 }
 # Settings say what exists; $owned says what is ours.
 package() { # with|without SOURCE LABEL
@@ -116,12 +131,27 @@ package() { # with|without SOURCE LABEL
     have=$(listed "$name") || { echo "$label: settings.json is not valid JSON; left alone"; failed=1; return; }
     if [ "$act" = without ] && [ -z "$mine" ]; then echo "$label: not installed by this script; left alone"; return; fi
     if [ -n "$have" ] && ! grep -qxF -- "$have" <<<"$mine"; then echo "$label: $have is yours; left alone"; return; fi
-    if [ "$act" = with ] && [ "$have" = "$src" ]; then echo "$label: already installed ($src)"; return; fi
+    # One line of ours satisfies grep, but Pi replaces the first entry of a name and removes them all.
+    if [[ $have = *$'\n'* ]]; then
+        echo "$label: more than one entry in $agent/settings.json" \
+            "and one may be yours; left alone; keep one and try again"
+        failed=1; return
+    fi
+    if [ "$act" = with ] && [ "$have" = "$src" ]; then
+        if ! versioned "$src" ||
+            grep -qF -- "/${name#npm:}/" <<<"$(broken)"; then
+            echo "$label: damaged installation ($src); remove with --without $label before reinstalling"
+            failed=1; return
+        fi
+        # Pi may have completed an upgrade before we replaced its two-line record.
+        if [ "$label" = subagents ] && [ "$mine" != "$src" ]; then record "$name" "$src"; fi
+        echo "$label: already installed ($src)"; return
+    fi
     if [ -e "$agent/settings.json" ] && [ ! -w "$agent/settings.json" ]; then
         echo "$label: settings.json is read-only; left alone"; failed=1; return
     fi
     if [ "$act" = without ]; then
-        quiet remove "$name"
+        quiet remove "$name" --no-approve
         if [ -n "$(listed "$name")" ]; then echo "$label: could not remove $have"; failed=1; return; fi
         record "$name"; echo "$label: removed ${have:-$name}"; return
     fi
@@ -130,8 +160,12 @@ package() { # with|without SOURCE LABEL
     record "$name" "${have:+$have$'\n'}$src"
     log=$(NPM_CONFIG_IGNORE_SCRIPTS=true pi install "$src" --no-approve 2>&1 </dev/null) || true
     if [ "$(listed "$name")" = "$src" ]; then
-        why=$(comm -13 <(sort <<<"$before") <(sort <<<"$(broken)"))
-        why=${why%%$'\n'*}
+        if versioned "$src"; then
+            why=$(comm -13 <(sort <<<"$before") <(sort <<<"$(broken)"))
+            why=${why%%$'\n'*}
+        else
+            why="installed files are not version ${src##*@}"
+        fi
     else
         why=$(grep -m 3 '^npm error' <<<"$log" || tail -n 1 <<<"$log")
         why=${why:-pi install failed}
@@ -139,7 +173,11 @@ package() { # with|without SOURCE LABEL
     if [ -n "$why" ]; then # back to what was there
         [ -z "$have" ] || quiet install "$have" --no-approve
         # Nothing to go back to, or it is gone: a Pi that starts comes first.
-        case $(listed "$name") in "" | "$src") quiet remove "$name" ;; esac
+        # Without --no-approve Pi can load the rejected extension for project trust.
+        case $(listed "$name") in
+            "" | "$src") quiet remove "$name" --no-approve ;;
+            "$have") versioned "$have" || quiet remove "$name" --no-approve ;;
+        esac
         have=$(listed "$name") || true
         record "$name" "$have"
         echo "$label: not installed${have:+, $have stays}: $why"; failed=1; return
@@ -147,13 +185,52 @@ package() { # with|without SOURCE LABEL
     record "$name" "$src"
     if [ -n "$have" ]; then echo "$label: upgraded from $have to $src"; else echo "$label: installed $src"; fi
 }
+# Never add a second delegation surface to the main session. Keep settings
+# and ownership separate even when the user already has pi-subagents.
+child_profile=${pi_dir%/pi}/subagents
+child_package() {
+    local agent=$child_profile owned=$child_profile/packages
+    local -x PI_CODING_AGENT_DIR=$agent
+    if [ "$1" = without ] && ! exists "$agent"; then
+        echo 'subagents: not installed by this script; left alone'; return
+    fi
+    if ! exists "$agent"; then
+        mkdir -m 700 "$agent"
+        echo oms >"$agent/.oms-profile"
+    fi
+    if [ -L "$agent" ] || [ ! -f "$agent/.oms-profile" ] || [ -L "$agent/.oms-profile" ] ||
+        ! cmp -s "$agent/.oms-profile" <(echo oms); then conflict "$agent"; fi
+    local file
+    for file in "$owned" "$agent/settings.json" "$agent/npm" "$agent/npm/node_modules" "$agent/npm/node_modules/pi-subagents"; do
+        if [ -L "$file" ]; then conflict "$file"; fi
+    done
+    # An interrupted upgrade can leave the prior and new pins, never other packages.
+    if exists "$owned" && { [ ! -f "$owned" ] || [ "$(wc -c <"$owned")" -ge 256 ] || ! awk '
+        NR > 2 || !/^npm:pi-subagents@[0-9]+\.[0-9]+\.[0-9]+$/ {exit 1}
+        END {if (!NR) exit 1}' "$owned"; }; then conflict "$owned"; fi
+    local here=$PWD
+    cd "$agent"
+    package "$1" "$(pin subagents)" subagents
+    cd "$here"
+}
 packages() { # runs the --with and --without of the command line
     local op
     command -v pi >/dev/null && command -v node >/dev/null || { echo "packages need pi and node on PATH" >&2; exit 1; }
-    for op in "$@"; do package "${op%%:*}" "$(pin "${op#*:}")" "${op#*:}"; done
+    for op in "$@"; do
+        case ${op#*:} in
+        subagents) child_package "${op%%:*}" ;;
+        *) package "${op%%:*}" "$(pin "${op#*:}")" "${op#*:}" ;;
+        esac
+    done
 }
 
 if [ "$uninstall" = 1 ]; then
+    if [ -s "$child_profile/packages" ] && [ -f "$child_profile/.oms-profile" ]; then
+        if command -v pi >/dev/null && command -v node >/dev/null; then child_package without
+        else echo "kept the Pi child profile (no pi or node on PATH): $child_profile"; fi
+    elif [ -d "$child_profile/npm/node_modules/pi-subagents" ]; then
+        echo "subagents: ownership not recorded; left alone: $child_profile" >&2
+    fi
     if [ -s "$owned" ]; then
         if command -v pi >/dev/null && command -v node >/dev/null; then
             while read -r name; do package without "$name@" "$name"; done < <(sed 's/@[^@]*$//' "$owned" | sort -u)

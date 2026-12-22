@@ -7,6 +7,7 @@ import { Notifier } from "../src/notify.ts";
 import { Consent } from "../src/consent.ts";
 import { Core, findCore, kept, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
+import { schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, EVENT_KINDS, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
@@ -118,7 +119,7 @@ run("a background result arrives once and wakes the agent", async (r) => {
 run("independent answers come back labelled, with where they differ and no vote", async (r) => {
 	const result = await r.tool("oms_team", { action: "independent", task: "FAKE=other@claude is it right?", accounts: ["codex", "claude"] });
 	const text = body(result);
-	assert.match(text, /^\[g\w+ · independent · 2 answers · done\]\n\nAnswer of codex\n\[r\w+ · ask · codex [^]*\n\nAnswer of claude\n\[r\w+ · ask · claude /);
+	assert.match(text, /^\[g\w+ · independent · 2 answers requested · done\]\n\nAnswer of codex\n\[r\w+ · ask · codex [^]*\n\nAnswer of claude\n\[r\w+ · ask · claude /);
 	assert.match(text, /Where they differ, by the places their findings name \(no vote; weigh the evidence\):\n- a\.txt:1: severity differs, codex \(high\), claude \(low\)\n- b\.txt:3: named by claude \(high\); not by codex\n/);
 	assert.equal(r.messages.length, 0, "the members send no messages of their own");
 	await assert.rejects(r.tool("oms_team", { action: "independent", task: "x", accounts: ["codex", "claude"], parts: [{ task: "y" }] }), /independent takes no parts/);
@@ -127,10 +128,42 @@ run("independent answers come back labelled, with where they differ and no vote"
 
 run("independent without accounts returns two automatically routed answers", async (r) => {
 	const text = body(await r.tool("oms_team", { action: "independent", task: "is it right?" }));
-	assert.match(text, /independent · 2 answers · done/);
+	assert.match(text, /independent · 2 answers requested · done/);
 	const providers = [...text.matchAll(/^Answer of (\S+)/gm)].map((m) => m[1]);
 	assert.equal(new Set(providers).size, 2, text);
 	assert.equal(r.calls().length, 2);
+});
+
+run("an account that gave no answer is not shown as an empty one, and a run that is gone is still named", async (r) => {
+	writeFileSync(join(r.home, "codex.account"), '{"id":2,"result":{"account":null}}');
+	const accounts = ["kiro", "codex", "agy", "claude", "claude"];
+	const result = await r.tool("oms_team", { action: "independent", task: "SERVED=claude-sonnet-9 is it right?", accounts });
+	const heads = (text: string) => text.match(/^Answer of .*$/gm);
+	const text = body(result);
+	// Kiro does not report its model: agy's is only known to be the one selected for Kiro.
+	assert.deepEqual(heads(text), [
+		"Answer of kiro",
+		"Answer of codex: failed, no run recorded",
+		"Answer of agy, the same model as kiro (by selection)",
+		"Answer of claude",
+		"Answer of claude #2, the same model as claude",
+	]);
+	assert.match(text, /5 answers requested/);
+	assert.doesNotMatch(text, /Where they differ|none at the places/);
+	assert.match(text, /\ncodex · auth_required: codex needs a login/);
+	// `keep_runs` counts runs and groups apart, so a group outlives the records of its runs.
+	const ids = [...text.matchAll(/^\[(r\w+) · ask · /gm)].map((m) => m[1] ?? "");
+	for (const id of ids.slice(1)) rmSync(join(r.home, ".local/state/oms/runs", id), { recursive: true });
+	const later = body(await r.tool("oms_team", { action: "result", id: result.details.id }));
+	assert.deepEqual(heads(later), [
+		"Answer of kiro",
+		"Answer of codex: failed, no run recorded",
+		`Answer of agy: succeeded, run ${ids[1]} unavailable`,
+		`Answer of claude: succeeded, run ${ids[2]} unavailable`,
+		`Answer of claude #2: succeeded, run ${ids[3]} unavailable`,
+	]);
+	assert.match(later, new RegExp(`\\n\\[${ids[0]} · ask · kiro [^]*\\nThe change is fine\\.\\n[^]*\\nFewer than two answers are available`), "the answer that is left and the core's note stay");
+	assert.doesNotMatch(later, /Where they differ/, "one answer agrees with nobody");
 });
 
 run("a background batch arrives as one message and its parts go in together, naming any left out", async (r) => {
@@ -204,7 +237,7 @@ run("aborting a call of a group cancels every run of it", async (r) => {
 	const pending = r.tool("oms_team", { action: "independent", task: "FAKE=hang", accounts: ["codex", "claude"] }, abort.signal);
 	await until("workers", () => r.calls().length > 1);
 	abort.abort();
-	assert.match(body(await pending), /^\[g\w+ · independent · 2 answers · cancelled\][^]*cancelled[^]*cancelled/);
+	assert.match(body(await pending), /^\[g\w+ · independent · 2 answers requested · cancelled\][^]*cancelled[^]*cancelled/);
 });
 
 run("a write run returns a patch and leaves the tree alone", async (r) => {
@@ -334,6 +367,16 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 	assert.notEqual(next.slice(0, 5000), first.slice(0, 5000));
 	const transcript = await r.tool("oms_agents", { action: "result", id: details.run.id, transcript: true });
 	assert.match(body(transcript), /line 3999/);
+	const find = { action: "result", id: details.run.id, query: "of a long report" };
+	await assert.rejects(r.tool("oms_agents", { ...find, transcript: true }), /transcript flag/);
+	const hits = await r.tool("oms_agents", find);
+	assert.match(body(hits), /Transcript excerpts up to \w{8}[^]*of a long report[^]*\[end \w{8}\]\n\[continue searching with offset \d+\]/);
+	const more = hits.details.next_actions[0].args;
+	assert.ok(more.offset > 0);
+	assert.deepEqual(more, { ...find, offset: more.offset });
+	const following = body(await r.tool("oms_agents", more));
+	assert.ok(Number(/^(\d+): /m.exec(following)?.[1]) >= more.offset);
+	await assert.rejects(r.tool("oms_agents", { ...find, verdict: "accepted" }), /without a verdict/);
 	// A verify's id names the run whose result it checks; it follows up nothing.
 	const checked = await r.tool("oms_agents", { action: "verify", task: "FAKE=clean is it so", id: details.run.id });
 	assert.equal(checked.details.run.of, details.run.id);
@@ -666,11 +709,20 @@ run("the advisor looks at what a turn changed, however it was changed", async (r
 	assert.deepEqual(r.calls(), [], "off by default");
 
 	await r.command("advisor smart");
+	await turn("리뷰 없이 고쳐줘", () => file("declined.py", 40));
+	assert.deepEqual(r.calls(), [], "no automatic review despite a large edit");
 	await turn("nothing", () => {});
 	await turn("docs", () => file("README.md", 90));
 	await turn("typo", () => file("small.py", 2));
 	await turn("format", () => file("big.py", 40, "x  =  1\n\n"));
 	assert.deepEqual(r.calls(), [], "small, prose or layout only");
+	await r.emit("before_agent_start", { prompt: "fix a typo", messageType: "user" });
+	for (const isError of [true, false]) {
+		await r.emit("tool_result", { toolName: "bash", input: { command: "cargo test" }, isError });
+	}
+	file("tiny.py", 1);
+	await r.emit("agent_settled");
+	assert.equal(r.messages.length, 0, "a recovered check alone must not trigger a review");
 	await turn("write the solver", () => file("solver.py", 40, "solve = 2\n"));
 	const remarks = () => r.notes.filter((note) => note.includes("has remarks")).length;
 	await until("advice", () => remarks() === 1);
@@ -703,6 +755,8 @@ run("the advisor looks at what a turn changed, however it was changed", async (r
 	assert.equal(r.messages.length, 3, "nothing to say, nothing said");
 
 	await r.command("advisor always");
+	await turn("Do not review this.", () => file("declined.py", 41));
+	assert.equal(r.calls().length, 4);
 	await r.replace("new", "session-2");
 	await turn("third FAKE=crash", () => file("small.py", 4));
 	await until("a word about the failure", () => r.notes.some((n) => /Advisor: no review/.test(n)));
@@ -897,6 +951,49 @@ run("the status names what waits, other sessions and what fills the context", as
 	assert.match(body(await r.tool("oms_status", { about: "context" })), /worker reports: 300\n {2}command output: 400\n {2}tool results: 50\n/);
 });
 
+run("the context report counts Pi's skills and names the costliest the model is shown, without touching them", async (r) => {
+	// Frozen: a change to Pi's own list would throw.
+	const skill = (name: string, length: number, disableModelInvocation = false) =>
+		Object.freeze({ name, description: "d".repeat(length), filePath: `/private/${name}/SKILL.md`, baseDir: `/private/${name}`, disableModelInvocation });
+	const begin = (systemPromptOptions: object) => r.emit("before_agent_start", { prompt: "hi", messageType: "user", systemPromptOptions });
+	const report = async (sections: object = { skills: "k".repeat(4000) }) => {
+		r.ctx.sessionManager.buildSessionProjection = () => ({ messages: [{ role: "system", content: "", sections }] });
+		const text = body(await r.tool("oms_status", { about: "context" }));
+		return text.slice(text.indexOf("\nSkills: ") + 1).split("\n");
+	};
+	const pick = "The user loads any of them with /skill:NAME; Pi's / menu lists them all.";
+
+	assert.deepEqual(await report(), ["Skills: unknown until the next prompt."]);
+	await begin({ skills: [] });
+	assert.deepEqual(await report({}), ["Skills: none loaded."]);
+
+	const loaded = [skill("a", 40), skill("by-hand", 1024, true), skill("f", 800), skill("b", 80), skill("e", 400), skill(`\u001b[2Jc\nc${"c".repeat(80)}`, 160), skill("d", 320)];
+	assert.equal(await begin(Object.freeze({ skills: Object.freeze(loaded) })), undefined, "the prompt is not answered with another");
+	assert.deepEqual(await report(), [
+		"Skills: 7 loaded, 6 described in the prompt, 1 manual only (hidden from the model, so not named here).",
+		"Largest descriptions, same estimate:",
+		"  200 f",
+		"  100 e",
+		"  80 d",
+		`  40 c ${"c".repeat(62)}…`,
+		"  20 b",
+		pick,
+	]);
+	// Pi shows the model no skill while no tool of it can read one.
+	assert.deepEqual(await report({}), ["Skills: 7 loaded, 0 described in the prompt, 1 manual only (hidden from the model, so not named here).", pick]);
+	// Out of the menu by the user's choice; the typed command still works.
+	r.settings.enableSkillCommands = false as never;
+	assert.equal((await report()).at(-1), "The user loads any of them with /skill:NAME.");
+
+	// Pi builds the prompt once all handlers are done, so what a later one leaves is what counts.
+	const options = { skills: [skill("a", 40), skill("b", 80)] };
+	await begin(options);
+	options.skills = [skill("a", 40)];
+	assert.deepEqual((await report()).slice(0, -1), ["Skills: 1 loaded, 1 described in the prompt.", "Largest descriptions, same estimate:", "  10 a"]);
+	await r.replace("new", "session-2");
+	assert.deepEqual(await report(), ["Skills: unknown until the next prompt."]);
+});
+
 run("the project's checks come from its files, framed as their text and never run", async (r) => {
 	writeFileSync(join(r.repo, "Makefile"), "lint:\n\ttouch linted\ntest:\n\ttouch tested\n");
 	writeFileSync(join(r.repo, "AGENTS.md"), "`make test` must pass before you finish.\n");
@@ -1061,11 +1158,19 @@ run("work for later is set from the user's words, agents and repeats only with t
 	const listed = body(await plan({ action: "list" })).split("\n");
 	assert.equal(listed.length, 2);
 	assert.match(listed[1] ?? "", new RegExp(`^${id} active · daily 09:00 · next [^·]+ · until [^·]+ · review on codex, gpt-9-sol: check CI$`));
-	assert.match(body(await plan({ action: "pause", id })), /^s\w+ paused/);
-	// Resuming agent work asks again.
-	answer = false;
-	assert.equal(body(await plan({ action: "resume", id })), "The user said no; it stays paused.");
-	assert.match(body(await plan({ action: "cancel", id })), /cancelled/);
+	const calls = mock.method(Core.prototype, "call");
+	try {
+		assert.match(body(await plan({ action: "pause", id })), /^s\w+ paused/);
+		// Resuming agent work asks again.
+		answer = false;
+		assert.equal(body(await plan({ action: "resume", id })), "The user said no; it stays paused.");
+		assert.match(body(await plan({ action: "cancel", id })), /cancelled/);
+		await assert.rejects(plan({ action: "cancel", id: "s0" }), /no schedule `s0`/);
+	} finally {
+		calls.mock.restore();
+	}
+	// Only the resume looks the schedule up first, for its dialog.
+	assert.deepEqual(calls.mock.calls.map((call) => call.arguments[0]), ["schedule.set", "schedule.list", "schedule.set", "schedule.set"]);
 
 	// When the reminder is due the session gets it, once, and it starts a turn.
 	const file = join(r.home, ".local/state/oms/schedules/book.json");
@@ -1218,11 +1323,32 @@ run("a pending approval cannot create or resume a schedule after the session lea
 	assert.equal(book()[0].state, "paused");
 });
 
+test("a failed delivery receipt is told in its own session, never in the one that follows", async () => {
+	const notes: string[] = [];
+	const branch: object[] = [];
+	const receipts: ((error: Error) => void)[] = [];
+	const pi = { on: () => {}, sendMessage: (message: object) => branch.push({ ...message, type: "custom_message" }) };
+	const core = { call: () => new Promise((_, reject) => receipts.push(reject)) };
+	let here = true;
+	const guard = () => () => assert.ok(here, "Session changed");
+	const { fired } = schedules(pi as never, core as never, () => false, () => true, guard);
+	const ctx = { sessionManager: { getSessionId: () => "here", getBranch: () => branch }, ui: { notify: (note: string) => notes.push(note) } };
+	const schedule = { id: "s1", session: "here", created_at: 1, when: { kind: "every", minutes: 5 }, do: { kind: "remind", text: "stretch" } };
+	for (const due of [1, 2]) fired({ schedule, fire: { due, outcome: "reminded" }, earlier: false } as never, ctx as never);
+	assert.equal(receipts.length, 2);
+	for (const fail of receipts) {
+		fail(new Error("another process holds the schedules"));
+		await new Promise((next) => setImmediate(next));
+		here = false; // The second reply comes after /new.
+	}
+	assert.deepEqual(notes, ["Could not confirm delivery of s1. The schedule remains in the Agent Hub."]);
+});
+
 test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {
 	const mk = (id: string, session: string) => ({ id, action: "ask", mode: "read_only", task: "t", cwd: "/w", session, provider: "codex", status: "succeeded", created_at: 1, attempts: [], route: [], changed_files: [] }) as unknown as Run;
 	const all = [...Array.from({ length: 200 }, (_, i) => mk(`o${i}`, "other")), mk("mine", "session-1")];
 	let tool: { execute(...args: unknown[]): Promise<{ content: { text: string }[] }> } | undefined;
-	const pi = { registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;
+	const pi = { on() {}, registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;
 	const lists: (string | undefined)[] = [];
 	const core = {
 		// The core filters by session, then cuts to the limit, newest first.
@@ -1460,6 +1586,29 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	assert.match(r.notes.at(-1) ?? "", /not done because you went on/);
 	await r.command("handoff");
 	assert.match(r.notes.at(-1) ?? "", /Ask for it in your own words/);
+});
+
+run("a handoff in place needs known context and space for a reply", async (r) => {
+	r.ctx.mode = "rpc";
+	const current = r.ctx.model;
+	const target = { ...current, id: "fixture-small", contextWindow: 128_000 };
+	r.ctx.modelRegistry.getAvailable = () => [current, target];
+	const brief = { goal: "goal", next: "next", model: target.id };
+	const change = () => r.tool("oms_handoff", { ...brief, fresh: false });
+	for (const tokens of [undefined, null, -1, 128_000, 128_001]) {
+		r.ctx.getContextUsage = () => tokens === undefined ? undefined : { tokens, contextWindow: 400_000 };
+		await assert.rejects(change(), tokens == null || tokens < 0 ? /unknown/ : /no reply space/);
+		assert.equal(r.ctx.model, current);
+	}
+	r.ctx.getContextUsage = () => ({ tokens: 127_999, contextWindow: 400_000 });
+	assert.equal((await change()).details.state, "switched");
+	assert.equal(r.ctx.model, target);
+	assert.match(r.notes.at(-1) ?? "", /127999 context tokens; cache reuse is unknown/);
+	await r.emit("agent_settled", { aborted: false });
+	assert.ok(!r.notes.includes("sent /oms handoff"));
+	// A fresh session need not fit the old conversation.
+	r.ctx.getContextUsage = () => undefined;
+	assert.equal((await r.tool("oms_handoff", brief)).terminate, true);
 });
 
 run("a review can cover commits and says when there is nothing to see", async (r) => {
@@ -1956,7 +2105,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	r.ctx.mode = "rpc";
 	r.ctx.hasPendingMessages = () => false;
 	const said = () => r.messages.map(({ message }) => message.content as string);
-	// Away from Pi the user hears of each end, pause and question that is not their own doing.
+	// Away from Pi the user hears of each end and pause that is not their own doing, and of a question that waits.
 	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
 	writeFileSync(join(r.home, ".config/oms/config.toml"), '[notify]\ndesktop = true\nvia = "notify-send"\n');
 	const log = join(r.home, "notices");
@@ -1967,6 +2116,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 			const [title = "", text = ""] = line.split("|");
 			return /^OMS: \d+ updates$/.test(title) ? text.split("; ") : [title.replace(/^OMS: /, "")];
 		});
+	const count = (title: string) => told().filter((t) => t === title).length;
 	// The check says something new each time; the same failure is still the same. Its log
 	// names a cause, which the core recorded and the model is told as a hint.
 	const check = "echo took $$ ms; echo could not resolve host: example.invalid; grep -q done a.txt";
@@ -1976,7 +2126,11 @@ run("a goal the model started goes on after each turn until its check passes", a
 	const asked: string[] = [];
 	let yes = false;
 	r.ctx.hasUI = true;
-	r.ctx.ui.confirm = async (title: string, text: string) => (asked.push(`${title}\n${text}`), yes);
+	r.ctx.ui.confirm = async (title: string, text: string) => {
+		// The first waits until the user is told of it; the others are answered at once.
+		if (asked.push(`${title}\n${text}`) === 1) await until("the question's notice", () => count("a goal waits for your approval") === 1);
+		return yes;
+	};
 	await assert.rejects(r.tool("oms_goal", start), /The user did not approve the goal's commands/);
 	await assert.rejects(r.tool("oms_goal", { ...start, check: "true\tx" }), /tabs or control characters, which cannot be shown as they are/);
 	yes = true;
@@ -2078,11 +2232,10 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await userTurn(r, "for a few seconds", { action: "set", objective: "never", check: "sleep 30; touch late", hours: 0.001 });
 	await until("the time limit", () => said().length > seen);
 	assert.match(said().at(-1) ?? "", /^goal stopped after [^(]*\(sleep 30; touch late: timed_out\)/);
-	// Escape and the Agent Hub are the user's own: no notice for those pauses.
-	const count = (title: string) => told().filter((t) => t === title).length;
+	// Escape and the Agent Hub are the user's own: no notice for those pauses, nor for a question answered at once.
 	await until("the last notice", () => count("goal stopped") === 3);
-	assert.deepEqual([count("goal met"), count("goal paused"), count("a goal waits for your approval")], [1, 3, asked.length]);
-	assert.equal(told().length, 7 + asked.length);
+	assert.deepEqual([count("goal met"), count("goal paused"), count("a goal waits for your approval")], [1, 3, 1]);
+	assert.equal(told().length, 8);
 });
 
 run("a goal with criteria is met only by runs of the commands the user approved for them, and the model clears it while it runs", async (r) => {

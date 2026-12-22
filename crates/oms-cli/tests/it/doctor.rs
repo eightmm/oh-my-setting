@@ -69,13 +69,20 @@ esac"#,
         ),
     );
     let settings = format!(
-        r#"{{"packages":["{}","npm:@ian-pascoe/pi-lsp@0.15.6","npm:pi-mobile@0.3.0"]}}"#,
+        r#"{{"packages":["{}","npm:@ian-pascoe/pi-lsp@0.15.6","npm:pi-mobile@0.3.0","npm:@howaboua/pi-unicode-charts@0.1.6"]}}"#,
         share.display()
     );
     rig.put(".pi/agent/settings.json", &settings);
-    for (name, version) in [("@ian-pascoe/pi-lsp", "0.15.6"), ("pi-mobile", "0.3.0")] {
+    for (name, version) in [
+        ("@ian-pascoe/pi-lsp", "0.15.6"),
+        ("pi-mobile", "0.3.0"),
+        ("@howaboua/pi-unicode-charts", "0.1.6"),
+    ] {
         let file = format!(".pi/agent/npm/node_modules/{name}/package.json");
-        rig.put(&file, &format!(r#"{{"version":"{version}"}}"#));
+        rig.put(
+            &file,
+            &format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+        );
     }
     rig.put(
         ".local/state/oms/packages",
@@ -137,6 +144,10 @@ fn doctor_names_what_runs_beside_oms_and_keeps_secrets_off_the_screen() {
         "Pi mobile",
         &["unsupported version", "0.3.0", "tested with 0.4.0", "yours"],
     );
+    seen(
+        "Pi charts",
+        &["unsupported version", "0.1.6", "tested with 0.1.7", "yours"],
+    );
     seen("tmux", &["ready", "3.4"]);
     seen("git", &["ready", "2.43.0"]);
     seen("ssh", &["ready", "9.6"]);
@@ -187,6 +198,7 @@ fn doctor_says_what_is_wrong_and_never_fails_for_a_missing_tool() {
     assert!(line(&all, "OMS extension").contains("unsupported version"));
     assert!(line(&all, "OMS extension").contains("protocol 1; oms is"));
     assert!(line(&all, "Pi lsp").contains("available"));
+    assert!(line(&all, "Pi charts").contains("scripts/install.sh --with charts"));
     assert!(
         line(&all, "Pi mobile").contains("0.4.0"),
         "settings name it, its files are those of 0.3.0"
@@ -216,7 +228,9 @@ fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
     let all = deep(&rig);
     assert!(line(&all, "Pi settings").contains("cannot read settings.json"));
     assert!(line(&all, "Pi ").contains("unsupported version"));
-    assert!(!all.iter().any(|l| l.contains("install it: scripts")));
+    // The child profile is none of Pi's packages, so what is known of it is still said.
+    let offered = all.iter().filter(|l| l.contains("install it: scripts"));
+    assert_eq!(offered.collect::<Vec<_>>(), [line(&all, "Pi subagents")]);
 
     rig.put(
         "else/settings.json",
@@ -225,6 +239,247 @@ fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
     rig.env
         .push(("PI_CODING_AGENT_DIR".into(), "~/else".into()));
     assert!(line(&deep(&rig), "Pi mobile").contains("its files are missing"));
+}
+
+#[test]
+fn doctor_advises_for_a_package_only_what_the_installer_would_do() {
+    let rig = rigged();
+    let packages = [
+        ("lsp", "@ian-pascoe/pi-lsp", "0.15.6"),
+        ("mobile", "pi-mobile", "0.4.0"),
+        ("charts", "@howaboua/pi-unicode-charts", "0.1.7"),
+    ];
+    let fill = |text: &str, (label, name, tested): (&str, &str, &str)| {
+        text.replace("PIN", &format!("npm:{name}@{tested}"))
+            .replace("OLD", &format!("npm:{name}@0.0.9"))
+            .replace("TESTED", tested)
+            .replace("LABEL", label)
+            .replace("NAME", name)
+    };
+    let (pin, older, both) = (r#""PIN""#, r#""OLD""#, r#""PIN","OLD""#);
+    let off = r#"{"source":"PIN","extensions":[]}"#;
+    let old = r#"{"name":"NAME","version":"0.0.9"}"#;
+    let other = r#"{"name":"pi-other","version":"TESTED"}"#;
+    let (unsupported, gone) = ("unsupported version", "not installed");
+    let tested = "tested with TESTED";
+    let bad = "PIN is in Pi's settings but its files are missing or damaged";
+    let with = "run scripts/install.sh --with LABEL";
+    let again = "run scripts/install.sh --without LABEL, then --with LABEL";
+    let twice = "Pi's settings name it more than once";
+    // Pi's settings, the installer's record and the manifest, if any; then the row.
+    for (listed, record, manifest, state, note) in [
+        // Alone, --with refuses its own pin over other files.
+        (pin, "PIN", old, unsupported, vec![tested, again]),
+        (pin, "PIN", other, gone, vec![bad, again]),
+        (
+            pin,
+            "PIN",
+            r#"{"version":"TESTED"}"#,
+            gone,
+            vec![bad, again],
+        ),
+        (pin, "PIN", "{", gone, vec![bad, again]),
+        (pin, "PIN", "", gone, vec![bad, again]),
+        // It upgrades an older one of its own.
+        (older, "OLD", old, unsupported, vec![tested, with]),
+        // The user's own stays, also one beside ours, which --without would take too.
+        (pin, "OLD", old, unsupported, vec!["yours", tested]),
+        (pin, "OLD", "{", gone, vec![bad]),
+        (both, "PIN", old, unsupported, vec![tested, twice]),
+        // What is switched off would come back switched on.
+        (off, "PIN", old, "disabled", vec!["installed by OMS"]),
+        (off, "PIN", "{", gone, vec![bad]),
+    ] {
+        let all = |text: &str, by: &str| packages.map(|p| fill(text, p)).join(by);
+        let settings = format!(r#"{{"packages":[{}]}}"#, all(listed, ","));
+        rig.put(".pi/agent/settings.json", &settings);
+        rig.put(".local/state/oms/packages", &all(record, "\n"));
+        for p in packages {
+            let file = format!(".pi/agent/npm/node_modules/{}/package.json", p.1);
+            rig.put(&file, &fill(manifest, p));
+            if manifest.is_empty() {
+                fs::remove_file(rig.home.join(file)).unwrap();
+            }
+        }
+        let tools = rig.json(&["doctor"])["tools"].take();
+        for p in packages {
+            let mut rows = tools.as_array().unwrap().iter();
+            let row = rows.find(|t| t["name"] == format!("Pi {}", p.0)).unwrap();
+            let want = (&json!(state), &json!(fill(&note.join("; "), p)));
+            assert_eq!((&row["state"], &row["note"]), want, "{listed} {manifest}");
+        }
+    }
+    // There, but not to be read, is not the same as damaged.
+    let settings = fill(r#"{"packages":["PIN"]}"#, packages[1]);
+    rig.put(".pi/agent/settings.json", &settings);
+    let file = rig
+        .home
+        .join(".pi/agent/npm/node_modules/pi-mobile/package.json");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let all = lines(&rig);
+    let row = line(&all, "Pi mobile");
+    assert!(
+        row.contains("not configured") && row.contains("cannot read"),
+        "{row}"
+    );
+    assert!(!row.contains("install.sh"), "{row}");
+}
+
+#[test]
+fn a_child_profile_is_installed_only_where_a_run_would_take_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let put = |file: &str, text: &str| rig.put(&format!(".local/share/oms/{file}"), text);
+    // One in the main session is no child profile.
+    let settings = r#"{"packages":["npm:pi-subagents@0.91.0"]}"#;
+    rig.put(".pi/agent/settings.json", settings);
+    let model = json!({"provider": "loop", "id": "m", "baseUrl": "http://127.0.0.1:1/v1",
+        "api": "openai-completions", "contextWindow": 32768, "maxTokens": 1024});
+    let catalog = json!({"id": "1", "data": {"models": [model]}});
+    rig.put("pi.models", &catalog.to_string());
+    let mut core = rig.serve();
+    let ask = json!({"action": "ask", "task": "x", "cwd": rig.repo, "details": true,
+        "provider": "pi", "model": "loop/m",
+        "requirements": {"backend": "pi-subagents", "preference": "local-only"}});
+    let again = "--without subagents, then --with";
+    // The same files, as `doctor` shows them and as the check before a run takes them.
+    let mut look = |what: &str, state: &str, words: &str| {
+        let tools = rig.json(&["doctor"])["tools"].clone();
+        let mut rows = tools.as_array().unwrap().iter();
+        let row = rows.find(|t| t["name"] == "Pi subagents").unwrap();
+        let note = row["note"].as_str().unwrap();
+        assert_eq!(row["state"], state, "{what}: {row}");
+        assert!(note.contains(words), "{what}: {row}");
+        // Only damaged files of ours are to be taken out first.
+        let damaged = [again, "entry missing"].contains(&words);
+        assert_eq!(note.contains("--without"), damaged, "{what}: {row}");
+        let routes = core.call("route.resolve", ask.clone()).unwrap()["routes"].take();
+        let said = routes[0]["excluded"].as_str().unwrap_or_default();
+        let refused = said.strip_prefix("no private child host: ");
+        assert_eq!(routes[0]["backend"], "pi-subagents", "{what}: {routes}");
+        if state == "installed" {
+            // The files pass, but the fixture has no serving model. Installation
+            // must not override the independent health check.
+            assert_eq!(routes[0]["health"]["up"], false, "{what}: {routes}");
+            assert!(!said.is_empty() && refused.is_none(), "{what}: {routes}");
+            assert_eq!(routes[0]["health"]["why"], said, "{what}: {routes}");
+        } else {
+            let why = refused.unwrap_or_else(|| panic!("{what}: {routes}"));
+            if !["available", "unsupported version"].contains(&state) {
+                assert!(note.contains(why), "{note}: {said}");
+            }
+        }
+        row["version"].clone()
+    };
+    let share = rig.home.join(".local/share/oms");
+    let profile = share.join("subagents");
+    look("nothing", "available", "install.sh --with subagents");
+    assert!(!profile.exists(), "doctor made a profile");
+
+    let package = "subagents/npm/node_modules/pi-subagents";
+    let (mark, record) = ("subagents/.oms-profile", "subagents/packages");
+    let manifest = &format!("{package}/package.json");
+    let entry = &format!("{package}/bundle/index.js");
+    let named = |name: &str, version: &str, entry: &str| {
+        json!({"name": name, "version": version, "pi": {"extensions": [entry]}}).to_string()
+    };
+    let pinned = named("pi-subagents", "0.91.0", "./bundle/index.js");
+    let (pin, ours) = ("npm:pi-subagents@0.91.0\n", "pi/src/child.ts");
+    let install = || {
+        put(mark, "oms\n");
+        put(record, pin);
+        put(manifest, &pinned);
+        put(entry, "");
+        put(ours, "");
+    };
+    install();
+    assert_eq!(look("whole", "installed", "runtime not probed"), "0.91.0");
+    let moved = share.join("moved");
+    fs::rename(&profile, &moved).unwrap();
+    std::os::unix::fs::symlink(&moved, &profile).unwrap();
+    look("linked profile", "not configured", "unmanaged");
+    fs::remove_file(&profile).unwrap();
+    fs::rename(&moved, &profile).unwrap();
+    // A run reads no settings of this profile or of the main session, so they decide nothing.
+    put("subagents/settings.json", "{ // mine\n}");
+    rig.put(".pi/agent/settings.json", "{ // mine\n}");
+    look("whole", "installed", "runtime not probed");
+
+    // Records that the installer refuses, whatever it is asked.
+    let mixed = format!("{pin}npm:mine@1.0.0\n");
+    let latest = "npm:pi-subagents@latest\n";
+    let theirs = "unmanaged";
+    let malformed = format!("{pin}npm:pi-subagents@0..2\n");
+    let three = pin.repeat(3);
+    let long = format!("{pin}{}npm:mine@1.0.0\n", "\n".repeat(256));
+    let other = [
+        named("pi-other", "0.91.0", "./bundle/index.js"),
+        named("pi-subagents", "0.90.0", "./bundle/index.js"),
+        named("pi-subagents", "0.91.0", "./index.ts"),
+        format!("{}{pinned}", " ".repeat(65536)),
+    ];
+    for (file, text, state, words) in [
+        (mark, None, "not configured", "unmanaged"),
+        (mark, Some("mine\n"), "not configured", "unmanaged"),
+        (record, None, "not configured", "unmanaged"),
+        (record, Some(&mixed), "not configured", theirs),
+        (record, Some(latest), "not configured", theirs),
+        (record, Some(&malformed), "not configured", theirs),
+        (record, Some(&three), "not configured", theirs),
+        (record, Some(&long), "not configured", "cannot read"),
+        (manifest, None, "not installed", again),
+        (manifest, Some("{"), "not installed", again),
+        (manifest, Some(&other[0]), "not installed", again),
+        (manifest, Some(&other[1]), "not installed", again),
+        (manifest, Some(&other[2]), "not installed", again),
+        (manifest, Some(&other[3]), "not configured", "cannot read"),
+        (entry, None, "not installed", "entry missing"),
+        (ours, None, "not installed", "install.sh --pi"),
+    ] {
+        match text {
+            Some(text) => put(file, text),
+            None => fs::remove_file(share.join(file)).unwrap(),
+        }
+        look(&format!("{file} {text:.99?}"), state, words);
+        install();
+    }
+    put(record, "npm:pi-subagents@0.90.0\n");
+    let version = look("older", "unsupported version", "tested with 0.91.0; run");
+    assert_eq!(version, "0.90.0");
+    install();
+    // Both pins, as the installer keeps them during an upgrade. If Pi was done with it, all
+    // that `--with` has left to do is this record.
+    put(record, &format!("npm:pi-subagents@0.90.0\n{pin}"));
+    let finish = "possible interrupted upgrade; run scripts/install.sh --with subagents";
+    look("interrupted", "not installed", finish);
+    put(record, pin);
+    look("finished", "installed", "runtime not probed");
+
+    // There, but not to be read, is not the same as not there. A pipe keeps nobody waiting.
+    for file in [mark, record, manifest, entry, ours] {
+        let path = share.join(file);
+        fs::remove_file(&path).unwrap();
+        let made = Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        look(file, "not configured", "cannot read");
+        fs::remove_file(&path).unwrap();
+        install();
+    }
+    let mode = |mode| fs::set_permissions(&profile, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    if fs::read_dir(&profile).is_err() {
+        look("closed", "not configured", "cannot read");
+    }
+    mode(0o700);
+
+    // As `--without subagents` leaves it.
+    fs::remove_file(share.join(record)).unwrap();
+    fs::remove_dir_all(share.join(package)).unwrap();
+    look("removed", "available", "install.sh --with subagents");
+    // Neither of the two loaded it or asked a model.
+    assert!(!rig.read("calls").contains("subagents"));
+    assert_eq!(rig.model_calls(), [""; 0]);
 }
 
 #[test]
