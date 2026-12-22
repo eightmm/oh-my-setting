@@ -25,6 +25,10 @@ const MAX_LINE: usize = 300;
 fn set(patterns: &[&str]) -> RegexSet {
     RegexSet::new(patterns).expect("static pattern")
 }
+/// `\b` makes the engine crawl from the first character beyond ASCII on, such as the `✔`
+/// of a passed test or the `█` of a bar. A pattern that has to read whole lines spells the
+/// ends of a word `(^|\W)` and `(\W|$)` instead, which match the same lines. One that starts
+/// with fixed words skips to them and may keep `\b`.
 fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("static pattern")
 }
@@ -35,7 +39,7 @@ static ROUTINE: LazyLock<RegexSet> = LazyLock::new(|| {
     set(&[
         // cargo, which aligns its verbs to the right, and cargo test.
         r"^ {1,9}(Compiling|Checking|Building|Downloading|Downloaded|Fresh|Documenting|Updating|Locking|Adding|Unpacking|Installing|Running|Dirty|Blocking|Packaging|Verifying|Scraping|Doc-tests) \S",
-        r"^test\S*( .+)? \.\.\. (ok|(ignored|skipped)\b.*)$",
+        r"^test\S*( .+)? \.\.\. (ok|(ignored|skipped)(\W.*)?)$",
         r"^running \d+ tests?$",
         r"^test result: ok\. 0 passed; 0 failed;",
         r"^ +PASS \[ *[\d.]+s\] ",
@@ -46,7 +50,7 @@ static ROUTINE: LazyLock<RegexSet> = LazyLock::new(|| {
         r"^ *(Collecting|Downloading|Using cached|Requirement already satisfied:|Preparing metadata|Getting requirements|Installing build|Building wheel for) ?\S",
         // node --test as text and as TAP, jest and vitest.
         r"^\s*[✔✓√▶] ",
-        r"^\s*(ok \d+\b|# Subtest: )",
+        r"^\s*(ok \d+(\W|$)|# Subtest: )",
         r"^\s+(---|\.\.\.|duration_ms: [\d.]+|type: '\w+')$",
         r"^\s*PASS +\S+\.\w+",
         r"^npm (http|timing|sill|verb) ",
@@ -74,9 +78,9 @@ static BAR: LazyLock<Regex> = LazyLock::new(|| {
 static STEP: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
         r"\d{1,3}%\|[^|]*\| *\d+/",
-        r"|(?i)(\b|_)(epoch|step|iter|iteration|batch)s?\b[\s:=\[('\x22#]*\d.*",
-        r"(\b|_)(loss|lr|acc|accuracy|ppl|perplexity|grad_norm|eta|it/s|s/it|tok/s|samples/s|learning_rate)\b",
-        r"|(?i)(\b|_)(loss|lr|learning_rate)\b.*(\b|_)(epoch|step|iter|iteration|batch)s?\b[\s:=\[('\x22#]*\d",
+        r"|(?i)(^|\W|_)(epoch|step|iter|iteration|batch)s?[\s:=\[('\x22#]+\d.*",
+        r"(\W|_)(loss|lr|acc|accuracy|ppl|perplexity|grad_norm|eta|it/s|s/it|tok/s|samples/s|learning_rate)(\W|$)",
+        r"|(?i)(^|\W|_)(loss|lr|learning_rate)\W(.*(\W|_))?(epoch|step|iter|iteration|batch)s?[\s:=\[('\x22#]+\d",
     ))
 });
 /// A step row only holds plain training steps. Anything about evaluation, a best
@@ -84,7 +88,7 @@ static STEP: LazyLock<Regex> = LazyLock::new(|| {
 /// data written as JSON, is not one: it stays, even if it sits inside a step line.
 static MILESTONE: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i)\b(best|saved|saving|checkpoint\w*|early.stop\w*|diverge\w*|overflow\w*|skipp\w*|reduc\w*)\b",
+        r"(?i)(^|\W)((best|saved|saving)(\W|$)|checkpoint|early.stop|diverge|overflow|skipp|reduc)",
         r"|(?i:(?:^|[^a-z])(?:eval|val|valid|test|f1|auc|bleu|rouge|precision|recall|restor))",
         r#"|[{\[]\s*["']"#,
     ))
@@ -92,8 +96,8 @@ static MILESTONE: LazyLock<Regex> = LazyLock::new(|| {
 // `INF message` is a log level, not the first non-finite measurement.
 static NOT_FINITE: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i)^\s*(?:[+-]?nan\b|[+-]inf\b|inf(?:\s*$|[,;\]]))",
-        r#"|(?:\S\s+|[:=(\["',])[+-]?(?:inf|nan)\b"#,
+        r"(?i)^\s*(?:(?:[+-]?nan|[+-]inf)(\W|$)|inf(?:\s*$|[,;\]]))",
+        r#"|(?:\S\s+|[:=(\["',])[+-]?(?:inf|nan)(\W|$)"#,
     ))
 });
 /// What differs between two steps of one series is a number or a bar.
@@ -115,16 +119,16 @@ static PROBE_BAD: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// A carriage return is progress only between states like these.
 static PROGRESS: LazyLock<Regex> =
-    LazyLock::new(|| pattern(r"(?i)\d ?%|\d+/\d+|\d ?[kmg]i?b\b|\beta\b|it/s|--:--"));
+    LazyLock::new(|| pattern(r"(?i)\d ?%|\d+/\d+|\d ?[kmg]i?b(\W|$)|(^|\W)eta(\W|$)|it/s|--:--"));
 /// A difference shows lines of other texts; none of them is noise here.
 static DIFF: LazyLock<Regex> =
     LazyLock::new(|| pattern(r"(?m)^diff (--git|-\w+) |^--- .+\n\+\+\+ "));
 
 static FAILED: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i:\b(error|errors|fatal|panicked|exception|segmentation fault|undefined reference|out of memory|killed|failed|failures?|not ok|no such file|command not found|assertion)\b)",
-        r"|(?i:\b(illegal memory access|device.side assert|oom[_ -]?kill\w*|out_of_memory|time limit exceeded)\b)",
-        r"|\w(Error|Exception)\b|^E {2,}|\bFAIL\b|^\s*[✖✗×] |^Traceback |^---- .+ ----$",
+        r"(?i:(^|\W)(error|errors|fatal|panicked|exception|segmentation fault|undefined reference|out of memory|killed|failed|failures?|not ok|no such file|command not found|assertion)(\W|$))",
+        r"|(?i:(^|\W)(illegal memory access|device.side assert|oom[_ -]?kill\w*|out_of_memory|time limit exceeded)(\W|$))",
+        r"|\w(Error|Exception)(\W|$)|^E {2,}|(^|\W)FAIL(\W|$)|^\s*[✖✗×] |^Traceback |^---- .+ ----$",
     ))
 });
 /// A failed check comes first, with what was expected and what came up to the next blank line.
@@ -156,16 +160,17 @@ static CHECKPOINT: LazyLock<Regex> = LazyLock::new(|| {
 /// Numeric throughput rates, avoiding prose mentions of throughput.
 static THROUGHPUT: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i)\b\d+(?:\.\d+)?\s*(?:tok(?:ens?)?|samples?|examples?|steps?|iters?|it|img|images?|frames?|rows?|items?|req(?:uests?)?)/(?:s|sec)\b",
-        r"|(?i)\b\d+(?:\.\d+)?\s*(?:s/it|ms/step|ms/iter|tflops|gflops|fps|[mgk]b/s)\b",
-        r"|(?i)\bthroughput\b[\s:=]+\d+(?:\.\d+)?",
+        r"(?i)(^|\W)\d+(?:\.\d+)?\s*(?:tok(?:ens?)?|samples?|examples?|steps?|iters?|it|img|images?|frames?|rows?|items?|req(?:uests?)?)/(?:s|sec)(\W|$)",
+        r"|(?i)(^|\W)\d+(?:\.\d+)?\s*(?:s/it|ms/step|ms/iter|tflops|gflops|fps|[mgk]b/s)(\W|$)",
+        r"|(?i)(^|\W)throughput[\s:=]+\d",
     ))
 });
-/// Wall-clock or elapsed durations with explicit units or clock format.
+/// Wall-clock or elapsed durations with explicit units or clock format. `done` and `in`
+/// are at most 60 characters apart, counting the two beside them.
 static WALL_TIME: LazyLock<Regex> = LazyLock::new(|| {
     pattern(concat!(
-        r"(?i)\b(?:wall[_ -]?time|elapsed(?:[_ -]?time)?|total[_ -]?time|train(?:ing)?[_ -]?time|runtime|duration)\b[\s:=]+\d+(?:\.\d+)?(?:\s*(?:ms|s|sec|m|min|h|hr)\b|:\d{2})",
-        r"|(?i)\b(?:done|finished|completed)\b.{0,60}\bin\s+(?:\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h|hr)\b|\d{1,2}:\d{2}(?::\d{2})?)",
+        r"(?i)(^|\W)(?:wall[_ -]?time|elapsed(?:[_ -]?time)?|total[_ -]?time|train(?:ing)?[_ -]?time|runtime|duration)[\s:=]+\d+(?:\.\d+)?(?:\s*(?:ms|s|sec|m|min|h|hr)(\W|$)|:\d{2})",
+        r"|(?i)(^|\W)(?:done|finished|completed)\W(?:.{0,58}\W)?in\s+(?:\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h|hr)(\W|$)|\d{1,2}:\d{2}(?::\d{2})?)",
     ))
 });
 
@@ -235,10 +240,11 @@ fn settled(line: &str) -> (&str, usize) {
 }
 
 fn is_step(line: &str) -> bool {
-    STEP.is_match(line)
-        && !MILESTONE.is_match(line)
-        && !FAILED.is_match(&NONE_FAILED.replace_all(line, ""))
-        && !WARNED.is_match(&NONE_FAILED.replace_all(line, ""))
+    if !STEP.is_match(line) || MILESTONE.is_match(line) {
+        return false;
+    }
+    let line = NONE_FAILED.replace_all(line, "");
+    !FAILED.is_match(&line) && !WARNED.is_match(&line)
 }
 
 /// Which lines are noise. Nothing is said about rows too short to matter.
@@ -271,9 +277,9 @@ fn noise(lines: &[&str]) -> Vec<bool> {
         if plain.trim().is_empty() {
             continue;
         }
-        let probe = PROBE_OK.is_match(&plain) && !PROBE_BAD.is_match(&plain);
         let bar = plain.contains('%') && BAR.is_match(&plain);
-        if bar || probe || ROUTINE.is_match(&plain) {
+        let probe = || PROBE_OK.is_match(&plain) && !PROBE_BAD.is_match(&plain);
+        if bar || ROUTINE.is_match(&plain) || probe() {
             if significant(&plain, bar) {
                 row(&mut steps, &mut noise);
             } else {
@@ -992,6 +998,51 @@ mod tests {
             }
         }
         assert_eq!(at, raw.len());
+    }
+
+    #[test]
+    fn a_word_ends_where_a_boundary_would_be() {
+        // What the patterns for whole lines spell out, and what it stands for.
+        let spelled = [
+            (r"\W(?:.{0,58}\W)?in", r"\b.{0,60}\bin"),
+            (r"\W(.*(\W|_))?", r"\b.*(\b|_)"),
+            (r"s?[\s:=\[('\x22#]+\d", r"s?\b[\s:=\[('\x22#]*\d"),
+            (r"(\W.*)?", r"\b.*"),
+            (r"(^|\W|_)", r"(\b|_)"),
+            (r"(\W|_)", r"(\b|_)"),
+            (r"(^|\W)", r"\b"),
+            (r"(\W|$)", r"\b"),
+        ];
+        let whole = [&FAILED, &NOT_FINITE, &MILESTONE, &STEP, &PROGRESS]
+            .into_iter()
+            .chain([&THROUGHPUT, &WALL_TIME])
+            .map(|pattern| pattern.as_str())
+            .chain(ROUTINE.patterns().iter().map(String::as_str));
+        let whole: Vec<&str> = whole.collect();
+        for (edge, _) in spelled {
+            assert!(whole.iter().any(|text| text.contains(edge)), "no {edge}");
+        }
+
+        let words = "error|KeyError|FAIL|oom_killer|nan|-inf|best|early stopping|eta|2 MB|ok 3|\
+            12.5 tok/s|throughput: 3|runtime=4 s|step 5 loss|steps5 loss|lr epoch 7|lr_epoch 7|\
+            test a ... ignored";
+        let apart = [60, 61].map(|count| format!("done{}in 5 s", ".".repeat(count)));
+        // Nothing, a space, parts of a word and other characters, in ASCII and beyond.
+        let beside = ["", " ", "_", "7", "é", "\u{301}", "✔", "\r"];
+        let lines: Vec<String> = (words.split('|').chain(apart.iter().map(String::as_str)))
+            .flat_map(|word| beside.map(|a| beside.map(|b| format!("{a}{word}{b}"))))
+            .flatten()
+            .collect();
+        for text in whole {
+            assert!(!text.contains(r"\b"), "slow beyond ASCII: {text}");
+            let twin = (spelled.iter()).fold(text.to_string(), |t, (a, b)| t.replace(a, b));
+            let (is, was) = (pattern(text), pattern(&twin));
+            for line in &lines {
+                assert_eq!(is.is_match(line), was.is_match(line), "{line:?}: {text}");
+            }
+            let found = lines.iter().filter(|line| is.is_match(line)).count();
+            assert!(twin == text || found > 0, "never matched: {text}");
+        }
     }
 
     #[test]
