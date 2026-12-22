@@ -136,11 +136,20 @@ static ASSERTED: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bassertion\b|
 /// One side of a failed comparison, as Rust's `assert_eq!` prints it.
 static SIDE: LazyLock<Regex> = LazyLock::new(|| pattern(r"^(\s*(left|right)): (.+)$"));
 static WARNED: LazyLock<Regex> = LazyLock::new(|| pattern(r"(?i)\bwarn(ing)?s?\b|Warning\b"));
-/// Totals that count no failure.
+/// Totals that count no failure, unless `NO_TOTAL` matches from where they begin.
 static NONE_FAILED: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
         r"(?i)\b(0|no) (errors?|failed|failures?|warnings?)\b|\b(failed|failures|errors|warnings|fail)(?:[:=]\s*|\s+)0\b",
     )
+});
+/// A zero that is the count of the word before, as in `passed=0 failed=3`, or no count: it
+/// goes on or has a unit of time, as in `Failed 0.42 sec` or Slurm's `FAILED 0:53`. It is
+/// a pattern of its own because to put a group of `NONE_FAILED` back is slow.
+static NO_TOTAL: LazyLock<Regex> = LazyLock::new(|| {
+    pattern(concat!(
+        r"(?i)^(?:(0|no) [a-z]+[:=]\s*[1-9]",
+        r"|[a-z]+(?:[:=]\s*|\s+)0(\.0+)*(\.0*[1-9]|:\d|\s?m?s(ec(ond)?s?)?([^\w=:]|$)))",
+    ))
 });
 /// Numerical or training divergence, beyond plain NaN/Inf tokens.
 static DIVERGED: LazyLock<Regex> = LazyLock::new(|| {
@@ -263,12 +272,30 @@ fn settled(line: &str) -> (&str, usize) {
     }
 }
 
-fn is_step(line: &str) -> bool {
+/// A line without its totals that count no failure. What is left of one that has some is
+/// put together in `scratch`, so that no line of a long log needs a buffer of its own.
+fn without_totals<'a>(line: &'a str, scratch: &'a mut String) -> &'a str {
+    scratch.clear();
+    let mut from = 0;
+    for total in NONE_FAILED.find_iter(line) {
+        if !NO_TOTAL.is_match(&line[total.start()..]) {
+            scratch.push_str(&line[from..total.start()]);
+            from = total.end();
+        }
+    }
+    if from == 0 {
+        return line;
+    }
+    scratch.push_str(&line[from..]);
+    scratch
+}
+
+fn is_step(line: &str, scratch: &mut String) -> bool {
     if !STEP.is_match(line) || MILESTONE.is_match(line) {
         return false;
     }
-    let line = NONE_FAILED.replace_all(line, "");
-    !FAILED.is_match(&line) && !WARNED.is_match(&line)
+    let line = without_totals(line, scratch);
+    !FAILED.is_match(line) && !WARNED.is_match(line)
 }
 
 /// Which lines are noise. Nothing is said about rows too short to matter.
@@ -276,7 +303,7 @@ fn noise(output: &Output<'_>) -> Vec<bool> {
     let lines = &output.lines;
     let mut noise = vec![false; lines.len()];
     let mut steps: Vec<usize> = Vec::new();
-    let mut shape = String::new();
+    let (mut shape, mut scratch) = (String::new(), String::new());
     let row = |steps: &mut Vec<usize>, noise: &mut [bool]| {
         let broken = steps.iter().find(|at| NOT_FINITE.is_match(lines[**at]));
         let last = steps.len().saturating_sub(2);
@@ -310,7 +337,7 @@ fn noise(output: &Output<'_>) -> Vec<bool> {
             } else {
                 noise[at] = true;
             }
-        } else if is_step(&plain) {
+        } else if is_step(&plain, &mut scratch) {
             // A series is made of lines that differ in numbers alone.
             let now = DIGITS.replace_all(&plain, "0");
             if !steps.is_empty() && now != shape {
@@ -493,8 +520,13 @@ impl<'a> Output<'a> {
             }
         }
         room += end;
-        let matches = |at: usize, pattern: &Regex| {
-            !noise[at] && pattern.is_match(&NONE_FAILED.replace_all(settled(at), ""))
+        let mut scratch = String::new();
+        let mut matches = |at: usize, pattern: &Regex| {
+            !noise[at] && {
+                let line = settled(at);
+                // Most lines match nothing, whatever totals they have.
+                pattern.is_match(line) && pattern.is_match(without_totals(line, &mut scratch))
+            }
         };
         let take_near = |at: usize,
                          before: usize,
@@ -1175,6 +1207,66 @@ mod tests {
                 !short.contains(noise_line),
                 "false positive retained {noise_line:?}:\n{short}"
             );
+        }
+    }
+
+    #[test]
+    fn a_time_or_another_count_is_no_total_of_zero() {
+        let kept = |line: &&str| {
+            let log = rows(200, "case 1§ passed 0.41s")
+                + line
+                + "\n"
+                + &rows(200, "case 2§ passed 0.40s");
+            let short = summary(&log, 1000);
+            assert!(short.len() <= 1000, "{}", short.len());
+            short.lines().any(|shown| shown == *line)
+        };
+        // As scripts, CTest, Meson and Slurm's sacct write a failure, and what else is not zero.
+        let failures = [
+            "case 7 failed 0.42s",
+            "case 7 failed: 0.00 s",
+            "case 7 FAILED 0 sec",
+            " 7/9 Test #7: rejects ...........***Failed    0.00 sec",
+            "7/9 unit / rejects   FAIL   0.02s   exit status 1",
+            "1234567  train  gpu  lab  8  FAILED  0:53",
+            "7 tests, 2 errors 0.42s",
+            "failed 0.5% of 2000 requests",
+            "bind failed: 0.0.0.0:80",
+            "warnings=0 errors=0 case 7 failed 0.42s",
+            // The zero counts the word before it, not the one after.
+            "passed=0 failed=3",
+            "passed: 0 failed: 3 skipped: 0",
+            "skipped:0 failed:0 errors:12",
+            "errors=0 warnings=0 failures=1",
+            "cached=0 warnings=2",
+            // A total in the name of a failed test.
+            "---- reports no errors stdout ----",
+        ];
+        let lost: Vec<_> = failures.iter().filter(|line| !kept(line)).collect();
+        assert!(lost.is_empty(), "failures taken for totals: {lost:#?}");
+        let totals = [
+            "7 passed 0 failed 0.42s",
+            "failed 0 in 0.42s",
+            "Passed 7 Failed 0 Skipped 3",
+            "passed=7 failed=0 seconds=0.42",
+            "skipped:0 failed:0 errors:0",
+            "Tests run: 7, Failures: 0, Errors: 0, Skipped: 0",
+            "failures: 0.",
+            "failed 0/7",
+            "failed 0.00% of 2000 requests",
+            "errors=0.0 | failed=0.0",
+            "errors    0.000000",
+            "passed=0 failed=0 errors=0",
+            "passed: 0 failed: 0",
+            "result: 0 failed, 3 passed",
+            "0 errors: all clean",
+        ];
+        let shown: Vec<_> = totals.iter().filter(|line| kept(line)).collect();
+        assert!(shown.is_empty(), "totals taken for failures: {shown:#?}");
+
+        for told in ["upload failed 0.42s", "passed=0 failed=3"] {
+            let steps = rows(20, &format!("step § | loss 1.2 | {told}"));
+            assert_eq!(reduce(&steps).text, steps, "no plain training steps");
         }
     }
 }
