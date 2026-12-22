@@ -704,7 +704,8 @@ class Soak:
         end = self.begun + self.seconds
         self.open_main()
         self.start_goal()
-        while time.monotonic() < end and self.in_a_row < FAILS_IN_A_ROW:
+        # Slow startup must not turn a short run into a check of startup alone.
+        while self.cycle == 0 or (time.monotonic() < end and self.in_a_row < FAILS_IN_A_ROW):
             self.cycle += 1
             start = time.monotonic()
             try:

@@ -96,12 +96,14 @@ class VerdictTest(unittest.TestCase):
         steps = {**STEPS, "restart": lambda self, crash: restart(self, kill)}
         errors = read_late if fault == "panics as it stops" else read_errors
         with tempfile.TemporaryDirectory() as at, contextlib.redirect_stdout(io.StringIO()) as rows:
-            args = argparse.Namespace(binary=Path(at, "oms"), seconds=0.05, interval=0.05)
+            # An already elapsed deadline forces exactly one cycle, even on slow hosts.
+            args = argparse.Namespace(binary=Path(at, "oms"), seconds=0, interval=1)
             args.binary.write_text(CORE % (sys.executable, fault, REPLY))
             with mock.patch.object(soak, "arguments", lambda: args), mock.patch.multiple(soak.Soak, **steps):
                 with mock.patch.object(soak.Core, "_errors", errors):
                     code = soak.main()
         summary = json.loads(rows.getvalue().splitlines()[-1])
+        self.assertEqual(summary["cycles"], 1, fault)
         return code, summary["status"], {row["code"] for row in summary["failures"]}
 
     def test_a_core_without_fault_passes(self):
