@@ -871,6 +871,7 @@ fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_
     let gone = waits("look at one", &rig.repo);
     let broken = waits(&format!("look at two with api_key={secret}"), &rig.repo);
     let late = waits("look at three", &rig.repo);
+    let invalid = waits("bad reset time", &rig.repo);
     let barred = waits("look at four", &sub);
     killed(c);
 
@@ -886,6 +887,9 @@ fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_
     let mut run = load(&late, "run.json");
     run["resume_at"] = json!(run["resume_at"].as_u64().unwrap() + 86400);
     fs::write(runs.join(&late).join("run.json"), run.to_string()).unwrap();
+    let mut run = load(&invalid, "run.json");
+    run["resume_at"] = json!(i64::MIN);
+    fs::write(runs.join(&invalid).join("run.json"), run.to_string()).unwrap();
     // The parser quotes the offending line. Even unlabelled text must stay out of the record.
     let line = format!(
         "x = private-project-text api_key=\u{1b}[31m{secret} api\u{200b}_key={secret} https://me:{}@db {}",
@@ -912,6 +916,7 @@ fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_
             &late,
             "that is after the 24 h that OMS waits for a reset, so it was not started again",
         ),
+        (&invalid, "the saved reset time is invalid"),
         (&barred, "it could not be started again: invalid_request: "),
     ];
     let mut next = String::new();
@@ -952,12 +957,12 @@ fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_
         let route = run["route"].to_string();
         next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
         assert_eq!(c.wait(&next)["status"], "succeeded");
-        assert_eq!((listed(&mut c).len(), rig.model_calls().len()), (6, 1));
+        assert_eq!((listed(&mut c).len(), rig.model_calls().len()), (7, 1));
         killed(c);
     }
     // The command that lists them gives each its line.
     let out = String::from_utf8(rig.cli(&["agents"]).stdout).unwrap();
-    assert_eq!(out.lines().count(), 6, "{out}");
+    assert_eq!(out.lines().count(), 7, "{out}");
     let row = |id: &str| out.lines().find(|l| l.starts_with(id)).unwrap();
     for (id, cause) in causes {
         assert!(row(id).contains(cause), "{out}");

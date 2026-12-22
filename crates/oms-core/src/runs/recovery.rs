@@ -262,7 +262,10 @@ impl Manager {
         if self.store.restart_held(id).map_err(|e| e.message)? {
             return Err("automatic restart was blocked after a storage failure; a worker may have started since that record. Check the transcript, task and restrictions before retrying".into());
         }
-        if at - crate::now() > PARK_LIMIT {
+        if at < 0 {
+            return Err("the saved reset time is invalid, so it was not started again".into());
+        }
+        if at > crate::now().saturating_add(PARK_LIMIT) {
             let hours = PARK_LIMIT / 3600;
             return Err(format!(
                 "that is after the {hours} h that OMS waits for a reset, so it was not started \
