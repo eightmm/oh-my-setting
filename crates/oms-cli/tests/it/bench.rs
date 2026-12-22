@@ -47,19 +47,19 @@ fn a_number_is_recorded_with_its_code_and_compared_with_the_earlier_ones() {
         "{first:?}"
     );
 
-    fs::write(rig.repo.join("val"), "rate: 90\nrate = 125.5\n").unwrap();
+    fs::write(rig.repo.join("val"), "rate: 90\nrate = 125.5 it/s\n").unwrap();
     let text = err(&run(&[CAT]));
     assert!(
         text.contains("25.5% better than the last (100 at "),
         "{text}"
     );
-    fs::write(rig.repo.join("val"), "rate: 80").unwrap();
+    fs::write(rig.repo.join("val"), "rate: 80 it/s").unwrap();
     let text = err(&run(&[CAT]));
     assert!(
         text.contains("36.3% worse than the last (125.5 at ") && !text.contains("best"),
         "{text}"
     );
-    fs::write(rig.repo.join("val"), "rate: 90").unwrap();
+    fs::write(rig.repo.join("val"), "rate: 90 it/s").unwrap();
     let text = err(&run(&[CAT]));
     assert!(
         text.contains("12.5% better than the last (80 at ")
@@ -68,7 +68,7 @@ fn a_number_is_recorded_with_its_code_and_compared_with_the_earlier_ones() {
     );
 
     // Other conditions give no verdict; a failure or a missing number gives no value.
-    let other = run(&["echo rate: 1"]);
+    let other = run(&["echo rate: 1 it/s"]);
     assert!(
         err(&other).contains("incomparable against 90 at ")
             && err(&other).contains("other command"),
@@ -130,6 +130,158 @@ fn a_number_is_recorded_with_its_code_and_compared_with_the_earlier_ones() {
 
 fn head_of(rig: &Rig) -> String {
     rig.git(&["rev-parse", "HEAD"]).trim().into()
+}
+
+#[test]
+fn only_like_for_like_is_better_and_the_reason_is_said() {
+    let rig = Rig::new();
+    // What a run prints is no part of its code.
+    let run = |name: &str, code: &str, flags: &str, printed: &str| {
+        fs::write(rig.repo.join("a.txt"), code).unwrap();
+        rig.put("val", printed);
+        let flags: Vec<_> = flags.split(' ').filter(|w| !w.is_empty()).collect();
+        let words = [&[name, "--metric", "m"], &flags[..], &["--", "cat ~/val"]];
+        bench(&rig, &words.concat())
+    };
+    let speed = "--kind speed --lower --set gpu_model=A100 --set gpu_count=1 --set precision=bf16";
+    let quality = "--kind quality --set dataset=casf --set dataset_version=2016 --set split=test \
+                   --set evaluation_budget=100";
+    let with = |flags: &str, more: &str| format!("{flags} --set {more}");
+    for (name, then, now, said) in [
+        // Less time, a lower score, and a tenth of the work.
+        (
+            "unit",
+            ("--lower".into(), "m: 1.2 s"),
+            ("--lower".into(), "m: 950 ms"),
+            [
+                "incomparable against 1.2 at ",
+                "printed unit differs (s, now ms)",
+            ],
+        ),
+        (
+            "percent",
+            (quality.into(), "m: 0.92"),
+            (quality.into(), "m: 91%"),
+            [
+                "unknown against 0.92 at ",
+                "printed unit differs (none, now %)",
+            ],
+        ),
+        (
+            "budget",
+            (with(speed, "evaluation_budget=1000"), "m: 100"),
+            (with(speed, "evaluation_budget=100"), "m: 12"),
+            [
+                "incomparable against 100 at ",
+                "other evaluation_budget (1000)",
+            ],
+        ),
+        // Never given is not the same as given without saying anything.
+        (
+            "missing",
+            (with(speed, "batch_size=8"), "m: 100"),
+            (with(speed, "batch_size=null"), "m: 12"),
+            [
+                "unknown against 100 at ",
+                ": batch_size not fully known for this run]",
+            ],
+        ),
+        (
+            "partial",
+            (with(quality, "precision=fp32"), "m: 0.8"),
+            (with(quality, "precision=bf16"), "m: 0.9"),
+            [
+                "12.5% higher than the last (0.8 at ",
+                "[partially_comparable: other precision (fp32)]",
+            ],
+        ),
+    ] {
+        run(name, "then", &then.0, then.1);
+        let text = err(&run(name, "now", &now.0, now.1));
+        assert!(said.iter().all(|s| text.contains(s)), "{name}: {text}");
+        assert!(
+            ["better", "worse", "best"]
+                .iter()
+                .all(|w| !text.contains(w)),
+            "{name}: {text}"
+        );
+    }
+    assert!(out(&bench(&rig, &["unit"])).contains("  950 ms m  "));
+
+    // A legacy record cannot establish that its scale matches a newly printed unit.
+    let dir = fs::read_dir(rig.home.join(".local/state/oms/bench")).unwrap();
+    let file = dir
+        .map(|f| f.unwrap().path())
+        .find(|f| f.extension().is_some_and(|e| e == "jsonl"))
+        .unwrap();
+    let old = fs::read_to_string(&file).unwrap();
+    let old = old.lines().map(|line| {
+        let mut record: Value = serde_json::from_str(line).unwrap();
+        assert!(record.as_object_mut().unwrap().remove("unit").is_some());
+        format!("{record}\n")
+    });
+    let old: String = old.collect();
+    fs::write(&file, old).unwrap();
+    let text = err(&run("unit", "later", "--lower", "m: 900 ms"));
+    assert!(
+        text.contains("unknown against 950 at ")
+            && text.contains("printed unit differs (none, now ms)")
+            && !text.contains("better"),
+        "{text}"
+    );
+
+    // Percent change and the change in percentage points are different quantities.
+    for (name, old, new, expected) in [
+        ("gain", "m: 80%", "m: 84%", "5.0% better than"),
+        ("zero", "m: 0%", "m: 4%", "better than"),
+    ] {
+        run(name, "then", quality, old);
+        let text = err(&run(name, "now", quality, new));
+        assert!(
+            text.contains(expected) && text.contains("+4 percentage points"),
+            "{text}"
+        );
+        if name == "zero" {
+            assert!(!text.contains("% better"), "{text}");
+        }
+    }
+
+    // Without the third seed, which only the earlier code ran, this code lost.
+    let mut text = String::new();
+    for (code, seed, printed) in [
+        ("then", 1, "m: 80"),
+        ("then", 2, "m: 82"),
+        ("then", 3, "m: 20"),
+        ("now", 1, "m: 78"),
+        ("now", 2, "m: 81"),
+    ] {
+        let flags = with(quality, &format!("seed={seed}"));
+        text = err(&run("seeds", code, &flags, printed));
+    }
+    assert!(
+        text.contains("1.9% worse than the last on 2 matched seeds (79.5 vs 81 at ")
+            && text.contains(
+                "[comparable: seeds or repeats differ, so each matched seed counts once]"
+            )
+            && text.contains("best so far 82 at ")
+            && !text.contains("better than the last"),
+        "{text}"
+    );
+
+    // The first digits of a number are no number, nor does stderr add any to it.
+    let cut = run("cut", "now", "", "m: 1,234 ns/iter (+/- 56)");
+    assert_eq!(cut.status.code(), Some(1), "{cut:?}");
+    assert!(
+        err(&cut).contains("m is 1,234, not a plain number: no value recorded"),
+        "{cut:?}"
+    );
+    let open = "printf 'm: 80'; echo '5 warnings' >&2";
+    bench(&rig, &["cut", "--metric", "m", "--", open]);
+    let values: Vec<_> = records(&rig, "cut")
+        .iter()
+        .map(|r| r["value"].clone())
+        .collect();
+    assert_eq!(values, [Value::Null, json!(80.0)]);
 }
 
 #[test]

@@ -13,6 +13,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
+    sync::LazyLock,
 };
 
 const MOST_RECORDS: usize = 1000;
@@ -25,6 +26,10 @@ pub struct Record {
     pub metric: String,
     /// None for a command that failed, or gave no number that can be compared.
     pub value: Option<f64>,
+    /// What was printed after the number: `%` on it, ` ms` behind a space, empty for
+    /// nothing. None in records made before it, and without a value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
     pub lower: bool,
     pub command: String,
     /// `local` or the registered name.
@@ -108,10 +113,17 @@ impl Level {
 pub struct Tail {
     bytes: Vec<u8>,
     cut: bool,
+    stderr: bool,
 }
 
 impl Tail {
-    pub fn push(&mut self, chunk: &[u8]) {
+    /// A line that stdout left open does not go on with what came on stderr, nor the
+    /// other way around: `rate: 80` and `5 warnings` are no `rate: 805`.
+    pub fn push(&mut self, chunk: &[u8], stderr: bool) {
+        if self.stderr != stderr && self.bytes.last().is_some_and(|b| *b != b'\n') {
+            self.bytes.push(b'\n');
+        }
+        self.stderr = stderr;
         self.bytes.extend_from_slice(chunk);
         if self.bytes.len() > 2 * MOST_TAIL {
             self.bytes.drain(..self.bytes.len() - MOST_TAIL);
@@ -135,43 +147,83 @@ impl Tail {
 }
 
 /// The last number that follows the whole name, as `name: 1`, `name = 1`, `name 1`
-/// or `"name": 1`, with an exponent and a unit or % after it. Not finite is possible.
-pub fn read_value(text: &str, metric: &str) -> Option<f64> {
+/// or `"name": 1`, with an exponent, and the rest of its line. Not finite is possible.
+pub fn read_value<'a>(text: &'a str, metric: &str) -> Option<(&'a str, &'a str)> {
     let number =
         r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?|(?i:[+-]?(?:nan|inf(?:inity)?))\b";
     let name = regex::escape(metric);
     let pattern =
         format!(r#"(?m)(?:^|[^A-Za-z0-9_]){name}(["']?[ \t]*[:=]?[ \t]*["']?)({number})"#);
     // Nothing between the name and the digits means the name goes on: `loss12`.
-    Regex::new(&pattern)
+    let found = Regex::new(&pattern)
         .ok()?
         .captures_iter(text)
         .filter(|c| !c[1].is_empty())
-        .filter_map(|c| c[2].parse().ok())
-        .last()
+        .last()?
+        .get(2)?;
+    let rest = text[found.end()..].split(['\n', '\r']).next()?;
+    Some((found.as_str(), rest))
 }
 
-/// The value of a finished command and the exit code `bench` gives, with a word
-/// for the reader. One that failed is not read; one that gave no number is no success.
-pub fn settle(text: &str, metric: &str, exit: i32) -> (Option<f64>, i32, Option<String>) {
+/// What can follow a number on its line.
+static AFTER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        // More of the number: `1,234`, `1.2.3`, `1:30`, `1m30s`, `1.2x10^3`.
+        r"^(?:([,._'][0-9]|:[0-9]{2}|[\p{L}×]+[+-]?[0-9])",
+        // Another number beside it: `0.5/0.4`.
+        r"|[ \t]*/[ \t]*[0-9]*\.[0-9]",
+        // A unit on it, or the total it is a part of: `%`, `ms`, `/s`, `/50`.
+        r"|[ \t]*([%°]\p{L}*|/[ \t]*[0-9]+)|([\p{L}/][\p{L}0-9/%°]*)",
+        // One behind a space: a word that no other word, number or name follows.
+        r"|[ \t]*([ \t]\p{L}[\p{L}/%°]*)[ \t]*(?:$|[^\s\p{L}0-9_:=/%°]))",
+    ))
+    .expect("static pattern")
+});
+
+const UNIT_BYTES: usize = 24;
+
+/// The unit printed after a number, with a space before it if it had one; empty for none.
+/// None where the number itself goes on: its first digits are another number.
+fn unit(number: &str, rest: &str) -> Option<String> {
+    let Some(found) = AFTER.captures(rest) else {
+        return Some(String::new());
+    };
+    if found.get(1).is_some() {
+        // After a fraction a comma only separates: `0.5,0.4`.
+        return (number.contains('.') && rest.starts_with(',')).then(String::new);
+    }
+    let unit = found.iter().skip(2).flatten().next();
+    let unit = unit.map_or("", |m| m.as_str()).replace('\t', " ");
+    // The output is not ours: what is too long for a unit, or a credential, is not kept.
+    let fine = unit.len() <= UNIT_BYTES && scrub::redact(&unit) == unit;
+    Some(if fine { unit } else { String::new() })
+}
+
+/// The value of a finished command with its unit, and the exit code `bench` gives, with a
+/// word for the reader. One that failed is not read; one that gave no number is no success.
+pub fn settle(text: &str, metric: &str, exit: i32) -> (Option<(f64, String)>, i32, Option<String>) {
     if exit != 0 {
         return (None, exit, None);
     }
-    match read_value(text, metric) {
-        Some(v) if v.is_finite() => (Some(v), 0, None),
-        Some(v) => (
-            None,
-            1,
-            Some(format!(
-                "{metric} is {v}, not a finite number: no value recorded"
-            )),
-        ),
-        None => (
-            None,
-            1,
-            Some(format!("no number for `{metric}` in the output")),
-        ),
-    }
+    let Some((number, rest)) = read_value(text, metric) else {
+        let why = format!("no number for `{metric}` in the output");
+        return (None, 1, Some(why));
+    };
+    let value = number.parse().unwrap_or(f64::NAN);
+    let why = match unit(number, rest) {
+        Some(unit) if value.is_finite() => return (Some((value, unit)), 0, None),
+        Some(_) => format!("{value}, not a finite number"),
+        None => {
+            let more = rest.split_whitespace().next().unwrap_or_default();
+            let shown = scrub::redact(&format!("{number}{more}")).into_owned();
+            format!(
+                "{}, not a plain number",
+                scrub::head(&shown, CONDITION_BYTES)
+            )
+        }
+    };
+    let why = format!("{metric} is {why}: no value recorded");
+    (None, 1, Some(why))
 }
 
 /// The mark of a non-finite number in a results file once it can be read.
@@ -592,6 +644,17 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
     if then.lower != now.lower {
         j.say(Incomparable, "other direction");
     }
+    // A missing label cannot establish the scale of a labelled reading.
+    let [x, y] = [then, now].map(|r| r.unit.as_deref().unwrap_or_default().trim_start());
+    if x != y {
+        let level = if x.is_empty() || y.is_empty() {
+            Unknown
+        } else {
+            Incomparable
+        };
+        let [old, new] = [x, y].map(|s| if s.is_empty() { "none" } else { s });
+        j.say(level, format!("printed unit differs ({old}, now {new})"));
+    }
     if !complete(&then.command, scrub::COMMAND_BYTES)
         || !complete(&now.command, scrub::COMMAND_BYTES)
     {
@@ -617,7 +680,16 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
     let (required, decisive, ignored): (BTreeSet<&str>, &[&str], &[&str]) = match kind {
         Some(Kind::Speed) => (
             [hardware, "gpu_count", "precision"].into(),
-            &["batch_size", "cpu_model"],
+            // Less work is not faster work.
+            &[
+                "batch_size",
+                "cpu_model",
+                "dataset",
+                "dataset_version",
+                "dataset_fingerprint",
+                "split",
+                "evaluation_budget",
+            ],
             &[],
         ),
         Some(Kind::Quality) => (
@@ -635,23 +707,24 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
         .difference(&required)
         .filter(|k| **k != "seed" && !ignored.contains(k));
     for &key in required.iter().chain(rest) {
-        let must = required.contains(key);
+        // What the number counts, whatever the kind: `Mb/s` is not `MB/s`.
+        let unit = key == "unit";
         // What a value that differs, and one that is not known, make of the pair.
-        let (differs, open) = if must || decisive.contains(&key) {
+        let (differs, open) = if unit || required.contains(key) || decisive.contains(&key) {
             (Incomparable, Unknown)
         } else {
             (PartiallyComparable, PartiallyComparable)
         };
-        match (a.get(key), b.get(key)) {
-            (Some(x), Some(y)) if !known(x) || !known(y) => {
-                j.say(open, format!("{key} not fully known"));
+        match (stated(a.get(key)), stated(b.get(key))) {
+            (Ok(x), Ok(y)) if x == y || !unit && x.eq_ignore_ascii_case(y) => {}
+            (Ok(x), Ok(_)) => j.say(differs, format!("other {key} ({x})")),
+            (Err(x), Err(y)) if x == y => j.say(open, format!("{key} {x} for both")),
+            (Err(x), Err(y)) => {
+                let why = format!("{key} {x} for the earlier run, {y} for this run");
+                j.say(open, why);
             }
-            (Some(x), Some(y)) if x.eq_ignore_ascii_case(y) => {}
-            (Some(x), Some(_)) => j.say(differs, format!("other {key} ({x})")),
-            _ if !must => j.say(open, format!("{key} known for one run only")),
-            (None, None) => j.say(open, format!("{key} unknown for both")),
-            (None, _) => j.say(open, format!("{key} unknown for the earlier run")),
-            (_, None) => j.say(open, format!("{key} unknown for this run")),
+            (Err(x), _) => j.say(open, format!("{key} {x} for the earlier run")),
+            (_, Err(y)) => j.say(open, format!("{key} {y} for this run")),
         }
     }
     // Without a kind, the place stands for what nobody wrote down.
@@ -757,7 +830,19 @@ fn complete(value: &str, cap: usize) -> bool {
 
 fn known(value: &str) -> bool {
     let is = |word| value.trim().eq_ignore_ascii_case(word);
-    complete(value, CONDITION_BYTES) && !["unknown", "n/a", "?"].into_iter().any(is)
+    // The last two are what a script makes of a field that is not there.
+    let nothing = ["unknown", "n/a", "?", "null", "nan"];
+    complete(value, CONDITION_BYTES) && !nothing.into_iter().any(is)
+}
+
+/// A condition of a run, or in what way it is open: not there at all, or there but it says
+/// nothing or may be cut.
+fn stated<'a>(value: Option<&'a Cow<str>>) -> std::result::Result<&'a str, &'static str> {
+    match value {
+        None => Err("unknown"),
+        Some(v) if !known(v) => Err("not fully known"),
+        Some(v) => Ok(v),
+    }
 }
 
 fn by_seed<'a>(runs: &[(f64, &'a Record)]) -> BTreeMap<Option<&'a String>, Vec<f64>> {
@@ -947,9 +1032,10 @@ fn frontier<'a>(
 
 /// What `now` makes of the records before it, a line each. Its repeats are the runs
 /// of the same files under the same conditions; the last is the latest other code
-/// that can be compared, with its own repeats. Without one, the closest run that is no
-/// repeat is named with the reasons. Only the median paired difference gets an
-/// interval, never the pooled mean.
+/// that is comparable, else one that is in part, with its own repeats. Without one, the
+/// closest run that is no repeat is named with the reasons. Only like for like is one
+/// better or the best. Only the median paired difference gets an interval, never the
+/// pooled mean.
 pub fn compare(earlier: &[Record], now: &Record) -> String {
     use Level::*;
     let valid = |r: &Record| {
@@ -978,9 +1064,13 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
         .map(|s| (s.0, s.1))
         .chain([(value, now)])
         .collect();
-    let last = seen.iter().rev().find(|(_, r, (level, _))| {
-        *level >= PartiallyComparable && (mine.is_none() || code(r) != mine)
-    });
+    let other = |least: Level| {
+        seen.iter()
+            .rev()
+            .find(|(_, r, (level, _))| *level >= least && (mine.is_none() || code(r) != mine))
+    };
+    // A later run that matches only in part hides none that is like for like.
+    let last = other(Comparable).or_else(|| other(PartiallyComparable));
     let Some((_, last, (level, why))) = last else {
         let mut lines = Vec::new();
         if ours.len() > 1 {
@@ -1019,26 +1109,41 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
     let (mut level, mut why) = (*level, why.clone());
     let mut shared = by_seed(&ours);
     let baseline = by_seed(&theirs);
-    let single = ours.len() == 1 || theirs.len() == 1;
-    if single && shared.keys().ne(baseline.keys()) {
-        level = level.min(PartiallyComparable);
-        why.push("other seed, with one run on a side".into());
+    let seeded = shared.keys().chain(baseline.keys()).any(Option::is_some);
+    // The means of all runs tell the code apart only where both sides ran the same seeds,
+    // each equally often. Else they tell which seeds ran.
+    let mut pooled = true;
+    if seeded {
+        let all = shared.len().max(baseline.len());
+        shared.retain(|key, _| key.is_some_and(|s| known(s)) && baseline.contains_key(key));
+        let even = |runs: &BTreeMap<_, Vec<f64>>| {
+            let counts: BTreeSet<_> = runs.values().map(Vec::len).collect();
+            counts.len() == 1
+        };
+        if shared.is_empty() {
+            level = level.min(PartiallyComparable);
+            why.push("no matched seeds".into());
+        } else if shared.len() < all || !even(&shared) || !even(&baseline) {
+            pooled = false;
+            why.push("seeds or repeats differ, so each matched seed counts once".into());
+        }
     }
     let values = |runs: &[(f64, &Record)]| runs.iter().map(|r| r.0).collect::<Vec<_>>();
     let (va, vb) = (values(&ours), values(&theirs));
-    let (ma, mb) = (mean(&va), mean(&vb));
+    let (ma, mb) = if pooled {
+        (mean(&va), mean(&vb))
+    } else {
+        let each = |runs: &BTreeMap<_, Vec<f64>>| {
+            mean(&shared.keys().map(|s| mean(&runs[s])).collect::<Vec<_>>())
+        };
+        (each(&shared), each(&baseline))
+    };
     let better = |a: f64, b: f64| if now.lower { a < b } else { a > b };
-    let mut matched = String::new();
-    let seeded = shared.keys().chain(baseline.keys()).any(Option::is_some);
-    if level == Comparable && seeded {
-        shared.retain(|key, _| key.is_some_and(|s| known(s)) && baseline.contains_key(key));
-        if shared.is_empty() {
-            level = PartiallyComparable;
-            why.push("no matched seeds".into());
-        } else if !single {
-            matched = matched_seeds(&shared, &baseline, now.lower);
-        }
-    }
+    let matched = if seeded && level == Comparable && va.len() > 1 && vb.len() > 1 {
+        matched_seeds(&shared, &baseline, now.lower)
+    } else {
+        String::new()
+    };
     // Single observations were never averaged. Compare them exactly, like the ranking.
     let delta = if va.len() == 1 && vb.len() == 1 {
         ma - mb
@@ -1048,7 +1153,13 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
     let how = if delta == 0.0 {
         "the same as".to_string()
     } else {
-        let word = if better(ma, mb) { "better" } else { "worse" };
+        // Not like for like, a number is only higher or lower.
+        let word = match level {
+            Comparable if better(ma, mb) => "better",
+            Comparable => "worse",
+            _ if ma > mb => "higher",
+            _ => "lower",
+        };
         let percent = if delta.is_finite() {
             (delta / mb).abs()
         } else {
@@ -1062,35 +1173,63 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
             format!("{word} than")
         }
     };
+    let points = if now.unit.as_deref() == Some("%") && delta.is_finite() {
+        let sign = if delta > 0.0 { "+" } else { "" };
+        format!(", {sign}{} percentage points", num(delta))
+    } else {
+        String::new()
+    };
+    let on = match shared.len() {
+        _ if pooled => String::new(),
+        1 => " on 1 matched seed".into(),
+        n => format!(" on {n} matched seeds"),
+    };
     let last_side = match vb.len() {
+        _ if !pooled => format!("{} vs {}", num(ma), num(mb)),
         1 => num(mb),
         n => format!("mean {} of {n} runs", num(mb)),
     };
     let mine_side = match va.len() {
         1 => String::new(),
+        _ if !pooled => String::new(),
         n if seeded => format!(", pooled mean {} of {n} runs of this code", num(ma)),
         n => format!(", mean {} of {n} runs of this code", num(ma)),
     };
     // A partial comparison can explain the latest difference, not a record.
     // Rank individual observations on seeds shared by both versions.
-    let best = seen
+    let ranks =
+        |r: &Record, l: Level| l == Comparable && shared.contains_key(&r.conditions.get("seed"));
+    let top = seen
         .iter()
-        .filter(|(_, r, (l, _))| {
-            level == Comparable
-                && *l == Comparable
-                && shared.contains_key(&r.conditions.get("seed"))
-        })
+        .filter(|(_, r, (l, _))| level == Comparable && ranks(r, *l))
         .map(|s| (s.0, s.1))
         .reduce(|a, b| if better(b.0, a.0) { b } else { a });
-    let best = match best {
-        Some((top, _))
-            if better(value, top) && shared.contains_key(&now.conditions.get("seed")) =>
-        {
-            ", the best so far".into()
+    let best = match top {
+        Some((top, _)) if better(value, top) && ranks(now, Comparable) => {
+            // Of several runs one can be the best while their mean, said before it, is worse.
+            let one = if va.len().max(vb.len()) > 1 {
+                "single run "
+            } else {
+                ""
+            };
+            Some((value, format!("the best {one}so far")))
         }
-        Some((top, r)) if !std::ptr::eq(r, *last) => format!(", best so far {top} at {}", which(r)),
-        _ => String::new(),
+        Some((top, r)) if !std::ptr::eq(r, *last) => {
+            Some((top, format!("best so far {top} at {}", which(r))))
+        }
+        _ => None,
     };
+    let best = best.map_or_else(String::new, |(top, claim)| {
+        // The history can hold a better number that does not rank: say so.
+        let passed = seen.iter().any(|(v, r, (l, _))| {
+            let same = r.metric == now.metric && r.lower == now.lower;
+            same && better(*v, top) && !ranks(r, *l)
+        });
+        match passed || better(value, top) {
+            true => format!("; among comparable runs, {claim}"),
+            false => format!(", {claim}"),
+        }
+    });
     let verdict = match why.is_empty() {
         true => level.words().to_string(),
         false => format!("{}: {}", level.words(), why.join(", ")),
@@ -1109,7 +1248,7 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
         ),
     };
     format!(
-        "{head}{mine_side}: {how} the last ({last_side} at {}){best}\n{verdict}{matched}\n{spread}{tradeoff}",
+        "{head}{mine_side}: {how} the last{on} ({last_side} at {}){points}{best}\n{verdict}{matched}\n{spread}{tradeoff}",
         which(last)
     )
 }
@@ -1127,7 +1266,7 @@ pub fn ago(secs: i64) -> String {
 /// One record for a reader.
 pub fn line(r: &Record, now: i64) -> String {
     let value = match r.value {
-        Some(v) => format!("{v} {}", r.metric),
+        Some(v) => format!("{v}{} {}", r.unit.as_deref().unwrap_or_default(), r.metric),
         None => format!(
             "no value (exit {}){}",
             r.exit,
@@ -1180,7 +1319,7 @@ mod tests {
     use super::*;
 
     fn read(text: &str) -> Option<f64> {
-        read_value(text, "name")
+        read_value(text, "name").map(|(number, _)| number.parse().unwrap())
     }
 
     #[test]
@@ -1205,7 +1344,55 @@ mod tests {
         assert!(read("name: nan").unwrap().is_nan());
         assert_eq!(read("name = -inf"), Some(f64::NEG_INFINITY));
         assert_eq!(read("name: info"), None);
-        assert_eq!(read_value("a.b (x): 4", "a.b (x)"), Some(4.0));
+        assert_eq!(read_value("a.b (x): 4", "a.b (x)"), Some(("4", "")));
+    }
+
+    #[test]
+    fn a_unit_stays_with_its_number_and_one_that_goes_on_is_refused() {
+        // Neither a credential nor what is far too long for a unit is kept.
+        let key = ["ghp", "_", &"a".repeat(30)].concat();
+        let long = "x".repeat(UNIT_BYTES + 1);
+        for (text, value, unit) in [
+            ("95.5%", 95.5, "%"),
+            ("95.5 % (191/200)", 95.5, "%"),
+            ("12.3k", 12.3, "k"),
+            ("45/50 passed", 45.0, "/50"),
+            ("45 / 50", 45.0, "/ 50"),
+            ("12/s", 12.0, "/s"),
+            ("1.234 s ±  0.010 s    [User: 1.1 s]", 1.234, " s"),
+            ("987 ns/iter (+/- 56)", 987.0, " ns/iter"),
+            ("2e3\tit/s\r", 2000.0, " it/s"),
+            (r#""7 ms", "x": 1}"#, 7.0, " ms"),
+            // What follows is no unit, or belongs to something else.
+            ("0.9±0.02", 0.9, ""),
+            ("0.5,0.4,0.3", 0.5, ""),
+            ("1.5/0.4", 1.5, ""),
+            ("5.3:1", 5.3, ""),
+            ("0.5 lr 0.1", 0.5, ""),
+            ("0.5 lr=0.1", 0.5, ""),
+            ("0.5 at step 7", 0.5, ""),
+            ("0.5 step7", 0.5, ""),
+            (&format!("1 {key}"), 1.0, ""),
+            (&format!("1 {long}"), 1.0, ""),
+        ] {
+            let read = settle(&format!("name: {text}\nend"), "name", 0);
+            assert_eq!(read, (Some((value, unit.into())), 0, None), "{text}");
+        }
+        for text in [
+            "1,234",
+            "12,5",
+            "1_000",
+            "1.2.3",
+            "1:02.5",
+            "0m58.9s",
+            "0x1f",
+            "1.2D+05",
+            "1.2×10^3",
+        ] {
+            let why = format!("name is {text}, not a plain number: no value recorded");
+            let read = settle(&format!("name: {text} ns (+/- 5)"), "name", 0);
+            assert_eq!(read, (None, 1, Some(why)));
+        }
     }
 
     #[test]
@@ -1213,18 +1400,24 @@ mod tests {
         let mut tail = Tail::default();
         let line = format!("{}\n", "x".repeat(999));
         for _ in 0..4000 {
-            tail.push(line.as_bytes());
+            tail.push(line.as_bytes(), false);
         }
-        tail.push(b"name: 5\n");
+        tail.push(b"name: 5\n", false);
         assert!(tail.bytes.len() <= 2 * MOST_TAIL);
         let text = tail.text();
         assert!(text.len() <= MOST_TAIL && text.starts_with('x') && text.ends_with("name: 5\n"));
         assert_eq!(read(&text), Some(5.0));
+        // What comes on stderr does not lengthen a number that stdout left open.
+        tail.push(b"name: 8", false);
+        tail.push(b"0", false);
+        tail.push(b"5 warnings\n", true);
+        assert_eq!(read(&tail.text()), Some(80.0));
     }
 
     #[test]
     fn a_failure_or_a_missing_number_is_no_success() {
-        assert_eq!(settle("name: 2", "name", 0), (Some(2.0), 0, None));
+        let two = Some((2.0, String::new()));
+        assert_eq!(settle("name: 2", "name", 0), (two, 0, None));
         assert_eq!(settle("name: 2", "name", 4), (None, 4, None));
         let (value, exit, note) = settle("nothing", "name", 0);
         assert_eq!((value, exit), (None, 1));
@@ -1237,6 +1430,7 @@ mod tests {
             name: "b".into(),
             metric: "m".into(),
             value: Some(value),
+            unit: None,
             lower: false,
             command: "run".into(),
             machine: "local".into(),
@@ -1464,7 +1658,7 @@ mod tests {
             level(&a, &cuda),
             (
                 Level::PartiallyComparable,
-                vec!["cuda known for one run only".into()]
+                vec!["cuda unknown for the earlier run".into()]
             )
         );
         // On the same code a partial match is no repeat, and no other code to compare
@@ -1475,7 +1669,7 @@ mod tests {
         };
         assert_eq!(
             compare(&[a.clone(), again(&other_gpu)], &again(&cuda)),
-            "b 2 at t2: partially_comparable against 1 at t1: cuda known for one run only"
+            "b 2 at t2: partially_comparable against 1 at t1: cuda unknown for the earlier run"
         );
         // What would decide against it, known on one side only, leaves it open.
         let batch = with(
@@ -1488,9 +1682,19 @@ mod tests {
             level(&a, &batch),
             (
                 Level::Unknown,
-                vec!["batch_size known for one run only".into()]
+                vec!["batch_size unknown for the earlier run".into()]
             )
         );
+        // A tenth of the work in less time is no speed.
+        for key in ["evaluation_budget", "dataset", "split"] {
+            let of = |v| with(speed, 1.0, "t2", &[&gpu[..], &[(key, v)]].concat());
+            assert_eq!(
+                level(&of("1000"), &of("100")),
+                (Level::Incomparable, vec![format!("other {key} (1000)")])
+            );
+            let one_side = vec![format!("{key} unknown for this run")];
+            assert_eq!(level(&of("1000"), &a), (Level::Unknown, one_side));
+        }
         // A run without a kind is judged by the rule without one, not by the earlier's.
         assert_eq!(
             level(&b, &with(None, 2.0, "t3", &gpu)),
@@ -1565,9 +1769,69 @@ mod tests {
             level(&plain, &with(None, 1.0, "t2", &[("dataset", "CASF")])).0,
             Level::Comparable
         );
+        // The unit is part of the number, for every kind and to the letter.
+        for (kind, rest) in [(speed, &gpu[..]), (quality, &data[..]), (None, &[])] {
+            let given = |unit| with(kind, 1.0, "t1", &[rest, &[("unit", unit)]].concat());
+            assert_eq!(level(&given("MB/s"), &given("MB/s")).0, Level::Comparable);
+            assert_eq!(
+                level(&given("MB/s"), &given("Mb/s")),
+                (Level::Incomparable, vec!["other unit (MB/s)".into()])
+            );
+            assert_eq!(
+                level(&with(kind, 1.0, "t1", rest), &given("MB/s")),
+                (
+                    Level::Unknown,
+                    vec!["unit unknown for the earlier run".into()]
+                )
+            );
+            let printed = |unit: Option<&str>| Record {
+                unit: unit.map(Into::into),
+                ..with(kind, 1.0, "t1", rest)
+            };
+            for (then, now, to, shown) in [
+                (" s", " ms", Level::Incomparable, "(s, now ms)"),
+                ("", "%", Level::Unknown, "(none, now %)"),
+                ("k", "", Level::Unknown, "(k, now none)"),
+                ("k", " it/s", Level::Incomparable, "(k, now it/s)"),
+                (" it/s", "", Level::Unknown, "(it/s, now none)"),
+                ("", " it/s", Level::Unknown, "(none, now it/s)"),
+            ] {
+                let why = vec![format!("printed unit differs {shown}")];
+                assert_eq!(level(&printed(Some(then)), &printed(Some(now))), (to, why));
+            }
+            // A space is no difference, and older records do not hold the unit.
+            assert_eq!(level(&printed(None), &printed(Some("%"))).0, Level::Unknown);
+            for (then, now) in [(Some(" ms"), Some("ms")), (None, Some("")), (None, None)] {
+                assert_eq!(
+                    level(&printed(then), &printed(now)),
+                    (Level::Comparable, vec![])
+                );
+            }
+        }
+        // What was never given, and what was given but says nothing, are named apart.
+        let cut = |budget| with(quality, 0.9, "t2", &[&data[..3], budget].concat());
+        let (none, open) = (cut(&[]), cut(&[("evaluation_budget", "null")]));
+        for (then, now, reason) in [
+            (&q, &none, "unknown for this run"),
+            (&q, &open, "not fully known for this run"),
+            (&none, &none, "unknown for both"),
+            (&open, &open, "not fully known for both"),
+            (
+                &none,
+                &open,
+                "unknown for the earlier run, not fully known for this run",
+            ),
+        ] {
+            let (to, why) = level(then, now);
+            assert_eq!(to, Level::Unknown);
+            assert!(
+                why.contains(&format!("evaluation_budget {reason}")),
+                "{why:?}"
+            );
+        }
         // Identical placeholders or clipped prefixes are not matched inputs.
         let long = "x".repeat(CONDITION_BYTES);
-        for value in ["unknown", "N/A", "?", scrub::MARK, &long] {
+        for value in ["unknown", "N/A", "?", "null", "NaN", scrub::MARK, &long] {
             for (kind, key, expected) in [
                 (quality, "dataset", Level::Unknown),
                 (quality, "dataset_fingerprint", Level::Unknown),
@@ -1587,9 +1851,9 @@ mod tests {
         let at = |v, tree: &str, seed: &str| with(None, v, tree, &[("seed", seed)]);
         let text = compare(&[at(80.0, "aaaaaaaa1", "1")], &at(90.0, "bbbbbbbb1", "2"));
         assert!(
-            text.contains("12.5% better than the last (80 at aaaaaaaa)")
+            text.contains("12.5% higher than the last (80 at aaaaaaaa)")
                 && !text.contains("best so far")
-                && text.contains("\npartially_comparable: other seed, with one run on a side\n"),
+                && text.contains("\npartially_comparable: no matched seeds\n"),
             "{text}"
         );
         let before = [
@@ -1601,8 +1865,9 @@ mod tests {
         let text = compare(&before, &at(91.0, "bbbbbbbb1", "3"));
         assert_eq!(
             text,
-            "b 91 at bbbbbbbb, pooled mean 90.333 of 3 runs of this code: 11.5% better than the last \
-             (mean 81 of 2 runs at aaaaaaaa), best so far 92 at bbbbbbbb\ncomparable\n\
+            "b 91 at bbbbbbbb: 11.1% better than the last on 2 matched seeds \
+             (90 vs 81 at aaaaaaaa), best so far 92 at bbbbbbbb\n\
+             comparable: seeds or repeats differ, so each matched seed counts once\n\
              2 matched seeds: 90 vs 81, 2 better, 0 worse, 0 tied (this code vs the last)\n\
              paired differences (this code - the last, higher is better): seed 1 +8, seed 2 +10; \
              count 2, mean +9, median +9, sample sd 1.414\n\
@@ -1612,8 +1877,41 @@ mod tests {
         );
         let unpaired = compare(&before, &at(99.0, "bbbbbbbb1", "3"));
         assert!(
-            first(&unpaired).ends_with("best so far 92 at bbbbbbbb"),
+            first(&unpaired).ends_with("; among comparable runs, best so far 92 at bbbbbbbb"),
             "{unpaired}"
+        );
+        // The same seeds, each equally often: the means of all runs say the same.
+        let even = compare(&before[..3], &before[3]);
+        assert!(
+            first(&even).ends_with(
+                "pooled mean 90 of 2 runs of this code: 11.1% better than the last \
+                 (mean 81 of 2 runs at aaaaaaaa), the best single run so far"
+            ) && even.contains("\ncomparable\n"),
+            "{even}"
+        );
+        // One good run does not make code that lost the best.
+        let lost = [
+            before[2].clone(),
+            before[2].clone(),
+            at(70.0, "aaaaaaaa1", "1"),
+        ];
+        let lost = compare(&lost, &at(89.0, "aaaaaaaa1", "1"));
+        assert!(
+            first(&lost).ends_with(
+                "pooled mean 79.5 of 2 runs of this code: 9.7% worse than the last \
+                 (mean 88 of 2 runs at bbbbbbbb), the best single run so far"
+            ),
+            "{lost}"
+        );
+        // The first seed of new code is set against that seed, not against the easier one.
+        let easier = [at(80.0, "old", "1"), at(95.0, "old", "2")];
+        assert_eq!(
+            compare(&easier, &at(84.0, "new", "1")),
+            "b 84 at new: 5.0% better than the last on 1 matched seed (84 vs 80 at old); \
+             among comparable runs, the best single run so far\n\
+             comparable: seeds or repeats differ, so each matched seed counts once\n\
+             this code: one observation; old: n=2, mean 87.5, median 87.5, min 80, max 95, \
+             sd 10.607; one observation on a side says nothing about chance"
         );
         let same = [
             at(0.1, "old", "1"),
@@ -1671,11 +1969,19 @@ mod tests {
             text.contains("2 matched seeds: 50 vs 51, 0 better, 2 worse"),
             "{text}"
         );
+        assert_eq!(
+            first(&text),
+            "b 90 at new: 2.0% worse than the last on 2 matched seeds (50 vs 51 at old)"
+        );
         for r in &mut repeats {
             r.lower = true;
         }
         let text = summary(&repeats);
         assert!(text.contains("2 matched seeds: 50 vs 51, 2 better, 0 worse"));
+        assert!(
+            first(&text).contains("2.0% better than the last on 2 matched seeds"),
+            "{text}"
+        );
         assert!(
             text.contains(
                 "lower is better): seed 1 -1, seed 2 -1; count 2, mean -1, median -1, sample sd 0\n"
@@ -1713,8 +2019,8 @@ mod tests {
         let tenths = [at(0.1, "c1", "1"), at(0.1, "c1", "2")];
         assert!(compare(&tenths, &at(0.1, "c1", "3")).ends_with(", sd 0"));
 
-        // A partial match must not win an unqualified superlative in a later
-        // comparison, even when the most recent baseline is comparable.
+        // A partial match must not win a superlative in a later comparison, even when
+        // the most recent baseline is comparable. That it was left out is said.
         let observation = |v, tree, seed, precision| {
             with(
                 Some(Kind::Quality),
@@ -1736,14 +2042,42 @@ mod tests {
         ] {
             let mut baseline = observation(0.72, "base", "4", "fp32");
             let mut current = observation(0.76, "y", "4", "fp32");
+            let best = "; among comparable runs, the best so far";
             let summary = compare(&[other.clone(), baseline.clone()], &current);
-            assert!(first(&summary).ends_with(", the best so far"), "{summary}");
+            assert!(first(&summary).ends_with(best), "{summary}");
             for r in [&mut other, &mut baseline, &mut current] {
                 r.lower = true;
                 r.value = r.value.map(|v| 1.0 - v);
             }
             let summary = compare(&[other, baseline], &current);
-            assert!(first(&summary).ends_with(", the best so far"), "{summary}");
+            assert!(first(&summary).ends_with(best), "{summary}");
+        }
+        // Nor does it hide the earlier run that shows this code lost.
+        let now = observation(0.79, "y", "4", "fp32");
+        let base = |v, seed, precision| observation(v, "base", seed, precision);
+        let text = compare(&[base(0.8, "4", "fp32"), base(0.78, "4", "bf16")], &now);
+        assert!(
+            text.starts_with("b 0.79 at y: 1.3% worse than the last (0.8 at base)\ncomparable\n"),
+            "{text}"
+        );
+        // Alone it makes a number higher, not better, and gives all the reasons.
+        for lower in [false, true] {
+            let mut runs = [
+                base(0.78, "5", "bf16"),
+                base(0.78, "6", "bf16"),
+                observation(0.79, "y", "7", "fp32"),
+                now.clone(),
+            ];
+            runs.iter_mut().for_each(|r| r.lower = lower);
+            let text = compare(&runs[..3], &runs[3]);
+            assert!(
+                text.starts_with(
+                    "b 0.79 at y, pooled mean 0.79 of 2 runs of this code: \
+                     1.3% higher than the last (mean 0.78 of 2 runs at base)\n\
+                     partially_comparable: other precision (bf16), no matched seeds\n"
+                ),
+                "{text}"
+            );
         }
         // At the retention limit, different budgets and failed runs cannot
         // enter either mean, even when they share the code of a good run.
@@ -1952,6 +2286,7 @@ mod tests {
             "tree":null,"started_at":0,"secs":1,"exit":0}"#;
         let r: Record = serde_json::from_str(&old.replace('\n', "")).unwrap();
         assert!(r.kind.is_none() && r.conditions.is_empty() && r.workspace.is_none());
+        assert!(r.unit.is_none());
     }
 
     #[test]
