@@ -21,6 +21,9 @@ const MOST_FAILURES: usize = 10;
 const LOGS: usize = 3;
 const LOG: usize = 5000;
 const COMMENT: usize = 600;
+/// The exit code of a watch that another one replaced, as of one that a signal stopped. With
+/// 0 the rest of `oms ci && ...` would run before the checks passed.
+const REPLACED: u8 = 130;
 
 pub struct Asked {
     pub every: Duration,
@@ -71,7 +74,7 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
         let pull = here.asked();
         let key: Vec<&str> = ["ci", &*place].into_iter().chain(pull.as_deref()).collect();
         if !store.take_over(&key, None, me)? {
-            return Ok(ExitCode::SUCCESS);
+            return Ok(ExitCode::from(REPLACED));
         }
     }
     let verdict = tokio::select! {
@@ -80,8 +83,13 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
             Verdict::Bad(format!("gave up after {} minutes", asked.timeout.as_secs() / 60))
         }
         // Its core sees the mark and says nothing.
-        () = replaced(&store, me.as_deref()) => return Ok(ExitCode::SUCCESS),
+        () = replaced(&store, me.as_deref()) => return Ok(ExitCode::from(REPLACED)),
     };
+    // The mark may have come after the last look for it. Then the later watch tells the
+    // verdict, also a good one: what waits for that would run twice.
+    if me.is_some_and(|me| store.cancel_requested(&me)) {
+        return Ok(ExitCode::from(REPLACED));
+    }
     let (code, text) = match verdict {
         Verdict::Good(text) => (ExitCode::SUCCESS, text),
         Verdict::Bad(text) => (ExitCode::FAILURE, text),
@@ -148,7 +156,8 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
             if claimed.as_ref() != Some(&key) {
                 let place = here.worktree.display().to_string();
                 if !store.take_over(&["ci", &place, &key], Some(&["ci", &place]), me)? {
-                    return Ok(Verdict::Good("another watch goes on instead".into()));
+                    // `follow` sees the mark and says nothing. This is no success in any case.
+                    return Ok(Verdict::Bad("another watch goes on instead".into()));
                 }
                 claimed = Some(key);
             }

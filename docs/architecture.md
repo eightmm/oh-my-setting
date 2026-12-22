@@ -1104,7 +1104,9 @@ the reason, and the pause before the next try doubles up to 15 minutes.
 `oms ci` is the one that waits, as a background command like any other. It ends
 with the failed checks and the end of their logs, so one failure is one message. It follows
 the commit it began with, whatever is committed meanwhile; a new watch in the same worktree
-ends the one before silently. Watches take over one at a time, under `cache/work.lock`, so of
+ends the one before silently, with exit code 130 even if its checks passed just then, so the
+rest of `oms ci && ...` runs only after the watch that stays.
+Watches take over one at a time, under `cache/work.lock`, so of
 several that start at once one stays; one that waits two seconds for its turn in vain ends
 with an error. If the one before may still be at work and cannot be told, as its cancel cannot
 be saved, it stays the only watch, and the new one ends with an error that names it.

@@ -840,6 +840,83 @@ fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
 }
 
 #[test]
+fn what_waits_for_the_checks_never_runs_after_a_watch_that_was_replaced() {
+    let rig = rig();
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let pr = json!({"data": {"repository": {"pullRequest": {"headRefOid": head.trim()}}}});
+    rig.put("gh-pr.json", &pr.to_string());
+    let mut c = rig.serve();
+    let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
+    // Where a deployment would follow, a line goes to a file of the rig; so does the exit code.
+    let chain = |name: &str, more: &str| {
+        let watch = format!("{} ci --every 1 {more}", env!("CARGO_BIN_EXE_oms"));
+        format!(r#"{watch} && echo {name} >>"$HOME/went-on"; echo {name} $? >>"$HOME/ended"; "#)
+    };
+    let start = |c: &mut Client, command: &str| {
+        let params = json!({
+            "command": command, "cwd": rig.repo.display().to_string(),
+            "env": {"PATH": &path, "HOME": rig.home.display().to_string()}
+        });
+        let run = c.call("job.start", params).unwrap()["run"].take();
+        run["id"].as_str().unwrap().to_string()
+    };
+    let mut said = Vec::new();
+    let mut replaced = |c: &mut Client, id: &str| {
+        let mut run = c.wait(id);
+        assert_eq!(run["status"], "cancelled", "{run}");
+        said.push(run["summary"].take());
+    };
+
+    // The later watch comes while the answer is on its way. That is green, so the first one
+    // has its verdict before it looks for the mark again.
+    let held = format!("gh.hold-{}", head.trim());
+    rig.put(&held, "");
+    answer(&rig, on(&[done("a", "SUCCESS")]), &[]);
+    let first = start(&mut c, &chain("first", ""));
+    eventually("it asks", || calls(&rig) == 1);
+    let second = start(&mut c, &chain("second", ""));
+    let mark = rig
+        .home
+        .join(format!(".local/state/oms/runs/{first}/cancel"));
+    eventually("it is replaced", || mark.exists());
+    fs::remove_file(rig.home.join(&held)).unwrap();
+    replaced(&mut c, &first);
+    assert_eq!(c.wait(&second)["status"], "succeeded");
+
+    // While it waits. Another watch in the same command begins with the mark there.
+    let pending = || on(&[check("a", "IN_PROGRESS", "", START)]);
+    answer(&rig, pending(), &[]);
+    let seen = calls(&rig);
+    let third = start(&mut c, &(chain("third", "") + &chain("again", "")));
+    eventually("it looks", || calls(&rig) > seen);
+    let fourth = start(&mut c, &chain("fourth", ""));
+    replaced(&mut c, &third);
+
+    // When it learns that its pull request has a later watch.
+    let fifth = start(&mut c, &chain("fifth", "--pr 5"));
+    let looks = |call: &str| call.contains("oid=") && call.contains("pr=5");
+    let looked = || rig.read("gh-calls").lines().any(looks);
+    eventually("it has the work", looked);
+    answer(&rig, pending(), &[pull(5, "OPEN", "@HERE@")]);
+    replaced(&mut c, &fourth);
+
+    let ended = rig.read("ended");
+    let mut ended: Vec<_> = ended.lines().collect();
+    ended.sort_unstable();
+    let codes = [
+        "again 130",
+        "first 130",
+        "fourth 130",
+        "second 0",
+        "third 130",
+    ];
+    assert_eq!(ended, codes);
+    assert_eq!(rig.read("went-on"), "second\n");
+    assert_eq!(said, [""; 3], "it ends without a word");
+    c.call("agent.cancel", json!({"id": fifth})).unwrap();
+}
+
+#[test]
 fn a_watch_that_cannot_end_the_one_before_leaves_the_work_to_it_unless_that_is_over() {
     // Nothing is read-only to root.
     if rustix::process::geteuid().is_root() {
