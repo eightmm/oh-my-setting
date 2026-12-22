@@ -144,13 +144,15 @@ run("a background batch arrives as one message and its parts go in together, nam
 	assert.equal(r.messages.length, 1);
 	const told = r.messages[0]?.message.content;
 	assert.equal(told.match(/^Text of another agent up to \w{8}:/gm)?.length, 3, "one marked summary per part, including the failure");
-	assert.match(told, new RegExp(`Part 1: succeeded\n[^]*Part 2: failed, tried 2 times\n[^]*Part 3: succeeded\n[^]*Parts 1, 3 of 3 \\(not 2: failed\\) fit together: oms_changes apply ${id} adopts them at once`));
+	assert.match(told, new RegExp(`Part 1: succeeded\n[^]*Part 2: failed, tried 2 times\n[^]*Part 3: succeeded\n[^]*Parts 1, 3 of 3 \\(not 2: failed\\) fit together: inspect with oms_changes id ${id} before applying`));
 	assert.equal(existsSync(join(r.repo, "x")), false, "nothing is applied before it is asked for");
 	assert.match(body(await r.tool("oms_changes", { id })), /^Parts 1, 3 of 3 \(not 2: failed\) are in this patch\.\n[^]*apply would fit/);
 	assert.match(body(await r.tool("oms_changes", { id, action: "apply" })), /^Parts 1, 3 of 3 \(not 2: failed\) are in this patch\.\nApplied/);
 	assert.ok(existsSync(join(r.repo, "x")) && existsSync(join(r.repo, "y")));
 	assert.match(body(await r.tool("oms_changes", {})), /Parts 1, 3 of 3 \(not 2: failed\): /);
-	assert.match(body(await r.tool("oms_team", { action: "result", id })), /· done\]/);
+	const complete = await r.tool("oms_team", { action: "result", id });
+	assert.match(body(complete), /· done\]/);
+	assert.deepEqual(complete.details.next_actions[0].args, { id });
 });
 
 run("a combined check is not a vote of the passing parts", async (r) => {
@@ -207,13 +209,16 @@ run("aborting a call of a group cancels every run of it", async (r) => {
 
 run("a write run returns a patch and leaves the tree alone", async (r) => {
 	const result = await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true });
-	assert.match(body(result), /Nothing is applied yet\. Patch: .*change\.patch[^]*To adopt it: oms_changes with id r\w+ and action apply/);
-	assert.deepEqual(result.details.next_actions[0], { tool: "oms_changes", args: { id: result.details.id, action: "apply" }, why: "adopt its patch" });
+	assert.match(body(result), /Nothing is applied yet\. Patch: .*change\.patch[^]*Inspect with oms_changes id r\w+ [^]*action apply after review/);
+	assert.equal(result.details.next_actions[0].tool, "oms_changes");
+	assert.deepEqual(result.details.next_actions[0].args, { id: result.details.id });
+	assert.ok(!result.details.next_actions.some((n: { args: { action?: string } }) => n.args.action === "apply"));
+	assert.match(body(await r.tool("oms_changes", { id: result.details.id })), /apply would fit[^]*\+changed/);
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 	// What a verify of it writes is a by-product: shown, never offered or applied.
 	const tried = await r.tool("oms_agents", { action: "verify", task: "FAKE=put PUT=tried.txt", id: result.details.id });
 	assert.match(body(tried), /tried\.txt[^]*a by-product of the check, not a change to adopt\./);
-	assert.doesNotMatch(body(tried), /To adopt it/);
+	assert.doesNotMatch(body(tried), /action apply/);
 	assert.ok(!tried.details.next_actions.some((n: { tool: string }) => n.tool === "oms_changes"));
 	assert.match(body(await r.tool("oms_changes", { id: tried.details.id })), /tried\.txt/);
 	await assert.rejects(r.tool("oms_changes", { id: tried.details.id, action: "apply" }), /a by-product of the check/);
@@ -250,6 +255,36 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	const sealed = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
 	assert.match(checked, sealed ? /\nIts verify command passed in its copy: grep -q changed a\.txt\n/ : /\nverify did not run: /);
 });
+
+run("delegate rejects a verify it cannot run instead of dropping it", async (r) => {
+	const delegate = (params: object) => r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", ...params });
+	await assert.rejects(delegate({ verify: "true" }), /`verify` belongs to a write run/);
+	await assert.rejects(delegate({ write: false, verify: "true" }), /`verify` belongs to a write run/);
+	await assert.rejects(delegate({ write: true, verify: "" }), /`verify` must be 1 to \d+ bytes/);
+	assert.deepEqual(r.calls(), []);
+});
+
+// A verify runs only in the OMS sandbox.
+for (const [outcome, verify] of [["failed", "exit 6"], ["passed", "grep -q changed a.txt"]] as const) {
+	test(`a patch whose verify ${outcome} is not offered for application before inspection`, { skip: spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status !== 0 }, async () => {
+		const r = rig();
+		try {
+			const result = await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true, verify });
+			assert.equal(result.details.run.verified?.passed, outcome === "passed");
+			const { id, next_actions } = result.details;
+			assert.ok(!next_actions.some((n: { args: { action?: string } }) => n.args.action === "apply"));
+			assert.equal(next_actions[0].tool, "oms_changes");
+			assert.deepEqual(next_actions[0].args, { id });
+			if (outcome === "failed") {
+				await assert.rejects(r.tool("oms_changes", { id, action: "apply" }), /verify command .* failed/);
+			}
+			assert.match(body(await r.tool("oms_changes", { id })), /\+changed/);
+			assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+		} finally {
+			await r.close();
+		}
+	});
+}
 
 run("a lost core interrupts its runs once and the next call starts another", async (r) => {
 	await r.tool("oms_agents", { action: "ask", task: "FAKE=hang", background: true });
