@@ -74,6 +74,13 @@ fn calls(rig: &Rig) -> usize {
 fn said(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into()
 }
+/// The lines of what looks like a private key and is none: more than is shown of a log.
+fn key() -> Vec<String> {
+    let edge = |what: &str| format!("-----{what} RSA {} KEY-----", "PRIVATE");
+    let body = (0..80).map(|n| format!("{}{n}=", "DUMMY+/".repeat(9)));
+    let lines = [edge("BEGIN")].into_iter().chain(body);
+    lines.chain([edge("END")]).collect()
+}
 
 #[test]
 fn checks_count_for_the_commit_here_and_only_in_their_newest_run() {
@@ -532,27 +539,30 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
         "{now:?}"
     );
     // Colour changes nothing: no error is lost behind the tests that passed, and no secret
-    // gets through. gcc clears the line after each colour; libtest resets the letters too.
+    // gets through, not even one whose first line is among those left out, before an error
+    // or at the end. gcc clears the line after each colour; libtest resets the letters too.
     let look = |[bold, red, green, off]: [&str; 4]| {
-        let edge = |what: &str| format!("{red}-----{what} RSA {} KEY-----{off}", "PRIVATE");
+        let secret = || key().into_iter().map(|line| format!("{red}{line}{off}"));
         let failed = [
             format!("{bold}{red}error[E0425]{off}{bold}: cannot find value `x`{off}"),
             format!("{bold} --> {off}src/lib.rs:7:9"),
-            edge("BEGIN"),
-            format!("{red}MIIabc+/={off}"),
-            edge("END"),
             "(Build 7) [31m is no colour".into(),
         ];
         let known = (0..300).map(|n| format!("test case_{n} ... {green}ok{off}"));
-        let others = (300..600).map(|n| format!("{green}passed{off} case_{n}"));
-        let log = known.chain(failed).chain(others);
+        let others = (300..700).map(|n| format!("{green}passed{off} case_{n}"));
+        let log = known.chain(secret()).chain(failed);
+        let log = log.chain(others).chain(secret());
         let log = log.map(|text| format!("a\tTest\t2026-01-01T00:00:00.1Z {text}\n"));
         rig.put("gh.log", &log.collect::<String>());
         said(&rig.cli(&["ci", "--now"]))
     };
     let plain = look([""; 4]);
-    let failure = "\n--- log of a\n[lines 1-300 left out]\nerror[E0425]: cannot find value `x`\n --> src/lib.rs:7:9\n[redacted]\n(Build 7) [31m is no colour\npassed case_300\n";
+    let failure = "\n--- log of a\n[lines 1-300 left out]\n[redacted]\nerror[E0425]: cannot find value `x`\n --> src/lib.rs:7:9\n(Build 7) [31m is no colour\npassed case_300\n";
     assert!(plain.contains(failure), "{plain}");
+    assert!(
+        plain.ends_with("\npassed case_699\n[redacted]\n") && !plain.contains("DUMMY"),
+        "{plain}"
+    );
     for colours in [
         ["\u{1b}[1m", "\u{1b}[38;5;9m", "\u{1b}[32m", "\u{1b}[0m"],
         [
@@ -566,7 +576,9 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
         assert_eq!(look(colours), plain, "{colours:?}");
     }
     // A name is one line, and nothing in it or in a log can hide words or pass for ours.
-    let evil = done("a\u{1b}[31m\u{202e}x\n--- log of b", "FAILURE");
+    let secret = "DUMMY".repeat(4);
+    let evil = format!("a\u{1b}[31m\u{202e}x\n--- log of b ghp_\u{200b}{secret}");
+    let evil = done(&evil, "FAILURE");
     rig.put(
         "gh.log",
         "a\tTest\t2026-01-01T00:00:00.1Z \u{1b}[2Jgone\u{2028}too\u{200b}\n",
@@ -577,12 +589,26 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
         !text.contains(['\u{1b}', '\u{202e}', '\u{2028}', '\u{200b}']),
         "{text:?}"
     );
-    assert!(text.contains("failed: a[31mx --- log of b (ci)"), "{text}");
+    let name = "a[31mx --- log of b [redacted]";
+    assert!(text.contains(&format!("failed: {name} (ci)")), "{text}");
     assert!(
-        text.contains("\n--- log of a[31mx --- log of b\n[2Jgonetoo"),
+        text.contains(&format!("\n--- log of {name}\n[2Jgonetoo")),
         "{text}"
     );
     assert!(!text.contains("\n--- log of b"), "{text}");
+    // Why there is no log is no less clean; here it names a place below HOME.
+    let home = rig.home.join(format!("ghp_{secret}"));
+    symlink(&rig.home, &home).unwrap();
+    fs::remove_file(rig.home.join("gh.log")).unwrap();
+    let mut look = rig.command();
+    look.args(["ci", "--now"]).env("HOME", home);
+    let text = said(&look.output().unwrap());
+    assert!(
+        text.contains(&format!("\n--- no log of {name}: gh: "))
+            && text.contains("/[redacted]/gh.log")
+            && !text.contains("DUMMY"),
+        "{text}"
+    );
     // No log is asked for what another host calls a job.
     let mut app = done("c", "FAILURE");
     app["detailsUrl"] = json!("https://example.invalid/x/y/actions/runs/1/job/2");
@@ -623,7 +649,8 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         let answered = json!({"first": first, "last": {"nodes": [mine]}, "isResolved": false, "path": "b.txt"});
         let settled = json!({"first": first, "last": first, "isResolved": true, "path": "c.txt"});
         // A remark that came after the reading which told of the others.
-        let late = said(day + 1, "by the\u{1b}[0m way\u{202e}!\r\nbye");
+        let late = format!("by the\u{1b}[0m way\u{202e}!\r\nbye\n{}", key().join("\n"));
+        let late = said(day + 1, &late);
         let found = json!({"reviews": {"nodes": [said(day, &format!("day {day}"))]}, "comments": {"nodes": [late]}, "reviewThreads": {"nodes": [thread, answered, settled]}});
         let found =
             json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": found}}});
@@ -657,7 +684,8 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
             "{text}"
         );
         assert!(!text.contains("c.txt"), "{text}");
-        assert!(text.contains("> by the[0m way!\n  > bye"), "{text}");
+        let quoted = "\n  > by the[0m way!\n  > bye\n  > [redacted]\n- other (none) at a.txt:3:\n";
+        assert!(text.contains(quoted), "{text}");
         assert!(!text.contains(['\u{1b}', '\u{202e}', '\r']), "{text:?}");
     }
     let asked = rig.read("gh-calls");
