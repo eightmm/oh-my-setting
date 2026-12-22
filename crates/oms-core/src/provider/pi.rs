@@ -1,6 +1,8 @@
 //! Pi as a worker harness over the subscriptions it supports natively. Model
 //! ids are `<pi provider>/<model>`, for example `openai-codex/gpt-6-luna`.
 use super::*;
+use regex::Regex;
+use std::{collections::BTreeMap, sync::LazyLock};
 
 pub mod child;
 
@@ -734,7 +736,8 @@ async fn served(base: &str) -> std::result::Result<Vec<String>, String> {
     listed(&answer)
 }
 
-/// Load gauges read from a loopback server's `/metrics` endpoint.
+/// Load gauges read from a loopback server's `/metrics` endpoint. Requests are those of
+/// the whole server, as `[local] workers` is; the KV cache is that of its fullest engine.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Serialize)]
 pub(crate) struct Load {
     pub(crate) running: Option<usize>,
@@ -776,13 +779,32 @@ fn whole(value: f64) -> Option<usize> {
     usize::try_from(value as u64).ok()
 }
 
+/// Requests of one gauge by `engine` and `model_name`, all that tells vLLM's schedulers apart.
+type Counts<'a> = BTreeMap<[Option<&'a str>; 2], usize>;
+
+/// The requests of a whole server: those of its engines and models add up. A sample without
+/// an engine or model may be the total of those that have it, so samples with both, either
+/// or neither are summed apart, and the largest of these sums counts.
+fn total(counts: Counts) -> Option<usize> {
+    let mut sums = BTreeMap::<_, usize>::new();
+    for (scheduler, n) in counts {
+        let sum = sums.entry(scheduler.map(|l| l.is_some())).or_default();
+        *sum = sum.saturating_add(n);
+    }
+    sums.into_values().max()
+}
+
 fn parse_gauges(body: &str) -> Option<Load> {
+    // To Prometheus an empty label is a missing one, so only a value of some length matches.
+    static LABEL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"([a-zA-Z0-9_]+)\s*=\s*"((?:[^"\\]|\\.)+)""#).unwrap());
     let mut out = Load::default();
+    let (mut running, mut waiting) = (Counts::new(), Counts::new());
     for line in body.lines() {
         let Some((name, rest)) = line.split_once(['{', ' ']) else {
             continue;
         };
-        let sample = rest.rsplit_once('}').map_or(rest, |(_, sample)| sample);
+        let (labels, sample) = rest.rsplit_once('}').unwrap_or(("", rest));
         let Some(value) = sample
             .split_whitespace()
             .next()
@@ -793,24 +815,31 @@ fn parse_gauges(body: &str) -> Option<Load> {
         if !value.is_finite() {
             continue;
         }
-        match name {
-            "vllm:num_requests_running" => {
-                if let Some(n) = whole(value) {
-                    out.running = Some(out.running.map_or(n, |cur| cur.max(n)));
-                }
-            }
-            "vllm:num_requests_waiting" => {
-                if let Some(n) = whole(value) {
-                    out.waiting = Some(out.waiting.map_or(n, |cur| cur.max(n)));
-                }
-            }
+        let counts = match name {
+            "vllm:num_requests_running" => &mut running,
+            "vllm:num_requests_waiting" => &mut waiting,
             "vllm:kv_cache_usage_perc" if (0.0..=1.0).contains(&value) => {
                 let value = if value == 0.0 { 0.0 } else { value };
                 out.kv_fraction = Some(out.kv_fraction.map_or(value, |cur| cur.max(value)));
+                continue;
             }
-            _ => {}
+            _ => continue,
+        };
+        if let Some(n) = whole(value) {
+            let label = |wanted: &str| {
+                let mut all = LABEL.captures_iter(labels).map(|c| c.extract().1);
+                all.find_map(|[name, value]| (name == wanted).then_some(value))
+            };
+            // Samples alike in both may be the same requests again, whatever their other
+            // labels, such as an exporter's `pid`.
+            let most = counts
+                .entry(["engine", "model_name"].map(label))
+                .or_default();
+            *most = n.max(*most);
         }
     }
+    out.running = total(running);
+    out.waiting = total(waiting);
     (out.running.is_some() || out.waiting.is_some() || out.kv_fraction.is_some()).then_some(out)
 }
 
@@ -998,6 +1027,9 @@ mod tests {
         let active = "vllm:num_requests_running{engine=\"0\"} 2.0";
         assert!(load(active, 2).is_some());
         assert!(load(active, 3).is_none());
+        let engines = "vllm:num_requests_running{engine=\"0\"} 1.0\nvllm:num_requests_running{engine=\"1\"} 1.0";
+        assert!(load(engines, 2).is_some());
+        assert!(load(engines, 3).is_none());
         let load = |body: &str| load(body, 2);
         assert!(load("vllm:num_requests_running 2.5\nvllm:num_requests_running_total 200\nvllm:num_requests_running inf").is_none());
         assert_eq!(
@@ -1338,6 +1370,91 @@ mod tests {
             serde_json::to_value(parsed).unwrap(),
             json!({"running": 2, "waiting": 0, "kv_fraction": 0.5})
         );
+        // `[local] workers` is a limit of the server, so its engines and models add up,
+        // but nothing that may be the same requests again.
+        for (samples, count) in [
+            // One request on each of two engines.
+            (
+                r#"{engine="0",model_name="m"} 1;{engine="1",model_name="m"} 1"#,
+                2,
+            ),
+            (r#"{engine="0"} 0;{engine="1"} 0"#, 0),
+            // Two models behind one address, also from a front that names no engine.
+            (
+                r#"{engine="0",model_name="a"} 1;{engine="0",model_name="b"} 1"#,
+                2,
+            ),
+            (r#"{model_name="a"} 1;{model_name="b"} 1"#, 2),
+            // Two exporters describing the same engine are not two schedulers.
+            (r#"{engine="0",pid="1"} 1;{engine="0",pid="2"} 1"#, 1),
+            (r#"{replica="a"} 1;{replica="b"} 1"#, 1),
+            // Each engine and model counts, at the largest reading an exporter has of it.
+            (
+                r#"{engine="0",model_name="a",pid="1"} 1;{engine="0",model_name="b",pid="1"} 2;{pid="2",engine="0",model_name="a"} 3;{engine="1",model_name="a",pid="2"} 1"#,
+                6,
+            ),
+            (r#"{engine="0",pid="1"} 1;{engine="1"} 1"#, 2),
+            // Neither a name nor a value that only holds `engine` is one.
+            (
+                r#"{engine_id="1"} 1;{engine_id="2"} 1;{my_engine="3"} 1"#,
+                1,
+            ),
+            (
+                r#"{pid=",engine=\"1\"",engine="0"} 1;{pid=",engine=\"2\"",engine="0"} 1"#,
+                1,
+            ),
+            // Two names may differ only after an escaped quote.
+            (r#"{model_name="a\"b"} 1;{model_name="a\"c"} 1"#, 2),
+            // An empty label is a missing one, and labels cut short name nothing.
+            (
+                r#"{engine="",model_name="m"} 2;{engine="0",model_name="m"} 1;{engine="1",model_name="m"} 1"#,
+                2,
+            ),
+            (r#"{engine="0} 1;{engine="1} 1;{engine="2" 1"#, 1),
+            // One series, repeated and with its labels in another order.
+            (
+                r#"{engine="0",model_name="m"} 1;{model_name="m",engine="0"} 1;{ engine = "0", model_name="m", } 1"#,
+                1,
+            ),
+            (
+                r#"{engine="0"} 1;{engine="0"} 3;{engine="1"} 1;{engine="0"} 2"#,
+                4,
+            ),
+            // Without an engine it may be the total of those with one, in any order.
+            (r#" 1;{engine="0"} 1"#, 1),
+            (r#" 2;{engine="0"} 1;{engine="1"} 1"#, 2),
+            (r#"{engine="0"} 1;{engine="1"} 1;{model_name="m"} 1; 1"#, 2),
+            (r#"{model_name="m"} 3;{engine="0",model_name="m"} 1"#, 3),
+            // Values that hold what ends a label, and an `engine` that is none.
+            (
+                r#"{model_name="a,engine=\"1\"} \\",engine="0"} 1;{engine="0",model_name="a,engine=\"1\"} \\"} 1"#,
+                1,
+            ),
+            (r#"{model_name="a,b"} 1;{model_name="c"} 1"#, 2),
+            // An engine whose reading is unusable adds nothing.
+            (
+                r#"{engine="0"} NaN;{engine="1"} 1;{engine="2"} -1;{engine="3"} 0.5"#,
+                1,
+            ),
+        ] {
+            let of = |metric: &str| {
+                let line = |s: &str| format!("vllm:num_requests_{metric}{s}\n");
+                parse_gauges(&samples.split(';').map(line).collect::<String>()).unwrap()
+            };
+            assert_eq!(of("running").running, Some(count), "{samples}");
+            assert_eq!(of("waiting").waiting, Some(count), "{samples}");
+        }
+        // As many as fit in one answer cannot wrap around to a free server.
+        let most: String = (0..5000)
+            .map(|i| format!("vllm:num_requests_running{{engine=\"{i}\"}} 9007199254740991\n"))
+            .collect();
+        assert!(most.len() > MOST_ANSWER && load(&most, 64).is_some());
+        // One full engine is not averaged away by an idle one.
+        for uneven in [[0.96, 0.5], [0.5, 0.96]] {
+            let line =
+                |i: usize| format!("vllm:kv_cache_usage_perc{{engine=\"{i}\"}} {}\n", uneven[i]);
+            assert!(load(&(line(0) + &line(1)), 2).unwrap().contains("KV cache"));
+        }
 
         let serve = |reply: &'static [u8]| {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

@@ -1117,7 +1117,9 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
             let body = if asked.starts_with(b"GET /metrics ") {
                 match waiting.load(std::sync::atomic::Ordering::SeqCst) {
                     1 => "vllm:num_requests_waiting{model_name=\"qwen-9-coder\"} 2.0\n",
-                    2 => "vllm:num_requests_waiting 0\nvllm:num_requests_running{engine=\"0\"} 2\n",
+                    2 => {
+                        "vllm:num_requests_waiting 0\nvllm:num_requests_running{engine=\"0\"} 1\nvllm:num_requests_running{engine=\"1\"} 1\n"
+                    }
                     _ => "vllm:num_requests_waiting 0\nvllm:num_requests_running 1\n",
                 }
             } else {

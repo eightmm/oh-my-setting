@@ -724,9 +724,16 @@ the unnamed choice off.
 
 Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
 on loopback only, a worker about to start also checks `/metrics` without a key
-(200 ms limit). A nonempty vLLM waiting queue, a running request gauge at or
+(200 ms limit). A nonempty vLLM waiting queue, running requests at or
 above `[local] workers`, or KV cache at least 95% full sends an automatic
-choice to the next eligible route. Each gauge is checked separately, without
+choice to the next eligible route. Like `workers`, requests are counted for the
+whole server: all its engines and models together, told apart by vLLM's `engine`
+and `model_name` labels alone. A repeated sample, or one that differs only in
+another label such as an exporter's `pid` or a `replica`, may be the same
+requests, so only the largest counts; separate servers behind one address that
+share both names are thus undercounted. A sample without an engine or model may
+be the total of those that have it, so it is not added to them. The KV cache is
+that of the fullest engine. Each gauge is checked separately, without
 adding OMS slots to requests that may already include those workers. A named server instead
 waits up to 30 seconds, less with a shorter request timeout, then reports the
 limit. Missing or unfamiliar metrics are unknown, not proof of free memory;
