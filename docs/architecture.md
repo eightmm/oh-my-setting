@@ -1216,7 +1216,8 @@ say otherwise; its words stay. `forget` deletes once the user agrees in a dialog
 note is set aside without asking (`forget` without a dialog marks it obsolete); the user's own
 notes are made obsolete or deleted only with their yes. Each project keeps at most 300 notes, the user 200 and each
 machine 100: obsolete ones go first, then the oldest inferred ones. In Pi's interactive and
-RPC modes each new note is shown to the user with how to take it back; the Agent Hub lists them under `memory`, where `o`
+RPC modes each new note, and one whose words a correction changed under the same ID, is shown to
+the user with how to take it back; the Agent Hub lists them under `memory`, where `o`
 marks one obsolete and `x` deletes it after `y`. Repository files such as `AGENTS.md` are
 never written.
 
@@ -1225,9 +1226,12 @@ the directory. A line it cannot read (cut short, not UTF-8, or of a newer versio
 it is, and so are the fields of a newer version on a note it reads; a file it cannot read at
 all is never overwritten, and the call fails.
 
-Before the first request of a session 20 active notes go along once, as a message that is not
-shown, within 4,000 characters: those that share a word of three or more letters with its
-prompt, the most shared words first, then the closest. The first 2,000 characters of the prompt go to the local core only,
+Before the first request of a session at most 20 active notes go along once, as a message that is not
+shown, within 4,000 bytes of UTF-8: those that share a word of three or more letters with its
+prompt, the most shared words first, then the closest. The limit counts the bytes of the note lines
+with their IDs, labels and line breaks, not characters: a Korean letter takes three. The first note
+that does not fit ends the list; the count of those left out and the quote around the notes come on
+top. The first 2,000 characters (UTF-16 code units) of the prompt go to the local core only,
 which redacts it as `scrub::redact` does before matching and keeps nothing of it. While no
 note was ever kept no core is asked, and the request waits for them 1.5 s at most. A resumed
 or reloaded session has them already. `oms_memory`, which `tool_search` loads, recalls the

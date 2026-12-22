@@ -787,7 +787,7 @@ impl Entry {
     }
 }
 
-/// One line each, at most `most` within `budget` characters; the rest are counted.
+/// One line each, at most `most` within `budget` UTF-8 bytes; the rest are counted.
 /// A note not confirmed for over a month says how long ago that was.
 pub fn lines(entries: &[Entry], most: usize, budget: usize) -> String {
     lines_at(entries, most, budget, crate::now())

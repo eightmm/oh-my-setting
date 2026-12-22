@@ -7,6 +7,7 @@ import { Notifier } from "../src/notify.ts";
 import { Consent } from "../src/consent.ts";
 import { Core, findCore, kept, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
+import { memory } from "../src/memory.ts";
 import { schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
@@ -1076,15 +1077,68 @@ run("a note is kept, recalled, corrected, made obsolete and forgotten, with the 
 	assert.match(body(await memo({ action: "update", id: prior, text: "The build uses ninja" })), new RegExp(`Already kept as ${current} .*${prior} is obsolete`));
 	assert.doesNotMatch(body(await memo({ action: "recall" })), /uses make/);
 	assert.doesNotMatch(body(await memo({ action: "update", id: current, text: "The build uses ninja" })), /obsolete/);
+	// Pi says what the note holds now, whether or not this core changes the case in place.
+	const cased = body(await memo({ action: "update", id: current, text: "The build uses Ninja" }));
+	const changed = /uses Ninja/.test(body(await memo({ action: "recall" })));
+	assert.equal(cased, `${changed ? `Corrected ${current} in place` : `Already kept as ${current}`} (user confirmed).`);
 	// An old answer cannot remove a note, even if no run was cited.
 	r.ctx.ui.confirm = async () => {
 		r.ctx.sessionManager.getSessionId = () => "another-session";
 		return true;
 	};
 	await assert.rejects(memo({ action: "forget", id: current }), /Session changed/);
-	assert.match(body(await memo({ action: "recall" })), /uses ninja/);
+	assert.match(body(await memo({ action: "recall" })), /uses ninja/i);
 	// Outside a running Pi no core is started for the offer.
 	assert.equal(await r.emit("before_agent_start", { prompt: "hi", messageType: "user" }), undefined);
+});
+
+test("a correction under the same id is claimed only when the core returned other words", async () => {
+	const m1 = { id: "m1", scope: "project", kind: "fact", key: null, content: "The build uses ninja", source: "user_confirmed", status: "active", created_at: 1, last_verified: 1, project: "/w", machine: null, replaces: null as string | null };
+	const m2 = { ...m1, id: "m2", content: "The build uses make" };
+	let answer = { entry: m1, known: true };
+	let yes = true;
+	const saves: object[] = [];
+	const asked: string[] = [];
+	const notes: string[] = [];
+	const call = async (method: string, params: object) => (method === "memory.recall" ? { entries: [m1, m2], text: "" } : (saves.push(params), answer));
+	const { tool } = memory({ on() {}, registerTool() {} } as never, { call } as never, () => () => {});
+	const ui = { confirm: async (_title: string, message: string) => (asked.push(message), yes), notify: (note: string) => notes.push(note) };
+	const ctx = { cwd: "/w", hasUI: true, sessionManager: { getSessionId: () => "s" }, ui };
+	const memo = async (params: object) => body((await tool.execute("call", params as never, undefined, undefined, ctx as never)) as never);
+
+	const update = { action: "update", id: "m1", text: "The build uses Ninja" };
+	const spaced = "The build  uses ninja";
+	const corrected = "Corrected m1 in place (user confirmed).";
+	const already = "Already kept as m1 (user confirmed).";
+	const cases: [string, object, typeof m1, string][] = [
+		["the core keeps the new case", update, { ...m1, content: update.text }, corrected],
+		["the core keeps the new spacing", { ...update, text: spaced }, { ...m1, content: spaced }, corrected],
+		["an older core returns the old words", update, m1, already],
+		["the words were the same", { ...update, text: m1.content }, m1, already],
+		["no note was named", { action: "remember", kind: "decision", text: update.text }, m1, already],
+		["another note has these words", { ...update, id: "m2" }, { ...m1, replaces: "m2" }, "Already kept as m1 (user confirmed); m2 is obsolete."],
+		["another note has them, and an older core links none", { ...update, id: "m2" }, m1, already],
+	];
+	for (const [why, params, entry, said] of cases) {
+		answer = { entry, known: true };
+		notes.length = 0;
+		assert.equal(await memo(params), said, why);
+		// The user is shown the words kept now, as for a new note, and nothing when they stayed.
+		const shown = said === corrected ? [`OMS will remember "${entry.content}" (project fact, m1). Ask to forget it, or remove it under memory in /oms.`] : [];
+		assert.deepEqual(notes, shown, why);
+	}
+	assert.equal(asked.length, cases.length, "each was the user's decision");
+	assert.equal(asked[0], `${update.text}\n(project, fact)\ninstead of "The build uses ninja" (project fact, m1)`);
+	assert.deepEqual(saves[0], { cwd: "/w", source: "user_confirmed", content: update.text, replace: "m1" });
+
+	// Without the user's yes nothing is sent and nothing claimed.
+	answer = { entry: { ...m1, content: update.text }, known: true };
+	saves.length = notes.length = 0;
+	yes = false;
+	assert.equal(await memo(update), "The user said no; nothing was saved.");
+	ctx.hasUI = false;
+	await assert.rejects(memo(update), /needs the user's yes/);
+	assert.deepEqual([saves, notes], [[], []]);
 });
 
 run("a project note cites only a finished run of the requesting session", async (r) => {
@@ -1106,7 +1160,7 @@ run("a project note cites only a finished run of the requesting session", async 
 	assert.equal(body(await r.tool("oms_memory", { action: "recall", text: "confirmation" })), "No note fits.");
 });
 
-run("a late memory offer belongs to the requesting session and is offered at most once", async (r) => {
+run("a late memory offer belongs to the requesting session and is offered at most once, within 4,000 UTF-8 bytes", async (r) => {
 	await r.tool("oms_memory", { action: "remember", text: "CI runs on Linux", kind: "fact" });
 	r.ctx.mode = "rpc";
 	const offer = () => r.emit("before_agent_start", { prompt: "CI", messageType: "user" });
@@ -1123,6 +1177,14 @@ run("a late memory offer belongs to the requesting session and is offered at mos
 	assert.match(sent[0].message.content, /CI runs on Linux/);
 	id = "first";
 	assert.match((await offer()).message.content, /CI runs on Linux/);
+	// All 20 notes have fewer than 3,000 characters, but these letters take three bytes each.
+	for (let i = 1; i < 20; i++) await r.tool("oms_memory", { action: "remember", text: `${i} ${"가".repeat(100)}`, kind: "fact" });
+	id = "third";
+	const lines: string[] = (await offer()).message.content.split(/\n--- (?:end of )?notes ---\n?/)[1].split("\n");
+	const left = /^\((\d+) more; recall with a query\)$/.exec(lines.pop() ?? "")?.[1];
+	assert.equal(lines.length + Number(left), 20);
+	const bytes = Buffer.byteLength(lines.join("\n"));
+	assert.ok(bytes <= 4000 && bytes + Buffer.byteLength(`\n${lines.at(-1)}`) > 4000, `${bytes} bytes in ${lines.length} notes`);
 });
 
 run("work for later is set from the user's words, agents and repeats only with their yes, and its fires reach the session", async (r) => {
