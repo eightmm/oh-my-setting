@@ -238,6 +238,8 @@ instead; or `unsupported` where the provider reads no instruction during a run.
 Nothing is reported as received on a write alone. The same `key` (at most 128
 bytes) is delivered once: asked again, also after the run ended, it answers with
 the first delivery and `duplicate`, and with another text under it, `rejected`.
+An instruction still `queued` when its run ended (cancelled, or unable to launch)
+was written to no worker, and asking again answers `rejected`.
 A run that has a `session` takes instructions only from that session.
 
 When a write run starts and ends, its route names files that another write run of

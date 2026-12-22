@@ -1939,6 +1939,112 @@ fn an_instruction_is_refused_where_it_could_not_arrive_and_kept_for_a_fallback()
 }
 
 #[test]
+fn an_instruction_is_in_the_prompt_only_once_a_worker_started_with_it() {
+    let rig = Rig::new();
+    rig.config("order = [\"codex\", \"claude\"]\n[limits]\nmax_parallel_workers = 1\n");
+    // A write run is `starting` while its copy is made, and has no worker yet. Here the
+    // nth copy takes until the test puts `go.n`.
+    let steps = "#!/bin/sh\n/usr/bin/git \"$@\" || exit\ncase \"$*\" in *'worktree add'*)\n\
+                 echo x >>\"$HOME/copies\"; n=$(grep -c x \"$HOME/copies\")\n\
+                 left=300; while [ ! -e \"$HOME/go.$n\" ]; do\n\
+                 left=$((left-1)); [ $left -gt 0 ] || exit 1; sleep 0.05; done ;; esac\n";
+    rig.program("bin/git", steps);
+    let mut c = rig.serve();
+    let get =
+        |c: &mut Client, id: &str| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+    let steer = |c: &mut Client, id: &str| {
+        let told = json!({"id": id, "key": "k", "text": "mind b.txt"});
+        c.call("agent.steer", told).unwrap()
+    };
+    let logged = |c: &mut Client, id: &str| -> Vec<Value> {
+        let log = c.call("agent.events", json!({"id": id})).unwrap();
+        let told = log["events"].as_array().unwrap().iter();
+        let told = told.filter(|e| e["kind"] == "instruction");
+        told.map(|e| e["delivery"].clone()).collect()
+    };
+    let copying = |c: &mut Client, id: &str, n: usize| {
+        eventually("its copy is being made", || {
+            rig.read("copies").lines().count() == n
+        });
+        let run = get(c, id);
+        assert_eq!(run["status"], "starting", "{run}");
+        assert_eq!(run["instructions"][0]["delivery"], "queued", "{run}");
+        run
+    };
+    // Told while it waits for the only place, then held where its copy is made.
+    let starting = |c: &mut Client, n: usize, on: Value| {
+        let first = c.run(&format!("FAKE=gate {n}"), json!({"provider": "claude"}));
+        eventually("the place is taken", || {
+            get(c, &first)["status"] == "running"
+        });
+        let id = c.run(&format!("task {n}"), on);
+        assert_eq!(steer(c, &id)["delivery"], "queued");
+        rig.put("open", "");
+        c.wait(&first);
+        fs::remove_file(rig.home.join("open")).unwrap();
+        copying(c, &id, n);
+        id
+    };
+    let undelivered = |c: &mut Client, id: &str| {
+        let run = c.wait(id);
+        assert_eq!(run["instructions"][0]["delivery"], "queued", "{run}");
+        assert_eq!(logged(c, id), ["queued"]);
+        // Nor does a second try with its key say that it is still on its way.
+        let again = steer(c, id);
+        assert_eq!(again["delivery"], "rejected", "{again}");
+        assert!(again["why"].as_str().unwrap().contains("has ended"));
+        run
+    };
+    let codex = json!({"provider": "codex", "mode": "write"});
+
+    let id = starting(&mut c, 1, codex.clone());
+    c.call("agent.cancel", json!({"id": id})).unwrap();
+    assert_eq!(undelivered(&mut c, &id)["status"], "cancelled");
+    // Another process only leaves a marker: the worker is stopped as it starts, before
+    // its prompt is written.
+    let id = starting(&mut c, 2, codex.clone());
+    rig.serve().call("agent.cancel", json!({"id": id})).unwrap();
+    rig.put("go.2", "");
+    assert_eq!(undelivered(&mut c, &id)["status"], "cancelled");
+    // The CLI is gone when it should start, as while an update replaces it.
+    let (bin, away) = (rig.home.join("bin/codex"), rig.home.join("codex.away"));
+    let id = starting(&mut c, 3, codex);
+    fs::rename(&bin, &away).unwrap();
+    rig.put("go.3", "");
+    let run = undelivered(&mut c, &id);
+    assert_eq!(
+        (kind(&run), &run["status"]),
+        ("not_installed", &json!("failed"))
+    );
+    assert_eq!(rig.read("task.codex"), "", "no worker read a prompt");
+
+    // Where another account takes over, the worker that does start has it, once.
+    fs::rename(&away, &bin).unwrap();
+    let id = starting(&mut c, 4, json!({"mode": "write"}));
+    fs::rename(&bin, &away).unwrap();
+    rig.put("go.4", "");
+    let run = copying(&mut c, &id, 5);
+    assert_eq!(
+        (&run["provider"], &run["attempts"][0]["provider"]),
+        (&json!("claude"), &json!("codex"))
+    );
+    rig.put("go.5", "");
+    let run = c.wait(&id);
+    assert_eq!(
+        (&run["status"], &run["instructions"][0]["delivery"]),
+        (&json!("succeeded"), &json!("in_prompt"))
+    );
+    assert_eq!(logged(&mut c, &id), ["queued", "in_prompt"]);
+    assert_eq!(given(&rig, "claude").matches("mind b.txt").count(), 1);
+    // Delivered, so a second try still gets the first delivery.
+    let again = steer(&mut c, &id);
+    assert_eq!(
+        (&again["delivery"], &again["duplicate"]),
+        (&json!("in_prompt"), &json!(true))
+    );
+}
+
+#[test]
 fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     let rig = Rig::new();
     let mut c = rig.serve();

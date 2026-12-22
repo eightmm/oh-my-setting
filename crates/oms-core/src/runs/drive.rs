@@ -4,7 +4,7 @@ use super::{Call, Manager, Notice, lock};
 use crate::config::{OnExhausted, Project};
 use crate::provider::{Capability, ModelInfo, Status};
 use crate::types::{
-    Action, Attempt, Delivery, Failure, FailureKind, Mode, Result, RunRecord, RunRequest, RunStatus,
+    Action, Attempt, Failure, FailureKind, Mode, Result, RunRecord, RunRequest, RunStatus,
 };
 use crate::{cache, scrub, served, workspace};
 use std::path::Path;
@@ -328,12 +328,6 @@ impl Manager {
                 let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
                 let began = self.begin(id, &req, |run| {
                     run.enter(RunStatus::Starting);
-                    // The prompt below carries what was queued for it.
-                    for told in &mut run.instructions {
-                        if told.delivery == Delivery::Queued {
-                            told.delivery = Delivery::InPrompt;
-                        }
-                    }
                     run.started_at = run.started_at.or(Some(crate::now()));
                     run.provider = Some(choice.provider.clone());
                     run.model = Some(choice.model.id.clone());

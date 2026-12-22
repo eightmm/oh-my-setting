@@ -362,6 +362,10 @@ impl Manager {
         // What was delivered under this key before, as it stands now.
         let earlier = |run: RunRecord, key: &str| {
             let same = run.instructions.iter().find(|t| t.key == key)?;
+            // The run ended before any worker had it: nothing was delivered.
+            if same.delivery == Delivery::Queued && !run.status.is_live() {
+                return None;
+            }
             Some(if same.digest == digest {
                 Ok(Steered {
                     delivery: same.delivery,
