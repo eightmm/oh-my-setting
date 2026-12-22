@@ -2082,6 +2082,47 @@ fn a_login_that_becomes_paid_while_a_run_waits_is_not_used() {
     assert_eq!(rig.model_calls().len(), 1);
 }
 
+#[test]
+fn waiting_refreshes_share_one_reading_and_a_later_one_reads_anew() {
+    let rig = Rig::new();
+    fs::create_dir(rig.home.join("real")).unwrap();
+    fs::rename(rig.home.join("bin/codex"), rig.home.join("real/codex")).unwrap();
+    rig.program(
+        "bin/codex",
+        "#!/bin/sh\ncase $1 in --version) echo x >>\"$HOME/looks\"\n\
+         while [ -e \"$HOME/hold\" ]; do sleep 0.02; done ;; esac\n\
+         exec \"$HOME/real/codex\" \"$@\"\n",
+    );
+    let looks = || rig.read("looks").lines().count();
+    let mut c = rig.serve();
+    rig.put("hold", "");
+    let refresh = json!({"refresh": true});
+    // Early in a second, so that the first reading ends in the one they ask in.
+    crate::rig::eventually("a second begins", || {
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap();
+        now.subsec_millis() < 100
+    });
+    let mut asked = vec![c.send("providers.list", refresh.clone())];
+    crate::rig::eventually("the first probe began", || looks() == 1);
+    asked.extend((0..6).map(|_| c.send("providers.list", refresh.clone())));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    fs::remove_file(rig.home.join("hold")).unwrap();
+    for id in asked {
+        assert!(c.reply(id.into())["result"].is_object());
+    }
+    // The one that was under way, and at most one more for all that asked meanwhile.
+    let before = looks();
+    assert!(before <= 2, "{before} probes");
+
+    // Within the same second too, a later question is not answered by that reading.
+    turns_into_a_key(&rig);
+    let now = c.call("providers.list", refresh).unwrap();
+    assert_eq!(looks(), before + 1);
+    let mut all = now["providers"].as_array().unwrap().iter();
+    let codex = all.find(|p| p["id"] == "codex").unwrap();
+    assert_eq!(codex["billing"], "metered", "{codex}");
+}
+
 /// A plan login that turns into an API key after OMS last looked.
 fn turns_into_a_key(rig: &Rig) {
     rig.put(
