@@ -350,17 +350,30 @@ async fn failures(here: &Here, seen: &Hosted) -> String {
 
 /// `job<TAB>step<TAB>time text`: only the text tells anything.
 fn shorten(log: &str) -> String {
-    let lines: Vec<_> = log
-        .lines()
-        .map(|line| {
-            let text = line.splitn(3, '\t').nth(2).unwrap_or(line);
-            let timed = text
-                .split_once(' ')
-                .filter(|(t, _)| t.ends_with('Z') && t.contains('T'));
-            scrub::visible(timed.map_or(text, |(_, rest)| rest), false)
-        })
-        .collect();
-    digest::Output::new(&lines.join("\n")).summary(LOG)
+    let mut all = String::with_capacity(log.len());
+    for (at, line) in log.lines().enumerate() {
+        let text = line.splitn(3, '\t').nth(2).unwrap_or(line);
+        let timed = text
+            .split_once(' ')
+            .filter(|(t, _)| t.ends_with('Z') && t.contains('T'));
+        let mut parts = timed.map_or(text, |(_, rest)| rest).split('\u{1b}');
+        if at > 0 {
+            all.push('\n');
+        }
+        all.push_str(parts.next().unwrap_or_default());
+        for part in parts {
+            // A colour goes whole: of one, `visible` leaves `[31m`, and a word right after
+            // that is no error to the digest and no secret to `redact`. gcc adds `[K` to
+            // each, some resets `(B`.
+            let code = part.strip_prefix('[').unwrap_or_default();
+            let code = code.trim_start_matches(|c: char| c.is_ascii_digit() || ";:".contains(c));
+            let rest = code.strip_prefix('m');
+            let rest = rest.or_else(|| part.strip_prefix("[K"));
+            let rest = rest.or_else(|| part.strip_prefix("(B"));
+            all.push_str(rest.unwrap_or(part));
+        }
+    }
+    digest::Output::new(&scrub::visible(&all, true)).summary(LOG)
 }
 
 /// What others wrote since `told`, and all that is still open, with the time of the

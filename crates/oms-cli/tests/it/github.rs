@@ -531,6 +531,40 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
         !now.status.success() && said(&now).contains("--- log of a"),
         "{now:?}"
     );
+    // Colour changes nothing: no error is lost behind the tests that passed, and no secret
+    // gets through. gcc clears the line after each colour; libtest resets the letters too.
+    let look = |[bold, red, green, off]: [&str; 4]| {
+        let edge = |what: &str| format!("{red}-----{what} RSA {} KEY-----{off}", "PRIVATE");
+        let failed = [
+            format!("{bold}{red}error[E0425]{off}{bold}: cannot find value `x`{off}"),
+            format!("{bold} --> {off}src/lib.rs:7:9"),
+            edge("BEGIN"),
+            format!("{red}MIIabc+/={off}"),
+            edge("END"),
+            "(Build 7) [31m is no colour".into(),
+        ];
+        let known = (0..300).map(|n| format!("test case_{n} ... {green}ok{off}"));
+        let others = (300..600).map(|n| format!("{green}passed{off} case_{n}"));
+        let log = known.chain(failed).chain(others);
+        let log = log.map(|text| format!("a\tTest\t2026-01-01T00:00:00.1Z {text}\n"));
+        rig.put("gh.log", &log.collect::<String>());
+        said(&rig.cli(&["ci", "--now"]))
+    };
+    let plain = look([""; 4]);
+    let failure = "\n--- log of a\n[lines 1-300 left out]\nerror[E0425]: cannot find value `x`\n --> src/lib.rs:7:9\n[redacted]\n(Build 7) [31m is no colour\npassed case_300\n";
+    assert!(plain.contains(failure), "{plain}");
+    for colours in [
+        ["\u{1b}[1m", "\u{1b}[38;5;9m", "\u{1b}[32m", "\u{1b}[0m"],
+        [
+            "\u{1b}[01m\u{1b}[K",
+            "\u{1b}[01;31m\u{1b}[K",
+            "\u{1b}[32m",
+            "\u{1b}[m\u{1b}[K",
+        ],
+        ["\u{1b}[1m", "\u{1b}[91m", "\u{1b}[32m", "\u{1b}(B\u{1b}[m"],
+    ] {
+        assert_eq!(look(colours), plain, "{colours:?}");
+    }
     // A name is one line, and nothing in it or in a log can hide words or pass for ours.
     let evil = done("a\u{1b}[31m\u{202e}x\n--- log of b", "FAILURE");
     rig.put(
