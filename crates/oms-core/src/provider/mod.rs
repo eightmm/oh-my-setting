@@ -95,25 +95,27 @@ pub(crate) struct Observed {
 impl Observed {
     pub(crate) fn record(&mut self, run: &crate::types::RunRecord, end: i64) {
         use crate::types::Action;
-        self.ran = self.ran.max(end);
-        let write = run.patch.is_some();
-        let checked = write && run.verified.as_ref().is_some_and(|v| v.passed);
-        for (at, seen) in [
-            (&mut self.tools, run.tools > 0),
-            (&mut self.wrote, write),
-            (&mut self.checked_patch, checked),
-            (
-                &mut self.reviewed,
-                run.action == Action::Review && run.tools > 0,
-            ),
-            (
-                &mut self.verified,
-                run.action == Action::Verify && run.tools > 0,
-            ),
-        ] {
-            if seen {
-                *at = Some(end.max(at.unwrap_or_default()));
-            }
+        let at = |shown: bool| shown.then_some(end);
+        let (tools, write) = (run.tools > 0, run.patch.is_some());
+        *self = self.latest(Self {
+            ran: end,
+            tools: at(tools),
+            wrote: at(write),
+            checked_patch: at(write && run.verified.as_ref().is_some_and(|v| v.passed)),
+            reviewed: at(tools && run.action == Action::Review),
+            verified: at(tools && run.action == Action::Verify),
+        });
+    }
+
+    /// The later time of each.
+    pub(crate) fn latest(self, other: Self) -> Self {
+        Self {
+            ran: self.ran.max(other.ran),
+            tools: self.tools.max(other.tools),
+            wrote: self.wrote.max(other.wrote),
+            checked_patch: self.checked_patch.max(other.checked_patch),
+            reviewed: self.reviewed.max(other.reviewed),
+            verified: self.verified.max(other.verified),
         }
     }
 }

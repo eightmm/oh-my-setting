@@ -506,6 +506,32 @@ impl Drop for Client {
     }
 }
 
+/// Takes the right to write from files and directories until it is dropped, also by a
+/// test that fails: the rig could not be removed otherwise. It does not stop root.
+pub struct ReadOnly(Vec<(PathBuf, fs::Permissions)>);
+
+impl ReadOnly {
+    pub fn new(paths: &[&Path]) -> Self {
+        let mut held = Self(Vec::new());
+        for path in paths {
+            let before = fs::metadata(path).unwrap().permissions();
+            let mut mode = before.clone();
+            mode.set_readonly(true);
+            fs::set_permissions(path, mode).unwrap();
+            held.0.push((path.to_path_buf(), before));
+        }
+        held
+    }
+}
+
+impl Drop for ReadOnly {
+    fn drop(&mut self) {
+        for (path, before) in self.0.drain(..) {
+            let _ = fs::set_permissions(path, before);
+        }
+    }
+}
+
 /// Waits for `test`; the deadline only ends a wait that failed, so it leaves room for a
 /// busy two-CPU CI runner.
 pub fn eventually(what: &str, mut test: impl FnMut() -> bool) {

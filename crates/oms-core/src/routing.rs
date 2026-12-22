@@ -134,6 +134,7 @@ impl Choice {
                 &s.id,
                 s.account.as_deref().unwrap_or_default(),
                 &m.id,
+                m.alias_version.as_deref().unwrap_or_default(),
                 &format!("{:?}", m.billing.unwrap_or(s.billing)),
                 self.local_config(s.version.as_deref())
                     .as_deref()
@@ -183,7 +184,8 @@ impl Choice {
             "endpoint or location"
         } else if self.backend != fresh.backend {
             "execution backend"
-        } else if self.model.quota_group != fresh.model.quota_group
+        } else if self.model.alias_version != fresh.model.alias_version
+            || self.model.quota_group != fresh.model.quota_group
             || self.effort != fresh.effort
             || self.local_config(before.version.as_deref())
                 != fresh.local_config(after.version.as_deref())
@@ -802,9 +804,13 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
     let now = crate::now();
     let trial = model.on_this_host() && want.trial();
     if model.last_verified_at.is_none() && !trial {
-        return Err(
-            "no run on it has succeeded yet; name it once or use a short fast local ask".into(),
-        );
+        let how = if model.on_this_host() {
+            "name it once, or explicitly set local-only on a short fast read-only ask \
+             without tools (the config alone does not count)"
+        } else {
+            "name it once if remote execution is permitted"
+        };
+        return Err(format!("no run on it has succeeded yet; {how}"));
     }
     let health = model.health.as_ref().ok_or("its server was not checked")?;
     if !health.up {
@@ -1334,7 +1340,7 @@ fn pick_effort(
 mod tests {
     use super::*;
     use crate::{
-        provider::{Billing, Capabilities, Support},
+        provider::{Billing, Capabilities, Location, Support},
         quota::{Quota, Window},
     };
 
@@ -2402,7 +2408,36 @@ mod tests {
         );
         let mut new = s.clone();
         new[3].models[1].last_verified_at = None;
-        assert!(skipped(fast(Action::Ask), &new).contains("name it once"));
+        // Only the request itself can ask for a first try, not the config, and only here.
+        let mut cfg = Config::default();
+        cfg.routing.preference = Preference::PreferLocal;
+        for (w, at, outcome, said) in [
+            (
+                &fast(Action::Ask),
+                Location::Local,
+                Outcome::Skipped,
+                "explicitly set local-only on a short fast read-only ask",
+            ),
+            (
+                &soft,
+                Location::Local,
+                Outcome::Chosen,
+                "first read-only trial",
+            ),
+            (
+                &soft,
+                Location::Remote,
+                Outcome::Skipped,
+                "name it once if remote execution is permitted",
+            ),
+        ] {
+            new[3].models[1].execution_location = Some(at);
+            let p = plan(w, &new, &cfg, &Project::default(), &|_| false).unwrap();
+            let rows = p.candidates(0, &[]);
+            let pi = rows.iter().find(|c| c.provider == "pi").unwrap();
+            assert_eq!(pi.outcome, outcome, "{pi:?}");
+            assert!(pi.reasons.join("; ").contains(said), "{pi:?}");
+        }
         // Off, or a provider named: as before.
         let off = Want {
             local: None,
@@ -2501,6 +2536,24 @@ mod tests {
         let mut fresh = before.clone();
         fresh.models.reverse();
         check(&fresh).unwrap();
+        let mut relabelled = before.clone();
+        let mut previous = choice.identity(&before);
+        for version in ["9.2", "9.3"] {
+            for model in &mut relabelled.models {
+                model.alias_version = Some(version.into());
+            }
+            let next = go(&w, std::slice::from_ref(&relabelled))
+                .unwrap()
+                .choices
+                .remove(0);
+            let id = next.identity(&relabelled);
+            assert_ne!(previous, id);
+            previous = id;
+            assert_eq!(
+                check(&relabelled).unwrap_err().kind,
+                FailureKind::InvalidRequest
+            );
+        }
         fresh.models.retain(|m| m.id != choice.model.id);
         assert_eq!(
             check(&fresh).unwrap_err().kind,

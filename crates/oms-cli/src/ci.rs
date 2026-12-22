@@ -21,6 +21,9 @@ const MOST_FAILURES: usize = 10;
 const LOGS: usize = 3;
 const LOG: usize = 5000;
 const COMMENT: usize = 600;
+/// The exit code of a watch that another one replaced, as of one that a signal stopped. With
+/// 0 the rest of `oms ci && ...` would run before the checks passed.
+const REPLACED: u8 = 130;
 
 pub struct Asked {
     pub every: Duration,
@@ -36,6 +39,26 @@ enum Verdict {
     /// Nothing needs to be done.
     Good(String),
     Bad(String),
+}
+
+/// Work that this watch has taken over, given up when the watch ends in whatever way: what
+/// its job does after that is no watch, and no later one is to end it.
+struct Taken<'a> {
+    store: &'a Store,
+    me: &'a str,
+    place: &'a str,
+    pull: Option<String>,
+    /// Locked while this watch lives, so that no other of its job takes the same.
+    _held: std::fs::File,
+}
+
+impl Drop for Taken<'_> {
+    fn drop(&mut self) {
+        let pull = self.pull.as_deref();
+        let key: Vec<&str> = ["ci", self.place].into_iter().chain(pull).collect();
+        // Should that fail, what the watch found counts all the same.
+        let _ = self.store.release(&key, self.me);
+    }
 }
 
 pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
@@ -58,16 +81,25 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
             }
         });
     }
-    // In a worker the mark names the worker, which nobody may end for this.
-    let me = std::env::var(RUN_ENV)
-        .or_else(|_| std::env::var(OLD_RUN_ENV))
-        .ok();
-    let me = me.filter(|me| store.load(me).is_ok_and(|run| run.action == Action::Job));
+    let me = own_job(&store)?;
     let place = here.worktree.display().to_string();
+    let mut taken = None;
     if let Some(me) = &me {
+        // A later watch of the same worktree, or of the same pull request from there, ends
+        // this one without a word: `owner/name#N` stands for a pull request, which a watch
+        // of a commit takes as well once it knows its own.
         let pull = here.asked();
         let key: Vec<&str> = ["ci", &*place].into_iter().chain(pull.as_deref()).collect();
-        replace(&store, &key, me)?;
+        let Some(held) = store.take_over(&key, None, me)? else {
+            return Ok(ExitCode::from(REPLACED));
+        };
+        taken = Some(Taken {
+            store: &store,
+            me,
+            place: &place,
+            pull,
+            _held: held,
+        });
     }
     let verdict = tokio::select! {
         verdict = wait(&store, &here, &asked, me.as_deref()) => verdict?,
@@ -75,8 +107,14 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
             Verdict::Bad(format!("gave up after {} minutes", asked.timeout.as_secs() / 60))
         }
         // Its core sees the mark and says nothing.
-        () = replaced(&store, me.as_deref()) => return Ok(ExitCode::SUCCESS),
+        () = replaced(&store, me.as_deref()) => return Ok(ExitCode::from(REPLACED)),
     };
+    // The mark may have come after the last look for it. Then the later watch tells the
+    // verdict, also a good one: what waits for that would run twice.
+    drop(taken);
+    if me.as_deref().is_some_and(|id| store.cancel_requested(id)) {
+        return Ok(ExitCode::from(REPLACED));
+    }
     let (code, text) = match verdict {
         Verdict::Good(text) => (ExitCode::SUCCESS, text),
         Verdict::Bad(text) => (ExitCode::FAILURE, text),
@@ -85,21 +123,32 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
     Ok(code)
 }
 
+/// The job this watch runs in, by whose name a later watch ends it. None in a shell, or in a
+/// worker: the mark names that one, and nobody may end it for this. None also where this store
+/// has no such run, as for a command that `oms on` started from another computer. A record that
+/// is there but cannot be trusted is an error: nobody could end the watch, or know of it.
+fn own_job(store: &Store) -> Result<Option<String>> {
+    let mark = std::env::var(RUN_ENV).or_else(|_| std::env::var(OLD_RUN_ENV));
+    let Some(id) = mark.ok().filter(|id| oms_core::store::plain_id(id)) else {
+        return Ok(None);
+    };
+    let why = match store.known(&id) {
+        Ok(None) => return Ok(None),
+        Ok(Some(run)) if run.id == id => return Ok((run.action == Action::Job).then_some(id)),
+        Ok(Some(_)) => "it is of another run".into(),
+        Err(e) => e.message,
+    };
+    let text = format!(
+        "cannot verify the record of run {id}, in which this watch began ({why}). No later watch \
+         could end it, so it ends now; nothing was cancelled. `oms ci --now` still looks once"
+    );
+    Err(Failure::new(FailureKind::Unknown, text))
+}
+
 /// Others' text as it may be shown. The whole of it comes through here, once, before
 /// anything is left out or quoted: `redact` knows a key by its first line.
 fn clean(text: &str, lines: bool) -> String {
     scrub::redact(&scrub::visible(text, lines)).into_owned()
-}
-
-/// A later watch of the same worktree, or of the same pull request from there, ends
-/// this one without a word: `["ci", worktree]` for a commit, with `owner/name#N` for a
-/// pull request, which a watch of a commit takes as well once it knows its own.
-fn replace(store: &Store, key: &[&str], me: &str) -> Result<()> {
-    if let Some(old) = store.take_over(key, me)? {
-        // It may be long gone.
-        let _ = store.request_cancel(&old);
-    }
-    Ok(())
 }
 
 async fn replaced(store: &Store, me: Option<&str>) {
@@ -122,15 +171,26 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
     let mut failed: Option<Instant> = None;
     let (mut errors, mut tried) = (0, 0);
     let (mut looked, mut passed, mut was_open) = (false, None, false);
-    let mut claimed: Option<String> = None;
+    let place = here.worktree.display().to_string();
+    // Only the pull request that is its own now: the one before is given up for it.
+    let mut taken: Option<Taken> = None;
     let commit = clean(&here.commit, false);
     let short = scrub::head(&commit, 8);
+    // With --reviews the end of the pull request is the end of the watch, whatever is due.
+    let mut watch = github::Watch::new(store, here);
+    let mut look = async |refresh: bool| {
+        if reviews {
+            github::status(store, here, refresh).await
+        } else {
+            watch.look(refresh).await
+        }
+    };
     loop {
-        let mut reading = github::status(store, here, !looked).await?;
+        let mut reading = look(!looked).await?;
         // Others may have looked meanwhile.
         let age = oms_core::now() - reading.observed_at;
         if looked && reading.error.is_none() && age >= step.as_secs() as i64 {
-            reading = github::status(store, here, true).await?;
+            reading = look(true).await?;
         }
         looked = true;
         if let Some(error) = reading.error {
@@ -151,23 +211,39 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
         let Some(seen) = reading.value else { continue };
         if let (Some(me), Some(pull), None) = (me, &seen.pull, here.number) {
             let key = format!("{}#{}", pull.repo, pull.number).to_lowercase();
-            if claimed.as_ref() != Some(&key) {
-                let place = here.worktree.display().to_string();
-                replace(store, &["ci", &place, &key], me)?;
-                claimed = Some(key);
+            if taken.as_ref().is_none_or(|t| t.pull.as_ref() != Some(&key)) {
+                let Some(held) =
+                    store.take_over(&["ci", &place, &key], Some(&["ci", &place]), me)?
+                else {
+                    return Ok(Verdict::Bad("another watch goes on instead".into()));
+                };
+                taken = Some(Taken {
+                    store,
+                    me,
+                    place: &place,
+                    pull: Some(key),
+                    _held: held,
+                });
             }
         }
         let pushed = seen.pushed_at.is_some();
         let late = began.elapsed() > arrives;
         let over = seen.pull.as_ref().filter(|p| github::over(p));
         let open = seen.pull.as_ref().filter(|p| !github::over(p));
-        if let Some(pull) = open.filter(|p| !p.here && pushed && late) {
-            return Ok(Verdict::Good(format!(
+        let moved = open.filter(|p| !p.here && pushed && late).map(|pull| {
+            format!(
                 "PR #{} is at {} now, not at {short}; {short} is not followed any more",
                 pull.number,
                 scrub::head(&clean(&pull.commit, false), 8)
-            )));
+            )
+        });
+        if reviews && let Some(text) = moved {
+            return Ok(Verdict::Good(text));
         }
+        // Without --reviews only the checks count: a pull request that went on or ended
+        // meanwhile ends the wait for them, and vouches for none.
+        let ended = over.filter(|_| was_open && !reviews).map(state_of);
+        let gone = moved.or(ended).map(|text| text + ". ").unwrap_or_default();
         if reviews && let Some(pull) = open {
             // What was settled before the first watch is old. What is open is not.
             let waits = pull.unresolved > 0 || pull.review.as_deref() == Some("changes_requested");
@@ -186,22 +262,25 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
             CheckState::Failed | CheckState::Cancelled => {
                 let since = *failed.get_or_insert_with(Instant::now);
                 if seen.checks.pending == 0 || since.elapsed() > together {
-                    return Ok(Verdict::Bad(failures(here, &seen).await));
+                    return Ok(Verdict::Bad(gone + &failures(here, &seen).await));
                 }
             }
             CheckState::NoChecks if late && !reviews => {
                 return Ok(Verdict::Bad(format!(
-                    "{} has no checks for {short}",
+                    "{gone}{} has no checks for {short}",
                     clean(&seen.repo, false)
                 )));
             }
             CheckState::Unknown if pushed && late => {
-                return Ok(Verdict::Bad(line(&seen)));
+                return Ok(Verdict::Bad(gone + &line(&seen)));
+            }
+            CheckState::Pending if !gone.is_empty() => {
+                return Ok(Verdict::Bad(gone + &line(&seen)));
             }
             CheckState::Passed | CheckState::Skipped if !reviews => {
                 // Another workflow may not have shown up yet.
                 if passed.is_some_and(|at| at != reading.observed_at) {
-                    return Ok(Verdict::Good(line(&seen)));
+                    return Ok(Verdict::Good(gone + &line(&seen)));
                 }
                 passed = Some(reading.observed_at);
             }
@@ -211,10 +290,12 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
             }
             _ => {}
         }
-        if let Some(pull) = over
-            && (was_open || reviews && seen.checks.pending == 0)
+        if reviews
+            && let Some(pull) = over
+            && (was_open || seen.checks.pending == 0)
         {
-            return Ok(Verdict::Good(line_of(pull, &seen)));
+            let text = format!("{}. {}", state_of(pull), line(&seen));
+            return Ok(Verdict::Good(text));
         }
         was_open |= open.is_some();
         if reviews && let Some(pull) = open {
@@ -273,13 +354,8 @@ async fn now(store: &Store, here: &Here) -> Result<Verdict> {
     })
 }
 
-fn line_of(pull: &Pull, seen: &Hosted) -> String {
-    format!(
-        "PR #{} is {}. {}",
-        pull.number,
-        clean(&pull.state, false),
-        line(seen)
-    )
+fn state_of(pull: &Pull) -> String {
+    format!("PR #{} is {}", pull.number, clean(&pull.state, false))
 }
 
 fn line(seen: &Hosted) -> String {

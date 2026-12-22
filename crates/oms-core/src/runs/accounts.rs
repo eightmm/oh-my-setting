@@ -1,15 +1,15 @@
 //! Login readings, routing and waiting for subscription resets.
 
-use super::{Cached, Call, Manager, Notice, PARK_LIMIT, lock, together};
+use super::{Cached, Call, Manager, Notice, Observations, PARK_LIMIT, lock, together};
 use crate::config::{Login, Project};
-use crate::provider::{Auth, Billing, Capability, Kind, ModelInfo, Status};
+use crate::provider::{Auth, Billing, Capability, Kind, ModelInfo, Observed, Status};
 use crate::quota::Overage;
 use crate::routing::{Plan, Want};
 use crate::types::{
     Action, Failure, FailureKind, Mode, Preference, Result, RunRecord, RunRequest, RunStatus,
 };
 use crate::usage::Recent;
-use crate::{billing, cache, routing, scrub, workspace};
+use crate::{billing, cache, catalog, routing, scrub, served, workspace};
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -72,6 +72,36 @@ fn restrict_to_host(statuses: &mut [Status]) -> Result<()> {
     Ok(())
 }
 
+impl Observations {
+    /// A successful run counts for the model it asked for, unless another one served it.
+    pub(super) fn note(&mut self, run: &RunRecord, end: i64) {
+        let (Some(login), Some(model)) = (&run.provider, &run.model) else {
+            return;
+        };
+        let served = run.served_model.as_deref();
+        let other = |s| served::check(model, s) != served::Served::Same;
+        // Old successes prove nothing about today's local catalog.
+        let old = run.endpoint.is_some() && run.local_config.is_none();
+        if run.served_mismatch || served.is_some_and(other) || old {
+            return;
+        }
+        let key = (login.clone(), model.clone(), run.local_config.clone());
+        let seen = self.models.entry(key).or_default();
+        let seen = seen.entry(served.map(served::normalize)).or_default();
+        seen.record(run, end);
+    }
+
+    /// What runs showed of the model that this catalog entry stands for now.
+    fn of(&self, login: &str, model: &ModelInfo, version: Option<&str>) -> Option<Observed> {
+        let key = (login.into(), model.id.clone(), model.local_config(version));
+        let seen = self.models.get(&key)?.iter();
+        let moved = |s: &Option<String>| s.as_ref().is_some_and(|s| catalog::moved_from(model, s));
+        seen.filter(|(served, _)| !moved(served))
+            .map(|(_, seen)| *seen)
+            .reduce(Observed::latest)
+    }
+}
+
 impl Manager {
     /// Every login by its id, the CLIs' own ones first.
     pub fn ids(&self) -> Vec<&str> {
@@ -121,38 +151,21 @@ impl Manager {
             *seen = None;
         }
         let seen = seen.get_or_insert_with(|| {
-            let mut at = HashMap::new();
+            let mut seen = Observations {
+                loaded: Instant::now(),
+                models: HashMap::new(),
+            };
             for run in self.store.list().unwrap_or_default() {
-                if let (RunStatus::Succeeded, false, Some(login), Some(model), Some(end)) = (
-                    run.status,
-                    run.served_mismatch,
-                    run.provider.as_ref(),
-                    run.model.as_ref(),
-                    run.finished_at,
-                ) {
-                    if run.endpoint.is_some() && run.local_config.is_none() {
-                        continue; // Old successes prove nothing about today's local catalog.
-                    }
-                    let key = (login.clone(), model.clone(), run.local_config.clone());
-                    at.entry(key)
-                        .or_insert_with(crate::provider::Observed::default)
-                        .record(&run, end);
+                if let (RunStatus::Succeeded, Some(end)) = (run.status, run.finished_at) {
+                    seen.note(&run, end);
                 }
             }
-            super::Observations {
-                loaded: std::time::Instant::now(),
-                models: at,
-            }
+            seen
         });
-        let seen = &seen.models;
         for model in &mut status.models {
-            let key = (
-                status.id.clone(),
-                model.id.clone(),
-                model.local_config(status.version.as_deref()),
-            );
-            model.observed = seen.get(&key).copied().unwrap_or_default();
-            model.last_verified_at = seen.get(&key).map(|v| v.ran);
+            let found = seen.of(&status.id, model, status.version.as_deref());
+            model.observed = found.unwrap_or_default();
+            model.last_verified_at = found.map(|f| f.ran);
             model.health = crate::provider::pi::kept_health(&self.store, model);
         }
     }
@@ -457,8 +470,17 @@ impl Manager {
             Action::Review => workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await,
             _ => Ok(None),
         };
-        let size = diff.map(|d| d.map_or(0, |d| d.len())).ok();
-        Ok((req, size))
+        let size = diff.map(|d| Self::reviewable(&req, d).map_or(0, |d| d.len()));
+        Ok((req, size.ok()))
+    }
+
+    /// The change as a reviewer for `req` can judge it. A private child opens no file, so
+    /// one that Git shows it only by name, such as an untracked file, is none.
+    pub(super) fn reviewable(req: &RunRequest, diff: Option<String>) -> Option<String> {
+        diff.filter(|text| {
+            req.requirements.backend.is_none()
+                || text.lines().any(|line| line.starts_with("diff --git "))
+        })
     }
 
     /// Explicit discovery is separate from the cheap profile preview. Even when
@@ -468,11 +490,7 @@ impl Manager {
         let (req, size) = self.preview(req).await?;
         let (ids, wanted) = self.wanted(&req)?;
         let local = self.local(&req, |id| self.kept_status(id));
-        let only = req
-            .requirements
-            .preference
-            .unwrap_or(self.cfg.routing.preference)
-            == Preference::LocalOnly;
+        let only = self.local_only(&req);
         let names = if req.provider.is_some() {
             wanted.clone()
         } else if only {
@@ -810,12 +828,14 @@ impl Manager {
         Ok(Some(author))
     }
 
-    /// The logins a request may go to, each once, and what it named or `order`.
+    /// Whether the request or the config keeps it on this computer. Where the config
+    /// does, `wanted` refuses a request that names another preference.
     pub(super) fn local_only(&self, req: &RunRequest) -> bool {
         self.cfg.routing.preference == Preference::LocalOnly
             || req.requirements.preference == Some(Preference::LocalOnly)
     }
 
+    /// The logins a request may go to, each once, and what it named or `order`.
     fn wanted<'a>(&'a self, req: &'a RunRequest) -> Result<(&'a [String], Vec<&'a str>)> {
         match req.action {
             Action::Job => {
@@ -838,7 +858,7 @@ impl Manager {
         let only = self.local_only(req);
         if req.requirements.backend.is_some()
             && (!only
-                || req.action != Action::Ask
+                || !matches!(req.action, Action::Ask | Action::Review)
                 || req.mode() != Mode::ReadOnly
                 || req.model.is_none()
                 || req.requirements.tools
@@ -847,7 +867,7 @@ impl Manager {
                 || req.effort.is_some())
         {
             return Err(Failure::invalid(
-                "pi-subagents requires a named local-only Pi model and a fresh self-contained ask; no tools, profile, effort or resume",
+                "pi-subagents requires a named local-only Pi model and a fresh read-only ask or review; no tools, profile, effort or resume",
             ));
         }
         if only && (req.paid.is_some() || req.standing.is_some()) {
@@ -964,14 +984,14 @@ impl Manager {
                 ));
             };
             crate::provider::pi::child::check(&self.paths, &choice.model)?;
+            // Not when Git could not be read: then `drive` tells why.
+            if req.action == Action::Review && diff == Some(0) {
+                return Err(Failure::invalid(
+                    "pi-subagents opens no file, and there is no diff to review here: stage new files, name a `base`, or omit the backend",
+                ));
+            }
         }
-        if req.provider.is_none()
-            && req
-                .requirements
-                .preference
-                .unwrap_or(self.cfg.routing.preference)
-                != Preference::LocalOnly
-        {
+        if req.provider.is_none() && !self.local_only(req) {
             // Never read: a login outside `order` is not asked about.
             let unlisted = self.ids().into_iter();
             let unlisted = unlisted.filter(|id| {
@@ -1057,7 +1077,7 @@ impl Manager {
 
     /// Holds a queued run that a used-up plan refused until that plan resets, within
     /// [`PARK_LIMIT`] of its first refusal. Ok(true): try again; Ok(false): end it with
-    /// the refusal; Err: it was cancelled meanwhile.
+    /// `refused`, which then says why; Err: it was cancelled meanwhile.
     pub(super) async fn park(
         &self,
         id: &str,
@@ -1120,8 +1140,24 @@ impl Manager {
             run.resume_at = None;
         });
         let _ = self.save_live(id);
-        let _ = std::fs::remove_file(self.store.dir(id).join("request.json"));
+        let left = std::fs::remove_file(self.store.dir(id).join("request.json")).err();
         if woke.is_ok() {
+            // From a request that is still there the next core would start this run anew, so
+            // that is held back first. Where no file can say so, nothing starts here.
+            if let Some(e) = left
+                && self.store.restarts(id)
+                && !self.store.hold_restart(id)
+            {
+                *refused = Failure::from(e);
+                refused.message = format!(
+                    "its plan has reset, but it was not started here, as the request kept for \
+                     its wait could not be removed ({}): until this end is saved, the next OMS \
+                     process may start it. Restore writable storage, then cancel run {id} before \
+                     starting it again",
+                    refused.message
+                );
+                return Ok(false);
+            }
             self.reset(req, true).await;
         }
         woke

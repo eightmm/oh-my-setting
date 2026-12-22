@@ -3,13 +3,15 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mock, test } from "node:test";
+import { queryObjects } from "node:v8";
 import { Notifier } from "../src/notify.ts";
 import { Consent } from "../src/consent.ts";
 import { Core, findCore, kept, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
+import { memory } from "../src/memory.ts";
 import { schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, EVENT_KINDS, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, FAILURE_CAUSES, KINDS, type Methods, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -59,7 +61,8 @@ test("the types agree with the shared protocol contract", () => {
 	assert.deepEqual(contract.run_status, RUN_STATUSES);
 	assert.deepEqual(contract.deliveries, DELIVERIES);
 	assert.deepEqual([contract.check_kinds, contract.check_scopes, contract.result_states, contract.failure_causes], [CHECK_KINDS, CHECK_SCOPES, RESULT_STATES, FAILURE_CAUSES]);
-	assert.deepEqual(contract.event_kinds, EVENT_KINDS);
+	const events: Record<TaskEvent["kind"], true> = { status: true, activity: true, instruction: true, recovered: true, truncated: true };
+	assert.deepEqual(contract.event_kinds, Object.keys(events));
 	assert.deepEqual([contract.schedule_states, contract.schedule_outcomes], [SCHEDULE_STATES, SCHEDULE_OUTCOMES]);
 });
 
@@ -230,6 +233,7 @@ run("aborting the call cancels the worker", async (r) => {
 	await until("worker", () => r.calls().length > 0);
 	abort.abort();
 	assert.match(body(await pending), /cancelled/);
+	assert.deepEqual(r.notes, [], "a cancel that worked says nothing");
 });
 
 run("aborting a call of a group cancels every run of it", async (r) => {
@@ -238,7 +242,68 @@ run("aborting a call of a group cancels every run of it", async (r) => {
 	await until("workers", () => r.calls().length > 1);
 	abort.abort();
 	assert.match(body(await pending), /^\[g\w+ · independent · 2 answers requested · cancelled\][^]*cancelled[^]*cancelled/);
+	assert.deepEqual(r.notes, [], "a cancel that worked says nothing");
 });
+
+for (const [what, tool, params, workers, asks] of [
+	["run", "oms_agents", { action: "ask", task: "FAKE=hang" }, 1, ["agent.run", "agent.wait", "agent.cancel"]],
+	["group", "oms_team", { action: "independent", task: "FAKE=hang", accounts: ["codex", "claude"] }, 2, ["agent.independent", "agent.group", "agent.group"]],
+] as const) {
+	run(`a ${what} whose cancel failed after an abort is told to the user once, where the call was made`, async (r) => {
+		let path = ["root", "asked"];
+		r.ctx.sessionManager.getLeafId = () => path.at(-1);
+		r.ctx.sessionManager.getBranch = () => path.map((id) => ({ id }));
+		r.ctx.ui.notify = (note: string, level: string) => r.notes.push(`${level}: ${note}`);
+		// The core stops the workers all the same. What it says of that comes when the test wants it.
+		const call = Core.prototype.call;
+		const replies: PromiseWithResolvers<never>[] = [];
+		const core = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+			const answer = call.apply(this, args);
+			if (args[0] !== "agent.cancel" && !(args[1] as { cancel?: boolean }).cancel) return answer;
+			const reply = Promise.withResolvers<never>();
+			replies.push(reply);
+			return Promise.all([answer, reply.promise]);
+		});
+		/** Aborts a call at work, and lets the reply to its cancel arrive after `meanwhile`. */
+		const abort = async (why: string, meanwhile: () => unknown): Promise<string> => {
+			const [user, before] = [new AbortController(), r.calls().length];
+			const pending = r.tool(tool, params, user.signal);
+			await until("its workers", () => r.calls().length === before + workers);
+			user.abort();
+			const result = await pending;
+			assert.match(body(result), /cancelled/);
+			await meanwhile();
+			assert.equal(replies.length, 1, "it is asked for once");
+			replies.pop()?.reject(new Error(why));
+			await new Promise((go) => setImmediate(go));
+			return result.details.id;
+		};
+		try {
+			// The turn went on, so its leaf is another one on the same branch. What takes no column counts too.
+			const long = `not cancelled in full: \u001b[31mrun r1\u001b[0m may\nstart again; ${"run r2 may go on; ".repeat(200)}${"\u200b\u202e".repeat(2000)}cancel it again`;
+			const id = await abort(long, () => path.push("result"));
+			assert.equal(r.notes.length, 1);
+			const [note = ""] = r.notes;
+			assert.ok(note.startsWith(`warning: Could not confirm the cancel of ${id}: not cancelled in full: run r1 may start again; run r2`), note);
+			assert.match(note, /…[^…]*run r2 may go on; cancel it again\. \/oms agents shows what still runs\.$/, "what to do is at the end of what the core says");
+			assert.ok(note.length < 750, `${note.length} characters`);
+			assert.doesNotMatch(note, /[\u0000-\u001f\u007f-\u009f]|\p{Default_Ignorable_Code_Point}/u);
+			// It is no news on another branch, nor for the session that follows, also if that is a fork with the same entries.
+			await abort("left the branch", () => (path = ["root", "other"]));
+			const { getBranch } = r.ctx.sessionManager;
+			await abort("left the session", async () => {
+				await r.replace("fork", "session-2");
+				r.ctx.sessionManager.getBranch = getBranch;
+			});
+			assert.deepEqual(r.notes, [note]);
+			assert.deepEqual(r.messages, [], "no turn starts for it");
+			const asked = core.mock.calls.map(({ arguments: [method] }) => method).filter((method) => method.startsWith("agent."));
+			assert.deepEqual(asked, [...asks, ...asks, ...asks], "nothing is retried or polled");
+		} finally {
+			core.mock.restore();
+		}
+	});
+}
 
 run("a write run returns a patch and leaves the tree alone", async (r) => {
 	const result = await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true });
@@ -839,6 +904,7 @@ run("agents go on over /new; their result waits for the session that asked", asy
 	rmSync(join(r.home, "open"));
 	const third = (await hold("three")).details.run.id;
 	await r.replace("new", "session-3");
+	assert.match(body(await r.tool("oms_agents", { action: "result", id: third })), /Still working\. Ask again later\.$/);
 	writeFileSync(join(r.home, "open"), "");
 	await until("a notice", () => r.notes.some((n) => n.includes(third)));
 	assert.equal(told().length, 2, "not told to a session that did not ask");
@@ -1074,15 +1140,68 @@ run("a note is kept, recalled, corrected, made obsolete and forgotten, with the 
 	assert.match(body(await memo({ action: "update", id: prior, text: "The build uses ninja" })), new RegExp(`Already kept as ${current} .*${prior} is obsolete`));
 	assert.doesNotMatch(body(await memo({ action: "recall" })), /uses make/);
 	assert.doesNotMatch(body(await memo({ action: "update", id: current, text: "The build uses ninja" })), /obsolete/);
+	// Pi says what the note holds now, whether or not this core changes the case in place.
+	const cased = body(await memo({ action: "update", id: current, text: "The build uses Ninja" }));
+	const changed = /uses Ninja/.test(body(await memo({ action: "recall" })));
+	assert.equal(cased, `${changed ? `Corrected ${current} in place` : `Already kept as ${current}`} (user confirmed).`);
 	// An old answer cannot remove a note, even if no run was cited.
 	r.ctx.ui.confirm = async () => {
 		r.ctx.sessionManager.getSessionId = () => "another-session";
 		return true;
 	};
 	await assert.rejects(memo({ action: "forget", id: current }), /Session changed/);
-	assert.match(body(await memo({ action: "recall" })), /uses ninja/);
+	assert.match(body(await memo({ action: "recall" })), /uses ninja/i);
 	// Outside a running Pi no core is started for the offer.
 	assert.equal(await r.emit("before_agent_start", { prompt: "hi", messageType: "user" }), undefined);
+});
+
+test("a correction under the same id is claimed only when the core returned other words", async () => {
+	const m1 = { id: "m1", scope: "project", kind: "fact", key: null, content: "The build uses ninja", source: "user_confirmed", status: "active", created_at: 1, last_verified: 1, project: "/w", machine: null, replaces: null as string | null };
+	const m2 = { ...m1, id: "m2", content: "The build uses make" };
+	let answer = { entry: m1, known: true };
+	let yes = true;
+	const saves: object[] = [];
+	const asked: string[] = [];
+	const notes: string[] = [];
+	const call = async (method: string, params: object) => (method === "memory.recall" ? { entries: [m1, m2], text: "" } : (saves.push(params), answer));
+	const { tool } = memory({ on() {}, registerTool() {} } as never, { call } as never, () => () => {});
+	const ui = { confirm: async (_title: string, message: string) => (asked.push(message), yes), notify: (note: string) => notes.push(note) };
+	const ctx = { cwd: "/w", hasUI: true, sessionManager: { getSessionId: () => "s" }, ui };
+	const memo = async (params: object) => body((await tool.execute("call", params as never, undefined, undefined, ctx as never)) as never);
+
+	const update = { action: "update", id: "m1", text: "The build uses Ninja" };
+	const spaced = "The build  uses ninja";
+	const corrected = "Corrected m1 in place (user confirmed).";
+	const already = "Already kept as m1 (user confirmed).";
+	const cases: [string, object, typeof m1, string][] = [
+		["the core keeps the new case", update, { ...m1, content: update.text }, corrected],
+		["the core keeps the new spacing", { ...update, text: spaced }, { ...m1, content: spaced }, corrected],
+		["an older core returns the old words", update, m1, already],
+		["the words were the same", { ...update, text: m1.content }, m1, already],
+		["no note was named", { action: "remember", kind: "decision", text: update.text }, m1, already],
+		["another note has these words", { ...update, id: "m2" }, { ...m1, replaces: "m2" }, "Already kept as m1 (user confirmed); m2 is obsolete."],
+		["another note has them, and an older core links none", { ...update, id: "m2" }, m1, already],
+	];
+	for (const [why, params, entry, said] of cases) {
+		answer = { entry, known: true };
+		notes.length = 0;
+		assert.equal(await memo(params), said, why);
+		// The user is shown the words kept now, as for a new note, and nothing when they stayed.
+		const shown = said === corrected ? [`OMS will remember "${entry.content}" (project fact, m1). Ask to forget it, or remove it under memory in /oms.`] : [];
+		assert.deepEqual(notes, shown, why);
+	}
+	assert.equal(asked.length, cases.length, "each was the user's decision");
+	assert.equal(asked[0], `${update.text}\n(project, fact)\ninstead of "The build uses ninja" (project fact, m1)`);
+	assert.deepEqual(saves[0], { cwd: "/w", source: "user_confirmed", content: update.text, replace: "m1" });
+
+	// Without the user's yes nothing is sent and nothing claimed.
+	answer = { entry: { ...m1, content: update.text }, known: true };
+	saves.length = notes.length = 0;
+	yes = false;
+	assert.equal(await memo(update), "The user said no; nothing was saved.");
+	ctx.hasUI = false;
+	await assert.rejects(memo(update), /needs the user's yes/);
+	assert.deepEqual([saves, notes], [[], []]);
 });
 
 run("a project note cites only a finished run of the requesting session", async (r) => {
@@ -1104,7 +1223,7 @@ run("a project note cites only a finished run of the requesting session", async 
 	assert.equal(body(await r.tool("oms_memory", { action: "recall", text: "confirmation" })), "No note fits.");
 });
 
-run("a late memory offer belongs to the requesting session and is offered at most once", async (r) => {
+run("a late memory offer belongs to the requesting session and is offered at most once, within 4,000 UTF-8 bytes", async (r) => {
 	await r.tool("oms_memory", { action: "remember", text: "CI runs on Linux", kind: "fact" });
 	r.ctx.mode = "rpc";
 	const offer = () => r.emit("before_agent_start", { prompt: "CI", messageType: "user" });
@@ -1121,6 +1240,14 @@ run("a late memory offer belongs to the requesting session and is offered at mos
 	assert.match(sent[0].message.content, /CI runs on Linux/);
 	id = "first";
 	assert.match((await offer()).message.content, /CI runs on Linux/);
+	// All 20 notes have fewer than 3,000 characters, but these letters take three bytes each.
+	for (let i = 1; i < 20; i++) await r.tool("oms_memory", { action: "remember", text: `${i} ${"가".repeat(100)}`, kind: "fact" });
+	id = "third";
+	const lines: string[] = (await offer()).message.content.split(/\n--- (?:end of )?notes ---\n?/)[1].split("\n");
+	const left = /^\((\d+) more; recall with a query\)$/.exec(lines.pop() ?? "")?.[1];
+	assert.equal(lines.length + Number(left), 20);
+	const bytes = Buffer.byteLength(lines.join("\n"));
+	assert.ok(bytes <= 4000 && bytes + Buffer.byteLength(`\n${lines.at(-1)}`) > 4000, `${bytes} bytes in ${lines.length} notes`);
 });
 
 run("work for later is set from the user's words, agents and repeats only with their yes, and its fires reach the session", async (r) => {
@@ -1668,6 +1795,259 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	await until("its result after the reset", () => r.messages.some((m) => /and then\?/.test(JSON.stringify(m.message.details))));
 });
 
+run("a follow-up to a write run that still works is told to it, or refused with the reason", async (r) => {
+	const write = { action: "delegate", write: true, background: true };
+	const start = async (provider: string, task: string) => {
+		const { details } = await r.tool("oms_agents", { ...write, task, provider });
+		await until(`${provider} works`, () => existsSync(join(r.home, `task.${provider}`)) && r.status.some((s) => s?.includes(provider)));
+		return details.run.id as string;
+	};
+	const claude = await start("claude", "FAKE=steer");
+	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
+	// A steering message cannot change the existing worker's timeout.
+	await assert.rejects(r.tool("oms_agents", { ...write, task: "different deadline", timeout_minutes: 2, id: claude }), /a follow-up continues a read-only run only/);
+	assert.ok(!existsSync(join(r.home, "more.claude")), "the rejected deadline did not reach the worker");
+	const told = await r.tool("oms_agents", { ...write, task: "and b.txt", id: claude });
+	assert.match(body(told), new RegExp(`^${claude} acknowledged it: its CLI took it in`));
+	assert.match(readFileSync(join(r.home, "more.claude"), "utf8"), /and b\.txt/);
+	await until("one result", () => r.messages.length === 1);
+
+	// Told only to start a new run, a model would put a second writer beside this one.
+	const codex = await start("codex", "FAKE=gate");
+	const why = new RegExp(`run ${codex} is on codex, which takes no instruction during a run; cancel it, or start a new run when it has ended$`);
+	for (const asked of [write, { action: "delegate" }]) await assert.rejects(r.tool("oms_agents", { ...asked, task: "and c.txt", id: codex }), why);
+	writeFileSync(join(r.home, "open"), "");
+	await until("its own result", () => r.messages.length === 2);
+	assert.equal(r.calls().length, 2, "no follow-up started a worker");
+});
+
+run("a follow-up arrives under any id Pi gives a call, once for each", async (r) => {
+	const { id } = (await r.tool("oms_agents", { action: "ask", task: "FAKE=listen", provider: "claude", background: true })).details.run;
+	await until("it reads", () => r.status.some((s) => s?.includes("listening")));
+	// Of OpenAI's Responses Pi joins the ids of the call and the item, which can have over 400 characters. Two can share all but the end.
+	const tell = (end: string, task: string) =>
+		r.tools.oms_agents.execute(`call_${"c".repeat(24)}|${"i".repeat(420)}${end}`, { action: "ask", task, id }, undefined, undefined, r.ctx);
+	for (const [end, task] of [["1", "and b.txt"], ["2", "and c.txt"], ["2", "and c.txt"]] as const) {
+		assert.match(body(await tell(end, task)), new RegExp(`^${id} acknowledged it: its CLI took it in`));
+	}
+	const { details } = await r.tool("oms_agents", { action: "result", id });
+	assert.deepEqual(details.run.instructions.map(({ text }: { text: string }) => text), ["and b.txt", "and c.txt"]);
+	assert.equal(r.calls().length, 1);
+});
+
+run("a call that waits for a run already at work in the background hears of its end once, and a follow-up resumes it", async (r) => {
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
+	const { details } = await r.tool("oms_agents", { ...ask, background: true });
+	const waiting = r.tool("oms_agents", ask);
+	await until("it works", () => r.calls().length === 1);
+	writeFileSync(join(r.home, "open"), "");
+	const got = await waiting;
+	assert.equal(got.details.run.id, details.run.id);
+	assert.match(body(got), /let through/);
+	await new Promise((done) => setTimeout(done, 700));
+	assert.deepEqual(r.messages.map(({ message }) => message.content), [], "the same report again would cost another turn");
+	assert.equal(r.calls().length, 1);
+	const more = await r.tool("oms_agents", { action: "ask", task: "and why?", id: details.run.id });
+	assert.notEqual(more.details.run.id, details.run.id);
+	assert.equal(r.calls().length, 2);
+	assert.match(r.calls()[1] ?? "", /--resume s-claude/);
+});
+
+/** A call that has joined a run at work and waits for its end. */
+async function joined(r: Rig, ask: object, signal?: AbortSignal, onUpdate?: Parameters<Rig["tool"]>[3]) {
+	const calls = mock.method(Core.prototype, "call");
+	const asked = () => calls.mock.calls.find((call) => call.arguments[0] === "agent.run");
+	const next = () => new Promise((go) => setImmediate(go));
+	const done = r.tool("oms_agents", ask, signal, onUpdate);
+	try {
+		await next();
+		await until("it asked", () => asked() !== undefined);
+		assert.equal(((await asked()?.result) as { duplicate: boolean }).duplicate, true);
+	} finally {
+		// `mock` would keep what each call returned.
+		calls.mock.resetCalls();
+		calls.mock.restore();
+	}
+	await next();
+	return { done };
+}
+
+run("aborting a call that joined a background run leaves the run and its one report alone", async (r) => {
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
+	const { id } = (await r.tool("oms_agents", { ...ask, background: true })).details.run;
+	await until("it works", () => r.calls().length === 1);
+	const left = new RegExp(`^Stopped waiting for ${id} without cancelling it`);
+	// Before it can know that it joined one.
+	const early = new AbortController();
+	const pending = r.tool("oms_agents", ask, early.signal);
+	await new Promise((go) => setImmediate(go));
+	early.abort();
+	assert.match(body(await pending), left);
+	// Later, and more often than the core takes requests at once. Each returns while the run works,
+	// which can take hours, and leaves nothing in memory until then.
+	const promises = () => Number(queryObjects(Promise));
+	const before = promises();
+	for (let time = 0; time < 70; time++) {
+		const abort = new AbortController();
+		const { done } = await joined(r, ask, abort.signal);
+		abort.abort();
+		assert.match(body(await done), left);
+	}
+	const held = promises() - before;
+	assert.ok(held < 35, `${held} promises are left of 70 calls`);
+	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+	assert.equal(r.messages.length, 0);
+	writeFileSync(join(r.home, "open"), "");
+	await until("its result", () => r.messages.length > 0);
+	await new Promise((done) => setTimeout(done, 700));
+	assert.equal(r.messages.length, 1);
+	assert.match(r.messages[0]?.message.content, /succeeded[^]*let through/);
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.equal(r.calls().length, 1);
+});
+
+run("one request for a run's end serves the calls that still wait, and one that fails is no trouble once they left", async (r) => {
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
+	const { id } = (await r.tool("oms_agents", { ...ask, background: true })).details.run;
+	await until("it works", () => r.calls().length === 1);
+	// The core answers when the run ends. Until then a request can fail, as when too many are open.
+	const call = Core.prototype.call;
+	const requests: PromiseWithResolvers<never>[] = [];
+	const core = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		const answer = call.apply(this, args);
+		if (args[0] !== "agent.wait") return answer;
+		const failure = Promise.withResolvers<never>();
+		requests.push(failure);
+		return Promise.race([answer, failure.promise]);
+	});
+	const fail = async (why: string) => {
+		requests.at(-1)?.reject(new Error(why));
+		await new Promise((go) => setImmediate(go));
+	};
+	const unhandled: unknown[] = [];
+	const hear = (reason: unknown) => void unhandled.push(reason);
+	process.on("unhandledRejection", hear);
+	/** Joins, and returns what makes it leave. */
+	const visit = async () => {
+		const abort = new AbortController();
+		const { done } = await joined(r, ask, abort.signal);
+		return async () => {
+			abort.abort();
+			assert.match(body(await done), new RegExp(`^Stopped waiting for ${id} without cancelling it`));
+		};
+	};
+	try {
+		// The call that asked has left; the one that stayed hears why there is no answer.
+		const leave = await visit();
+		const refused = assert.rejects((await joined(r, ask)).done, /^Error: 64 requests are already open$/);
+		await leave();
+		await fail("64 requests are already open");
+		await refused;
+		// The next one asks anew, and is gone when that fails too.
+		await (await visit())();
+		await fail("nobody waits for this");
+		assert.deepEqual(unhandled, []);
+		// The end reaches all that are there, whoever asked and left.
+		const go = await visit();
+		const stay = [await joined(r, ask), await joined(r, ask)];
+		await go();
+		assert.equal(requests.length, 3);
+		writeFileSync(join(r.home, "open"), "");
+		for (const { done } of stay) assert.match(body(await done), /succeeded[^]*let through/);
+	} finally {
+		process.off("unhandledRejection", hear);
+		core.mock.restore();
+	}
+	await new Promise((done) => setTimeout(done, 700));
+	assert.deepEqual([r.messages.length, r.calls().length], [0, 1], "they have read it, so no message starts a turn");
+});
+
+run("only the call that started a run, or a cancel by its id, ends it for the calls that joined", async (r) => {
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
+	const open = join(r.home, "open");
+	// A script gives each of its calls a signal of its own.
+	const other = new AbortController();
+	const seen: string[] = [];
+	const gone: string[] = [];
+	const owner = r.tool("oms_agents", ask, undefined, (u) => seen.push(body(u)));
+	await until("it works", () => r.calls().length === 1);
+	const leaves = await joined(r, ask, other.signal, (u) => gone.push(body(u)));
+	other.abort();
+	assert.match(body(await leaves.done), /^Stopped waiting for r\w+ without cancelling it/);
+	const before = { seen: seen.length, gone: gone.length };
+	// The core leaves out news that follows the last within 250 ms.
+	await new Promise((done) => setTimeout(done, 300));
+	writeFileSync(open, "");
+	assert.match(body(await owner), /succeeded[^]*let through/);
+	assert.ok(seen.length > before.seen, "the call that stayed still hears of the progress");
+	assert.equal(gone.length, before.gone, "the one that left does not");
+
+	rmSync(open);
+	const own = new AbortController();
+	const stopped = r.tool("oms_agents", ask, own.signal);
+	await until("it works again", () => r.calls().length === 2);
+	const stays = await joined(r, ask);
+	own.abort();
+	for (const call of [stopped, stays.done]) assert.match(body(await call), /cancelled/);
+
+	const { id } = (await r.tool("oms_agents", { ...ask, background: true })).details.run;
+	await until("it works in the background", () => r.calls().length === 3);
+	const waits = await joined(r, ask);
+	assert.match(body(await r.tool("oms_agents", { action: "cancel", id })), new RegExp(`^Cancelling ${id}`));
+	assert.match(body(await waits.done), /cancelled/);
+	await new Promise((done) => setTimeout(done, 700));
+	assert.equal(r.messages.length, 0);
+});
+
+run("a run that an aborted call had joined goes along in a handoff and reports there once", async (r) => {
+	r.ctx.mode = "rpc";
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
+	const { id } = (await r.tool("oms_agents", { ...ask, background: true })).details.run;
+	await until("it works", () => r.calls().length === 1);
+	const abort = new AbortController();
+	const { done } = await joined(r, ask, abort.signal);
+	await r.tool("oms_handoff", { goal: "GOAL", next: "NEXT" });
+	abort.abort();
+	assert.match(body(await done), new RegExp(`^Stopped waiting for ${id} without cancelling it`));
+	await r.emit("agent_settled", { aborted: false });
+	let brief = "";
+	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+		await r.replace("new", "session-2");
+		const sendUserMessage = async (prompt: string) => {
+			brief = prompt;
+			await r.emit("before_agent_start", { prompt, messageType: "user" });
+			await r.emit("agent_start");
+		};
+		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });
+		return { cancelled: false };
+	};
+	await r.command("handoff");
+	assert.match(brief, new RegExp(`Still working; their results will arrive here as messages:\\n- ${id} ask`));
+	writeFileSync(join(r.home, "open"), "");
+	await until("its result", () => r.messages.length > 0);
+	await new Promise((done) => setTimeout(done, 700));
+	assert.deepEqual(r.messages.map(({ message }) => message.details.run.id), [id]);
+	assert.equal(r.calls().length, 1);
+});
+
+run("a run asked for again on another branch reports there, and none is promised where it does not", async (r) => {
+	let leaf = "first";
+	r.ctx.sessionManager.getLeafId = () => leaf;
+	r.ctx.sessionManager.getBranch = () => [{ id: "root" }, { id: leaf }];
+	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude", background: true };
+	const { id } = (await r.tool("oms_agents", ask)).details.run;
+	leaf = "other";
+	await r.emit("session_tree", { oldLeafId: "first", newLeafId: leaf });
+	const look = async () => body(await r.tool("oms_agents", { action: "result", id }));
+	assert.match(await look(), /Still working\. Ask again later\.$/);
+	assert.match(body(await r.tool("oms_agents", ask)), new RegExp(`^An identical run is already working: ${id}.* its result will arrive as a message`));
+	assert.match(await look(), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+	writeFileSync(join(r.home, "open"), "");
+	await until("its end", () => r.messages.length > 0 || r.notes.some((note) => note.includes(id)));
+	assert.equal(r.messages[0]?.message.details.run.id, id);
+	assert.equal(r.calls().length, 1);
+});
+
 /** What Pi gives a TUI: a widget slot, a theme and the context share. */
 function tui(r: Rig) {
 	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
@@ -2059,6 +2439,63 @@ for (const interruption of ["next turn", "reload", "earlier receipt"]) {
 	});
 }
 
+/** With how many notes follow it: that the goal is paused, and that the cancel failed. */
+for (const [when, count] of [["in the next turn", 2], ["in a turn that began as it started", 2], ["on another branch", 1], ["after a reload", 0]] as const) {
+	run(`a goal check whose cancel failed is ${count === 2 ? "told to the user once" : "no news"} ${when}`, async (r) => {
+		Object.assign(r.ctx, { mode: "rpc", isIdle: () => true, hasPendingMessages: () => false, hasUI: true });
+		r.ctx.ui.confirm = async () => true;
+		let path = ["root", "asked"];
+		const entries = { getLeafId: () => path.at(-1), getBranch: () => path.map((id) => ({ id })) };
+		Object.assign(r.ctx.sessionManager, entries);
+		const next = async () => {
+			path.push("prompt");
+			await r.emit("before_agent_start", { messageType: "user", prompt: "and this" });
+		};
+		// The core stops the check all the same. What it says of that comes when the test wants it.
+		const call = Core.prototype.call;
+		const reply = Promise.withResolvers<never>();
+		const core = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+			const answer = call.apply(this, args);
+			if (args[0] === "job.start" && when === "in a turn that began as it started") return answer.then((started) => next().then(() => started));
+			return args[0] === "agent.cancel" ? Promise.all([answer, reply.promise]) : answer;
+		});
+		const asked = () => core.mock.calls.map(({ arguments: [method] }) => method).filter((method) => /^(job\.start|agent\.(wait|cancel))$/.test(method));
+		try {
+			await r.tool("oms_goal", { action: "set", objective: "test a failed cancel", check: "sleep 30" });
+			await goalTurn(r, 1);
+			await until("the check", () => asked().includes("agent.wait"));
+			if (when === "after a reload") {
+				const left = r.ctx;
+				await r.replace("reload", "session-1", () => {
+					r.ctx = { ...left };
+					// As Pi does where an extension still uses the context of a session that left.
+					for (const key of ["ui", "sessionManager"]) Object.defineProperty(left, key, { get() { throw new Error("stale context"); } });
+				});
+				Object.assign(r.ctx.sessionManager, entries);
+			} else {
+				if (!asked().includes("agent.cancel")) await next();
+				await until("the pause", () => r.notes.some((note) => note.startsWith("goal paused: check")));
+				if (when === "on another branch") path = ["root", "other"];
+			}
+			reply.reject(new Error(`not cancelled: e${"\u0301".repeat(5000)}; cancel it again`));
+			// Until all that follows the end of the check has run too.
+			await Promise.resolve(core.mock.calls.find((c) => c.arguments[0] === "agent.wait")?.result).catch(() => undefined);
+			await new Promise((go) => setImmediate(go));
+			const [, paused = "", failed = ""] = r.notes;
+			assert.equal(r.notes.length, 1 + count, r.notes.join("\n").slice(0, 2000));
+			if (count > 0) assert.match(paused, /^goal paused: check r\w+ interrupted by another turn/);
+			if (count > 1) assert.match(failed, /^Could not confirm the cancel of goal check r\w+: not cancelled: e\u0301+…\u0301+; cancel it again\. \/oms agents shows what still runs\.$/);
+			assert.ok(failed.length < 750, `${failed.length} characters`);
+			// It changes nothing else: the check is retired as before, without a turn, a retry or a poll.
+			assert.match(body(await r.tool("oms_goal", { action: "status" })), /\npaused \(check r\w+ interrupted [^\n]*; inspect it before resuming\) · turn 1\/20\n/);
+			assert.deepEqual(asked().sort(), ["agent.cancel", "agent.wait", "job.start"]);
+			assert.deepEqual(r.messages, []);
+		} finally {
+			core.mock.restore();
+		}
+	});
+}
+
 test("a delayed reset timer cannot resume a goal stopped in another Pi", async (t) => {
 	const r = rig();
 	const peer = new Core({ onNotice() {}, onLost() {}, onRecovered() {} });
@@ -2395,6 +2832,85 @@ run("a CI goal reads the checks of the commit here and waits on them without a t
 	await until("a legacy goal explains why it paused", () => r.notes.some((s) => s.includes("no starting commit")));
 	assert.equal(r.messages.length, 3, "no automatic turn on missing baseline");
 });
+
+/** What the core says of a commit whose checks GitHub still runs. */
+const RUNNING = {
+	reading: {
+		observed_at: 1,
+		value: { repo: "someone/thing", commit: "c", pushed_at: 1, checks: { state: "pending", passed: 0, failed: 0, pending: 1, cancelled: 0, skipped: 0, unseen: 0, bad: [] }, pull: null },
+		error: null,
+	},
+	again_secs: 77,
+} satisfies Methods["github.status"][1];
+
+for (const when of ["a later turn", "a usage limit", "a pause in the Agent Hub", "a reload", "a new session"]) {
+	run(`a late answer that GitHub's checks still run changes no goal and no timer after ${when}`, async (r) => {
+		Object.assign(r.ctx, { isIdle: () => true, hasPendingMessages: () => false });
+		// GitHub answers when the test wants it, and time passes when the test calls a timer.
+		const call = Core.prototype.call;
+		const asked: PromiseWithResolvers<unknown>[] = [];
+		const core = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+			if (args[0] !== "github.status") return call.apply(this, args);
+			asked.push(Promise.withResolvers());
+			return asked.at(-1)?.promise;
+		});
+		const [timers, cleared] = [mock.method(globalThis, "setTimeout"), mock.method(globalThis, "clearTimeout")];
+		const waits = () => timers.mock.calls.filter((c) => c.arguments[1] === 77_000);
+		/** Answers the last question; returns how many were asked, and how many waits for the next one began. */
+		const answer = async () => {
+			asked.at(-1)?.resolve(RUNNING);
+			// Until all that follows the answer has run too.
+			await new Promise((go) => setImmediate(go));
+			return [asked.length, waits().length];
+		};
+		try {
+			await r.tool("oms_goal", { action: "set", objective: "green CI", check: "ci" });
+			await goalTurn(r, 1);
+			assert.deepEqual(await answer(), [1, 1], "a running check is waited for");
+			waits()[0]?.arguments[0]();
+			assert.equal(asked.length, 2, "and looked at again");
+			if (when === "a later turn") {
+				await goalTurn(r, 1);
+				assert.deepEqual(await answer(), [3, 1], "that turn asks for itself");
+				assert.deepEqual(await answer(), [3, 2], "and waits");
+				waits()[1]?.arguments[0]();
+				assert.equal(asked.length, 4);
+			} else if (when === "a usage limit") {
+				await goalTurn(r, 1, { stopReason: "error", errorMessage: "Usage limit reached. Try again in ~42 min." });
+				await until("the pause", () => r.notes.some((note) => note.startsWith("goal paused:")));
+				const reset = timers.mock.calls.find((c) => Number(c.arguments[1]) > 2_000_000);
+				assert.ok(reset);
+				assert.deepEqual(await answer(), [2, 1]);
+				assert.ok(!cleared.mock.calls.some((c) => c.arguments[0] === reset.result), "the reset is still waited for");
+				reset.arguments[0]();
+				assert.ok(core.mock.calls.some(({ arguments: [method, params] }) => method === "goal.update" && "op" in params && params.op === "resume"), "and resumes the goal");
+			} else if (when === "a pause in the Agent Hub") {
+				await inHub(r, "g");
+				assert.deepEqual(await answer(), [2, 1]);
+				assert.equal(r.messages.length, 0);
+				await inHub(r, "g");
+				assert.match(r.messages[0]?.message.content ?? "", /^goal: resumed; /, "the Hub still knows that it is paused");
+			} else {
+				// The check of a turn that has ended meanwhile waits behind this one.
+				await goalTurn(r, 1);
+				const left = r.ctx;
+				const same = when === "a reload";
+				await r.replace(same ? "reload" : "new", same ? "session-1" : "session-2", () => {
+					r.ctx = { ...left };
+					// As Pi does where an extension still uses the context of a session that left.
+					for (const key of ["ui", "sessionManager", "isIdle"]) Object.defineProperty(left, key, { get() { throw new Error("stale context"); } });
+				});
+				// Or its tools: nobody would catch what a timer's check then throws.
+				if (!same) Object.defineProperty(r, "bash", { get() { throw new Error("stale tools"); } });
+				const told = [...r.notes];
+				assert.deepEqual(await answer(), [2, 1], "a session that left asks and waits no more");
+				assert.deepEqual([r.notes, r.messages], [told, []]);
+			}
+		} finally {
+			mock.restoreAll();
+		}
+	});
+}
 
 /** One turn as Pi reports it: the prompt, each tool call before it runs, the end. */
 async function turn(r: Rig, prompt: string, calls: [tool: string, input: object, work: () => void][]): Promise<void> {

@@ -84,6 +84,7 @@ impl Manager {
                     }
                 }
                 Happened::Recovered { .. } => logged.recovered = true,
+                Happened::Instruction { .. } => logged.told = true,
                 _ => {}
             }
         }
@@ -94,6 +95,9 @@ impl Manager {
         self: &Arc<Self>,
         orphans: Vec<(RunRecord, Vec<String>)>,
     ) -> Result<()> {
+        // One that cannot be recorded stays as it is for the next recovery, and the
+        // others are settled all the same.
+        let mut first_error = None;
         for (stale, mut facts) in orphans {
             // Its owner may have finished it between the listing and its exit.
             let Ok(mut run) = self.store.load(&stale.id) else {
@@ -169,6 +173,24 @@ impl Manager {
                     run.error = error;
                     run.exit_code = exit_code.or(run.exit_code);
                 }
+                // Its owner ended before it saw the cancel, or could not save its end.
+                // The group marker may be the only one saved if its driver died
+                // before recording member IDs or a member directory refused writes.
+                None if run.resume_at.is_some()
+                    && (self.store.cancel_requested(&run.id)
+                        || run.group.as_deref().is_some_and(|id| {
+                            self.store.group_file(id).is_ok() && self.told_to_stop(id)
+                        })) =>
+                {
+                    facts.push("it was cancelled while it waited for its plan to reset".into());
+                    run.enter(RunStatus::Cancelled);
+                    run.finished_at = Some(crate::now());
+                    let why = "cancelled on request";
+                    run.error = Some(Failure::new(FailureKind::Cancelled, why));
+                }
+                // Whoever asked for this recovery ends on its failure, and what is started
+                // again here would end with it. The next one finds the run still waiting.
+                None if run.resume_at.is_some() && first_error.is_some() => continue,
                 None => {
                     facts.push("its log has no end, so it counts as interrupted".into());
                     run.enter(RunStatus::Interrupted);
@@ -176,15 +198,26 @@ impl Manager {
                     let mut why =
                         "the process that ran this worker ended before it finished".to_string();
                     if let Some(at) = run.resume_at {
-                        why =
-                            "the process that held it ended while it waited for its plan to reset"
-                                .into();
-                        match self.repark(&run.id, at).await {
+                        why = "the last saved record says it waited for its plan to reset".into();
+                        let told = logged.told || !run.instructions.is_empty();
+                        // Retire the old request before starting a replacement. Orphaned may
+                        // be left by an earlier recovery and says nothing about today's writes.
+                        run.resume_at = None;
+                        run.activity = None;
+                        run.error = Some(Failure::new(
+                            FailureKind::Interrupted,
+                            format!("{why}; recovery did not record whether a replacement started"),
+                        ));
+                        if let Err(e) = self.store.save(&run) {
+                            eprintln!("oms: cannot retire run {} before restart: {e}", run.id);
+                            first_error.get_or_insert(e);
+                            continue;
+                        }
+                        match self.repark(&run.id, at, told).await {
                             Ok(next) => run
                                 .route
                                 .push(format!("it waits on for the reset as {next}")),
-                            Err(Some(held)) => why = format!("{why}; {held}"),
-                            Err(None) => {}
+                            Err(cause) => why = format!("{why}; {cause}"),
                         }
                     }
                     run.error = Some(Failure::new(FailureKind::Interrupted, why));
@@ -207,9 +240,17 @@ impl Manager {
                 what.push(Happened::Recovered { facts });
             }
             what.extend(happened(Some(&before), &run, false));
-            self.store.log(&run.id, &mut run.seq, what)?;
-            self.store.save(&run)?;
+            // Its record ends it also without the entry, or the next core starts it again.
+            let logged = self.store.log(&run.id, &mut run.seq, what);
+            if let Err(e) = self.store.save(&run).and(logged) {
+                eprintln!("oms: cannot record how run {} ended: {e}", run.id);
+                first_error.get_or_insert(e);
+                continue;
+            }
             self.ledger(&run);
+        }
+        if let Some(first) = first_error {
+            return Err(first);
         }
         self.store.prune(self.cfg.limits.keep_runs);
         Ok(())
@@ -218,15 +259,34 @@ impl Manager {
     /// Starts a run that waited for a reset when its core ended once more, as it was
     /// asked, if that reset is still within [`PARK_LIMIT`]; returns the new id. It
     /// carries no consent to pay, which belonged to its first start. A schedule's, held
-    /// where nothing may be paid, is never started again by a core that may pay.
-    /// Says why when it was held back for what it might cost.
+    /// where nothing may be paid, is never started again by a core that may pay. Nor is
+    /// one that was `told` more, however far that got: its request lacks it, its record
+    /// keeps only the beginning, and the rest may be what limits the run.
+    /// The error says why nothing was started, for the record to keep: it is short and
+    /// quotes neither the task nor a secret.
     async fn repark(
         self: &Arc<Self>,
         id: &str,
         at: i64,
-    ) -> std::result::Result<String, Option<String>> {
-        if at - crate::now() > PARK_LIMIT {
-            return Err(None);
+        told: bool,
+    ) -> std::result::Result<String, String> {
+        if told {
+            return Err(
+                "it was given further instructions, of which its record keeps only the beginning, so it was not started again without them; start a new run with the task and all of them".into(),
+            );
+        }
+        if self.store.restart_held(id).map_err(|e| e.message)? {
+            return Err("automatic restart was blocked after a storage failure; a worker may have started since that record. Check the transcript, task and restrictions before retrying".into());
+        }
+        if at < 0 {
+            return Err("the saved reset time is invalid, so it was not started again".into());
+        }
+        if at > crate::now().saturating_add(PARK_LIMIT) {
+            let hours = PARK_LIMIT / 3600;
+            return Err(format!(
+                "that is after the {hours} h that OMS waits for a reset, so it was not started \
+                 again"
+            ));
         }
         #[derive(serde::Deserialize)]
         struct Kept {
@@ -236,22 +296,44 @@ impl Manager {
             #[serde(default)]
             unpaid: bool,
         }
-        let text =
-            std::fs::read_to_string(self.store.dir(id).join("request.json")).map_err(|_| None)?;
+        let kept = self.store.dir(id).join("request.json");
+        let text = std::fs::read_to_string(kept).map_err(|e| {
+            // It goes when the wait ends, which the record says only if that could be saved.
+            let risk = match e.kind() {
+                std::io::ErrorKind::NotFound => "; a worker may have started since that record",
+                _ => "",
+            };
+            format!("its kept request could not be read ({e}), so it was not started again{risk}")
+        })?;
         let Kept {
             mut request,
             since,
             parks,
             unpaid,
-        } = serde_json::from_str(&text).map_err(|_| None)?;
+        } = serde_json::from_str(&text).map_err(|e| {
+            // Only what and where: the rest of the message can quote the task.
+            format!(
+                "its kept request could not be parsed ({:?} error at line {}, column {}), so it \
+                 was not started again",
+                e.classify(),
+                e.line(),
+                e.column()
+            )
+        })?;
         if unpaid && !self.cfg.billing.never_pay {
-            return Err(Some(
+            return Err(
                 "a scheduled run goes on only where nothing can be paid, which this process does not promise".into(),
-            ));
+            );
         }
         (request.paid, request.standing) = (None, None);
         let started = self.launch(request, None, Some((since, parks)), None).await;
-        started.map(|r| r.run.id).map_err(|_| None)
+        started.map(|r| r.run.id).map_err(|e| {
+            // Keep the diagnostic, not the source lines a parser may quote below it.
+            let said = scrub::visible(&scrub::plain(&e.to_string()), true);
+            let said = scrub::redact(&said);
+            let first = said.lines().next().unwrap_or_default();
+            format!("it could not be started again: {}", scrub::head(first, 500))
+        })
     }
 }
 
@@ -268,6 +350,8 @@ struct Logged {
     ended: Option<Ended>,
     /// A recovery was logged after the last live status.
     recovered: bool,
+    /// It was given an instruction, which its record can lack.
+    told: bool,
 }
 
 impl Logged {

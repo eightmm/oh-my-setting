@@ -1,8 +1,8 @@
 //! Claim due work once, record its outcome and keep the tick alive through settlement.
 
 use super::{
-    CiOn, Do, ENDED, Fire, KEEP, LATE, LOST, Offset, Outcome, PASS, Schedule, State, When, load,
-    local_offset, settled, tick_lock, under_lock,
+    CiOn, Do, ENDED, Fire, KEEP, LATE, LOST, Offset, Outcome, PASS, Schedule, State, UNREAD, When,
+    load, local_offset, settled, tick_lock, under_lock,
 };
 use crate::{
     blocking,
@@ -11,7 +11,7 @@ use crate::{
     runs::Manager,
     scrub,
     store::Store,
-    types::{Result, RunRecord, RunRequest, RunStatus},
+    types::{Failure, Result, RunRecord, RunRequest, RunStatus},
 };
 use std::{collections::HashMap, fs, path::Path, sync::Arc, time::Duration};
 use tokio::sync::oneshot;
@@ -28,12 +28,14 @@ pub struct Going {
 }
 
 /// A run's status, and whether it still goes on: one whose owner died does not,
-/// though no core has settled it yet.
-pub(super) fn going(store: &Store, id: &str) -> Option<Going> {
-    let run: RunRecord = store.load(id).ok()?;
+/// though no core has settled it yet. None once it is pruned; an error says nothing of it.
+pub(super) fn going(store: &Store, id: &str) -> Result<Option<Going>> {
+    let Some(run) = store.known(id)? else {
+        return Ok(None);
+    };
     let why = run.error.as_ref().map(|e| e.message.clone());
     let dead = run.owner.as_ref().is_some_and(|o| !process::is_alive(o));
-    Some(match run.status.is_live() && dead {
+    Ok(Some(match run.status.is_live() && dead {
         true => Going {
             status: RunStatus::Interrupted,
             live: false,
@@ -46,7 +48,7 @@ pub(super) fn going(store: &Store, id: &str) -> Option<Going> {
             why,
             orphan: false,
         },
-    })
+    }))
 }
 
 /// What a pass knows besides the schedules.
@@ -54,7 +56,8 @@ pub struct Seen<'a> {
     pub now: i64,
     /// Whether this process starts agent work.
     pub agents: bool,
-    pub run: &'a dyn Fn(&str) -> Option<Going>,
+    /// None for a run that is gone, an error while nobody can tell.
+    pub run: &'a dyn Fn(&str) -> Result<Option<Going>>,
     /// The checks of each CI schedule that could be read, by schedule id.
     pub checks: &'a HashMap<String, CheckState>,
     pub offset: Offset<'a>,
@@ -69,20 +72,30 @@ pub struct Start {
 
 fn settle(s: &mut Schedule, seen: &Seen) {
     let mut told = Vec::new();
+    let mut unresolved = None;
     for f in &mut s.history {
         match (f.outcome, &f.run) {
             (Outcome::Started, Some(run)) => match (seen.run)(run) {
-                Some(g) if g.live => f.status = Some(g.status),
+                Ok(Some(g)) if g.live => (f.status, f.note) = (Some(g.status), None),
                 // The core that recovers it records how it ended, and why.
-                Some(g) if g.orphan => {}
-                Some(g) => {
+                Ok(Some(g)) if g.orphan => f.note = None,
+                Ok(Some(g)) => {
                     (f.outcome, f.status) = (Outcome::Ended, Some(g.status));
                     f.note = g
                         .why
                         .map(|w| scrub::head(&scrub::redact(&w), 300).to_string());
                 }
-                None => {
+                Ok(None) => {
                     (f.outcome, f.note) = (Outcome::Lost, Some("its run's record is gone".into()))
+                }
+                // It may still go on: its fire stays open, and a later look reads it again.
+                Err(Failure { message, .. }) => {
+                    let why = format!("its run's record could not be read ({message})");
+                    f.note = Some(scrub::head(&scrub::redact(&why), 300).to_string());
+                    if seen.now.saturating_sub(f.at) > UNREAD {
+                        f.outcome = Outcome::Lost;
+                        unresolved = Some(run.clone());
+                    }
                 }
             },
             (Outcome::Starting, _) if seen.now - f.at > LOST => {
@@ -97,6 +110,18 @@ fn settle(s: &mut Schedule, seen: &Seen) {
             told.push(f.due);
         }
     }
+    // A queue or a retry can outlast a single attempt. Never infer that it is safe to overlap.
+    if let Some(run) = unresolved
+        && matches!(s.state, State::Active | State::Paused)
+    {
+        s.end(
+            State::Failed,
+            format!(
+                "cannot read run {run}; check whether it is still running before scheduling again"
+            ),
+            seen.now,
+        );
+    }
     for due in told {
         s.tell(due);
     }
@@ -108,9 +133,11 @@ fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
     match &s.when {
         When::AfterRun { run } => match (seen.run)(run) {
             // A dead owner cannot tell us that its worker has stopped.
-            Some(g) if g.live || g.orphan => None,
-            Some(_) => Some(now),
-            None => {
+            Ok(Some(g)) if g.live || g.orphan => None,
+            Ok(Some(_)) => Some(now),
+            // Nor can a record that cannot be read now; `until` ends the wait.
+            Err(_) => None,
+            Ok(None) => {
                 s.end(
                     State::Failed,
                     format!("run {run} is not known any more"),
@@ -181,10 +208,12 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
         // recovery resolves an orphan, even if the owner is no longer live.
         let busy = s.history.iter().rev().find(|f| f.open());
         if let Some(busy) = busy {
-            let note = Some(format!(
-                "{} still went on",
-                busy.run.as_deref().unwrap_or("the run before")
-            ));
+            let run = busy.run.as_deref().unwrap_or("the run before");
+            // An open fire has a note only while its run cannot be read.
+            let note = Some(match &busy.note {
+                Some(why) => format!("{run} may still go on: {why}"),
+                None => format!("{run} still went on"),
+            });
             s.record(Fire::new(due, now, Outcome::Skipped, note));
             s.advance(now, seen.offset);
             continue;

@@ -923,6 +923,84 @@ test("a child's text can neither forge a line of OMS nor control the terminal, h
 	}
 });
 
+/**
+ * A run as the core lists it once codex failed and claude took over: who runs it and the model
+ * reported are new; its text, findings and usage are of the worker that ended, until the next one ends.
+ */
+const retried: Run = {
+	...base, action: "delegate", mode: "write", provider: "claude", model: "opus", served_model: "claude-opus-5-5", status: "running", finished_at: null,
+	activity: "→ Read a.txt", summary: "PRIOR text", findings: [{ severity: "high", text: "PRIOR finding" }], usage: { input_tokens: 900, output_tokens: 20, cached_tokens: 0 },
+	route: ["deep profile matches `opus`", "overlap: w1 (not judged yet) has changed a.ts"],
+	attempts: [{ provider: "codex", model: "gpt-9-sol", error: { kind: "quota_exhausted", message: "You have hit your usage limit." } }],
+};
+
+test("a run tried again elsewhere says why while it works, and whose output there is", async (t) => {
+	const h = open([retried], { "agent.result": { run: retried, text: "PRIOR text" } });
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	assert.match(h.text(), /\n {3}→ Read a\.txt\n {3}overlap: w1 [^\n]+\n {3}\[r1 · delegate · claude opus high · running · \d+s\]\n {3}Attempt 1: codex gpt-9-sol · quota_exhausted: You have hit your usage limit\.\n {3}Selected model: opus\n {3}Provider-reported model: claude-opus-5-5\n/);
+	assert.equal(h.text().match(/overlap: /g)?.length, 1);
+	assert.doesNotMatch(h.text(), /PRIOR|Findings|900 tokens/, "nothing of the worker that ended reads as this one's");
+	assert.deepEqual([...new Set(h.calls.map(([m]) => m))], ["agent.list"], "the list has it all");
+	await h.press(ENTER);
+	assert.match(h.text(), /Attempt 1: codex [^]*\n Output of the last worker that ended:\n PRIOR text\n/);
+	assert.doesNotMatch(h.text(), /Output so far|Findings/);
+
+	const cases: [Partial<Run>, string, RegExp, RegExp, RegExp][] = [
+		// Between two workers the record still names the one that failed.
+		[{ provider: "codex", model: "gpt-9-sol", served_model: null, status: "waiting", activity: "waiting: all places for claude are taken" }, "PRIOR text",
+			/waiting: all places for claude are taken\n[^]*codex gpt-9-sol high · waiting · [^]*Attempt 1: codex gpt-9-sol · quota_exhausted/, /last worker that ended:\n +PRIOR/, /reported model|Findings|so far/],
+		// The first worker: nothing failed, and no model is claimed before its provider names one.
+		[{ attempts: [], findings: [], summary: "", served_model: null, activity: null }, "", /delegate · claude opus high · running · \d+s\]\n +Selected model: opus\n/, /No output yet/, /Attempt|reported model|last worker/],
+		[{ attempts: [], findings: [], summary: "" }, "its own", /Selected model: opus\n/, /Output so far:\n +its own/, /Attempt|last worker/],
+		// Once it ended, text and findings are of the worker that is named.
+		[{ status: "succeeded", finished_at: 130, summary: "Fixed." }, "Fixed.", /Attempt 1: codex [^]*Findings, worst first in its report: 1 high\.[^]*Fixed\./, /Findings, [^]*Fixed\./, /last worker|so far/],
+	];
+	for (const [change, text, inPane, inReport, never] of cases) {
+		const [pane = "", report = ""] = await views({ ...retried, ...change }, text);
+		assert.match(pane, inPane);
+		assert.match(report, inReport);
+		for (const seen of [pane, report]) assert.doesNotMatch(seen, never);
+	}
+	// A command has neither attempts nor a model: its status alone, as before.
+	const [job = ""] = await views({ ...base, action: "job", task: "make all", provider: null, model: null, effort: null, route: [], status: "running", finished_at: null });
+	assert.match(job, /\n {3}running\n/);
+	assert.doesNotMatch(job, /\[r1 · job/);
+});
+
+test("why a live run was tried again is whole and harmless at every width, in Korean and English", async (t) => {
+	const evil = "\u001b]0;evil\u0007\u001b[2J\u009b2J\r\nError: forged";
+	const tight = (text: string) => text.replace(/\s+/g, "");
+	for (const why of ["You have hit your usage limit; it resets in 3 hours.", "사용 한도에 도달했습니다. 3시간 뒤에 다시 시도하세요."]) {
+		const run: Run = {
+			...retried, id: "r66337f1d8ae8eee6", task: "구문 분석기를 고치고 시험을 더한다 ".repeat(9), served_model: `claude-opus-5-5${evil}`, route: [],
+			attempts: [{ provider: "codex", model: "gpt-9-sol", error: { kind: "quota_exhausted", message: `${why}${evil}` } }],
+		};
+		const many = Array.from({ length: 10 }, (_, i) => (i ? { ...run, id: `r${i}` } : run));
+		const h = open(many, { "agent.result": { run, text: `이전 작업 PRIOR text${evil}` } });
+		t.after(() => h.hub.dispose());
+		await h.settle();
+		for (const view of ["pane", "report"]) {
+			for (const width of [39, 72, 100, 140]) {
+				for (const rows of [24, 60]) {
+					h.resize(rows);
+					// A line that is cut ends in a reset of Pi's own.
+					const lines = h.hub.render(width).map((line) => line.replaceAll("\u001b[0m", ""));
+					const seen = lines.join("\n");
+					for (const line of lines) assert.ok(visibleWidth(line) <= width, `${visibleWidth(line)} > ${width}`);
+					assert.doesNotMatch(lines.join(""), /[\u0000-\u001f\u007f-\u009f]|0;evil/);
+					assert.match(seen, /quota_exhausted/, `${view} of ${rows} rows at ${width}`);
+					if (rows === 60) assert.ok(tight(seen).includes(tight(`quota_exhausted: ${why}`)), `${view} at ${width} cuts the reason:\n${seen}`);
+					if (rows === 60 && view === "report") assert.match(seen, /\n Output of the last worker that ended:\n 이전 작업 PRIOR text/);
+					// Wide enough for a line of facts to stay one: what a provider said begins none.
+					if (width === 140) assert.doesNotMatch(seen.split("Output of")[0] ?? "", /^ +Error: forged/m);
+				}
+			}
+			await h.press(ENTER);
+		}
+	}
+});
+
 test("an unreadable transcript preserves captured text and does not stop Hub refresh", async (t) => {
 	const live: Run = { ...base, status: "running", finished_at: null };
 	const replies: Record<string, unknown> = {

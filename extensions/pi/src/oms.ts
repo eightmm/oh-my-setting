@@ -1,5 +1,6 @@
 // Pi tools, commands and status for the OMS core. Nothing runs until a tool
 // or command needs it, and no policy is decided here.
+import { createHash } from "node:crypto";
 import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -86,6 +87,13 @@ interface Next {
 	why: string;
 }
 
+/** A call that waits for a run: what it does with news of it, and with its end. */
+interface Waiter {
+	heard(activity: string, resumeAt: number | null): void;
+	resolve(run: Run): void;
+	reject(error: Error): void;
+}
+
 /** The text is what the model reads; `details` stay with Pi's session and its clients. */
 const text = (body: string, run?: Run, next: Next[] = []): AgentToolResult<{ id?: string; state?: string; next_actions?: Next[]; run?: Run }> => ({
 	content: [{ type: "text", text: body }],
@@ -108,8 +116,10 @@ export default function oms(pi: ExtensionAPI): void {
 	const away = new Set<string>();
 	// A start reply can arrive after a tree switch. Bind it to the entry at
 	// invocation, and catch up if the switch happened before we knew the id.
+	// What another branch began is told where it was asked for last.
 	function anchor(id: string, leaf: string | null): void {
-		if (!leaf || anchors.has(id)) return;
+		if (!leaf || (anchors.has(id) && !away.has(id))) return;
+		away.delete(id);
 		anchors.set(id, leaf);
 		if (context && context.sessionManager.getLeafId?.() !== leaf) branch(context);
 	}
@@ -129,7 +139,8 @@ export default function oms(pi: ExtensionAPI): void {
 	const missed = kept?.missed ?? [];
 	/** The latest ended runs: a quick one can end before its start is handled. */
 	const ended = new Map<string, Run>();
-	const progress = new Map<string, (activity: string, resumeAt?: number | null) => void>();
+	/** The calls that wait now, for each run whose end the core was asked for. Several can wait for one run, and leave apart. */
+	const waiters = new Map<string, Set<Waiter>>();
 	let context: ExtensionContext | undefined;
 	// Retire the dialog before any shutdown hook can await a flush. The
 	// outgoing context itself still serves notifications during the flush.
@@ -271,7 +282,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const { id, activity, status, seq, resume_at = null } = notice.params;
 			const run = live.get(id);
 			if (run) Object.assign(run, { activity, resume_at }, status && { status }, seq && { seq });
-			progress.get(id)?.(format.clean(activity), resume_at);
+			for (const waiter of waiters.get(id) ?? []) waiter.heard(format.clean(activity), resume_at);
 			// The hub has its own clock while something runs.
 			if (hud.shown) hud.paint();
 			else context?.ui.setStatus("oms", format.footer([...live.values()]));
@@ -334,6 +345,37 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!live.has(run.id) && !ended.has(run.id)) live.set(run.id, run);
 	}
 
+	/** Keep one non-cancellable wait RPC per run. A shared Promise.race would retain a reaction for every aborted join until the run ends. */
+	function waitingFor(id: string): Set<Waiter> {
+		const shared = waiters.get(id);
+		if (shared) return shared;
+		const calls = new Set<Waiter>();
+		waiters.set(id, calls);
+		const tell = (end: (waiter: Waiter) => void) => {
+			waiters.delete(id);
+			calls.forEach(end);
+		};
+		core.call("agent.wait", { id }).then(
+			({ run }) => tell((waiter) => waiter.resolve(run)),
+			(error: Error) => tell((waiter) => waiter.reject(error)),
+		);
+		return calls;
+	}
+
+	/** Tells who aborted a call, or stopped a goal's check, what the cancel could not do. The run's own end does not say it: one that stops here can start again. */
+	function unconfirmed(ctx: ExtensionContext, leaf = ctx.sessionManager.getLeafId?.() ?? null): (id: string, error: Error) => void {
+		const current = sessionGuard(ctx.sessionManager.getSessionId());
+		return (id, error) => {
+			// A late reply is no news for another session or branch, and the context of a session that left must not be used.
+			try { current(); } catch { return; }
+			if (leaf && !ctx.sessionManager.getBranch().some((entry) => entry.id === leaf)) return;
+			// Cut by length: characters without a width pass any limit in columns. What to do is at the end.
+			const said = format.flat(error.message.replace(/\p{Default_Ignorable_Code_Point}/gu, ""));
+			const why = said.length > 600 ? `${said.slice(0, 300)}…${said.slice(-299)}`.toWellFormed() : said;
+			ctx.ui.notify(`Could not confirm the cancel of ${id}: ${why}. /oms agents shows what still runs.`, "warning");
+		};
+	}
+
 	/** The files of a job's repository when it began, to say at its end what changed meanwhile. */
 	const trees = new Map<string, string>();
 	/** What OMS adds to a result, by run, and the looks that may add it. */
@@ -359,14 +401,19 @@ export default function oms(pi: ExtensionAPI): void {
 		return `[While it ran, files of its repository changed, by it or by other work: ${format.clean(named)}${more}. Its result may not reflect them.]`;
 	}
 
-	/** Hands a follow-up to its run if that still works and takes instructions; it starts as a run of its own otherwise. */
+	/** Hands a follow-up to its run if that still works and takes instructions; otherwise it starts as a run of its own, except after a write run. */
 	async function tell(
-		{ continue_run: id, task, provider, model, effort, profile, requirements, base, session }: Partial<RunRequest>,
-		key: string,
+		{ continue_run: id, task, mode, provider, model, effort, profile, requirements, base, verify, timeout_secs, session }: Partial<RunRequest>,
+		call: string,
 	): Promise<string | undefined> {
+		const target = live.get(id ?? "");
 		// A core of an older protocol does not know these fields; the run starts as a follow-up, or is refused.
-		if (stale || !id || !task || !live.has(id) || provider || model || effort || profile || requirements !== undefined || base) return undefined;
-		const { run, delivery } = await core.call("agent.steer", { id, text: task, key, session });
+		if (stale || !target || target.action === "job" || !task || (mode && mode !== target.mode) || provider || model || effort || profile || requirements !== undefined || base || verify !== undefined || timeout_secs !== undefined) return undefined;
+		// Pi's id of a call can be longer than a key may be, and two can differ in their last characters only.
+		const key = createHash("sha256").update(call).digest("hex");
+		const { run, delivery, why } = await core.call("agent.steer", { id: target.id, text: task, key, session });
+		// No follow-up waits for a write run. That refusal says to start a new run, which is wrong while this one works.
+		if (why && run.mode === "write" && isLive(run)) throw new Error(why);
 		return {
 			queued: `Queued for ${run.id}, which has not started: its prompt will carry it.`,
 			in_prompt: `${run.id} has it in its prompt, written when it started.`,
@@ -451,11 +498,12 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!goal.limited()) goal.idle();
 	}
 
-	/** The model has read how this run ended, so no message needs to tell it. */
-	function known(id: string): void {
-		background.delete(id);
-		ready.delete(id);
-		forget(id);
+	/** The model has read how this run ended, so no message needs to tell it. A session that takes over has not. */
+	function known(run: Run): void {
+		if (isLive(run) || passing.waiting) return;
+		background.delete(run.id);
+		ready.delete(run.id);
+		forget(run.id);
 	}
 	function forget(id: string): void {
 		anchors.delete(id);
@@ -572,36 +620,46 @@ export default function oms(pi: ExtensionAPI): void {
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;
-			const told = !write && verify === undefined && (await tell(request, call));
+			const failed = unconfirmed(ctx, leaf);
+			const told = await tell(request, call);
 			if (told) return reply(told, live.get(id as string));
 			const { run, duplicate } = await consent.start(ctx, request, start, signal);
 			// What it says when it has to wait for the run it follows up.
 			const after = run.status === "waiting" && id ? ` It is queued: it starts on that session when ${id} has ended, and ${id}'s own result does not cover it.` : "";
 			if (detached) {
-				if (!duplicate) announce(run.id, "result", leaf);
+				if (!duplicate || away.has(run.id)) announce(run.id, "result", leaf);
 				const note = duplicate ? "An identical run is already working" : "Started";
 				const wait = run.activity ? `, ${run.activity}` : "";
 				return reply(`${note}: ${run.id}${wait}.${after} Go on with other work; its result will arrive as a message.`, run);
 			}
-			const stop = () => void core.call("agent.cancel", { id: run.id }).catch(() => {});
+			const { promise, resolve, reject } = Promise.withResolvers<Run | number | undefined>();
+			// An abort stops a run that this call started. One that it joined goes on for the call that did,
+			// and this one returns at once: Pi waits for it, also after Escape.
+			const stop = duplicate ? () => resolve(undefined) : () => void core.call("agent.cancel", { id: run.id }).catch((error: Error) => failed(run.id, error));
 			signal?.addEventListener("abort", stop, { once: true });
 			if (signal?.aborted) stop();
-			// One that waits for its plan to reset goes on in the background.
-			let parked = (_at: number) => {};
-			const park = new Promise<number>((resolve) => (parked = resolve));
-			progress.set(run.id, (activity, resumeAt) => {
-				onUpdate?.(text(activity, run));
-				if (resumeAt) parked(resumeAt);
-			});
+			const waiter: Waiter = {
+				heard(activity, resumeAt) {
+					onUpdate?.(text(activity, run));
+					// One that waits for its plan to reset goes on in the background.
+					if (resumeAt) resolve(resumeAt);
+				},
+				resolve,
+				reject,
+			};
+			const calls = waitingFor(run.id).add(waiter);
 			try {
-				const done = await Promise.race([core.call("agent.wait", { id: run.id }).then((answer) => answer.run), park]);
+				const done = await promise;
+				if (!done) return reply(`Stopped waiting for ${run.id} without cancelling it: an earlier call started it, and its result arrives as that call said.`, live.get(run.id) ?? run);
 				if (typeof done === "number") {
 					announce(run.id, "result", leaf);
 					return reply(`${run.id} waits for its plan to reset at ${format.clock(done)}; its result will arrive as a message. Go on with other work.`, run);
 				}
+				// It may have joined one that an earlier call started in the background.
+				known(done);
 				return reply(format.report(done), done);
 			} finally {
-				progress.delete(run.id);
+				calls.delete(waiter);
 				signal?.removeEventListener("abort", stop);
 			}
 		},
@@ -688,6 +746,7 @@ export default function oms(pi: ExtensionAPI): void {
 		});
 		if (stray.length) throw new Error(`${action} takes no ${stray.join(", ")}.`);
 		const leaf = ctx.sessionManager.getLeafId?.() ?? null;
+		const failed = unconfirmed(ctx, leaf);
 		if (verify !== undefined && !(await core.batchVerify?.())) throw new Error("The core cannot verify combined patches. Update OMS and reload before starting this batch.");
 		const started =
 			action === "independent"
@@ -702,7 +761,7 @@ export default function oms(pi: ExtensionAPI): void {
 			if (started.group.status !== "running") gone(await core.call("agent.group", { id }));
 			return text(`Started ${id} with ${started.group.parts.length} runs. Go on with other work; all their results arrive as one message.`);
 		}
-		const stop = () => void core.call("agent.group", { id, cancel: true }).catch(() => {});
+		const stop = () => void core.call("agent.group", { id, cancel: true }).catch((error: Error) => failed(id, error));
 		signal?.addEventListener("abort", stop, { once: true });
 		if (signal?.aborted) stop();
 		try {
@@ -725,14 +784,15 @@ export default function oms(pi: ExtensionAPI): void {
 	async function result(id: string, { transcript, offset, verdict, check_workspace }: { transcript?: boolean; offset?: number; verdict?: Verdict; check_workspace?: boolean }) {
 		if (verdict) await core.call("agent.verdict", { id, verdict });
 		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, ...(check_workspace ? { check_workspace } : {}) });
-		// The session that takes over has not read it.
-		if (!isLive(run) && !passing.waiting) known(id);
+		known(run);
 		if (transcript) {
 			const { page, more } = await output(run, offset);
 			return reply(`${format.line(run)}\n${page}`, run, more === undefined ? next(run) : [{ tool: "oms_agents", args: { action: "result", id, transcript: true, offset: more }, why: "the next part" }]);
 		}
 		if (isLive(run)) {
-			const how = background.has(id) ? "Its result will arrive as a message; do not ask again." : "Ask again later.";
+			// Another session or branch than the one that is told has to ask.
+			const comes = background.has(id) && !away.has(id) && owner(run) === activeSession();
+			const how = comes ? "Its result will arrive as a message; do not ask again." : "Ask again later.";
 			return reply(`${format.line(run)}\nStill working. ${how}`, run);
 		}
 		const from = offset ?? 0;
@@ -786,7 +846,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 
 	const goal = goals(pi, {
-		core, sessionGuard,
+		core, sessionGuard, unconfirmed,
 		command: async (ctx, line, expected, timeout) => {
 			const run = await command(pi, core, ctx, line, expected, timeout);
 			checks.add(run.id);
@@ -1029,7 +1089,7 @@ export default function oms(pi: ExtensionAPI): void {
 		scheduling.begin(event.messageType === "user");
 		return advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx));
 	});
-	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError));
+	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError, event.content));
 	pi.on("agent_settled", async ({ aborted }, ctx) => {
 		try {
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;

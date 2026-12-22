@@ -382,7 +382,11 @@ client, and `claude` is there. A Google sign-in in Pi that does not work concern
 alone; agy has its own. One model through several routes stays several routes, each
 with its own account and limits; `vendor` says that they are one model. Each model
 also carries `last_verified_at`, when a run of that account on it last succeeded,
-taken from the run records. In the pane each provider in Pi has a row, such as
+taken from the run records. This and the observed tool and patch checks exclude
+known substitutions, including another release of a Claude alias when both
+versions are known. A missing version cannot establish that the alias moved.
+An isolated Pi child does not verify native Pi capabilities or change the native
+login's recent failure count. In the pane each provider in Pi has a row, such as
 `github-copilot  available · Pi reports no limits` or `ollama  local · qwen… · up` (`down`,
 or `not checked` before routing has looked at its server).
 
@@ -517,7 +521,7 @@ travel with the run through fallbacks and group parts. Unknown fields are refuse
 | `task_kind` | `--task-kind` | a category to match history: starts with a letter, at most 32 ASCII letters, digits, `_`, `-`. It is recorded, so put no task text or private data in it |
 | `tools` | `--tools` | only models with a recorded successful run that used tools in the last 28 days |
 | `input_tokens`, `output_tokens` | `--input-tokens`, `--output-tokens` | your size estimates. The context window must be known; input (or the byte estimate, if larger) may take at most half of it, and input plus output must fit. When the diff size is known, route reasons show both remaining context before overhead and how much more input would pass these checks. A zero output reservation is not a prediction of reply length. |
-| `route_id` | `--route-id` | require the previewed account, model, billing, local configuration and effort. Needs the explicit provider and model; if anything changed, preview again |
+| `route_id` | `--route-id` | require the previewed account, model (including the reported alias version), billing, local configuration and effort. Needs the explicit provider and model. Preview again after an upgrade or a route change |
 
 | Preference | Effect |
 |---|---|
@@ -575,6 +579,13 @@ On exit or recovery after an interrupted run, OMS tries to remove the temporary
 `child` home. Its marker must match the run and directory identity. Unmarked,
 moved or replaced profiles are left alone; check the run's route or recovery
 events for a cleanup failure. Recovery does not repeat the request.
+
+With `--action review` the child is handed the same status and diff as a native
+reviewer: uncommitted changes, or those since `--base`, cut after 60 kB and
+without files that look like secrets. It opens no file, so it does not review
+what is cut, left out or still untracked; the run's route says so. With no diff
+to show, the request is refused before it starts: stage new files, name a
+`--base`, or omit the backend.
 
 **History.** With a `task_kind`, `quality-first` or `latency-first`, automatic
 choices are compared independently using the same minimum of 8 adoption
@@ -671,8 +682,9 @@ these hold:
   no user name, password, query or fragment.
 - a run on it has succeeded before (`last_verified_at`) with the same endpoint,
   model ID, Pi version, context window and effort settings. Name it once to
-  start or after a change. For loopback only, a `fast` read-only `ask` with
-  `prefer-local` or `local-only` can instead try a new model without required
+  start or after a change. For loopback only, a `fast` read-only `ask` that
+  itself sets `prefer-local` or `local-only` (`[routing] preference` alone does
+  not count) can instead try a new model without required
   tools (task ≤4,096 bytes, declared input ≤4,096 and output ≤1,024 tokens).
   These are admission estimates, not generation limits. OMS stops the trial
   after 60 seconds or the caller's shorter timeout. Discovery itself
@@ -713,9 +725,16 @@ the unnamed choice off.
 
 Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
 on loopback only, a worker about to start also checks `/metrics` without a key
-(200 ms limit). A nonempty vLLM waiting queue, a running request gauge at or
+(200 ms limit). A nonempty vLLM waiting queue, running requests at or
 above `[local] workers`, or KV cache at least 95% full sends an automatic
-choice to the next eligible route. Each gauge is checked separately, without
+choice to the next eligible route. Like `workers`, requests are counted for the
+whole server: all its engines and models together, told apart by vLLM's `engine`
+and `model_name` labels alone. A repeated sample, or one that differs only in
+another label such as an exporter's `pid` or a `replica`, may be the same
+requests, so only the largest counts; separate servers behind one address that
+share both names are thus undercounted. A sample without an engine or model may
+be the total of those that have it, so it is not added to them. The KV cache is
+that of the fullest engine. Each gauge is checked separately, without
 adding OMS slots to requests that may already include those workers. A named server instead
 waits up to 30 seconds, less with a shorter request timeout, then reports the
 limit. Missing or unfamiliar metrics are unknown, not proof of free memory;
@@ -749,8 +768,8 @@ OMS strips the suffix, a `provider/` prefix and a date stamp, then compares with
 the model it asked for. The same model says nothing. Another model of the same
 vendor adds a note ("served X instead of Y") to the run record and result. A model
 of another vendor (asked for Gemini, served Claude) sets `served_mismatch`, is
-said plainly in the result, shows as `≠model` in the Agent Hub, and does not clear
-the provider's recent failures. If you named the model, the run fails with
+flagged in the result and Agent Hub report, shows as `≠model` in the HUD, and
+does not clear the provider's recent failures. If you named the model, the run fails with
 `model_substituted` and keeps the text; without a named model it stays a success of
 what ran, never of Gemini. The check applies to every provider that reports a served model.
 
@@ -914,9 +933,13 @@ and work that was already there does not.
 
 - `off`: the default.
 - `manual`: says when a change is worth a review. `/oms advisor now` asks for one.
-- `smart`: reviews code when a check failed without a successful rerun of the
-  same command in that turn (tracks up to 32 distinct unresolved checks), the request mentions a
-  review, at least 3 code files or 30 lines changed. Prose, lock files and layout
+- `smart`: reviews code when a failed check has not passed or shown further
+  progress in the same turn, the request mentions a review, or at least 3 code
+  files or 30 lines changed. A failed rerun of the same command can defer that
+  check's hint when more tests pass and fewer fail, or a diagnostic disappears.
+  This heuristic is not a passing result. It compares counts and diagnostic
+  hashes from the last 64 Ki characters against up to 8 earlier snapshots per
+  command (32 unresolved commands). Unknown output keeps the hint. Prose, lock files and layout
   do not count. Starting a background check is not a successful rerun, and a
   simple search miss in `tests/` is not a failed check. The prompt match is
   lexical, not an interpretation of intent. Use `off` to prevent automatic reviews.

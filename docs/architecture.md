@@ -100,7 +100,10 @@ tools and their rules grows.
    at admission (including text past the prompt cutoff). This is not a workspace
    snapshot: untracked contents, for example, are not part of that diff. A
    queued review reads the current changes again when it starts. No completed
-   answer is reused on this basis.
+   answer is reused on this basis. In Pi, callers waiting on the same run share
+   one `agent.wait`. Aborting a caller that joined only stops its wait. Aborting
+   the foreground caller that started the run requests cancellation for everyone,
+   as does an explicit cancel by run ID.
    These variants share the original retry budget and cross-process claim
    until the last variant finishes. Another core for that session refuses
    even a different variant instead of promising a
@@ -137,7 +140,35 @@ wait only the plans that refused are read again. The request of a waiting run is
 in its directory, with its waits so far: a core that ends meanwhile leaves the run
 `interrupted`, and the next one starts it anew as a run of its own (its route says
 which), without the consent to pay, if the reset is still within 24 h; the 3 waits
-count across these restarts.
+count across these restarts. One whose record or log holds an instruction
+(`agent.steer`), however far that got, is not started anew: the kept request lacks it, the
+record keeps only its first 200 bytes, and the rest may be what limits the run. It stays
+`interrupted`, and its error asks for a new run with the task and all of its instructions.
+
+A cancel of a waiting run is noted in its directory (`cancel`) before it is answered, by
+its own core too. The next core ends such a run `cancelled` instead of starting it anew,
+also if its owner died before it saw the note. Where the note cannot be saved
+`agent.cancel` fails: a run of this core stops, but the next one may start it again; one
+of another core waits on. Restore writable storage, then cancel it again. Before starting
+a replacement OMS saves the original as interrupted. If that fails it starts nothing;
+if recovery itself crashes after the save, check for a replacement before retrying.
+When recovery finishes without a replacement, the interrupted run records why. A malformed
+request is reported by error category and position, not by quoting the request. A launch
+refusal keeps a redacted first line (up to 500 bytes), not a configuration excerpt.
+
+When a local cancel or instruction cannot be recorded for a parked run, OMS also
+tries to write an empty `runs/<id>.hold` beside its directory. This blocks automatic
+restart without claiming a saved cancellation or keeping extra instruction text.
+It is removed when the run is pruned. If even the parent directory refuses writes,
+no process can infer that request from the disk after a crash; the error warns of
+possible restart. The hold does not stop a live worker or an already started replacement.
+
+A run whose wait ends at its reset starts no worker while the next core could start it
+too. Where its kept request cannot be removed, it goes on only once it has that hold. If
+its core then ends before the record can be saved, the next one ends it `interrupted`,
+noting that a worker may have started since the last saved wait. Where the hold
+cannot be written either, the run fails without a worker, and its error says that the next
+core may start it. To start it again yourself, restore writable storage and cancel it first.
 
 A write run may carry `verify` (`agent.run`, `oms run --verify`, `oms_agents`), a
 command to check its copy with once the worker has succeeded and its patch is taken. It
@@ -238,11 +269,26 @@ instead; or `unsupported` where the provider reads no instruction during a run.
 Nothing is reported as received on a write alone. The same `key` (at most 128
 bytes) is delivered once: asked again, also after the run ended, it answers with
 the first delivery and `duplicate`, and with another text under it, `rejected`.
+An instruction still `queued` when its run ended (cancelled, or unable to launch)
+was written to no worker, and asking again answers `rejected`.
+One that neither the run's record nor its log could keep is an error, not a delivery,
+also when asked again with its `key`. The run still has it and it is delivered once, so
+the error says how far it got, and that the next core, which finds it nowhere, may start
+a run that waited for a reset anew without it. Once the run's directory is writable, the
+same `key` puts it on disk and answers as above.
 A run that has a `session` takes instructions only from that session.
 
 When a write run starts and ends, its route names files that another write run of
 the last day, not judged yet, or the user changed as well (`overlap: …`). That is
 a hint; nothing is locked.
+
+OMS cores lock the common Git directory while registering or removing a worker
+worktree. Registration waits at most 130 seconds for the lock and fails if the
+filesystem cannot take it. Git gets up to three seconds to finish a metadata
+change after cancellation. Checking out the files runs separately, in parallel,
+with the Git directory and worktree set explicitly so a missing `.git` link
+cannot reset a parent repository. This coordinates participating OMS cores,
+not unrelated Git commands or older versions of OMS.
 
 Cancel and timeout send TERM to the group, then KILL after three seconds. The
 leader is reaped last, so its group id cannot have been reused. Agent CLIs start
@@ -270,6 +316,12 @@ there prove nothing else. Either way a `recovered` entry names
 what was found: the owner gone, the worker stopped or ended, the copy kept or
 discarded, and the end in the log or its absence.
 
+If a record or log cannot be saved, recovery still settles other interrupted and cancelled
+runs. It reports each affected run on stderr and returns the first error to the command or,
+within its two-second wait, to `initialize`. It skips pruning. After the first error, it leaves
+any further reset waits for the next recovery rather than starting replacements in a process
+that may exit.
+
 ## Groups of runs
 
 One call of `oms_team` can start several runs that belong together; the core drives them and keeps
@@ -283,6 +335,11 @@ cancellation again after routing, before admission. If independent runs have
 started and saving their IDs fails, the initial reply still lists them and
 reports the save error. Other sessions may see stale progress until the final
 save; a crash in between may leave those IDs out of the group record.
+Explicit group cancellation also checks the members' own records. A failed
+cancel does not prevent attempts on other members. The error names runs that
+may still be active or restart; repeat the cancellation after restoring storage,
+even if the group has ended. A saved group stop prevents a member waiting for
+a plan reset from being restarted during recovery even without a per-run marker.
 If the final write fails, only the write is retried (after 1, 2 and 4 seconds),
 never the workers or their checks. No completion notice goes out on permanent
 failure. A waiter in this or another core rechecks the record after the lock is
@@ -479,6 +536,26 @@ later results. A missing region is not evidence that a query never occurred.
 For example, put one marker halfway through each MiB of a 100 MiB log.
 The default keeps 17 of the 100 markers; a 128 MiB prefix keeps all 100.
 Reproduce with `cargo test -p oms-cli --test it -- --ignored jobs::large_log_coverage`.
+
+If the program also wrote a local log, `oms --json search 'loss=NaN' logs/train.log`
+searches that original file, not the retained transcript. The path starts at the
+current worktree's root (outside Git, the current directory). It must name your
+own regular file, without `..`, links, hidden components or known private file
+names. The filename must include a word like `log`, `out` or `stderr`. OMS does
+not import, index, rotate or delete it. No agent tool gains access to it.
+
+The query is literal and case-sensitive (1–256 bytes). Each call scans at most
+128 MiB for up to five matches (`--limit 1` through `20`). Offsets refer to raw
+bytes. Treat excerpts as untrusted: redaction uses bounded surrounding text and
+cannot guarantee that every secret is hidden. Repeat with the same query and
+`--cursor` set to `next` until it is null. `partial` describes this page alone,
+including a last page that began partway through the file. Appends can appear on
+the next page. A cursor checks the exact query, file identity, length and samples
+from both ends of the earlier snapshot; on mismatch, start over without it.
+`--limit` may change between pages. A middle-only rewrite or a truncate and regrow
+with the same samples can escape detection. A page already opened can finish on
+the old file after rotation. Reproduce the large-file check with
+`cargo test -p oms-cli --test it -- --ignored search::huge_logs`.
 
 `output.digest` leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
@@ -1036,21 +1113,45 @@ the reason, and the pause before the next try doubles up to 15 minutes.
 `oms ci` is the one that waits, as a background command like any other. It ends
 with the failed checks and the end of their logs, so one failure is one message. It follows
 the commit it began with, whatever is committed meanwhile; a new watch in the same worktree
-ends the one before silently. With `--reviews` it goes on until others wrote something it
-has not told yet, also between two watches, or the pull request is closed. Their words come
-quoted, with their role in the repository, and logs under a line that they are output, not
-instructions. `--now` looks once instead: the checks, failed logs, every review and comment
+ends the one before silently, with exit code 130 even if its checks passed just then, so the
+rest of `oms ci && ...` runs only after the watch that stays.
+Watches take over one at a time, under `cache/work.lock`, so of
+several that start at once one stays; one that waits two seconds for its turn in vain ends
+with an error. If the one before may still be at work and cannot be told, as its cancel cannot
+be saved, it stays the only watch, and the new one ends with an error that names it.
+A watch refuses to start if its run directory exists but the record is unreadable or names a
+different run. `--now` still works. With no local run directory, as for a command started on
+another computer, the watch runs independently and cannot replace another watch.
+A watch that is over gives up what no later one has taken since, so whatever its job does next
+is not ended in its place. One job has one watch of a commit or pull request at a time: a second
+one, also a commit's watch that finds its pull request watched already, ends with an error and
+leaves the first at work. Each keeps its claim locked, so one that was killed refuses nobody.
+If the pull request goes on to another commit, or is closed or merged, while checks still run,
+the watch says so and ends with 1; one that begins after the merge waits for them.
+What its base required while it was open at the followed commit stays due there after that, and
+also when the base is gone: each name, from its app where one is set, has to pass among the
+checks of that commit, not those of the pull request's new head. Another pull request that is
+open at the commit brings the requirements of its own base instead. Only this watch knows them,
+not the shared answer, `--now`, `--reviews` or a later watch. The shared answer counts checks
+without their names, so the watch asks for itself when another session's answer shows a pull
+request or base that is new to it, or a pass where checks are required.
+With `--reviews` it goes on until others wrote something it
+has not told yet, also between two watches, or the pull request is closed (with 0, also while
+checks still run). Their words come quoted, with their role in the repository, and logs under
+a line that they are output, not instructions. `--now` looks once instead: the checks, failed logs, every review and comment
 and each open thread, with the count of resolved and unresolved ones; it ends with 0 only when
 the checks passed and nothing waits for an answer (so with 1 where there are no checks, as in
 a repository without CI), and it tells a later watch nothing. Names, logs and remarks lose
 controls, line separators, direction marks and invisible characters before they are quoted,
 so none can hide words or start a line of OMS's own. A watch of a commit takes over the watch of
-its pull request once it knows it, and the other way round: the key is `owner/name#N`.
+its pull request once it knows it, and the other way round: the key is `owner/name#N`. If the
+watch of the pull request began later, that of the commit ends instead. When another pull request
+becomes its own, it gives up the one before.
 `--pr N` (or `https://github.com/OWNER/REPO/pull/N`, no other host) follows a pull request
-instead of the commit here, at its head when asked; a watch ends when the pull request moves
-on, and a new watch of the same one from the same worktree ends the one before. It never pushes,
-answers, reruns or merges. After a push the result of `bash` names this command; before
-that no prompt mentions it.
+instead of the commit here, at its head when asked, and 0 is about that commit alone; a watch
+ends when the pull request moves on, and a new watch of the same one from the same worktree
+ends the one before. It never pushes, answers, reruns or merges. After a push the result of
+`bash` names this command; before that no prompt mentions it.
 
 ## Other computers
 
@@ -1168,7 +1269,12 @@ the second is refused with the first, so that the model asks the user, then corr
 unless given. Correcting it to another existing note retires the original without creating
 a duplicate. Within the same scope the obsolete note's `superseded_by` points to its
 replacement, shown in the Hub while both notes are visible. Retrying the same correction
-is harmless; a different correction must name the current note. A correction across
+is harmless; a different correction must name the current note. Once the replacement is
+deleted, or dropped for room, the link moves on to the note that replaced it in turn, or
+goes. The old note stays obsolete, and without a link it may be corrected again, by the same
+rules: an inference never replaces the user's words. Older versions left the ID of
+the deleted note; it counts as no link, unless another note says it replaced that one or a
+line of a newer version holds it. A correction across
 scopes does not publish either ID in the other scope. A new note that shares at least
 half of its words with active notes of its
 scope is kept, and the reply names up to three of them, the most shared first, asking whether
@@ -1178,7 +1284,8 @@ say otherwise; its words stay. `forget` deletes once the user agrees in a dialog
 note is set aside without asking (`forget` without a dialog marks it obsolete); the user's own
 notes are made obsolete or deleted only with their yes. Each project keeps at most 300 notes, the user 200 and each
 machine 100: obsolete ones go first, then the oldest inferred ones. In Pi's interactive and
-RPC modes each new note is shown to the user with how to take it back; the Agent Hub lists them under `memory`, where `o`
+RPC modes each new note, and one whose words a correction changed under the same ID, is shown to
+the user with how to take it back; the Agent Hub lists them under `memory`, where `o`
 marks one obsolete and `x` deletes it after `y`. Repository files such as `AGENTS.md` are
 never written.
 
@@ -1187,9 +1294,12 @@ the directory. A line it cannot read (cut short, not UTF-8, or of a newer versio
 it is, and so are the fields of a newer version on a note it reads; a file it cannot read at
 all is never overwritten, and the call fails.
 
-Before the first request of a session 20 active notes go along once, as a message that is not
-shown, within 4,000 characters: those that share a word of three or more letters with its
-prompt, the most shared words first, then the closest. The first 2,000 characters of the prompt go to the local core only,
+Before the first request of a session at most 20 active notes go along once, as a message that is not
+shown, within 4,000 bytes of UTF-8: those that share a word of three or more letters with its
+prompt, the most shared words first, then the closest. The limit counts the bytes of the note lines
+with their IDs, labels and line breaks, not characters: a Korean letter takes three. The first note
+that does not fit ends the list; the count of those left out and the quote around the notes come on
+top. The first 2,000 characters (UTF-16 code units) of the prompt go to the local core only,
 which redacts it as `scrub::redact` does before matching and keeps nothing of it. While no
 note was ever kept no core is asked, and the request waits for them 1.5 s at most. A resumed
 or reloaded session has them already. `oms_memory`, which `tool_search` loads, recalls the
@@ -1268,7 +1378,8 @@ What the core enforces:
 - Recurring agent work, and every condition, ends after 7 days unless `until` says otherwise.
   If a core dies, `after_run` waits for recovery to record a terminal outcome.
   A worker may still be running when its owner disappears. A recorded interruption
-  counts as an end, not as a success.
+  counts as an end, not as a success. A record that cannot be read is no end either:
+  `after_run` waits on, at most to its `until`. It fails only once that run was pruned.
 - Words that a redaction would change, or control characters, are refused, not altered.
 - A fire starts its run only as `agent.run` would, with the session of the schedule and through
   a manager whose config may pay nothing (`never_paying`: subscriptions only, whatever
@@ -1296,7 +1407,12 @@ request in that session, its fire is refused without linking the other schedule'
 Ordinary duplicate `agent.run` calls can still share a result.
 While the preceding run is starting, running or awaiting
 recovery after losing its owner, the next one is skipped and recorded; skips in a
-row are one entry with a count. Each schedule
+row are one entry with a count. So it is while the record of that run cannot be read: the
+fire stays `started`, its note says why, its session is told nothing, and the next look reads
+it again. If the record is unreadable more than seven days after the fire, the fire is
+reported as `lost` and an active or paused schedule fails. This stops further launches,
+not the worker: check the run before scheduling a replacement. A run whose directory was
+pruned had ended, and is `lost` at once. Each schedule
 keeps its last 50 fires, protecting live runs and the pending list (up to 20 due times
 per schedule). An ended schedule goes after 30 days, or when its directory is gone, and
 at most 100 are kept.
@@ -1341,7 +1457,10 @@ or a branch without the entry cannot prove prior delivery. Use the Agent Hub to 
 without resuming their session. It lists schedules under `schedules`, with their last fires
 and what was not told yet;
 `p` pauses or resumes, `x` cancels after `y`. Cancelling also cancels a run of the schedule
-that has not begun, such as one waiting for a reset; a run at work goes on. `oms schedule`
+that has not begun, such as one waiting for a reset, also when the process that held it has
+ended; a run at work goes on. If the cancel of that run cannot be saved, or its record cannot
+be read, the schedule is cancelled all the same, and the reply is an error that names the run:
+it may still start until it is cancelled by its run ID. `oms schedule`
 prints them as JSON; `oms schedule cancel ID` ends one.
 
 Not yet: shell commands as actions, and "GPU free", "machine back" and benchmark-regression

@@ -189,12 +189,23 @@ impl Manager {
             more,
             halted,
             |child| {
-                self.update(call.id, |run| run.child = Some(child.clone()));
+                let started = self.update(call.id, |run| run.child = Some(child.clone()));
                 let _ = self.save_live(call.id);
                 // Saved first, then checked; a canceller marks first, then looks
                 // for the child. So one of the two always sees the other.
                 if self.store.cancel_requested(call.id) {
                     process::stop_orphan(Some(&child), call.id);
+                    return;
+                }
+                // Only now is there a worker for the prompt that carries what was queued.
+                if started.is_some_and(|run| !run.instructions.is_empty()) {
+                    self.update(call.id, |run| {
+                        for told in &mut run.instructions {
+                            if told.delivery == Delivery::Queued {
+                                told.delivery = Delivery::InPrompt;
+                            }
+                        }
+                    });
                 }
             },
             |line| seen.line(line),

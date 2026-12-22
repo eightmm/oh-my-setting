@@ -131,7 +131,8 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         Some(Err(why)) => (None, 1, Some(why)),
         Some(Ok((found, Some(value)))) => {
             record.conditions.extend(found);
-            (Some(value), 0, None)
+            // Nothing is printed after a number in a file.
+            (Some((value, String::new())), 0, None)
         }
         Some(Ok((found, None))) => {
             record.conditions.extend(found);
@@ -149,7 +150,8 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         }
         .to_owned()
     });
-    (record.value, record.exit) = (value, exit);
+    (record.value, record.unit) = value.unzip();
+    record.exit = exit;
     // The same run read again is no repeat of it.
     let mut earlier = bench::load(&store, &key);
     earlier.retain(|r| !bench::same_reading(r, &record));
@@ -231,8 +233,8 @@ async fn here(
     let tail = RefCell::new(Tail::default());
     let (status, ..) = tokio::join!(
         child.wait(),
-        pump(out, std::io::stdout(), &tail),
-        pump(err, std::io::stderr(), &tail)
+        pump(out, std::io::stdout(), &tail, false),
+        pump(err, std::io::stderr(), &tail, true)
     );
     let status = status?;
     let exit = status
@@ -243,6 +245,7 @@ async fn here(
         name: name.into(),
         metric: metric.into(),
         value: None,
+        unit: None,
         failure: None,
         experiment_id: None,
         parent_experiment: None,
@@ -271,11 +274,16 @@ async fn here(
 
 /// Passes bytes on as they come; a reader that has gone away, as with `| head`,
 /// ends nothing here.
-async fn pump(mut from: impl AsyncRead + Unpin, mut to: impl Write, tail: &RefCell<Tail>) {
+async fn pump(
+    mut from: impl AsyncRead + Unpin,
+    mut to: impl Write,
+    tail: &RefCell<Tail>,
+    stderr: bool,
+) {
     let mut chunk = [0u8; 8192];
     while let Ok(n @ 1..) = from.read(&mut chunk).await {
         let _ = to.write_all(&chunk[..n]).and_then(|()| to.flush());
-        tail.borrow_mut().push(&chunk[..n]);
+        tail.borrow_mut().push(&chunk[..n], stderr);
     }
 }
 
@@ -303,7 +311,7 @@ async fn elsewhere(
     }
     let mut tail = Tail::default();
     let mut on = |event: Event| match event {
-        Event::Output(bytes) => tail.push(bytes),
+        Event::Output(bytes) => tail.push(bytes, false),
         Event::Note(text) => eprintln!("[{text}]"),
         Event::About(_) => {}
     };
@@ -359,6 +367,7 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         name: name.into(),
         metric: metric.into(),
         value: None,
+        unit: None,
         failure: None,
         experiment_id: None,
         parent_experiment: None,

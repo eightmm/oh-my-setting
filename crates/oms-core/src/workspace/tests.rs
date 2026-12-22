@@ -127,6 +127,117 @@ async fn a_worker_copy_has_dirty_files_and_returns_an_applicable_patch() {
     std::fs::remove_dir_all(&tmp).unwrap();
 }
 
+/// The worktrees Git knows in `repo`, whole or half.
+fn entries(repo: &Path) -> Vec<String> {
+    let entries = std::fs::read_dir(repo.join(".git/worktrees"));
+    let entries = entries.into_iter().flatten().flatten();
+    let mut names: Vec<_> = entries
+        .map(|e| e.file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn copies_come_and_go_only_between_the_changes_of_other_worktrees() {
+    let tmp = std::env::temp_dir().join(format!("oms-v2-entry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -q; git config user.name t; git config user.email t@example.invalid
+            echo one > a; git add .; git commit -qm i; git worktree add -q --detach ../other",
+    );
+    let (_, base) = Base::take(&repo, &tmp.join("index")).await.unwrap();
+    let old = own(&tmp);
+    let old = Checkout::create(&repo, &old, Some(&base)).await.unwrap();
+    // Another core has its turn, and its Git shows what each does for an instant: an
+    // entry whose way to the repository is there, but still empty.
+    let turn = std::fs::File::open(repo.join(".git")).unwrap();
+    turn.try_lock().unwrap();
+    let link = repo.join(".git/worktrees/other/commondir");
+    let whole = std::fs::read(&link).unwrap();
+    std::fs::write(&link, "").unwrap();
+    let wait = Duration::from_millis(300);
+    let new = tmp.join("new");
+    let mut create = Box::pin(Checkout::create(&repo, &new, Some(&base)));
+    let early = tokio::time::timeout(wait, &mut create).await;
+    let early = early.map(|made| made.map(|copy| copy.path));
+    assert!(early.is_err(), "{early:?}");
+    let mut remove = Box::pin(old.remove());
+    let early = tokio::time::timeout(wait, &mut remove).await;
+    assert!(early.is_err(), "removed with an entry half written");
+    // One that is cancelled while it waits has done nothing.
+    let never = tmp.join("never");
+    let cancelled = Checkout::create(&repo, &never, Some(&base));
+    assert!(tokio::time::timeout(wait, cancelled).await.is_err());
+    std::fs::write(&link, whole).unwrap();
+    drop(turn);
+    let (made, ()) = tokio::join!(create, remove);
+    let made = made.unwrap();
+    assert_eq!(std::fs::read(new.join("a")).unwrap(), b"one\n");
+    assert!(!own(&tmp).exists() && !never.exists());
+    assert_eq!(entries(&repo), ["new", "other"]);
+    made.remove().await;
+
+    // Given up as soon as Git began its entry: that is whole or gone, never half.
+    for n in 0..8 {
+        let name = format!("cut{n}");
+        let (at, entry) = (tmp.join(&name), repo.join(".git/worktrees").join(&name));
+        tokio::select! {
+            _ = Checkout::create(&repo, &at, Some(&base)) => {}
+            () = async { while !entry.exists() { tokio::task::yield_now().await } } => {}
+        }
+        Checkout::discard(&repo, &at).await;
+        assert!(!at.exists());
+        assert_eq!(entries(&repo), ["other"], "{name}");
+    }
+    sh(
+        &repo,
+        "git worktree remove ../other; git status --porcelain | cmp - /dev/null",
+    );
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
+#[tokio::test]
+async fn copies_get_their_files_at_once_and_a_failure_in_the_words_of_git() {
+    let tmp = std::env::temp_dir().join(format!("oms-v2-files-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    // As with Git LFS, writing a file takes long: here until both copies write theirs.
+    sh(
+        &repo,
+        "git init -q; git config user.name t; git config user.email t@example.invalid
+            echo 'a filter=slow' > .gitattributes; echo one > a
+            git config filter.slow.required true; git config filter.slow.clean cat
+            git config filter.slow.smudge '[ ! -e ../fail ] || exit 1; cat; echo x >> ../here; n=0
+                until [ $(wc -l < ../here) -ge 2 ]; do n=$((n+1)); [ $n -lt 100 ] || exit 1; sleep 0.1; done'
+            git add .; git commit -qm i",
+    );
+    let (_, base) = Base::take(&repo, &tmp.join("index")).await.unwrap();
+    let (one, two) = (tmp.join("one"), tmp.join("two"));
+    let (one, two) = tokio::join!(
+        Checkout::create(&repo, &one, Some(&base)),
+        Checkout::create(&repo, &two, Some(&base)),
+    );
+    for copy in [one.unwrap(), two.unwrap()] {
+        assert_eq!(std::fs::read(copy.path.join("a")).unwrap(), b"one\n");
+        copy.remove().await;
+    }
+    let plain = "touch ../fail; ! LC_ALL=C git worktree add -q --detach ../plain 2>&1";
+    let plain = sh(&repo, plain);
+    assert!(plain.contains("smudge filter slow failed"), "{plain}");
+    let at = tmp.join("three");
+    let failed = Checkout::create(&repo, &at, Some(&base)).await.err();
+    let message = failed.unwrap().message;
+    assert_eq!(message, format!("git worktree: {}", plain.trim()));
+    assert!(!at.exists());
+    assert!(entries(&repo).is_empty());
+    std::fs::remove_dir_all(&tmp).unwrap();
+}
+
 #[tokio::test]
 async fn a_turn_is_compared_with_the_files_before_it() {
     let tmp = std::env::temp_dir().join(format!("oms-v2-turn-{}", std::process::id()));

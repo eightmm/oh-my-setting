@@ -1,5 +1,5 @@
 //! Runs of fake provider CLIs through the real binary over JSON-RPC.
-use crate::rig::{Client, Rig, WORKER, alive, boundary, eventually};
+use crate::rig::{Client, ReadOnly, Rig, WORKER, alive, boundary, eventually};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -898,15 +898,17 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         ],
     );
     has(1, &["--sandbox workspace-write", "features.apps=false"]);
+    // Claude's runs and its probe alike leave out user and project settings.
+    let isolated = "--input-format stream-json --output-format stream-json --verbose \
+                    --strict-mcp-config --setting-sources  ";
+    let run = format!("claude -p {isolated}--permission-prompts none --model ");
+    has(2, &[&run, "--tools Read,Grep,Glob "]);
     has(
-        2,
-        &[
-            "--tools Read,Grep,Glob ",
-            "--strict-mcp-config",
-            "--setting-sources  ",
-        ],
+        3,
+        &[&run, "Edit,Write,Bash", r#""sandbox":{"enabled":true"#],
     );
-    has(3, &["Edit,Write,Bash", r#""sandbox":{"enabled":true"#]);
+    let probe = format!("claude {isolated}--no-session-persistence -p\n");
+    assert!(rig.read("calls").contains(&probe));
     has(
         4,
         &[
@@ -1885,6 +1887,64 @@ fn a_run_takes_only_so_many_instructions_each_once_and_from_its_session() {
     );
 }
 
+#[test]
+fn an_instruction_a_worker_got_but_no_file_kept_is_told_as_both_and_sent_once() {
+    // Nothing is read-only to root.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("FAKE=gate", json!({"provider": "claude", "session": "s1"}));
+    c.until(|n| n["params"]["id"] == *id && n["params"]["status"] == "running");
+    let dir = rig.home.join(".local/state/oms/runs").join(&id);
+    let held = ReadOnly::new(&[&dir, &dir.join("events.jsonl")]);
+    let steer = |c: &mut Client, key: Option<&str>, session: &str, text: &str| {
+        let told = json!({"id": id, "text": text, "key": key, "session": session});
+        c.call("agent.steer", told)
+    };
+    // The key that OMS makes for a second call without one, which so repeats the first.
+    let key = format!("{id}-1");
+    let key = Some(key.as_str());
+    for key in [key, key, None] {
+        let error = steer(&mut c, key, "s1", "more").unwrap_err();
+        let why = error["message"].as_str().unwrap();
+        assert!(
+            why.contains("was sent to its worker")
+                && why.contains("Permission denied")
+                && why.contains("as first asked, without it"),
+            "{why}"
+        );
+    }
+    // Whose run it is and what its keys stand for come first, as before.
+    for (session, text, part) in [
+        ("s2", "more", "another session"),
+        ("s1", "less", "another instruction with the key"),
+    ] {
+        let reply = steer(&mut c, key, session, text).unwrap();
+        assert_eq!(reply["delivery"], "rejected", "{reply}");
+        assert!(reply["why"].as_str().unwrap().contains(part), "{reply}");
+    }
+    drop(held);
+    let reply = steer(&mut c, key, "s1", "more").unwrap();
+    assert_eq!(
+        (&reply["delivery"], &reply["duplicate"], &reply["why"]),
+        (&json!("sent"), &json!(true), &Value::Null)
+    );
+    let kept = fs::read_to_string(dir.join("run.json")).unwrap();
+    let kept: Value = serde_json::from_str(&kept).unwrap();
+    assert_eq!(kept["instructions"][0]["delivery"], "sent", "{kept}");
+    rig.put("open", "");
+    let run = c.wait(&id);
+    assert_eq!(run["status"], "succeeded", "{run}");
+    let told = run["instructions"].as_array().unwrap();
+    assert_eq!(
+        (told.len(), &told[0]["delivery"]),
+        (1, &json!("acknowledged"))
+    );
+    assert_eq!(rig.read("late.claude").lines().count(), 1);
+}
+
 /// Tries until the worker has read the earlier ones; a burst can outrun its pipe.
 fn delivered(mut try_it: impl FnMut() -> Result<Value, Value>) {
     eventually("accepted", || {
@@ -1936,6 +1996,112 @@ fn an_instruction_is_refused_where_it_could_not_arrive_and_kept_for_a_fallback()
         (&json!("succeeded"), &json!("codex"))
     );
     assert!(rig.read("task.codex").contains("look at b.txt too"));
+}
+
+#[test]
+fn an_instruction_is_in_the_prompt_only_once_a_worker_started_with_it() {
+    let rig = Rig::new();
+    rig.config("order = [\"codex\", \"claude\"]\n[limits]\nmax_parallel_workers = 1\n");
+    // A write run is `starting` while its copy is made, and has no worker yet. Here the
+    // nth copy takes until the test puts `go.n`.
+    let steps = "#!/bin/sh\n/usr/bin/git \"$@\" || exit\ncase \"$*\" in *'worktree add'*)\n\
+                 echo x >>\"$HOME/copies\"; n=$(grep -c x \"$HOME/copies\")\n\
+                 left=300; while [ ! -e \"$HOME/go.$n\" ]; do\n\
+                 left=$((left-1)); [ $left -gt 0 ] || exit 1; sleep 0.05; done ;; esac\n";
+    rig.program("bin/git", steps);
+    let mut c = rig.serve();
+    let get =
+        |c: &mut Client, id: &str| c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+    let steer = |c: &mut Client, id: &str| {
+        let told = json!({"id": id, "key": "k", "text": "mind b.txt"});
+        c.call("agent.steer", told).unwrap()
+    };
+    let logged = |c: &mut Client, id: &str| -> Vec<Value> {
+        let log = c.call("agent.events", json!({"id": id})).unwrap();
+        let told = log["events"].as_array().unwrap().iter();
+        let told = told.filter(|e| e["kind"] == "instruction");
+        told.map(|e| e["delivery"].clone()).collect()
+    };
+    let copying = |c: &mut Client, id: &str, n: usize| {
+        eventually("its copy is being made", || {
+            rig.read("copies").lines().count() == n
+        });
+        let run = get(c, id);
+        assert_eq!(run["status"], "starting", "{run}");
+        assert_eq!(run["instructions"][0]["delivery"], "queued", "{run}");
+        run
+    };
+    // Told while it waits for the only place, then held where its copy is made.
+    let starting = |c: &mut Client, n: usize, on: Value| {
+        let first = c.run(&format!("FAKE=gate {n}"), json!({"provider": "claude"}));
+        eventually("the place is taken", || {
+            get(c, &first)["status"] == "running"
+        });
+        let id = c.run(&format!("task {n}"), on);
+        assert_eq!(steer(c, &id)["delivery"], "queued");
+        rig.put("open", "");
+        c.wait(&first);
+        fs::remove_file(rig.home.join("open")).unwrap();
+        copying(c, &id, n);
+        id
+    };
+    let undelivered = |c: &mut Client, id: &str| {
+        let run = c.wait(id);
+        assert_eq!(run["instructions"][0]["delivery"], "queued", "{run}");
+        assert_eq!(logged(c, id), ["queued"]);
+        // Nor does a second try with its key say that it is still on its way.
+        let again = steer(c, id);
+        assert_eq!(again["delivery"], "rejected", "{again}");
+        assert!(again["why"].as_str().unwrap().contains("has ended"));
+        run
+    };
+    let codex = json!({"provider": "codex", "mode": "write"});
+
+    let id = starting(&mut c, 1, codex.clone());
+    c.call("agent.cancel", json!({"id": id})).unwrap();
+    assert_eq!(undelivered(&mut c, &id)["status"], "cancelled");
+    // Another process only leaves a marker: the worker is stopped as it starts, before
+    // its prompt is written.
+    let id = starting(&mut c, 2, codex.clone());
+    rig.serve().call("agent.cancel", json!({"id": id})).unwrap();
+    rig.put("go.2", "");
+    assert_eq!(undelivered(&mut c, &id)["status"], "cancelled");
+    // The CLI is gone when it should start, as while an update replaces it.
+    let (bin, away) = (rig.home.join("bin/codex"), rig.home.join("codex.away"));
+    let id = starting(&mut c, 3, codex);
+    fs::rename(&bin, &away).unwrap();
+    rig.put("go.3", "");
+    let run = undelivered(&mut c, &id);
+    assert_eq!(
+        (kind(&run), &run["status"]),
+        ("not_installed", &json!("failed"))
+    );
+    assert_eq!(rig.read("task.codex"), "", "no worker read a prompt");
+
+    // Where another account takes over, the worker that does start has it, once.
+    fs::rename(&away, &bin).unwrap();
+    let id = starting(&mut c, 4, json!({"mode": "write"}));
+    fs::rename(&bin, &away).unwrap();
+    rig.put("go.4", "");
+    let run = copying(&mut c, &id, 5);
+    assert_eq!(
+        (&run["provider"], &run["attempts"][0]["provider"]),
+        (&json!("claude"), &json!("codex"))
+    );
+    rig.put("go.5", "");
+    let run = c.wait(&id);
+    assert_eq!(
+        (&run["status"], &run["instructions"][0]["delivery"]),
+        (&json!("succeeded"), &json!("in_prompt"))
+    );
+    assert_eq!(logged(&mut c, &id), ["queued", "in_prompt"]);
+    assert_eq!(given(&rig, "claude").matches("mind b.txt").count(), 1);
+    // Delivered, so a second try still gets the first delivery.
+    let again = steer(&mut c, &id);
+    assert_eq!(
+        (&again["delivery"], &again["duplicate"]),
+        (&json!("in_prompt"), &json!(true))
+    );
 }
 
 #[test]
@@ -2310,6 +2476,57 @@ fn cancelling_while_the_copy_is_made_leaves_nothing_behind() {
 }
 
 #[test]
+fn a_missing_copy_link_never_resets_an_enclosing_repository() {
+    let rig = Rig::new();
+    // A missing .git must not let the checkout step discover a parent repository.
+    rig.program(
+        "bin/git",
+        r#"#!/bin/sh
+set -eu
+/usr/bin/git "$@"
+case "$*" in *'worktree add'*)
+    cd "$HOME/.local/state/oms/worktrees"
+    /usr/bin/git init -q
+    echo base > mine
+    /usr/bin/git add mine
+    /usr/bin/git -c user.name=t -c user.email=t@example.invalid commit -qm base
+    echo edited > mine
+    rm r*/.git
+;; esac
+"#,
+    );
+    let mut c = rig.serve();
+    let run = c.finish("x", json!({"provider": "codex", "mode": "write"}));
+    assert_eq!(rig.read(".local/state/oms/worktrees/mine"), "edited\n");
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn a_run_cancelled_with_its_worktree_half_added_costs_another_core_nothing() {
+    let rig = Rig::new();
+    // For an instant Git itself has an entry whose way to the repository is still
+    // empty, on which every other `git worktree` fails. That of the first run lasts.
+    let slow = "#!/bin/sh\n/usr/bin/git \"$@\" || exit\n\
+                case \"$*\" in *'worktree add'*) mkdir \"$HOME/once\" 2>/dev/null || exit 0 ;; *) exit ;; esac\n\
+                link=$(echo \"$HOME\"/repo/.git/worktrees/*/commondir)\n\
+                : >\"$link\"; echo x >\"$HOME/half\"; sleep 1; echo ../.. >\"$link\"\n";
+    rig.program("bin/git", slow);
+    let (mut a, mut b) = (rig.serve(), rig.serve());
+    let write = json!({"provider": "codex", "mode": "write"});
+    let cut = a.run("x", write.clone());
+    eventually("half an entry is there", || !rig.read("half").is_empty());
+    let other = b.run("y", write);
+    a.call("agent.cancel", json!({"id": cut})).unwrap();
+    assert_eq!(a.wait(&cut)["status"], "cancelled");
+    let other = b.wait(&other);
+    assert_eq!(other["status"], "succeeded", "{other}");
+    assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
+    let left = fs::read_dir(rig.home.join(".local/state/oms/worktrees"));
+    assert_eq!(left.unwrap().count(), 0);
+}
+
+#[test]
 fn sessions_share_their_places_and_a_dead_one_gives_them_back() {
     let rig = Rig::new();
     rig.config("[limits]\nmax_global_workers = 2\nmax_provider_workers = 1\n");
@@ -2592,6 +2809,24 @@ fn a_model_of_another_vendor_is_flagged_and_fails_only_when_it_was_named() {
         (Some("failed"), "model_substituted")
     );
     assert!(!named["summary"].as_str().unwrap().is_empty(), "{named}");
+    // Another one of the same vendor is no failure, but none of these is evidence for
+    // the model that was named: not in this core, and not from the records.
+    let other = run(
+        &mut c,
+        "SERVED=gemini-9-argon",
+        json!({"model": "gemini-9-neon"}),
+    );
+    assert_eq!(other["status"], "succeeded", "{other}");
+    let seen = |c: &mut Client| {
+        [false, true].map(|refresh| {
+            let all = c.call("providers.list", json!({"refresh": refresh}));
+            let models = all.unwrap()["providers"][2]["models"].take();
+            let mut models = models.as_array().unwrap().iter();
+            let model = models.find(|m| m["id"] == "gemini-9-neon").unwrap();
+            model["last_verified_at"].is_i64()
+        })
+    };
+    assert_eq!(seen(&mut c), [false, false]);
     // The same model with agy's effort suffix is no mismatch.
     let same = run(
         &mut c,
@@ -2606,6 +2841,7 @@ fn a_model_of_another_vendor_is_flagged_and_fails_only_when_it_was_named() {
         ),
         (Some("succeeded"), &json!(false), &Value::Null)
     );
+    assert_eq!(seen(&mut c), [true, true]);
 }
 
 pub fn group(c: &mut Client, method: &str, params: Value) -> Result<Value, Value> {
@@ -3740,6 +3976,153 @@ fn a_group_final_save_failure_ends_local_and_foreign_waits_without_a_finished_no
     assert_eq!(done["group"]["status"], "cancelled", "{done}");
 }
 
+/// Asks `codex`, whose plan is used up for an hour, and `claude`. Returns the id of that call
+/// and, once it waits for the plan, the run on `codex`.
+fn half_waiting(rig: &Rig, c: &mut Client) -> (i64, Value) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let hour = now.unwrap().as_secs() + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    let ask = json!({"action": "ask", "task": "FAKE=gate", "cwd": rig.repo});
+    let both = json!({"request": ask, "accounts": ["codex", "claude"]});
+    let asked = c.send("agent.independent", both);
+    let waits = c.until(|n| n["params"]["resume_at"] == hour);
+    let id = json!({"id": waits["params"]["id"]});
+    (asked, c.call("agent.get", id).unwrap()["run"].take())
+}
+
+/// The runs as the next core has them. The plan is free again by then, so one that it
+/// started anew would be among them and call its model at once.
+fn next_core(rig: &Rig) -> Vec<Value> {
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+    let all = rig.serve().call("agent.list", json!({})).unwrap();
+    all["runs"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_group_cancel_that_a_waiting_run_could_not_keep_says_so_and_holds_once_repeated() {
+    // Nothing is read-only to root.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    // By the core that drives the group, by another one, and by that when the first is gone.
+    for (foreign, gone) in [(false, false), (true, false), (true, true)] {
+        let rig = Rig::new();
+        let (mut c, mut peer) = (rig.serve(), rig.serve());
+        let (asked, waits) = half_waiting(&rig, &mut c);
+        let started = c.reply(asked.into())["result"].take();
+        let works = started["runs"][1]["id"].as_str().unwrap().to_string();
+        c.until(|n| n["params"]["id"] == *works && n["params"]["status"] == "running");
+        let (waits, group) = (waits["id"].as_str().unwrap(), &waits["group"]);
+        let [one, two] = [waits, &works].map(|id| rig.home.join(".local/state/oms/runs").join(id));
+        let record: Value =
+            serde_json::from_slice(&fs::read(two.join("run.json")).unwrap()).unwrap();
+        let worker = record["child"]["pid"].to_string();
+        assert!(alive(&worker), "{record}");
+        let logs = [&one, &two].map(|dir| dir.join("events.jsonl"));
+        let broken = ReadOnly::new(&[&one, &logs[0], &two, &logs[1]]);
+        if gone {
+            c.child.kill().unwrap();
+            c.child.wait().unwrap();
+        }
+        let by = if foreign { &mut peer } else { &mut c };
+        let cancel = json!({"id": group, "cancel": true});
+        let refused = |by: &mut Client| {
+            let error = by.call("agent.group", cancel.clone()).unwrap_err();
+            let text = error["message"].as_str().unwrap();
+            assert!(
+                text.contains(&format!("run {waits} "))
+                    && text.contains("could not be saved (Permission denied")
+                    && text.contains(&format!("cancel {} again", group.as_str().unwrap())),
+                "{text}"
+            );
+            // No core starts the other one again, so it is named only if nobody stops it.
+            assert_eq!(text.contains(&works), gone, "{text}");
+        };
+        refused(by);
+        // Its end takes 7 s here, which one round without a dead core is enough for.
+        let ended = (!foreign || gone).then(|| {
+            let wait = json!({"id": group, "wait": true});
+            let ended = by.call("agent.group", wait).unwrap()["group"].take();
+            let status = if gone { "interrupted" } else { "cancelled" };
+            assert_eq!(ended["status"], status, "{ended}");
+            // A group that has ended says so all the same.
+            refused(by);
+            ended
+        });
+        drop(broken);
+        let again = by.call("agent.group", cancel.clone()).unwrap()["group"].take();
+        assert!(ended.is_none_or(|ended| ended == again), "{again}");
+        eventually("the other one was stopped", || !alive(&worker));
+        if !gone {
+            c.child.kill().unwrap();
+            c.child.wait().unwrap();
+        }
+        let runs = next_core(&rig);
+        let states = |id: &str| runs.iter().find(|r| r["id"] == *id).unwrap()["status"].clone();
+        assert_eq!((runs.len(), states(waits)), (2, json!("cancelled")));
+        assert_ne!(states(&works), "running", "{runs:?}");
+        assert_eq!(rig.model_calls().len(), 1, "{:?}", rig.model_calls());
+        // A run that was pruned since is nothing that goes on.
+        fs::remove_dir_all(&two).unwrap();
+        peer.call("agent.group", cancel).unwrap();
+    }
+}
+
+#[test]
+fn a_group_stop_alone_prevents_an_orphaned_member_from_starting_again() {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let rig = Rig::new();
+    held(&rig, &["claude"]);
+    let (mut c, mut peer) = (rig.serve(), rig.serve());
+    let (_, waits) = half_waiting(&rig, &mut c);
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let id = waits["id"].as_str().unwrap();
+    let dir = rig.home.join(".local/state/oms/runs").join(id);
+    let broken = ReadOnly::new(&[&dir]);
+    let cancel = json!({"id": waits["group"], "cancel": true});
+    let err = peer.call("agent.group", cancel).unwrap_err();
+    assert!(err.to_string().contains(id), "{err}");
+    assert!(!dir.join("cancel").exists());
+    drop(broken);
+    let runs = next_core(&rig);
+    assert_eq!(
+        runs.len(),
+        1,
+        "a group cancellation must survive a missed member"
+    );
+    assert_eq!(runs[0]["status"], "cancelled");
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn a_group_cancel_holds_for_a_waiting_run_that_the_record_of_the_group_does_not_name() {
+    let rig = Rig::new();
+    // The login of the second one is still being read, and only then is that record saved.
+    held(&rig, &["claude"]);
+    let (mut c, mut peer) = (rig.serve(), rig.serve());
+    let (_, waits) = half_waiting(&rig, &mut c);
+    // Its core dies before it sees the stop: the next one has only what the peer saved.
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    let cancel = json!({"id": waits["group"], "cancel": true});
+    let told = peer.call("agent.group", cancel).unwrap();
+    assert_eq!(told["group"]["parts"][0]["runs"], json!([]), "{told}");
+    let runs = next_core(&rig);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        (&runs[0]["id"], &runs[0]["status"]),
+        (&waits["id"], &json!("cancelled"))
+    );
+    assert_eq!(rig.model_calls(), [""; 0]);
+}
+
 #[test]
 fn an_end_that_cannot_be_logged_is_tried_again_before_anyone_hears_of_it() {
     let rig = Rig::new();
@@ -4046,4 +4429,65 @@ fn memory_prompt_rechecks() {
         aged,
         "recall must not renew or delete the note"
     );
+    // The user corrects only its letter case, as of a path or a name. The next session
+    // gets the words they agreed to, not the old ones with their yes and a new date.
+    let said = "the toolchain is Nightly";
+    let fix = json!({"cwd": cwd, "content": said, "source": "user_confirmed", "replace": id});
+    let fixed = c.call("memory.save", fix).unwrap();
+    assert_eq!(fixed["known"], true, "{fixed}");
+    drop(c);
+    let mut c = rig.serve();
+    let listed = c
+        .call("memory.recall", json!({"cwd": cwd, "obsolete": true}))
+        .unwrap();
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1, "{listed}");
+    let kept = &listed["entries"][0];
+    assert_eq!((&kept["id"], &kept["content"]), (&json!(id), &json!(said)));
+    assert_eq!(listed["assessments"][id]["confidence"], "user_backed");
+    // The user corrects the note, then deletes the correction. The note stays obsolete and
+    // may be corrected again; so may one whose link an older core left to a deleted note.
+    let mut id = id.to_owned();
+    for (older_core, text) in [(false, "beta"), (true, "stable")] {
+        let fix = |c: &mut Client, text: &str, source: &str| {
+            let text = format!("the toolchain is {text}");
+            let fix = json!({"cwd": cwd, "content": text, "source": source, "replace": id});
+            c.call("memory.save", fix)
+        };
+        let why = |refused: Result<Value, Value>| refused.unwrap_err()["message"].to_string();
+        // What the file holds of the note, and nothing of the deleted words.
+        let row = || -> Value {
+            let rows = rig.read(book);
+            assert!(!rows.contains("withdrawn"), "{rows}");
+            let mut rows = rows.lines().map(|l| serde_json::from_str(l).unwrap());
+            rows.find(|r: &Value| r["id"] == *id).unwrap()
+        };
+        let gone = fix(&mut c, "withdrawn", "user_confirmed").unwrap()["entry"]["id"].clone();
+        let stale = why(fix(&mut c, text, "user_confirmed"));
+        assert!(stale.contains("already been corrected"), "{stale}");
+        let delete = json!({"cwd": cwd, "id": gone, "delete": true});
+        c.call("memory.forget", delete).unwrap();
+        drop(c);
+        let left = row();
+        assert_eq!(left["status"], "obsolete");
+        assert_eq!(left["superseded_by"], Value::Null, "{left}");
+        if older_core {
+            let own = format!("\"id\":\"{id}\"");
+            let linked = format!("{own},\"superseded_by\":{gone}");
+            rig.put(book, &rig.read(book).replace(&own, &linked));
+            assert_eq!(row()["superseded_by"], gone);
+        }
+        c = rig.serve();
+        let active = c.call("memory.recall", json!({"cwd": cwd})).unwrap();
+        assert_eq!(active["entries"], json!([]), "nothing comes back by itself");
+        let before = rig.read(book);
+        let guess = why(fix(&mut c, text, "inferred"));
+        assert!(guess.contains("ask the user"), "{guess}");
+        assert_eq!(rig.read(book), before);
+        let next = fix(&mut c, text, "user_confirmed").unwrap()["entry"].clone();
+        assert_eq!(next["replaces"], *id);
+        let left = row();
+        assert_eq!(left["status"], "obsolete");
+        assert_eq!(left["superseded_by"], next["id"]);
+        id = next["id"].as_str().unwrap().into();
+    }
 }

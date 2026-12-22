@@ -6,13 +6,18 @@ use super::{
 };
 use crate::{
     process,
-    types::{Failure, Result},
+    types::{Failure, FailureKind, Result},
 };
 use serde::Serialize;
 use std::{
     collections::HashSet,
+    fs::TryLockError,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::oneshot,
+    time::{Instant, sleep},
 };
 
 /// Ignored directories every build or test run fills; nobody asks for them back.
@@ -26,6 +31,54 @@ const BUILD_DIRS: &[&str] = &[
     "target",
     "venv",
 ];
+
+/// How long to wait for a turn at the worktrees of a repository: longer than another
+/// has it whose Git hangs until its time is up.
+const PATIENCE: Duration = Duration::from_secs(130);
+/// What Git gets to finish an entry nobody waits for any more.
+const GRACE: Duration = Duration::from_secs(3);
+
+/// Adds or removes a worktree of the repository of `cwd`, one at a time over all
+/// cores: for each, Git reads the entries of all worktrees, and it fails on one that
+/// another Git is just writing or deleting. The lock is on the directory they share,
+/// which puts no file into the repository.
+async fn worktree(cwd: &Path, args: &[&str]) -> Result<()> {
+    let common = git(cwd, &["rev-parse", "--git-common-dir"], &[]).await?;
+    let turn = std::fs::File::open(cwd.join(common.trim_end()))?;
+    let until = Instant::now() + PATIENCE;
+    loop {
+        match turn.try_lock() {
+            Ok(()) => break,
+            Err(TryLockError::Error(e)) => return Err(e.into()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+        if Instant::now() > until {
+            return Err(Failure::new(
+                FailureKind::LimitReached,
+                "another run is still changing the worktrees of this repository; nothing was changed",
+            ));
+        }
+        sleep(Duration::from_millis(5)).await;
+    }
+    let cwd = cwd.to_owned();
+    let args = [&["worktree"], args].concat();
+    let args: Vec<String> = args.into_iter().map(Into::into).collect();
+    let (mut tell, told) = oneshot::channel();
+    // A Git killed at the wrong moment leaves half an entry, on which every later
+    // `git worktree` fails, also the one that is to remove it. So Git may finish, and
+    // has the turn until then, when the caller is cancelled.
+    tokio::spawn(async move {
+        let _turn = turn;
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        tokio::select! {
+            done = git(&cwd, &args, &[]) => drop(tell.send(done)),
+            () = async { tell.closed().await; sleep(GRACE).await } => {}
+        }
+    });
+    let done = told.await;
+    done.map_err(|e| Failure::new(FailureKind::Interrupted, e.to_string()))?
+        .map(drop)
+}
 
 /// Makes what a worker left in `dir` no repository for Git: their settings
 /// could run a program when the user runs `git` there. Each `.git` is renamed,
@@ -230,12 +283,28 @@ impl Checkout {
             }
         };
         let at_text = at.display().to_string();
-        git(
-            &repo,
-            &["worktree", "add", "--quiet", "--detach", &at_text, &base],
-            &[],
-        )
-        .await?;
+        let add = [
+            "add",
+            "--quiet",
+            "--detach",
+            "--no-checkout",
+            &at_text,
+            &base,
+        ];
+        worktree(&repo, &add).await?;
+        // The files can take long, as with Git LFS, and need no turn: copies get them
+        // side by side, by the command that `git worktree add` itself runs.
+        let files = ["reset", "--hard", "--quiet", "--no-recurse-submodules"];
+        // Never let reset discover a parent repository if the copy lost its .git link.
+        let env = [
+            ("GIT_DIR", Path::new(".git")),
+            ("GIT_WORK_TREE", Path::new(".")),
+        ];
+        if let Err(mut e) = git(at, &files, &env).await {
+            Self::discard(&repo, at).await;
+            e.message = e.message.replacen("git reset:", "git worktree:", 1);
+            return Err(e);
+        }
         let link = at.join(".git");
         std::fs::write(&link, std::fs::read(&link)?)?;
         let inner = std::fs::canonicalize(cwd)
@@ -427,12 +496,12 @@ impl Checkout {
     /// Clears away a copy that was never finished.
     pub async fn discard(from: &Path, at: &Path) {
         let path = at.display().to_string();
-        let args = ["worktree", "remove", "--force", "--force", &path];
-        let removed = git(from, &args, &[]).await.is_ok();
+        let args = ["remove", "--force", "--force", &path];
+        let removed = worktree(from, &args).await.is_ok();
         let _ = std::fs::remove_dir_all(at);
         if !removed {
             // It refuses half a copy, but not one that is gone.
-            let _ = git(from, &args, &[]).await;
+            let _ = worktree(from, &args).await;
         }
         let _ = std::fs::remove_file(at.with_extension("index"));
     }
@@ -478,8 +547,8 @@ impl Checkout {
 
     pub async fn remove(self) {
         let path = self.path.display().to_string();
-        let args = ["worktree", "remove", "--force", &path];
-        if git(&self.path, &args, &[]).await.is_err() {
+        let args = ["remove", "--force", &path];
+        if worktree(&self.path, &args).await.is_err() {
             // Git drops the leftover entry of a missing worktree by itself.
             let _ = std::fs::remove_dir_all(&self.path);
         }

@@ -100,8 +100,8 @@ impl Manager {
         let (size, review) = if req.action == Action::Review {
             match workspace::review_input(&cwd, req.base.as_deref()).await {
                 Ok((text, full)) => {
-                    let text = text.as_deref().unwrap_or_default();
-                    let key = cache::name("review", &[text, full.as_deref().unwrap_or_default()]);
+                    let text = Self::reviewable(&req, text).unwrap_or_default();
+                    let key = cache::name("review", &[&text, full.as_deref().unwrap_or_default()]);
                     (Some(text.len()), Some(key))
                 }
                 Err(e) if req.base.is_some() => return Err(e),

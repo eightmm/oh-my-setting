@@ -4,26 +4,24 @@ use serde_json::json;
 
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
+/// For workers and the probe alike: JSON both ways, and no user or project settings,
+/// which can carry hooks, MCP servers or an API key helper.
+const ISOLATED: &[&str] = &[
+    "--input-format",
+    "stream-json",
+    "--output-format",
+    "stream-json",
+    "--verbose",
+    "--strict-mcp-config",
+    "--setting-sources",
+    "",
+];
+
 pub fn command(job: &Job<'_>) -> Command {
-    // User and project settings stay out: they can carry hooks, MCP servers or
-    // an API key helper. Plan mode is avoided because it may swap the model.
-    let mut args: Vec<OsString> = [
-        "-p",
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--strict-mcp-config",
-        "--setting-sources",
-        "",
-        "--permission-prompts",
-        "none",
-        "--model",
-        &job.model.id,
-    ]
-    .map(Into::into)
-    .into();
+    // Plan mode is avoided because it may swap the model.
+    let mut args = vec![OsString::from("-p")];
+    args.extend(ISOLATED.iter().map(OsString::from));
+    args.extend(["--permission-prompts", "none", "--model", &job.model.id].map(OsString::from));
     match job.mode {
         // Without a write or shell tool there is nothing to escape with.
         Mode::ReadOnly => {
@@ -195,18 +193,7 @@ fn model(row: &Value, quota: Option<&quota::Quota>) -> ModelInfo {
 /// The catalog and the plan limits over the CLI's control stream. No prompt is
 /// sent, so no model is called.
 async fn control(p: &Probe<'_>) -> Result<[Value; 2]> {
-    let args = [
-        "--input-format",
-        "stream-json",
-        "--output-format",
-        "stream-json",
-        "--verbose",
-        "--strict-mcp-config",
-        "--setting-sources",
-        "",
-        "--no-session-persistence",
-        "-p",
-    ];
+    let args = [ISOLATED, &["--no-session-persistence", "-p"]].concat();
     let input = concat!(
         r#"{"type":"control_request","request_id":"0","request":{"subtype":"initialize"}}"#,
         "\n",

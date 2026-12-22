@@ -185,6 +185,15 @@ pub(crate) fn superseded(id: &str, models: &[ModelInfo]) -> bool {
     retired(id) || id.strip_suffix("[1m]").is_some_and(retired)
 }
 
+/// Whether `served` is another release of this alias than the one its label shows
+/// now. Without a label, or for a name of another form, nothing says so.
+pub(crate) fn moved_from(m: &ModelInfo, served: &str) -> bool {
+    alias_release(m).is_some_and(|(prefix, version)| {
+        let (family, release) = parse(served);
+        family == (prefix.as_str(), Some("")) && release.version != version
+    })
+}
+
 /// On this computer or one of the user's.
 fn local(m: &ModelInfo) -> bool {
     matches!(

@@ -1,5 +1,9 @@
 use super::*;
-use super::{clock::daily, dispatch::agent_due};
+use super::{
+    clock::daily,
+    dispatch::{agent_due, going},
+};
+use crate::types::RunRecord;
 use std::process::Command;
 
 /// New York's rules of 2026: EDT from 8 March 07:00 UTC to 1 November 06:00 UTC.
@@ -13,8 +17,11 @@ fn new_york(t: i64) -> Result<i64> {
 fn utc(text: &str) -> i64 {
     moment(text, &|_| Ok(0)).unwrap()
 }
-fn nobody(_: &str) -> Option<Going> {
-    None
+fn nobody(_: &str) -> Result<Option<Going>> {
+    Ok(None)
+}
+fn unread(_: &str) -> Result<Option<Going>> {
+    Err(Failure::new(FailureKind::Unknown, "not now"))
 }
 
 fn schedule(add: Add, now: i64) -> Schedule {
@@ -27,7 +34,11 @@ fn schedule(add: Add, now: i64) -> Schedule {
     s
 }
 
-fn look(all: &mut Vec<Schedule>, now: i64, run: &dyn Fn(&str) -> Option<Going>) -> Vec<Start> {
+fn look(
+    all: &mut Vec<Schedule>,
+    now: i64,
+    run: &dyn Fn(&str) -> Result<Option<Going>>,
+) -> Vec<Start> {
     let checks = HashMap::new();
     claim(
         all,
@@ -202,13 +213,42 @@ fn two_cores_then_a_restart_never_replay_a_claimed_due_time() {
     fs::remove_dir_all(root).unwrap();
 }
 
-fn recovering(_: &str) -> Option<Going> {
-    Some(Going {
+fn recovering(_: &str) -> Result<Option<Going>> {
+    Ok(Some(Going {
         status: RunStatus::Interrupted,
         live: false,
         why: None,
         orphan: true,
-    })
+    }))
+}
+
+#[test]
+fn a_run_is_gone_with_its_directory_and_not_for_a_record_that_cannot_be_read() {
+    let root = std::env::temp_dir().join(format!("oms-v2-known-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let store = Store::open(&root).unwrap();
+    let id = store.new_id().unwrap();
+    let why = || going(&store, &id).unwrap_err().message;
+    assert!(why().contains("No such file"), "{}", why());
+    let (mode, task) = (crate::types::Mode::ReadOnly, "x".to_string());
+    let mut run = RunRecord::new(id.clone(), Action::Ask, mode, task, "/p".into());
+    run.enter(RunStatus::Running);
+    store.save(&run).unwrap();
+    assert!(going(&store, &id).unwrap().unwrap().live);
+    fs::write(store.dir(&id).join("run.json"), "{").unwrap();
+    assert!(why().contains(&id), "{}", why());
+    // Nor when nobody may look whether it is there, which stops no root.
+    if !rustix::process::geteuid().is_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let runs = |mode| fs::set_permissions(root.join("runs"), fs::Permissions::from_mode(mode));
+        runs(0).unwrap();
+        let why = going(&store, &id);
+        runs(0o700).unwrap();
+        assert!(why.unwrap_err().message.contains("Permission denied"));
+    }
+    fs::remove_dir_all(store.dir(&id)).unwrap();
+    assert!(going(&store, &id).unwrap().is_none());
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -248,12 +288,12 @@ fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
     s.history[0].outcome = Outcome::Started;
     s.history[0].run = Some("r1".into());
     let going = |_: &str| {
-        Some(Going {
+        Ok(Some(Going {
             status: RunStatus::Running,
             live: true,
             why: None,
             orphan: false,
-        })
+        }))
     };
     // However long it goes, no second one starts, and the skips are one entry.
     for n in 2..60 {
@@ -271,13 +311,45 @@ fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
         "overlap during recovery"
     );
     assert_eq!((pending[0].fires, pending[0].history[1].count), (1, 59));
+    // Nor is a record that nobody can read just now, of which nothing is told.
+    let said = |s: &Schedule, at: usize| s.history[at].note.clone().unwrap_or_default();
+    let why = "its run's record could not be read (not now)";
+    let mut dark = all.clone();
+    dark[0].until = None;
+    assert!(look(&mut dark, now + 60 * 600, &unread).is_empty());
+    let s = &dark[0];
+    assert_eq!((s.history[0].outcome, s.fires), (Outcome::Started, 1));
+    assert_eq!((said(s, 0).as_str(), s.pending.len()), (why, 0));
+    assert_eq!(said(s, 1), format!("r1 may still go on: {why}"));
+    let mut back = dark.clone();
+    look(&mut back, now + 61 * 600, &going);
+    assert_eq!(back[0].history[0].note, None, "it can be read again");
+    assert_eq!(said(&back[0], 1), "r1 still went on");
+    // A deadline cannot prove a queued or retried run stopped. End the schedule,
+    // not the worker, and never start another while its status is unknown.
+    let last = now + 600 + UNREAD;
+    assert!(look(&mut dark, last, &unread).is_empty());
+    assert_eq!(dark[0].pending.len(), 0);
+    assert!(look(&mut dark, last + 600, &unread).is_empty());
+    assert!(look(&mut dark, last + 1200, &going).is_empty());
+    let s = &dark[0];
+    assert_eq!((s.state, s.next_due, s.fires), (State::Failed, None, 1));
+    assert_eq!(
+        (s.history[0].outcome, said(s, 0).as_str(), &s.pending),
+        (Outcome::Lost, why, &vec![now + 600])
+    );
+    // A pruned one had ended.
+    let mut pruned = all.clone();
+    assert_eq!(look(&mut pruned, now + 60 * 600, &nobody).len(), 1);
+    assert_eq!(pruned[0].history[0].outcome, Outcome::Lost);
+    assert_eq!(said(&pruned[0], 0), "its run's record is gone");
     let ended = |_: &str| {
-        Some(Going {
+        Ok(Some(Going {
             status: RunStatus::Succeeded,
             live: false,
             why: None,
             orphan: false,
-        })
+        }))
     };
     assert_eq!(look(&mut pending, now + 61 * 600, &ended).len(), 1);
     assert_eq!(look(&mut all, now + 60 * 600, &ended).len(), 1);
@@ -327,22 +399,22 @@ fn approval_events_and_expiry() {
         "a condition ends too"
     );
     let going = |_: &str| {
-        Some(Going {
+        Ok(Some(Going {
             status: RunStatus::Running,
             live: true,
             why: None,
             orphan: false,
-        })
+        }))
     };
     look(&mut all, now + 60, &going);
     assert_eq!(all[0].fires, 0);
     let ended = |_: &str| {
-        Some(Going {
+        Ok(Some(Going {
             status: RunStatus::Failed,
             live: false,
             why: None,
             orphan: false,
-        })
+        }))
     };
     let event = schedule(
         Add {
@@ -373,6 +445,14 @@ fn approval_events_and_expiry() {
     );
     look(&mut all, now + 90, &recovering);
     assert_eq!((all[0].fires, all[0].state), (0, State::Active));
+    // Neither is a record that cannot be read; one that was pruned never tells.
+    seen.run = &unread;
+    assert!(!agent_due(&mut events, &seen), "unreadable is not ended");
+    look(&mut all, now + 100, &unread);
+    assert_eq!((all[0].fires, all[0].state), (0, State::Active));
+    let mut pruned = all.clone();
+    look(&mut pruned, now + 110, &nobody);
+    assert_eq!((pruned[0].fires, pruned[0].state), (0, State::Failed));
     seen.run = &ended;
     assert!(agent_due(&mut events, &seen));
     assert_eq!(events[0].fires, 0, "only the tick can start the work");

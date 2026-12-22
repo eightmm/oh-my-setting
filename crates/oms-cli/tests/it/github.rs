@@ -1,7 +1,14 @@
 //! What GitHub says, through a stand-in for `gh`.
-use crate::rig::{Client, Rig, eventually};
+use crate::rig::{Client, ReadOnly, Rig, alive, eventually};
+use oms_core::store::Store;
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::symlink, path::Path, process::Output, time::Instant};
+use std::{
+    fs,
+    os::unix::fs::{PermissionsExt, symlink},
+    path::Path,
+    process::{Child, Output, Stdio},
+    time::Instant,
+};
 
 const START: &str = "2026-01-01T00:00:00Z";
 const OTHER: &str = "1111111111111111111111111111111111111111";
@@ -58,7 +65,7 @@ fn answer(rig: &Rig, mut object: Value, pulls: &[Value]) {
     }
     let linked = json!({"associatedPullRequests": {"nodes": open}});
     // Asked by number, a pull request is itself; that of a fork no commit names.
-    let asked = open.first().cloned().unwrap_or_default();
+    let asked = open.first().or(pulls.first()).cloned().unwrap_or_default();
     let repo = json!({"nameWithOwner": "someone/thing", "ref": linked, "object": object, "pullRequest": asked});
     let reply = json!({"data": {"viewer": {"login": "me"}, "repository": repo}});
     rig.put("gh.json.new", &reply.to_string());
@@ -786,6 +793,356 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
     );
 }
 
+/// A watch that has looked for longer than it allows a push to show up.
+fn watching(rig: &Rig, args: &[&str]) -> Child {
+    let mut watch = rig.command();
+    watch.args(["ci", "--every", "1", "--timeout", "1"]);
+    let mut watch = watch.args(args).stdout(Stdio::piped()).spawn().unwrap();
+    eventually("it looks on", || {
+        let ended = watch.try_wait().unwrap();
+        assert!(ended.is_none(), "{args:?} ended early: {ended:?}");
+        calls(rig) >= 8
+    });
+    watch
+}
+
+#[test]
+fn a_pull_request_that_goes_on_or_ends_vouches_for_no_check_that_has_not_passed() {
+    let and_one_runs = |a: &str| on(&[done("a", a), check("b", "IN_PROGRESS", "", START)]);
+    // What the checks of the commit are by then, the exit code, and the words after those
+    // on the pull request. The head it goes on to is green each time.
+    let half = ". checks of @: 1 passed, 1 pending\n";
+    let runs = &(and_one_runs("SUCCESS"), 1, half);
+    let broke = ". checks of @: 1 failed, 1 pending\nfailed: a (ci) https://";
+    let broke = &(and_one_runs("FAILURE"), 1, broke);
+    let none = &(on(&[]), 1, ". someone/thing has no checks for @\n");
+    let mut many = on(&[done("a", "SUCCESS")]);
+    many["statusCheckRollup"]["contexts"]["totalCount"] = json!(150);
+    let many = &(many, 1, ". checks of @: 1 passed, 149 not looked at\n");
+    // Checks that passed did so wherever the pull request is.
+    let green = &(on(&[done("a", "SUCCESS")]), 0, ". checks of @: 1 passed\n");
+    let skipped = &(on(&[done("a", "SKIPPED")]), 0, ". checks of @: 1 skipped\n");
+    // With --reviews it is the pull request that is watched, and what came of it is told.
+    let (left, over) = (&(runs.0.clone(), 0, "\n"), &(runs.0.clone(), 0, half));
+
+    let (plain, number, reviews) = (&[][..], &["--pr", "5"][..], &["--reviews"][..]);
+    let [moved, merged, closed] = [("OPEN", OTHER), ("MERGED", "@HERE@"), ("CLOSED", "@HERE@")];
+    let cases = [
+        (plain, moved, runs),
+        (number, moved, runs),
+        (plain, merged, runs),
+        (number, closed, runs),
+        (plain, moved, broke),
+        (plain, merged, broke),
+        (plain, moved, none),
+        (plain, merged, none),
+        (plain, moved, many),
+        (plain, closed, many),
+        (number, moved, green),
+        (plain, merged, green),
+        (plain, moved, skipped),
+        (plain, closed, skipped),
+        (reviews, moved, left),
+        (reviews, merged, over),
+    ];
+    std::thread::scope(|s| {
+        for (args, (state, head), (checks, code, words)) in cases {
+            s.spawn(move || {
+                let rig = rig();
+                let here = rig.git(&["rev-parse", "HEAD"]);
+                let pr =
+                    json!({"data": {"repository": {"pullRequest": {"headRefOid": here.trim()}}}});
+                rig.put("gh-pr.json", &pr.to_string());
+                rig.put("gh.log", "");
+                let pending = on(&[check("a", "IN_PROGRESS", "", START)]);
+                answer(&rig, pending, &[pull(5, "OPEN", "@HERE@")]);
+                let watch = watching(&rig, args);
+                answer(&rig, checks.clone(), &[pull(5, state, head)]);
+                let out = watch.wait_with_output().unwrap();
+                let gone = match state {
+                    "OPEN" => "at 11111111 now, not at @; @ is not followed any more".into(),
+                    _ => state.to_lowercase(),
+                };
+                let text = format!("PR #5 is {gone}{words}").replace('@', &here[..8]);
+                assert!(
+                    said(&out).starts_with(&text) && out.status.code() == Some(*code),
+                    "{args:?} {state}, not {code} and {text}{out:?}"
+                );
+            });
+        }
+    });
+}
+
+#[test]
+fn a_merge_spares_the_checks_no_second_look_and_one_from_before_ends_no_watch() {
+    let runs = |name: &str| check(name, "IN_PROGRESS", "", START);
+    let green = || done("a", "SUCCESS");
+    let merged = || pull(5, "MERGED", "@HERE@");
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let rig = rig();
+            // Another workflow shows up right after the first look that finds it merged.
+            answer(&rig, on(&[green(), runs("b")]), &[merged()]);
+            fs::rename(rig.home.join("gh.json"), rig.home.join("then.json")).unwrap();
+            let fake = fs::canonicalize(rig.home.join("bin/gh")).unwrap();
+            let script = format!(
+                "#!/bin/sh\nreply=$(sh '{}' \"$@\") || exit\nprintf '%s\\n' \"$reply\"\n\
+                 case $reply in *MERGED*) cp \"$HOME/then.json\" \"$HOME/gh.json\" ;; esac\n",
+                fake.display()
+            );
+            rig.program("bin/gh", &script);
+            answer(&rig, on(&[runs("a")]), &[pull(5, "OPEN", "@HERE@")]);
+            let watch = watching(&rig, &[]);
+            answer(&rig, on(&[green()]), &[merged()]);
+            let out = watch.wait_with_output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            assert!(said(&out).ends_with(": 1 passed, 1 pending\n"), "{out:?}");
+        });
+        s.spawn(|| {
+            let rig = rig();
+            answer(&rig, on(&[runs("a")]), &[merged()]);
+            let watch = watching(&rig, &[]);
+            answer(&rig, on(&[green()]), &[merged()]);
+            let out = watch.wait_with_output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(said(&out).starts_with("checks of "), "{out:?}");
+        });
+    });
+}
+
+/// A check that the named app ran.
+fn by(app: &str, name: &str, conclusion: &str) -> Value {
+    let mut row = done(name, conclusion);
+    row["checkSuite"]["app"] = json!({"slug": app});
+    row
+}
+/// Its base requires `must` of the app `ours`, and `any` of whichever.
+fn guarded(mut pull: Value) -> Value {
+    let checks =
+        json!([{"context": "must", "app": {"slug": "ours"}}, {"context": "any", "app": null}]);
+    pull["baseRef"]["branchProtectionRule"] =
+        json!({"requiresStatusChecks": true, "requiredStatusChecks": checks});
+    pull
+}
+/// All that such a base asks for but `must`, which is as given, if at all.
+fn ran(must: &[Value]) -> Value {
+    let others = [done("a", "SUCCESS"), by("theirs", "any", "SUCCESS")];
+    on(&[&others, must].concat())
+}
+
+#[test]
+fn what_the_base_required_is_due_for_the_commit_after_its_pull_request_went_on_or_ended() {
+    let green = || on(&[done("a", "SUCCESS")]);
+    // What the commit itself has by then, the exit code, and the words on that.
+    let all = &(ran(&[by("ours", "must", "SUCCESS")]), 0, "3 passed\n");
+    let none = &(green(), 1, "1 passed, 1 pending\n");
+    let name = by("ours", "must-not", "SUCCESS");
+    let name = &(ran(&[name]), 1, "3 passed, 1 pending\n");
+    let app = by("theirs", "must", "SUCCESS");
+    let app = &(ran(&[app]), 1, "3 passed, 1 pending\n");
+    let skipped = by("ours", "must", "SKIPPED");
+    let skipped = &(ran(&[skipped]), 1, "2 passed, 1 pending, 1 skipped\n");
+    let broke = "2 passed, 1 failed\nfailed: must (ci) https://";
+    let broke = &(ran(&[by("ours", "must", "FAILURE")]), 1, broke);
+    // With --reviews it is told what the checks are, as before.
+    let told = &(green(), 0, "1 passed\n");
+
+    let (plain, number, reviews) = (&[][..], &["--pr", "5"][..], &["--reviews"][..]);
+    let [moved, merged, closed] = [("OPEN", OTHER), ("MERGED", "@HERE@"), ("CLOSED", "@HERE@")];
+    let cases = [
+        (plain, moved, all),
+        (plain, merged, all),
+        (plain, closed, all),
+        (number, moved, all),
+        (number, merged, all),
+        (plain, moved, none),
+        (plain, merged, none),
+        (number, closed, none),
+        (plain, moved, name),
+        (number, merged, name),
+        (plain, closed, name),
+        (number, moved, app),
+        (plain, merged, app),
+        (plain, closed, app),
+        (plain, merged, skipped),
+        (plain, merged, broke),
+        (reviews, merged, told),
+    ];
+    std::thread::scope(|s| {
+        for (args, (state, head), (checks, code, words)) in cases {
+            s.spawn(move || {
+                let rig = rig();
+                let here = rig.git(&["rev-parse", "HEAD"]);
+                let pr =
+                    json!({"data": {"repository": {"pullRequest": {"headRefOid": here.trim()}}}});
+                rig.put("gh-pr.json", &pr.to_string());
+                rig.put("gh.log", "");
+                answer(&rig, green(), &[guarded(pull(5, "OPEN", "@HERE@"))]);
+                let watch = watching(&rig, args);
+                // The pull request vouches for nothing: its own checks are old, or of the
+                // commit it went on to. Its base may be gone or not.
+                let mut after = pull(5, state, head);
+                if *code != 0 {
+                    after["commits"]["nodes"][0]["commit"] = all.0.clone();
+                    after = guarded(after);
+                }
+                answer(&rig, checks.clone(), &[after]);
+                let out = watch.wait_with_output().unwrap();
+                let gone = match state {
+                    "OPEN" => "at 11111111 now, not at @; @ is not followed any more".into(),
+                    _ => state.to_lowercase(),
+                };
+                let text = format!("PR #5 is {gone}. checks of @: {words}");
+                let text = text.replace('@', &here[..8]);
+                assert!(
+                    said(&out).starts_with(&text) && out.status.code() == Some(*code),
+                    "{args:?} {state}, not {code} and {text}{out:?}"
+                );
+                // What it knows is not in the answer it leaves for the others, who ask for
+                // the commit and not by number.
+                if !args.is_empty() {
+                    return;
+                }
+                let before = calls(&rig);
+                let kept = ask(&mut rig.serve(), &rig, false)["reading"]["value"].take();
+                assert_eq!(kept["checks"]["pending"], 0, "{kept}");
+                assert_eq!(calls(&rig), before, "that was the answer it left");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_base_that_is_gone_still_counts_and_that_of_an_open_pull_request_counts_instead() {
+    let green = || on(&[done("a", "SUCCESS")]);
+    let all = || ran(&[by("ours", "must", "SUCCESS")]);
+    let open = |number: u64| pull(number, "OPEN", "@HERE@");
+    // A watch that saw the pull request open, with its base, while a required check was due.
+    let begun = |edit: &dyn Fn(Value) -> Value, object: Value| {
+        let rig = rig();
+        answer(&rig, object, &[edit(guarded(open(5)))]);
+        let watch = watching(&rig, &[]);
+        (rig, watch)
+    };
+    let same = |pull: Value| pull;
+    let ends = |rig: &Rig, watch: Child, code: i32, text: &str| {
+        let out = watch.wait_with_output().unwrap();
+        let text = text.replace('@', &rig.git(&["rev-parse", "HEAD"])[..8]);
+        let good = said(&out) == text && out.status.code() == Some(code);
+        assert!(good, "not {code} and {text}{out:?}");
+    };
+    let goes_on = |rig: &Rig, watch: &mut Child| {
+        let seen = calls(rig);
+        eventually("it looks on", || {
+            calls(rig) >= seen + 4 || watch.try_wait().unwrap().is_some()
+        });
+        assert!(watch.try_wait().unwrap().is_none(), "it ended early");
+    };
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // Open still, and only its base is gone.
+            let (rig, mut watch) = begun(&same, green());
+            answer(&rig, green(), &[open(5)]);
+            goes_on(&rig, &mut watch);
+            answer(&rig, all(), &[open(5)]);
+            ends(&rig, watch, 0, "checks of @: 3 passed\n");
+        });
+        s.spawn(|| {
+            // The base asks for something else by now, or for nothing.
+            let (rig, watch) = begun(&same, green());
+            let mut free = open(5);
+            free["baseRef"]["branchProtectionRule"] = Value::Null;
+            answer(&rig, green(), &[free]);
+            ends(&rig, watch, 0, "checks of @: 1 passed\n");
+        });
+        s.spawn(|| {
+            // Another one of this commit has its own base, and nothing of the one before.
+            let (rig, watch) = begun(&same, green());
+            answer(&rig, green(), &[pull(5, "CLOSED", "@HERE@"), open(6)]);
+            ends(&rig, watch, 0, "checks of @: 1 passed\n");
+        });
+        s.spawn(|| {
+            // One that was merged long ago is none of those.
+            let (rig, watch) = begun(&same, green());
+            let both = [3, 5].map(|n| pull(n, "MERGED", "@HERE@"));
+            answer(&rig, green(), &both);
+            let text = "PR #3 is merged. checks of @: 1 passed, 1 pending\n";
+            ends(&rig, watch, 1, text);
+        });
+        for (checks, code, words) in [(all(), 0, "3 passed"), (green(), 1, "1 passed, 1 pending")] {
+            s.spawn(move || {
+                // Work in a fork: the checks are where the pull request is.
+                let there = |mut pull: Value| {
+                    pull["repository"]["nameWithOwner"] = json!("upstream/thing");
+                    pull
+                };
+                let (rig, watch) = begun(&there, on(&[]));
+                let mut after = there(pull(5, "MERGED", "@HERE@"));
+                after["commits"]["nodes"][0]["commit"] = checks;
+                answer(&rig, on(&[]), &[after]);
+                let text = format!("PR #5 is merged. checks of @: {words}\n");
+                ends(&rig, watch, code, &text);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_watch_takes_no_green_of_another_session_for_what_it_knows_to_be_required() {
+    let rig = rig();
+    let short = rig.git(&["rev-parse", "HEAD"])[..8].to_string();
+    let green = || on(&[done("a", "SUCCESS")]);
+    // Marks what the watch itself was told of the base, and not the other session.
+    let fake = fs::canonicalize(rig.home.join("bin/gh")).unwrap();
+    let script = format!(
+        "#!/bin/sh\nreply=$(sh '{}' \"$@\") || exit\nprintf '%s\\n' \"$reply\"\n\
+         case $WATCH$reply in yes*must*) : >\"$HOME/knows-main\" ;; yes*dev*) : >\"$HOME/knows-dev\" ;; esac\n",
+        fake.display()
+    );
+    rig.program("bin/gh", &script);
+    // Its base asks for nothing at first. GitHub gives it the next one when that is merged.
+    let mut stacked = pull(5, "OPEN", "@HERE@");
+    stacked["baseRefName"] = json!("dev");
+    answer(
+        &rig,
+        on(&[check("a", "IN_PROGRESS", "", START)]),
+        &[stacked],
+    );
+    // The other one looks all the time, so its answer is always the newest.
+    let mut other = rig.serve();
+    let mut watch = rig.command();
+    watch.args(["ci", "--every", "2", "--timeout", "1"]);
+    watch.env("WATCH", "yes").stdout(Stdio::piped());
+    let mut watch = watch.spawn().unwrap();
+    let mut knows = |base: &str| {
+        eventually("it asks what the base requires", || {
+            ask(&mut other, &rig, true);
+            rig.home.join(format!("knows-{base}")).exists()
+        });
+    };
+    knows("dev");
+    answer(&rig, green(), &[guarded(pull(5, "OPEN", "@HERE@"))]);
+    knows("main");
+    answer(&rig, green(), &[pull(5, "MERGED", "@HERE@")]);
+    eventually("it ends", || {
+        ask(&mut other, &rig, true);
+        watch.try_wait().unwrap().is_some()
+    });
+    let out = watch.wait_with_output().unwrap();
+    let text = format!("PR #5 is merged. checks of {short}: 1 passed, 1 pending\n");
+    assert_eq!((said(&out), out.status.code()), (text, Some(1)));
+
+    // Nobody else knows of that: not the other session, nor a look or a watch after it.
+    let seen = ask(&mut other, &rig, true)["reading"]["value"].take();
+    assert_eq!(seen["checks"]["state"], "passed", "{seen}");
+    let now = format!("PR #5 is merged. checks of {short}: 1 passed\n");
+    let later = format!("checks of {short}: 1 passed\n");
+    for (args, text) in [(&["--now"][..], now), (&["--every", "1"], later)] {
+        let out = rig.cli(&[&["ci"][..], args].concat());
+        assert_eq!((said(&out), out.status.code()), (text, Some(0)), "{args:?}");
+    }
+}
+
 #[test]
 fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
     let rig = rig();
@@ -809,18 +1166,24 @@ fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
         let run = c.call("agent.get", json!({"id": id})).unwrap();
         run["run"]["status"] == "running"
     };
-    assert!(running(&mut c, &second));
-    c.call("agent.cancel", json!({"id": second})).unwrap();
-    assert_eq!(c.wait(&second)["status"], "cancelled");
     // A pull request is owner/name#N: another repository's #5 is another one.
     let head = rig.git(&["rev-parse", "HEAD"]);
     let pr = json!({"data": {"repository": {"pullRequest": {"headRefOid": head.trim()}}}});
     rig.put("gh-pr.json", &pr.to_string());
-    let pending = on(&[check("a", "IN_PROGRESS", "", START)]);
-    answer(&rig, pending, &[pull(5, "OPEN", "@HERE@")]);
     let here = start(&mut c, &format!("{command} --pr 5"));
     let other = format!("{command} --pr https://github.com/other/thing/pull/5");
     let there = start(&mut c, &other);
+    // Before a watch looks at the checks, it takes the work.
+    let asked = ["owner=someone", "oid=", "pr=5"];
+    let looks = |call: &str| asked.iter().all(|word| call.contains(word));
+    let looked = || rig.read("gh-calls").lines().any(looks);
+    eventually("it has the work", looked);
+    assert!(running(&mut c, &second) && running(&mut c, &here));
+    // The commit's watch learns only now that this is its pull request, and that a later
+    // watch follows it.
+    let pending = on(&[check("a", "IN_PROGRESS", "", START)]);
+    answer(&rig, pending, &[pull(5, "OPEN", "@HERE@")]);
+    assert_eq!(c.wait(&second)["status"], "cancelled");
     assert!(running(&mut c, &here) && running(&mut c, &there));
     // The commit's watch knows its pull request, and so ends that one's; and back.
     let again = start(&mut c, &command);
@@ -831,6 +1194,430 @@ fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
     for id in [there, last] {
         c.call("agent.cancel", json!({"id": id})).unwrap();
     }
+
+    // What a job does after its watch is no watch, however that ended: no later one ends it.
+    // Here that is a program which succeeds once it may end, and fails after some minutes.
+    let go_on = "for _ in $(seq 3000); do [ ! -e ~/go ] || exit 0; sleep 0.1; done; exit 1";
+    rig.program("bin/go-on", &format!("#!/bin/sh\n{go_on}\n"));
+    let mut rest = Vec::new();
+    let mut over = |c: &mut Client, watch: &str, code: &str| {
+        let ended = format!("ended-{}", rest.len());
+        rest.push(start(c, &format!("{watch}; echo $? >~/{ended}; go-on")));
+        eventually("its watch is over", || !rig.read(&ended).is_empty());
+        assert_eq!(rig.read(&ended).trim(), code, "{watch}");
+    };
+    let five = [pull(5, "OPEN", "@HERE@")];
+    answer(&rig, on(&[done("a", "SUCCESS")]), &five);
+    over(&mut c, &command, "0");
+    over(&mut c, &format!("{command} --pr 5"), "0");
+    rig.put("gh.fail", "4 please run: gh auth login");
+    over(&mut c, &command, "1");
+    fs::remove_file(rig.home.join("gh.fail")).unwrap();
+    let pending = on(&[check("a", "IN_PROGRESS", "", START)]);
+    answer(&rig, pending.clone(), &[]);
+    // Nor does one at work leave its pull request to a later watch of that which is over.
+    let work = start(&mut c, &command);
+    over(&mut c, &format!("{command} --pr 5 --timeout 0"), "1");
+    answer(&rig, pending, &five);
+    let seen = calls(&rig);
+    let looks_on = || calls(&rig) > seen + 2 || !running(&mut c, &work);
+    eventually("it learns of its pull request", looks_on);
+    assert!(running(&mut c, &work));
+    let last = start(&mut c, &format!("{command} --pr 5"));
+    assert_eq!(c.wait(&work)["status"], "cancelled");
+    rig.put("go", "");
+    let rest: Vec<_> = rest.iter().map(|id| c.wait(id)["status"].take()).collect();
+    assert_eq!(rest, ["succeeded"; 4]);
+    c.call("agent.cancel", json!({"id": last})).unwrap();
+}
+
+#[test]
+fn a_second_watch_of_the_same_in_one_job_is_refused_and_the_first_keeps_its_work() {
+    let rig = rig();
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let pr = json!({"data": {"repository": {"pullRequest": {"headRefOid": head.trim()}}}});
+    rig.put("gh-pr.json", &pr.to_string());
+    let its_own = |pr: Option<u64>| {
+        let open: Vec<_> = pr.iter().map(|n| pull(*n, "OPEN", "@HERE@")).collect();
+        answer(&rig, on(&[check("a", "IN_PROGRESS", "", START)]), &open);
+    };
+    its_own(None);
+    let mut c = rig.serve();
+    let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
+    let mut start = |command: &str| {
+        let params = json!({
+            "command": command, "cwd": rig.repo.display().to_string(),
+            "env": {"PATH": &path, "HOME": rig.home.display().to_string()}
+        });
+        let run = c.call("job.start", params).unwrap()["run"].take();
+        run["id"].as_str().unwrap().to_string()
+    };
+    let job = start("exec sleep 300");
+    // Its watches are started here, as its shell would with `&`, so that each has its work
+    // before the next one begins. All end by themselves, one that is to be refused at once.
+    let watch = |pr: Option<u64>, minutes: &str| {
+        let mut watch = rig.command();
+        watch.args(["ci", "--every", "1", "--timeout", minutes]);
+        watch.args(pr.iter().flat_map(|n| ["--pr".into(), n.to_string()]));
+        watch.env("OMS_RUN", &job).stdout(Stdio::null());
+        watch.stderr(Stdio::piped()).spawn().unwrap()
+    };
+    let claim = |pr: Option<u64>| {
+        let (place, pull) = (rig.repo.to_str(), pr.map(|n| format!("someone/thing#{n}")));
+        let work = [Some("ci"), place, pull.as_deref()];
+        let work: Vec<_> = work.into_iter().flatten().collect();
+        let cache = rig.home.join(".local/state/oms/cache");
+        cache.join(oms_core::cache::name("work", &work))
+    };
+    let has = |pr| fs::read_to_string(claim(pr)).is_ok_and(|who| who == job);
+    let told = rig.home.join(format!(".local/state/oms/runs/{job}/cancel"));
+    let refused = |watch: Child| {
+        let out = watch.wait_with_output().unwrap();
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(why.contains(&format!("run {job} already watches")), "{why}");
+        assert_eq!((out.status.code(), told.exists()), (Some(1), false));
+    };
+    let at_work = |watch: &mut Child| watch.try_wait().unwrap().is_none();
+
+    let mut commit = watch(None, "5");
+    eventually("it has the commit", || has(None));
+    refused(watch(None, "0"));
+    let mut five = watch(Some(5), "5");
+    let five_id = oms_core::process::identify(five.id() as i32).unwrap();
+    eventually("it has the pull request", || has(Some(5)));
+    refused(watch(Some(5), "0"));
+    assert!(has(None) && has(Some(5)) && at_work(&mut commit) && at_work(&mut five));
+    // The commit's watch learns only now that this is its pull request.
+    its_own(Some(5));
+    refused(commit);
+    assert!(!has(None) && has(Some(5)) && at_work(&mut five));
+    // Here it learns that before the other one begins.
+    its_own(Some(6));
+    commit = watch(None, "5");
+    let commit_id = oms_core::process::identify(commit.id() as i32).unwrap();
+    eventually("it has its pull request", || has(Some(6)));
+    refused(watch(Some(6), "0"));
+    assert!(has(None) && has(Some(6)) && at_work(&mut commit));
+    // It keeps no more than the one that is its own now.
+    its_own(Some(7));
+    let moved = || has(Some(7)) && !has(Some(6));
+    eventually("it has the next one instead", moved);
+    assert!(has(None) && at_work(&mut commit));
+
+    // At a signal it gives up all of it. One that is killed cannot, but refuses nobody.
+    assert!(oms_core::process::is_alive(&commit_id));
+    let pid = rustix::process::Pid::from_child(&commit);
+    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    assert_eq!(commit.wait().unwrap().code(), Some(130));
+    assert!(!has(None) && !has(Some(7)));
+    assert!(oms_core::process::is_alive(&five_id));
+    five.kill().unwrap();
+    five.wait().unwrap();
+    let since = || fs::metadata(claim(Some(5))).unwrap().modified().unwrap();
+    let (killed, mut next) = (since(), watch(Some(5), "5"));
+    eventually("the next one has it", || since() > killed);
+    assert!(has(Some(5)) && !told.exists());
+    // Through all of this a later watch of another job finds the one at work, and ends it.
+    let command = format!("{} ci --every 1 --pr 5", env!("CARGO_BIN_EXE_oms"));
+    let last = start(&command);
+    next.wait().unwrap();
+    assert!(told.exists() && !has(Some(5)));
+    for id in [&job, &last] {
+        c.call("agent.cancel", json!({"id": id})).unwrap();
+    }
+}
+
+#[test]
+fn a_watch_whose_job_cannot_be_verified_ends_at_once_and_one_outside_of_a_job_goes_on_alone() {
+    let rig = rig();
+    // Checks that passed end a watch, but not one that waits for reviews.
+    let five = [pull(5, "OPEN", "@HERE@")];
+    answer(&rig, on(&[done("a", "SUCCESS")]), &five);
+    let none = json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": {}}}});
+    rig.put("gh-reviews.json", &none.to_string());
+    let store = Store::open(&rig.home.join(".local/state/oms")).unwrap();
+    let record = |id: &str| store.dir(id).join("run.json");
+    let mut c = rig.serve();
+    let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
+    let watch = format!("{} ci --every 1", env!("CARGO_BIN_EXE_oms"));
+    let start = |c: &mut Client, command: &str| {
+        let params = json!({
+            "command": command, "cwd": rig.repo.display().to_string(),
+            "env": {"PATH": &path, "HOME": rig.home.display().to_string()}
+        });
+        let run = c.call("job.start", params).unwrap()["run"].take();
+        run["id"].as_str().unwrap().to_string()
+    };
+    let worker = c.finish("look", json!({}))["id"].take();
+    let worker = worker.as_str().unwrap();
+    // It is over, so nothing but this test writes its record.
+    let job = start(&mut c, "true");
+    c.wait(&job);
+    let whole = fs::read(record(&job)).unwrap();
+
+    let ask = |mark: Option<(&str, &str)>, how: &str| {
+        let out = rig.command().args(["ci", how]).envs(mark).output().unwrap();
+        let why = String::from_utf8_lossy(&out.stderr).into_owned();
+        (out.status.code(), said(&out), why)
+    };
+    let now = ask(None, "--now");
+    assert_eq!(now.0, Some(0), "{now:?}");
+    let at_work = |id: &str| {
+        let place = rig.repo.to_str().unwrap();
+        let has = |work: &[&str]| store.recall("work", work).as_deref() == Some(id);
+        has(&["ci", place]) && has(&["ci", place, "someone/thing#5"]) && !store.cancel_requested(id)
+    };
+    // A core from before the new name sets only the old one.
+    for name in ["OMS_RUN", "OMS_V2_RUN"] {
+        let before = start(&mut c, &format!("{watch} --reviews"));
+        eventually("it has the work", || at_work(&before));
+        let cut = whole[..whole.len() / 2].to_vec();
+        let of = |id: &str| Some(fs::read(record(id)).unwrap());
+        for (found, why) in [
+            (Some(cut), "EOF while parsing"),
+            (None, "No such file"),
+            (of(&before), "of another run"),
+            (of(worker), "of another run"),
+        ] {
+            match found {
+                Some(found) => fs::write(record(&job), found).unwrap(),
+                None => fs::remove_file(record(&job)).unwrap(),
+            }
+            let mark = Some((name, &*job));
+            let (code, text, said) = ask(mark, "--every=1");
+            assert_eq!((code, &*text), (Some(1), ""), "{name} {why}: {said}");
+            assert!(said.contains(&format!("run {job}")), "{said}");
+            assert!(said.contains(why), "not {why}: {said}");
+            assert_eq!(ask(mark, "--now"), now, "{name} {why}");
+            assert!(at_work(&before), "{name} {why}");
+        }
+        fs::write(record(&job), &whole).unwrap();
+
+        // In a shell, in a worker, and in what `oms on` started from another computer.
+        std::thread::scope(|s| {
+            for mark in [None, Some(""), Some(worker), Some("m1")] {
+                s.spawn(move || {
+                    let (code, text, why) = ask(mark.map(|id| (name, id)), "--every=1");
+                    let good = code == Some(0) && text.ends_with(": 1 passed\n");
+                    assert!(good, "{name} {mark:?}: {text}{why}");
+                });
+            }
+        });
+        assert!(
+            at_work(&before),
+            "{name}: a watch outside of a job ends no other"
+        );
+        // With its record whole, that of the job does.
+        let (code, _, why) = ask(Some((name, &*job)), "--every=1");
+        assert_eq!(code, Some(0), "{name}: {why}");
+        assert_eq!(c.wait(&before)["status"], "cancelled", "{name}");
+    }
+    // Where nobody may look for a run, none is known to be missing. That stops no root.
+    if !rustix::process::geteuid().is_root() {
+        let runs = rig.home.join(".local/state/oms/runs");
+        let allow = |mode| fs::set_permissions(&runs, fs::Permissions::from_mode(mode)).unwrap();
+        allow(0o600);
+        let (code, text, why) = ask(Some(("OMS_RUN", &*job)), "--every=1");
+        allow(0o700);
+        assert_eq!((code, &*text), (Some(1), ""), "{why}");
+        assert!(why.contains("Permission denied"), "{why}");
+    }
+
+    // In the job's own shell: it says why, and what waits for the checks does not run.
+    let go = "n=100; until [ -e ~/go ]; do n=$((n-1)); [ $n -gt 0 ] || exit 2; sleep 0.1; done";
+    let last = start(&mut c, &format!("{go}; {watch} && echo >~/went-on"));
+    let on_record = || store.load(&last).is_ok_and(|run| run.child.is_some());
+    eventually("its process is on record", on_record);
+    fs::write(record(&last), "{").unwrap();
+    rig.put("go", "");
+    let run = c.wait(&last);
+    let text = run["summary"].as_str().unwrap();
+    assert!(
+        run["status"] == "failed" && text.contains(&format!("run {last}")),
+        "{run}"
+    );
+    assert!(!rig.home.join("went-on").exists());
+}
+
+#[test]
+fn what_waits_for_the_checks_never_runs_after_a_watch_that_was_replaced() {
+    let rig = rig();
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let pr = json!({"data": {"repository": {"pullRequest": {"headRefOid": head.trim()}}}});
+    rig.put("gh-pr.json", &pr.to_string());
+    let mut c = rig.serve();
+    let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
+    // Where a deployment would follow, a line goes to a file of the rig; so does the exit code.
+    let chain = |name: &str, more: &str| {
+        let watch = format!("{} ci --every 1 {more}", env!("CARGO_BIN_EXE_oms"));
+        format!(r#"{watch} && echo {name} >>"$HOME/went-on"; echo {name} $? >>"$HOME/ended"; "#)
+    };
+    let start = |c: &mut Client, command: &str| {
+        let params = json!({
+            "command": command, "cwd": rig.repo.display().to_string(),
+            "env": {"PATH": &path, "HOME": rig.home.display().to_string()}
+        });
+        let run = c.call("job.start", params).unwrap()["run"].take();
+        run["id"].as_str().unwrap().to_string()
+    };
+    let mut said = Vec::new();
+    let mut replaced = |c: &mut Client, id: &str| {
+        let mut run = c.wait(id);
+        assert_eq!(run["status"], "cancelled", "{run}");
+        said.push(run["summary"].take());
+    };
+
+    // The later watch comes while the answer is on its way. That is green, so the first one
+    // has its verdict before it looks for the mark again.
+    let held = format!("gh.hold-{}", head.trim());
+    rig.put(&held, "");
+    answer(&rig, on(&[done("a", "SUCCESS")]), &[]);
+    let first = start(&mut c, &chain("first", ""));
+    eventually("it asks", || calls(&rig) == 1);
+    let second = start(&mut c, &chain("second", ""));
+    let mark = rig
+        .home
+        .join(format!(".local/state/oms/runs/{first}/cancel"));
+    eventually("it is replaced", || mark.exists());
+    fs::remove_file(rig.home.join(&held)).unwrap();
+    replaced(&mut c, &first);
+    assert_eq!(c.wait(&second)["status"], "succeeded");
+
+    // While it waits. Another watch in the same command begins with the mark there.
+    let pending = || on(&[check("a", "IN_PROGRESS", "", START)]);
+    answer(&rig, pending(), &[]);
+    let seen = calls(&rig);
+    let third = start(&mut c, &(chain("third", "") + &chain("again", "")));
+    eventually("it looks", || calls(&rig) > seen);
+    let fourth = start(&mut c, &chain("fourth", ""));
+    replaced(&mut c, &third);
+
+    // When it learns that its pull request has a later watch.
+    let fifth = start(&mut c, &chain("fifth", "--pr 5"));
+    let looks = |call: &str| call.contains("oid=") && call.contains("pr=5");
+    let looked = || rig.read("gh-calls").lines().any(looks);
+    eventually("it has the work", looked);
+    answer(&rig, pending(), &[pull(5, "OPEN", "@HERE@")]);
+    replaced(&mut c, &fourth);
+
+    let ended = rig.read("ended");
+    let mut ended: Vec<_> = ended.lines().collect();
+    ended.sort_unstable();
+    let codes = [
+        "again 130",
+        "first 130",
+        "fourth 130",
+        "second 0",
+        "third 130",
+    ];
+    assert_eq!(ended, codes);
+    assert_eq!(rig.read("went-on"), "second\n");
+    assert_eq!(said, [""; 3], "it ends without a word");
+    c.call("agent.cancel", json!({"id": fifth})).unwrap();
+}
+
+#[test]
+fn a_watch_that_cannot_end_the_one_before_leaves_the_work_to_it_unless_that_is_over() {
+    // Nothing is read-only to root.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let rig = rig();
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let pr = json!({"data": {"repository": {"pullRequest": {"headRefOid": head.trim()}}}});
+    rig.put("gh-pr.json", &pr.to_string());
+    let says = |check: Value| answer(&rig, on(&[check]), &[pull(5, "OPEN", "@HERE@")]);
+    says(check("a", "IN_PROGRESS", "", START));
+    let (mut c, mut peer) = (rig.serve(), rig.serve());
+    let path = format!("{}:/usr/bin:/bin", rig.home.join("bin").display());
+    let start = |c: &mut Client, more: &str| {
+        let params = json!({
+            "command": format!("{} ci --every 1 {more}", env!("CARGO_BIN_EXE_oms")),
+            "cwd": rig.repo.display().to_string(),
+            "env": {"PATH": &path, "HOME": rig.home.display().to_string()}
+        });
+        let run = c.call("job.start", params).unwrap()["run"].take();
+        run["id"].as_str().unwrap().to_string()
+    };
+    let status = |c: &mut Client, id: &str| {
+        let mut run = c.call("agent.get", json!({"id": id})).unwrap();
+        run["run"]["status"].take()
+    };
+    let runs = rig.home.join(".local/state/oms/runs");
+    let record = |id: &str| -> Value {
+        serde_json::from_slice(&fs::read(runs.join(id).join("run.json")).unwrap()).unwrap()
+    };
+    let pid = |id: &str| {
+        let on_record = || record(id)["child"]["pid"].is_i64();
+        eventually("its process is on record", on_record);
+        record(id)["child"]["pid"].to_string()
+    };
+
+    let first = start(&mut c, "--pr 5");
+    pid(&first);
+    // One call for its head, and one for the checks once the work is its own.
+    eventually("it looks", || calls(&rig) >= 2);
+    let held = ReadOnly::new(&[&runs.join(&first)]);
+    let there = start(&mut c, "--pr https://github.com/other/thing/pull/5");
+    // They wait in `gh` for the head of the pull request, and take the work all at once.
+    let at_once = |c: &mut Client| -> Vec<String> {
+        let asked = || rig.read("gh-calls").matches("{headRefOid}").count();
+        eventually("the others have asked", || asked() >= 2);
+        let before = asked();
+        rig.put("gh.hold-", "");
+        let all: Vec<_> = (0..6).map(|_| start(c, "--pr 5")).collect();
+        eventually("all ask", || asked() == before + all.len());
+        fs::remove_file(rig.home.join("gh.hold-")).unwrap();
+        all
+    };
+    let mut later = at_once(&mut c);
+    // The commit's watch learns only from its first look that this is its pull request.
+    later.push(start(&mut c, ""));
+    for id in later {
+        let run = c.wait(&id);
+        let text = run["summary"].as_str().unwrap();
+        assert_eq!(run["status"], "failed", "{text}");
+        assert!(
+            text.contains(&format!("run {first} goes on"))
+                && text.contains("could not be saved (Permission denied")
+                && text.contains("Cancel that run, then start this watch again"),
+            "{text}"
+        );
+    }
+    assert_eq!(status(&mut c, &first), "running");
+    drop(held);
+    // It kept the work through all of that, so the next ones find it, and one stays.
+    let all = at_once(&mut c);
+    assert_eq!(c.wait(&first)["status"], "cancelled");
+    let left = |c: &mut Client| {
+        let running = all.iter().filter(|id| status(c, id) == "running");
+        running.count()
+    };
+    eventually("one stays", || left(&mut c) == 1);
+    let next = start(&mut c, "");
+    eventually("the next one ends it", || left(&mut c) == 0);
+    for id in [&next, &there] {
+        assert_eq!(status(&mut c, id), "running");
+    }
+
+    // Nobody would hear of one whose core is gone, so it holds up no other.
+    let held = ReadOnly::new(&[&runs.join(&next)]);
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    assert!(alive(&pid(&next)));
+    let last = start(&mut peer, "");
+    let its = pid(&last);
+    // Nor does one that ended, though its record could not say so.
+    let also = ReadOnly::new(&[&runs.join(&last)]);
+    says(done("a", "SUCCESS"));
+    eventually("it ends", || !alive(&its));
+    assert_eq!(record(&last)["status"], "running");
+    let end = start(&mut peer, "");
+    let run = peer.wait(&end);
+    assert_eq!(run["status"], "succeeded", "{run}");
+    drop((held, also));
+    let run = peer.wait(&last);
+    assert_eq!(run["status"], "succeeded", "{run}");
 }
 
 #[test]

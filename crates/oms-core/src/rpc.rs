@@ -303,7 +303,7 @@ struct Forget {
     delete: bool,
 }
 
-/// Characters of the notes in one answer.
+/// UTF-8 bytes for note lines in one answer.
 const NOTES: usize = 4000;
 
 enum Fault {

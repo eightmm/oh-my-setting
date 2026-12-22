@@ -4,7 +4,7 @@ use super::{Call, Manager, Notice, lock};
 use crate::config::{OnExhausted, Project};
 use crate::provider::{Capability, ModelInfo, Status};
 use crate::types::{
-    Action, Attempt, Delivery, Failure, FailureKind, Mode, Result, RunRecord, RunRequest, RunStatus,
+    Action, Attempt, Failure, FailureKind, Mode, Result, RunRecord, RunRequest, RunStatus,
 };
 use crate::{cache, scrub, served, workspace};
 use std::path::Path;
@@ -94,7 +94,8 @@ impl Manager {
             let placed = std::time::Instant::now();
             let review = req.action == Action::Review;
             let diff = if review {
-                workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
+                let found = workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await;
+                found.map(|text| Self::reviewable(&req, text))
             } else {
                 Ok(None)
             };
@@ -223,23 +224,15 @@ impl Manager {
                     });
                     continue;
                 };
+                let status = statuses.iter().find(|s| s.id == name);
                 // A reading older than the run's place can predate a new login or a full plan.
-                let old = statuses
-                    .iter()
-                    .find(|s| s.id == name)
-                    .is_none_or(|s| s.read.is_none_or(|at| at < placed));
+                let old = status.is_none_or(|s| s.read.is_none_or(|at| at < placed));
+                // A previewed or local-only route is always checked again, also when named.
+                let strict = req.requirements.route_id.is_some() || self.local_only(&req);
                 // A server of the user's that OMS picked may have stopped since the answer
                 // routing went by, which can be a minute old.
-                let down = match req.provider {
-                    _ if choice.model.endpoint.is_some()
-                        && (req.provider.is_none()
-                            || req.requirements.route_id.is_some()
-                            || req
-                                .requirements
-                                .preference
-                                .unwrap_or(self.cfg.routing.preference)
-                                == crate::types::Preference::LocalOnly) =>
-                    {
+                let down = match choice.model.endpoint {
+                    Some(_) if req.provider.is_none() || strict => {
                         let health = crate::provider::pi::health(&self.store, &choice.model, true);
                         health.await.filter(|h| !h.up).map(|h| {
                             let why = h.why.unwrap_or_default();
@@ -249,26 +242,15 @@ impl Manager {
                     }
                     _ => None,
                 };
-                let program = statuses.iter().find(|s| s.id == name);
-                let local_config = choice.local_config(program.and_then(|s| s.version.as_deref()));
-                if at > 0
-                    || waited
-                    || old
-                    || down.is_some()
-                    || req.requirements.route_id.is_some()
-                    || req
-                        .requirements
-                        .preference
-                        .unwrap_or(self.cfg.routing.preference)
-                        == crate::types::Preference::LocalOnly
-                {
+                let local_config = choice.local_config(status.and_then(|s| s.version.as_deref()));
+                if at > 0 || waited || old || down.is_some() || strict {
                     let admitted = match down {
                         Some(e) => Err(e),
                         None => {
                             let fresh = self.statuses(&[name], true).await;
                             let provider = req.provider.as_ref().map(|_| name);
                             let want = Self::want(&req, provider, author.as_ref(), None, size);
-                            match (program, fresh.first()) {
+                            match (status, fresh.first()) {
                                 (Some(before), Some(after)) => Project::load(Path::new(&req.cwd))
                                     .and_then(|project| {
                                         choice.recheck(
@@ -324,15 +306,9 @@ impl Manager {
                         continue;
                     }
                 }
-                let program = program.and_then(|s| s.program.clone()).unwrap_or_default();
+                let program = status.and_then(|s| s.program.clone()).unwrap_or_default();
                 let began = self.begin(id, &req, |run| {
                     run.enter(RunStatus::Starting);
-                    // The prompt below carries what was queued for it.
-                    for told in &mut run.instructions {
-                        if told.delivery == Delivery::Queued {
-                            told.delivery = Delivery::InPrompt;
-                        }
-                    }
                     run.started_at = run.started_at.or(Some(crate::now()));
                     run.provider = Some(choice.provider.clone());
                     run.model = Some(choice.model.id.clone());
@@ -347,6 +323,9 @@ impl Manager {
                     if review && diff.is_none() {
                         run.route
                             .push("no diff attached: nothing has changed".into());
+                    }
+                    if review && choice.backend.is_some() {
+                        run.route.push("no diff of untracked, left-out or cut parts: this child opens no file, so they are not reviewed".into());
                     }
                     run.tools = 0;
                     run.served_model = None;
@@ -411,10 +390,12 @@ impl Manager {
                         }
                     }
                 }
+                // How an isolated child fares says nothing of its login's native CLI.
+                let native = choice.backend.is_none();
                 // The version read before the run, unless its program changed since.
-                let status = statuses.iter().find(|s| s.id == name);
                 if let Some((status, version)) =
                     status.and_then(|s| Some((s, s.version.as_deref()?)))
+                    && native
                     && unchanged(status)
                 {
                     let run = snapshot();
@@ -433,19 +414,13 @@ impl Manager {
                     Some(_) => RunStatus::Failed,
                 };
                 // A run of another vendor's model says nothing of this one's health.
-                if !(mismatch && failure.is_none()) {
+                if native && !(mismatch && failure.is_none()) {
                     self.note_health(name, failure.as_ref());
                 }
                 if status == RunStatus::Succeeded
-                    && !mismatch
                     && let Some(seen) = &mut *lock(&self.verified)
                 {
-                    let model = &choice.model;
-                    let key = (name.to_string(), model.id.clone(), local_config);
-                    seen.models
-                        .entry(key)
-                        .or_default()
-                        .record(&ran, crate::now());
+                    seen.note(&ran, crate::now());
                 }
                 // The run changed this provider's quota; look again before routing.
                 if let Some(status) = &mut *cached.lock().await {
@@ -575,7 +550,8 @@ impl Manager {
 
 fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
     // The private child has no tools to find evidence with and joins no group that
-    // compares findings, so its task alone decides what the answer holds.
+    // compares findings, so only its task and the diff of a review decide what the
+    // answer holds.
     let isolated = req.requirements.backend == Some(crate::types::Backend::PiSubagents);
     // The lead also keeps a CLI from reading a task as one of its slash commands.
     let mut out = if follow_up {
@@ -594,6 +570,9 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             Action::Ask => "Answer independently with evidence and limits.",
             Action::Delegate => {
                 "Complete the task. Summarize results, checks and remaining limits."
+            }
+            Action::Review if isolated => {
+                "Review the change below from its text alone. You cannot open any file, even where the text says to read one: name such parts as not reviewed and never guess what they hold. Lead with your conclusion and state limits."
             }
             Action::Review => {
                 "Review the change below; read other files only to check it. Lead with your conclusion and state limits."

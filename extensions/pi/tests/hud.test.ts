@@ -10,7 +10,7 @@ import { activity, band, column, command, compact, goal, hosted, label, middle, 
 
 const now = 1_800_000_000;
 const theme: Paint = { fg: (_c, t) => t, bold: (t) => t };
-const WIDTHS = [40, 60, 80, 100, 120, 140, 160, 200];
+const WIDTHS = [39, 40, 60, 72, 80, 100, 120, 140, 160, 200];
 
 type Row = [id: string, group: string | null, used: number, resets: number | null];
 
@@ -398,7 +398,7 @@ test("short bands count hidden jobs; long Slurm reasons never displace the last 
 
 test("above Pi the parts stand side by side, each in its place and within the size", () => {
 	const view = heavy();
-	for (const width of [10, 60, 80, 114, 140, 200]) {
+	for (const width of [10, 39, 60, 72, 80, 100, 114, 140, 200]) {
 		for (const height of [1, 6, 9, 20]) {
 			const lines = band(view, theme, width, height, now);
 			assert.ok(lines.length >= 1 && lines.length <= height, `${width}x${height}: ${lines.length}`);

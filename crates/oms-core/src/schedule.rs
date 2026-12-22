@@ -31,7 +31,7 @@ mod timer;
 use clock::clock;
 pub use clock::{CiOn, Day, Offset, When, local_offset, moment};
 pub use dispatch::{Going, Seen, Start, claim, quiet, tick};
-use dispatch::{going, next_look, pass};
+use dispatch::{next_look, pass};
 pub(crate) use timer::hand_over;
 pub use timer::{Timer, arm, armed, rearm, settled, timer};
 
@@ -54,6 +54,8 @@ const MIN_EVERY: u64 = 5;
 const MOST_TEXT: usize = 4000;
 /// A start whose run was never written down, as when its process died.
 const LOST: i64 = 600;
+/// Stop tracking unreadable runs after the usual scheduling window, not the worker itself.
+const UNREAD: i64 = DEFAULT_END;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -90,7 +92,7 @@ pub enum Outcome {
     Starting,
     Started,
     Ended,
-    /// The run of the fire before still went on.
+    /// The run of the fire before still went on, or nobody could tell.
     Skipped,
     Refused,
     /// Its condition can no longer come true, as checks that passed.
@@ -548,8 +550,33 @@ pub struct Change {
     pub approved: bool,
 }
 
+/// Cancels a run that has not begun, also one whose owner died: the core that settles it
+/// looks for the same mark. Says why a run may start all the same.
+fn call_off(store: &Store, run: &str) -> std::result::Result<(), String> {
+    let found = match store.known(run) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Ok(()),
+        // It may be at work, which the mark would stop too.
+        Err(e) => return Err(format!("its record could not be read ({})", e.message)),
+    };
+    let waits = match found.status {
+        RunStatus::Queued | RunStatus::Waiting => true,
+        // A recovery marks all it found before it settles the first.
+        RunStatus::Orphaned => found.resume_at.is_some(),
+        _ => false,
+    };
+    if !waits {
+        return Ok(());
+    }
+    (store.request_cancel(run))
+        .map_err(|e| format!("its cancel could not be saved ({})", e.message))
+}
+
+/// Changes one schedule. A cancel that the book holds is still an error if a run that may
+/// not have begun could not be told: it names that run, which needs a cancel of its own.
 pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Schedule> {
-    change(store, |all| {
+    let mut left = Vec::new();
+    let s = change(store, |all| {
         let s = all
             .iter_mut()
             .find(|s| s.id == ch.id)
@@ -584,13 +611,13 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
             {
                 s.end(State::Cancelled, "cancelled", now);
                 // A run of it that has not begun, as one waiting for a reset, goes too.
-                for f in s.history.iter().filter(|f| f.outcome == Outcome::Started) {
-                    let Some(run) = &f.run else { continue };
-                    let waits = going(store, run).is_some_and(|g| {
-                        g.live && matches!(g.status, RunStatus::Queued | RunStatus::Waiting)
-                    });
-                    if waits {
-                        let _ = store.request_cancel(run);
+                for f in &s.history {
+                    // One given up as lost may still wait: nobody could read its record.
+                    if matches!(f.outcome, Outcome::Started | Outcome::Lost)
+                        && let Some(run) = &f.run
+                        && let Err(why) = call_off(store, run)
+                    {
+                        left.push(format!("run {run} was not and may still start, as {why}"));
                     }
                 }
             }
@@ -603,7 +630,17 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
             }
         }
         Ok(s.clone())
-    })
+    })?;
+    if left.is_empty() {
+        return Ok(s);
+    }
+    let text = format!(
+        "schedule {} is cancelled, but {}; restore readable and writable storage, then cancel it \
+         by its run ID",
+        s.id,
+        left.join("; ")
+    );
+    Err(Failure::new(FailureKind::Unknown, text))
 }
 
 /// Where this core's client works, which its `schedule.*` calls say.

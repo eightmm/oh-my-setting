@@ -286,9 +286,18 @@ Each earlier run is judged against the new one as `comparable`, `partially_compa
 
 | `--kind` | must be the same | ignored |
 |---|---|---|
-| `speed` | GPU model and count, precision; with `gpu_count=0` the CPU model. A batch size or CPU model counts when either side has it | the machine |
+| `speed` | GPU model and count, precision; with `gpu_count=0` the CPU model. Batch size, CPU model, dataset, version, fingerprint, split and evaluation budget count when either side has them | the machine |
 | `quality` | dataset, its version and split, evaluation budget. A fingerprint counts when either side has it | GPUs, CPU, CUDA, driver, the machine |
 | none | every condition either side has, the machine and the computer | |
+
+OMS records short unit labels printed with the value, such as `ms`, `s` or `%`.
+It does not convert them. Two different labels are `incomparable`; a label
+on only one side makes the comparison `unknown`, including when an older record
+lacks that field. Two unlabelled readings can still compare. Unit detection is
+heuristic: use `--set unit=...` consistently for ambiguous output. Explicit unit
+labels are case sensitive. For two values printed with `%`, a change from 80%
+to 84% is +4 percentage points and a relative increase of 5%. With a zero
+baseline there is no relative percentage.
 
 A missing required condition makes the result `unknown`, never the same.
 That includes `unknown`, `n/a`, `?`, redacted values and values near the
@@ -309,8 +318,10 @@ Slurm chose, need a GPU model on both.
 
 The same files under the same conditions are repeats. For this code and for the latest other code
 that can be compared, OMS gives n, mean, median, min, max and standard deviation, and how much
-better or worse the mean is. This mean gives each **run** equal weight. Different seeds are
-flagged when a side has only one observation. A partial comparison never claims a record.
+the means differ. Descriptive statistics count every run. When seed sets differ
+or repeats are uneven, the comparison instead weights each shared seed equally.
+Without a match between labelled runs the comparison is at most partial. Partial
+comparisons say higher or lower, never better, worse or best.
 With seed labels, “best so far” ranks individual observations only on known seeds shared by
 both versions. Without seed labels, the original comparison of individual observations remains.
 

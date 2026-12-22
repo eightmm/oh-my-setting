@@ -476,6 +476,9 @@ fn only_the_matching_custom_entry_supplies_usage_and_result() {
             "{field}"
         );
     }
+    let mut used = row.clone();
+    used["entry"]["data"]["reply"]["usage"]["toolCalls"] = json!(1);
+    assert!(matches!(parse(&used).as_slice(), [Event::Error(_)]));
     row["entry"]["data"] = json!({"error":"rate limit after launch"});
     assert!(
         matches!(parse(&row).as_slice(), [Event::Error(e)] if !e.kind.allows_fallback() && e.message.contains("rate limit after launch"))

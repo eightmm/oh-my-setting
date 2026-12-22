@@ -1,7 +1,7 @@
 //! What may run at all: login, billing source, quota and fallback.
-use crate::rig::Rig;
+use crate::rig::{Client, ReadOnly, Rig, eventually};
 use serde_json::{Value, json};
-use std::fs;
+use std::{fs, path::PathBuf};
 
 fn kind(run: &Value) -> &str {
     run["error"]["kind"].as_str().unwrap_or("none")
@@ -90,6 +90,46 @@ fn claude_labels_show_current_aliases_without_inventing_selectors() {
 }
 
 #[test]
+fn an_alias_keeps_no_evidence_of_a_release_it_has_left() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let id = c.run("x", json!({"provider":"claude","model":"sonnet"}));
+    assert_eq!(c.wait(&id)["status"], "succeeded");
+    let file = format!(".local/state/oms/runs/{id}/run.json");
+    let mut record: Value = serde_json::from_str(&rig.read(&file)).unwrap();
+    record["tools"] = json!(1);
+    for (label, served, flagged, counts) in [
+        ("9.2", Some("claude-sonnet-9-2-20260301"), false, true),
+        ("9.3", Some("claude-sonnet-9-2-20260301"), false, false),
+        ("9.3", Some("claude-sonnet-9.3"), false, true),
+        // Unknown on either side is no sign of a change.
+        ("9.3", None, false, true),
+        ("9.3", Some("served"), false, true),
+        ("", Some("claude-sonnet-9-2"), false, true),
+        // What a record says was of another vendor stays out under any name.
+        ("9.3", Some("served"), true, false),
+    ] {
+        let models = json!([{"value":"sonnet","displayName":format!("Sonnet {label}")}]);
+        let catalog = json!({"type":"control_response","response":{"request_id":"0","response":{"models":models}}});
+        rig.put("claude.models", &catalog.to_string());
+        record["served_model"] = json!(served);
+        record["served_mismatch"] = json!(flagged);
+        rig.put(&file, &record.to_string());
+        let all = c.call("providers.list", json!({"refresh": true})).unwrap();
+        let model = &all["providers"][1]["models"][0];
+        assert_eq!(model["alias_version"].is_null(), label.is_empty());
+        let at = &model["last_verified_at"];
+        assert_eq!(at.is_i64(), counts, "{label} {served:?}");
+        // It meets a need for tools only as far as seen; named without, it is taken.
+        for (tools, taken) in [(true, counts), (false, true)] {
+            let ask = json!({"action":"ask", "task":"x", "cwd":rig.repo, "provider":"claude", "model":"sonnet", "requirements":{"tools":tools}});
+            let plan = c.call("route.resolve", ask);
+            assert_eq!(plan.is_ok(), taken, "{label} {served:?}: {plan:?}");
+        }
+    }
+}
+
+#[test]
 fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     let rig = Rig::new();
     rig.config(
@@ -126,6 +166,14 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
         json!({"effort":"high"}),
         json!({"requirements":{"backend":"pi-subagents"}}),
         json!({"requirements":{"backend":"pi-subagents","preference":"local-only","tools":true}}),
+        json!({"mode":"write"}),
+        json!({"action":"verify"}),
+        json!({"action":"review","mode":"write"}),
+        json!({"action":"review","profile":"deep"}),
+        json!({"action":"review","effort":"high"}),
+        json!({"action":"review","model":null}),
+        json!({"action":"review","requirements":{"backend":"pi-subagents"}}),
+        json!({"action":"review","requirements":{"backend":"pi-subagents","preference":"local-only","tools":true}}),
     ] {
         let mut invalid = child.clone();
         invalid
@@ -133,7 +181,7 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
             .unwrap()
             .extend(change.as_object().unwrap().clone());
         let err = c.call("agent.run", invalid).unwrap_err();
-        assert!(err.to_string().contains("pi-subagents"), "{err}");
+        assert!(err.to_string().contains("pi-subagents requires"), "{err}");
     }
     let mut switched = req.clone();
     switched["accounts"] = json!(["pi-work"]);
@@ -156,11 +204,34 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     assert_eq!(result["total"], 1, "{result}");
     assert_eq!(result["routes"][0]["model"], "loop/m");
     assert!(result["refusal"].is_string());
+    // Nothing answers at its address. Named, it is asked first where the route was
+    // previewed or must stay here, which the config can say for every request.
+    let config = rig.read(".config/oms/config.toml");
+    rig.config(&format!("{config}[routing]\npreference = \"local-only\"\n"));
+    let mut bound = rig.serve();
+    let named =
+        |requirements: Value| json!({"provider":"pi","model":"loop/m","requirements":requirements});
+    let previewed = json!({"route_id":result["routes"][0]["route_id"]});
+    for run in [
+        c.finish("private", named(json!({"preference":"local-only"}))),
+        c.finish("private", named(previewed)),
+        bound.finish("private", named(json!({}))),
+    ] {
+        assert_eq!(kind(&run), "transport_error", "{run}");
+        let said = run["error"]["message"].as_str().unwrap();
+        assert!(said.starts_with("loop/m is down: "), "{run}");
+    }
+    let other = named(json!({"preference":"balanced"}));
+    let err = bound.try_run("private", other).unwrap_err().to_string();
+    assert!(err.contains("conflicts with routing.preference"), "{err}");
     let calls = rig.read("calls");
     for remote in ["codex ", "claude ", "agy ", "kiro-cli "] {
         assert!(!calls.contains(remote), "{calls}");
     }
     assert!(rig.model_calls().is_empty());
+    // Any other named route goes ahead on the caller's word.
+    let plain = c.finish("private", named(json!({})));
+    assert_eq!(plain["status"], "succeeded", "{plain}");
 }
 
 #[test]
@@ -468,6 +539,8 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
         (&run["status"], &run["provider"], &run["resume_at"]),
         (&json!("succeeded"), &json!("codex"), &Value::Null)
     );
+    // Its request went with the wait, so nothing had to hold back the next core.
+    assert!(!kept.exists() && !kept.parent().unwrap().with_extension("hold").exists());
     assert_eq!(c.wait(&fresh)["status"], "succeeded");
     assert_eq!(rig.model_calls().len(), 5);
     // Once that time has passed, the model may go on with it.
@@ -503,6 +576,688 @@ fn a_queued_run_and_a_paused_goal_wait_for_a_used_up_plan_to_reset() {
         ),
         (&json!("stopped"), &json!("1 turns"), &Value::Null)
     );
+}
+
+#[test]
+fn a_waiting_run_that_was_given_instructions_is_not_started_again_without_them() {
+    let rig = Rig::new();
+    rig.config("order = [\"claude\", \"codex\"]\n");
+    let mut c = rig.serve();
+    let codex = json!({"provider": "codex"});
+    // Its first worker had taken the instruction when the last plan was used up.
+    let begun = c.run("change it FAKE=gatequota@claude", json!({}));
+    crate::rig::eventually("the first worker is up", || rig.model_calls().len() == 1);
+    crate::rig::eventually("it takes the instruction", || {
+        let told = c.call("agent.steer", json!({"id": begun, "text": "only a.txt"}));
+        told.unwrap()["delivery"] == "sent"
+    });
+    let hour = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    rig.put("open", "");
+    let long = c.run("change what you like", codex.clone());
+    let lost = c.run("change the rest", codex.clone());
+    let plain = c.run("look later", codex);
+    for id in [&begun, &long, &lost, &plain] {
+        c.until(|n| n["params"]["id"] == **id && n["params"]["resume_at"] == hour);
+    }
+    // What narrows it comes after the part of it that the record keeps.
+    let limit = "Never touch b.txt.";
+    let text = format!("{}{limit}", "Keep to the plan. ".repeat(40));
+    for (id, text) in [(&long, text.as_str()), (&lost, "only a.txt")] {
+        let told = c.call("agent.steer", json!({"id": id, "text": text}));
+        assert_eq!(told.unwrap()["delivery"], "queued");
+    }
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    // As if it had ended between the entry in the log and the record.
+    let runs = rig.home.join(".local/state/oms/runs");
+    let record = runs.join(&lost).join("run.json");
+    let mut kept: Value = serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+    assert_eq!(kept["instructions"].as_array().unwrap().len(), 1);
+    kept["instructions"] = json!([]);
+    fs::write(&record, kept.to_string()).unwrap();
+
+    let mut c = rig.serve();
+    let mut settled = |id: &str| {
+        let mut run = Value::Null;
+        crate::rig::eventually("it is settled", || {
+            run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+            run["status"] != "orphaned"
+        });
+        assert_eq!(
+            (&run["status"], kind(&run), &run["resume_at"]),
+            (&json!("interrupted"), "interrupted", &Value::Null),
+            "{run}"
+        );
+        run
+    };
+    for id in [&begun, &long, &lost] {
+        let run = settled(id);
+        assert!(!run["route"].to_string().contains("waits on"), "{run}");
+        let why = run["error"]["message"].as_str().unwrap();
+        assert!(
+            why.contains("waited for its plan to reset")
+                && why.contains("not started again without them")
+                && why.contains("start a new run with the task and all of them"),
+            "{why}"
+        );
+        // What it was asked, and what is left of what it was told, stay with it.
+        assert!(runs.join(id).join("request.json").is_file());
+        if id == &long {
+            let told = run["instructions"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(told) && !told.contains(limit), "{told}");
+        }
+    }
+    // One that was told nothing still waits on, as the only new run.
+    let route = settled(&plain)["route"].to_string();
+    let next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+    c.until(|n| n["params"]["id"] == *next && n["params"]["resume_at"] == hour);
+    let all = c.call("agent.list", json!({})).unwrap()["runs"].take();
+    let all = all.as_array().unwrap();
+    assert_eq!(all.len(), 5, "{all:?}");
+    let live: Vec<_> = all
+        .iter()
+        .filter(|r| r["status"] != "interrupted")
+        .map(|r| (&r["id"], &r["task"], &r["status"]))
+        .collect();
+    let waits = (&json!(next), &json!("look later"), &json!("waiting"));
+    assert_eq!(live, [waits], "{all:?}");
+    assert_eq!(rig.model_calls().len(), 1, "{:?}", rig.model_calls());
+}
+
+/// A run that waits an hour for the one plan it may use, and its directory.
+fn waiting(rig: &Rig, c: &mut Client) -> (String, PathBuf) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let hour = now.unwrap().as_secs() + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    let id = c.run("look later", json!({"provider": "codex"}));
+    c.until(|n| n["params"]["id"] == *id && n["params"]["resume_at"] == hour);
+    let dir = rig.home.join(".local/state/oms/runs").join(&id);
+    (id, dir)
+}
+
+fn unwritable(dir: &std::path::Path) -> Option<ReadOnly> {
+    let held = ReadOnly::new(&[dir, &dir.join("events.jsonl")]);
+    fs::write(dir.join("probe"), "").is_err().then_some(held)
+}
+
+/// Ends a core that this test started, as a crash would.
+fn killed(mut c: Client) {
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+}
+
+fn listed(c: &mut Client) -> Vec<Value> {
+    let all = c.call("agent.list", json!({})).unwrap();
+    all["runs"].as_array().unwrap().clone()
+}
+
+#[test]
+fn a_cancel_of_a_waiting_run_that_cannot_be_saved_says_so_and_holds_once_it_is() {
+    let rig = Rig::new();
+    let (mut c, mut peer) = (rig.serve(), rig.serve());
+    let (id, dir) = waiting(&rig, &mut c);
+    let Some(broken) = unwritable(&dir) else {
+        return;
+    };
+    let ask = json!({"id": id});
+    let refused = |c: &mut Client, what: &str| {
+        let error = c.call("agent.cancel", ask.clone()).unwrap_err();
+        let text = error["message"].as_str().unwrap();
+        assert!(
+            text.contains(what)
+                && text.contains("could not be saved (Permission denied")
+                && text.ends_with("restore writable storage, then cancel it again"),
+            "{text}"
+        );
+    };
+    // Its core cannot hear of a cancel from another one, so it waits on.
+    refused(&mut peer, "was not cancelled");
+    let run = c.call("agent.get", ask.clone()).unwrap()["run"].take();
+    assert_eq!(run["status"], "waiting", "{run}");
+    // Its own core stops it, but nothing on disk tells the next one.
+    let parent = ReadOnly::new(&[dir.parent().unwrap()]);
+    refused(
+        &mut c,
+        "stops here, but the next OMS process may start it again",
+    );
+    drop(parent);
+    let next = "stops here and automatic restart is blocked";
+    let run = c.wait(&id);
+    assert_eq!(run["status"], "cancelled", "{run}");
+    assert!(run["route"].to_string().contains("incomplete recording"));
+    refused(&mut c, next);
+    drop(broken);
+    let kept = fs::read_to_string(dir.join("run.json")).unwrap();
+    assert!(kept.contains("\"waiting\"") && !dir.join("cancel").exists());
+    // Asked again it is saved now, and so it holds when this core is gone.
+    let again = c.call("agent.cancel", ask.clone()).unwrap();
+    assert_eq!(again["run"]["status"], "cancelled");
+    killed(c);
+    let runs = listed(&mut rig.serve());
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        (&runs[0]["status"], kind(&runs[0]), &runs[0]["resume_at"]),
+        (&json!("cancelled"), "cancelled", &Value::Null)
+    );
+    assert_eq!(rig.model_calls(), [""; 0]);
+}
+
+#[test]
+fn a_local_cancel_blocks_restart_even_if_only_the_parent_directory_takes_a_mark() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (id, dir) = waiting(&rig, &mut c);
+    let Some(broken) = unwritable(&dir) else {
+        return;
+    };
+    let err = c.call("agent.cancel", json!({"id": id})).unwrap_err();
+    assert!(err.to_string().contains("automatic restart is blocked"));
+    killed(c);
+    drop(broken);
+    let runs = listed(&mut rig.serve());
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["status"], "interrupted");
+    assert!(
+        runs[0]["error"]
+            .to_string()
+            .contains("automatic restart was blocked")
+    );
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn a_cancel_of_a_waiting_run_holds_when_its_core_is_gone() {
+    // By a core that was there before, or by a command, which recovers as it starts.
+    for command in [false, true] {
+        let rig = Rig::new();
+        let (mut c, mut peer) = (rig.serve(), rig.serve());
+        let (id, _) = waiting(&rig, &mut c);
+        killed(c);
+        if command {
+            let out = rig.cli(&["cancel", &id]);
+            assert!(
+                out.status.success() && out.stdout == b"cancelling\n",
+                "{out:?}"
+            );
+        } else {
+            peer.call("agent.cancel", json!({"id": id})).unwrap();
+        }
+        let runs = listed(&mut rig.serve());
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert_eq!(
+            (&runs[0]["status"], &runs[0]["resume_at"]),
+            (&json!("cancelled"), &Value::Null)
+        );
+        assert_eq!(rig.model_calls(), [""; 0]);
+    }
+}
+
+#[test]
+fn one_unsaved_run_does_not_prevent_settling_other_dead_workers() {
+    use oms_core::{store::Store, types::RunStatus};
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (id, dir) = waiting(&rig, &mut c);
+    killed(c);
+    let store = Store::open(&rig.home.join(".local/state/oms")).unwrap();
+    let older = |age: i64, waiting: bool| {
+        let mut run = store.load(&id).unwrap();
+        run.id = store.new_id().unwrap();
+        run.created_at -= age;
+        if !waiting {
+            run.resume_at = None;
+            run.status = RunStatus::Running;
+        }
+        store.save(&run).unwrap();
+        run.id
+    };
+    let cancelled = older(10, true);
+    store.request_cancel(&cancelled).unwrap();
+    let worker = older(20, false);
+    let later = older(30, true);
+    let Some(held) = unwritable(&dir) else { return };
+    for _ in 0..2 {
+        let mut c = rig.serve_raw();
+        let error = c
+            .call("initialize", json!({"protocol_version": 5}))
+            .unwrap_err();
+        assert!(error.to_string().contains("Permission denied"), "{error}");
+        killed(c);
+        assert_eq!(store.load(&cancelled).unwrap().status, RunStatus::Cancelled);
+        assert_eq!(store.load(&worker).unwrap().status, RunStatus::Interrupted);
+        assert!(store.load(&later).unwrap().resume_at.is_some());
+        assert_eq!(store.list().unwrap().len(), 4);
+        assert!(rig.model_calls().is_empty());
+    }
+    drop(held);
+    store.request_cancel(&id).unwrap();
+    let mut c = rig.serve();
+    assert_eq!(listed(&mut c).len(), 4);
+    assert_eq!(store.load(&id).unwrap().status, RunStatus::Cancelled);
+    assert_eq!(store.load(&later).unwrap().status, RunStatus::Interrupted);
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn a_waiting_run_is_started_again_once_and_only_if_that_can_be_saved() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (id, dir) = waiting(&rig, &mut c);
+    killed(c);
+    // Its plan is free again, so whatever starts it anew calls the model at once.
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+    // An earlier recovery logged that it found the run, and died before it saved the record.
+    let log = dir.join("events.jsonl");
+    let found = r#"{"seq":99,"at":1,"kind":"status","from":"waiting","to":"orphaned"}"#;
+    fs::write(&log, fs::read_to_string(&log).unwrap() + found + "\n").unwrap();
+    let Some(broken) = unwritable(&dir) else {
+        return;
+    };
+    let runs = || fs::read_dir(dir.parent().unwrap()).unwrap().count();
+    let refused = || {
+        let mut c = rig.serve_raw();
+        let hello = c.call("initialize", json!({"protocol_version": 5}));
+        let error = hello.unwrap_err().to_string();
+        assert!(error.contains("Permission denied"), "{error}");
+        c
+    };
+    for attempt in 0..2 {
+        if attempt == 1 {
+            // The earlier core got as far as marking it, then died.
+            let file = dir.join("run.json");
+            let mut run: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            run["status"] = json!("orphaned");
+            fs::write(file, run.to_string()).unwrap();
+        }
+        killed(refused());
+        assert_eq!(runs(), 1, "started anew with no way to note it");
+    }
+    // Where only its log takes no entry, its record still ends it.
+    drop(broken);
+    let _held = ReadOnly::new(&[&log]);
+    let c = refused();
+    eventually("the new run has ended", || {
+        rig.json(&["agents"])[0]["status"] == "succeeded"
+    });
+    killed(c);
+    let all = listed(&mut rig.serve());
+    let states: Vec<_> = all.iter().map(|r| &r["status"]).collect();
+    assert_eq!(states, ["succeeded", "interrupted"], "{all:?}");
+    let next = format!("for the reset as {}", all[0]["id"].as_str().unwrap());
+    assert!(all[1]["id"] == *id && all[1]["route"].to_string().contains(&next));
+    assert_eq!((runs(), rig.model_calls().len()), (2, 1));
+}
+
+#[test]
+fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_secret() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (plain, first) = waiting(&rig, &mut c);
+    let runs = first.parent().unwrap();
+    let sub = rig.repo.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let secret = "abcd1234".repeat(3);
+    let mut waits = |task: &str, cwd: &std::path::Path| {
+        let id = c.run(task, json!({"provider": "codex", "cwd": cwd}));
+        c.until(|n| n["params"]["id"] == *id && !n["params"]["resume_at"].is_null());
+        id
+    };
+    let gone = waits("look at one", &rig.repo);
+    let broken = waits(&format!("look at two with api_key={secret}"), &rig.repo);
+    let late = waits("look at three", &rig.repo);
+    let invalid = waits("bad reset time", &rig.repo);
+    let barred = waits("look at four", &sub);
+    killed(c);
+
+    let read = |id: &str, name: &str| fs::read_to_string(runs.join(id).join(name)).unwrap();
+    let load = |id: &str, name: &str| -> Value { serde_json::from_str(&read(id, name)).unwrap() };
+    fs::remove_file(runs.join(&gone).join("request.json")).unwrap();
+    // The parser's own words would quote the task, which this file keeps as it was given.
+    let mut kept = load(&broken, "request.json");
+    kept["request"] = kept["request"]["task"].take();
+    assert!(kept.to_string().contains(&secret));
+    fs::write(runs.join(&broken).join("request.json"), kept.to_string()).unwrap();
+    // As after the clock was set back.
+    let mut run = load(&late, "run.json");
+    run["resume_at"] = json!(run["resume_at"].as_u64().unwrap() + 86400);
+    fs::write(runs.join(&late).join("run.json"), run.to_string()).unwrap();
+    let mut run = load(&invalid, "run.json");
+    run["resume_at"] = json!(i64::MIN);
+    fs::write(runs.join(&invalid).join("run.json"), run.to_string()).unwrap();
+    // The parser quotes the offending line. Even unlabelled text must stay out of the record.
+    let line = format!(
+        "x = private-project-text api_key=\u{1b}[31m{secret} api\u{200b}_key={secret} https://me:{}@db {}",
+        secret.repeat(25),
+        "more ".repeat(200)
+    );
+    fs::write(sub.join(".oms.toml"), line).unwrap();
+    // The plan is free again, so whatever is started anew calls the model.
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+
+    let waited = "the last saved record says it waited for its plan to reset";
+    let causes = [
+        (
+            &gone,
+            "its kept request could not be read (No such file or directory (os error 2)), so it \
+             was not started again; a worker may have started since that record",
+        ),
+        (
+            &broken,
+            "its kept request could not be parsed (Data error at line 1, column ",
+        ),
+        (
+            &late,
+            "that is after the 24 h that OMS waits for a reset, so it was not started again",
+        ),
+        (&invalid, "the saved reset time is invalid"),
+        (&barred, "it could not be started again: invalid_request: "),
+    ];
+    let mut next = String::new();
+    // The core that recovers them, and one that finds them settled.
+    for _ in 0..2 {
+        let mut c = rig.serve();
+        eventually("they are settled", || {
+            // Before it tries, recovery saves that it did not record how that went.
+            let open = |r: &Value| r["error"].to_string().contains("did not record");
+            listed(&mut c)
+                .iter()
+                .all(|r| r["status"] != "orphaned" && !open(r))
+        });
+        for (id, cause) in causes {
+            let run = load(id, "run.json");
+            assert_eq!(
+                (&run["status"], kind(&run), &run["resume_at"]),
+                (&json!("interrupted"), "interrupted", &Value::Null),
+                "{run}"
+            );
+            let why = run["error"]["message"].as_str().unwrap();
+            assert!(why.starts_with(&format!("{waited}; {cause}")), "{why}");
+            assert!(!why.contains("look at") && !why.contains("abcd"), "{why}");
+            assert!(why.len() < 640 && !why.contains('\n'), "{why}");
+            assert!(!run["route"].to_string().contains("waits on"), "{run}");
+            // Its log ends as its record does.
+            let log = read(id, "events.jsonl");
+            let end: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+            assert_eq!((&end["to"], &end["error"]), (&run["status"], &run["error"]));
+        }
+        let why = load(&barred, "run.json")["error"].to_string();
+        assert!(why.contains("sub/.oms.toml: TOML parse error at line 1"));
+        assert!(!why.contains("private-project-text"), "{why}");
+        // The one with nothing in its way was started again, and only that one, once.
+        let run = load(&plain, "run.json");
+        let error = json!({"kind": "interrupted", "message": waited});
+        assert_eq!(run["error"], error);
+        let route = run["route"].to_string();
+        next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+        assert_eq!(c.wait(&next)["status"], "succeeded");
+        assert_eq!((listed(&mut c).len(), rig.model_calls().len()), (7, 1));
+        killed(c);
+    }
+    // The command that lists them gives each its line.
+    let out = String::from_utf8(rig.cli(&["agents"]).stdout).unwrap();
+    assert_eq!(out.lines().count(), 7, "{out}");
+    let row = |id: &str| out.lines().find(|l| l.starts_with(id)).unwrap();
+    for (id, cause) in causes {
+        assert!(row(id).contains(cause), "{out}");
+    }
+    assert!(row(&next).contains("succeeded"), "{out}");
+}
+
+#[test]
+fn a_recovery_that_dies_while_it_starts_a_run_again_leaves_open_whether_it_did() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (id, dir) = waiting(&rig, &mut c);
+    killed(c);
+    // Before it can start anything the next core asks for the plan, and gets no answer.
+    rig.age("codex", 901);
+    rig.put("hang.codex", "");
+    let mut c = rig.serve_raw();
+    c.send("initialize", json!({"protocol_version": 5}));
+    eventually("it asks", || !rig.read("hung").is_empty());
+    killed(c);
+    fs::remove_file(rig.home.join("hang.codex")).unwrap();
+    let saved = fs::read_to_string(dir.join("run.json")).unwrap();
+    // Nobody knows, so the core after that starts nothing either and says no more.
+    let runs = listed(&mut rig.serve());
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(
+        (&runs[0]["id"], &runs[0]["status"], &runs[0]["resume_at"]),
+        (&json!(id), &json!("interrupted"), &Value::Null)
+    );
+    assert_eq!(
+        runs[0]["error"]["message"],
+        "the last saved record says it waited for its plan to reset; recovery did not record \
+         whether a replacement started"
+    );
+    assert_eq!(fs::read_to_string(dir.join("run.json")).unwrap(), saved);
+    assert_eq!(rig.model_calls(), [""; 0]);
+}
+
+/// A run that waits seconds for the reset of its last plan, and its directory. Its first
+/// worker left a transcript there, which is all that the next one needs to start.
+fn resetting(rig: &Rig, c: &mut Client) -> (String, PathBuf) {
+    let id = c.run("look FAKE=gatequota@claude", json!({}));
+    eventually("the first worker is up", || rig.model_calls().len() == 1);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let soon = now.unwrap().as_secs() + 10;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": soon},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    let usage = json!({"type": "control_response", "response": {"request_id": "1", "response": {
+        "rate_limits": {"limits": [
+            {"kind": "weekly_all", "percent": 100, "resets_at": "2099-01-01T00:00:00Z"}]}}}});
+    rig.put("claude.usage", &usage.to_string());
+    rig.put("open", "");
+    c.until(|n| n["params"]["id"] == *id && n["params"]["resume_at"] == soon);
+    let dir = rig.home.join(".local/state/oms/runs").join(&id);
+    assert!(dir.join("transcript.txt").is_file());
+    (id, dir)
+}
+
+#[test]
+fn a_run_that_goes_on_after_a_reset_nobody_could_save_is_not_started_again() {
+    let rig = Rig::new();
+    rig.config("order = [\"claude\", \"codex\"]\n");
+    let mut c = rig.serve();
+    let (id, dir) = resetting(&rig, &mut c);
+    let Some(broken) = unwritable(&dir) else {
+        return;
+    };
+    eventually("its plan has reset", || rig.model_calls().len() == 2);
+    killed(c);
+    drop(broken);
+    // To the next core it still waits for that reset, with the request to start it from.
+    let kept: Value = serde_json::from_slice(&fs::read(dir.join("run.json")).unwrap()).unwrap();
+    assert!(kept["status"] == "waiting" && kept["resume_at"].is_u64());
+    assert!(dir.join("request.json").is_file());
+    let runs = listed(&mut rig.serve());
+    assert_eq!(runs.len(), 1, "started twice: {runs:?}");
+    assert_eq!(
+        (&runs[0]["id"], &runs[0]["status"]),
+        (&json!(id), &json!("interrupted"))
+    );
+    let why = runs[0]["error"]["message"].as_str().unwrap();
+    assert!(why.contains("automatic restart was blocked"), "{why}");
+    assert!(why.contains("a worker may have started"), "{why}");
+    assert_eq!(rig.model_calls().len(), 2, "{:?}", rig.model_calls());
+}
+
+#[test]
+fn a_run_whose_plan_reset_does_not_start_while_the_next_core_could_start_it_too() {
+    let rig = Rig::new();
+    rig.config("order = [\"claude\", \"codex\"]\n");
+    let mut c = rig.serve();
+    let (id, dir) = resetting(&rig, &mut c);
+    let Some(broken) = unwritable(&dir) else {
+        return;
+    };
+    let parent = ReadOnly::new(&[dir.parent().unwrap()]);
+    let mut run = Value::Null;
+    eventually("its wait is over", || {
+        run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+        !run["finished_at"].is_null()
+    });
+    assert_eq!(rig.model_calls().len(), 1, "{:?} {run}", rig.model_calls());
+    assert_eq!(run["status"], "failed", "{run}");
+    let why = run["error"]["message"].as_str().unwrap();
+    for part in [
+        "its plan has reset",
+        "not started",
+        "Permission denied",
+        "the next OMS process may start it",
+        &id,
+    ] {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    killed(c);
+    drop((broken, parent));
+    // As it said: the work is done once, by the next core.
+    let mut c = rig.serve();
+    let runs = listed(&mut c);
+    assert_eq!(runs.len(), 2, "{runs:?}");
+    assert_eq!(
+        (&runs[1]["id"], &runs[1]["status"]),
+        (&json!(id), &json!("interrupted"))
+    );
+    let next = c.wait(runs[0]["id"].as_str().unwrap());
+    assert_eq!(next["status"], "succeeded", "{next}");
+    assert_eq!(rig.model_calls().len(), 2, "{:?}", rig.model_calls());
+}
+
+#[test]
+fn a_waiting_run_never_calls_an_instruction_queued_that_no_file_could_keep() {
+    // Nothing is read-only to root.
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let hour = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    let runs = rig.home.join(".local/state/oms/runs");
+    let mut waits = |task: &str| {
+        let id = c.run(task, json!({"provider": "codex"}));
+        c.until(|n| n["params"]["id"] == *id && n["params"]["resume_at"] == hour);
+        let dir = runs.join(&id);
+        (id, dir.join("events.jsonl"), dir)
+    };
+    let (lost, lost_log, lost_dir) = waits("change what you like");
+    let (full, full_log, full_dir) = waits("change the rest");
+    let (mended, mended_log, mended_dir) = waits("change more");
+    let (logged, _, logged_dir) = waits("change less");
+    let (saved, saved_log, _) = waits("change nothing");
+    let steer = |c: &mut Client, id: &str| {
+        let told = json!({"id": id, "key": "k", "text": "only a.txt"});
+        c.call("agent.steer", told)
+    };
+    // It says why, what the next core would do, and that this one has it all the same.
+    let unkept = |c: &mut Client, id: &str| {
+        let error = steer(c, id).unwrap_err();
+        let why = error["message"].as_str().unwrap();
+        for part in [
+            id,
+            "Permission denied",
+            "will be in its prompt when it starts",
+            "Automatic restart is blocked",
+            "with the key k",
+        ] {
+            assert!(why.contains(part), "{part}: {why}");
+        }
+        let run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+        let told = run["instructions"].as_array().unwrap();
+        assert_eq!((told.len(), &told[0]["delivery"]), (1, &json!("queued")));
+        assert_eq!(run["status"], "waiting", "{run}");
+    };
+    let queued = |c: &mut Client, id: &str, duplicate: bool| {
+        let reply = steer(c, id).unwrap();
+        assert_eq!(
+            (&reply["delivery"], &reply["duplicate"], &reply["why"]),
+            (&json!("queued"), &json!(duplicate), &Value::Null)
+        );
+    };
+    let request = fs::read(lost_dir.join("request.json")).unwrap();
+    let held = ReadOnly::new(&[&lost_dir, &lost_log]);
+    // Asked again it is as little on disk, and still the one instruction.
+    unkept(&mut c, &lost);
+    unkept(&mut c, &lost);
+    // A full log leaves an instruction out without an error.
+    let line = json!({"seq": 9, "at": 0, "kind": "activity", "text": "x".repeat(256 * 1024)});
+    let mut text = fs::read_to_string(&full_log).unwrap();
+    text.push_str(&format!("{line}\n"));
+    fs::write(&full_log, text).unwrap();
+    fs::write(full_dir.join("events.truncated"), "").unwrap();
+    let held_full = ReadOnly::new(&[&full_dir]);
+    unkept(&mut c, &full);
+    // Once its files can be written again, asking again puts it there.
+    let held_mended = ReadOnly::new(&[&mended_dir, &mended_log]);
+    unkept(&mut c, &mended);
+    drop(held_mended);
+    queued(&mut c, &mended, true);
+    // One of the two files is enough: the next core looks in both.
+    let held_logged = ReadOnly::new(&[&logged_dir]);
+    queued(&mut c, &logged, false);
+    let held_saved = ReadOnly::new(&[&saved_log]);
+    queued(&mut c, &saved, false);
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    drop((held, held_full, held_logged, held_saved));
+    let told = |id: &str, name: &str| {
+        let text = fs::read_to_string(runs.join(id).join(name)).unwrap();
+        text.matches("\"key\"").count()
+    };
+    let files = ["run.json", "events.jsonl"];
+    for (id, kept) in [(&lost, [0, 0]), (&full, [0, 0]), (&mended, [1, 1])] {
+        assert_eq!(files.map(|name| told(id, name)), kept, "{id}");
+    }
+    assert_eq!(files.map(|name| told(&logged, name)), [0, 1]);
+    assert_eq!(files.map(|name| told(&saved, name)), [1, 0]);
+    // The request that is started again is the one the user made.
+    assert_eq!(fs::read(lost_dir.join("request.json")).unwrap(), request);
+
+    let mut c = rig.serve();
+    let mut route = |id: &str| {
+        let mut run = Value::Null;
+        crate::rig::eventually("it is settled", || {
+            run = c.call("agent.get", json!({"id": id})).unwrap()["run"].take();
+            run["status"] != "orphaned"
+        });
+        assert_eq!(run["status"], "interrupted", "{run}");
+        (run["route"].to_string(), run["error"].to_string())
+    };
+    for id in [&mended, &logged, &saved] {
+        let (route, error) = route(id);
+        assert!(!route.contains("waits on"), "{route}");
+        assert!(error.contains("not started again without them"), "{error}");
+    }
+    // No instruction text survived, but the hold alone prevents restarting without it.
+    for id in [&lost, &full] {
+        let (route, error) = route(id);
+        assert!(!route.contains("waits on"), "{route}");
+        assert!(error.contains("automatic restart was blocked"), "{error}");
+    }
+    assert_eq!(rig.model_calls(), [""; 0]);
 }
 
 #[test]
@@ -952,7 +1707,9 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
             let body = if asked.starts_with(b"GET /metrics ") {
                 match waiting.load(std::sync::atomic::Ordering::SeqCst) {
                     1 => "vllm:num_requests_waiting{model_name=\"qwen-9-coder\"} 2.0\n",
-                    2 => "vllm:num_requests_waiting 0\nvllm:num_requests_running{engine=\"0\"} 2\n",
+                    2 => {
+                        "vllm:num_requests_waiting 0\nvllm:num_requests_running{engine=\"0\"} 1\nvllm:num_requests_running{engine=\"1\"} 1\n"
+                    }
                     _ => "vllm:num_requests_waiting 0\nvllm:num_requests_running 1\n",
                 }
             } else {
@@ -1454,6 +2211,9 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             "{}",
             preview["refusal"]
         );
+        // Nor is a login that it rules out shown as one to name instead.
+        let looked = preview["candidates"].as_array().unwrap();
+        assert!(looked.iter().all(|c| c["provider"] == "pi"), "{preview}");
         loaded.store(true, Ordering::Relaxed);
         let run = core.finish(
             "choose",
@@ -1497,8 +2257,29 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             "pi-subagents: original child failure"
         );
         assert!(failed["usage"].is_null());
-        let duplicate = core.finish("duplicate child-prompt", leaf.clone());
-        assert_eq!(kind(&duplicate), "malformed_output", "{duplicate}");
+        for task in ["duplicate child-prompt", "duplicate child-prompt again"] {
+            let duplicate = core.finish(task, leaf.clone());
+            assert_eq!(kind(&duplicate), "malformed_output", "{duplicate}");
+        }
+        // Two failures of the child are none of the native Pi, which still ranks first
+        // and has shown what it did. The ledger counts the child's four runs apart.
+        let standing = |core: &mut crate::rig::Client| {
+            let ask = json!({"task":"x", "action":"ask", "cwd":rig.repo, "requirements":{"preference":"prefer-local"}});
+            let plan = core.call("route.resolve", ask).unwrap();
+            let all = core.call("providers.list", json!({})).unwrap();
+            let streams = &all["providers"][4]["capabilities"]["streaming"];
+            (plan["choices"][0]["provider"].clone(), streams.clone())
+        };
+        assert_eq!(standing(&mut core), (json!("pi"), json!("verified")));
+        let native = json!({"provider":"pi","model":"second/fixture", "requirements":{"preference":"local-only"}});
+        for (how, runs) in [(&leaf, json!(4)), (&native, Value::Null)] {
+            let mut ask = json!({"task":"x", "action":"ask", "cwd":rig.repo, "details":true});
+            for key in ["provider", "model", "requirements"] {
+                ask[key] = how[key].clone();
+            }
+            let row = core.call("route.resolve", ask).unwrap()["routes"][0].take();
+            assert_eq!(row["evidence_28d"]["runs"], runs, "{row}");
+        }
 
         // Hold the only slot until the next child's instruction has been queued twice.
         let runs = rig.home.join(".local/state/oms/runs");
@@ -1508,7 +2289,7 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
         });
         let mut crashed = rig.serve();
         let closed = "queued hang-child child-prompt: reply with JSON only";
-        let hung = crashed.run(closed, leaf);
+        let hung = crashed.run(closed, leaf.clone());
         let steer = json!({"id":hung, "key":"k", "text":"mind b.txt"});
         for duplicate in [false, true] {
             let reply = crashed.call("agent.steer", steer.clone()).unwrap();
@@ -1525,9 +2306,9 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
         assert_eq!(sent.matches("mind b.txt").count(), 1);
         // Its task alone decides what a child answers and in what form. The native ask
         // of the same model above still had to report evidence and defects.
-        let native = rig.read("task.pi");
+        let asked = rig.read("task.pi");
         for part in ["evidence", "limits", "Defects", "path:line"] {
-            assert!(native.contains(part), "{part}: {native}");
+            assert!(asked.contains(part), "{part}: {asked}");
             assert!(!sent.contains(part), "{part}: {sent}");
         }
         for part in [
@@ -1559,6 +2340,111 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             "started\n"
         );
         assert!(!child_dir.exists(), "{}", child_dir.display());
+
+        // A review is the same child, given the diff that a native reviewer gets and no
+        // way to open what it only names.
+        {
+            let (mut review, mut native) = (leaf.clone(), leaf.clone());
+            native["requirements"] = json!({"preference":"local-only"});
+            for ask in [&mut review, &mut native] {
+                (ask["action"], ask["cwd"]) = (json!("review"), json!(rig.repo));
+                ask["task"] = json!("child-prompt");
+            }
+            // First nothing has changed, then only a file whose content Git does not show.
+            for new in [None, Some("new.txt")] {
+                if let Some(name) = new {
+                    let long = "goodbye\n".to_string() + &"x\n".repeat(40_000);
+                    fs::write(rig.repo.join(name), long).unwrap();
+                }
+                for method in ["agent.run", "route.resolve"] {
+                    let err = core.call(method, review.clone()).unwrap_err();
+                    let said = err["message"].as_str().unwrap();
+                    assert!(said.contains("no diff to review"), "{method}: {err}");
+                }
+            }
+            assert_eq!(fs::read_dir(&runs).unwrap().count(), runs_before);
+            // Staged, as the refusal says, it shows up to the cut.
+            rig.git(&["add", "new.txt"]);
+            for name in ["later.txt", ".env"] {
+                fs::write(rig.repo.join(name), "unseen\n").unwrap();
+            }
+            let own = core.finish("", native.clone());
+            assert_eq!(own["status"], "succeeded", "{own}");
+            let run = core.finish("", review.clone());
+            assert_eq!(run["status"], "succeeded", "{run}");
+            assert_eq!(run["mode"], "read_only");
+            assert_eq!(run["tools"], 0);
+            let found = json!([{"severity":"high", "text":"a.txt:1 wrong greeting"}]);
+            assert_eq!(run["findings"], found, "{run}");
+            let route = run["route"].to_string();
+            assert!(route.contains("no diff of untracked"), "{run}");
+            let given = |run: &Value| {
+                let dir = runs.join(run["id"].as_str().unwrap());
+                let text = fs::read_to_string(dir.join("fixture-request")).unwrap();
+                let (args, request) = text.split_once('\n').unwrap();
+                let request: Value = serde_json::from_str(request).unwrap();
+                (args.to_string(), request["task"].clone())
+            };
+            let (args, sent) = given(&run);
+            let sent = sent.as_str().unwrap();
+            assert_eq!(args, given(&child).0, "a review adds no option");
+            assert!(args.contains(" --no-tools ") && !args.contains(" --tools "));
+            let change = |text: &str| {
+                let (_, diff) = text.split_once("Uncommitted changes under review").unwrap();
+                diff.trim_end().to_string()
+            };
+            let same = change(sent) == change(&rig.read("task.pi"));
+            assert!(same && sent.len() < 64_000, "{}", sent.len());
+            for part in [
+                "+goodbye",
+                "The diff is cut after",
+                "?? later.txt",
+                "do not read them: .env",
+                "[high|medium|low] path:line",
+                "cannot open any file",
+            ] {
+                assert!(sent.contains(part), "{part}");
+            }
+            let repo = rig.repo.display().to_string();
+            for part in ["unseen", "read other files", &repo] {
+                assert!(!sent.contains(part), "{part}");
+            }
+            // It has no follow-up, and no native worker takes its place.
+            let mut again = review.clone();
+            again["continue_run"] = run["id"].clone();
+            let err = core.call("agent.run", again).unwrap_err();
+            assert!(err.to_string().contains("no resumable session"), "{err}");
+            let mut failing = review.clone();
+            failing["task"] = json!("error-first child-prompt");
+            let failed = core.finish("", failing);
+            let said = "pi-subagents: original child failure";
+            assert_eq!(failed["error"]["message"], said);
+            assert_eq!(failed["attempts"], json!([]));
+            assert_eq!(rig.model_calls().len(), 4);
+            // Neither run counts for the native route. Nor does the native one, whose CLI
+            // says that it served another model.
+            for (mut ask, runs) in [(native, Value::Null), (review.clone(), json!(2))] {
+                ask["details"] = json!(true);
+                let row = core.call("route.resolve", ask).unwrap()["routes"][0].take();
+                assert_eq!(row["evidence_28d"]["runs"], runs, "{row}");
+                assert!(row["observed"]["reviewed"].is_null(), "{row}");
+            }
+            // Committed, the change needs a `base` to be one.
+            rig.git(&["commit", "-qm", "c"]);
+            assert!(core.call("agent.run", review.clone()).is_err());
+            review["base"] = json!("HEAD~1");
+            let (_, sent) = given(&core.finish("", review));
+            let sent = sent.as_str().unwrap();
+            assert!(sent.contains("Changes since `HEAD~1`") && sent.contains("+goodbye"));
+        }
+
+        // Nor does a child that works make up for a native Pi that does not.
+        for task in ["FAKE=garbage", "FAKE=garbage again"] {
+            let garbage = core.finish(task, native.clone());
+            assert_eq!(kind(&garbage), "malformed_output", "{garbage}");
+        }
+        assert_eq!(core.finish("child-prompt", leaf)["status"], "succeeded");
+        assert_eq!(standing(&mut core), (json!("codex"), json!("supported")));
         drop(quit);
     });
 }
@@ -2305,6 +3191,30 @@ fn a_login_that_became_a_key_since_the_last_look_is_not_used() {
     assert_eq!(c.wait(&held)["status"], "succeeded");
     assert_eq!(kind(&c.wait(&queued)), "billing_blocked");
     assert_eq!(rig.model_calls().len(), 1);
+
+    // After a run on it, routing reads a login anew for the next one. A previewed route
+    // is read once more before its call all the same; no other start waits for that.
+    fs::remove_file(rig.home.join("codex.account")).unwrap();
+    c.call("providers.list", json!({"refresh": true})).unwrap();
+    let review = |more: Value| json!({"action": "review", "provider": "codex", "model": "gpt-9-sol", "requirements": more});
+    let mut preview = review(json!({}));
+    (preview["task"], preview["cwd"]) = (json!("look"), json!(rig.repo));
+    preview["details"] = json!(true);
+    let route = c.call("route.resolve", preview).unwrap()["routes"][0]["route_id"].take();
+    let looks = || rig.read("calls").matches("codex --version").count();
+    for (requirements, expected) in [(json!({"route_id": route}), 2), (json!({}), 1)] {
+        fs::remove_file(rig.home.join("open")).unwrap();
+        let calls = rig.model_calls().len();
+        let held = c.run("FAKE=gate", json!({"provider": "codex"}));
+        crate::rig::eventually("codex works", || rig.model_calls().len() > calls);
+        let queued = c.run("look", review(requirements));
+        let before = looks();
+        rig.put("open", "");
+        for id in [&held, &queued] {
+            assert_eq!(c.wait(id)["status"], "succeeded");
+        }
+        assert_eq!(looks() - before, expected);
+    }
 }
 
 #[test]

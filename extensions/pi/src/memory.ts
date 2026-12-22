@@ -94,7 +94,10 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">, sessionGuard:
 				const source = ask ? "user_confirmed" : "inferred";
 				const keep = { ...(given ? { scope: given } : old ? {} : { scope }), ...(kind ? { kind } : {}), ...(key ? { key } : {}) };
 				const { entry, known, similar = [] } = await core.call("memory.save", { cwd, ...keep, ...citation, source, content: words, ...(id ? { replace: id } : {}) });
-				if (!known) ctx.ui.notify(`OMS will remember ${said(entry)}. Ask to forget it, or remove it under memory in /oms.`, "info");
+				// Another case or spacing may keep the id. Only the words that came back tell: an older core returns the old ones.
+				const corrected = known && old?.id === entry.id && old.content !== entry.content;
+				if (!known || corrected) ctx.ui.notify(`OMS will remember ${said(entry)}. Ask to forget it, or remove it under memory in /oms.`, "info");
+				if (corrected) return text(`Corrected ${entry.id} in place (${entry.source.replace("_", " ")}).`);
 				if (known) {
 					// Older cores return the duplicate without retiring the original.
 					const change = id && id === entry.replaces ? `; ${id} is obsolete` : "";

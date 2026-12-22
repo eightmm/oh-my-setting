@@ -1426,6 +1426,20 @@ fn the_end_of_a_long_log_survives_and_any_part_can_be_read() {
             .unwrap()
             .all(|f| !f.unwrap().file_name().to_string_lossy().starts_with("tail"))
     );
+
+    // So does a failure among passed cases, though its time begins like a total of zero.
+    let command = "seq -f 'case %.0f passed 0.41s' 1 200; echo 'case 201 failed 0.42s'; \
+                   seq -f 'case %.0f passed 0.40s' 202 400; echo '399 passed, 1 failed'; exit 1";
+    let run = finish(&mut c, &rig, command, json!({}));
+    assert_eq!(
+        (&run["status"], &run["exit_code"]),
+        (&json!("failed"), &json!(1))
+    );
+    let summary = run["summary"].as_str().unwrap();
+    assert!(
+        summary.len() <= 2500 && summary.contains("\ncase 201 failed 0.42s\n"),
+        "{summary}"
+    );
 }
 
 #[test]
