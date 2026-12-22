@@ -640,29 +640,60 @@ fn child_profile(paths: &Paths) -> Tool {
 }
 
 fn packages(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Vec<Tool> {
-    let ours = std::fs::read_to_string(paths.state.join("packages")).unwrap_or_default();
+    let ours = child::read(&paths.state.join("packages"), 65536);
     let one = |(display, name, tested): (&'static str, &str, &str)| {
-        let install = format!("scripts/install.sh --with {}", &display["Pi ".len()..]);
-        let Some((source, on)) = listed.iter().find(|(s, _)| npm_name(s) == Some(name)) else {
+        let label = &display["Pi ".len()..];
+        let install = format!("scripts/install.sh --with {label}");
+        let mut entries = listed.iter().filter(|(s, _)| npm_name(s) == Some(name));
+        let Some((source, on)) = entries.next() else {
             return Tool::new(display, "available", format!("install it: {install}"));
         };
-        let manifest = agent
+        let ours = match &ours {
+            Ok(record) => record
+                .as_deref()
+                .unwrap_or_default()
+                .lines()
+                .any(|l| l == source),
+            Err(e) => return Tool::new(display, NOT_CONFIGURED, e.to_string()),
+        };
+        // The installer refuses its own pin over other files until they are removed. It
+        // removes by name, so also a second entry, which may be the user's.
+        let fix = if entries.next().is_some() {
+            "Pi's settings name it more than once".into()
+        } else if *source == format!("npm:{name}@{tested}") {
+            format!("run scripts/install.sh --without {label}, then --with {label}")
+        } else {
+            format!("run {install}")
+        };
+        let file = agent
             .join("npm/node_modules")
             .join(name)
             .join("package.json");
-        let manifest = file_json(&manifest).unwrap_or_default();
-        let Some(version) = manifest["version"].as_str() else {
-            let note = format!("{source} is in Pi's settings but its files are missing");
+        let manifest: Value = match child::read(&file, 65536) {
+            Err(e) => return Tool::new(display, NOT_CONFIGURED, e.to_string()),
+            Ok(text) => {
+                serde_json::from_str(text.as_deref().unwrap_or_default()).unwrap_or_default()
+            }
+        };
+        // Only ours, and not where it is switched off: a new copy would be on.
+        let mend = ours && *on;
+        // To the installer, a manifest of another package is damage too.
+        let other = manifest["name"].as_str() != Some(name);
+        let Some(version) = manifest["version"].as_str().filter(|_| !other) else {
+            let mut note =
+                format!("{source} is in Pi's settings but its files are missing or damaged");
+            if mend {
+                note += &format!("; {fix}");
+            }
             return Tool::new(display, NOT_INSTALLED, note);
         };
-        let ours = ours.lines().any(|l| l == source);
         let owner = if ours { "installed by OMS" } else { "yours" };
         let (state, note) = if !on {
             ("disabled", owner.into())
         } else if version == tested {
             (READY, owner.into())
         } else if ours {
-            (UNSUPPORTED, format!("tested with {tested}; run {install}"))
+            (UNSUPPORTED, format!("tested with {tested}; {fix}"))
         } else {
             (UNSUPPORTED, format!("{owner}; tested with {tested}"))
         };

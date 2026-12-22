@@ -312,7 +312,7 @@ fn open(path: &Path) -> std::result::Result<Option<fs::File>, Fault> {
 }
 
 /// The text of a file of less than `most` bytes; the rest of a longer one could say anything.
-fn read(path: &Path, most: u64) -> std::result::Result<Option<String>, Fault> {
+pub fn read(path: &Path, most: u64) -> std::result::Result<Option<String>, Fault> {
     let Some(file) = open(path)? else {
         return Ok(None);
     };

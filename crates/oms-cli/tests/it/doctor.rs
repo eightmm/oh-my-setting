@@ -79,7 +79,10 @@ esac"#,
         ("@howaboua/pi-unicode-charts", "0.1.6"),
     ] {
         let file = format!(".pi/agent/npm/node_modules/{name}/package.json");
-        rig.put(&file, &format!(r#"{{"version":"{version}"}}"#));
+        rig.put(
+            &file,
+            &format!(r#"{{"name":"{name}","version":"{version}"}}"#),
+        );
     }
     rig.put(
         ".local/state/oms/packages",
@@ -236,6 +239,91 @@ fn doctor_reads_pis_settings_as_pi_does_and_claims_nothing_it_did_not_see() {
     rig.env
         .push(("PI_CODING_AGENT_DIR".into(), "~/else".into()));
     assert!(line(&deep(&rig), "Pi mobile").contains("its files are missing"));
+}
+
+#[test]
+fn doctor_advises_for_a_package_only_what_the_installer_would_do() {
+    let rig = rigged();
+    let packages = [
+        ("lsp", "@ian-pascoe/pi-lsp", "0.15.6"),
+        ("mobile", "pi-mobile", "0.4.0"),
+        ("charts", "@howaboua/pi-unicode-charts", "0.1.7"),
+    ];
+    let fill = |text: &str, (label, name, tested): (&str, &str, &str)| {
+        text.replace("PIN", &format!("npm:{name}@{tested}"))
+            .replace("OLD", &format!("npm:{name}@0.0.9"))
+            .replace("TESTED", tested)
+            .replace("LABEL", label)
+            .replace("NAME", name)
+    };
+    let (pin, older, both) = (r#""PIN""#, r#""OLD""#, r#""PIN","OLD""#);
+    let off = r#"{"source":"PIN","extensions":[]}"#;
+    let old = r#"{"name":"NAME","version":"0.0.9"}"#;
+    let other = r#"{"name":"pi-other","version":"TESTED"}"#;
+    let (unsupported, gone) = ("unsupported version", "not installed");
+    let tested = "tested with TESTED";
+    let bad = "PIN is in Pi's settings but its files are missing or damaged";
+    let with = "run scripts/install.sh --with LABEL";
+    let again = "run scripts/install.sh --without LABEL, then --with LABEL";
+    let twice = "Pi's settings name it more than once";
+    // Pi's settings, the installer's record and the manifest, if any; then the row.
+    for (listed, record, manifest, state, note) in [
+        // Alone, --with refuses its own pin over other files.
+        (pin, "PIN", old, unsupported, vec![tested, again]),
+        (pin, "PIN", other, gone, vec![bad, again]),
+        (
+            pin,
+            "PIN",
+            r#"{"version":"TESTED"}"#,
+            gone,
+            vec![bad, again],
+        ),
+        (pin, "PIN", "{", gone, vec![bad, again]),
+        (pin, "PIN", "", gone, vec![bad, again]),
+        // It upgrades an older one of its own.
+        (older, "OLD", old, unsupported, vec![tested, with]),
+        // The user's own stays, also one beside ours, which --without would take too.
+        (pin, "OLD", old, unsupported, vec!["yours", tested]),
+        (pin, "OLD", "{", gone, vec![bad]),
+        (both, "PIN", old, unsupported, vec![tested, twice]),
+        // What is switched off would come back switched on.
+        (off, "PIN", old, "disabled", vec!["installed by OMS"]),
+        (off, "PIN", "{", gone, vec![bad]),
+    ] {
+        let all = |text: &str, by: &str| packages.map(|p| fill(text, p)).join(by);
+        let settings = format!(r#"{{"packages":[{}]}}"#, all(listed, ","));
+        rig.put(".pi/agent/settings.json", &settings);
+        rig.put(".local/state/oms/packages", &all(record, "\n"));
+        for p in packages {
+            let file = format!(".pi/agent/npm/node_modules/{}/package.json", p.1);
+            rig.put(&file, &fill(manifest, p));
+            if manifest.is_empty() {
+                fs::remove_file(rig.home.join(file)).unwrap();
+            }
+        }
+        let tools = rig.json(&["doctor"])["tools"].take();
+        for p in packages {
+            let mut rows = tools.as_array().unwrap().iter();
+            let row = rows.find(|t| t["name"] == format!("Pi {}", p.0)).unwrap();
+            let want = (&json!(state), &json!(fill(&note.join("; "), p)));
+            assert_eq!((&row["state"], &row["note"]), want, "{listed} {manifest}");
+        }
+    }
+    // There, but not to be read, is not the same as damaged.
+    let settings = fill(r#"{"packages":["PIN"]}"#, packages[1]);
+    rig.put(".pi/agent/settings.json", &settings);
+    let file = rig
+        .home
+        .join(".pi/agent/npm/node_modules/pi-mobile/package.json");
+    fs::remove_file(&file).unwrap();
+    fs::create_dir(&file).unwrap();
+    let all = lines(&rig);
+    let row = line(&all, "Pi mobile");
+    assert!(
+        row.contains("not configured") && row.contains("cannot read"),
+        "{row}"
+    );
+    assert!(!row.contains("install.sh"), "{row}");
 }
 
 #[test]
