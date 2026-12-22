@@ -123,7 +123,8 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
     let (mut errors, mut tried) = (0, 0);
     let (mut looked, mut passed, mut was_open) = (false, None, false);
     let mut claimed: Option<String> = None;
-    let short = scrub::head(&here.commit, 8);
+    let commit = clean(&here.commit, false);
+    let short = scrub::head(&commit, 8);
     loop {
         let mut reading = github::status(store, here, !looked).await?;
         // Others may have looked meanwhile.
@@ -164,7 +165,7 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
             return Ok(Verdict::Good(format!(
                 "PR #{} is at {} now, not at {short}; {short} is not followed any more",
                 pull.number,
-                scrub::head(&pull.commit, 8)
+                scrub::head(&clean(&pull.commit, false), 8)
             )));
         }
         if reviews && let Some(pull) = open {
@@ -282,7 +283,8 @@ fn line_of(pull: &Pull, seen: &Hosted) -> String {
 }
 
 fn line(seen: &Hosted) -> String {
-    let short = scrub::head(&seen.commit, 8);
+    let commit = clean(&seen.commit, false);
+    let short = scrub::head(&commit, 8);
     if seen.pushed_at.is_none() {
         return format!("{short} is not on GitHub");
     }
