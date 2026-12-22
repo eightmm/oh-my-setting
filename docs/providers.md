@@ -907,11 +907,13 @@ and work that was already there does not.
 
 - `off`: the default.
 - `manual`: says when a change is worth a review. `/oms advisor now` asks for one.
-- `smart`: reviews code when a check failed on the way, the request mentions a
+- `smart`: reviews code when a check failed without a successful rerun of the
+  same command in that turn (tracks up to 32 distinct unresolved checks), the request mentions a
   review, at least 3 code files or 30 lines changed. Prose, lock files and layout
   do not count. It cannot tell that a short change is numerically delicate; use
   `now` for that.
 - `always`: reviews every turn that changed a file.
 
-The same change is reviewed once. Advice waits for your next prompt and starts no
+The advisor skips duplicates of the last 256 automatic review requests.
+Advice waits for your next prompt and starts no
 turn of its own, so it cannot trigger another review.

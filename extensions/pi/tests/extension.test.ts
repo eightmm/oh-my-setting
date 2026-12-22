@@ -671,6 +671,13 @@ run("the advisor looks at what a turn changed, however it was changed", async (r
 	await turn("typo", () => file("small.py", 2));
 	await turn("format", () => file("big.py", 40, "x  =  1\n\n"));
 	assert.deepEqual(r.calls(), [], "small, prose or layout only");
+	await r.emit("before_agent_start", { prompt: "fix a typo", messageType: "user" });
+	for (const isError of [true, false]) {
+		await r.emit("tool_result", { toolName: "bash", input: { command: "cargo test" }, isError });
+	}
+	file("tiny.py", 1);
+	await r.emit("agent_settled");
+	assert.equal(r.messages.length, 0, "a recovered check alone must not trigger a review");
 	await turn("write the solver", () => file("solver.py", 40, "solve = 2\n"));
 	const remarks = () => r.notes.filter((note) => note.includes("has remarks")).length;
 	await until("advice", () => remarks() === 1);

@@ -1,6 +1,7 @@
 // Decides whether another model should look at what a turn changed. It compares
 // the files themselves, so shell commands, formatters, generators, Git and other
 // extensions count, and changes from before the turn do not.
+import { createHash } from "node:crypto";
 import type { Changes } from "./protocol.ts";
 
 export const MODES = ["off", "manual", "smart", "always"] as const;
@@ -17,13 +18,18 @@ const FILES = 3;
 export type Look = (since?: string) => Promise<Changes>;
 export type Verdict = { base: string; why: string; run: boolean };
 
+function remember(keys: Set<string>, key: string, limit: number) {
+	keys.add(key);
+	if (keys.size > limit) keys.delete(keys.values().next().value!);
+}
+
 export class Advisor {
 	mode: Mode = "off";
 	prompt = "";
 	/** The last change seen, reviewed or not, for `/oms advisor now`. */
 	last: string | undefined;
 	private before: string | undefined;
-	private failed = false;
+	private readonly failed = new Set<string>();
 	private readonly seen = new Set<string>();
 
 	set(mode: Mode): void {
@@ -33,15 +39,18 @@ export class Advisor {
 
 	async begin(look: Look, prompt?: string): Promise<void> {
 		if (prompt !== undefined) this.prompt = prompt;
-		this.failed = false;
+		this.failed.clear();
 		this.before = undefined;
 		if (this.mode !== "off") this.before = (await look()).tree ?? undefined;
 	}
 
-	/** A check that failed on the way hints at logic that was not obvious. */
+	/** A red-to-green check is progress. Keep only turn-local fingerprints. */
 	ran(tool: string, input: unknown, isError: boolean): void {
 		const command = (input as { command?: unknown } | undefined)?.command;
-		if (isError && tool === "bash" && typeof command === "string" && CHECK.test(command)) this.failed = true;
+		if (!this.before || tool !== "bash" || typeof command !== "string" || !CHECK.test(command)) return;
+		const key = createHash("sha256").update(command.trim()).digest("hex");
+		if (isError) remember(this.failed, key, 32);
+		else this.failed.delete(key);
 	}
 
 	async settle(look: Look): Promise<Verdict | undefined> {
@@ -56,7 +65,7 @@ export class Advisor {
 		const why = this.mode === "always" ? "every change" : this.reason(files);
 		if (!why) return undefined;
 		const run = this.mode !== "manual";
-		if (run) this.seen.add(base);
+		if (run) remember(this.seen, base, 256);
 		return { base, why, run };
 	}
 
@@ -66,7 +75,7 @@ export class Advisor {
 		if (!code.length) return undefined;
 		const lines = code.reduce((sum, f) => sum + (f.added ?? 0) + (f.deleted ?? 0), 0);
 		if (ASKED.test(this.prompt)) return "the request mentions a review";
-		if (this.failed) return "a check failed on the way";
+		if (this.failed.size) return "a check failed without a successful rerun";
 		if (code.length >= FILES) return `${code.length} code files changed`;
 		return lines >= LINES ? `${lines} lines of code changed` : undefined;
 	}
