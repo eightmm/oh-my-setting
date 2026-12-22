@@ -3759,3 +3759,53 @@ fn randomized_batch_stress() {
         );
     }
 }
+
+#[test]
+fn memory_prompt_rechecks() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let cwd = rig.repo.display().to_string();
+    let note = json!({"cwd": cwd, "scope": "project", "kind": "environment",
+        "content": "the toolchain is nightly", "source": "inferred"});
+    let note = c.call("memory.save", note).unwrap();
+    let id = note["entry"]["id"].as_str().unwrap();
+    // Age the only note between sessions, with the writer stopped.
+    drop(c);
+    let book = ".local/state/oms/memory/entries.jsonl";
+    let mut row: Value = serde_json::from_str(&rig.read(book)).unwrap();
+    assert_eq!(row["id"], id);
+    row["last_verified"] = json!(row["last_verified"].as_i64().unwrap() - 40 * 86_400);
+    let aged = format!("{row}\n");
+    rig.put(book, &aged);
+    let mut c = rig.serve();
+    for prefer in ["", "deploy database"] {
+        let filled = c
+            .call("memory.recall", json!({"cwd": cwd, "prefer": prefer}))
+            .unwrap();
+        assert_eq!(filled["entries"], json!([]), "{filled}");
+    }
+    // One sharing a word is shown, with its recheck assessment.
+    let matched = c
+        .call("memory.recall", json!({"cwd": cwd, "prefer": "nightly"}))
+        .unwrap();
+    assert_eq!(
+        matched["assessments"][id],
+        json!({"confidence": "recheck", "relevance": 1}),
+        "{matched}"
+    );
+    assert!(
+        matched["text"]
+            .as_str()
+            .unwrap()
+            .contains("recheck before use"),
+        "{matched}"
+    );
+    // An explicit list still shows it, and nothing was deleted.
+    let listed = c.call("memory.recall", json!({"cwd": cwd})).unwrap();
+    assert_eq!(listed["entries"][0]["id"], id);
+    assert_eq!(
+        rig.read(book),
+        aged,
+        "recall must not renew or delete the note"
+    );
+}
