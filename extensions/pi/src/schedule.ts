@@ -144,9 +144,10 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			}
 			if (action !== "add") {
 				if (!id) throw new Error(`${action} needs the id of a schedule.`);
-				const [s] = (await core.call("schedule.list", { id })).schedules;
-				if (!s) throw new Error(`no schedule \`${id}\``);
-				const ask = action === "resume" && (s.do.kind === "agent" || s.when.kind === "every" || s.when.kind === "daily");
+				// Only resuming can need the user's yes, to what is stored. The core refuses an unknown id itself.
+				const s = action === "resume" ? (await core.call("schedule.list", { id })).schedules[0] : undefined;
+				if (action === "resume" && !s) throw new Error(`no schedule \`${id}\``);
+				const ask = !!s && (s.do.kind === "agent" || s.when.kind === "every" || s.when.kind === "daily");
 				if (ask && !(await yes(question(s)))) return text("The user said no; it stays paused.");
 				current();
 				const { schedule } = await core.call("schedule.set", { id, op: action, ...(ask ? { approved: true } : {}) });
@@ -183,15 +184,20 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 	const waiting = new Map<string, { id: string; due: number }>();
 	function reconcile(ctx: ExtensionContext): void {
 		if (!waiting.size) return;
+		const session = ctx.sessionManager.getSessionId();
+		const current = sessionGuard(session);
 		for (const entry of ctx.sessionManager.getBranch()) {
 			if (entry.type !== "custom_message" || entry.customType !== SHOWN) continue;
 			const seen = entry.details as { schedule?: Partial<Schedule>; fire?: Partial<Fire> } | undefined;
-			if (seen?.schedule?.session !== ctx.sessionManager.getSessionId()) continue;
+			if (seen?.schedule?.session !== session) continue;
 			const key = `${seen.schedule.id}:${seen.fire?.due}`;
 			const receipt = waiting.get(key);
 			if (!receipt) continue;
 			waiting.delete(key);
 			void core.call("schedule.set", { ...receipt, op: "delivered" }).catch(() => {
+				// A late failure must not use a context whose session has left. The
+				// book keeps the fire, so reopening that session can still confirm it.
+				try { current(); } catch { return; }
 				ctx.ui.notify(`Could not confirm delivery of ${receipt.id}. The schedule remains in the Agent Hub.`, "warning");
 			});
 		}

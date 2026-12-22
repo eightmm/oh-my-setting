@@ -7,6 +7,7 @@ import { Notifier } from "../src/notify.ts";
 import { Consent } from "../src/consent.ts";
 import { Core, findCore, kept, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
+import { schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, EVENT_KINDS, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
@@ -1121,11 +1122,19 @@ run("work for later is set from the user's words, agents and repeats only with t
 	const listed = body(await plan({ action: "list" })).split("\n");
 	assert.equal(listed.length, 2);
 	assert.match(listed[1] ?? "", new RegExp(`^${id} active · daily 09:00 · next [^·]+ · until [^·]+ · review on codex, gpt-9-sol: check CI$`));
-	assert.match(body(await plan({ action: "pause", id })), /^s\w+ paused/);
-	// Resuming agent work asks again.
-	answer = false;
-	assert.equal(body(await plan({ action: "resume", id })), "The user said no; it stays paused.");
-	assert.match(body(await plan({ action: "cancel", id })), /cancelled/);
+	const calls = mock.method(Core.prototype, "call");
+	try {
+		assert.match(body(await plan({ action: "pause", id })), /^s\w+ paused/);
+		// Resuming agent work asks again.
+		answer = false;
+		assert.equal(body(await plan({ action: "resume", id })), "The user said no; it stays paused.");
+		assert.match(body(await plan({ action: "cancel", id })), /cancelled/);
+		await assert.rejects(plan({ action: "cancel", id: "s0" }), /no schedule `s0`/);
+	} finally {
+		calls.mock.restore();
+	}
+	// Only the resume looks the schedule up first, for its dialog.
+	assert.deepEqual(calls.mock.calls.map((call) => call.arguments[0]), ["schedule.set", "schedule.list", "schedule.set", "schedule.set"]);
 
 	// When the reminder is due the session gets it, once, and it starts a turn.
 	const file = join(r.home, ".local/state/oms/schedules/book.json");
@@ -1276,6 +1285,27 @@ run("a pending approval cannot create or resume a schedule after the session lea
 	await plan({ action: "pause", id });
 	await held({ action: "resume", id }, "new");
 	assert.equal(book()[0].state, "paused");
+});
+
+test("a failed delivery receipt is told in its own session, never in the one that follows", async () => {
+	const notes: string[] = [];
+	const branch: object[] = [];
+	const receipts: ((error: Error) => void)[] = [];
+	const pi = { on: () => {}, sendMessage: (message: object) => branch.push({ ...message, type: "custom_message" }) };
+	const core = { call: () => new Promise((_, reject) => receipts.push(reject)) };
+	let here = true;
+	const guard = () => () => assert.ok(here, "Session changed");
+	const { fired } = schedules(pi as never, core as never, () => false, () => true, guard);
+	const ctx = { sessionManager: { getSessionId: () => "here", getBranch: () => branch }, ui: { notify: (note: string) => notes.push(note) } };
+	const schedule = { id: "s1", session: "here", created_at: 1, when: { kind: "every", minutes: 5 }, do: { kind: "remind", text: "stretch" } };
+	for (const due of [1, 2]) fired({ schedule, fire: { due, outcome: "reminded" }, earlier: false } as never, ctx as never);
+	assert.equal(receipts.length, 2);
+	for (const fail of receipts) {
+		fail(new Error("another process holds the schedules"));
+		await new Promise((next) => setImmediate(next));
+		here = false; // The second reply comes after /new.
+	}
+	assert.deepEqual(notes, ["Could not confirm delivery of s1. The schedule remains in the Agent Hub."]);
 });
 
 test("the status asks for this session's runs by session, so other sessions cannot push them out", async () => {
