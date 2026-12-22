@@ -1157,7 +1157,10 @@ or reloaded session has them already. `oms_memory`, which `tool_search` loads, r
 rest by words of two or more letters, its query redacted the same way. Words match whole,
 against a note's text, key and kind, so "in" finds no note with "inside". A nonblank search that leaves no words
 of at least two letters or digits after redaction returns nothing, not every
-note. Omitting the search lists notes; prompt ranking still fills unused places.
+note. Omitting the search lists notes. Automatic prompt ranking fills unused
+places except with inferred environment notes due for rechecking. They are
+suggested only on a word match, even when the prompt is empty or too short to
+match. This never hides a user-backed note or changes explicit recall or history.
 A note not confirmed for over 30 days says
 how long ago that was, in days, months or years (`[project fact, inferred, 4 months]`).
 Repeating an inference does not renew a verification date. Old environment notes
