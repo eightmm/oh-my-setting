@@ -948,6 +948,65 @@ took 37 and 252 in a folder of 9,500 small files; one of over 10,000 entries is 
 **Start.** Four rounds in turn, 2 starts each, median ms: Pi alone 223, with the old build
 284 and, as a control, 284, with the new one 295. No difference between the two is shown.
 
+## Local models: offer, trial and checks (2026-12-23)
+
+Compared with `f9cf74b93` on one Linux computer, with the real Pi and a local Qwen4 (vLLM)
+in cells without other providers or network. No commercial model was called. Tasks are the
+made-up ones of the earlier comparisons unless said otherwise.
+
+**With and without OMS, delegation left to the model.** 40 tasks, twice each. It never
+delegated. Both sides passed 39 of 80. Median input tokens per run:
+
+| Tasks | Native Pi | With OMS | Passed, native / OMS |
+| --- | ---: | ---: | ---: |
+| Small questions and edits (s) | 6,643 | 13,457 | 18 / 18 |
+| Small tasks, other set (x) | 7,842 | 16,690 | 8 / 7 |
+| Two independent fixes (p) | 76,507 | 64,457 | 8 / 9 |
+| Chains of dependent steps (k) | 155,718 | 134,128 | 5 / 5 |
+
+So a goal of at most 10% over native Pi for simple tasks is not met: OMS adds about 1,000
+tokens to each request (the first: 1,420 before, 2,451 with it), and those runs are 4 to 5
+requests. In the longer
+ones the spread between runs is larger than the difference. Sums are left out, as one
+native run looped to 95 million tokens.
+
+**A real project.** 8 past bugs of a Python project of the user's, each in a disposable
+copy, judged by the tests of the real fix: 5 of 8 passed on both sides, median 69 s
+native and 97 s with OMS. One run each, too few to rank them.
+
+**Asked to delegate.** 10 tasks with two independent parts, twice each, all three at once
+under the same load. The third had first passed `oms models --try`:
+
+| | Before | After | After, model tried first |
+| --- | ---: | ---: | ---: |
+| Runs in which a worker worked | 4 | 15 | 20 |
+| Tool errors in all | 98 | 109 | 38 |
+| Passed, of 20 | 12 | 12 | 8 |
+| Wrong answer | 7 | 5 | 7 |
+| Right, but files nobody asked for | 1 | 3 | 5 |
+| Median seconds | 35.6 | 84.8 | 73.9 |
+| Median input tokens, workers included | 128,965 | 172,917 | 205,968 |
+
+Delegation now happens where it was refused before, but giving small work to the same
+model takes about twice as long and is not more often right. Workers add test files, which
+these graders count as a fault. On 3 pairs of the real project's bugs, twice each, 4 of 6
+passed both natively (145 s) and delegated (189 s).
+
+**Checks that name the repository's path.** In the runs before the fix, 15 of 23 checks
+named files by their absolute path, and all 15 failed because the path was not there; the 8
+relative ones passed. In the last measurement 12 of 16 such checks passed; the other 4, and
+2 of 3 failed relative ones, found no `python` or `pytest`, as that project's `.venv` was not
+in `sandbox_read`.
+
+**The trial** (`oms models --try`) took about 30 s and passed all three steps with Qwen4 in
+each of 4 runs. It covers a write with a check, a review and a verification. Structured
+output, follow-ups, cancelling, time limits and context size are not tried. Its small runs count
+in the 28 days of run times that rank routes.
+
+The first two comparisons ran on a build before the last review fixes. The delegated ones
+ran on `b88b7c9a2`; the one change since is what Git reads at the repository's path. An
+earlier runner ended a session while workers still ran; its delegated runs were discarded.
+
 ## Not measured
 
 Gemini models (their allowance was spent) and Google AI Ultra in Pi (no login),
