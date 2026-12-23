@@ -1948,6 +1948,48 @@ run("a newer duplicate reply clears a reset, and abort wins over a reset in flig
 	}
 });
 
+run("a duplicate can first reveal a reset, but its late reply cannot revive an ended run", async (r) => {
+	const ask = { action: "ask", task: "FAKE=gate", provider: "codex" };
+	const call = Core.prototype.call;
+	let waiting = false, joins = 0;
+	const core = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.wait") waiting = true;
+		const result = await call.apply(this, args);
+		if (args[0] !== "agent.run") return result;
+		const { run, duplicate } = result as Methods["agent.run"][1];
+		if (duplicate) {
+			Object.assign(run, { seq: (run.seq ?? 0) + 1, status: "waiting", resume_at: 4102444800 });
+			if (++joins === 2) {
+				const options = this["options"];
+				const notice = options.onNotice;
+				let ended = false;
+				const spy = mock.method(options, "onNotice", (event: Parameters<typeof notice>[0]) => {
+					notice(event);
+					if (event.method === "agent.finished" && event.params.run.id === run.id) ended = true;
+				});
+				try {
+					writeFileSync(join(r.home, "open"), "");
+					await until("the real result before the stale reply", () => ended);
+				} finally {
+					spy.mock.restore();
+				}
+			}
+		}
+		return result;
+	});
+	try {
+		const first = r.tool("oms_agents", ask);
+		await until("the caller is waiting", () => waiting && r.calls().length === 1);
+		assert.match(body(await r.tool("oms_agents", ask)), /waits for its plan/);
+		const late = await r.tool("oms_agents", ask);
+		assert.match(body(late), /let through/);
+		assert.match(body(await first), /waits for its plan/);
+		assert.equal(r.calls().length, 1);
+	} finally {
+		core.mock.restore();
+	}
+});
+
 run("aborting a call that joined a background run leaves the run and its one report alone", async (r) => {
 	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
 	const { id } = (await r.tool("oms_agents", { ...ask, background: true })).details.run;

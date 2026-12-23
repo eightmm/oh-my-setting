@@ -358,6 +358,10 @@ export default function oms(pi: ExtensionAPI): void {
 		earlyReset.delete(run.id);
 		if (reset && reset.seq >= (run.seq ?? 0)) Object.assign(run, reset);
 		live.set(run.id, run);
+		// A duplicate snapshot can reveal a reset before its older progress notice.
+		if (run.resume_at) {
+			for (const waiter of waiters.get(run.id) ?? []) waiter.heard(format.clean(run.activity ?? ""), run.resume_at);
+		}
 		if (current?.resume_at || run.resume_at) refresh();
 	}
 
@@ -641,7 +645,11 @@ export default function oms(pi: ExtensionAPI): void {
 			const told = await tell(request, call);
 			if (told) return reply(told, live.get(id as string));
 			const { run: started, duplicate } = await consent.start(ctx, request, start, signal);
-			const run = live.get(started.id) ?? started;
+			const run = ended.get(started.id) ?? live.get(started.id) ?? started;
+			if (!isLive(run) && (!detached || duplicate)) {
+				known(run);
+				return reply(format.report(run), run);
+			}
 			// What it says when it has to wait for the run it follows up.
 			const after = run.status === "waiting" && !run.resume_at && id ? ` It is queued: it starts on that session when ${id} has ended, and ${id}'s own result does not cover it.` : "";
 			if (detached) {
@@ -666,7 +674,7 @@ export default function oms(pi: ExtensionAPI): void {
 				reject,
 			};
 			const reset = !signal?.aborted && run.resume_at;
-			const calls = reset ? undefined : waitingFor(run.id).add(waiter);
+			const calls = reset || (duplicate && signal?.aborted) ? undefined : waitingFor(run.id).add(waiter);
 			try {
 				const done = reset || await promise;
 				if (!done) return reply(`Stopped waiting for ${run.id} without cancelling it: an earlier call started it, and its result arrives as that call said.`, live.get(run.id) ?? run);
