@@ -728,6 +728,8 @@ impl Manager {
             Ok(())
         })?;
         crate::usage::judged(&self.store, id, verdict);
+        // What a model has shown is read from the records again.
+        *lock(&self.verified) = None;
         Ok(run)
     }
 

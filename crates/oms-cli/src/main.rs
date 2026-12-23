@@ -32,6 +32,7 @@ macro_rules! say {
     }};
 }
 
+mod attempt;
 mod bench;
 mod ci;
 mod clusters;
@@ -89,6 +90,10 @@ enum Command {
         /// Expand grouped variants and named-only models, one per row.
         #[arg(long)]
         all: bool,
+        /// Give this local model a small change, review and verification in a throwaway
+        /// repository. Unnamed work of the kinds it manages can go to it from then on.
+        #[arg(long = "try", value_name = "MODEL", conflicts_with = "all")]
+        attempt: Option<String>,
     },
     /// Run one agent and print its result.
     Run(Run),
@@ -768,7 +773,25 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 tools.iter().for_each(|t| say!("{}", t.line()));
             }
         }
-        Command::Models { provider, all } => {
+        Command::Models {
+            provider,
+            attempt: Some(model),
+            ..
+        } => {
+            let done = attempt::run(&manager, provider.as_deref().unwrap_or("pi"), &model).await?;
+            let good = done.iter().all(|step| step["ok"] == true);
+            if json {
+                show(json!(done));
+            } else {
+                for step in &done {
+                    let text = |key: &str| step[key].as_str().unwrap_or_default().to_owned();
+                    let how = if step["ok"] == true { "ok" } else { "failed" };
+                    say!("{:<7} {how} {}", text("kind"), text("why"));
+                }
+            }
+            return Ok(ExitCode::from(u8::from(!good)));
+        }
+        Command::Models { provider, all, .. } => {
             let wanted = match &provider {
                 Some(id) => {
                     manager.cfg.login(id)?;

@@ -183,6 +183,7 @@ substitute the branch your change targets.
 ```bash
 oms status                                       # providers, remaining limits and active runs
 oms models --all                                 # expand variants, not superseded releases
+oms models --try vllm/qwen4                      # let a new local model earn unnamed work, in a temporary repository
 oms run "Is this locking scheme sound?"          # ask
 oms run --action review "Check the retry logic"  # gets the uncommitted diff
 oms run --action review --base origin/main "Ready to merge?"

@@ -3990,3 +3990,68 @@ fn softer_quota_headroom_breaks_an_equal_unnamed_delegate_tie() {
     let run = c.finish("x", json!({"action": "delegate"}));
     assert_eq!(run["provider"], "codex", "{run}");
 }
+
+#[test]
+fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
+    let rig = Rig::new();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in server.incoming().flatten() {
+            use std::io::{Read, Write};
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = write!(
+                stream,
+                "HTTP/1.0 200 OK\r\n\r\n{{\"data\":[{{\"id\":\"m\"}}]}}"
+            );
+        }
+    });
+    rig.config("[routing]\npreference = \"local-only\"\n");
+    rig.put(
+        "pi.models",
+        &json!({"id":"1","data":{"models":[
+            {"provider":"loop","id":"m","baseUrl":format!("http://127.0.0.1:{port}/v1"),"contextWindow":32768},
+            {"provider":"openai-codex","id":"gpt-9","baseUrl":"https://chatgpt.com/backend-api","contextWindow":32768}
+        ]}})
+        .to_string(),
+    );
+    // It uses a tool and answers both questions, but changes no file.
+    let text = "Prints Ada Ada. The change keeps the last number only.";
+    rig.put("pi.reply", &format!(
+        "{}\n{}\n",
+        json!({"type":"tool_execution_start","toolCallId":"1","toolName":"read","args":{"path":"total.sh"}}),
+        json!({"type":"message_end","message":{"role":"assistant","model":"loop/m","content":[{"type":"text","text":text}],"stopReason":"stop"}})
+    ));
+    let plan = rig.cli(&["models", "--try", "openai-codex/gpt-9"]);
+    assert!(!plan.status.success() && rig.model_calls().is_empty());
+    let out = rig.cli(&["--json", "models", "--try", "loop/m"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let steps: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let ok: Vec<_> = (0..3).map(|i| steps[i]["ok"].as_bool()).collect();
+    assert_eq!(ok, [Some(false), Some(true), Some(true)], "{steps}");
+    assert_eq!(steps[0]["why"], "its patch did not pass the check");
+    assert_eq!(rig.git(&["status", "--porcelain"]), "");
+    // Only what it managed goes to it unnamed.
+    let mut c = rig.serve();
+    let route = |c: &mut crate::rig::Client, action: &str, mode: Option<&str>| {
+        let ask = json!({"action":action,"mode":mode,"profile":"deep","task":"x","cwd":rig.repo});
+        c.call("route.resolve", ask)
+            .map(|plan| plan["choices"][0]["model"]["id"].clone())
+    };
+    assert_eq!(route(&mut c, "review", None).unwrap(), "loop/m");
+    let refused = route(&mut c, "delegate", Some("write"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("no recent patch with a passing check"),
+        "{refused}"
+    );
+    // Nor what was turned down since.
+    c.call(
+        "agent.verdict",
+        json!({"id": steps[1]["run"], "verdict": "rejected"}),
+    )
+    .unwrap();
+    let refused = route(&mut c, "review", None).unwrap_err().to_string();
+    assert!(refused.contains("no recent review with tools"), "{refused}");
+}

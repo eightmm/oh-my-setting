@@ -94,16 +94,18 @@ pub(crate) struct Observed {
 
 impl Observed {
     pub(crate) fn record(&mut self, run: &crate::types::RunRecord, end: i64) {
-        use crate::types::Action;
+        use crate::types::{Action, Verdict};
+        // A result that was turned down shows no skill, only that it can call tools.
+        let good = run.verdict != Some(Verdict::Rejected);
         let at = |shown: bool| shown.then_some(end);
         let (tools, write) = (run.tools > 0, run.patch.is_some());
         *self = self.latest(Self {
             ran: end,
             tools: at(tools),
             wrote: at(write),
-            checked_patch: at(write && run.verified.as_ref().is_some_and(|v| v.passed)),
-            reviewed: at(tools && run.action == Action::Review),
-            verified: at(tools && run.action == Action::Verify),
+            checked_patch: at(good && write && run.verified.as_ref().is_some_and(|v| v.passed)),
+            reviewed: at(good && tools && run.action == Action::Review),
+            verified: at(good && tools && run.action == Action::Verify),
         });
     }
 
