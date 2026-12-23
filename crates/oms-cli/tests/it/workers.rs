@@ -1255,7 +1255,7 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     // It prints keys longer than the end that is kept, and more than is held at once.
     let verify = "test -f made-by-codex && touch built \"$HOME/ran\"; k='RSA PRIVATE KEY-----'; \
                   for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo \"-----BEGIN $k\"; \
-                  head -c 3000 /dev/zero | tr '\\0' M | fold; echo; echo \"-----END $k\"; done; \
+                  printf '%03000d' 0 | fold; echo; echo \"-----END $k\"; done; \
                   echo checked; exit 3";
     checked["verify"] = json!(verify);
     let a = c.run("FAKE=edit", checked);

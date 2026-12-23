@@ -88,6 +88,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	let turnTokens = 0;
 	let failure: string | undefined;
 	let continued = false;
+	/** The turn in which the model stopped the goal: it stays for the user past that turn's end. */
+	let ended: number | undefined;
 	/** What it does between turns, such as waiting for CI. */
 	let note: string | undefined;
 	let timer: NodeJS.Timeout | undefined;
@@ -455,8 +457,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				const { goal: left } = await update({ op: "clear", goal_id: target, model: true, ...(theirs ? { asked: true } : {}) });
 				halt();
 				tell(left);
-				// It stays for the user past the end of this turn too.
-				if (left) continued = true;
+				if (left) ended = turn;
 				const text = left ? `The goal is stopped: ${left.reason}. The user ends or resumes it in the Agent Hub (/oms). Report and stop.` : "The goal is cleared.";
 				return { content: [{ type: "text", text }], details: {} };
 			} else {
@@ -558,7 +559,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			context = ctx;
 			typed = 0;
 			// An ended goal stays until the user's next request has ended, so the Hub can still resume it.
-			if ((goal?.state === "met" || goal?.state === "stopped") && !continued && goal.id) return void (await update({ op: "clear", goal_id: goal.id }).catch(() => show(undefined)));
+			if ((goal?.state === "met" || goal?.state === "stopped") && !continued && ended !== turn && goal.id) return void (await update({ op: "clear", goal_id: goal.id }).catch(() => show(undefined)));
 			if (goal?.state !== "active") return;
 			const mine = turn;
 			try {
