@@ -1922,7 +1922,7 @@ run("a newer duplicate reply clears a reset, and abort wins over a reset in flig
 			// Two duplicate snapshots of the same run: first parked, then awake.
 			if (duplicate) {
 				joins++;
-				run.seq = (run.seq ?? 0) + joins;
+				run.seq = 1000 + joins; // Above all real startup notices from the gated worker.
 				if (joins === 1) Object.assign(run, { status: "waiting", resume_at: 4102444800 });
 			} else {
 				setImmediate(() => {
@@ -1958,7 +1958,7 @@ run("a duplicate can first reveal a reset, but its late reply cannot revive an e
 		if (args[0] !== "agent.run") return result;
 		const { run, duplicate } = result as Methods["agent.run"][1];
 		if (duplicate) {
-			Object.assign(run, { seq: (run.seq ?? 0) + 1, status: "waiting", resume_at: 4102444800 });
+			Object.assign(run, { seq: 1001, status: "waiting", resume_at: 4102444800 });
 			if (++joins === 2) {
 				const options = this["options"];
 				const notice = options.onNotice;
@@ -1983,7 +1983,10 @@ run("a duplicate can first reveal a reset, but its late reply cannot revive an e
 		assert.match(body(await r.tool("oms_agents", ask)), /waits for its plan/);
 		const late = await r.tool("oms_agents", ask);
 		assert.match(body(late), /let through/);
-		assert.match(body(await first), /waits for its plan/);
+		const parked = await first;
+		assert.match(body(parked), /waits for its plan/);
+		assert.equal(parked.details.state, "waiting");
+		assert.equal(parked.details.run.resume_at, 4102444800);
 		assert.equal(r.calls().length, 1);
 	} finally {
 		core.mock.restore();

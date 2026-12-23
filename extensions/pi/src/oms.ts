@@ -680,7 +680,7 @@ export default function oms(pi: ExtensionAPI): void {
 				if (!done) return reply(`Stopped waiting for ${run.id} without cancelling it: an earlier call started it, and its result arrives as that call said.`, live.get(run.id) ?? run);
 				if (typeof done === "number") {
 					announce(run.id, "result", leaf);
-					return reply(`${run.id} waits for its plan to reset at ${format.clock(done)}; its result will arrive as a message. Go on with other work.`, run);
+					return reply(`${run.id} waits for its plan to reset at ${format.clock(done)}; its result will arrive as a message. Go on with other work.`, live.get(run.id) ?? run);
 				}
 				// It may have joined one that an earlier call started in the background.
 				known(done);
