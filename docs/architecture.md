@@ -176,8 +176,8 @@ runs code the worker wrote, so it runs only inside the OMS sandbox of a Pi worke
 commands (`sandbox.rs`), around the copy: no network, an empty home, the copy the only
 writable place, and what it writes stays out of the patch. The copy's files are
 also at their paths in the repository, whose own are not shown, so a command may name
-either; not where a system folder or `sandbox_read` shows the repository, nor with over 256
-entries at its top. A goal's check command runs
+either, but what stands at the top there can be changed, not removed or replaced. It is not
+so where a system folder or `sandbox_read` shows the repository, nor with over 256 entries. A goal's check command runs
 in the same sandbox around its repository, with `/bin/sh` and the sandbox's own
 environment, where it can be made (`job.start` with `sandbox`, which fails the job
 rather than run it outside), still only once the user approved it. Where that sandbox
