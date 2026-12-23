@@ -90,9 +90,9 @@ enum Command {
         /// Expand grouped variants and named-only models, one per row.
         #[arg(long)]
         all: bool,
-        /// Give this local model a small change, review and verification in a throwaway
-        /// repository. Unnamed work of the kinds it manages can go to it from then on.
-        #[arg(long = "try", value_name = "MODEL", conflicts_with = "all")]
+        /// Give this local model of Pi's a small change, review and verification in a
+        /// throwaway repository. Unnamed work can go to it by what it managed there.
+        #[arg(long = "try", value_name = "MODEL", conflicts_with_all = ["all", "provider"])]
         attempt: Option<String>,
     },
     /// Run one agent and print its result.
@@ -774,11 +774,12 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             }
         }
         Command::Models {
-            provider,
             attempt: Some(model),
             ..
         } => {
-            let done = attempt::run(&manager, provider.as_deref().unwrap_or("pi"), &model).await?;
+            let Some(done) = attempt::run(&manager, &model).await? else {
+                return Ok(ExitCode::from(130));
+            };
             let good = done.iter().all(|step| step["ok"] == true);
             if json {
                 show(json!(done));

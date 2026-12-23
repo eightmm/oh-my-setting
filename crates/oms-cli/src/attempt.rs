@@ -4,23 +4,13 @@ use oms_core::{
     provider::Billing,
     runs::Manager,
     types::{Action, Failure, Mode, Result, RunRecord, RunRequest, Verdict},
+    workspace::git,
 };
 use serde_json::{Value, json};
-use std::{path::Path, process::Command, sync::Arc};
+use std::{path::Path, sync::Arc};
 
 /// Long for a small task, short for a server that hangs.
 const LIMIT: u64 = 180;
-
-fn git(dir: &Path, args: &[&str]) -> Result<()> {
-    let mut git = Command::new("git");
-    git.args(["-c", "user.name=oms", "-c", "user.email=oms@localhost"]);
-    let out = git.args(args).current_dir(dir).output()?;
-    if out.status.success() {
-        return Ok(());
-    }
-    let said = String::from_utf8_lossy(&out.stderr);
-    Err(Failure::invalid(format!("git: {}", said.trim())))
-}
 
 /// Whether a run did what was asked; if not, why.
 fn judge(run: &RunRecord, text: &str) -> std::result::Result<(), String> {
@@ -30,15 +20,13 @@ fn judge(run: &RunRecord, text: &str) -> std::result::Result<(), String> {
     if run.tools == 0 {
         return Err("it used no tool".into());
     }
+    let last = text.trim_end().lines().last().unwrap_or_default();
     match run.action {
         Action::Delegate if !run.verified.as_ref().is_some_and(|v| v.passed) => {
             Err("its patch did not pass the check".into())
         }
-        Action::Review
-            if !["+=", "last", "overwrit", "accumul"]
-                .iter()
-                .any(|w| text.contains(w)) =>
-        {
+        // Words of praise and blame are easy to misread; this number is not.
+        Action::Review if !last.contains("31") || last.contains("73") => {
             Err("it missed the planted bug".into())
         }
         // The copy it looks at still has the bug.
@@ -47,9 +35,9 @@ fn judge(run: &RunRecord, text: &str) -> std::result::Result<(), String> {
     }
 }
 
-pub async fn run(manager: &Arc<Manager>, provider: &str, model: &str) -> Result<Vec<Value>> {
-    manager.cfg.login(provider)?;
-    let statuses = manager.statuses(&[provider], false).await;
+/// What each step showed, or nothing if it was stopped.
+pub async fn run(manager: &Arc<Manager>, model: &str) -> Result<Option<Vec<Value>>> {
+    let statuses = manager.statuses(&["pi"], false).await;
     let models = statuses.iter().flat_map(|s| &s.models);
     let local: Vec<_> = models
         .filter(|m| m.billing == Some(Billing::Local))
@@ -57,7 +45,7 @@ pub async fn run(manager: &Arc<Manager>, provider: &str, model: &str) -> Result<
     if !local.iter().any(|m| m.id == model) {
         let known: Vec<_> = local.iter().map(|m| m.id.as_str()).collect();
         return Err(Failure::invalid(format!(
-            "{provider} has no local model `{model}` to try; local: {}",
+            "pi has no local model `{model}` to try; local: {}",
             if known.is_empty() {
                 "none".into()
             } else {
@@ -67,23 +55,26 @@ pub async fn run(manager: &Arc<Manager>, provider: &str, model: &str) -> Result<
     }
     let dir = std::env::temp_dir().join(format!("oms-try-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
-    let done = steps(manager, provider, model, &dir).await;
+    let done = tokio::select! {
+        done = steps(manager, model, &dir) => done.map(Some),
+        () = crate::stop_signal() => {
+            manager.shutdown().await;
+            Ok(None)
+        }
+    };
     std::fs::remove_dir_all(&dir)?;
     done
 }
 
-async fn steps(
-    manager: &Arc<Manager>,
-    provider: &str,
-    model: &str,
-    dir: &Path,
-) -> Result<Vec<Value>> {
+async fn steps(manager: &Arc<Manager>, model: &str, dir: &Path) -> Result<Vec<Value>> {
     std::fs::write(dir.join("greet.sh"), "echo \"$1 $1\"\n")?;
     let total = |sum: &str| format!("awk '{{ s {sum} $1 }} END {{ print s }}' \"$1\"\n");
     std::fs::write(dir.join("total.sh"), total("+="))?;
-    git(dir, &["init", "-q"])?;
-    git(dir, &["add", "."])?;
-    git(dir, &["commit", "-qm", "start"])?;
+    git(dir, &["init", "-q"], &[]).await?;
+    git(dir, &["add", "."], &[]).await?;
+    let who = ["-c", "user.name=oms", "-c", "user.email=oms@localhost"];
+    let commit = ["-c", "commit.gpgsign=false", "commit", "-qm", "start"];
+    git(dir, &[&who[..], &commit].concat(), &[]).await?;
     std::fs::write(dir.join("total.sh"), total("="))?;
     let mut done: Vec<Value> = Vec::new();
     for (action, what, task) in [
@@ -97,7 +88,8 @@ async fn steps(
             Action::Review,
             "review",
             "total.sh prints the sum of a file's first column. Read it and say whether the \
-             change to it is right, and if not, why.",
+             change to it is right, and if not, why. End with the line `prints N`, N being \
+             what it now prints for the rows 17, 25 and 31.",
         ),
         (
             Action::Verify,
@@ -108,7 +100,7 @@ async fn steps(
         let write = action == Action::Delegate;
         let check = r#"test "$(sh greet.sh Ada)" = "hello Ada""#;
         let req: RunRequest = serde_json::from_value(json!({
-            "action": action, "task": task, "cwd": dir, "provider": provider, "model": model,
+            "action": action, "task": task, "cwd": dir, "provider": "pi", "model": model,
             "mode": write.then_some(Mode::Write), "verify": write.then_some(check),
             "timeout_secs": LIMIT, "session": "cli"
         }))
@@ -121,14 +113,7 @@ async fn steps(
             }
         };
         eprintln!("{what}: run {id}");
-        let run = tokio::select! {
-            run = manager.wait(&id) => run?,
-            () = crate::stop_signal() => {
-                manager.cancel(&id)?;
-                manager.wait(&id).await?;
-                return Err(Failure::invalid("stopped"));
-            }
-        };
+        let run = manager.wait(&id).await?;
         let found = judge(&run, &manager.store.result(&id)?);
         // Practice is no work that waits for a decision; a wrong answer counts against it.
         if run.error.is_none() {

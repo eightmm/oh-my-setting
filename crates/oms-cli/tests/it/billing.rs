@@ -4015,24 +4015,75 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
         ]}})
         .to_string(),
     );
-    // It uses a tool and answers both questions, but changes no file.
-    let text = "Prints Ada Ada. The change keeps the last number only.";
-    rig.put("pi.reply", &format!(
-        "{}\n{}\n",
-        json!({"type":"tool_execution_start","toolCallId":"1","toolName":"read","args":{"path":"total.sh"}}),
-        json!({"type":"message_end","message":{"role":"assistant","model":"loop/m","content":[{"type":"text","text":text}],"stopReason":"stop"}})
-    ));
+    // A plan takes an ask without a look at Pi, whose model never ran.
+    rig.config("");
+    rig.json(&["status"]);
+    rig.age("pi", 3_600);
+    let calls = |rig: &Rig| rig.read("calls").matches("pi --mode rpc").count();
+    let before = calls(&rig);
+    assert!(rig.cli(&["run", "x"]).status.success());
+    assert_eq!(calls(&rig), before);
+    rig.config("[routing]\npreference = \"local-only\"\n");
+    // It uses a tool and answers `text`, but changes no file.
+    let reply = |text: &str| {
+        rig.put("pi.reply", &format!(
+            "{}\n{}\n",
+            json!({"type":"tool_execution_start","toolCallId":"1","toolName":"read","args":{"path":"total.sh"}}),
+            json!({"type":"message_end","message":{"role":"assistant","model":"loop/m","content":[{"type":"text","text":text}],"stopReason":"stop"}})
+        ));
+    };
+    let asked = rig.model_calls().len();
     let plan = rig.cli(&["models", "--try", "openai-codex/gpt-9"]);
-    assert!(!plan.status.success() && rig.model_calls().is_empty());
-    let out = rig.cli(&["--json", "models", "--try", "loop/m"]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let steps: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let ok: Vec<_> = (0..3).map(|i| steps[i]["ok"].as_bool()).collect();
-    assert_eq!(ok, [Some(false), Some(true), Some(true)], "{steps}");
+    assert!(!plan.status.success() && rig.model_calls().len() == asked);
+    // Started from a Git hook of someone who signs commits.
+    rig.put(
+        ".gitconfig",
+        "[commit]\ngpgsign = true\n[gpg]\nprogram = false\n",
+    );
+    rig.put("tmp/.keep", "");
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let attempt = || {
+        let mut c = rig.command();
+        c.env("GIT_DIR", rig.repo.join(".git"))
+            .env("TMPDIR", rig.home.join("tmp"));
+        let out = c
+            .args(["--json", "models", "--try", "loop/m"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let steps: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let ok: Vec<_> = (0..3).map(|i| steps[i]["ok"] == true).collect();
+        (ok, steps)
+    };
+    let fast = json!({"action":"ask","profile":"fast","task":"x","cwd":rig.repo});
+    reply("`s += $1` became `s = $1`, which is correct.\nprints 73");
+    let (ok, steps) = attempt();
+    assert_eq!(ok, [false; 3], "{steps}");
+    let refused = rig.serve().call("route.resolve", fast.clone()).unwrap_err();
+    assert!(refused.to_string().contains("no run on it has succeeded"));
+    reply("Prints Ada Ada. The change keeps the last number only.\nprints 31");
+    let (ok, steps) = attempt();
+    assert_eq!(ok, [false, true, true], "{steps}");
     assert_eq!(steps[0]["why"], "its patch did not pass the check");
+    assert_eq!(rig.git(&["rev-parse", "HEAD"]), head);
     assert_eq!(rig.git(&["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_dir(rig.home.join("tmp")).unwrap().count(),
+        1,
+        "the repository is gone"
+    );
+    let mut projects = rig.command();
+    projects
+        .env("TMPDIR", rig.home.join("tmp"))
+        .args(["--json", "projects"]);
+    let projects = String::from_utf8(projects.output().unwrap().stdout).unwrap();
+    assert!(
+        projects.contains("repo") && !projects.contains("oms-try"),
+        "{projects}"
+    );
     // Only what it managed goes to it unnamed.
     let mut c = rig.serve();
+    assert!(c.call("route.resolve", fast).is_ok());
     let route = |c: &mut crate::rig::Client, action: &str, mode: Option<&str>| {
         let ask = json!({"action":action,"mode":mode,"profile":"deep","task":"x","cwd":rig.repo});
         c.call("route.resolve", ask)

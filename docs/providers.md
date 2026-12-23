@@ -707,13 +707,13 @@ all tokens a worker will read later. A queued Pi run must recheck a refreshed
 model's billing and local configuration before dispatch.
 
 `oms models --try MODEL` lets a new local model earn that without your files: a small
-write with a check, a review with a planted bug and a verification, each run by name in a
-temporary repository that is removed afterwards. It prints what it managed and exits 1
-if anything failed. What it managed counts as experience like any other run, so writes,
-reviews or verifications can go to it unnamed from then on; a wrong answer is recorded
-as rejected, a right one as no evidence of quality. It takes models at your own servers
-only (`oms models --try MODEL pi-work` for another Pi login) and counts for that model at
-that address alone.
+write with a check, a review of a planted bug and a verification, each run by name in a
+temporary repository that is removed afterwards. It prints what the model managed and
+exits 1 if anything failed. That counts as experience like any other run: a passed write,
+review or verification opens that kind of work, and any one of them opens `fast` work and
+small reviews. A wrong answer is recorded as rejected, which opens nothing; the same
+holds for any result you reject. It takes models at your own servers in Pi's own login,
+the only one that unnamed local work uses, and counts for that model at that address.
 
 By default it ranks first for `fast` work and is otherwise the fallback after the
 plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands

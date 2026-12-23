@@ -334,6 +334,10 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
         g.changed_at = at.clone().max().max(g.changed_at);
         g.changes += at.filter(|at| *at >= now - DAY).count() as u32;
     }
+    // Scratch work whose folder is gone, such as that of `oms models --try`.
+    let scratch = std::env::temp_dir();
+    let scratch = scratch.canonicalize().unwrap_or(scratch);
+    all.retain(|root, g| !root.starts_with(&scratch) || root.exists() || !g.ids.live.is_empty());
     // A remote job joins the project here of its name, where only one has it.
     let away: Vec<PathBuf> = all.keys().filter(|k| k.is_relative()).cloned().collect();
     for name in away {

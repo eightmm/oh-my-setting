@@ -642,7 +642,11 @@ pub async fn panel_health(providers: &mut [Status]) {
 /// listing per distinct endpoint, concurrently up to `MAX_HEALTH_SERVERS`
 /// within `ROUTE_HEALTH_DEADLINE`. Unchecked or timed-out endpoints stay
 /// unknown (`None`).
-pub(crate) async fn route_health(store: &crate::store::Store, models: &mut [ModelInfo]) {
+pub(crate) async fn route_health(
+    store: &crate::store::Store,
+    models: &mut [ModelInfo],
+    unused: bool,
+) {
     let mut endpoints = Vec::new();
     // Fresh listings already attached by Manager::verify do not consume a
     // network slot. A second request can thus cover the next eight servers.
@@ -658,7 +662,7 @@ pub(crate) async fn route_health(store: &crate::store::Store, models: &mut [Mode
         .chain(
             models
                 .iter()
-                .filter(|m| m.last_verified_at.is_none() && m.on_this_host()),
+                .filter(|m| unused && m.last_verified_at.is_none() && m.on_this_host()),
         )
         .filter(|m| !fresh(m))
     {
@@ -1240,7 +1244,7 @@ mod tests {
             ModelInfo::named("openai-codex/cloud"),
         ];
         models[0].last_verified_at = Some(crate::now());
-        route_health(&store, &mut models).await;
+        route_health(&store, &mut models, false).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         assert!(models[0].health.as_ref().is_some_and(|h| h.up));
         assert!(models[1].health.as_ref().is_some_and(|h| {
@@ -1252,7 +1256,7 @@ mod tests {
         assert_eq!(models[2].health, None);
 
         // Second sweep and single-model health()/kept_health() reuse the same cache entry.
-        route_health(&store, &mut models).await;
+        route_health(&store, &mut models, false).await;
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         let single = health(&store, &models[0], false).await.unwrap();
         assert_eq!(single, models[0].health.clone().unwrap());
@@ -1310,7 +1314,7 @@ mod tests {
             m.last_verified_at = Some(crate::now());
         }
         let began = std::time::Instant::now();
-        route_health(&store, &mut models).await;
+        route_health(&store, &mut models, false).await;
         // Two stalling servers run concurrently within the ~1.25s total deadline (not 2s+).
         assert!(began.elapsed() < Duration::from_millis(1600));
         for m in &models[..6] {
@@ -1322,7 +1326,7 @@ mod tests {
         // Server beyond MAX_HEALTH_SERVERS stays unknown, never inferred or left stale.
         assert_eq!(models[8].health, None);
         models[8].endpoint = Some(fast("extra"));
-        route_health(&store, &mut models).await;
+        route_health(&store, &mut models, false).await;
         assert!(models[8].health.as_ref().is_some_and(|h| h.up));
         let _ = std::fs::remove_dir_all(dir);
     }

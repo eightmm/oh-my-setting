@@ -147,7 +147,7 @@ pub(crate) async fn directory_point(cwd: &Path) -> Option<WorkspacePoint> {
 /// For lists and diffs that are only read.
 pub(crate) const PLAIN_NAMES: [&str; 2] = ["-c", "core.quotePath=false"];
 
-pub(crate) async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
+pub async fn git(cwd: &Path, args: &[&str], env: &[(&str, &Path)]) -> Result<String> {
     git_with(cwd, args, env, Vec::new()).await
 }
 

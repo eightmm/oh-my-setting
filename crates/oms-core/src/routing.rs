@@ -422,7 +422,7 @@ pub(crate) fn plan(
         }
     }
     let mut aside = None;
-    let mut local_option = None;
+    let mut named = Vec::new();
     let local_login = want.local.filter(|_| want.provider.is_none());
     if let Some(status) = local_login.and_then(|id| statuses.iter().find(|s| s.id == id))
         && !ranked.iter().any(|(_, _, c)| c.provider == status.id)
@@ -441,10 +441,7 @@ pub(crate) fn plan(
             })
             .and_then(|lane| local(want, status, cfg, project, lane));
         if automatic.is_err() && want.local_named && !want.resume && want.diff_bytes.is_some() {
-            // One on this computer first: a refusal offers no other.
-            let mut named = local(want, status, cfg, project, NAMED).unwrap_or_default();
-            named.sort_by_key(|c| !c.model.on_this_host());
-            local_option = named.into_iter().next();
+            named = local(want, status, cfg, project, NAMED).unwrap_or_default();
         }
         match automatic {
             Ok(options) => {
@@ -637,7 +634,7 @@ pub(crate) fn plan(
         if let Some(out) = aside {
             refusal.message += &format!("; {}: {}", out.provider, out.reason.message);
         }
-        if let Some(c) = local_option.filter(|c| c.model.on_this_host()) {
+        if let Some(c) = named.iter().find(|c| c.model.on_this_host()) {
             refusal.message += &format!(
                 ". It can go to provider `{}` with model `{}` if both are named",
                 c.provider, c.model.id
@@ -682,7 +679,7 @@ pub(crate) fn plan(
         choices,
         excluded,
         others: others.chain(aside).collect(),
-        local_option,
+        local_option: named.into_iter().next(),
     })
 }
 
@@ -1038,7 +1035,7 @@ pub(crate) fn candidate(
             format!("{id} keeps no session to continue; start a new run"),
         );
     }
-    let (model, why) = pick_model(want, status, &settings, project)?;
+    let (model, why) = pick_model(want, status, cfg, project)?;
     if want.made_by(id, &model.id) {
         return Err(Failure::invalid(format!(
             "{id} with {} made the result under check; choose a different model",
@@ -1146,9 +1143,10 @@ fn fits_task(want: &Want<'_>, model: &ModelInfo, cost: Billing) -> Result<Option
 fn pick_model(
     want: &Want<'_>,
     status: &Status,
-    settings: &crate::config::Provider,
+    cfg: &Config,
     project: &Project,
 ) -> Result<(ModelInfo, Vec<String>)> {
+    let settings = cfg.provider(&status.provider);
     let find = |name: &str| status.models.iter().find(|m| m.id == name);
     if let Some(name) = want.model {
         if let Some(model) = find(name) {
@@ -1238,7 +1236,12 @@ fn pick_model(
         }
     }
     let some = status.models.iter();
-    let some = some.filter(|m| fits(m) && !project.denies(&status.provider, &m.id));
+    let plans = want.requirements.preferred(cfg) == Preference::SubscriptionOnly;
+    let some = some.filter(|m| {
+        fits(m)
+            && !project.denies(&status.provider, &m.id)
+            && (!plans || m.billing.unwrap_or(status.billing) == Billing::Subscription)
+    });
     let some: Vec<_> = some.map(|m| m.id.as_str()).take(8).collect();
     let some = if some.is_empty() {
         "none that fits is known".into()

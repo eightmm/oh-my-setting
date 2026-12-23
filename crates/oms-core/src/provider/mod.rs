@@ -100,7 +100,7 @@ impl Observed {
         let at = |shown: bool| shown.then_some(end);
         let (tools, write) = (run.tools > 0, run.patch.is_some());
         *self = self.latest(Self {
-            ran: end,
+            ran: if good { end } else { 0 },
             tools: at(tools),
             wrote: at(write),
             checked_patch: at(good && write && run.verified.as_ref().is_some_and(|v| v.passed)),

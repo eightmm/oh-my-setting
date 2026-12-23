@@ -222,7 +222,10 @@ impl Rig {
             }
             let older = |v: &Value| json!(v.as_i64().unwrap() - secs);
             kept["observed_at"] = older(&kept["observed_at"]);
-            kept["value"]["quota"]["observed_at"] = older(&kept["value"]["quota"]["observed_at"]);
+            if !kept["value"]["quota"].is_null() {
+                let quota = &mut kept["value"]["quota"];
+                quota["observed_at"] = older(&quota["observed_at"]);
+            }
             fs::write(&file, kept.to_string()).unwrap();
         }
     }
