@@ -683,7 +683,8 @@ impl Store {
             .filter(|r| r.status.is_live())
             .filter_map(|r| r.of.clone())
             .collect();
-        // Remote jobs keep to a count of their own.
+        // Remote jobs keep to a count of their own, and so do shell commands below: many
+        // short ones must not push out what the agents reported.
         runs.retain(|r| {
             !r.status.is_live() && r.action != Action::Remote && !checked.contains(&r.id)
         });
@@ -705,7 +706,12 @@ impl Store {
             let saved = fs::metadata(self.dir(&r.id).join("run.json"));
             std::cmp::Reverse(saved.and_then(|m| m.modified()).ok())
         });
-        for run in runs.iter().skip(keep) {
+        let (jobs, agents): (Vec<_>, Vec<_>) = runs.iter().partition(|r| r.action == Action::Job);
+        for run in jobs
+            .into_iter()
+            .skip(keep)
+            .chain(agents.into_iter().skip(keep))
+        {
             // A failed collection can leave the only copy of a writer's
             // changes here. Retain its record too, so it stays discoverable.
             let copy = self.worktree(&run.id);

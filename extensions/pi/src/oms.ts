@@ -7,12 +7,12 @@ import { Type } from "typebox";
 import { Advisor, MODES, type Mode } from "./advisor.ts";
 import { changes } from "./changes.ts";
 import { type Approval, Consent, type SessionGuard } from "./consent.ts";
-import { Core, type CoreOptions, kept as keptNotice } from "./core.ts";
+import { Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
 import { command, jobs, type Told, within } from "./jobs.ts";
-import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, ROUTE_PREFERENCES, type RouteRequirements, type Run, type RunRequest, VERDICTS, type Verdict } from "./protocol.ts";
+import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, ROUTE_PREFERENCES, type RouteRequirements, type Run, type RunRequest, undecided, VERDICTS, type Verdict } from "./protocol.ts";
 import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { installFooter } from "./footer.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
@@ -251,6 +251,7 @@ export default function oms(pi: ExtensionAPI): void {
 			accounts: () => Object.values(accounts),
 			approvals: () => consent.describe(),
 			goal: () => goal.line(),
+			replaced: () => replaced(),
 		},
 		chosen.hud ?? "auto",
 	);
@@ -544,7 +545,7 @@ export default function oms(pi: ExtensionAPI): void {
 	function next(run: Run): Next[] {
 		if (isLive(run)) return [{ tool: "oms_agents", args: { action: "cancel", id: run.id }, why: "stop it" }];
 		const steps: Next[] = [];
-		if (run.patch && run.root && !run.of && !run.verdict) steps.push({ tool: "oms_changes", args: { id: run.id }, why: "inspect its patch" });
+		if (undecided(run) && run.root && !run.of) steps.push({ tool: "oms_changes", args: { id: run.id }, why: "inspect its patch" });
 		if (run.action !== "job" && !run.verdict) steps.push({ tool: "oms_agents", args: { action: "result", id: run.id }, why: "record your verdict" });
 		return steps;
 	}
@@ -779,7 +780,7 @@ export default function oms(pi: ExtensionAPI): void {
 		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
 	}
 
-	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base });
+	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh });
 
 	async function result(id: string, { transcript, offset, verdict, check_workspace }: { transcript?: boolean; offset?: number; verdict?: Verdict; check_workspace?: boolean }) {
 		if (verdict) await core.call("agent.verdict", { id, verdict });

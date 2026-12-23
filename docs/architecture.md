@@ -279,7 +279,7 @@ same `key` puts it on disk and answers as above.
 A run that has a `session` takes instructions only from that session.
 
 When a write run starts and ends, its route names files that another write run of
-the last day, not judged yet, or the user changed as well (`overlap: …`). That is
+the last day, neither judged nor applied yet, or the user changed as well (`overlap: …`). That is
 a hint; nothing is locked.
 
 OMS cores lock the common Git directory while registering or removing a worker
@@ -520,7 +520,8 @@ live extension keeps the pending batch; quitting Pi is not a durable message que
 Local background commands retain up to 16 MiB of redacted output before
 rotating the tail in two 512 KiB parts. Set `[limits] job_head_mib = 3` for the
 old prefix size, or 128 for a 100 MiB log (range 3–1024 MiB). This is per job,
-not a global reservation: 200 large logs can occupy about 3.3 GiB by default,
+not a global reservation: the 200 latest local commands are kept apart from the 200
+latest agent runs, and 200 large logs can occupy about 3.3 GiB by default,
 plus space to join rotated parts. Budget for `[limits] keep_runs` before raising it.
 A single unrotated file is renamed in place. Lines over 256 KiB are still
 shortened and progress redraws are collapsed. Worker transcripts and remote
@@ -611,7 +612,8 @@ of up to 4,000 UTF-8 bytes can accompany the projected summary: goal, stop rule,
 progress, open criteria and up to three checked criteria with run IDs, workspace,
 and up to ten live runs of this branch (including Slurm IDs where known). It
 also names up to five pending patches. Only results on this branch nominate
-patches; the core must still list each in this session without a verdict.
+patches; the core must still list each in this session, neither judged nor applied
+(`applied_at`; undoing the patch clears it).
 When descriptions would fill the checkpoint, OMS shortens progress, the last
 check and criterion labels before clipping the end. Pending decisions and live
 run IDs come before the workspace description. Use the full recap for omissions.
@@ -854,7 +856,10 @@ only once that plan has reset; every other pause is the user's to end. The model
 neither clears a paused or stopped goal nor sets a new one over it (which would
 reset its limits), unless the user began this turn: a new message of theirs allows
 one such `set`. It clears an active goal only in a turn the user's message began
-(`asked`), never in a continuation of its own nor in the turn it set that goal. A goal
+(`asked`) or in which it read one they typed meanwhile, never in a continuation of its
+own nor in the turn it set that goal. Only where the goal says when to stop
+(`stop_when`) does such a clear end the turns: the goal is then stopped, not removed,
+and the user ends or resumes it. A goal
 has a check command or CI, not both. A check command runs after every turn outside the guards of a tool
 call, in the OMS sandbox around its repository when `[goal] check_sandbox` (on by
 default) asks for it and it can be made, which `initialize` says (`goal_check_sandbox`),

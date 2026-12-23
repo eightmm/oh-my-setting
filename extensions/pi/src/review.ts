@@ -158,7 +158,7 @@ export function detail(run: Run, patch?: Patch, other?: Run): string {
 	const out = [facts(run.patch ? { ...run, patch: null, mode: "read_only" } : run)];
 	const { usage } = run;
 	const spent = usage && format.spent(usage);
-	const verdict = run.verdict?.replace("_", " ") ?? (run.patch ? "not judged yet" : undefined);
+	const verdict = run.verdict?.replace("_", " ") ?? (run.applied_at ? "none, patch applied" : run.patch ? "not judged yet" : undefined);
 	const line = [spent, verdict && `verdict: ${verdict}`].filter(Boolean).join(" · ");
 	if (line) out.push(line);
 	if (run.patch) {

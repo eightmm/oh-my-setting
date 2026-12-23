@@ -97,9 +97,9 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	let judged: number | undefined;
 	/** The check command running now. */
 	let job: { id: string; owner: { session: string; goal_id: string; turn: number }; failed: ReturnType<GoalHost["unconfirmed"]> } | undefined;
-	/** The user began this turn, so the model may set a goal over a paused or stopped one. */
+	/** The user spoke in this turn, so the model may set a goal over a paused or stopped one. */
 	let unlocked = false;
-	/** The user began this turn, so the model may end an active goal. */
+	/** The user spoke in this turn, so the model may end an active goal. */
 	let theirs = false;
 	/** The next turn is a handoff's brief, which only seems to be the user's. */
 	let handed = false;
@@ -145,7 +145,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		const parts = [
 			`continue toward: ${g.objective}. Turn ${g.turns + 1} of at most ${g.max_turns}.`,
 			left.length ? `Criteria not verified: ${left.join("; ")}; run each command in the background and tick it with oms_goal and the run's id.` : "",
-			g.stop_when ? `If ${g.stop_when}: tell the user what was done and what is left, and clear it with oms_goal.` : "",
+			g.stop_when ? `If ${g.stop_when}: tell the user what was done and what is left, and clear it with oms_goal, which stops it for the user to end or resume.` : "",
 			g.idle > 0 ? `${g.idle} continuation${g.idle > 1 ? "s" : ""} in a row called no tool; at 3 the goal stops.` : "",
 			g.same > 0 ? `The check failed the same way ${g.same + 1} times in a row: try another approach; at 6 the goal stops.` : "",
 		];
@@ -305,7 +305,17 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		}
 	}
 
+	// What the user types while the model works starts no turn of its own: it counts
+	// as their message from where the model reads it, not from where it was queued.
+	let typed = false;
+	pi.on("input", (event) => {
+		if (event.source !== "extension" && event.streamingBehavior) typed = true;
+	});
+	pi.on("message_start", ({ message }) => {
+		if (typed && message.role === "user") unlocked = theirs = true;
+	});
 	pi.on("before_agent_start", (event) => {
+		typed = false;
 		if (job) halt();
 		turn++;
 		turnTools = turnTokens = 0;
@@ -439,9 +449,11 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				current();
 				await update({ op: "update", goal_id: target, item, evidence, ...(run ? { run } : {}), ...(words ? { progress: words } : {}) });
 			} else if (action === "clear") {
-				await update({ op: "clear", goal_id: target, model: true, ...(theirs ? { asked: true } : {}) });
+				const { goal: left } = await update({ op: "clear", goal_id: target, model: true, ...(theirs ? { asked: true } : {}) });
 				halt();
-				return { content: [{ type: "text", text: "The goal is cleared." }], details: {} };
+				tell(left);
+				const text = left ? `The goal is stopped: ${left.reason}. The user ends or resumes it in the Agent Hub (/oms). Report and stop.` : "The goal is cleared.";
+				return { content: [{ type: "text", text }], details: {} };
 			} else {
 				const reply = await core.call("goal.get", { session: session() });
 				current();

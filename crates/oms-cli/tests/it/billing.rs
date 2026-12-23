@@ -276,7 +276,7 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
     rig.put("codex.limits", &spent);
     let out = rig.cli(&["run", "--provider", "codex", "x"]);
     let said = String::from_utf8_lossy(&out.stderr);
-    assert!(said.contains("workspace spend limit is reached"), "{said}");
+    assert!(said.contains("workspace spend limit reached"), "{said}");
     assert!(!said.contains("resets in"), "{said}");
     let status = rig.cli(&["status"]);
     let text = String::from_utf8_lossy(&status.stdout);
@@ -284,7 +284,7 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
         text.contains("weekly 80%") && text.contains("spend_limit blocked"),
         "{text}"
     );
-    assert!(!text.contains("spend_limit 0%"));
+    assert!(!text.contains("spend_limit 0%") && !text.contains("USED UP"));
     let usage = rig.json(&["status", "--usage"]);
     assert!(!usage["quota"].to_string().contains("spend_limit"));
 

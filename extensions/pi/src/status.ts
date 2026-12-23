@@ -6,11 +6,13 @@ import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { describe, inspect } from "./main.ts";
-import { type GitState, type Goal, type Hosted, isLive, type Reading, type Machine, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, type Work } from "./protocol.ts";
+import { type GitState, type Goal, type Hosted, isLive, type Reading, type Machine, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, undecided, type Work } from "./protocol.ts";
 import { lives, OLD, silent, span } from "./view.ts";
 
 export interface StatusHost {
 	core: Pick<Core, "call">;
+	/** Throws where the core kept over /reload speaks an older protocol. */
+	fresh(): void;
 	/** What every run request of this session carries. */
 	base(ctx: ExtensionContext): Pick<RunRequest, "cwd" | "accounts" | "main_provider">;
 	/** The session that gets a run's result; a handoff passes runs on. */
@@ -124,7 +126,7 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 
 function list(title: string, runs: Run[], most: number): string[] {
 	if (!runs.length) return [];
-	const row = (run: Run) => `  ${format.line(run)}${run.patch && !run.verdict ? " [patch waits for a decision]" : ""}`;
+	const row = (run: Run) => `  ${format.line(run)}${undecided(run) ? " [patch waits for a decision]" : ""}`;
 	const more = runs.length > most ? [`  and ${runs.length - most} more`] : [];
 	return [title, ...runs.slice(0, most).map(row), ...more];
 }
@@ -215,7 +217,7 @@ function aim(goal: Goal, tight = false): string[] {
 	];
 }
 
-const pendingPatch = (run: Run) => run.patch && !run.of && !run.verdict && !isLive(run);
+const pendingPatch = (run: Run) => undecided(run) && !run.of && !isLive(run);
 
 /** Branch entries only nominate ids. Confirm the patch and current verdict
  * with the core before mentioning it. Never project a worker's text or paths. */
@@ -543,6 +545,8 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 			route: Type.Optional(Type.Unsafe<Partial<RunRequest> & { offset?: number; write?: boolean; id?: string }>({ type: "object", description: "routes: agent fields, requirements, offset; provider + model for detail" })),
 		}),
 		async execute(_id, { about, revoke_paid, route }, _signal, _onUpdate, ctx) {
+			// These are shown field by field, which a core kept from before an update may lack.
+			if (about === "routes" || about === "models" || about === "all_models") host.fresh();
 			if (about === "routes") {
 				const { action = "ask", task = "", provider, model, profile, effort, mode, write, of, id, continue_run, base, requirements, offset = 0, ...extra } = route ?? {};
 				if (Object.keys(extra).length) throw new Error("Use worker selection fields and requirements only for routes.");

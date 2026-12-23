@@ -2168,11 +2168,34 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
         format!("overlap: {quick_id} (not judged yet when this run ended) also changed a.txt");
     let moved = "overlap: changed in the repository while it worked: a.txt";
     assert_eq!(notes(&c.wait(&slow)), [open.as_str(), moved]);
-    // What was decided is not open any more.
-    for id in [quick_id, &slow] {
-        c.call("agent.verdict", json!({"id": id, "verdict": "rejected"}))
-            .unwrap();
-    }
+    // What was decided is not open any more: by a verdict, or by putting it in, until
+    // it is taken out again.
+    c.call("agent.verdict", json!({"id": slow, "verdict": "rejected"}))
+        .unwrap();
+    fs::write(rig.repo.join("a.txt"), "hello\n").unwrap();
+    let put = |c: &mut Client, id: &str, forward: bool| {
+        let change = json!({"cwd": rig.repo, "id": id, "forward": forward});
+        let entry = c.call("history.undo", change).unwrap()["entry"].take();
+        entry["id"].as_str().expect("something changed").to_string()
+    };
+    let entry = put(&mut c, quick_id, true);
+    let applied = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
+    assert!(applied["applied_at"].is_i64() && applied["verdict"].is_null());
+    let later = c.finish("after it FAKE=edit", write("claude"));
+    assert_eq!(notes(&later), [""; 0]);
+    c.call(
+        "agent.verdict",
+        json!({"id": later["id"], "verdict": "rejected"}),
+    )
+    .unwrap();
+    put(&mut c, &entry, false);
+    let undone = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
+    assert!(undone["applied_at"].is_null(), "{undone}");
+    c.call(
+        "agent.verdict",
+        json!({"id": quick_id, "verdict": "rejected"}),
+    )
+    .unwrap();
     assert_eq!(
         notes(&c.finish("again FAKE=edit", write("claude"))),
         [""; 0]

@@ -207,14 +207,16 @@ spend the workspace's credits or fail, and names the cause instead of a window:
 
 | Codex reports | Shown as | Ends |
 |---|---|---|
-| `spendControlReached` | workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply | when the admin raises it; no reset time is known |
+| `spendControlReached` | workspace spend limit reached: the admin's setting; whether a run would use the plan or credits is unknown | unknown |
 | `ordinaryUsageAllowed: false` | plan usage not allowed now; only credits would run | unknown |
 | `rateLimitReachedType`, such as `workspace_member_credits_depleted` | limit reached, in Codex's words | unknown |
 | a member's `individualLimit` without its `remainingPercent` | member cap unread: the cap may be spent | unknown |
 | Claude's `locked_reason`, on any limit, of any kind | plan locked, with its reason where it is text | unknown |
 
 Neither borrows the reset of another window, and neither expires by itself: it holds
-until a later reading no longer reports it.
+until a later reading no longer reports it. `allow_credit_overage = true` accepts that
+credits may pay, so these runs then start, except where the provider says that its
+credits are off.
 
 **What this cannot promise.** 98% is a margin, not a limit: percentages are
 rounded, arrive late, and one long request can use more than 2%. What was used

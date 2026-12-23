@@ -165,7 +165,7 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	assert.equal(text(kept), "codex 8% left · low · week · 3d · read 4m ago");
 	// A refusal beside the limits names its cause and borrows no reset of theirs, now or hours later.
 	const edu = provider("codex-work", [["5h", null, 0, now + 3600], ["weekly", null, 20, now + 5 * 86400], ["spend_limit", null, 100, null]]);
-	const spent = "codex-work spend limit reached · the admin's setting, not 5h/weekly · until the admin raises it";
+	const spent = "codex-work spend limit reached · admin's setting; may bill credits · reset unknown";
 	assert.equal(text(edu), spent);
 	assert.equal(text(edu, now + 7200), `${spent} · read 2h ago`);
 	assert.match(text(provider("codex", [["weekly", null, 100, now + 86400], ["ordinary_usage_off", null, 100, null]])), /codex plan usage off · only credits would run · reset unknown$/);
@@ -173,7 +173,7 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	// Refusals in the provider's own words, as the core names them.
 	assert.match(text(provider("codex", [["weekly", null, 20, now + 86400], ["reached:workspace_member_credits_depleted", null, 100, null]])), /codex limit reached · Codex: workspace member credits depleted · reset unknown$/);
 	assert.match(text(provider("claude", [["weekly", null, 20, now + 86400], ["locked:payment_failed", null, 100, null]])), /claude plan locked · Claude: payment failed · reset unknown$/);
-	assert.match(describe(edu), /left 5h 100% [^,]*, weekly 80% [^,]*, none: workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply, until the admin raises it, credits/);
+	assert.match(describe(edu), /left 5h 100% [^,]*, weekly 80% [^,]*, none: Codex reports the workspace spend limit reached, the admin's setting; whether a run would use the plan or credits is unknown, reset unknown, credits/);
 	// Plain words for the names of limits; a model's own name stays as it is.
 	const named = (id: string, group: string | null = null) => label({ id, group, used_percent: 0, resets_at: null });
 	assert.deepEqual(

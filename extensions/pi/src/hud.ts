@@ -28,6 +28,8 @@ const SETTLE_MS = 400;
 const RECENT = 60;
 /** How the HUD's line about other projects ends; it is replaced as a whole. */
 const OTHERS = ": /oms projects";
+/** How the line about a newer install ends. */
+const RENEW = ": type /reload";
 /** The same for an agent; a few minutes, so that the pane still lists it. */
 const ENDED = 300;
 /** Commands after which there is something new on another computer. */
@@ -60,6 +62,8 @@ export interface HudHost {
 	approvals(): string[];
 	/** The goal of the session (`oms_goal`) in a few words, if one is set. */
 	goal?(): string | undefined;
+	/** Says so when an install has replaced this extension. */
+	replaced?(): string | undefined;
 }
 
 export class Hud {
@@ -122,6 +126,7 @@ export class Hud {
 		// Countdowns move by the minute, and files can change outside Pi.
 		every(60_000, () => {
 			this.touched();
+			this.renewed();
 			void this.others();
 		});
 		this.placed = this.fit();
@@ -336,6 +341,12 @@ export class Hud {
 			this.view.problem = `limits: ${(error as Error).message}`;
 		}
 		this.paint();
+	}
+
+	/** Pi keeps running what it loaded: an install shows only after /reload. */
+	private renewed(): void {
+		const said = this.host.replaced?.();
+		this.view.attention = [...this.view.attention.filter((t) => !t.endsWith(RENEW)), ...(said ? [said + RENEW] : [])];
 	}
 
 	/** Whether a patch or a paused goal waits in another project: the core reads only files for it. */

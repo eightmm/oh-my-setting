@@ -1447,6 +1447,7 @@ fn what_a_long_command_said_outlives_many_short_ones() {
     let rig = Rig::new();
     rig.config("[limits]\nkeep_runs = 2\n");
     let mut c = rig.serve();
+    let agent = c.finish("look", json!({}));
     let command = "echo building; while [ ! -e ../open ]; do sleep 0.02; done; echo built";
     let long = start(&mut c, &rig, command, json!({})).unwrap();
     let short: Vec<_> = (0..4)
@@ -1461,6 +1462,8 @@ fn what_a_long_command_said_outlives_many_short_ones() {
             .iter()
             .all(|run| !std::path::Path::new(run["log"].as_str().unwrap()).exists())
     });
+    // Nor do they push out what an agent reported.
+    c.call("agent.result", json!({"id": agent["id"]})).unwrap();
 }
 
 #[test]

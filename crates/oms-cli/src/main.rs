@@ -1112,6 +1112,12 @@ fn window(w: &oms_core::quota::Window) -> String {
     }
 }
 
+/// The provider refuses plan use for a reason of its own, whatever its limits say.
+fn refused(p: &Status) -> bool {
+    let windows = p.quota.iter().flat_map(|q| &q.windows);
+    windows.into_iter().any(|w| w.cause().is_some())
+}
+
 fn provider_line(p: &Status, wide: usize) -> String {
     if !p.installed() {
         return format!("{:<wide$} not installed", p.id);
@@ -1128,7 +1134,8 @@ fn provider_line(p: &Status, wide: usize) -> String {
         Billing::Local => "local",
     };
     let state = match p.state {
-        State::Exhausted => ", PLAN USED UP",
+        // A refusal beside the limits is named with them, and the plan has room left.
+        State::Exhausted if !refused(p) => ", PLAN USED UP",
         State::QuotaStale => ", reading is old",
         _ => "",
     };
@@ -1233,7 +1240,7 @@ fn provider_short(p: &Status) -> String {
         .as_ref()
         .map(|q| q.windows.iter().map(window).collect::<Vec<_>>().join(" "));
     let state = match p.state {
-        State::Exhausted => Some("PLAN USED UP"),
+        State::Exhausted if !refused(p) => Some("PLAN USED UP"),
         State::QuotaStale => Some("reading is old"),
         _ => None,
     };

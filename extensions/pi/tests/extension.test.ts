@@ -6,7 +6,7 @@ import { mock, test } from "node:test";
 import { queryObjects } from "node:v8";
 import { Notifier } from "../src/notify.ts";
 import { Consent } from "../src/consent.ts";
-import { Core, findCore, kept, stateRoot } from "../src/core.ts";
+import { Core, findCore, kept, replaced, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
 import { memory } from "../src/memory.ts";
 import { schedules } from "../src/schedule.ts";
@@ -531,6 +531,9 @@ run("a core of an older version only finishes its agents", async (r) => {
 		delete (old?.core as { bash?: unknown }).bash;
 	});
 	await r.emit("tool_result", { toolName: "bash", input: { command: "x" }, content: [{ type: "text", text: "x\n".repeat(9000) }] });
+	// Its replies may lack fields that are shown one by one.
+	for (const about of ["models", "all_models", "routes"]) await assert.rejects(r.tool("oms_status", { about }), /OMS was updated/);
+	assert.match(body(await r.tool("oms_status", {})), /claude/, "what still runs is shown");
 	for (let i = 0; i < 2; i++) {
 		await assert.rejects(r.tool("oms_agents", { action: "ask", task: "y", provider: "codex" }), /OMS was updated[^]*type \/reload once they have finished/);
 	}
@@ -555,6 +558,9 @@ run("a core of another revision is told once and goes on; one of another protoco
 	assert.match(kept("def", "abc") ?? "", /core of def\./);
 	assert.equal(kept("abc", "abc"), undefined);
 	assert.equal(kept(undefined, "unknown"), undefined);
+	// An install that replaced the files of a running Pi.
+	assert.equal(replaced("abc", "def"), "OMS def is installed, this Pi runs abc");
+	for (const [ours, now] of [["abc", "abc"], ["abc", "unknown"], ["unknown", "def"]]) assert.equal(replaced(ours, now), undefined);
 
 	// A core built before cores said their commit.
 	told.length = 0;
@@ -1491,7 +1497,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 			return { name: null };
 		},
 	};
-	status(pi, { core: core as never, base: () => ({ cwd: "/w" }), owner: (r) => r.session, paid: { describe: () => [], revoke: () => [], withdrawn: () => "" } });
+	status(pi, { core: core as never, fresh: () => {}, base: () => ({ cwd: "/w" }), owner: (r) => r.session, paid: { describe: () => [], revoke: () => [], withdrawn: () => "" } });
 	const ctx = { sessionManager: { getSessionId: () => "session-1" }, cwd: "/w", getContextUsage: () => undefined, modelRegistry: {} };
 	const text = (await tool?.execute("c", {}, undefined, undefined, ctx))?.content[0]?.text ?? "";
 	assert.doesNotMatch(text, /Nothing was started/);
@@ -2758,12 +2764,25 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /only when the user asks for it in a new message/);
 	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
 	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /only when the user asks for it in a new message/);
-	await r.emit("before_agent_start", { prompt: "drop it", messageType: "user" });
+	// Typed while the model works, their message starts no turn: it counts once the model reads it. An extension's does not.
+	await r.emit("input", { text: "drop it", source: "extension", streamingBehavior: "steer" });
+	await r.emit("message_start", { message: { role: "user", content: "drop it" } });
+	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /only when the user asks for it in a new message/);
+	await r.emit("input", { text: "drop it", source: "interactive", streamingBehavior: "steer" });
+	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /only when the user asks for it in a new message/);
+	await r.emit("message_start", { message: { role: "user", content: "drop it" } });
 	assert.equal(body(await r.tool("oms_goal", { action: "clear" })), "The goal is cleared.");
+	// Where the user said when to stop, the model's word stops the goal, which stays for the user to end.
+	await r.tool("oms_goal", { action: "set", objective: "tune it", criteria: [{ text: "b" }], stop_when: "nothing is left to try" });
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-goal" } });
+	assert.match(body(await r.tool("oms_goal", { action: "clear" })), /^The goal is stopped: the model says its stop condition holds: nothing is left to try\. The user ends or resumes it/);
+	await assert.rejects(r.tool("oms_goal", { action: "clear" }), /only the user ends a paused or stopped goal/);
+	await goalTurn(r, 1);
 	await goalTurn(r, 1);
 	await new Promise((resolve) => setTimeout(resolve, 200));
 	assert.equal(said().length, 3);
 	// A goal that cannot be read is said so, in a note and in the Agent Hub; the model cannot clear it, the user ends it there.
+	await r.emit("before_agent_start", { prompt: "again", messageType: "user" });
 	await r.tool("oms_goal", { action: "set", objective: "again", criteria: [{ text: "b" }] });
 	const cache = join(r.home, ".local/state/oms/cache");
 	for (const name of readdirSync(cache).filter((name) => name.startsWith("goal-"))) writeFileSync(join(cache, name), "{");

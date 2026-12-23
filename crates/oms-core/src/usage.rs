@@ -257,6 +257,18 @@ pub fn judged(store: &Store, id: &str, verdict: Verdict) {
     record(store, &row);
 }
 
+/// When each login last ended a run well, also of runs whose records are gone.
+pub fn last_success(store: &Store) -> HashMap<String, i64> {
+    let mut last = HashMap::new();
+    for (run, ..) in history(store, 0) {
+        if run.status == RunStatus::Succeeded {
+            let at = last.entry(run.login).or_insert(run.finished);
+            *at = run.finished.max(*at);
+        }
+    }
+    last
+}
+
 pub fn applied(store: &Store, id: &str) {
     let row = Row::Applied {
         id: id.into(),

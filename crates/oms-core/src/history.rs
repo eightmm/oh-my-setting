@@ -596,6 +596,12 @@ impl History {
         })
     }
 
+    /// The run or group whose patch the change `id` put in.
+    pub fn applied(&self, id: &str) -> Option<String> {
+        let entry = self.load().into_iter().find(|e| e.id == id)?;
+        entry.of.filter(|_| entry.kind == Kind::Apply)
+    }
+
     /// The step behind a worker's patch: from the snapshot its copy started with.
     pub async fn patched(&self, label: String, base: &str, patch: &Path) -> Result<Step> {
         let before = tree(&self.root, base.trim()).await.map_err(|_| {

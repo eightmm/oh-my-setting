@@ -244,9 +244,9 @@ export function refusal(id: string): Refusal | undefined {
 const REFUSALS: Record<string, Refusal> = {
 	spend_limit: {
 		short: "spend limit reached",
-		note: "the admin's setting, not 5h/weekly",
-		why: "workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply",
-		until: "until the admin raises it",
+		note: "admin's setting; may bill credits",
+		why: "Codex reports the workspace spend limit reached, the admin's setting; whether a run would use the plan or credits is unknown",
+		until: "reset unknown",
 	},
 	individual_unread: {
 		short: "member cap unread",

@@ -229,6 +229,8 @@ export interface Run {
 	attempts: { provider: string; model: string | null; error: Failure }[];
 	provider_session: string | null;
 	verdict: (typeof VERDICTS)[number] | null;
+	/** When its patch was put in through OMS and not taken out since. */
+	applied_at?: number;
 	/** Of a job. `log` is the file with its output once it has ended. */
 	name: string | null;
 	exit_code: number | null;
@@ -807,3 +809,5 @@ export type Notice =
 	| { method: "schedule.fired"; params: { schedule: Schedule; fire: Fire; earlier: boolean } };
 
 export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);
+/** It wrote something that nobody took, by a verdict or by applying it. */
+export const undecided = (run: Run): boolean => !!run.patch && !run.verdict && !run.applied_at;

@@ -852,7 +852,9 @@ fn doctor_says_per_provider_what_worked_what_failed_and_where_a_failure_goes() {
         "{text}"
     );
     assert!(claude.contains("3 models; limits readable"));
-    assert!(claude.contains("last success ") && claude.contains(" ago; no failure recorded"));
+    assert!(
+        claude.contains("last success ") && claude.contains(" ago; no failure among the runs kept")
+    );
     assert!(claude.contains("a read-only ask comes here as a fallback; if it fails: agy"));
     let kiro = "a read-only ask skips it: kiro is not in `order`, so it runs only when named";
     assert!(said("kiro").contains(kiro), "{text}");
@@ -867,4 +869,9 @@ fn doctor_says_per_provider_what_worked_what_failed_and_where_a_failure_goes() {
     // started, only Pi's version for the Tools part.
     let calls = rig.read("calls").replace("pi --version\n", "");
     assert_eq!((calls, rig.model_calls().len()), (before, models));
+    // The ledger still knows of a success whose record is gone.
+    std::fs::remove_dir_all(rig.home.join(".local/state/oms/runs")).unwrap();
+    let all = rig.json(&["doctor"])["compatibility"].clone();
+    assert!(all[1]["last_success_at"].is_i64(), "{all}");
+    assert!(all[0]["last_success_at"].is_null(), "{all}");
 }

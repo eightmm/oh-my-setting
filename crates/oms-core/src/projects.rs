@@ -438,7 +438,7 @@ fn failed(status: RunStatus) -> bool {
 }
 
 fn waits(run: &RunRecord) -> bool {
-    run.status == RunStatus::Succeeded && run.patch.is_some() && run.verdict.is_none()
+    run.status == RunStatus::Succeeded && run.patch.is_some() && !run.decided()
 }
 
 fn count(c: &mut Counts, run: &RunRecord, recent: bool) {

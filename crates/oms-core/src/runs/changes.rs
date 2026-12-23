@@ -273,11 +273,49 @@ impl Manager {
         let history = self.history(&ask.cwd).await?;
         let step = self.step(&history, &ask.id).await?;
         let done = history.revert(step, ask).await?;
-        // An agent's patch put in counts as taken, whatever verdict comes later.
-        if ask.forward && !ask.dry_run && done.entry.is_some() && ask.id.starts_with('r') {
-            crate::usage::applied(&self.store, &ask.id);
+        if done.entry.is_some() {
+            self.note_applied(&history, ask);
         }
         Ok(done)
+    }
+
+    /// An agent's patch put in counts as taken, whatever verdict comes later, until
+    /// it is taken out again: by its run, its group or the change that put it in.
+    fn note_applied(&self, history: &History, ask: &history::Request) {
+        let of = match ask.id.starts_with('c') {
+            true => history.applied(&ask.id),
+            false => Some(ask.id.clone()),
+        };
+        let Some(of) = of else { return };
+        // Taking back some files leaves the rest of the patch in.
+        if !ask.forward && !ask.files.is_empty() {
+            return;
+        }
+        let runs = match of.starts_with('g') {
+            true => self
+                .load_group(&of)
+                .ok()
+                .and_then(|group| group.combined)
+                .map_or(Vec::new(), |combined| combined.parts),
+            false => vec![of],
+        };
+        for id in runs {
+            if ask.forward {
+                crate::usage::applied(&self.store, &id);
+            }
+            // The files are written already; a record that cannot say so only leaves
+            // the patch among those that wait.
+            let noted = self.store.load(&id).and_then(|mut run| {
+                run.applied_at = ask.forward.then(crate::now);
+                self.store.save(&run)
+            });
+            if let Err(e) = noted {
+                eprintln!(
+                    "oms: run {id} could not note that its patch was applied or undone: {}",
+                    e.message
+                );
+            }
+        }
     }
 }
 

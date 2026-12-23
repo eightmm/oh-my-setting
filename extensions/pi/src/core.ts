@@ -15,14 +15,22 @@ const HELLO_TIMEOUT = 15_000;
 /** The core drops a longer line, and cannot say whose it was. */
 const MAX_LINE = 4 * 1024 * 1024;
 
-/** The commit `scripts/install.sh` installed this from, read now: an install replaces the files under a running Pi. */
-export const REVISION = (() => {
+/** The commit `scripts/install.sh` last installed. */
+function installed(): string {
 	try {
 		return readFileSync(new URL("../revision", import.meta.url), "utf8").trim() || "unknown";
 	} catch {
 		return "unknown";
 	}
-})();
+}
+
+/** The commit this was installed from, read now: an install replaces the files under a running Pi. */
+export const REVISION = installed();
+
+/** Says so when an install has replaced the files this Pi still runs the old ones of. */
+export function replaced(ours = REVISION, now = installed()): string | undefined {
+	return differs(ours, now) ? `OMS ${now} is installed, this Pi runs ${ours}` : undefined;
+}
 
 export class CoreError extends Error {
 	readonly kind: string;
