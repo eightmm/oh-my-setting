@@ -337,7 +337,8 @@ pub(super) async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verifie
             out.push_str(line);
             out.push('\n');
             if out.len() > 16 * TAIL {
-                out = scrub::tail(&out, TAIL).to_string();
+                // Far more than is shown, so that a secret cut here stays out of it.
+                out = scrub::tail(&out, 8 * TAIL).to_string();
             }
             true
         },
@@ -354,6 +355,7 @@ pub(super) async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verifie
         command: scrub::redact(&command).into_owned(),
         passed: exit_code == Some(0),
         exit_code,
-        tail: scrub::redact(scrub::tail(out.trim_end(), TAIL)).into_owned(),
+        // Cut last: half a key is no longer recognised as one.
+        tail: scrub::tail(&scrub::redact(out.trim_end()), TAIL).into(),
     }
 }

@@ -1252,7 +1252,10 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     let write = |p: &str| json!({"provider": p, "mode": "write", "action": "delegate"});
     // Its verify command would run worker-written code, so only inside the sandbox.
     let mut checked = write("codex");
-    let verify = "test -f made-by-codex && touch built \"$HOME/ran\" && echo checked; exit 3";
+    // The key it prints is longer than the end that is kept.
+    let verify = "test -f made-by-codex && touch built \"$HOME/ran\"; k='RSA PRIVATE KEY-----'; \
+                  echo \"-----BEGIN $k\"; head -c 3000 /dev/zero | tr '\\0' M | fold; \
+                  echo; echo \"-----END $k\"; echo checked; exit 3";
     checked["verify"] = json!(verify);
     let a = c.run("FAKE=edit", checked);
     let b = c.run("FAKE=edit", write("claude"));
@@ -1265,8 +1268,7 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     // It sees the worker's change, writes only in the copy and adds nothing to the patch.
     assert_eq!(a["status"], "succeeded");
     if boundary() {
-        let verified =
-            json!({"command": verify, "passed": false, "exit_code": 3, "tail": "checked"});
+        let verified = json!({"command": verify, "passed": false, "exit_code": 3, "tail": "[redacted]\nchecked"});
         assert_eq!(a["verified"], verified);
     } else {
         let mut notes = a["route"].as_array().unwrap().iter();

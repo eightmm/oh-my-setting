@@ -136,7 +136,8 @@ pub fn visible(text: &str, lines: bool) -> String {
 pub const COMMAND_BYTES: usize = 500;
 
 pub fn command(text: &str) -> String {
-    redact(head(text, COMMAND_BYTES)).into_owned()
+    // Cut last: half a key is no longer recognised as one.
+    head(&redact(text), COMMAND_BYTES).into()
 }
 
 /// Cuts on a character boundary.
@@ -216,6 +217,12 @@ mod tests {
         let whole = format!("a\n{begin}\nMIIabc+/=\n{end}\nrest");
         assert_eq!(redact(&whole), format!("a\n{MARK}\nrest"));
         assert_eq!(redact(&format!("a\n{begin}\nMIIabc")), format!("a\n{MARK}"));
+        // One that lies across the cut of a command is known before the cut.
+        let set = format!(
+            "{} && KEY=abcdefgh1234567890",
+            "x".repeat(COMMAND_BYTES - 12)
+        );
+        assert!(!command(&set).contains("abc"), "{}", command(&set));
         // A report that only mentions the header keeps its findings.
         let prose = format!("the `{begin}` line matters.\n- [high] a.rs:1 bug");
         assert_eq!(

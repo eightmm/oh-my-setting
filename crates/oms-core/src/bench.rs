@@ -262,7 +262,7 @@ pub fn pair(text: &str) -> Result<(String, String)> {
 const CONDITION_BYTES: usize = 200;
 
 fn condition(value: &str) -> String {
-    scrub::redact(scrub::head(value.trim(), CONDITION_BYTES)).into_owned()
+    scrub::head(&scrub::redact(value.trim()), CONDITION_BYTES).into()
 }
 
 /// A field by its whole name, else by its dotted path.

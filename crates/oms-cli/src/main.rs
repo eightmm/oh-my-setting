@@ -1188,7 +1188,7 @@ fn run_line(r: &RunRecord) -> String {
         _ => (r.provider.clone(), r.model.clone()),
     };
     // A remote run names its project, not a directory here.
-    let away = std::env::current_dir().is_ok_and(|here| here != PathBuf::from(&r.cwd));
+    let away = std::env::current_dir().is_ok_and(|here| here.as_os_str() != r.cwd.as_str());
     let project = PathBuf::from(&r.cwd);
     let project = project
         .file_name()
