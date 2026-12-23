@@ -326,7 +326,7 @@ export default function oms(pi: ExtensionAPI): void {
 			return;
 		}
 		if (working) reports.push(result);
-		else pi.sendMessage(result, { triggerTurn: true });
+		else pi.sendMessage(result, { deliverAs: "steer", triggerTurn: true });
 	}
 	const groupMessage = (report: GroupReport) => ({ customType: "oms-result", content: format.group(report), display: true, details: { group: report.group } });
 
@@ -497,7 +497,7 @@ export default function oms(pi: ExtensionAPI): void {
 	function rest(stopped: boolean): void {
 		for (const report of reports.splice(0)) {
 			if (stopped || goal.limited()) defer(context, report);
-			else pi.sendMessage(report, { triggerTurn: true });
+			else pi.sendMessage(report, { deliverAs: "steer", triggerTurn: true });
 		}
 		if (ready.size && !soon) flush(false, stopped);
 	}
