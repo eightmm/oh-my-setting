@@ -205,7 +205,7 @@ fn local(m: &ModelInfo) -> bool {
 /// How a model is paid for when that is not the account's own plan or key, which
 /// routing reads the same way: such a model, and one on the user's computers,
 /// runs only when a request names it.
-fn elsewhere(status: &Status, m: &ModelInfo) -> Option<Billing> {
+pub(crate) fn elsewhere(status: &Status, m: &ModelInfo) -> Option<Billing> {
     m.billing.filter(|b| {
         !(*b == status.billing && matches!(b, Billing::Subscription | Billing::Metered))
     })

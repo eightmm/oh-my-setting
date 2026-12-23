@@ -87,10 +87,7 @@ impl Manager {
                 "command must be 1 to {MAX_TASK} bytes"
             )));
         }
-        let cwd = std::fs::canonicalize(&job.cwd)
-            .ok()
-            .filter(|p| p.is_dir())
-            .ok_or_else(|| Failure::invalid(format!("not a directory: {}", job.cwd)))?;
+        let cwd = crate::directory(&job.cwd)?;
         let shell = job.shell.clone().unwrap_or_else(|| "/bin/bash".into());
         if !Path::new(&shell).is_file() {
             return Err(Failure::invalid(format!("no such shell: {shell}")));
@@ -149,25 +146,11 @@ impl Manager {
             let mut run = self.record(
                 &live,
                 &RunRequest {
-                    requirements: Default::default(),
                     action: Action::Job,
                     task: job.command.clone(),
                     cwd: cwd.display().to_string(),
-                    provider: None,
-                    model: None,
-                    effort: None,
-                    profile: None,
-                    mode: None,
-                    timeout_secs: None,
-                    continue_run: None,
-                    base: None,
-                    verify: None,
-                    accounts: Vec::new(),
-                    main_provider: None,
-                    of: None,
-                    paid: None,
-                    standing: None,
                     session: job.session.clone(),
+                    ..Default::default()
                 },
             )?;
             run.name = job.name.as_deref().map(|name| {
@@ -685,15 +668,9 @@ impl Output<'_> {
         self.told = Some(Instant::now());
         let run = self
             .manager
-            .update(self.id, |run| run.activity = Some(activity.clone()));
+            .update(self.id, |run| run.activity = Some(activity));
         if let (Some(tx), Some(run)) = (&self.manager.notices, run) {
-            let _ = tx.try_send(Notice::Progress {
-                id: self.id.into(),
-                activity,
-                status: run.status,
-                resume_at: None,
-                seq: run.seq,
-            });
+            let _ = tx.try_send(Notice::progress(&run));
         }
     }
 }

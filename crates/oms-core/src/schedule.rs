@@ -370,10 +370,7 @@ fn new_id() -> String {
 
 /// The schedule a request would store; nothing is stored.
 pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule> {
-    let cwd = fs::canonicalize(&add.cwd)
-        .ok()
-        .filter(|p| p.is_dir())
-        .ok_or_else(|| Failure::invalid(format!("not a directory: {}", add.cwd)))?;
+    let cwd = crate::directory(&add.cwd)?;
     let given = [
         add.at.is_some(),
         add.in_minutes.is_some(),
@@ -834,7 +831,6 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
                     let notice = Notice::Fired {
                         schedule: Box::new(s.clone()),
                         fire: fire.clone(),
-                        earlier: false, // Kept on the wire for older clients.
                     };
                     if tx.send(notice).await.is_err() {
                         return;

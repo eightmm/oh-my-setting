@@ -11,7 +11,7 @@ import { clock, group, HANDED, report } from "../src/format.ts";
 import { memory } from "../src/memory.ts";
 import { schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
-import { ACTIONS, CHECK_KINDS, CHECK_SCOPES, DELIVERIES, FAILURE_CAUSES, KINDS, type Methods, PROTOCOL_VERSION, RESULT_STATES, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
+import { ACTIONS, DELIVERIES, FAILURE_CAUSES, KINDS, type Methods, PROTOCOL_VERSION, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
 import { binary, onCluster, type Rig, onGitHub, rig, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
@@ -60,7 +60,7 @@ test("the types agree with the shared protocol contract", () => {
 	assert.deepEqual([contract.memory_scopes, contract.memory_kinds, contract.memory_sources], [SCOPES, KINDS, SOURCES]);
 	assert.deepEqual(contract.run_status, RUN_STATUSES);
 	assert.deepEqual(contract.deliveries, DELIVERIES);
-	assert.deepEqual([contract.check_kinds, contract.check_scopes, contract.result_states, contract.failure_causes], [CHECK_KINDS, CHECK_SCOPES, RESULT_STATES, FAILURE_CAUSES]);
+	assert.deepEqual(contract.failure_causes, FAILURE_CAUSES);
 	const events: Record<TaskEvent["kind"], true> = { status: true, activity: true, instruction: true, recovered: true, truncated: true };
 	assert.deepEqual(contract.event_kinds, Object.keys(events));
 	assert.deepEqual([contract.schedule_states, contract.schedule_outcomes], [SCHEDULE_STATES, SCHEDULE_OUTCOMES]);
@@ -1498,7 +1498,7 @@ test("a failed delivery receipt is told in its own session, never in the one tha
 	const { fired } = schedules(pi as never, core as never, () => false, () => true, guard, new Consent(new Map(), { session: () => "s", minutes: async () => 0, withdraw: () => {} }));
 	const ctx = { sessionManager: { getSessionId: () => "here", getBranch: () => branch }, ui: { notify: (note: string) => notes.push(note) } };
 	const schedule = { id: "s1", session: "here", created_at: 1, when: { kind: "every", minutes: 5 }, do: { kind: "remind", text: "stretch" } };
-	for (const due of [1, 2]) fired({ schedule, fire: { due, outcome: "reminded" }, earlier: false } as never, ctx as never);
+	for (const due of [1, 2]) fired({ schedule, fire: { due, outcome: "reminded" } } as never, ctx as never);
 	assert.equal(receipts.length, 2);
 	for (const fail of receipts) {
 		fail(new Error("another process holds the schedules"));

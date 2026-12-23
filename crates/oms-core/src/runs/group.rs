@@ -17,10 +17,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     path::{Component, Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 use tokio::sync::{mpsc, watch};
@@ -589,10 +586,7 @@ impl Manager {
                 "a group runs no paid account; ask it alone, where the user can agree to pay",
             ));
         }
-        let cwd = std::fs::canonicalize(&req.cwd)
-            .ok()
-            .filter(|p| p.is_dir())
-            .ok_or_else(|| Failure::invalid(format!("not a directory: {}", req.cwd)))?;
+        let cwd = crate::directory(&req.cwd)?;
         req.cwd = cwd.display().to_string();
         Ok(())
     }
@@ -1246,25 +1240,11 @@ impl Manager {
         let file = dir.join("combined.patch");
         // Readers of a group its core left combine it too: each works on files of
         // its own and renames the patch into place, so all they can write is the same.
-        static SERIAL: AtomicU32 = AtomicU32::new(0);
-        let own = format!(
-            "{}-{}",
-            std::process::id(),
-            SERIAL.fetch_add(1, Ordering::Relaxed)
-        );
-        let temp = dir.join(format!("combined.patch.tmp-{own}"));
-        let stacked = base
-            .stack(
-                Path::new(root),
-                &refs,
-                &dir.join(format!("index-{own}")),
-                &temp,
-            )
-            .await;
+        let (index, temp) = (history::Temp::new(&dir), history::Temp::new(&dir));
+        let stacked = base.stack(Path::new(root), &refs, &index.0, &temp.0).await;
         let (integrated, misfits) = match stacked {
             Ok(result) => result,
             Err(e) => {
-                let _ = std::fs::remove_file(&temp);
                 out.conflicts.push(format!(
                     "the patches could not be put together: {}",
                     e.message
@@ -1336,15 +1316,12 @@ impl Manager {
             }
         }
         if out.conflicts.is_empty() && out.result_tree.is_some() {
-            match std::fs::rename(&temp, &file) {
+            match std::fs::rename(&temp.0, &file) {
                 Ok(()) => out.patch = Some(file.display().to_string()),
                 Err(e) => out
                     .conflicts
                     .push(format!("could not save the combined patch: {e}")),
             }
-        }
-        if out.patch.is_none() {
-            let _ = std::fs::remove_file(&temp);
         }
         out
     }

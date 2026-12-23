@@ -81,13 +81,23 @@ pub enum Notice {
     GroupFinished {
         report: Box<Report>,
     },
-    /// A schedule fired, or the run it started ended; `earlier`: it is of a session
-    /// that has gone, in the same directory.
+    /// A schedule fired, or the run it started ended.
     Fired {
         schedule: Box<crate::schedule::Schedule>,
         fire: crate::schedule::Fire,
-        earlier: bool,
     },
+}
+
+impl Notice {
+    fn progress(run: &RunRecord) -> Self {
+        Self::Progress {
+            id: run.id.clone(),
+            activity: run.activity.clone().unwrap_or_default(),
+            status: run.status,
+            resume_at: run.resume_at,
+            seq: run.seq,
+        }
+    }
 }
 
 struct Live {

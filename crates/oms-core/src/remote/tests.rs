@@ -108,7 +108,7 @@ fn local_pruning_and_recovery_leave_remote_jobs_alone() {
         started: "never".into(),
     });
     store.save(&run).unwrap();
-    assert!(store.orphans().unwrap().is_empty());
+    assert!(store.scan_orphans(|_| {}).unwrap().is_empty());
     store.prune(0);
     assert!(store.load("m1").is_ok() && store.load("m2").is_ok());
 }

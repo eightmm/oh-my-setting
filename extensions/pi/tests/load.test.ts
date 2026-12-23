@@ -62,7 +62,6 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /keep short commands in the foreground[^]*outlast Pi as a detached process or cluster job/);
-		assert.match(JSON.stringify(requests[0].tools.find((t: { function: { name: string } }) => t.function.name === "bash")), /record_workspace[^}]*omit for ordinary jobs/);
 		const answers = requests[1].messages.filter((m: { role: string }) => m.role === "tool");
 		assert.match(JSON.stringify(answers), /The change is fine[^]*local-only[^]*Started: r\w+[^]*Nobody answered whether to pay for codex-api/);
 		assert.equal(r.calls().length, 2);
@@ -101,7 +100,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_938, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_824, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\), oms_team by "parallel" \([^\n]*\), oms_schedule by "schedule" \([^\n]*on an event\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -260,6 +259,46 @@ test("the real Pi projects a compact worker checkpoint without writing it into t
 		const stored = session.seen.out.split("\n").find((line) => line.includes('"id":"stored"'))!;
 		assert.match(stored, /compactionSummary/);
 		assert.doesNotMatch(stored, /OMS at compaction/);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("in the real Pi a compaction summary names the files used last, not every file of the session", async () => {
+	const r = rig();
+	// Used from the last name to the first: Pi's lists are sorted by name, which says nothing of their use.
+	const many = (name: string) => Array.from({ length: 60 }, (_, i) => `${name}${String(59 - i).padStart(2, "0")}.txt`);
+	const sorted = (...paths: string[]) => paths.sort();
+	for (const path of many("seen")) writeFileSync(join(r.repo, path), "x");
+	const rounds: [string, object][][] = [
+		[...many("seen").map((path): [string, object] => ["read", { path }]), ...many("made").map((path): [string, object] => ["write", { path, content: "y" }])],
+		// The oldest of each comes back into use, and one long changed is only read.
+		[["read", { path: "seen59.txt" }], ["write", { path: "made59.txt", content: "z" }], ["read", { path: "made49.txt" }], ["read", { path: "a.txt" }]],
+	];
+	const { requests, close } = await model(r.home, (_turn, request) => (/^(\[\{"type":"text","text":)?"files please"/.test(JSON.stringify(request.messages.at(-1)?.content)) ? rounds.shift() ?? "done" : "done"));
+	writeFileSync(join(r.home, ".pi/agent/settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 64 } }));
+	const session = start(r.repo, "--model", "local/local");
+	try {
+		const settled = () => session.seen.out.split('"type":"agent_settled"').length;
+		const say = async (message: string) => {
+			const before = settled();
+			session.send({ type: "prompt", message });
+			await until(message.slice(0, 20), () => settled() > before);
+		};
+		const lists: string[][][] = [];
+		for (const pass of [1, 2]) {
+			await say("files please");
+			await say("a recent note " + "here ".repeat(200));
+			session.send({ id: `cut-${pass}`, type: "compact" });
+			await session.until(new RegExp(`"id":"cut-${pass}"[^\\n]*"success"`));
+			await say("continue now");
+			const sent = requests.at(-1).messages.map((m: { content: unknown }) => (typeof m.content === "string" ? m.content : (m.content as { text?: string }[] | null)?.map((c) => c.text ?? "").join("") ?? "")).join("\n");
+			lists.push(["read", "modified"].map((kind) => new RegExp(`<${kind}-files>\n([^<]*)\n</${kind}-files>`).exec(sent)?.[1]?.split("\n") ?? []));
+		}
+		assert.deepEqual(lists[0], [sorted(...many("seen").slice(10)), sorted(...many("made").slice(10))]);
+		assert.deepEqual(lists[1], [sorted("a.txt", "seen59.txt", ...many("seen").slice(12)), sorted("made59.txt", "made49.txt", ...many("made").slice(12))]);
 	} finally {
 		await session.stop();
 		close();
@@ -543,9 +582,10 @@ test("a background command goes through the same gate as any bash call and repor
 	const bash = (command: string, more: object = {}) => ["bash", { command, ...more }] as const;
 	const loud = "for i in $(seq 400); do echo \"test case_$i ... ok\"; done; echo 'test last ... FAILED'; exit 1";
 	const { requests, close } = await model(r.home, (turn, request) => {
-		if (JSON.stringify(request.messages.at(-1)).includes("once more")) return [bash("echo early end", { background: true, wake: true }), bash("sleep 2; echo long step")];
+		if (JSON.stringify(request.messages.at(-1)).includes("quiet end · succeeded")) return "noted";
+		if (JSON.stringify(request.messages.at(-1)).includes("once more")) return [bash("echo early end", { background: true }), bash("sleep 2; echo long step")];
 		if (turn === 1) return [bash("sudo touch ../blocked", { background: true }), bash("echo quiet end", { background: true })];
-		if (turn === 3) return [bash(loud), bash("sleep 0.3; echo broken >&2; exit 7", { background: true })];
+		if (JSON.stringify(request.messages.at(-1)).includes("again")) return [bash(loud), bash("sleep 0.3; echo broken >&2; exit 7", { background: true })];
 		return `turn ${turn}`;
 	});
 	const gate = join(import.meta.dirname, "../node_modules/@earendil-works/pi-coding-agent/examples/extensions/permission-gate.ts");
@@ -565,13 +605,14 @@ test("a background command goes through the same gate as any bash call and repor
 		assert.match(answers, /Blocked by user[^]*Started in the background: r\w+/);
 		assert.equal(existsSync(join(r.home, "blocked")), false);
 		assert.equal(readdirSync(join(r.home, ".local/state/oms/runs")).length, 1, "the blocked one never became a job");
+		await settled(2);
 		await new Promise((done) => setTimeout(done, 300));
-		assert.equal(requests.length, 2, "a success is no reason for a model call");
+		assert.equal(requests.length, 3, "a success goes on by itself, once");
 
 		session.send({ id: "2", type: "prompt", message: "again" });
 		await until("the model to hear of the failure", () => JSON.stringify(requests.at(-1)).includes("exit code 7"));
 		const last = JSON.stringify(requests.at(-1).messages);
-		assert.match(last, /quiet end · succeeded/, "what was told quietly is there when the model goes on");
+		assert.match(last, /quiet end · succeeded/, "what was told is still there when the model goes on");
 		assert.match(last, /\[lines 1-400 left out: 400 routine or repeated lines\]\\ntest last \.\.\. FAILED\\n\\n\\nCommand exited with code 1\\n\\n\[400 routine lines/);
 
 		// A new session has tools of its own.
@@ -581,7 +622,7 @@ test("a background command goes through the same gate as any bash call and repor
 		session.send({ id: "4", type: "prompt", message: "once more" });
 		await until("a request of the new session", () => JSON.stringify(requests.slice(before)).includes("once more"));
 		const shells = requests.at(-1).tools.filter((t: { function: { name: string } }) => t.function.name === "bash");
-		assert.deepEqual(shells.map((t: { function: { parameters: { properties: object } } }) => Object.keys(t.function.parameters.properties)), [["command", "timeout", "background", "wake", "record_workspace"]]);
+		assert.deepEqual(shells.map((t: { function: { parameters: { properties: object } } }) => Object.keys(t.function.parameters.properties)), [["command", "timeout", "background"]]);
 		// A result the model waits for reaches the turn at its next step, and every call of this one still ran.
 		await until("the next step", () => requests.length > before + 1);
 		const step = requests[before + 1].messages as { role: string }[];

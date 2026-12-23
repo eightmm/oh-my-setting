@@ -83,13 +83,7 @@ fn a_reminder_waits_for_its_session_and_only_one_core_delivers_it() {
     c.call("schedule.set", other).unwrap();
     let fired = c.until(|n| n["method"] == "schedule.fired");
     let (schedule, fire) = (&fired["params"]["schedule"], &fired["params"]["fire"]);
-    assert_eq!(
-        (
-            schedule["id"].as_str(),
-            fired["params"]["earlier"].as_bool()
-        ),
-        (Some(&*id), Some(false))
-    );
+    assert_eq!(schedule["id"], *id);
     assert_eq!(fire["outcome"], "reminded");
     assert!(
         fire["late_secs"].as_i64().unwrap() >= 200,
@@ -154,7 +148,6 @@ fn a_reminder_waits_for_its_session_and_only_one_core_delivers_it() {
     );
     next.call("schedule.list", here).unwrap();
     let fired = next.until(|n| n["method"] == "schedule.fired");
-    assert_eq!(fired["params"]["earlier"], false);
     assert_eq!(fired["params"]["schedule"]["do"]["text"], "rerun it");
 }
 

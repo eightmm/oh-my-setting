@@ -112,7 +112,7 @@ export function workspaceComparison(value: Methods["agent.result"][1]["workspace
 		changed_during: "The recorded Git content changed while the job ran.",
 		changed_since: "Current recorded Git content differs from the job snapshots; rerun before relying on this result.",
 		unknown: "Comparison to the job's workspace is unknown.",
-		not_recorded: "This job did not record workspace snapshots.",
+		not_recorded: undefined,
 	}[value];
 }
 
@@ -165,14 +165,6 @@ export function facts(run: Run): string {
 		out.push("No file was changed, whatever the report says.");
 	}
 	if (run.action === "job") {
-		if (run.workspace_observation && !isLive(run)) {
-			const { before, after } = run.workspace_observation;
-			const point = (p: typeof before) => p ? `${p.tree} (${p.omitted} omitted)` : "unknown";
-			out.push(`Git snapshots: before ${point(before)}; after ${point(after)}.`);
-			if (!before || !after) out.push("The workspace could not be compared at both ends.");
-			else if (before.tree !== after.tree) out.push("The recorded Git content changed while the command ran.");
-			else out.push("Recorded Git content matched at both ends; omitted files and intermediate edits were not checked.");
-		}
 		if (run.log && !run.summary) out.push("It printed nothing.");
 		if (run.log) out.push(`Full output, with the same line numbers: ${run.log}`);
 		// The core was lost; the next one finds the log.

@@ -190,17 +190,10 @@ impl Manager {
                         };
                         let run = self.update(id, |run| {
                             run.enter(RunStatus::Waiting);
-                            run.activity = Some(text.clone());
+                            run.activity = Some(text);
                         });
                         if let (Some(tx), Some(run)) = (&self.notices, run) {
-                            let progress = Notice::Progress {
-                                id: id.into(),
-                                activity: text,
-                                status: run.status,
-                                resume_at: None,
-                                seq: run.seq,
-                            };
-                            let _ = tx.send(progress).await;
+                            let _ = tx.send(Notice::progress(&run)).await;
                         }
                     }
                     tokio::select! {

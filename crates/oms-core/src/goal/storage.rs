@@ -47,14 +47,6 @@ pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
     Ok(Some(goal))
 }
 
-/// How many agents the active goal of `session` lets run at once, if it says.
-pub fn workers(manager: &Manager, session: &str) -> Option<u32> {
-    worker_budget(manager, session)
-        .ok()
-        .flatten()
-        .map(|(_, max)| max)
-}
-
 /// Admission needs both the limit and its owner from one read. A handoff
 /// moves a goal to a new session without giving it another set of places.
 pub(crate) fn worker_budget(manager: &Manager, session: &str) -> Result<Option<(String, u32)>> {
@@ -77,20 +69,17 @@ pub fn elsewhere(manager: &Manager, session: &str, cwd: &str) -> bool {
         if !name.starts_with("goal-") || name.len() != mine.len() || name == mine {
             return false;
         }
-        entry.metadata().is_ok_and(|m| {
-            m.is_file()
-                && m.len() <= 1024 * 1024
-                && m.modified()
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|a| a < RECENT)
-        }) && std::fs::read_to_string(entry.path())
-            .ok()
-            .and_then(|text| serde_json::from_str::<Goal>(&text).ok())
-            .is_some_and(|g| {
-                g.state == State::Active
-                    && std::fs::canonicalize(&g.cwd).is_ok_and(|there| there == here)
-            })
+        crate::store::age(&entry).is_some_and(|a| a < RECENT)
+            && entry
+                .metadata()
+                .is_ok_and(|m| m.is_file() && m.len() <= 1024 * 1024)
+            && std::fs::read_to_string(entry.path())
+                .ok()
+                .and_then(|text| serde_json::from_str::<Goal>(&text).ok())
+                .is_some_and(|g| {
+                    g.state == State::Active
+                        && std::fs::canonicalize(&g.cwd).is_ok_and(|there| there == here)
+                })
     })
 }
 
@@ -110,10 +99,7 @@ pub(super) fn prune(manager: &Manager) {
         return;
     };
     for entry in all.filter_map(|e| e.ok()) {
-        let old = entry
-            .metadata()
-            .ok()
-            .and_then(|m| m.modified().ok()?.elapsed().ok());
+        let old = crate::store::age(&entry);
         if entry.file_name().to_string_lossy().starts_with("goal-")
             && old.is_some_and(|o| o > STALE)
         {

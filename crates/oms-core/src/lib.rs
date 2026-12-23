@@ -76,6 +76,14 @@ pub(crate) async fn blocking<T: Send + 'static>(
         .map_err(|e| types::Failure::new(types::FailureKind::Unknown, e.to_string()))?
 }
 
+/// Where a request wants to work, symbolic links resolved.
+pub(crate) fn directory(cwd: &str) -> types::Result<std::path::PathBuf> {
+    std::fs::canonicalize(cwd)
+        .ok()
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| types::Failure::invalid(format!("not a directory: {cwd}")))
+}
+
 /// Seconds since the Unix epoch.
 pub fn now() -> i64 {
     std::time::SystemTime::now()

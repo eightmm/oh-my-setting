@@ -161,6 +161,50 @@ impl Found {
     }
 }
 
+/// What the state script says of these runs and jobs: the queue, then the accounting for what it no longer lists.
+async fn ask(link: &Link<'_>, runs: &str, jobs: &str, slurm: &str) -> Result<Found> {
+    let vars = [
+        ("DO", "state"),
+        ("PROJECT", "-"),
+        ("ID", "-"),
+        ("RUNS", runs),
+        ("JOBS", jobs),
+        ("SLURM", slurm),
+    ];
+    let (mut found, mut ended) = (Found::default(), None);
+    let texts = Mutex::new(vec![Vec::new()]);
+    let mut said = |line: &str| match word(line) {
+        Word::Run(id, code) => found.runs.push((id, code)),
+        Word::Clock(at) => found.clock = Some(at),
+        Word::Other if line == "blind" => found.blind = true,
+        Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
+        Word::Other => {}
+        other => ended = Some(other),
+    };
+    let mut bytes = |more: &[u8]| {
+        let mut texts = texts.lock().unwrap();
+        let text = texts.last_mut().expect("the queue comes first");
+        text.extend(more);
+        text.len() < MOST_TEXT
+    };
+    let contact = link.contact(&vars, &[], &mut said, &mut bytes).await?;
+    let code = settled(contact, ended)?;
+    let texts = texts.into_inner().unwrap();
+    let text = String::from_utf8_lossy(&texts[0]);
+    let failed = |why: String| Failure::new(FailureKind::CommandFailed, why);
+    let (jobs, odd) = slurm::queue(&text).map_err(failed)?;
+    if code != Progress::Ended(0) {
+        return Err(failed(format!("squeue: {}", scrub::tail(text.trim(), 300))));
+    }
+    found.queued = jobs.len();
+    found.jobs = jobs;
+    found.odd = odd;
+    found.jobs.extend(slurm::history(&String::from_utf8_lossy(
+        texts.get(1).map_or(&[][..], |t| t),
+    )));
+    Ok(found)
+}
+
 /// One connection for all that lives on a machine, shared by every session. A
 /// reading younger than `age` seconds will do.
 pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading<Found>> {
@@ -181,45 +225,7 @@ pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading
         let jobs: Vec<_> = jobs.into_iter().filter_map(|r| r.slurm?.job).collect();
         let slurm = if jobs.is_empty() { "" } else { "1" };
         let (runs, jobs) = (runs.join(" "), jobs.join(" "));
-        let vars = [
-            ("DO", "state"),
-            ("PROJECT", "-"),
-            ("ID", "-"),
-            ("RUNS", &*runs),
-            ("JOBS", &*jobs),
-            ("SLURM", slurm),
-        ];
-        let (mut found, mut ended) = (Found::default(), None);
-        let texts = Mutex::new(vec![Vec::new()]);
-        let mut said = |line: &str| match word(line) {
-            Word::Run(id, code) => found.runs.push((id, code)),
-            Word::Clock(at) => found.clock = Some(at),
-            Word::Other if line == "blind" => found.blind = true,
-            Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
-            other => ended = Some(other),
-        };
-        let mut bytes = |more: &[u8]| {
-            let mut texts = texts.lock().unwrap();
-            let text = texts.last_mut().expect("the queue comes first");
-            text.extend(more);
-            text.len() < MOST_TEXT
-        };
-        let contact = link.contact(&vars, &[], &mut said, &mut bytes).await?;
-        let code = settled(contact, ended)?;
-        let texts = texts.into_inner().unwrap();
-        let text = String::from_utf8_lossy(&texts[0]);
-        let failed = |why: String| Failure::new(FailureKind::CommandFailed, why);
-        let (jobs, odd) = slurm::queue(&text).map_err(failed)?;
-        if code != Progress::Ended(0) {
-            return Err(failed(format!("squeue: {}", scrub::tail(text.trim(), 300))));
-        }
-        found.queued = jobs.len();
-        found.jobs = jobs;
-        found.odd = odd;
-        found.jobs.extend(slurm::history(&String::from_utf8_lossy(
-            texts.get(1).map_or(&[][..], |t| t),
-        )));
-        Ok(found)
+        ask(link, &runs, &jobs, slurm).await
     };
     let name = cache::name("machine", &[link.name]);
     let reading = cache::shared(link.store, &name, now, |_, old| old < age, read).await?;
@@ -370,44 +376,13 @@ pub(super) async fn again(
     let Some(job) = job.filter(|_| !record.live()) else {
         return Ok(true);
     };
-    let vars = [
-        ("DO", "state"),
-        ("PROJECT", "-"),
-        ("ID", "-"),
-        ("RUNS", ""),
-        ("JOBS", &*job),
-        ("SLURM", "1"),
-    ];
-    let (texts, mut heard, mut blind) = (Mutex::new(vec![Vec::new()]), None, false);
-    let mut clock = None;
-    let mut said = |line: &str| match word(line) {
-        Word::Clock(at) => clock = Some(at),
-        Word::Other if line == "blind" => blind = true,
-        Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
-        Word::Other => {}
-        other => heard = Some(other),
-    };
-    let mut bytes = |more: &[u8]| {
-        let mut texts = texts.lock().unwrap();
-        let text = texts.last_mut().expect("the queue comes first");
-        text.extend(more);
-        text.len() < MOST_TEXT
-    };
-    let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
-    let asked = contact.ok().map(|c| settled(c, heard));
-    let texts = texts.into_inner().unwrap();
-    let queue = String::from_utf8_lossy(&texts[0]);
-    let (Some(Ok(Progress::Ended(0))), Ok((mut jobs, _)), false) =
-        (asked, slurm::queue(&queue), blind)
-    else {
+    let asked = ask(link, "", &job, "1").await.ok().filter(|f| !f.blind);
+    let Some(Found { jobs, clock, .. }) = asked else {
         on(Event::Note(format!(
             "Slurm could not say whether it ran job {job} again: what follows may be of an earlier run"
         )));
         return Ok(false);
     };
-    if let Some(history) = texts.get(1) {
-        jobs.extend(slurm::history(&String::from_utf8_lossy(history)));
-    }
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let before = rows.filter_map(|r| r.submitted_at).max();
     // Slurm gives a requeued job a new submit time.

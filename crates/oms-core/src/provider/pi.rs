@@ -25,7 +25,7 @@ const READ_TOOLS: &str = "read_file,list_dir,grep_files,find_files";
 const WRITE_TOOLS: &str = "read_file,list_dir,grep_files,find_files,edit_file,write_file,shell";
 
 /// The extension that keeps a worker's tools in its folder. The Pi you use never
-/// loads it.
+/// gets these tools.
 pub fn worker(paths: &Paths) -> PathBuf {
     paths.data.join("pi/src/worker.ts")
 }

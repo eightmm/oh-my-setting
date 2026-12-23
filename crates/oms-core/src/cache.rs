@@ -76,8 +76,7 @@ pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
     read: impl AsyncFnOnce(Option<T>) -> Result<T>,
 ) -> Result<Reading<T>> {
     let file = store.cache().join(format!("{name}.json"));
-    let load =
-        || -> Option<Reading<T>> { serde_json::from_slice(&std::fs::read(&file).ok()?).ok() };
+    let load = || peek::<T>(store, name);
     let asked = millis();
     let good = |kept: &Reading<T>| {
         let age = crate::now() - kept.observed_at;
@@ -131,12 +130,6 @@ pub async fn shared<T: Clone + Serialize + DeserializeOwned>(
     Ok(reading)
 }
 
-/// The kept reading as it is, for whoever cannot wait for a new one.
-pub fn kept<T: DeserializeOwned>(store: &Store, name: &str) -> Option<Reading<T>> {
-    let file = store.cache().join(format!("{name}.json"));
-    serde_json::from_slice(&std::fs::read(file).ok()?).ok()
-}
-
 /// Counts an attempt that was given up as a failure, so that nobody tries again
 /// before its pause is over. A read that still goes on may replace it.
 pub fn gave_up<T: Serialize + DeserializeOwned>(
@@ -144,7 +137,7 @@ pub fn gave_up<T: Serialize + DeserializeOwned>(
     name: &str,
     error: Failure,
 ) -> Option<Reading<T>> {
-    let kept = kept::<T>(store, name);
+    let kept = peek::<T>(store, name);
     let reading = Reading {
         observed_at: kept.as_ref().map_or(0, |k| k.observed_at),
         failures: kept.as_ref().map_or(0, |k| k.failures).saturating_add(1),
