@@ -1027,10 +1027,10 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
         params
     };
     // Neither the main model's vendor nor, last of all, the author's; its copy holds
-    // the author's patch, so it writes even when asked to read.
+    // the author's patch, so it writes by default.
     let checked = c.finish(
         "FAKE=look check that a.txt changed SERVED=gemini-9-neon",
-        verify(json!({"mode": "read_only"})),
+        verify(json!({})),
     );
     assert_eq!(
         (&checked["status"], &checked["provider"], &checked["of"]),
@@ -1132,7 +1132,7 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
     // alone does not establish Google as the vendor: agy also serves Claude.
     let opaque = c.finish(
         "FAKE=look check that a.txt changed",
-        verify(json!({"mode": "read_only"})),
+        verify(json!({"mode": "write"})),
     );
     assert_eq!(opaque["provider"], "agy");
     assert_eq!(opaque["status"], "succeeded");
@@ -1148,6 +1148,10 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
             "`of` belongs to a verify",
         ),
         (json!({"action": "verify", "of": "rnone"}), "rnone"),
+        (
+            verify(json!({"mode": "read_only"})),
+            "cannot verify a patch read-only",
+        ),
         (
             json!({"action": "verify", "of": of, "continue_run": checked["id"]}),
             "a follow-up has the run it checks already",
@@ -1988,17 +1992,105 @@ fn an_instruction_is_refused_where_it_could_not_arrive_and_kept_for_a_fallback()
     assert!(follow.contains("pi, which takes no follow-up"), "{follow}");
     c.call("agent.cancel", json!({"id": id})).unwrap();
 
-    let id = c.run("FAKE=gatequota@claude", json!({}));
-    eventually("claude is up", || rig.model_calls().len() == 2);
-    let told = json!({"id": id, "text": "look at b.txt too"});
-    delivered(|| c.call("agent.steer", told.clone()));
-    rig.put("open", "");
-    let run = c.wait(&id);
-    assert_eq!(
-        (&run["status"], &run["provider"]),
-        (&json!("succeeded"), &json!("codex"))
+    // Claude never reads the first and confirms the second. The worker that takes over
+    // has either in its prompt, which is then how far it got: codex confirms nothing.
+    for (mode, reached) in [("gatequota", "sent"), ("steerquota", "acknowledged")] {
+        let before = rig.model_calls().len();
+        let id = c.run(&format!("FAKE={mode}@claude"), json!({}));
+        eventually("claude is up", || rig.model_calls().len() == before + 1);
+        let told = json!({"id": id, "key": "k", "text": "look at b.txt too"});
+        delivered(|| c.call("agent.steer", told.clone()));
+        eventually("claude got as far as it does", || {
+            let run = c.call("agent.get", json!({"id": id})).unwrap();
+            run["run"]["instructions"][0]["delivery"] == reached
+        });
+        rig.put("open", "");
+        let run = c.wait(&id);
+        assert_eq!(
+            (&run["status"], &run["provider"]),
+            (&json!("succeeded"), &json!("codex"))
+        );
+        let task = rig.read("task.codex");
+        assert_eq!(task.matches("look at b.txt too").count(), 1, "{task}");
+        assert_eq!(run["instructions"][0]["delivery"], "in_prompt", "{run}");
+        let log = c.call("agent.events", json!({"id": id})).unwrap();
+        let told_of = log["events"].as_array().unwrap().iter();
+        let told_of: Vec<_> = told_of.filter(|e| e["kind"] == "instruction").collect();
+        assert_eq!(told_of.last().unwrap()["delivery"], "in_prompt");
+        assert!(told_of.iter().any(|e| e["delivery"] == reached));
+        let again = c.call("agent.steer", told).unwrap();
+        assert_eq!(
+            (&again["delivery"], &again["duplicate"]),
+            (&json!("in_prompt"), &json!(true))
+        );
+        fs::remove_file(rig.home.join("open")).unwrap();
+    }
+}
+
+#[test]
+fn a_run_that_is_being_stopped_takes_no_further_instruction() {
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_parallel_workers = 1\n");
+    let mut c = rig.serve();
+    let claude = json!({"provider": "claude"});
+    let steer = |c: &mut Client, id: &str, key: &str| {
+        let told = json!({"id": id, "key": key, "text": "mind b.txt"});
+        c.call("agent.steer", told).unwrap()
+    };
+    let first = c.run("FAKE=stubborn", claude.clone());
+    c.until(|n| n["params"]["id"] == *first && n["params"]["activity"] == "listening");
+    let queued = c.run("look", claude);
+    assert_eq!(steer(&mut c, &queued, "k")["delivery"], "queued");
+    // Another process only leaves a marker, which is looked for once the place is free.
+    rig.serve()
+        .call("agent.cancel", json!({"id": queued}))
+        .unwrap();
+    // Neither a new one nor the one it had will be in a prompt.
+    for key in ["late", "k"] {
+        let reply = steer(&mut c, &queued, key);
+        assert_eq!(reply["run"]["status"], "queued", "{reply}");
+        assert_eq!(
+            (&reply["delivery"], &reply["duplicate"]),
+            (&json!("rejected"), &json!(false)),
+            "{key}: {reply}"
+        );
+        // Nor does a follow-up start after a run that was cancelled.
+        let why = reply["why"].as_str().unwrap();
+        assert!(
+            why.contains("being stopped")
+                && why.contains("start a new run")
+                && !why.contains("continue_run"),
+            "{why}"
+        );
+    }
+
+    // Pi may try a follow-up when a read-only run cannot be steered.
+    let err = c
+        .try_run("late", json!({"continue_run": queued}))
+        .unwrap_err();
+    assert!(
+        err["message"].as_str().unwrap().contains("being stopped"),
+        "{err}"
     );
-    assert!(rig.read("task.codex").contains("look at b.txt too"));
+
+    // This worker still reads, and would confirm what comes to nothing.
+    assert_eq!(steer(&mut c, &first, "k")["delivery"], "acknowledged");
+    c.call("agent.cancel", json!({"id": first})).unwrap();
+    let late = steer(&mut c, &first, "late");
+    assert_eq!(late["delivery"], "rejected", "{late}");
+    // What it had confirmed before stays confirmed.
+    let known = steer(&mut c, &first, "k");
+    assert_eq!(
+        (&known["delivery"], &known["duplicate"]),
+        (&json!("acknowledged"), &json!(true))
+    );
+    for (id, reached) in [(&first, "acknowledged"), (&queued, "queued")] {
+        let run = c.wait(id);
+        assert_eq!(run["status"], "cancelled", "{run}");
+        let told = run["instructions"].as_array().unwrap();
+        assert_eq!((told.len(), &told[0]["delivery"]), (1, &json!(reached)));
+    }
+    assert_eq!(rig.model_calls().len(), 1);
 }
 
 #[test]

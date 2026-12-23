@@ -1,7 +1,7 @@
 //! What may run at all: login, billing source, quota and fallback.
 use crate::rig::{Client, ReadOnly, Rig, eventually};
 use serde_json::{Value, json};
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, process::Stdio};
 
 fn kind(run: &Value) -> &str {
     run["error"]["kind"].as_str().unwrap_or("none")
@@ -813,7 +813,7 @@ fn a_cancel_of_a_waiting_run_holds_when_its_core_is_gone() {
 }
 
 #[test]
-fn one_unsaved_run_does_not_prevent_settling_other_dead_workers() {
+fn one_unsaved_or_unreadable_run_does_not_prevent_settling_other_dead_workers() {
     use oms_core::{store::Store, types::RunStatus};
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -851,8 +851,114 @@ fn one_unsaved_run_does_not_prevent_settling_other_dead_workers() {
     }
     drop(held);
     store.request_cancel(&id).unwrap();
+
+    // Nor does one whose record nobody can read, before the next command lists it or after.
+    let file = |id: &str| store.dir(id).join("run.json");
+    let read = |id: &str| fs::read_to_string(file(id)).unwrap();
+    let rewrite = |id: &str, to: Value| {
+        let mut run: Value = serde_json::from_str(&read(id)).unwrap();
+        let to = to.as_object().unwrap().clone();
+        run.as_object_mut().unwrap().extend(to);
+        fs::write(file(id), run.to_string()).unwrap();
+    };
+    let bad = [(); 5].map(|()| older(40, false));
+    let whole = bad.each_ref().map(|id| read(id));
+    fs::write(file(&bad[0]), "").unwrap();
+    fs::write(file(&bad[1]), "{").unwrap();
+    // The parser's own words would quote this, as they would the task.
+    rewrite(&bad[2], json!({"created_at": "look later"}));
+    fs::remove_file(file(&bad[3])).unwrap();
+    fs::create_dir(file(&bad[3])).unwrap();
+    let copy = store.worktree(&bad[3]);
+    fs::create_dir(&copy).unwrap();
+    // Nothing is amiss with a stray file, a run that is only being made and those of a later
+    // OMS: one that ended, one that has its owner and one on another computer.
+    fs::write(store.dir("stray"), "").unwrap();
+    store.new_id().unwrap();
+    let me = oms_core::process::identify(std::process::id() as i32);
+    for to in [
+        json!({"mode": "new", "status": "succeeded"}),
+        json!({"mode": "new", "owner": me}),
+        json!({"mode": "new", "action": "remote"}),
+    ] {
+        rewrite(&older(40, false), to);
+    }
+    // The newest is settled first, and Git holds that up until another one is damaged.
+    fs::create_dir(store.worktree(&id)).unwrap();
+    store.put(&id, "base", &"0".repeat(40)).unwrap();
+    let git = "#!/bin/sh\nn=0; while [ ! -e ~/open ] && [ $n -lt 200 ]; do n=$((n+1)); sleep 0.05; done\nexit 1\n";
+    rig.program("bin/git", git);
+    let last = older(50, false);
+    let status = |id: &str| store.load(id).unwrap().status;
+    let (out, err) = (Stdio::piped(), Stdio::piped());
+    let agents = rig
+        .command()
+        .arg("agents")
+        .stdout(out)
+        .stderr(err)
+        .spawn()
+        .unwrap();
+    eventually("all are listed", || status(&last) == RunStatus::Orphaned);
+    fs::write(file(&bad[4]), "{").unwrap();
+    rig.put("open", "");
+    let out = agents.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(status(&id), RunStatus::Cancelled);
+    assert_eq!(status(&later), RunStatus::Interrupted);
+    assert_eq!(status(&last), RunStatus::Interrupted);
+    // It names the newest, counts the others and says what to do.
+    let said = String::from_utf8(out.stderr).unwrap();
+    let lines: Vec<_> = said.lines().collect();
+    assert_eq!(lines.len(), 5, "{said}");
+    let kept = format!(
+        "(Is a directory (os error 21)); its changes may be in {}",
+        copy.display()
+    );
+    let named = [
+        (&bad[4], "(Eof error at line 1, column 1)"),
+        (&bad[3], kept.as_str()),
+        (&bad[2], "(Data error at line 1, column "),
+    ];
+    for (line, (id, why)) in lines.iter().zip(named) {
+        let file = file(id).display().to_string();
+        let what = format!("oms: cannot recover run {id}: {file} cannot be read {why}");
+        assert!(line.starts_with(&what), "{line}");
+    }
+    assert!(lines[3].starts_with("oms: nor 2 more in "), "{said}");
+    assert!(
+        lines[4].contains("make its record readable again"),
+        "{said}"
+    );
+    assert!(!said.contains("look later"), "{said}");
+    // They are left as they are. Only the last one was whole when its loss was logged.
+    let files = |id: &String| fs::read_dir(store.dir(id)).unwrap().count();
+    assert_eq!(bad.each_ref().map(files), [1, 1, 1, 1, 2]);
+    assert_eq!(
+        [&bad[0], &bad[1], &bad[4]].map(|id| read(id)),
+        ["", "{", "{"]
+    );
+    assert!(copy.exists());
+    // Until they are mended each command says so, and it fails none: neither one whose output
+    // is read by a program, nor one that nobody listens to, nor a start of Pi.
+    let out = rig.cli(&["--json", "agents"]);
+    assert_eq!(String::from_utf8(out.stderr).unwrap(), said);
+    let runs: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(out.status.success() && runs.len() == 5, "{runs:?}");
+    let (listener, err) = std::io::pipe().unwrap();
+    drop(listener);
+    let unheard = rig.command().arg("agents").stderr(err).output().unwrap();
+    assert!(unheard.status.success(), "{unheard:?}");
+    assert_eq!(listed(&mut rig.serve()).len(), 5);
+    fs::remove_dir(file(&bad[3])).unwrap();
+    for (id, whole) in bad.iter().zip(whole) {
+        fs::write(file(id), whole).unwrap();
+    }
+    let out = rig.cli(&["agents"]);
+    assert!(out.status.success() && out.stderr.is_empty(), "{out:?}");
+    assert!(bad.iter().all(|id| status(id) == RunStatus::Interrupted));
+
     let mut c = rig.serve();
-    assert_eq!(listed(&mut c).len(), 4);
+    assert_eq!(listed(&mut c).len(), 10);
     assert_eq!(store.load(&id).unwrap().status, RunStatus::Cancelled);
     assert_eq!(store.load(&later).unwrap().status, RunStatus::Interrupted);
     assert!(rig.model_calls().is_empty());

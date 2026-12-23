@@ -11,12 +11,33 @@ use std::path::Path;
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
+/// Keep only the newest three examples, even if an entire store is unreadable.
+#[derive(Default)]
+struct Unread {
+    examples: Vec<(String, String)>,
+    total: usize,
+}
+
+impl Unread {
+    fn note(&mut self, store: &store::Store, id: String) {
+        if let Some(why) = store.unreadable(&id) {
+            self.total += 1;
+            let at = self.examples.partition_point(|(other, _)| other > &id);
+            if at < 3 {
+                self.examples.insert(at, (id, why));
+                self.examples.truncate(3);
+            }
+        }
+    }
+}
+
 impl Manager {
     /// Settles runs whose owner died: stops a worker that outlived it and keeps
     /// the text and file changes it had produced so far. One process at a time
     /// does this; the others go on without waiting. Returns how many there are
     /// and the work, which goes on without its caller. What it found and
-    /// concluded goes into each run's event log.
+    /// concluded goes into each run's event log. A run whose record cannot be
+    /// read is left alone, and stderr says so.
     pub fn recover(self: &Arc<Self>) -> Result<(usize, JoinHandle<Result<()>>)> {
         let Some(claim) = self.store.claim_recovery()? else {
             return Ok((0, tokio::spawn(async { Ok(()) })));
@@ -25,8 +46,10 @@ impl Manager {
         crate::remote::take_over(&self.store);
         let manager = self.clone();
         let mut orphans = Vec::new();
+        let mut unread = Unread::default();
+        let found = self.store.scan_orphans(|id| unread.note(&self.store, id))?;
         // All of them before the first is collected, which can take long.
-        for run in self.store.orphans()? {
+        for run in found {
             let worker = run.child.as_ref().is_some_and(process::is_alive);
             let mut facts = vec!["the process that ran it had ended".to_string()];
             facts.push(if worker {
@@ -55,7 +78,7 @@ impl Manager {
         let busy = self.recovering.clone().try_lock_owned();
         let work = async move {
             let (_claim, _busy) = (claim, busy);
-            manager.settle_orphans(orphans).await
+            manager.settle_orphans(orphans, unread).await
         };
         Ok((count, tokio::spawn(work)))
     }
@@ -94,6 +117,7 @@ impl Manager {
     async fn settle_orphans(
         self: &Arc<Self>,
         orphans: Vec<(RunRecord, Vec<String>)>,
+        mut unread: Unread,
     ) -> Result<()> {
         // One that cannot be recorded stays as it is for the next recovery, and the
         // others are settled all the same.
@@ -101,6 +125,7 @@ impl Manager {
         for (stale, mut facts) in orphans {
             // Its owner may have finished it between the listing and its exit.
             let Ok(mut run) = self.store.load(&stale.id) else {
+                unread.note(&self.store, stale.id);
                 continue;
             };
             if !run.status.is_live() {
@@ -249,11 +274,50 @@ impl Manager {
             }
             self.ledger(&run);
         }
+        self.tell_unread(unread);
         if let Some(first) = first_error {
             return Err(first);
         }
         self.store.prune(self.cfg.limits.keep_runs);
         Ok(())
+    }
+
+    /// Says on stderr which records cannot be read and what to do about it: the newest runs
+    /// by name, the others as a count. That fails nothing, as nobody can tell whether such
+    /// a run needed recovery at all.
+    fn tell_unread(&self, unread: Unread) {
+        use std::io::Write;
+        if unread.total == 0 {
+            return;
+        }
+        let say = |line: &str| {
+            // A closed stderr pipe must not break recovery.
+            let _ = writeln!(
+                std::io::stderr(),
+                "oms: {}",
+                scrub::visible(&scrub::redact(line), false)
+            );
+        };
+        for (id, why) in &unread.examples {
+            let file = self.store.dir(id).join("run.json");
+            let file = file.display();
+            let mut line = format!("cannot recover run {id}: {file} cannot be read ({why})");
+            let copy = self.store.worktree(id);
+            if copy.exists() {
+                line += &format!("; its changes may be in {}", copy.display());
+            }
+            say(&line);
+        }
+        let more = unread.total - unread.examples.len();
+        if more > 0 {
+            say(&format!(
+                "nor {more} more in {}",
+                self.store.dir("").display()
+            ));
+        }
+        say(
+            "a skipped worker may still be running; make its record readable again or use the OMS version that wrote it",
+        );
     }
 
     /// Starts a run that waited for a reset when its core ended once more, as it was

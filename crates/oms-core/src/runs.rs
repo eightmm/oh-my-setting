@@ -319,12 +319,20 @@ impl Manager {
         }
     }
 
+    /// Whether a run was told to stop. Its worker can still take a moment to end, and one
+    /// that waits for a place sees a cancel from another process only once it has it.
+    fn stopping(&self, id: &str) -> bool {
+        self.store.cancel_requested(id)
+            || lock(&self.live).get(id).is_some_and(|l| *l.cancel.borrow())
+    }
+
     /// Gives a run another instruction and says how far it got: kept for the
     /// prompt of a run that has not started, sent to a worker that reads during
-    /// its turn, or refused with what to do instead. The same `key` is delivered
-    /// once, also when asked again after the run ended; a run that has a session
-    /// takes instructions only from it. One that the run has but no file could keep
-    /// is an error each time it is asked: see `on_record`.
+    /// its turn, or refused with what to do instead, also by a run that is being
+    /// stopped. The same `key` is delivered once, also when asked again after the
+    /// run ended; a run that has a session takes instructions only from it. One
+    /// that the run has but no file could keep is an error each time it is asked:
+    /// see `on_record`.
     pub async fn steer(
         &self,
         id: &str,
@@ -360,11 +368,22 @@ impl Manager {
                 duplicate: false,
             })
         };
+        // No follow-up starts after a run that was cancelled either.
+        let stopped = |run: RunRecord| {
+            Ok(Steered {
+                run,
+                delivery: Delivery::Rejected,
+                why: Some(format!(
+                    "run {id} is being stopped; start a new run instead"
+                )),
+                duplicate: false,
+            })
+        };
         // What was delivered under this key before, as it stands now.
-        let earlier = |run: RunRecord, key: &str| {
+        let earlier = |run: &RunRecord, key: &str, stopping: bool| {
             let same = run.instructions.iter().find(|t| t.key == key)?;
-            // The run ended before any worker had it: nothing was delivered.
-            if same.delivery == Delivery::Queued && !run.status.is_live() {
+            // No worker had it, and none will: nothing was delivered.
+            if same.delivery == Delivery::Queued && (stopping || !run.status.is_live()) {
                 return None;
             }
             Some(if same.digest == digest {
@@ -384,8 +403,9 @@ impl Manager {
         {
             return refuse(run, Delivery::Rejected, "belongs to another session");
         }
+        let stopping = run.status.is_live() && self.stopping(id);
         if let Some(key) = key
-            && let Some(reply) = earlier(run.clone(), key)
+            && let Some(reply) = earlier(&run, key, stopping)
         {
             return self.on_record(key, reply?);
         }
@@ -394,6 +414,9 @@ impl Manager {
         }
         if !run.status.is_live() {
             return refuse(run, Delivery::Rejected, "has ended");
+        }
+        if stopping {
+            return stopped(run);
         }
         let kind = run.provider.as_deref().and_then(|p| self.login(p));
         let kind = kind.map(|(login, _)| login.kind);
@@ -408,9 +431,14 @@ impl Manager {
                 return refuse(run, Delivery::Rejected, "works in another OMS process");
             };
             let key = key.map_or_else(|| format!("{id}-{}", live.added.len()), Into::into);
-            if let Some(reply) = earlier(live.run.clone(), &key) {
+            // Looked at again under the lock, so that nothing follows a cancel from here.
+            let stopping = *live.cancel.borrow();
+            if let Some(reply) = earlier(&live.run, &key, stopping) {
                 drop(all);
                 return self.on_record(&key, reply?);
+            }
+            if stopping {
+                return stopped(live.run.clone());
             }
             if live.added.len() >= MAX_ADDED {
                 let why = format!("has had {MAX_ADDED} instructions already");

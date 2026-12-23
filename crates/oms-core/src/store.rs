@@ -2,7 +2,9 @@
 //! `result.md`, `transcript.txt` and `change.patch`. Files are private to the user.
 use crate::{
     process,
-    types::{Action, Failure, FailureKind, Happened, ProcessId, Result, RunRecord, TaskEvent},
+    types::{
+        Action, Failure, FailureKind, Happened, ProcessId, Result, RunRecord, RunStatus, TaskEvent,
+    },
 };
 use std::{
     fs,
@@ -100,6 +102,20 @@ fn read_record(id: &str, dir: PathBuf) -> Result<RunRecord> {
     let text = fs::read(dir.join("run.json"))?;
     serde_json::from_slice(&text)
         .map_err(|e| Failure::new(FailureKind::Unknown, format!("run {id}: {e}")))
+}
+
+/// What says whether a run needs recovery, also in a record of a later version that this
+/// one cannot read as a whole.
+#[derive(serde::Deserialize)]
+struct Gist {
+    action: serde_json::Value,
+    status: RunStatus,
+    owner: Option<ProcessId>,
+}
+
+/// Whether the owner of a live run died. A remote job has no owner here: it runs there.
+fn lost(remote: bool, status: RunStatus, owner: Option<&ProcessId>) -> bool {
+    status.is_live() && !remote && !owner.is_some_and(process::is_alive)
 }
 
 impl Store {
@@ -284,12 +300,13 @@ impl Store {
         &self,
         ids: impl Iterator<Item = String>,
         keep: impl Fn(&RunRecord) -> bool,
+        mut unread: impl FnMut(String),
     ) -> Vec<RunRecord> {
         let mut runs: Vec<_> = ids
             // A missing or non-directory entry already fails the read. Only
             // direct lookups need a separate probe for the unknown-run error.
             .filter(|id| plain_id(id))
-            .filter_map(|id| read_record(&id, self.dir(&id)).ok())
+            .filter_map(|id| read_record(&id, self.dir(&id)).map_err(|_| unread(id)).ok())
             .filter(keep)
             .collect();
         newest_first(&mut runs);
@@ -304,7 +321,7 @@ impl Store {
 
     /// As `list`, without keeping or sorting unrelated records.
     pub(crate) fn matching(&self, keep: impl Fn(&RunRecord) -> bool) -> Result<Vec<RunRecord>> {
-        Ok(self.newest(self.run_ids()?, keep))
+        Ok(self.newest(self.run_ids()?, keep, |_| {}))
     }
 
     /// The runs with anything since `since`, the newest first; older ones are not read.
@@ -315,6 +332,7 @@ impl Store {
         self.newest(
             ids.filter(|id| crate::projects::young(&self.dir(id), id, since)),
             |_| true,
+            |_| {},
         )
     }
 
@@ -426,13 +444,37 @@ impl Store {
         Ok(self.dir(id).with_extension("hold").try_exists()?)
     }
 
-    /// Live runs whose owner died. A remote job has no owner here: it runs there.
+    /// Live runs whose owner died.
     pub fn orphans(&self) -> Result<Vec<RunRecord>> {
-        self.matching(|r| {
-            r.status.is_live()
-                && r.action != Action::Remote
-                && !r.owner.as_ref().is_some_and(process::is_alive)
-        })
+        self.scan_orphans(|_| {})
+    }
+
+    pub(crate) fn scan_orphans(&self, unread: impl FnMut(String)) -> Result<Vec<RunRecord>> {
+        Ok(self.newest(
+            self.run_ids()?,
+            |r| lost(r.action == Action::Remote, r.status, r.owner.as_ref()),
+            unread,
+        ))
+    }
+
+    /// Why the record of a run that may need recovery cannot be read. It says only what and
+    /// where, as a parser's own words can quote the task. None where nothing is amiss: the
+    /// record is not there yet or any more, can be read by now, or is of a later version
+    /// and says that its run needs no recovery.
+    pub(crate) fn unreadable(&self, id: &str) -> Option<String> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let text = match fs::read(self.dir(id).join("run.json")) {
+            Ok(text) => text,
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return None,
+            Err(e) => return Some(e.to_string()),
+        };
+        let e = serde_json::from_slice::<RunRecord>(&text).err()?;
+        let gist = serde_json::from_slice::<Gist>(&text);
+        if gist.is_ok_and(|g| !lost(g.action == "remote", g.status, g.owner.as_ref())) {
+            return None;
+        }
+        let (what, line, column) = (e.classify(), e.line(), e.column());
+        Some(format!("{what:?} error at line {line}, column {column}"))
     }
 
     /// One of `count` places that all cores of this user share, or None while
@@ -676,7 +718,7 @@ impl Store {
         if ids.len() <= keep {
             return;
         }
-        let mut runs = self.newest(ids.into_iter(), |_| true);
+        let mut runs = self.newest(ids.into_iter(), |_| true, |_| {});
         // A run that a verify still at work checks stays, for that verify to read.
         let checked: std::collections::HashSet<String> = runs
             .iter()

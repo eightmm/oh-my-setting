@@ -454,12 +454,8 @@ impl Manager {
     }
 
     pub(super) async fn preview(&self, req: &RunRequest) -> Result<(RunRequest, Option<usize>)> {
-        // As `start` would run it: a verify of a run with a patch writes.
         let mut req = req.clone();
         if let Some(author) = self.author_of(&mut req).await? {
-            if author.patch.is_some() {
-                req.mode = Some(Mode::Write);
-            }
             let bytes = self.verification_context(&req, &author).await.len();
             return Ok((req, Some(bytes)));
         }
@@ -810,6 +806,12 @@ impl Manager {
             )));
         }
         req.requirements.inherit_locality(&author)?;
+        // Verify defaults to a writable copy. Never override an explicit refusal.
+        if author.patch.is_some() && req.mode() == Mode::ReadOnly {
+            return Err(Failure::invalid(
+                "cannot verify a patch read-only: checking its files requires a writable copy",
+            ));
+        }
         Ok(Some(author))
     }
 

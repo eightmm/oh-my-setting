@@ -181,7 +181,18 @@ steer)
     received "$more"
     printf '%s\n' "$more" >"$HOME/more.$me"
     say "heard it"; end "heard it" ;;
-listen) begin; say "listening"; while IFS= read -r more; do received "$more"; done ;;
+# Confirms an instruction, then finds its plan used up once the test says so.
+steerquota)
+    begin
+    say "at work"
+    IFS= read -r more
+    received "$more"
+    while [ ! -e "$HOME/open" ]; do sleep 0.05; done
+    fail "You have hit your usage limit." ;;
+# The stubborn one reads on when it is told to end, until it is killed.
+listen|stubborn)
+    [ "$mode" = listen ] || trap '' TERM
+    begin; say "listening"; while IFS= read -r more; do received "$more"; done ;;
 hang)
     begin
     say "partial finding"
