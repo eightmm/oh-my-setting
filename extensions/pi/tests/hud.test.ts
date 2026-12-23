@@ -66,6 +66,9 @@ test("a job shows its command, and its exit code when it failed", () => {
 	const side = column(view, theme, 40, 50, now);
 	assert.match(side.join("\n"), /^ now\n main · idle\n agents · 2 running · 1 failed\n ● job npm test · 12s\n ✗ job npm test · 12s exit 2\n ● job 한글 [^\n]*…[^\n]* · 12s\n/);
 	assert.ok(side.every((line) => visibleWidth(line) <= 40));
+	// The end tells two commands apart, so it is not cut a second time.
+	const long = { ...view, runs: [job(4, { name: "set -e; cd ~/git/somewhere/extensions/pi; npm run typecheck; cargo test --test it" })] };
+	assert.match(column(long, theme, 60, 50, now).join("\n"), /● job set -e;[^\n…]*…[^\n…]*--test it · 12s\n?/);
 });
 
 test("no line is wider than the width, whatever the text and the mode", () => {

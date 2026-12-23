@@ -262,52 +262,68 @@ impl Manager {
     pub async fn revert(&self, ask: &history::Request) -> Result<history::Outcome> {
         // `shutdown` waits for this: Git must not be stopped between two files.
         let _writing = self.writing.lock().await;
-        if ask.id.starts_with('r')
-            && let Some(of) = self.get(&ask.id)?.of
-        {
-            return Err(Failure::invalid(format!(
-                "run {} checked run {of}: what it wrote is a by-product of the check, not a change to put in or take out",
-                ask.id
-            )));
+        if ask.id.starts_with('r') {
+            let run = self.get(&ask.id)?;
+            if let Some(of) = run.of {
+                return Err(Failure::invalid(format!(
+                    "run {} checked run {of}: what it wrote is a by-product of the check, not a change to put in or take out",
+                    ask.id
+                )));
+            }
+            if run.status.is_live() {
+                return Err(Failure::invalid(format!(
+                    "run {} has not ended; its patch can be applied once it has",
+                    ask.id
+                )));
+            }
         }
         let history = self.history(&ask.cwd).await?;
         let step = self.step(&history, &ask.id).await?;
+        // Before the new entry, which can push the oldest one out.
+        let moved = history.patch_of(&ask.id, ask.forward);
         let done = history.revert(step, ask).await?;
-        if done.entry.is_some() {
-            self.note_applied(&history, ask);
+        if done.entry.is_some()
+            && let Some((of, forward, least)) = moved
+        {
+            self.note_applied(&of, forward, least, ask.files.is_empty());
         }
         Ok(done)
     }
 
-    /// An agent's patch put in counts as taken, whatever verdict comes later, until
-    /// it is taken out again: by its run, its group or the change that put it in.
-    fn note_applied(&self, history: &History, ask: &history::Request) {
-        let of = match ask.id.starts_with('c') {
-            true => history.applied(&ask.id),
-            false => Some(ask.id.clone()),
-        };
-        let Some(of) = of else { return };
-        // Taking back some files leaves the rest of the patch in.
-        if !ask.forward && !ask.files.is_empty() {
-            return;
-        }
+    /// An agent's patch put in counts as taken, whatever verdict comes later, until it
+    /// is taken out again. `all`: no files were picked; some of them alone change
+    /// nothing about whether the patch still waits.
+    fn note_applied(&self, of: &str, forward: bool, least: usize, all: bool) {
         let runs = match of.starts_with('g') {
-            true => self
-                .load_group(&of)
-                .ok()
-                .and_then(|group| group.combined)
-                .map_or(Vec::new(), |combined| combined.parts),
-            false => vec![of],
+            true => self.load_group(of).map_or(Vec::new(), |group| {
+                let held = group.combined.map_or(Vec::new(), |c| c.parts);
+                let parts = group.parts.into_iter();
+                let parts = parts.filter(|part| held.contains(&part.label));
+                parts.filter_map(|mut part| part.runs.pop()).collect()
+            }),
+            false => vec![of.to_string()],
         };
+        let paths = |run: &RunRecord| -> Vec<String> {
+            let path = |f: &String| f.rsplit('\t').next().unwrap_or_default().to_string();
+            run.changed_files.iter().map(path).collect()
+        };
+        let touched: std::collections::HashSet<String> = runs
+            .iter()
+            .filter_map(|id| self.store.load(id).ok())
+            .flat_map(|run| paths(&run))
+            .collect();
         for id in runs {
-            if ask.forward {
+            if forward {
                 crate::usage::applied(&self.store, &id);
+            }
+            if !all || (forward && least < touched.len()) {
+                continue;
             }
             // The files are written already; a record that cannot say so only leaves
             // the patch among those that wait.
-            let noted = self.store.load(&id).and_then(|mut run| {
-                run.applied_at = ask.forward.then(crate::now);
-                self.store.save(&run)
+            let noted = self.decide(&id, |run| {
+                run.applied_at = forward.then(crate::now);
+                Ok(())
             });
             if let Err(e) = noted {
                 eprintln!(
@@ -328,17 +344,19 @@ pub(super) async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verifie
         .last()
         .map_or(String::new(), |c| c.to_string_lossy().into());
     let limit = spec.timeout.as_secs();
-    let mut out = String::new();
+    let (mut out, mut lines) = (String::new(), scrub::Lines::default());
     let exit = process::run(
         spec,
         stop,
         |_| {},
         |line| {
-            out.push_str(line);
-            out.push('\n');
+            // Before any cut: half a key is no longer recognised as one.
+            if let Some(line) = lines.redact(line) {
+                out.push_str(&line);
+                out.push('\n');
+            }
             if out.len() > 16 * TAIL {
-                // Far more than is shown, so that a secret cut here stays out of it.
-                out = scrub::tail(&out, 8 * TAIL).to_string();
+                out = scrub::tail(&out, TAIL).to_string();
             }
             true
         },
@@ -348,14 +366,13 @@ pub(super) async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verifie
         Ok(End::Exited(code)) => (Some(code), None),
         Ok(End::TimedOut) => (None, Some(format!("stopped after {limit} s"))),
         Ok(_) => (None, Some("cancelled".to_string())),
-        Err(e) => (None, Some(e.to_string())),
+        Err(e) => (None, Some(scrub::redact(&e.to_string()).into_owned())),
     };
     out.extend(note.map(|n| format!("[{n}]")));
     Verified {
         command: scrub::redact(&command).into_owned(),
         passed: exit_code == Some(0),
         exit_code,
-        // Cut last: half a key is no longer recognised as one.
-        tail: scrub::tail(&scrub::redact(out.trim_end()), TAIL).into(),
+        tail: scrub::tail(out.trim_end(), TAIL).into(),
     }
 }

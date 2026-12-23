@@ -307,7 +307,8 @@ impl Collector<'_> {
     fn line(&mut self, line: &str) -> bool {
         let Ok(row) = serde_json::from_str(line) else {
             if !line.trim().is_empty() {
-                self.log.line(&format!("? {}", scrub::head(line, 500)));
+                self.log
+                    .line(&format!("? {}", scrub::head(&scrub::redact(line), 500)));
             }
             return true;
         };

@@ -58,6 +58,30 @@ pub fn redact(text: &str) -> Cow<'_, str> {
     secrets(text)
 }
 
+/// Redacts text that arrives line by line, where a private key spans calls.
+#[derive(Debug, Default)]
+pub struct Lines {
+    in_key: bool,
+}
+
+impl Lines {
+    /// The line as it may be kept and shown; None inside a key.
+    pub fn redact(&mut self, text: &str) -> Option<String> {
+        if self.in_key {
+            let end = text.contains("-----END ");
+            let body = |b: u8| b.is_ascii_alphanumeric() || b"+/=:,- ".contains(&b);
+            self.in_key = !end && text.trim().bytes().all(body);
+            if end || self.in_key {
+                return None;
+            }
+        }
+        self.in_key = text.contains("-----BEGIN ")
+            && text.contains("PRIVATE KEY-----")
+            && !text.contains("-----END ");
+        Some(redact(text).into_owned())
+    }
+}
+
 /// Without terminal control but with its secrets: to match against, never to keep or show.
 pub(crate) fn plain(text: &str) -> Cow<'_, str> {
     // Only CRLF needs a capture. Single redraws never contain a line break.

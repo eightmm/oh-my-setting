@@ -15,7 +15,13 @@ use oms_core::{
     },
 };
 use serde_json::json;
-use std::{ffi::OsString, io::Read, path::PathBuf, process::ExitCode, time::Duration};
+use std::{
+    ffi::OsString,
+    io::Read,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    time::Duration,
+};
 use tokio::signal::unix::{SignalKind, signal};
 
 /// Like `println!`, but a reader that has gone away, as with `| head`, is no panic.
@@ -1124,10 +1130,15 @@ fn window(w: &oms_core::quota::Window) -> String {
     }
 }
 
-/// The provider refuses plan use for a reason of its own, whatever its limits say.
+/// Whether the plan has room left and a refusal beside its limits, which is named with
+/// them, is why nothing runs.
 fn refused(p: &Status) -> bool {
-    let windows = p.quota.iter().flat_map(|q| &q.windows);
-    windows.into_iter().any(|w| w.cause().is_some())
+    let windows = p.quota.as_ref().map_or(&[][..], |q| &q.windows);
+    let full = |w: &oms_core::quota::Window| {
+        let open = w.resets_at.is_none_or(|at| at > oms_core::now());
+        open && w.cause().is_none() && w.used_percent >= 100.0
+    };
+    windows.iter().any(|w| w.cause().is_some()) && !windows.iter().any(full)
 }
 
 fn provider_line(p: &Status, wide: usize) -> String {
@@ -1146,7 +1157,6 @@ fn provider_line(p: &Status, wide: usize) -> String {
         Billing::Local => "local",
     };
     let state = match p.state {
-        // A refusal beside the limits is named with them, and the plan has room left.
         State::Exhausted if !refused(p) => ", PLAN USED UP",
         State::QuotaStale => ", reading is old",
         _ => "",
@@ -1191,12 +1201,11 @@ fn run_line(r: &RunRecord) -> String {
         _ => (r.provider.clone(), r.model.clone()),
     };
     // A remote run names its project, not a directory here.
-    let away = std::env::current_dir().is_ok_and(|here| here.as_os_str() != r.cwd.as_str());
-    let project = PathBuf::from(&r.cwd);
-    let project = project
-        .file_name()
-        .filter(|_| away)
-        .map(|p| format!("[{}] ", scrub::visible(&p.to_string_lossy(), false)));
+    let place = |dir: &Path| oms_core::projects::place(dir).0;
+    let root = place(Path::new(&r.cwd));
+    let away = std::env::current_dir().is_ok_and(|here| place(&here) != root);
+    let project = root.file_name().filter(|_| away);
+    let project = project.map(|p| format!("[{}] ", scrub::visible(&p.to_string_lossy(), false)));
     format!(
         "{} {:<11} {:<8} {}{} {} {}s  {}",
         r.id,

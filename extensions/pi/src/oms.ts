@@ -572,7 +572,7 @@ export default function oms(pi: ExtensionAPI): void {
 			profile: Type.Optional(choice(PROFILES)),
 			requirements: requirementsSchema,
 			write: Type.Optional(Type.Boolean()),
-			verify: Type.Optional(Type.String({ description: "write: test command; OMS runs it offline in its sandbox afterwards, also where the worker may not" })),
+			verify: Type.Optional(Type.String({ description: "write: test command OMS runs after, offline" })),
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),

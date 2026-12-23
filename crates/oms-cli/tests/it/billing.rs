@@ -285,6 +285,15 @@ fn a_spent_plan_switches_before_the_call_and_never_buys_credits() {
         "{text}"
     );
     assert!(!text.contains("spend_limit 0%") && !text.contains("USED UP"));
+    // A plan that is used up as well is said to be.
+    rig.put("codex.limits", &spent.replace("20", "100"));
+    let status = rig.cli(&["status"]);
+    let text = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        text.contains("spend_limit blocked") && text.contains("PLAN USED UP"),
+        "{text}"
+    );
+    rig.put("codex.limits", &spent);
     let usage = rig.json(&["status", "--usage"]);
     assert!(!usage["quota"].to_string().contains("spend_limit"));
 

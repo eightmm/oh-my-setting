@@ -649,31 +649,46 @@ impl Manager {
     /// Notes on an ended run that a verify checks it, for its result to name. Best
     /// effort: a verify runs whether or not the note is kept.
     fn checked(&self, of: &str, by: &str) {
-        static ONE: Mutex<()> = Mutex::new(());
-        let _one = lock(&ONE);
-        if let Ok(mut author) = self.store.load(of) {
+        let noted = self.decide(of, |author| {
             author.checked_by.push(by.into());
-            if let Err(e) = self.store.save(&author) {
-                eprintln!(
-                    "oms: run {of} could not note its verify {by}: {}",
-                    e.message
-                );
-            }
+            Ok(())
+        });
+        if let Err(e) = noted {
+            eprintln!(
+                "oms: run {of} could not note its verify {by}: {}",
+                e.message
+            );
         }
     }
 
-    pub fn judge(&self, id: &str, verdict: Verdict) -> Result<RunRecord> {
+    /// Changes what is known of an ended run; another session's core may do so too.
+    fn decide(
+        &self,
+        id: &str,
+        change: impl FnOnce(&mut RunRecord) -> Result<()>,
+    ) -> Result<RunRecord> {
+        let _turn = self
+            .store
+            .hold("cache/decided.lock", "records a decision")?;
         let mut run = self.store.load(id)?;
-        if run.action == Action::Remote {
-            return Err(Failure::invalid(format!(
-                "{id} ran on another computer: no agent's result"
-            )));
-        }
-        if run.status.is_live() {
-            return Err(Failure::invalid("the run has no result to judge yet"));
-        }
-        run.verdict = Some(verdict);
+        change(&mut run)?;
         self.store.save(&run)?;
+        Ok(run)
+    }
+
+    pub fn judge(&self, id: &str, verdict: Verdict) -> Result<RunRecord> {
+        let run = self.decide(id, |run| {
+            if run.action == Action::Remote {
+                return Err(Failure::invalid(format!(
+                    "{id} ran on another computer: no agent's result"
+                )));
+            }
+            if run.status.is_live() {
+                return Err(Failure::invalid("the run has no result to judge yet"));
+            }
+            run.verdict = Some(verdict);
+            Ok(())
+        })?;
         crate::usage::judged(&self.store, id, verdict);
         Ok(run)
     }

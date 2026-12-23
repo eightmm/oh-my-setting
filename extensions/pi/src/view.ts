@@ -424,7 +424,7 @@ function agent(run: Run, theme: Paint, now: number, width: number, wide: boolean
 		return visibleWidth(time + exit) <= width ? done : theme.fg(color, exit.trim() || time);
 	}
 	const head = (text: string) => truncateToWidth(text, room, "…");
-	if (run.action === "job" || run.action === "remote") return `${theme.fg(color, icon)} ${head(`${run.action} ${flat(who(run, width))}`)}${SEP}${done}`;
+	if (run.action === "job" || run.action === "remote") return `${theme.fg(color, icon)} ${head(`${run.action} ${flat(who(run, Math.max(1, room - run.action.length - 1)))}`)}${SEP}${done}`;
 	const model = run.served_model ?? run.model;
 	const task = flat(run.task);
 	const words = wide ? task : task.split(" ").slice(0, 3).join(" ");

@@ -307,15 +307,18 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 
 	// What the user types while the model works starts no turn of its own: it counts
 	// as their message from where the model reads it, not from where it was queued.
-	let typed = false;
+	let typed = 0;
 	pi.on("input", (event) => {
-		if (event.source !== "extension" && event.streamingBehavior) typed = true;
+		if (event.source !== "extension" && event.streamingBehavior) typed++;
 	});
 	pi.on("message_start", ({ message }) => {
-		if (typed && message.role === "user") unlocked = theirs = true;
+		if (!typed || message.role !== "user") return;
+		typed--;
+		unlocked = theirs = true;
 	});
 	pi.on("before_agent_start", (event) => {
-		typed = false;
+		// A brief is a user message too; what they typed can be queued already when OMS begins a run.
+		if (event.messageType === "user") typed = 0;
 		if (job) halt();
 		turn++;
 		turnTools = turnTokens = 0;
@@ -452,6 +455,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				const { goal: left } = await update({ op: "clear", goal_id: target, model: true, ...(theirs ? { asked: true } : {}) });
 				halt();
 				tell(left);
+				// It stays for the user past the end of this turn too.
+				if (left) continued = true;
 				const text = left ? `The goal is stopped: ${left.reason}. The user ends or resumes it in the Agent Hub (/oms). Report and stop.` : "The goal is cleared.";
 				return { content: [{ type: "text", text }], details: {} };
 			} else {
@@ -551,6 +556,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		/** The agent has settled: go on toward the goal, if it is safe to. */
 		async settled(ctx: ExtensionContext, aborted: boolean): Promise<void> {
 			context = ctx;
+			typed = 0;
 			// An ended goal stays until the user's next request has ended, so the Hub can still resume it.
 			if ((goal?.state === "met" || goal?.state === "stopped") && !continued && goal.id) return void (await update({ op: "clear", goal_id: goal.id }).catch(() => show(undefined)));
 			if (goal?.state !== "active") return;

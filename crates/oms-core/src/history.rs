@@ -596,10 +596,22 @@ impl History {
         })
     }
 
-    /// The run or group whose patch the change `id` put in.
-    pub fn applied(&self, id: &str) -> Option<String> {
-        let entry = self.load().into_iter().find(|e| e.id == id)?;
-        entry.of.filter(|_| entry.kind == Kind::Apply)
+    /// The run or group whose patch a change moves, through changes undone and made
+    /// again; whether making it (`forward`) or undoing it puts the patch in; and the
+    /// fewest files a change on the way touched. None for a turn's own change.
+    pub fn patch_of(&self, id: &str, mut forward: bool) -> Option<(String, bool, usize)> {
+        let entries = self.load();
+        let (mut id, mut least) = (id, usize::MAX);
+        for _ in 0..=entries.len() {
+            if !id.starts_with('c') {
+                return Some((id.into(), forward, least));
+            }
+            let entry = entries.iter().find(|e| e.id == id)?;
+            forward ^= entry.kind == Kind::Undo;
+            least = least.min(entry.total);
+            id = entry.of.as_deref()?;
+        }
+        None
     }
 
     /// The step behind a worker's patch: from the snapshot its copy started with.
