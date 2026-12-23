@@ -5,7 +5,7 @@ import { statSync } from "node:fs";
 import { join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { confirmed, denied, type SessionGuard } from "./consent.ts";
+import { type Consent, denied, type SessionGuard } from "./consent.ts";
 import { type Core, stateRoot } from "./core.ts";
 import * as format from "./format.ts";
 import { inspect } from "./main.ts";
@@ -87,7 +87,7 @@ function question(s: Schedule, immediate = false): [string, string] {
 	return [title, format.clean(`${work(s)}\nWhen: ${when(s)}${first}${end}${who}`)];
 }
 
-export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () => boolean, limited: () => boolean, sessionGuard: SessionGuard) {
+export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () => boolean, limited: () => boolean, sessionGuard: SessionGuard, consent: Pick<Consent, "confirmed">) {
 	const text = (body: string) => ({ content: [{ type: "text" as const, text: body }], details: {} });
 	const tool = defineTool({
 		name: "oms_schedule",
@@ -126,7 +126,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			// The dialog is where the user's yes comes from; without one nothing that needs it is stored.
 			const yes = async ([title, message]: [string, string]) => {
 				if (!ctx.hasUI) throw new Error("This needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was scheduled. A one-time reminder needs none.");
-				return confirmed(ctx, current, title, message, signal);
+				return consent.confirmed(ctx, current, title, message, signal);
 			};
 			if (action === "list" && id) {
 				const [s] = (await core.call("schedule.list", { id })).schedules;

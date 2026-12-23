@@ -1073,8 +1073,8 @@ export default function oms(pi: ExtensionAPI): void {
 	// Its hooks come before the advisor's below, which then shares its looks.
 	const { look, tool: changesTool } = changes(pi, core);
 	pi.registerTool({ ...teamTool, exposure: "deferred" });
-	const { tool: memoryTool } = memory(pi, core, sessionGuard);
-	const scheduling = schedules(pi, core, () => stale, goal.limited, sessionGuard);
+	const { tool: memoryTool } = memory(pi, core, sessionGuard, consent);
+	const scheduling = schedules(pi, core, () => stale, goal.limited, sessionGuard, consent);
 
 	/** Whether the user has other computers; while that is unknown their tool stays findable. */
 	let machinesHere: boolean | undefined;

@@ -1195,7 +1195,7 @@ test("a correction under the same id is claimed only when the core returned othe
 	const asked: string[] = [];
 	const notes: string[] = [];
 	const call = async (method: string, params: object) => (method === "memory.recall" ? { entries: [m1, m2], text: "" } : (saves.push(params), answer));
-	const { tool } = memory({ on() {}, registerTool() {} } as never, { call } as never, () => () => {});
+	const { tool } = memory({ on() {}, registerTool() {} } as never, { call } as never, () => () => {}, new Consent(new Map(), { session: () => "s", minutes: async () => 0, withdraw: () => {} }));
 	const ui = { confirm: async (_title: string, message: string) => (asked.push(message), yes), notify: (note: string) => notes.push(note) };
 	const ctx = { cwd: "/w", hasUI: true, sessionManager: { getSessionId: () => "s" }, ui };
 	const memo = async (params: object) => body((await tool.execute("call", params as never, undefined, undefined, ctx as never)) as never);
@@ -1470,6 +1470,9 @@ run("a pending approval cannot create or resume a schedule after the session lea
 		const call = plan(params);
 		await shown.promise;
 		await r.replace(reason, reason === "new" ? "session-2" : "session-1");
+		// Questions wait for one another, but never for one of a session that was left.
+		r.ctx.ui.confirm = async () => false;
+		assert.match(body(await plan({ action: "add", daily: "09:00", remind: "x" })), /^The user said no/);
 		answer.resolve(true);
 		await assert.rejects(call, /Session changed/);
 	};
@@ -1492,7 +1495,7 @@ test("a failed delivery receipt is told in its own session, never in the one tha
 	const core = { call: () => new Promise((_, reject) => receipts.push(reject)) };
 	let here = true;
 	const guard = () => () => assert.ok(here, "Session changed");
-	const { fired } = schedules(pi as never, core as never, () => false, () => true, guard);
+	const { fired } = schedules(pi as never, core as never, () => false, () => true, guard, new Consent(new Map(), { session: () => "s", minutes: async () => 0, withdraw: () => {} }));
 	const ctx = { sessionManager: { getSessionId: () => "here", getBranch: () => branch }, ui: { notify: (note: string) => notes.push(note) } };
 	const schedule = { id: "s1", session: "here", created_at: 1, when: { kind: "every", minutes: 5 }, do: { kind: "remind", text: "stretch" } };
 	for (const due of [1, 2]) fired({ schedule, fire: { due, outcome: "reminded" }, earlier: false } as never, ctx as never);

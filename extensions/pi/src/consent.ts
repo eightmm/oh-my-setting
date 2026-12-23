@@ -10,24 +10,6 @@ export type SessionGuard = (session: string, signal?: AbortSignal) => () => void
 /** Milliseconds a question that costs nothing waits, so that a user who is away does not stop the work. */
 export const PATIENCE = 120_000;
 
-let last: Promise<unknown> = Promise.resolve();
-/** One question at a time: Pi would hide the first behind the next, and its countdown would run unseen. */
-function inTurn<T>(ask: () => Promise<T>): Promise<T> {
-	const answer = last.then(ask);
-	last = answer.catch(() => {});
-	return answer;
-}
-
-/** Asks before OMS keeps or schedules something. No answer in time counts as no, but the model is told which it was. */
-export const confirmed = (ctx: Pick<ExtensionContext, "ui">, current: () => void, title: string, message: string, signal?: AbortSignal) =>
-	inTurn(async (): Promise<"yes" | "no" | "unanswered"> => {
-		current();
-		// Like Pi's countdown, which runs in whole seconds, this clock stands still while the computer sleeps.
-		const asked = performance.now();
-		if (await ctx.ui.confirm(title, message, { timeout: PATIENCE, ...(signal ? { signal } : {}) })) return "yes";
-		// Pi says no for both.
-		return performance.now() - asked >= PATIENCE - 1000 ? "unanswered" : "no";
-	});
 /** What the model reads when it could not have the user's yes. */
 export const denied = (said: "no" | "unanswered", outcome: string): string =>
 	said === "no" ? `The user said no; ${outcome}.` : `Nobody answered within ${PATIENCE / 60_000} minutes; ${outcome}. Go on, do not ask again on your own, and say in your final reply what still needs the user's yes.`;
@@ -57,11 +39,31 @@ export class Consent {
 	/** Accounts the user refused, or was asked about and did not answer. A model cannot ask again before the user says something. */
 	private readonly refused = new Map<string, "no" | "none">();
 	private readonly host: ConsentHost;
+	private last: Promise<unknown> = Promise.resolve();
 	now = (): number => Date.now() / 1000;
 
 	constructor(granted: Map<string, Approval>, host: ConsentHost) {
 		this.granted = granted;
 		this.host = host;
+	}
+
+	/** One question at a time: Pi would hide the first behind the next, and its countdown would run unseen. */
+	private inTurn<T>(ask: () => Promise<T>): Promise<T> {
+		const answer = this.last.then(ask);
+		this.last = answer.catch(() => {});
+		return answer;
+	}
+
+	/** Asks before OMS keeps or schedules something. No answer in time counts as no, but the model is told which it was. */
+	confirmed(ctx: Pick<ExtensionContext, "ui">, current: () => void, title: string, message: string, signal?: AbortSignal): Promise<"yes" | "no" | "unanswered"> {
+		return this.inTurn(async () => {
+			current();
+			// Like Pi's countdown, which runs in whole seconds, this clock stands still while the computer sleeps.
+			const asked = performance.now();
+			if (await ctx.ui.confirm(title, message, { timeout: PATIENCE, ...(signal ? { signal } : {}) })) return "yes";
+			// Pi says no for both.
+			return performance.now() - asked >= PATIENCE - 1000 ? "unanswered" : "no";
+		});
 	}
 
 	/** The user spoke, so a new request may be what they want now. */
@@ -124,7 +126,7 @@ export class Consent {
 			if (!paid) throw error;
 			if (!ctx.hasUI) throw new Error(`${(error as Error).message}. No question can be shown here, which counts as no; the user can agree in Pi's terminal.`);
 			// The answer to the first can settle the others.
-			const said = await inTurn(() => this.ask(ctx, paid, request.task, session, signal));
+			const said = await this.inTurn(() => this.ask(ctx, paid, request.task, session, signal));
 			this.checkSession(session, signal);
 			const { account } = paid;
 			if (said === "no") throw new Error(`The user declined to pay for ${account}, so nothing was started. Do not ask for it again; go on without it.`);
