@@ -549,7 +549,8 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 			if (about === "routes" || about === "models" || about === "all_models") host.fresh();
 			if (about === "routes") {
 				const { action = "ask", task = "", provider, model, profile, effort, mode, write, of, id, continue_run, base, requirements, offset = 0, ...extra } = route ?? {};
-				if (Object.keys(extra).length) throw new Error("Use worker selection fields and requirements only for routes.");
+				const other = Object.keys(extra);
+				if (other.length) throw new Error(`Not a route field: ${format.flat(other.slice(0, 10).join(", "))}. task_kind, preference and limits go under requirements.`);
 				if (write !== undefined && mode !== undefined) throw new Error("Use write or mode, not both.");
 				if (id && (of || continue_run)) throw new Error("Use one run ID.");
 				if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Use a nonnegative route offset.");

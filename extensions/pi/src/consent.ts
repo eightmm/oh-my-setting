@@ -7,6 +7,20 @@ import type { Paid, RunRequest } from "./protocol.ts";
 /** Capture a tool call's owner; recheck after a wait, before using an answer. */
 export type SessionGuard = (session: string, signal?: AbortSignal) => () => void;
 
+/** Milliseconds a question that costs nothing waits, so that a user who is away does not stop the work. */
+export const PATIENCE = 120_000;
+
+/** Asks before OMS keeps or schedules something. No answer in time counts as no, but the model is told which it was. */
+export async function confirmed(ctx: Pick<ExtensionContext, "ui">, title: string, message: string, signal?: AbortSignal): Promise<"yes" | "no" | "unanswered"> {
+	const asked = Date.now();
+	if (await ctx.ui.confirm(title, message, { timeout: PATIENCE, ...(signal ? { signal } : {}) })) return "yes";
+	// Pi says no for both; its countdown runs in whole seconds.
+	return Date.now() - asked >= PATIENCE - 1000 ? "unanswered" : "no";
+}
+/** What the model reads when it could not have the user's yes. */
+export const denied = (said: "no" | "unanswered", outcome: string): string =>
+	said === "no" ? `The user said no; ${outcome}.` : `Nobody answered within ${PATIENCE / 60_000} minutes; ${outcome}. Go on, do not ask again on your own, and say in your final reply what still needs the user's yes.`;
+
 /** A yes to every run on an account, for one session and, if the config says so, some minutes. */
 export interface Approval {
 	session: string;

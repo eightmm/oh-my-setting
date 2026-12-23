@@ -321,9 +321,7 @@ export default function oms(pi: ExtensionAPI): void {
 			context.ui.notify(`Group ${group.id} ended. Model limit: result held for the next turn.`, "warning");
 			return;
 		}
-		scheduling.begin(false);
-		const failed = !!group.combined?.conflicts.length || !!group.combined?.omitted.length || group.parts.some((p) => p.state === "failed" || p.state === "blocked" || p.state === "interrupted");
-		pi.sendMessage(result, { deliverAs: failed ? "steer" : "followUp", triggerTurn: true });
+		pi.sendMessage(result, { deliverAs: "steer", triggerTurn: true });
 	}
 
 	function fresh(): void {
@@ -490,9 +488,9 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`Model limit: ${all.map(({ run }) => `${run.id} ${run.status}`).join(", ")}. Held for the next turn.`, "warning");
 			return;
 		}
-		if (wakes) scheduling.begin(false);
-		const deliverAs = critical ? "steer" : "followUp";
-		pi.sendMessage(result, wakes ? { deliverAs, triggerTurn: true } : { triggerTurn: false });
+		// Pi reads it with the next step of a turn that goes on, and skips no tool call for it.
+		// A follow-up would wait until the turn ends, however long that takes.
+		pi.sendMessage(result, wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
 		if (wakes || leaving) return;
 		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
 		context?.ui.notify(what.join("; "), "info");
@@ -517,7 +515,7 @@ export default function oms(pi: ExtensionAPI): void {
 		customType: "oms-result",
 		content: runs.map((run) => [format.report(run), notes.get(run.id)].filter(Boolean).join("\n")).join("\n\n"),
 		display: true,
-		details: { run: runs[0], runs },
+		details: { runs },
 	});
 
 	function lost(reason: string): void {
@@ -1087,7 +1085,6 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const troubled = (ctx: ExtensionContext) => (error: Error) => ctx.ui.notify(`Advisor: ${error.message}`, "warning");
 	pi.on("before_agent_start", (event, ctx) => {
-		scheduling.begin(event.messageType === "user");
 		return advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx));
 	});
 	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError, event.content));

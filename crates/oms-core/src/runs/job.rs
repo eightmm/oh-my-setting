@@ -30,6 +30,52 @@ const WHOLE: u64 = SAMPLE_HEAD + SAMPLE_TAIL + 1024;
 const SAMPLE_HEAD: u64 = 3 * 1024 * 1024;
 const SAMPLE_TAIL: u64 = 1024 * 1024;
 
+/// A command without the steps that only prepare for it, such as `set -e; cd DIR &&`:
+/// they are alike in many commands and would fill its name. What is not plainly such a
+/// step stays, and so does a command that is nothing else.
+fn subject(command: &str) -> &str {
+    let mut rest = command.trim();
+    while let Some((step, after)) = step(rest) {
+        let first = step.split_whitespace().next().unwrap_or_default();
+        let assigns = first.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+        });
+        let only = assigns && step.trim() == first;
+        if !only && !matches!(first, "cd" | "set" | "export" | "unset" | "umask" | "") {
+            break;
+        }
+        rest = after.trim_start();
+    }
+    if rest.is_empty() {
+        command.trim()
+    } else {
+        rest
+    }
+}
+
+/// The first step of a shell command and what follows it; `None` when it is the last
+/// or more than words and quotes.
+fn step(text: &str) -> Option<(&str, &str)> {
+    let mut quote = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        let next = chars.peek().map(|(_, c)| *c);
+        match (quote, c) {
+            (Some('\''), c) if c != '\'' => {}
+            (_, '`' | '\\') => return None,
+            (_, '$') if next == Some('(') => return None,
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, ';' | '\n') => return Some((&text[..at], &text[at + 1..])),
+            (None, '&') if next == Some('&') => return Some((&text[..at], &text[at + 2..])),
+            (None, '&' | '|' | '(' | '<' | '>' | '#') => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 impl Manager {
     pub fn start_job(self: &Arc<Self>, mut job: JobRequest) -> Result<RunRecord> {
         if job.command.trim().is_empty() || job.command.len() > MAX_TASK {
@@ -120,8 +166,11 @@ impl Manager {
                     session: job.session.clone(),
                 },
             )?;
-            let name = job.name.as_deref().and_then(|n| n.trim().lines().next());
-            run.name = name.map(|n| scrub::middle(&scrub::redact(n), 80).into_owned());
+            run.name = job.name.as_deref().map(|name| {
+                let name = scrub::redact(scrub::head(name, MAX_TASK));
+                let line = subject(&name).lines().next().unwrap_or_default();
+                scrub::middle(line, 80).into_owned()
+            });
             run.enter(RunStatus::Running);
             run.workspace_observation = observation;
             run.started_at = Some(run.created_at);

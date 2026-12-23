@@ -30,6 +30,41 @@ fn old_lost_fire(rig: &Rig, id: &str) {
 }
 
 #[test]
+fn one_time_reminders_of_a_session_end_after_twenty_in_a_day() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let remind = |session: &str| json!({"session": session, "cwd": cwd(&rig), "in_minutes": 30, "remind": "look again"});
+    for at in 0..20 {
+        let set = c.call("schedule.set", remind("s1")).unwrap();
+        // One that has fired still counts: a reminder can set the next.
+        if at == 9 {
+            rig.due(1);
+            c.call("schedule.list", json!({"session": "s1", "cwd": cwd(&rig)}))
+                .unwrap();
+            eventually("they fire", || {
+                rig.schedules().iter().all(|s| s["state"] == "done")
+            });
+        }
+        assert_eq!(set["needs_approval"], false);
+    }
+    let error = c.call("schedule.set", remind("s1")).unwrap_err();
+    assert_eq!(error["data"]["kind"], "limit_reached", "{error}");
+    assert!(error["message"].as_str().unwrap().contains("tell the user"));
+    c.call("schedule.set", remind("s2")).unwrap();
+    // A day later it may again.
+    let dir = rig.home.join(".local/state/oms/schedules");
+    let lock = std::fs::File::options().write(true).open(dir.join("lock"));
+    let lock = lock.unwrap();
+    lock.lock().unwrap();
+    let mut all = rig.schedules();
+    all[0]["created_at"] = json!(all[0]["created_at"].as_i64().unwrap() - 86_400);
+    let book = json!({"schema": 1, "schedules": all}).to_string();
+    std::fs::write(dir.join("book.json"), book).unwrap();
+    drop(lock);
+    c.call("schedule.set", remind("s1")).unwrap();
+}
+
+#[test]
 fn a_reminder_waits_for_its_session_and_only_one_core_delivers_it() {
     let rig = Rig::new();
     let mut c = rig.serve();

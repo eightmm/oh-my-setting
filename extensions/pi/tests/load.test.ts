@@ -542,7 +542,8 @@ test("a background command goes through the same gate as any bash call and repor
 	const r = rig();
 	const bash = (command: string, more: object = {}) => ["bash", { command, ...more }] as const;
 	const loud = "for i in $(seq 400); do echo \"test case_$i ... ok\"; done; echo 'test last ... FAILED'; exit 1";
-	const { requests, close } = await model(r.home, (turn) => {
+	const { requests, close } = await model(r.home, (turn, request) => {
+		if (JSON.stringify(request.messages.at(-1)).includes("once more")) return [bash("echo early end", { background: true, wake: true }), bash("sleep 2; echo long step")];
 		if (turn === 1) return [bash("sudo touch ../blocked", { background: true }), bash("echo quiet end", { background: true })];
 		if (turn === 3) return [bash(loud), bash("sleep 0.3; echo broken >&2; exit 7", { background: true })];
 		return `turn ${turn}`;
@@ -581,6 +582,11 @@ test("a background command goes through the same gate as any bash call and repor
 		await until("a request of the new session", () => JSON.stringify(requests.slice(before)).includes("once more"));
 		const shells = requests.at(-1).tools.filter((t: { function: { name: string } }) => t.function.name === "bash");
 		assert.deepEqual(shells.map((t: { function: { parameters: { properties: object } } }) => Object.keys(t.function.parameters.properties)), [["command", "timeout", "background", "wake", "record_workspace"]]);
+		// A result the model waits for reaches the turn at its next step, and every call of this one still ran.
+		await until("the next step", () => requests.length > before + 1);
+		const step = requests[before + 1].messages as { role: string }[];
+		assert.match(JSON.stringify(step.filter((m) => m.role === "tool")), /Started in the background[^]*long step/);
+		assert.match(JSON.stringify(step.at(-1)), /early end · succeeded/);
 	} finally {
 		await session.stop();
 		close();

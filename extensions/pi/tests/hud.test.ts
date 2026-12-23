@@ -62,10 +62,19 @@ test("a job shows its command, and its exit code when it failed", () => {
 	const failed = { status: "failed", finished_at: now, exit_code: 2, error: { kind: "command_failed", message: "exit code 2" } } as const;
 	const view: View = { cwd: "/w", using: [], attention: [], providers: [], runs: [job(1, {}), job(2, failed), job(3, { name: "한글 명령어 ".repeat(20) })] };
 	// Above the editor they are counted; the pane lists them.
-	assert.equal(compact(view, theme, 120, now).join("\n"), "● agents 2 running   ✗ 1 failed");
+	assert.equal(compact(view, theme, 120, now).join("\n"), "● commands 2 running   ✗ 1 failed");
 	const side = column(view, theme, 40, 50, now);
-	assert.match(side.join("\n"), /^ now\n main · idle\n agents · 2 running · 1 failed\n ● job npm test · 12s\n ✗ job npm test · 12s exit 2\n ● job 한글 [^\n]*…[^\n]* · 12s\n/);
+	assert.match(side.join("\n"), /^ now\n main · idle\n commands · 2 running · 1 failed\n ● job npm test · 12s\n ✗ job npm test · 12s exit 2\n ● job 한글 [^\n]*…[^\n]* · 12s\n/);
 	assert.ok(side.every((line) => visibleWidth(line) <= 40));
+	// Commands are not counted as agents; a narrow pane gives each its line.
+	const mixed = { ...view, runs: [run(9, {}), ...view.runs] };
+	assert.match(compact(mixed, theme, 120, now).join("\n"), /● agents 1 running {3}● commands 2 running {3}✗ 1 failed/);
+	assert.match(column(mixed, theme, 80, 50, now).join("\n"), /\n agents · 1 running +commands · 2 running · 1 failed\n/);
+	assert.match(column(mixed, theme, 38, 6, now).join("\n"), /\n agents · 1 running\n commands · 2 running · 1 failed\n ● agent9 [^\n]*\n … \/oms shows the rest$/);
+	for (const width of [38, 80, 120]) for (const height of [4, 5, 6, 9]) {
+		const rows = band(mixed, theme, width, height, now);
+		assert.ok(rows.length <= height && rows.every((row) => visibleWidth(row) <= width), `${width}x${height}`);
+	}
 	// The end tells two commands apart, so it is not cut a second time.
 	const long = { ...view, runs: [job(4, { name: "set -e; cd ~/git/somewhere/extensions/pi; npm run typecheck; cargo test --test it" })] };
 	assert.match(column(long, theme, 60, 50, now).join("\n"), /● job set -e;[^\n…]*…[^\n…]*--test it · 12s\n?/);
@@ -339,7 +348,7 @@ test("the column never exceeds its height or width and keeps the urgent part", (
 	assert.match(low.join("\n"), /needs you/, "what needs the user comes before the plans");
 	const tall = column(view, theme, 38, 200, now).join("\n");
 	assert.doesNotMatch(tall, /shows the rest/);
-	assert.match(tall, /^ now\n needs you · [^]*\n main · 한글 · 명령어 · 12s\n goal [^]*\n agents · 6 running · 4 failed\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n subscriptions\n /);
+	assert.match(tall, /^ now\n needs you · [^]*\n main · 한글 · 명령어 · 12s\n goal [^]*\n agents · 4 running · 4 failed\n commands · 2 running\n ● agent0 [^\n]* · 1m\n [^]*\n work\n [^]*\n subscriptions\n /);
 	// As many agents as there are rows for, the rest counted with where to see them; without a request or runs "now" says only that nothing runs.
 	const many = { ...view, elsewhere: undefined, runs: Array.from({ length: 12 }, (_, i) => run(i)) };
 	const twelve = column(many, theme, 38, 200, now).join("\n");
@@ -479,7 +488,7 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 			assert.ok(visibleWidth(line) <= width, `${width}: ${JSON.stringify(line)}`);
 		}
 		const text = side.join("\n");
-		assert.match(text, /\n main · cargo · test · 4s\n goal 현재 전체 프로젝트[^\n]*\n agents · 4 running\n ● agent1 모델\/긴이름 · 조사 한글 작업 · 1m\n ○ agent2 모델\/긴이름 · 조사 한글 작업 · 1m\n/);
+		assert.match(text, /\n main · cargo · test · 4s\n goal 현재 전체 프로젝트[^\n]*\n agents · 2 running {3}commands · 2 running\n ● agent1 모델\/긴이름 · 조사 한글 작업 · 1m\n ○ agent2 모델\/긴이름 · 조사 한글 작업 · 1m\n/);
 		assert.doesNotMatch(text, /자세한 내용은/, "only the first sentence");
 		assert.doesNotMatch(text, /%[^ ]* done|progress/i);
 	}
@@ -503,11 +512,11 @@ test("a long request shows as a short goal, with what happens now, and nothing m
 	assert.ok(compact(view, theme, 120, now).length <= 4);
 	// A goal set with /oms goal takes the request's place; a run that waits for its plan says until when.
 	const reset = now + 3000;
-	const set = { ...view, goal: "tests pass · turn 4/20 · active", runs: [run(1, { resume_at: reset, activity: "waiting for reset" })] };
+	const set = { ...view, goal: "active · turn 4/20 · tests pass", runs: [run(1, { resume_at: reset, activity: "waiting for reset" })] };
 	const side = column(set, theme, 80, 200, now).join("\n");
-	assert.match(side, new RegExp(`\\n goal · tests pass · turn 4/20 · active\\n[^]*● agent1 모델/긴이름 · waiting for reset ${clock(reset, now)} · 1m\\n`));
+	assert.match(side, new RegExp(`\\n goal · active · turn 4/20 · tests pass\\n[^]*● agent1 모델/긴이름 · waiting for reset ${clock(reset, now)} · 1m\\n`));
 	assert.doesNotMatch(side, /현재 전체 프로젝트/);
-	assert.match(compact(set, theme, 120, now).join("\n"), /▸ goal · tests pass · turn 4\/20 · active · cargo · test/);
+	assert.match(compact(set, theme, 120, now).join("\n"), /▸ goal · active · turn 4\/20 · tests pass · cargo · test/);
 	assert.equal(clock(now + 30 * 3600, now).length, 9, "a day ahead names the day");
 });
 
