@@ -919,12 +919,14 @@ unknown. Whether a model misses an older path was not measured; it can still sea
 **First request.** OMS's own part went from 1,108 to 1,030 tokens (three runs each, control
 range one token), as `bash` lost `wake` and `record_workspace` and `oms_agents` lost
 `check_workspace`. In the same sessions 2,442 of 2,443 background commands had asked to be
-woken, so that is now what happens, and all are recorded.
+woken, so that is now what happens. Each is recorded when the first look answers in time;
+3 had asked for it. A model that still sends the old fields starts its command as before.
 
 **Tool use.** `tests/eval.ts` with the local Qwen4, 3 runs of 7 scenarios each: the right
 tool in 21 of 21 runs against 17 of 21 before, no wrong action in either, work in the
-background as asked in 6 of 6 against 5 of 6. The runs are too few to claim a gain; the rule
-set beforehand was to be no worse. They ran before the last fixes, which changed no tool text.
+background as asked in 6 of 6 against 5 of 6. Calls the task did not need were 39 against 41
+in all, but 13 against 5 in the review. The runs are too few to claim a gain, and the old
+build was not run twice; the rule set beforehand was to be no worse. They ran before the last fixes, which changed no tool text.
 
 **Delivery.** Milliseconds from the end of a background command to the model request that
 has its result, real Pi, scripted model, median of 5:
@@ -936,11 +938,15 @@ has its result, real Pi, scripted model, median of 5:
 | idle, five end together (one message) | 367 | 402 |
 | getting a message of the user at that moment | 433 | 437 |
 
-In the second row 6 to 7 ms pass after the tool call; the rest is that call. Nothing was lost
+The differences are noise: this did not change. In the second row 6 to 7 ms pass after the tool call; the rest is that call. Nothing was lost
 or told twice.
 
 **Recording** adds two looks at Git: a background `true` took 54 ms unrecorded and 102 ms
-recorded in this repository, 47 and 144 in a second, 40 and 319 in a third.
+recorded in this repository, 47 and 144 in a second, 40 and 319 in a third. Without Git it
+took 37 and 252 in a folder of 9,500 small files; one of over 10,000 entries is not recorded.
+
+**Start.** Four rounds in turn, 2 starts each, median ms: Pi alone 223, with the old build
+284 and, as a control, 284, with the new one 295. No difference between the two is shown.
 
 ## Not measured
 
