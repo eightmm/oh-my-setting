@@ -990,22 +990,24 @@ under the same load. The third had first passed `oms models --try`:
 Delegation now happens where it was refused before, but giving small work to the same
 model takes about twice as long and is not more often right. Workers add test files, which
 these graders count as a fault. On 3 pairs of the real project's bugs, twice each, 4 of 6
-passed both natively (145 s) and delegated (189 s).
+passed natively (median 145 s) and 3 of 6 delegated (219 s), one of them stopped by the 420 s
+limit. The workers had that project's `.venv` through `sandbox_read`; in an earlier round
+without it they could not run its tests.
 
 **Checks that name the repository's path.** In the runs before the fix, 15 of 23 checks
 named files by their absolute path, and all 15 failed because the path was not there; the 8
-relative ones passed. In the last measurement 12 of 16 such checks passed; the other 4, and
-2 of 3 failed relative ones, found no `python` or `pytest`, as that project's `.venv` was not
-in `sandbox_read`.
+relative ones passed. In the last measurement, before that `.venv` was shown, 12 of 16 such checks passed; the other 4, and
+2 of 3 failed relative ones, found no `python` or `pytest`, which only that `.venv`
+has.
 
 **The trial** (`oms models --try`) took about 30 s and passed all three steps with Qwen4 in
-each of 4 runs. It covers a write with a check, a review and a verification. Structured
+each of 6 runs. It covers a write with a check, a review and a verification. Structured
 output, follow-ups, cancelling, time limits and context size are not tried. Its small runs count
 in the 28 days of run times that rank routes.
 
 The first two comparisons ran on a build before the last review fixes. The delegated ones
-ran on `b88b7c9a2`; since then Git at the repository's path reads the copy, and folders that
-`sandbox_read` shows in part are filled from it. An
+ran on `b88b7c9a2`, those of the real project on `b5832d09f`; between them Git at the repository's path came to read the copy, and folders that
+`sandbox_read` shows in part to be filled from it. An
 earlier runner ended a session while workers still ran; its delegated runs were discarded.
 
 ## Not measured
