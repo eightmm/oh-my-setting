@@ -29,7 +29,7 @@ const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type
 // field list visible without repeating a nested schema on every model turn.
 const requirementsSchema = Type.Optional(Type.Unsafe<RouteRequirements>({
 	type: "object",
-	description: `preference (${ROUTE_PREFERENCES.join("|")}), task_kind, tools, input_tokens, output_tokens, route_id`,
+	description: `preference (${ROUTE_PREFERENCES.join("|")}), task_kind, tools (boolean), input_tokens, output_tokens, route_id`,
 }));
 
 /** Runs that end within this time share a message, and so a model call. */

@@ -104,11 +104,7 @@ impl Manager {
             if req.mode() != Mode::Write {
                 return Err(Failure::invalid("`verify` belongs to a write run"));
             }
-            if command.trim().is_empty() || command.len() > MAX_TASK {
-                return Err(Failure::invalid(format!(
-                    "`verify` must be 1 to {MAX_TASK} bytes"
-                )));
-            }
+            self.checks_the_copy(command, &req.cwd)?;
         }
         let key = serde_json::json!([
             asked.session,

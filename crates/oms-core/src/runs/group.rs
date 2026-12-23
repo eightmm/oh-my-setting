@@ -861,6 +861,9 @@ impl Manager {
         let repo = workspace::root(&cwd).await.ok_or_else(|| {
             Failure::invalid("a batch needs a git repository to isolate its parts in")
         })?;
+        if let Some(command) = &req.verify {
+            self.checks_the_copy(command, &repo.display().to_string())?;
+        }
         let inner = cwd
             .strip_prefix(&repo)
             .map(Path::to_path_buf)

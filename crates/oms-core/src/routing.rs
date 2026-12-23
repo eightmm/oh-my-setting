@@ -799,7 +799,13 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
         };
         return Err(format!("no run on it has succeeded yet; {how}"));
     }
-    let health = model.health.as_ref().ok_or("its server was not checked")?;
+    let Some(health) = &model.health else {
+        // A named run asks the server before it starts.
+        if lane == NAMED {
+            return Ok("local: its server was not checked".into());
+        }
+        return Err("its server was not checked".into());
+    };
     if !health.up {
         return Err(format!(
             "down ({})",
@@ -1235,10 +1241,21 @@ fn pick_model(
             }
         }
     }
+    let some: Vec<_> = status
+        .models
+        .iter()
+        .map(|m| m.id.as_str())
+        .take(8)
+        .collect();
+    let some = if some.is_empty() {
+        "none is known".into()
+    } else {
+        some.join(", ")
+    };
     Err(Failure::new(
         FailureKind::UnsupportedModel,
         format!(
-            "{} has no default model for this profile; name one explicitly",
+            "{} has no default model for this profile; name one explicitly: {some}",
             status.id
         ),
     ))

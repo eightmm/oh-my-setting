@@ -1288,6 +1288,21 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
             .unwrap()
             .contains("belongs to a write run")
     );
+    // A check that names the original could only fail, so no worker runs for it.
+    let at = rig.repo.display();
+    let named = json!({"mode": "write", "verify": format!("cd {at}/src && true")});
+    let refused = c.try_run("x", named).unwrap_err();
+    assert!(
+        refused.to_string().contains("so use relative paths"),
+        "{refused}"
+    );
+    let parts = json!([{"task": "one"}, {"task": "two"}]);
+    let batch = json!({"request": {"action": "delegate", "task": "x", "cwd": rig.repo, "verify": format!("test -d {at}")}, "tasks": parts});
+    let refused = c.call("agent.batch", batch).unwrap_err();
+    assert!(
+        refused.to_string().contains("so use relative paths"),
+        "{refused}"
+    );
     if let Some(p) = p {
         let p = c.wait(&p);
         assert_eq!(p["changed_files"], json!(["M\ta.txt", "A\tmade-by-pi"]));

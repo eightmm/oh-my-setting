@@ -825,7 +825,9 @@ impl Manager {
             _ => {}
         }
         if req.model.is_some() && req.provider.is_none() {
-            return Err(Failure::invalid("name the provider together with a model"));
+            return Err(Failure::invalid(
+                "name the provider together with a model: `pi` for one of Pi's, like LOGIN/MODEL",
+            ));
         }
         req.requirements.validate(
             req.model.is_some() && req.provider.is_some(),

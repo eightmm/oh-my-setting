@@ -158,6 +158,22 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
         ["unsupported_model", denied, denied, denied],
         "{done}"
     );
+    // A write goes to no model unasked before one has shown it can, so the refusal says
+    // which one would take it, though nothing asked its server yet.
+    let write = json!({"action":"delegate","mode":"write","task":"private","cwd":rig.repo,"requirements":{"preference":"local-only"}});
+    let refused = c.call("agent.run", write.clone()).unwrap_err().to_string();
+    let offer = "It can go to provider `pi` with model `loop/m` if both are named";
+    assert!(refused.contains(offer), "{refused}");
+    let mut half = write;
+    half["model"] = json!("loop/m");
+    let refused = c.call("agent.run", half.clone()).unwrap_err().to_string();
+    assert!(refused.contains("`pi` for one of Pi's"), "{refused}");
+    half["provider"] = json!("loop");
+    let refused = c.call("agent.run", half).unwrap_err().to_string();
+    assert!(
+        refused.contains("is provider `pi` with a model like `loop/MODEL`"),
+        "{refused}"
+    );
     let child = json!({"action":"ask","task":"private","cwd":rig.repo,"provider":"pi","model":"loop/m",
         "requirements":{"backend":"pi-subagents","preference":"local-only"}});
     for change in [
