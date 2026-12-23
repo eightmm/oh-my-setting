@@ -65,7 +65,7 @@ impl Manager {
         self.author_of(&mut req).await?;
         if req.continue_run.is_some() && req.mode() == Mode::Write {
             return Err(Failure::invalid(
-                "a follow-up continues a read-only run only",
+                "a follow-up continues a read-only run only; for a new change, leave out the run id",
             ));
         }
         // As the caller put it, before the run it follows fills in the rest.
