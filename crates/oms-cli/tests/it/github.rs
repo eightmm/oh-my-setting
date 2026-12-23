@@ -16,6 +16,7 @@ const OTHER: &str = "1111111111111111111111111111111111111111";
 fn rig() -> Rig {
     let rig = Rig::new();
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/gh.sh");
+    rig.uninstall("gh");
     symlink(fs::canonicalize(fake).unwrap(), rig.home.join("bin/gh")).unwrap();
     let url = "https://github.com/someone/thing.git";
     rig.git(&["remote", "add", "origin", url]);
