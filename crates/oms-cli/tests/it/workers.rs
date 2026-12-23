@@ -2058,7 +2058,7 @@ fn a_run_that_is_being_stopped_takes_no_further_instruction() {
         let why = reply["why"].as_str().unwrap();
         assert!(
             why.contains("being stopped")
-                && why.contains("start a new run")
+                && why.contains("wait until it has ended")
                 && !why.contains("continue_run"),
             "{why}"
         );

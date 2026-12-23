@@ -314,7 +314,9 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	assert.match(body(await r.tool("oms_changes", { id: result.details.id })), /apply would fit[^]*\+changed/);
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 	// A patch needs a writable copy. Don't treat explicit false as the default.
-	await assert.rejects(r.tool("oms_agents", { action: "verify", task: "FAKE=look", write: false, id: result.details.id }), /cannot verify a patch read-only/);
+	const route = { action: "verify", task: "FAKE=look", write: false, id: result.details.id };
+	await assert.rejects(r.tool("oms_agents", route), /cannot verify a patch read-only/);
+	await assert.rejects(r.tool("oms_status", { about: "routes", route }), /cannot verify a patch read-only/);
 	// What a verify of it writes is a by-product: shown, never offered or applied.
 	const tried = await r.tool("oms_agents", { action: "verify", task: "FAKE=put PUT=tried.txt", id: result.details.id });
 	assert.match(body(tried), /tried\.txt[^]*a by-product of the check, not a change to adopt\./);

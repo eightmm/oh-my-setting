@@ -368,13 +368,13 @@ impl Manager {
                 duplicate: false,
             })
         };
-        // No follow-up starts after a run that was cancelled either.
+        // A queued follow-up cannot count on a result. Wait for the final status.
         let stopped = |run: RunRecord| {
             Ok(Steered {
                 run,
                 delivery: Delivery::Rejected,
                 why: Some(format!(
-                    "run {id} is being stopped; start a new run instead"
+                    "run {id} is being stopped; wait until it has ended before deciding whether to start a new run"
                 )),
                 duplicate: false,
             })

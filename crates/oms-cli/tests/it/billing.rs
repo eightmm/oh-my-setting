@@ -813,7 +813,7 @@ fn a_cancel_of_a_waiting_run_holds_when_its_core_is_gone() {
 }
 
 #[test]
-fn one_unsaved_or_unreadable_run_does_not_prevent_settling_other_dead_workers() {
+fn one_unsaved_run_does_not_prevent_settling_other_dead_workers() {
     use oms_core::{store::Store, types::RunStatus};
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -852,7 +852,31 @@ fn one_unsaved_or_unreadable_run_does_not_prevent_settling_other_dead_workers() 
     drop(held);
     store.request_cancel(&id).unwrap();
 
-    // Nor does one whose record nobody can read, before the next command lists it or after.
+    let mut c = rig.serve();
+    assert_eq!(listed(&mut c).len(), 4);
+    assert_eq!(store.load(&id).unwrap().status, RunStatus::Cancelled);
+    assert_eq!(store.load(&later).unwrap().status, RunStatus::Interrupted);
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn unreadable_records_are_reported_without_blocking_other_dead_workers() {
+    use oms_core::{store::Store, types::RunStatus};
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let (id, _) = waiting(&rig, &mut c);
+    killed(c);
+    let store = Store::open(&rig.home.join(".local/state/oms")).unwrap();
+    store.request_cancel(&id).unwrap();
+    let older = |age: i64| {
+        let mut run = store.load(&id).unwrap();
+        run.id = store.new_id().unwrap();
+        run.created_at -= age;
+        run.resume_at = None;
+        run.status = RunStatus::Running;
+        store.save(&run).unwrap();
+        run.id
+    };
     let file = |id: &str| store.dir(id).join("run.json");
     let read = |id: &str| fs::read_to_string(file(id)).unwrap();
     let rewrite = |id: &str, to: Value| {
@@ -861,7 +885,7 @@ fn one_unsaved_or_unreadable_run_does_not_prevent_settling_other_dead_workers() 
         run.as_object_mut().unwrap().extend(to);
         fs::write(file(id), run.to_string()).unwrap();
     };
-    let bad = [(); 5].map(|()| older(40, false));
+    let bad = [(); 5].map(|()| older(40));
     let whole = bad.each_ref().map(|id| read(id));
     fs::write(file(&bad[0]), "").unwrap();
     fs::write(file(&bad[1]), "{").unwrap();
@@ -881,14 +905,14 @@ fn one_unsaved_or_unreadable_run_does_not_prevent_settling_other_dead_workers() 
         json!({"mode": "new", "owner": me}),
         json!({"mode": "new", "action": "remote"}),
     ] {
-        rewrite(&older(40, false), to);
+        rewrite(&older(40), to);
     }
     // The newest is settled first, and Git holds that up until another one is damaged.
     fs::create_dir(store.worktree(&id)).unwrap();
     store.put(&id, "base", &"0".repeat(40)).unwrap();
     let git = "#!/bin/sh\nn=0; while [ ! -e ~/open ] && [ $n -lt 200 ]; do n=$((n+1)); sleep 0.05; done\nexit 1\n";
     rig.program("bin/git", git);
-    let last = older(50, false);
+    let last = older(50);
     let status = |id: &str| store.load(id).unwrap().status;
     let (out, err) = (Stdio::piped(), Stdio::piped());
     let agents = rig
@@ -904,7 +928,6 @@ fn one_unsaved_or_unreadable_run_does_not_prevent_settling_other_dead_workers() 
     let out = agents.wait_with_output().unwrap();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(status(&id), RunStatus::Cancelled);
-    assert_eq!(status(&later), RunStatus::Interrupted);
     assert_eq!(status(&last), RunStatus::Interrupted);
     // It names the newest, counts the others and says what to do.
     let said = String::from_utf8(out.stderr).unwrap();
@@ -943,12 +966,12 @@ fn one_unsaved_or_unreadable_run_does_not_prevent_settling_other_dead_workers() 
     let out = rig.cli(&["--json", "agents"]);
     assert_eq!(String::from_utf8(out.stderr).unwrap(), said);
     let runs: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(out.status.success() && runs.len() == 5, "{runs:?}");
+    assert!(out.status.success() && runs.len() == 2, "{runs:?}");
     let (listener, err) = std::io::pipe().unwrap();
     drop(listener);
     let unheard = rig.command().arg("agents").stderr(err).output().unwrap();
     assert!(unheard.status.success(), "{unheard:?}");
-    assert_eq!(listed(&mut rig.serve()).len(), 5);
+    assert_eq!(listed(&mut rig.serve()).len(), 2);
     fs::remove_dir(file(&bad[3])).unwrap();
     for (id, whole) in bad.iter().zip(whole) {
         fs::write(file(id), whole).unwrap();
@@ -958,9 +981,8 @@ fn one_unsaved_or_unreadable_run_does_not_prevent_settling_other_dead_workers() 
     assert!(bad.iter().all(|id| status(id) == RunStatus::Interrupted));
 
     let mut c = rig.serve();
-    assert_eq!(listed(&mut c).len(), 10);
+    assert_eq!(listed(&mut c).len(), 7);
     assert_eq!(store.load(&id).unwrap().status, RunStatus::Cancelled);
-    assert_eq!(store.load(&later).unwrap().status, RunStatus::Interrupted);
     assert!(rig.model_calls().is_empty());
 }
 
