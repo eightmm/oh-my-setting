@@ -196,6 +196,9 @@ class Rig:
                     need(time.monotonic() < end, "schedule_lock_held")
                     time.sleep(0.02)
             data = json.loads(book.read_text())
+            # A session sets a few one-time reminders a day only; this one sets one each cycle.
+            for row in data["schedules"]:
+                row["created_at"] = min(row["created_at"], int(time.time()) - 86401)
             for row in data["schedules"]:
                 if row["id"] == schedule:
                     row["next_due"] = int(time.time()) - 5

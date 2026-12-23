@@ -596,10 +596,11 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	// The pane lists the agents; here they are counted.
 	const [agents] = tally(view.runs.filter((run) => !commands(run)).map((run) => run.status));
 	const [here, done, failed] = tally(view.runs.map((run) => run.status));
+	// A failure first: what comes later may find no room.
 	const running = [
+		failed ? theme.fg("error", `✗ ${failed} failed`) : "",
 		agents ? theme.fg("accent", `● agents ${agents} running`) : "",
 		here > agents ? theme.fg("accent", `● commands ${here - agents} running`) : "",
-		failed ? theme.fg("error", `✗ ${failed} failed`) : "",
 		done ? theme.fg("success", `✓ ${done} done`) : "",
 		...afar.map((work) => away(work, machines, theme, now)),
 	];

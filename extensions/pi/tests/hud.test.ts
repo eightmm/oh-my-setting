@@ -62,13 +62,13 @@ test("a job shows its command, and its exit code when it failed", () => {
 	const failed = { status: "failed", finished_at: now, exit_code: 2, error: { kind: "command_failed", message: "exit code 2" } } as const;
 	const view: View = { cwd: "/w", using: [], attention: [], providers: [], runs: [job(1, {}), job(2, failed), job(3, { name: "한글 명령어 ".repeat(20) })] };
 	// Above the editor they are counted; the pane lists them.
-	assert.equal(compact(view, theme, 120, now).join("\n"), "● commands 2 running   ✗ 1 failed");
+	assert.equal(compact(view, theme, 120, now).join("\n"), "✗ 1 failed   ● commands 2 running");
 	const side = column(view, theme, 40, 50, now);
 	assert.match(side.join("\n"), /^ now\n main · idle\n commands · 2 running · 1 failed\n ● job npm test · 12s\n ✗ job npm test · 12s exit 2\n ● job 한글 [^\n]*…[^\n]* · 12s\n/);
 	assert.ok(side.every((line) => visibleWidth(line) <= 40));
 	// Commands are not counted as agents; a narrow pane gives each its line.
 	const mixed = { ...view, runs: [run(9, {}), ...view.runs] };
-	assert.match(compact(mixed, theme, 120, now).join("\n"), /● agents 1 running {3}● commands 2 running {3}✗ 1 failed/);
+	assert.match(compact(mixed, theme, 120, now).join("\n"), /✗ 1 failed {3}● agents 1 running {3}● commands 2 running/);
 	assert.match(column(mixed, theme, 80, 50, now).join("\n"), /\n agents · 1 running +commands · 2 running · 1 failed\n/);
 	assert.match(column(mixed, theme, 38, 6, now).join("\n"), /\n agents · 1 running\n commands · 2 running · 1 failed\n ● agent9 [^\n]*\n … \/oms shows the rest$/);
 	for (const width of [38, 80, 120]) for (const height of [4, 5, 6, 9]) {
@@ -120,6 +120,10 @@ test("usage never hides what the agents did, in any layout or width", () => {
 			if (/% left|limits/.test(text)) assert.match(text, /✗ ?1\b|1 failed/, `${minimal ? "minimal" : "compact"} ${width}: limits shown, the failure not: ${text}`);
 		}
 	}
+	// Beside changes, a PR and a command that runs, a line has room for the failure only if it comes first.
+	const git = { root: "/w", branch: "b", linked: false, staged: 0, changed: 3, added: 40, removed: 7, untracked: 0, conflicts: 0, ahead: 1, behind: 0 } as unknown as View["git"];
+	const busy = { ...view, git, runs: [...view.runs, run(6, { action: "job", name: "npm test" })] };
+	for (const width of [80, 90, 100, 110, 140]) assert.match(compact(busy, theme, width, now).join("\n"), /1 failed/, `${width}`);
 	for (const width of [40, 60]) {
 		const side = column(view, theme, width, 14, now).join("\n");
 		if (/subscriptions/.test(side)) assert.match(side, /1 failed/, `column ${width}: ${side}`);

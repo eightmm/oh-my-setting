@@ -513,10 +513,12 @@ the readings. `oms_agents` `result` with `check_workspace: true` can compare the
 Git content against matching job snapshots on demand; a later difference does
 not alter the recorded command exit status or output.
 
-Ends that fall within 400 ms share one message. Failures and requested wakes are
-sent with Pi's `steer`: a turn that goes on reads them with its next step, after
-every tool call of the current one has run, and an idle session starts a turn.
-Pi's `followUp` would hold them until the whole turn ends. A quiet success or cancellation starts no turn. An optional advisor's
+Ends that fall within 400 ms share one message. Failures and requested wakes start
+a turn in an idle session. While the model works they wait for the end of its
+current step (`turn_end`) and are sent there as one message with Pi's `steer`, so
+that every tool call has run, the next step reads them and what the user typed
+meanwhile comes first. Pi's `followUp` would hold them until the whole turn ends.
+After a turn the user stopped they go along with the next prompt. A quiet success or cancellation starts no turn. An optional advisor's
 opinion waits for `nextTurn`. When Pi's last model reply failed on a rate or
 billing limit, even actionable results wait for the next user prompt with a UI warning.
 Pi's `nextTurn` queue follows tree navigation. OMS therefore holds up to 50
@@ -788,8 +790,8 @@ follows. Rows that find no room are counted, with where to see them (`+3 more ·
 of the pane. Agents and commands use full-width rows below them, so a long task
 can use space that would otherwise sit empty under another column. The pane beside
 Pi keeps a short task label and stacks the sections vertically. The lines above the input
-put the goal and what Pi does on one line and count the agents and commands (`● agents 2 running`, `● commands 1 running`,
-`✓ 1 done`, `✗ 1 failed`). Who pays for Pi's model is shown only when it is not
+put the goal and what Pi does on one line and count the agents and commands (`✗ 1 failed`, `● agents 2 running`, `● commands 1 running`,
+`✓ 1 done`). Who pays for Pi's model is shown only when it is not
 a known plan. Colour stands for state only, and a
 word goes with it: `low` at a tenth left, `used up` at none.
 
@@ -838,7 +840,7 @@ whether the user looks is not known, and the notice goes out. A notice answers n
 question it names still waits in Pi.
 
 A question about a note or a schedule closes after two minutes without an answer (Pi
-shows the countdown), so that a user who is away does not stop the work. Nothing is
+shows the countdown), so that a user who is away does not stop the work. OMS asks one question at a time, so no countdown runs unseen. Nothing is
 kept or scheduled then, and the model is told that nobody answered, to go on and to
 name what still needs a yes in its final reply. A question about paying or a goal's
 commands waits, since the work asked for cannot go on without it.

@@ -72,9 +72,8 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">, sessionGuard:
 			};
 			// The dialog is where the user's yes comes from; without one nothing that needs it happens.
 			const yes = async (title: string, message: string) => {
-				current();
 				if (!ctx.hasUI) throw new Error("This needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was changed.");
-				return confirmed(ctx, title, message, signal);
+				return confirmed(ctx, current, title, message, signal);
 			};
 			if (action === "update" && !id) throw new Error("update needs the id of a note.");
 			if (action === "remember" || (action === "update" && words)) {

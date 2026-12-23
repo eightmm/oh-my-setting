@@ -45,6 +45,9 @@ fn subject(command: &str) -> &str {
             break;
         }
         rest = after.trim_start();
+        while let Some(more) = rest.strip_prefix("\\\n") {
+            rest = more.trim_start();
+        }
     }
     if rest.is_empty() {
         command.trim()
@@ -64,6 +67,7 @@ fn step(text: &str) -> Option<(&str, &str)> {
             (Some('\''), c) if c != '\'' => {}
             (_, '`' | '\\') => return None,
             (_, '$') if next == Some('(') => return None,
+            (None, '$') if next == Some('{') => return None,
             (Some(q), c) if c == q => quote = None,
             (Some(_), _) => {}
             (None, '\'' | '"') => quote = Some(c),

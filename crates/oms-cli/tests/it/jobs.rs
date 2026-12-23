@@ -97,6 +97,8 @@ fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
         ("cd /tmp && A=1 make; true", "A=1 make; true"),
         ("cd \"$(git root)\" && make", "cd \"$(git root)\" && make"),
         ("cd a || exit; make", "cd a || exit; make"),
+        ("cd a && \\\n  make all", "make all"),
+        ("A=${P//;/ }; make", "A=${P//;/ }; make"),
         ("cd /tmp; ", "cd /tmp;"),
         ("cd /tmp", "cd /tmp"),
         ("", ""),

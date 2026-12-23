@@ -125,9 +125,8 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			const { cwd } = ctx;
 			// The dialog is where the user's yes comes from; without one nothing that needs it is stored.
 			const yes = async ([title, message]: [string, string]) => {
-				current();
 				if (!ctx.hasUI) throw new Error("This needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was scheduled. A one-time reminder needs none.");
-				return confirmed(ctx, title, message, signal);
+				return confirmed(ctx, current, title, message, signal);
 			};
 			if (action === "list" && id) {
 				const [s] = (await core.call("schedule.list", { id })).schedules;

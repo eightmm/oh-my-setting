@@ -1138,11 +1138,20 @@ run("a note is kept, recalled, corrected, made obsolete and forgotten, with the 
 	answer = false;
 	assert.equal(body(await memo({ action: "update", id: second })), "The user said no; nothing was changed.");
 	const { confirm } = r.ctx.ui;
-	const from = Date.now();
+	const from = performance.now();
 	let late: { mock: { restore(): void } } | undefined;
-	r.ctx.ui.confirm = async () => { late = mock.method(Date, "now", () => from + PATIENCE + 1); return false; };
+	r.ctx.ui.confirm = async () => { late = mock.method(performance, "now", () => from + PATIENCE + 1); return false; };
 	assert.match(body(await memo({ action: "forget", id: second })), /^Nobody answered within 2 minutes; nothing was deleted\. .*say in your final reply what still needs the user's yes\.$/);
 	late?.mock.restore();
+	// Questions of one step come one after another: a countdown behind another dialog would run out unseen.
+	let open = 0;
+	r.ctx.ui.confirm = async () => {
+		assert.equal(++open, 1);
+		await new Promise((next) => setTimeout(next, 20));
+		open--;
+		return false;
+	};
+	for (const said of await Promise.all([memo({ action: "forget", id: second }), memo({ action: "forget", id: first })])) assert.match(body(said), /^The user said no/);
 	r.ctx.ui.confirm = confirm;
 	answer = true;
 	assert.match(body(await memo({ action: "update", id: second })), /^Obsolete: /);
@@ -1313,8 +1322,8 @@ run("work for later is set from the user's words, agents and repeats only with t
 		answer = false;
 		assert.equal(body(await plan({ action: "resume", id })), "The user said no; it stays paused.");
 		// Pi closes a question nobody answers as if the user had said no.
-		const [from, before] = [Date.now(), asked.length];
-		const late = mock.method(Date, "now", () => from + (asked.length - before) * PATIENCE);
+		const [from, before] = [performance.now(), asked.length];
+		const late = mock.method(performance, "now", () => from + (asked.length - before) * PATIENCE);
 		assert.match(body(await plan({ action: "resume", id })), /^Nobody answered within 2 minutes; it stays paused\. Go on, do not ask again on your own/);
 		late.mock.restore();
 		assert.match(body(await plan({ action: "cancel", id })), /cancelled/);
@@ -1634,6 +1643,8 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await r.command("handoff");
 	assert.deepEqual(told, [2, 2], "the brief is first, then the result");
 	assert.match(sent.join(), /Files not committed: a\.txt/, "Git is read at the switch, not when the tool queued it");
+	await new Promise((next) => setTimeout(next, 600));
+	await r.emit("turn_end", { message: { role: "assistant", stopReason: "stop" } });
 	await until("the result in the new session", () => r.messages.length === 3);
 	assert.equal(r.messages[2]?.message.details.runs[0].id, id);
 	// What was only suggested is not passed on as a request.
@@ -2051,8 +2062,10 @@ run("a run that an aborted call had joined goes along in a handoff and reports t
 	await r.command("handoff");
 	assert.match(brief, new RegExp(`Still working; their results will arrive here as messages:\\n- ${id} ask`));
 	writeFileSync(join(r.home, "open"), "");
-	await until("its result", () => r.messages.length > 0);
+	await until("its end", () => r.status.at(-1) === undefined);
 	await new Promise((done) => setTimeout(done, 700));
+	assert.equal(r.messages.length, 0, "the brief's turn is at a step");
+	await r.emit("turn_end", { message: { role: "assistant", stopReason: "stop" } });
 	assert.deepEqual(r.messages.map(({ message }) => message.details.runs[0].id), [id]);
 	assert.equal(r.calls().length, 1);
 });
