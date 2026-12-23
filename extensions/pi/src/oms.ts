@@ -483,8 +483,9 @@ export default function oms(pi: ExtensionAPI): void {
 	 * The end of a step of the model, where Pi waits for this before it reads its queue. Pi takes one
 	 * message a step from it, so OMS adds one at most: what the user typed is never behind a row of results.
 	 */
-	pi.on("turn_end", ({ message }) => {
+	pi.on("turn_end", ({ message }, ctx) => {
 		// After an error or an abort Pi reads no queue, and Escape empties it.
+		if (ctx.signal?.aborted) return;
 		if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) return;
 		if (ready.size && !soon) return flush();
 		const report = reports.shift();
