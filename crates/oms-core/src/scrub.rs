@@ -219,8 +219,8 @@ mod tests {
         assert_eq!(redact(&format!("a\n{begin}\nMIIabc")), format!("a\n{MARK}"));
         // One that lies across the cut of a command is known before the cut.
         let set = format!(
-            "{} && KEY=abcdefgh1234567890",
-            "x".repeat(COMMAND_BYTES - 12)
+            "{} && API_KEY=abcdefgh1234567890",
+            "x".repeat(COMMAND_BYTES - 16)
         );
         assert!(!command(&set).contains("abc"), "{}", command(&set));
         // A report that only mentions the header keeps its findings.
