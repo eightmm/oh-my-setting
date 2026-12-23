@@ -30,6 +30,8 @@ pub struct Want<'a> {
     /// The login whose models on computers of the user's this request may go to
     /// although nobody named them; None when `[local] auto` is off.
     pub local: Option<&'a str>,
+    /// Naming `local` reaches that login, not another account the session switched to.
+    pub local_named: bool,
     /// The caller chose the profile: a review is deep only by default.
     pub profile_named: bool,
     /// Bytes of the task, and of the diff a review carries; None when not known.
@@ -438,10 +440,11 @@ pub(crate) fn plan(
                 )
             })
             .and_then(|lane| local(want, status, cfg, project, lane));
-        if automatic.is_err() && !want.resume && want.diff_bytes.is_some() {
-            local_option = local(want, status, cfg, project, NAMED)
-                .ok()
-                .and_then(|v| v.into_iter().next());
+        if automatic.is_err() && want.local_named && !want.resume && want.diff_bytes.is_some() {
+            // One on this computer first: a refusal offers no other.
+            let mut named = local(want, status, cfg, project, NAMED).unwrap_or_default();
+            named.sort_by_key(|c| !c.model.on_this_host());
+            local_option = named.into_iter().next();
         }
         match automatic {
             Ok(options) => {
@@ -798,13 +801,7 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
         };
         return Err(format!("no run on it has succeeded yet; {how}"));
     }
-    let Some(health) = &model.health else {
-        // A named run asks the server before it starts.
-        if lane == NAMED {
-            return Ok("local: its server was not checked".into());
-        }
-        return Err("its server was not checked".into());
-    };
+    let health = model.health.as_ref().ok_or("its server was not checked")?;
     if !health.up {
         return Err(format!(
             "down ({})",
@@ -1240,14 +1237,11 @@ fn pick_model(
             }
         }
     }
-    let some: Vec<_> = status
-        .models
-        .iter()
-        .map(|m| m.id.as_str())
-        .take(8)
-        .collect();
+    let some = status.models.iter();
+    let some = some.filter(|m| fits(m) && !project.denies(&status.provider, &m.id));
+    let some: Vec<_> = some.map(|m| m.id.as_str()).take(8).collect();
     let some = if some.is_empty() {
-        "none is known".into()
+        "none that fits is known".into()
     } else {
         some.join(", ")
     };
@@ -1416,6 +1410,7 @@ mod tests {
             resume: false,
             paid: None,
             local: None,
+            local_named: true,
             profile_named: false,
             task_bytes: 100,
             diff_bytes: Some(0),
@@ -2416,6 +2411,13 @@ mod tests {
                 refused.message.contains("; pi: local models: "),
                 "{refused}"
             );
+            // Where the session switched Pi to another account, `pi` would not reach it.
+            let elsewhere = Want {
+                local_named: false,
+                ..light(write.clone())
+            };
+            let refused = go(&elsewhere, &only).unwrap_err();
+            assert!(!refused.message.contains("It can go to"), "{refused}");
         }
         let mut down = s.clone();
         down[3].models[1].health = Some(crate::provider::Health {
@@ -2463,6 +2465,7 @@ mod tests {
         // Off, or a provider named: as before.
         let off = Want {
             local: None,
+            local_named: true,
             ..fast(Action::Ask)
         };
         assert_eq!(ids(&go(&off, &s).unwrap()), ["codex", "claude", "agy"]);

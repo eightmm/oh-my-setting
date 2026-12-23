@@ -158,12 +158,14 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
         ["unsupported_model", denied, denied, denied],
         "{done}"
     );
-    // A write goes to no model unasked before one has shown it can, so the refusal says
-    // which one would take it, though nothing asked its server yet.
+    // The refusal of a write says why, and offers no model whose server is down.
     let write = json!({"action":"delegate","mode":"write","task":"private","cwd":rig.repo,"requirements":{"preference":"local-only"}});
     let refused = c.call("agent.run", write.clone()).unwrap_err().to_string();
-    let offer = "It can go to provider `pi` with model `loop/m` if both are named";
-    assert!(refused.contains(offer), "{refused}");
+    assert!(
+        refused.contains("loop/m: no run on it has succeeded yet"),
+        "{refused}"
+    );
+    assert!(!refused.contains("It can go to"), "{refused}");
     let mut half = write.clone();
     half["model"] = json!("loop/m");
     let refused = c.call("agent.run", half.clone()).unwrap_err().to_string();
@@ -1985,6 +1987,12 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     assert_eq!(panel[4]["health"]["up"], true, "{panel}");
     assert!(panel[4]["last_verified_at"].is_null());
     assert!(panel[5]["health"].is_null());
+    // A write goes to no model unasked before one has shown it can. The refusal names
+    // the one that would take it.
+    let write = json!({"action":"delegate","mode":"write","task":"x","cwd":rig.repo,"requirements":{"preference":"local-only"}});
+    let refused = c.call("agent.run", write).unwrap_err().to_string();
+    let offer = "It can go to provider `pi` with model `ollama/qwen-9-coder` if both are named";
+    assert!(refused.contains(offer), "{refused}");
     let trial = json!({"action":"ask","task":"summarize","cwd":rig.repo,"profile":"fast","requirements":{"preference":"local-only"}});
     let mut details = trial.clone();
     details["details"] = json!(true);

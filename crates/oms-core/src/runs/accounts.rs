@@ -708,8 +708,7 @@ impl Manager {
             restrict_to_host(&mut statuses)?;
         }
         for status in statuses.iter_mut().filter(|s| Some(s.id.as_str()) == local) {
-            let trial = Self::want(req, None, None, local, None).trial();
-            crate::provider::pi::route_health(&self.store, &mut status.models, trial).await;
+            crate::provider::pi::route_health(&self.store, &mut status.models).await;
         }
         Ok(statuses)
     }
@@ -921,6 +920,7 @@ impl Manager {
             resume: req.continue_run.is_some(),
             paid: req.consent(),
             local,
+            local_named: true,
             profile_named: req.profile.is_some(),
             task_bytes: req.task.len(),
             diff_bytes: diff,
@@ -940,7 +940,10 @@ impl Manager {
     ) -> Result<Plan> {
         let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
         let provider = req.provider.as_ref().map(|_| wanted[0]);
-        let want = Self::want(req, provider, author.as_ref(), local, diff);
+        let mut want = Self::want(req, provider, author.as_ref(), local, diff);
+        want.local_named = self
+            .switched(LOCAL_LOGIN, &req.accounts)
+            .is_ok_and(|id| id == LOCAL_LOGIN);
         let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
         let shaky = |id: &str| {
