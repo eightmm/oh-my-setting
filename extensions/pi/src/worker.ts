@@ -1,8 +1,8 @@
-// Loaded with -e only by OMS for a Pi worker, never by the Pi you use. Pi has
-// no sandbox of its own; the core names what the worker may read and, for a
-// write run, its copy and the boundary of its commands, and this keeps the tools
-// in them. Their names are not Pi's own, so a Pi that failed to load this file
-// has no tool at all.
+// OMS loads this with -e for a Pi worker; the Pi you use takes only its path
+// helpers. Pi has no sandbox of its own; the core names what the worker may read
+// and, for a write run, its copy and the boundary of its commands, and this keeps
+// the tools in them. Their names are not Pi's own, so a Pi that failed to load
+// this file has no tool at all.
 import { execFile, spawn } from "node:child_process";
 import { constants, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { access, glob, readdir, readFile, stat } from "node:fs/promises";
@@ -32,7 +32,7 @@ export function real(path: string): string {
 	}
 }
 
-const within = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+export const within = (path: string, dir: string) => path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 
 /** Whether a write to `path` stays in the copy and out of its link to the repository. */
 export function inside(copy: string, path: string): boolean {

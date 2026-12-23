@@ -50,7 +50,7 @@ parameters, so that every provider's models can fill them in.
 |---|---|---|
 | `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along; for `verify` it names the run whose result is checked); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
 | `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `usage`, `recap`, `checks`, `models`, `all_models`, `routes`, `context`, `projects`; `revoke_paid` | always |
-| `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
+| `bash` | Pi's own, with `background` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
 | `oms_goal` | `set` a goal worked on over many turns, `update` its progress (or go on after its plan reset), `tick` a criterion, `clear`, `status` | on demand, and while a goal is set or paused |
@@ -456,8 +456,8 @@ inputs; this does not lock out external editors or check external dependencies.
 
 ## A background command
 
-The extension gives Pi's own `bash` two more parameters, `background` and
-`wake`, instead of adding a tool. A command is a run with the action `job`: same
+The extension gives Pi's own `bash` one more parameter, `background`,
+instead of adding a tool. A command is a run with the action `job`: same
 records, cancel and recovery, but no routing, no duplicate check and, unless one
 is given, no time limit below a week. A script that calls tools cannot start
 one, and with `-p` the parameters are missing, since Pi exits after its answer.
@@ -503,22 +503,21 @@ Other extensions and `bash`:
 Pi's `bash` and its output stay as they are. A project cannot turn it on again,
 and while the settings cannot be read it is off.
 
-A verification command can opt into `background: true, record_workspace: true`.
-The core then records best-effort Git tree IDs and omitted-path counts just before
+For each such command whose first look at Git took less than 2 s
+the core records best-effort Git tree IDs and omitted-path counts just before
 and after the command, with the commit and whether any tracked file differed from it, using the existing history snapshot rules and disposable
 Git storage. This does not update the repository's index or keep new objects.
 Missing readings are unknown; a difference means the recorded content changed.
 Matching endpoints do not prove that all inputs were seen or unchanged between
-the readings. `oms_agents` `result` with `check_workspace: true` can compare the current
-Git content against matching job snapshots on demand; a later difference does
+the readings. `oms_agents` `result` compares the current
+Git content with matching job snapshots; a later difference does
 not alter the recorded command exit status or output.
 
-Ends that fall within 400 ms share one message. Failures and requested wakes start
-a turn in an idle session. While the model works they wait for the end of its
+Ends that fall within 400 ms share one message. They start a turn in an idle session. While the model works they wait for the end of its
 current step (`turn_end`) and are sent there as one message with Pi's `steer`, so
 that every tool call has run, the next step reads them and what the user typed
 meanwhile comes first. Pi's `followUp` would hold them until the whole turn ends.
-After a turn the user stopped they go along with the next prompt. A quiet success or cancellation starts no turn. An optional advisor's
+After a turn the user stopped they go along with the next prompt. A cancellation starts no turn. An optional advisor's
 opinion waits for `nextTurn`. When Pi's last model reply failed on a rate or
 billing limit, even actionable results wait for the next user prompt with a UI warning.
 Pi's `nextTurn` queue follows tree navigation. OMS therefore holds up to 50
@@ -665,8 +664,8 @@ like foreground output; a read from an offset is word for word.
 ## Checks
 
 `oms_status` with `about: "checks"` lists the checks a project defines and the last result
-of each, and runs none of them: the model picks what to run, as a background job with
-`record_workspace`. The core's `verify.discover` reads, from Git's tracked and new files up to
+of each, and runs none of them: the model picks what to run, as a background
+job. The core's `verify.discover` reads, from Git's tracked and new files up to
 three directories deep (outside Git, the directory itself, `.github/workflows`, `scripts` and
 `tests`), the project's own procedures first:
 
@@ -706,8 +705,8 @@ place, read from the job's own record: its run id, command and directory, the co
 the tree of the files as they were (changes included), the machine, start and end, exit
 code, summary and log, and the environment: the system and the versions of the known
 programs the command names, asked in its directory with its environment before it ran.
-The commit, tree, machine and environment are recorded only for a job with
-`record_workspace`. Its `state` is `passed`, `failed`, `blocked` (it could not start) or
+The commit, tree, machine and environment are recorded only for a
+job that `record_workspace` marks, as `bash` marks its own. Its `state` is `passed`, `failed`, `blocked` (it could not start) or
 `inconclusive` (timed out, cancelled, missing a complete observation, or inputs changed
 while it ran), and `stale` when inputs changed afterwards or no starting snapshot was
 recorded. Inputs include the checked-out commit and staging area, not just working-tree
@@ -1613,8 +1612,7 @@ Notifications: `agent.started` (one per attempt), `agent.progress` (with the
 run's `status` and `seq`, and `resume_at` while it waits for a reset) and
 `agent.finished` (exactly one per run the core settles; a run settled by a later
 core is only in the list), `agent.group_finished` with what `agent.group` returns, and
-`schedule.fired` with the `schedule`, the `fire` and `earlier` (now always false for
-compatibility). `schedule.list` with session and cwd subscribes the client. A fire stays
+`schedule.fired` with the `schedule` and the `fire`. `schedule.list` with session and cwd subscribes the client. A fire stays
 pending until the client answers `delivered`, subject to the retention limits above. At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;
 replies and results are not. `tests/fixtures/protocol.json` is the contract that

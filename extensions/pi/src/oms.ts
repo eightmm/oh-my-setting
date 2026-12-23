@@ -108,7 +108,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const background = kept?.background ?? new Map<string, Told>();
 	const groups = kept?.groups ?? new Set<string>();
 	/** Ended runs that wait for others to share their message. */
-	const ready = new Map<string, { run: Run; kind: Told }>();
+	const ready = new Map<string, Run>();
 	let soon: NodeJS.Timeout | undefined;
 	/** Ended groups that wait for the end of a step, as `ready` runs do. */
 	const reports: ReturnType<typeof groupMessage>[] = [];
@@ -224,10 +224,10 @@ export default function oms(pi: ExtensionAPI): void {
 		// What has ended but was not told yet is news for the next one too.
 		clearTimeout(soon);
 		soon = undefined;
-		for (const { run, kind } of ready.values()) {
+		for (const run of ready.values()) {
 			ended.delete(run.id);
 			live.set(run.id, run);
-			background.set(run.id, kind);
+			background.set(run.id, "result");
 			missed.push((next) => next.onNotice({ method: "agent.finished", params: { run } }));
 		}
 		ready.clear();
@@ -389,10 +389,10 @@ export default function oms(pi: ExtensionAPI): void {
 	jobs(
 		pi,
 		stale ? undefined : core,
-		(run, wake, tree, leaf) => {
+		(run, tree, leaf) => {
 			if (tree) trees.set(run.id, tree);
 			track(run);
-			announce(run.id, wake ? "result" : "quiet", leaf);
+			announce(run.id, "result", leaf);
 		},
 		() => [...live.values()].filter((run) => run.action === "job" && isLive(run)),
 	);
@@ -457,7 +457,7 @@ export default function oms(pi: ExtensionAPI): void {
 			defer(context, message([run]));
 			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
 		} else {
-			ready.set(run.id, { run, kind });
+			ready.set(run.id, run);
 			if (tree) {
 				// A slow look must not hold the result back for long.
 				const late = new Promise<void>((done) => setTimeout(done, 2000).unref());
@@ -474,10 +474,9 @@ export default function oms(pi: ExtensionAPI): void {
 		void Promise.all(looks.values()).then(() => {
 			if (soon !== timer) return;
 			soon = undefined;
-			if (!working || ![...ready.values()].some(waking)) flush();
+			if (!working) flush();
 		});
 	}
-	const waking = ({ run, kind }: { run: Run; kind: Told }) => run.status !== "succeeded" || kind === "result";
 
 	/**
 	 * The end of a step of the model, where Pi waits for this before it reads its queue. Pi takes one
@@ -506,26 +505,21 @@ export default function oms(pi: ExtensionAPI): void {
 	function flush(leaving = false, stopped = false): void {
 		clearTimeout(soon);
 		soon = undefined;
-		const all = [...ready.values()].filter(({ run }) => {
+		const all = [...ready.values()].filter((run) => {
 			if (!offBranch(run.id)) return true;
 			forget(run.id);
 			return false;
 		});
 		ready.clear();
 		if (!all.length) return;
-		const wakes = !leaving && all.some(waking);
-		const result = message(all.map(({ run }) => run));
-		for (const { run } of all) forget(run.id);
-		if (wakes && (stopped || goal.limited())) {
+		const result = message(all);
+		for (const run of all) forget(run.id);
+		if (!leaving && (stopped || goal.limited())) {
 			defer(context, result);
-			context?.ui.notify(`${stopped ? "You stopped the turn" : "Model limit"}: ${all.map(({ run }) => `${run.id} ${run.status}`).join(", ")}. Held for the next turn.`, "warning");
+			context?.ui.notify(`${stopped ? "You stopped the turn" : "Model limit"}: ${all.map((run) => `${run.id} ${run.status}`).join(", ")}. Held for the next turn.`, "warning");
 			return;
 		}
-		pi.sendMessage(result, wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
-		if (wakes || leaving) return;
-		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
-		context?.ui.notify(what.join("; "), "info");
-		if (!goal.limited()) goal.idle();
+		pi.sendMessage(result, leaving ? { triggerTurn: false } : { deliverAs: "steer", triggerTurn: true });
 	}
 
 	/** The model has read how this run ended, so no message needs to tell it. A session that takes over has not. */
@@ -609,7 +603,6 @@ export default function oms(pi: ExtensionAPI): void {
 			query: Type.Optional(Type.String({ description: "result: literal transcript search in this project; offset in bytes" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
-			check_workspace: Type.Optional(Type.Boolean({ description: "result: compare Git with what a job recorded" })),
 		}),
 		executionMode: "parallel",
 		async execute(call, params, signal, onUpdate, ctx) {
@@ -618,7 +611,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
 			if (params.query !== undefined) {
-				if (action !== "result" || !id || params.verdict || params.check_workspace || params.transcript) throw new Error("query needs result and id, without a verdict, workspace check or transcript flag");
+				if (action !== "result" || !id || params.verdict || params.transcript) throw new Error("query needs result and id, without a verdict or transcript flag");
 				const { query, offset } = params;
 				const page = await core.call("agent.search", { id, cwd: ctx.cwd, query, ...(offset === undefined ? {} : { offset }) });
 				const lines = [`${id} · transcript byte offsets`];
@@ -811,9 +804,9 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh });
 
-	async function result(id: string, { transcript, offset, verdict, check_workspace }: { transcript?: boolean; offset?: number; verdict?: Verdict; check_workspace?: boolean }) {
+	async function result(id: string, { transcript, offset, verdict }: { transcript?: boolean; offset?: number; verdict?: Verdict }) {
 		if (verdict) await core.call("agent.verdict", { id, verdict });
-		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, ...(check_workspace ? { check_workspace } : {}) });
+		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, check_workspace: !transcript });
 		known(run);
 		if (transcript) {
 			const { page, more } = await output(run, offset);
@@ -876,7 +869,7 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 
 	const goal = goals(pi, {
-		core, sessionGuard, unconfirmed,
+		core, sessionGuard, unconfirmed, known,
 		command: async (ctx, line, expected, timeout) => {
 			const run = await command(pi, core, ctx, line, expected, timeout);
 			checks.add(run.id);

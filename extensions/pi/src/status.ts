@@ -31,6 +31,8 @@ const oneLine = (text: string, length: number): string => {
 };
 
 /** The repository in one line. */
+export const uncommitted = ({ files }: { files: { path: string }[] }): string =>
+	files.length ? `${files.slice(0, 20).map((f) => f.path).join(", ")}${files.length > 20 ? ` and ${files.length - 20} more` : ""}` : "none";
 export function repository(g: GitState): string {
 	if (!g.name) return "not a Git repository";
 	const place = `${g.name}${g.linked ? " (linked worktree)" : ""}, ${g.branch ?? "no branch"} at ${g.commit ?? "no commit yet"}`;
@@ -328,14 +330,12 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 /** What to know to pick up the work, from what OMS and Git already hold; no model is asked. */
 async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
-	const changed = ({ files }: { files: { path: string }[] }) =>
-		files.length ? `${files.slice(0, 20).map((f) => f.path).join(", ")}${files.length > 20 ? ` and ${files.length - 20} more` : ""}` : "none";
 	const [goal, { runs }, repo, files, remote, benches] = await Promise.all([
 		// An older core does not know the method; that is no error here.
 		core.call("goal.get", { session: here }).then(({ goal }) => goal, () => undefined),
 		core.call("agent.list", { session: here, limit: 50 }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
-		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(changed, orUnknown),
+		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(uncommitted, orUnknown),
 		core.call("github.status", { cwd: ctx.cwd }).then(({ reading }) => hosted(reading), () => []),
 		core.call("bench.recent", { cwd: ctx.cwd }).then(({ text }) => (text ? ["Benchmarks of this project:", ...text.split("\n").map((l) => `  ${oneLine(l, 200)}`)] : []), () => []),
 	]);

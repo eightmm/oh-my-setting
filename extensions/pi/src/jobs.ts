@@ -2,10 +2,10 @@
 // Whatever watches or blocks the call of `bash` therefore sees these commands
 // too, but not their output. Long output of any bash call is shortened by the
 // core before it enters the context.
-import { constants, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, type Stats, writeFileSync } from "node:fs";
+import { constants, mkdirSync, mkdtempSync, readdirSync, rmSync, type Stats, writeFileSync } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import {
 	type BashOperations,
 	createBashToolDefinition,
@@ -22,6 +22,7 @@ import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import { flat, middle } from "./format.ts";
 import type { CheckTurn, Run } from "./protocol.ts";
+import { real, within as below } from "./worker.ts";
 
 /** Shorter output is not worth a second look. */
 const LONG = 8_000;
@@ -31,8 +32,8 @@ const PATIENCE = 5_000;
 /** Files with the original output; the oldest ones go first. */
 const MAX_FILES = 50;
 
-/** How an end is told: `quiet` starts a turn only when the run did not succeed. */
-export type Told = "result" | "quiet" | "advice";
+/** How an end is told: a result starts a turn, the advisor's remarks wait for the next prompt. */
+export type Told = "result" | "advice";
 
 /** One command that only reads files. The model asked for their text, not for a report on it. */
 const READS = /^\s*(cat|head|tail|sed\s+-n)\s[^|&;<>$`\n]*$/;
@@ -58,29 +59,14 @@ function keep(text: string): string {
 	return path;
 }
 
-/** As the core names it; a file not written yet by its directory. */
-function real(path: string): string {
-	try {
-		return realpathSync(path);
-	} catch {
-		const up = dirname(path);
-		return up === path ? path : join(real(up), basename(path));
-	}
-}
-const inside = (dir: string, path: string): boolean => {
-	const rel = relative(dir, path);
-	return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
-};
-
 /**
- * Without a core Pi's `bash` stays as it is. `started` hears of each new job, whether
- * its success should go on by itself and the files of its directory just before it
- * began; `running` lists the jobs that still run.
+ * Without a core Pi's `bash` stays as it is. `started` hears of each new job and the
+ * files of its directory just before it began; `running` lists the jobs that still run.
  */
 export function jobs(
 	pi: ExtensionAPI,
 	core: Core | undefined,
-	started: (run: Run, wake: boolean, tree: string | undefined, leaf: string | null) => void,
+	started: (run: Run, tree: string | undefined, leaf: string | null) => void,
 	running: () => Run[] = () => [],
 ): void {
 	pi.on("session_shutdown", (event) => {
@@ -105,7 +91,7 @@ export function jobs(
 		const where = real(edits ? resolve(ctx.cwd, String(input.path).replace(/^@/, "").replace(/^~(?=\/)/, homedir())) : ctx.cwd);
 		const mine = own.get(event.toolCallId);
 		own.delete(event.toolCallId);
-		const hit = running().filter((job) => job.id !== mine && !told.has(job.id) && (inside(job.cwd, where) || (!edits && inside(where, job.cwd))));
+		const hit = running().filter((job) => job.id !== mine && !told.has(job.id) && (below(where, job.cwd) || (!edits && below(job.cwd, where))));
 		for (const job of hit) told.add(job.id);
 		const what = (job: Run) => middle(flat(job.name ?? job.task), 60);
 		return hit.map((job) => `[job ${job.id} (${what(job)}) is still running in this tree; its result may not reflect these edits]`).join("\n") || undefined;
@@ -130,15 +116,10 @@ export function jobs(
 			],
 			parameters: Type.Object({
 				...bash.parameters.properties,
-				background: Type.Optional(Type.Boolean({ description: "Return at once; a message reports the end, and a failure wakes you" })),
-				wake: Type.Optional(Type.Boolean({ description: "With background: wake you on success too" })),
-				record_workspace: Type.Optional(Type.Boolean({ description: "With background: record Git trees around a verification command; omit for ordinary jobs" })),
+				background: Type.Optional(Type.Boolean({ description: "Return at once; a message reports the end and wakes you" })),
 			}),
-			async execute(id, { background, wake, record_workspace, ...params }, signal, onUpdate, ctx) {
-				if (!background) {
-					if (record_workspace) throw new Error("Recording workspace observations requires background: true");
-					return bash.execute(id, params, signal, onUpdate, ctx);
-				}
+			async execute(id, { background, ...params }, signal, onUpdate, ctx) {
+				if (!background) return bash.execute(id, params, signal, onUpdate, ctx);
 				signal?.throwIfAborted();
 				const session = ctx.sessionManager.getSessionId();
 				const leaf = ctx.sessionManager.getLeafId?.() ?? null;
@@ -163,12 +144,12 @@ export function jobs(
 						session,
 						shell: getShellConfig(shellPath).shell,
 						...(timeout ? { timeout_secs: Math.ceil(timeout) } : {}),
-						...(record_workspace ? { record_workspace: true } : {}),
+						// What a test's result is worth depends on the files it saw. Where that look was slow, the command does not wait for another.
+						record_workspace: tree !== undefined,
 					});
 					own.set(id, run.id);
-					started(run, wake ?? false, tree, leaf);
-					const then = wake ? "you go on then" : "only a failure starts a new turn";
-					text = `Started in the background: ${run.id}. Do not poll; its end arrives as a message (${then}).`;
+					started(run, tree, leaf);
+					text = `Started in the background: ${run.id}. Do not poll; its end arrives as a message and you go on then.`;
 					return { exitCode: 0 };
 				};
 				await createBashToolDefinition(ctx.cwd, { ...options, operations: { exec } }).execute(id, params, signal, undefined, ctx);
