@@ -1799,12 +1799,28 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	const calls = r.calls().length;
 	const busy = await start("FAKE=gate again", "codex");
 	await until("it works", () => r.calls().length > calls);
+	// The core can send the reset notice before the start reply. Hold only the reply,
+	// not the real progress notification or the worker that resumes after the reset.
+	const call = Core.prototype.call;
+	const delayed = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] !== "agent.run") return call.apply(this, args);
+		const options = this["options"];
+		const notice = mock.method(options, "onNotice");
+		try {
+			const reply = await call.apply(this, args) as Methods["agent.run"][1];
+			await until("the reset notice", () => notice.mock.calls.some(({ arguments: [event] }) =>
+				event.method === "agent.progress" && event.params.id === reply.run.id && !!event.params.resume_at));
+			return reply;
+		} finally {
+			notice.mock.restore();
+		}
+	});
 	const later = r.tool("oms_agents", { action: "ask", task: "and then?", id: busy });
 	const reset = Math.round(Date.now() / 1000) + 7;
 	const limits = { rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: reset }, credits: { hasCredits: false } } };
 	writeFileSync(join(r.home, "codex.limits"), JSON.stringify({ id: 3, result: limits }));
 	writeFileSync(join(r.home, "open"), "");
-	const got = body(await later);
+	const got = body(await later.finally(() => delayed.mock.restore()));
 	assert.match(got, new RegExp(`^r\\w+ waits for its plan to reset at ${clock(reset)}; its result will arrive as a message\\.`));
 	await until("its result after the reset", () => r.messages.some((m) => /and then\?/.test(JSON.stringify(m.message.details))));
 });

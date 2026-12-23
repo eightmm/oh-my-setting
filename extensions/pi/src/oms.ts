@@ -139,6 +139,8 @@ export default function oms(pi: ExtensionAPI): void {
 	const missed = kept?.missed ?? [];
 	/** The latest ended runs: a quick one can end before its start is handled. */
 	const ended = new Map<string, Run>();
+	// A queued run can park before its start reply, without ever starting a provider.
+	const earlyReset = new Map<string, Required<Pick<Run, "activity" | "resume_at" | "status" | "seq">>>();
 	/** The calls that wait now, for each run whose end the core was asked for. Several can wait for one run, and leave apart. */
 	const waiters = new Map<string, Set<Waiter>>();
 	let context: ExtensionContext | undefined;
@@ -283,6 +285,11 @@ export default function oms(pi: ExtensionAPI): void {
 			const { id, activity, status, seq, resume_at = null } = notice.params;
 			const run = live.get(id);
 			if (run) Object.assign(run, { activity, resume_at }, status && { status }, seq && { seq });
+			else if (resume_at && status && seq !== undefined && !ended.has(id)) {
+				earlyReset.set(id, { activity, resume_at, status, seq });
+				const oldest = earlyReset.keys().next().value;
+				if (earlyReset.size > 64 && oldest) earlyReset.delete(oldest);
+			} else earlyReset.delete(id);
 			for (const waiter of waiters.get(id) ?? []) waiter.heard(format.clean(activity), resume_at);
 			// The hub has its own clock while something runs.
 			if (hud.shown) hud.paint();
@@ -291,6 +298,7 @@ export default function oms(pi: ExtensionAPI): void {
 		}
 		if (notice.method === "agent.group_finished") return gone(notice.params);
 		const { run } = notice.params;
+		earlyReset.delete(run.id);
 		if (isLive(run)) live.set(run.id, run);
 		else {
 			live.delete(run.id);
@@ -343,7 +351,13 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** The first notice of a run can be late, or far off while it waits for a slot. */
 	function track(run: Run): void {
-		if (!live.has(run.id) && !ended.has(run.id)) live.set(run.id, run);
+		if (live.has(run.id) || ended.has(run.id)) return;
+		const reset = earlyReset.get(run.id);
+		if (reset) {
+			if (reset.seq >= (run.seq ?? 0)) Object.assign(run, reset);
+			earlyReset.delete(run.id);
+		}
+		live.set(run.id, run);
 	}
 
 	/** Keep one non-cancellable wait RPC per run. A shared Promise.race would retain a reaction for every aborted join until the run ends. */
@@ -531,6 +545,7 @@ export default function oms(pi: ExtensionAPI): void {
 			deliver({ ...run, status: "interrupted", error, finished_at: Date.now() / 1000 });
 		}
 		live.clear();
+		earlyReset.clear();
 		refresh();
 	}
 
@@ -649,6 +664,8 @@ export default function oms(pi: ExtensionAPI): void {
 				reject,
 			};
 			const calls = waitingFor(run.id).add(waiter);
+			const reset = live.get(run.id)?.resume_at;
+			if (reset && !signal?.aborted) resolve(reset);
 			try {
 				const done = await promise;
 				if (!done) return reply(`Stopped waiting for ${run.id} without cancelling it: an earlier call started it, and its result arrives as that call said.`, live.get(run.id) ?? run);
