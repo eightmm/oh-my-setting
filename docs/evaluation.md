@@ -898,6 +898,50 @@ Deferring `oms_agents` reduced the first-request median to 644 but raised total
 input for a scripted worker call from 5,308 to 9,052 tokens and added a request.
 It was not adopted. These template counts are not live inference measurements.
 
+## Lists, background commands and smaller code (2026-12-23)
+
+Compared with `e08667784` on one Linux computer. No commercial model was called.
+
+**What long sessions carry.** In 27 recorded Pi sessions with 24,395 model calls, the
+file lists that Pi appends to a compaction summary were 10.9% of all input tokens by the
+Qwen4 tokenizer. Compacting private copies of three of them with the real Pi and a
+scripted model gave these lists, sent with each later request:
+
+| Session | Compactions before | Paths before | List tokens before | after |
+| --- | ---: | ---: | ---: | ---: |
+| Longest of this project | 62 | 2,063 | 60,555 | 2,137 |
+| Another project | 31 | 1,281 | 19,146 | 1,817 |
+| A third | 13 | 626 | 5,893 | 1,186 |
+
+Most of these tokens are cache reads, so the share of cost or allowance is smaller and
+unknown. Whether a model misses an older path was not measured; it can still search.
+
+**First request.** OMS's own part went from 1,108 to 1,030 tokens (three runs each, control
+range one token), as `bash` lost `wake` and `record_workspace` and `oms_agents` lost
+`check_workspace`. In the same sessions 2,442 of 2,443 background commands had asked to be
+woken, so that is now what happens, and all are recorded.
+
+**Tool use.** `tests/eval.ts` with the local Qwen4, 3 runs of 7 scenarios each: the right
+tool in 21 of 21 runs against 17 of 21 before, no wrong action in either, work in the
+background as asked in 6 of 6 against 5 of 6. The runs are too few to claim a gain; the rule
+set beforehand was to be no worse. They ran before the last fixes, which changed no tool text.
+
+**Delivery.** Milliseconds from the end of a background command to the model request that
+has its result, real Pi, scripted model, median of 5:
+
+| Pi is | Before | After |
+| --- | ---: | ---: |
+| idle | 430 | 443 |
+| in a tool call that ends 2 s later | 1,987 | 1,968 |
+| idle, five end together (one message) | 367 | 402 |
+| getting a message of the user at that moment | 433 | 437 |
+
+In the second row 6 to 7 ms pass after the tool call; the rest is that call. Nothing was lost
+or told twice.
+
+**Recording** adds two looks at Git: a background `true` took 54 ms unrecorded and 102 ms
+recorded in this repository, 47 and 144 in a second, 40 and 319 in a third.
+
 ## Not measured
 
 Gemini models (their allowance was spent) and Google AI Ultra in Pi (no login),

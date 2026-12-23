@@ -268,12 +268,14 @@ test("the real Pi projects a compact worker checkpoint without writing it into t
 
 test("in the real Pi a compaction summary names the files used last, not every file of the session", async () => {
 	const r = rig();
-	const many = (name: string) => Array.from({ length: 60 }, (_, i) => `${name}${String(i).padStart(2, "0")}.txt`);
+	// Used from the last name to the first: Pi's lists are sorted by name, which says nothing of their use.
+	const many = (name: string) => Array.from({ length: 60 }, (_, i) => `${name}${String(59 - i).padStart(2, "0")}.txt`);
+	const sorted = (...paths: string[]) => paths.sort();
 	for (const path of many("seen")) writeFileSync(join(r.repo, path), "x");
 	const rounds: [string, object][][] = [
 		[...many("seen").map((path): [string, object] => ["read", { path }]), ...many("made").map((path): [string, object] => ["write", { path, content: "y" }])],
 		// The oldest of each comes back into use, and one long changed is only read.
-		[["read", { path: "seen00.txt" }], ["write", { path: "made00.txt", content: "z" }], ["read", { path: "made59.txt" }], ["read", { path: "a.txt" }]],
+		[["read", { path: "seen59.txt" }], ["write", { path: "made59.txt", content: "z" }], ["read", { path: "made49.txt" }], ["read", { path: "a.txt" }]],
 	];
 	const { requests, close } = await model(r.home, (_turn, request) => (/^(\[\{"type":"text","text":)?"files please"/.test(JSON.stringify(request.messages.at(-1)?.content)) ? rounds.shift() ?? "done" : "done"));
 	writeFileSync(join(r.home, ".pi/agent/settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 64 } }));
@@ -295,8 +297,8 @@ test("in the real Pi a compaction summary names the files used last, not every f
 			const sent = requests.at(-1).messages.map((m: { content: unknown }) => (typeof m.content === "string" ? m.content : (m.content as { text?: string }[] | null)?.map((c) => c.text ?? "").join("") ?? "")).join("\n");
 			lists.push(["read", "modified"].map((kind) => new RegExp(`<${kind}-files>\n([^<]*)\n</${kind}-files>`).exec(sent)?.[1]?.split("\n") ?? []));
 		}
-		assert.deepEqual(lists[0], [many("seen").slice(10), many("made").slice(10)]);
-		assert.deepEqual(lists[1], [["a.txt", "seen00.txt", ...many("seen").slice(12)], ["made00.txt", ...many("made").slice(11)]]);
+		assert.deepEqual(lists[0], [sorted(...many("seen").slice(10)), sorted(...many("made").slice(10))]);
+		assert.deepEqual(lists[1], [sorted("a.txt", "seen59.txt", ...many("seen").slice(12)), sorted("made59.txt", "made49.txt", ...many("made").slice(12))]);
 	} finally {
 		await session.stop();
 		close();

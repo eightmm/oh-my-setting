@@ -503,7 +503,7 @@ Other extensions and `bash`:
 Pi's `bash` and its output stay as they are. A project cannot turn it on again,
 and while the settings cannot be read it is off.
 
-For each such command whose first look at Git took less than 2 s
+For each such command whose first look at the directory took less than 2 s
 the core records best-effort Git tree IDs and omitted-path counts just before
 and after the command, with the commit and whether any tracked file differed from it, using the existing history snapshot rules and disposable
 Git storage. This does not update the repository's index or keep new objects.
@@ -644,7 +644,8 @@ the session drops even a note still being prepared. It is a snapshot, not proof.
 Pi ends each compaction summary with the path of every file the session ever read or
 changed, carries both lists to the next compaction and sends them with every request. In a
 session of 62 compactions they had grown to 2,000 paths, some 60,000 tokens a request.
-Before Pi summarizes, OMS leaves in Pi's own two sets the 50 paths of each used last. No
+Before Pi summarizes, OMS leaves in Pi's own two sets the 50 paths of each used last, by
+the calls of the branch, as Pi sorts the carried lists by name. No
 model is asked, Pi still writes the summary, and the calls stay in the session file.
 
 `about: "context"` splits what Pi sends: Pi's prompt, the project's instructions (`AGENTS.md`

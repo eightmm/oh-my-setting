@@ -274,14 +274,16 @@ const FILES = 50;
 /**
  * Pi ends a compaction summary with every file the session ever read or changed and sends
  * the list with each later request, so in a long session it only grows. Keep the files
- * used last. Pi builds its lists from these sets and carries them to the next compaction;
- * the calls themselves stay in the session file.
+ * used last. Pi builds its lists from these sets and carries them, sorted by name, to the
+ * next compaction; the calls themselves stay in the session file.
  */
-export function recentFiles({ fileOps, messagesToSummarize, turnPrefixMessages }: SessionBeforeCompactEvent["preparation"]): void {
-	const { read, written, edited } = fileOps;
+export function recentFiles({ preparation, branchEntries }: SessionBeforeCompactEvent): void {
+	const { read, written, edited } = preparation.fileOps;
 	const changed = new Set([...edited, ...written]);
-	// A path in use again moves to the end, behind those of earlier compactions.
-	for (const message of [...messagesToSummarize, ...turnPrefixMessages]) {
+	// Only the calls tell which was used last: each moves its path to the end.
+	for (const entry of branchEntries) {
+		if (entry.type !== "message") continue;
+		const { message } = entry;
 		const content = message.role === "assistant" ? message.content : message.role === "toolResult" ? (message.nestedCalls?.calls ?? []) : [];
 		for (const call of content) {
 			const path = "arguments" in call ? call.arguments?.path : undefined;
@@ -305,7 +307,7 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 	};
 	pi.on("session_tree", clear);
 	pi.on("session_shutdown", clear);
-	pi.on("session_before_compact", ({ preparation }) => recentFiles(preparation));
+	pi.on("session_before_compact", recentFiles);
 	// No change on a failed or cancelled compaction.
 	pi.on("session_compact", async (_event, ctx) => {
 		clear();

@@ -129,10 +129,7 @@ export function jobs(
 				// Pi's own tool decides what runs, where and with which environment.
 				const exec: BashOperations["exec"] = async (command, cwd, { env = process.env }) => {
 					// Before it starts, so that what it writes counts too; a slow look is skipped.
-					const tree = await within(
-						HINT,
-						core.call("workspace.changes", { cwd, job: true }).then(({ tree }) => tree ?? undefined, () => undefined),
-					);
+					const look = await within(HINT, core.call("workspace.changes", { cwd, job: true }).catch(() => undefined));
 					signal?.throwIfAborted();
 					if (ctx.sessionManager.getSessionId() !== session) throw new Error("Session changed; no job started.");
 					const { run } = await core.call("job.start", {
@@ -145,10 +142,10 @@ export function jobs(
 						shell: getShellConfig(shellPath).shell,
 						...(timeout ? { timeout_secs: Math.ceil(timeout) } : {}),
 						// What a test's result is worth depends on the files it saw. Where that look was slow, the command does not wait for another.
-						record_workspace: tree !== undefined,
+						record_workspace: look !== undefined,
 					});
 					own.set(id, run.id);
-					started(run, tree, leaf);
+					started(run, look?.tree ?? undefined, leaf);
 					text = `Started in the background: ${run.id}. Do not poll; its end arrives as a message and you go on then.`;
 					return { exitCode: 0 };
 				};
