@@ -299,16 +299,12 @@ export default function oms(pi: ExtensionAPI): void {
 		}
 		if (notice.method === "agent.group_finished") return gone(notice.params);
 		const { run } = notice.params;
-		earlyReset.delete(run.id);
-		if (isLive(run)) live.set(run.id, run);
+		if (isLive(run)) track(run);
 		else {
-			live.delete(run.id);
-			ended.set(run.id, run);
+			rememberEnd(run);
 			// The advisor's reviews are no work the user waits for.
 			const checked = checks.delete(run.id);
 			if (!checked && !away.has(run.id) && owner(run) === context?.sessionManager.getSessionId() && background.get(run.id) !== "advice") notifier.ended(run);
-			const [oldest] = ended.keys();
-			if (ended.size > 50 && oldest) ended.delete(oldest);
 			deliver(run);
 			void hud.limits();
 			hud.touched();
@@ -350,10 +346,28 @@ export default function oms(pi: ExtensionAPI): void {
 		return reply;
 	}
 
-	/** The first notice of a run can be late, or far off while it waits for a slot. */
+	function rememberEnd(run: Run): void {
+		earlyReset.delete(run.id);
+		live.delete(run.id);
+		ended.set(run.id, run);
+		const [oldest] = ended.keys();
+		if (ended.size > 50 && oldest) ended.delete(oldest);
+	}
+
+	/** Start notices and replies race. A terminal snapshot can precede its final journal entry. */
 	function track(run: Run): void {
+		if (ended.has(run.id)) return;
+		if (!isLive(run)) {
+			rememberEnd(run);
+			refresh();
+			return;
+		}
 		const current = live.get(run.id);
-		if (ended.has(run.id) || (current && (current.seq ?? 0) >= (run.seq ?? 0))) return;
+		if (current) {
+			const delta = (run.seq ?? 0) - (current.seq ?? 0);
+			// Parking while already waiting need not advance the journal sequence.
+			if (delta < 0 || (delta === 0 && (current.resume_at || !run.resume_at))) return;
+		}
 		const reset = earlyReset.get(run.id);
 		earlyReset.delete(run.id);
 		if (reset && reset.seq >= (run.seq ?? 0)) Object.assign(run, reset);

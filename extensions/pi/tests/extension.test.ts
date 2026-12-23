@@ -1948,6 +1948,33 @@ run("a newer duplicate reply clears a reset, and abort wins over a reset in flig
 	}
 });
 
+run("a late start cannot clear a parked snapshot and an equal-sequence end beats it", async (r) => {
+	const ask = { action: "ask", task: "FAKE=gate", provider: "codex" };
+	await r.tool("oms_agents", { ...ask, background: true });
+	await until("the gated worker", () => r.calls().length === 1);
+	const call = Core.prototype.call;
+	let joins = 0;
+	const core = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.wait") throw new Error("a stale start cleared the reset");
+		const result = await call.apply(this, args);
+		if (args[0] !== "agent.run") return result;
+		const { run, duplicate } = result as Methods["agent.run"][1];
+		assert.ok(duplicate);
+		if (++joins === 1) Object.assign(run, { seq: 1000, status: "waiting", resume_at: 4102444800 });
+		else if (joins === 2) this["options"].onNotice({ method: "agent.started", params: { run } });
+		else Object.assign(run, { seq: 1000, status: "cancelled", resume_at: null });
+		return result;
+	});
+	try {
+		assert.match(body(await r.tool("oms_agents", ask)), /waits for its plan/);
+		assert.match(body(await r.tool("oms_agents", ask)), /waits for its plan/);
+		assert.equal((await r.tool("oms_agents", ask)).details.state, "cancelled");
+	} finally {
+		core.mock.restore();
+		writeFileSync(join(r.home, "open"), "");
+	}
+});
+
 run("a duplicate can first reveal a reset, but its late reply cannot revive an ended run", async (r) => {
 	const ask = { action: "ask", task: "FAKE=gate", provider: "codex" };
 	const call = Core.prototype.call;
