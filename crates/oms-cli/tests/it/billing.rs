@@ -1447,7 +1447,7 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     assert_eq!(populate(8, "ask", "succeeded", now, false), "codex");
     assert_eq!(populate(8, "ask", "succeeded", now, true), "claude");
     assert!(plan()[0]["reasons"].to_string().contains("8/8"));
-    // Without requirements, crossing a soft vendor preference stays advisory.
+    // Without requirements, history does not cross a soft vendor preference.
     let preview = rig
         .serve()
         .call(
@@ -1456,12 +1456,6 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
         )
         .unwrap();
     assert_eq!(preview["choices"][0]["provider"], "codex", "{preview}");
-    assert!(
-        preview["candidates"][0]["reasons"]
-            .to_string()
-            .contains("acceptance shadow only: claude"),
-        "{preview}"
-    );
     let named = rig.json(&["run", "--dry-run", "--provider", "codex", "compare"]);
     assert_eq!(named["choices"][0]["provider"], "codex");
     assert!(rig.model_calls().is_empty());

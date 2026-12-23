@@ -478,12 +478,7 @@ model on your computers may take the run. `oms run
 without asking a model; the Hub's report shows them for a run. Small tasks need
 no worker at all; the tool text tells the main model so.
 
-A dry run can also show an **acceptance shadow**. It compares the existing
-adoption bands across soft preferences, only when every compared choice has at
-least eight judgments or adoptions for this action and mode in 28 days. The
-first actual choice and its fallback order do not change. A named provider
-gets no competing recommendation. The shadow is not a prediction of what an
-untried alternative would have achieved. For local models, both the tie-break
+For local models, both the tie-break
 and the cost preview use only evidence from the same observed configuration.
 If rechecking a queued route reveals a policy refusal or a change of account,
 billing or endpoint, OMS stops rather than trying another login.

@@ -1178,12 +1178,15 @@ fn run_line(r: &RunRecord) -> String {
         Action::Job => {
             let command = r.name.as_ref().unwrap_or(&r.task);
             let line = command.lines().next().unwrap_or("");
-            (Some(narrow::cut_middle(line, 60)), Some(String::new()))
+            (
+                Some(scrub::middle(line, 60).into_owned()),
+                Some(String::new()),
+            )
         }
         Action::Remote => {
             let line = r.task.lines().next().unwrap_or("");
             let machine = r.remote.as_ref().map(|w| w.machine.clone());
-            (machine, Some(narrow::cut_middle(line, 60)))
+            (machine, Some(scrub::middle(line, 60).into_owned()))
         }
         _ => (r.provider.clone(), r.model.clone()),
     };
@@ -1238,7 +1241,7 @@ fn fitted(r: &RunRecord, width: Option<usize>) -> String {
         r.id,
         status.as_str().unwrap_or("?"),
         narrow::age(until - r.started_at.unwrap_or(r.created_at)),
-        narrow::cut_middle(&what, 60),
+        scrub::middle(&what, 60),
         said.map(|s| format!(" · {s}")).unwrap_or_default()
     );
     narrow::cut(&scrub::visible(&line, false), width)

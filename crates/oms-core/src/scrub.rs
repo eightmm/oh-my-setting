@@ -152,6 +152,16 @@ pub fn head(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
+/// Cuts the middle out, for a command: its first words are often the same set-up, and
+/// its last ones tell it from others.
+pub fn middle(text: &str, max: usize) -> Cow<'_, str> {
+    if text.len() <= max {
+        return text.into();
+    }
+    let half = max.saturating_sub('…'.len_utf8()) / 2;
+    format!("{}…{}", head(text, half), tail(text, half)).into()
+}
+
 pub fn tail(text: &str, max: usize) -> &str {
     if text.len() <= max {
         return text;
@@ -244,6 +254,9 @@ mod tests {
     #[test]
     fn cuts_never_split_a_character() {
         assert_eq!(head("가나다", 4), "가");
+        assert_eq!(middle("cd x; make test", 11), "cd x…test");
+        assert_eq!(middle("가나다라마", 11), "가…마");
+        assert_eq!(middle("short", 5), "short");
         assert_eq!(tail("가나다", 4), "다");
     }
 }
