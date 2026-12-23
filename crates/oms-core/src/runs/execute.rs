@@ -255,7 +255,10 @@ impl Manager {
         // Worker-written code runs only inside the OMS sandbox, in the copy.
         let verify = match (&call.req.verify, &checkout) {
             (Some(command), Some(copy)) if outcome.is_ok() => {
-                match self.boundary(&copy.path, &copy.cwd, command).await {
+                match self
+                    .boundary(&copy.path, &copy.cwd, copy.repo.as_deref(), command)
+                    .await
+                {
                     Ok(spec) => Some((spec, stop)),
                     Err(why) => {
                         run.route.push(format!("verify did not run: {why}"));

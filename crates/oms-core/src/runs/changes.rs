@@ -6,7 +6,7 @@ use crate::process::{End, Spec};
 use crate::types::{Action, Failure, FailureKind, Result, RunRecord, Verified};
 use crate::workspace::Checkout;
 use crate::{history, process, scrub, workspace};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 use tokio::sync::watch;
@@ -130,11 +130,13 @@ impl Manager {
     }
 
     /// A command run in the OMS sandbox for `copy`, starting in `cwd`: no network, an
-    /// empty home, only the copy writable. Why not, where the sandbox cannot be made.
+    /// empty home, only the copy writable. A path in `repo`, the repository `copy` is of,
+    /// means the copy. Why not, where the sandbox cannot be made.
     pub async fn boundary(
         &self,
         copy: &Path,
         cwd: &Path,
+        repo: Option<&Path>,
         command: &str,
     ) -> std::result::Result<Spec, String> {
         let home = crate::sandbox::home();
@@ -148,7 +150,10 @@ impl Manager {
         let program = std::path::PathBuf::from(args.remove(0));
         let at = cwd.display().to_string();
         let run = r#"cd "$1" || exit 1; eval "$2""#;
-        args.extend(["/bin/sh", "-c", run, "sh", &at, command].map(String::from));
+        let here = repo.map(|repo| in_copy(command, repo, copy, &readable));
+        let here = here.as_deref().unwrap_or(command);
+        // Last what was asked, for the record.
+        args.extend(["/bin/sh", "-c", run, "sh", &at, here, command].map(String::from));
         Ok(Spec {
             program,
             args: args.into_iter().map(std::ffi::OsString::from).collect(),
@@ -335,6 +340,29 @@ impl Manager {
     }
 }
 
+/// `command` with each path in `repo` changed to the one in `copy`, unless `readable`
+/// shows that place itself.
+fn in_copy(command: &str, repo: &Path, copy: &Path, readable: &[PathBuf]) -> String {
+    let (from, to) = (repo.display().to_string(), copy.display().to_string());
+    let shown = readable.iter().filter(|r| r.starts_with(repo));
+    let shown: Vec<_> = shown.map(|r| r.display().to_string()).collect();
+    let (mut out, mut rest) = (String::new(), command);
+    while let Some(at) = rest.find(&from) {
+        let (before, path) = rest.split_at(at);
+        let after = &path[from.len()..];
+        // `/work/app-data` and `/old/work/app` are other places than `/work/app`.
+        let part = |c: char| c.is_alphanumeric() || "-_.".contains(c);
+        let inner = before.ends_with(|c| part(c) || "/~}".contains(c));
+        let other = after.starts_with(part)
+            || inner && !before.ends_with("://")
+            || shown.iter().any(|s| path.starts_with(s));
+        out += before;
+        out += if other { &from } else { &to };
+        rest = after;
+    }
+    out + rest
+}
+
 /// Runs the `verify` command of a write run in the OMS sandbox. What it prints
 /// comes from code the worker wrote, so only its redacted end is kept.
 pub(super) async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verified {
@@ -374,5 +402,35 @@ pub(super) async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verifie
         passed: exit_code == Some(0),
         exit_code,
         tail: scrub::tail(out.trim_end(), TAIL).into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_means_the_copy_by_the_path_of_the_repository() {
+        let readable = ["/usr", "/w/app/.venv"].map(PathBuf::from);
+        let is = |command: &str, expected: &str| {
+            let got = in_copy(command, Path::new("/w/app"), Path::new("/c"), &readable);
+            assert_eq!(got, expected);
+        };
+        is("cd /w/app && make", "cd /c && make");
+        is(
+            "node -e \"import('file:///w/app/a.mjs')\"",
+            "node -e \"import('file:///c/a.mjs')\"",
+        );
+        is(
+            "/w/app/.venv/bin/python /w/app/t.py",
+            "/w/app/.venv/bin/python /c/t.py",
+        );
+        for other in [
+            "ls /w/app-data /w/app.old",
+            "ls $X/w/app /old/w/app",
+            "make test",
+        ] {
+            is(other, other);
+        }
     }
 }

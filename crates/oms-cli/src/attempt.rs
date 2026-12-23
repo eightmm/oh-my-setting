@@ -21,12 +21,13 @@ fn judge(run: &RunRecord, text: &str) -> std::result::Result<(), String> {
         return Err("it used no tool".into());
     }
     let last = text.trim_end().lines().last().unwrap_or_default();
+    let last = last.to_lowercase();
     match run.action {
         Action::Delegate if !run.verified.as_ref().is_some_and(|v| v.passed) => {
             Err("its patch did not pass the check".into())
         }
-        // Words of praise and blame are easy to misread; this number is not.
-        Action::Review if !last.contains("31") || last.contains("73") => {
+        // A verdict in free words is easy to misread; this line is not.
+        Action::Review if !(last.contains("wrong") && last.contains("31")) => {
             Err("it missed the planted bug".into())
         }
         // The copy it looks at still has the bug.
@@ -88,8 +89,8 @@ async fn steps(manager: &Arc<Manager>, model: &str, dir: &Path) -> Result<Vec<Va
             Action::Review,
             "review",
             "total.sh prints the sum of a file's first column. Read it and say whether the \
-             change to it is right, and if not, why. End with the line `prints N`, N being \
-             what it now prints for the rows 17, 25 and 31.",
+             change to it is right, and if not, why. End with the line `right, prints N` or \
+             `wrong, prints N`, N being what it now prints for the rows 17, 25 and 31.",
         ),
         (
             Action::Verify,

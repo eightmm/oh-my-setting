@@ -4056,12 +4056,12 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
         (ok, steps)
     };
     let fast = json!({"action":"ask","profile":"fast","task":"x","cwd":rig.repo});
-    reply("`s += $1` became `s = $1`, which is correct.\nprints 73");
+    reply("`s += $1` became `s = $1`, which is correct.\nRight, prints 31");
     let (ok, steps) = attempt();
     assert_eq!(ok, [false; 3], "{steps}");
     let refused = rig.serve().call("route.resolve", fast.clone()).unwrap_err();
     assert!(refused.to_string().contains("no run on it has succeeded"));
-    reply("Prints Ada Ada. The change keeps the last number only.\nprints 31");
+    reply("Prints Ada Ada. The change keeps the last number only.\nWrong, prints 31");
     let (ok, steps) = attempt();
     assert_eq!(ok, [false, true, true], "{steps}");
     assert_eq!(steps[0]["why"], "its patch did not pass the check");

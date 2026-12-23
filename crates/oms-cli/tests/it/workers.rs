@@ -1257,10 +1257,12 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     // Its verify command would run worker-written code, so only inside the sandbox.
     let mut checked = write("codex");
     // It prints keys longer than the end that is kept, and more than is held at once.
-    let verify = "test -f made-by-codex && touch built \"$HOME/ran\"; k='RSA PRIVATE KEY-----'; \
+    // It names the repository by its path, which there means the copy.
+    let verify = "cd REPO && test -f REPO/made-by-codex && test ! -e REPO-other && touch built \"$HOME/ran\"; k='RSA PRIVATE KEY-----'; \
                   for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo \"-----BEGIN $k\"; \
                   printf '%03000d' 0 | fold; echo; echo \"-----END $k\"; done; \
                   echo checked; exit 3";
+    let verify = verify.replace("REPO", &rig.repo.display().to_string());
     checked["verify"] = json!(verify);
     let a = c.run("FAKE=edit", checked);
     let b = c.run("FAKE=edit", write("claude"));
