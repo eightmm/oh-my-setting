@@ -1948,6 +1948,16 @@ run("a newer duplicate reply clears a reset, and abort wins over a reset in flig
 	}
 });
 
+run("the footer follows a fallback even if both attempts start at the same sequence", async (r) => {
+	try {
+		await r.tool("oms_agents", { action: "delegate", write: true, task: "FAKE=auth@codex FAKE=gate@claude", background: true });
+		await until("the replacement is working", () => r.calls().length === 2 && !!r.status.at(-1)?.includes("working"));
+		assert.match(r.status.at(-1) ?? "", /^oms claude:/);
+	} finally {
+		writeFileSync(join(r.home, "open"), "");
+	}
+});
+
 run("a late start cannot clear a parked snapshot and an equal-sequence end beats it", async (r) => {
 	const ask = { action: "ask", task: "FAKE=gate", provider: "codex" };
 	await r.tool("oms_agents", { ...ask, background: true });

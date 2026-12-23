@@ -299,7 +299,7 @@ export default function oms(pi: ExtensionAPI): void {
 		}
 		if (notice.method === "agent.group_finished") return gone(notice.params);
 		const { run } = notice.params;
-		if (isLive(run)) track(run);
+		if (isLive(run)) track(run, true);
 		else {
 			rememberEnd(run);
 			// The advisor's reviews are no work the user waits for.
@@ -355,7 +355,7 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	/** Start notices and replies race. A terminal snapshot can precede its final journal entry. */
-	function track(run: Run): void {
+	function track(run: Run, started = false): void {
 		if (ended.has(run.id)) return;
 		if (!isLive(run)) {
 			rememberEnd(run);
@@ -365,8 +365,9 @@ export default function oms(pi: ExtensionAPI): void {
 		const current = live.get(run.id);
 		if (current) {
 			const delta = (run.seq ?? 0) - (current.seq ?? 0);
-			// Parking while already waiting need not advance the journal sequence.
-			if (delta < 0 || (delta === 0 && (current.resume_at || !run.resume_at))) return;
+			// Parking while waiting and starting another attempt can both reuse a sequence.
+			// At a tie keep a reset; otherwise accept a new start but not a late reply.
+			if (delta < 0 || (delta === 0 && (current.resume_at || (!started && !run.resume_at)))) return;
 		}
 		const reset = earlyReset.get(run.id);
 		earlyReset.delete(run.id);
