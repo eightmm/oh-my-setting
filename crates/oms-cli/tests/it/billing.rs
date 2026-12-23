@@ -158,6 +158,24 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
         ["unsupported_model", denied, denied, denied],
         "{done}"
     );
+    // The refusal of a write says why, and offers no model whose server is down.
+    let write = json!({"action":"delegate","mode":"write","task":"private","cwd":rig.repo,"requirements":{"preference":"local-only"}});
+    let refused = c.call("agent.run", write.clone()).unwrap_err().to_string();
+    assert!(
+        refused.contains("loop/m: no run on it has succeeded yet"),
+        "{refused}"
+    );
+    assert!(!refused.contains("It can go to"), "{refused}");
+    let mut half = write.clone();
+    half["model"] = json!("loop/m");
+    let refused = c.call("agent.run", half.clone()).unwrap_err().to_string();
+    assert!(refused.contains("`pi` for one of Pi's"), "{refused}");
+    half["provider"] = json!("loop");
+    let refused = c.call("agent.run", half).unwrap_err().to_string();
+    assert!(
+        refused.contains("is provider `pi` with a model like `loop/MODEL`"),
+        "{refused}"
+    );
     let child = json!({"action":"ask","task":"private","cwd":rig.repo,"provider":"pi","model":"loop/m",
         "requirements":{"backend":"pi-subagents","preference":"local-only"}});
     for change in [
@@ -232,6 +250,19 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     // Any other named route goes ahead on the caller's word.
     let plain = c.finish("private", named(json!({})));
     assert_eq!(plain["status"], "succeeded", "{plain}");
+    // By default too, a refusal with no plan left speaks of it, known to be down by now.
+    rig.config(&config);
+    for plan in ["codex", "claude", "agy"] {
+        rig.uninstall(plan);
+    }
+    let mut plain = write;
+    plain.as_object_mut().unwrap().remove("requirements");
+    let refused = rig
+        .serve()
+        .call("agent.run", plain)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("loop/m: down ("), "{refused}");
 }
 
 #[test]
@@ -1956,6 +1987,12 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     assert_eq!(panel[4]["health"]["up"], true, "{panel}");
     assert!(panel[4]["last_verified_at"].is_null());
     assert!(panel[5]["health"].is_null());
+    // A write goes to no model unasked before one has shown it can. The refusal names
+    // the one that would take it.
+    let write = json!({"action":"delegate","mode":"write","task":"x","cwd":rig.repo,"requirements":{"preference":"local-only"}});
+    let refused = c.call("agent.run", write).unwrap_err().to_string();
+    let offer = "It can go to provider `pi` with model `ollama/qwen-9-coder` if both are named";
+    assert!(refused.contains(offer), "{refused}");
     let trial = json!({"action":"ask","task":"summarize","cwd":rig.repo,"profile":"fast","requirements":{"preference":"local-only"}});
     let mut details = trial.clone();
     details["details"] = json!(true);
@@ -3952,4 +3989,124 @@ fn softer_quota_headroom_breaks_an_equal_unnamed_delegate_tie() {
     assert_eq!(plan["choices"][1]["provider"], "agy", "{plan}");
     let run = c.finish("x", json!({"action": "delegate"}));
     assert_eq!(run["provider"], "codex", "{run}");
+}
+
+#[test]
+fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
+    let rig = Rig::new();
+    let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in server.incoming().flatten() {
+            use std::io::{Read, Write};
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = write!(
+                stream,
+                "HTTP/1.0 200 OK\r\n\r\n{{\"data\":[{{\"id\":\"m\"}}]}}"
+            );
+        }
+    });
+    rig.config("[routing]\npreference = \"local-only\"\n");
+    rig.put(
+        "pi.models",
+        &json!({"id":"1","data":{"models":[
+            {"provider":"loop","id":"m","baseUrl":format!("http://127.0.0.1:{port}/v1"),"contextWindow":32768},
+            {"provider":"openai-codex","id":"gpt-9","baseUrl":"https://chatgpt.com/backend-api","contextWindow":32768}
+        ]}})
+        .to_string(),
+    );
+    // A plan takes an ask without a look at Pi, whose model never ran.
+    rig.config("");
+    rig.json(&["status"]);
+    rig.age("pi", 3_600);
+    let calls = |rig: &Rig| rig.read("calls").matches("pi --mode rpc").count();
+    let before = calls(&rig);
+    assert!(rig.cli(&["run", "x"]).status.success());
+    assert_eq!(calls(&rig), before);
+    rig.config("[routing]\npreference = \"local-only\"\n");
+    // It uses a tool and answers `text`, but changes no file.
+    let reply = |text: &str| {
+        rig.put("pi.reply", &format!(
+            "{}\n{}\n",
+            json!({"type":"tool_execution_start","toolCallId":"1","toolName":"read","args":{"path":"total.sh"}}),
+            json!({"type":"message_end","message":{"role":"assistant","model":"loop/m","content":[{"type":"text","text":text}],"stopReason":"stop"}})
+        ));
+    };
+    let asked = rig.model_calls().len();
+    let plan = rig.cli(&["models", "--try", "openai-codex/gpt-9"]);
+    assert!(!plan.status.success() && rig.model_calls().len() == asked);
+    // Started from a Git hook of someone who signs commits.
+    rig.put(
+        ".gitconfig",
+        "[commit]\ngpgsign = true\n[gpg]\nprogram = false\n",
+    );
+    rig.put("tmp/.keep", "");
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let attempt = || {
+        let mut c = rig.command();
+        c.env("GIT_DIR", rig.repo.join(".git"))
+            .env("TMPDIR", rig.home.join("tmp"));
+        let out = c
+            .args(["--json", "models", "--try", "loop/m"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        let steps: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let ok: Vec<_> = (0..3).map(|i| steps[i]["ok"] == true).collect();
+        (ok, steps)
+    };
+    let fast = json!({"action":"ask","profile":"fast","task":"x","cwd":rig.repo});
+    reply("`s += $1` became `s = $1`, which is correct.\nRight, prints 31");
+    let (ok, steps) = attempt();
+    assert_eq!(ok, [false; 3], "{steps}");
+    let refused = rig.serve().call("route.resolve", fast.clone()).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .contains("every result of it was rejected")
+    );
+    reply("Prints Ada Ada. The change keeps the last number only.\nWrong, prints 31");
+    let (ok, steps) = attempt();
+    assert_eq!(ok, [false, true, true], "{steps}");
+    assert_eq!(steps[0]["why"], "its patch did not pass the check");
+    assert_eq!(rig.git(&["rev-parse", "HEAD"]), head);
+    assert_eq!(rig.git(&["status", "--porcelain"]), "");
+    assert_eq!(
+        std::fs::read_dir(rig.home.join("tmp")).unwrap().count(),
+        1,
+        "the repository is gone"
+    );
+    let mut projects = rig.command();
+    projects
+        .env("TMPDIR", rig.home.join("tmp"))
+        .args(["--json", "projects"]);
+    let projects = String::from_utf8(projects.output().unwrap().stdout).unwrap();
+    assert!(
+        projects.contains("repo") && !projects.contains("oms-try"),
+        "{projects}"
+    );
+    // Only what it managed goes to it unnamed.
+    let mut c = rig.serve();
+    assert!(c.call("route.resolve", fast).is_ok());
+    let route = |c: &mut crate::rig::Client, action: &str, mode: Option<&str>| {
+        let ask = json!({"action":action,"mode":mode,"profile":"deep","task":"x","cwd":rig.repo});
+        c.call("route.resolve", ask)
+            .map(|plan| plan["choices"][0]["model"]["id"].clone())
+    };
+    assert_eq!(route(&mut c, "review", None).unwrap(), "loop/m");
+    let refused = route(&mut c, "delegate", Some("write"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        refused.contains("no recent patch with a passing check"),
+        "{refused}"
+    );
+    // Nor what was turned down since.
+    c.call(
+        "agent.verdict",
+        json!({"id": steps[1]["run"], "verdict": "rejected"}),
+    )
+    .unwrap();
+    let refused = route(&mut c, "review", None).unwrap_err().to_string();
+    assert!(refused.contains("no recent review with tools"), "{refused}");
 }

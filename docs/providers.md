@@ -706,12 +706,23 @@ local window is budgeted for a named request too; this estimate cannot count
 all tokens a worker will read later. A queued Pi run must recheck a refreshed
 model's billing and local configuration before dispatch.
 
+`oms models --try MODEL` lets a new local model earn that without your files: a small
+write with a check, a review of a planted bug and a verification, each run by name in a
+temporary repository that is removed afterwards. It prints what the model managed and
+exits 1 if anything failed. That counts as experience like any other run: a passed write,
+review or verification opens that kind of work, and any one of them opens `fast` work and
+small reviews. A wrong answer is recorded as rejected, which opens nothing; the same
+holds for any result you reject. It takes models at your own servers in Pi's own login,
+the only one that unnamed local work uses, and counts for that model at that address.
+
 By default it ranks first for `fast` work and is otherwise the fallback after the
 plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands
 the run to it instead of a wait for a reset. A recent failure moves it last like any other, and
 `on_quota_exhausted = "stop"` still stops. The route says why, as `local: up,
 verified 2h ago, a read-only question`, or why not, as `local models:
-vllm/qwen4: down (connection refused)`. Before the run starts on it, OMS asks the
+vllm/qwen4: down (connection refused)`. When nothing else can take the request, the
+refusal gives that reason too, and the account and model to name if one on this computer
+would take it then. Before the run starts on it, OMS asks the
 server again, and one that is down by then is passed over with `transport_error`. A failed run falls back as usual and is
 recorded. Its server takes `[local] workers` runs at once (4 unless set), named or
 not, since it is usually one GPU; `localhost`, `127.0.0.1` and `[::1]` on one port

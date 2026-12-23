@@ -681,7 +681,7 @@ impl Config {
                 let known: Vec<_> = all.iter().map(|l| l.id.as_str()).collect();
                 Err(Failure::invalid(format!(
                     "unknown provider `{id}`; use one of {}. A login inside Pi is provider `pi` \
-                     with a model like `openai-codex/gpt-6-sol`",
+                     with a model like `{id}/MODEL`",
                     known.join(", ")
                 )))
             }

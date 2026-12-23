@@ -1344,7 +1344,7 @@ impl Manager {
         let checked = async {
             let copy = workspace::Checkout::create(cwd, &at, Some(base)).await?;
             let spec = self
-                .boundary(&copy.path, &copy.cwd, command)
+                .boundary(&copy.path, &copy.cwd, copy.repo.as_deref(), command)
                 .await
                 .map_err(Failure::invalid)?;
             let watch_cancel = async {

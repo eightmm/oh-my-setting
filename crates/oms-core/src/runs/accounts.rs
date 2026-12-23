@@ -482,7 +482,7 @@ impl Manager {
         use serde_json::json;
         let (req, size) = self.preview(req).await?;
         let (ids, wanted) = self.wanted(&req)?;
-        let local = self.local(&req, |id| self.kept_status(id));
+        let local = self.local(&req, |id| self.kept_status(id), true);
         let only = self.local_only(&req);
         let names = if req.provider.is_some() {
             wanted.clone()
@@ -491,7 +491,7 @@ impl Manager {
         } else {
             self.ids()
         };
-        let mut statuses = self.routing_statuses(&names, local, &req).await?;
+        let mut statuses = self.routing_statuses(&names, local, &req, true).await?;
         // Discovery without an automatic local lane may still show the
         // loopback catalog. Do not overwrite the planner's health readings.
         if local.is_none() && req.requirements.preferred(&self.cfg) != Preference::SubscriptionOnly
@@ -686,15 +686,21 @@ impl Manager {
         load: bool,
     ) -> Result<(Plan, Vec<Status>, Recent)> {
         let (ids, wanted) = self.wanted(req)?;
-        let local = self.local(req, |id| self.kept_status(id));
-        let asked: Vec<&str> = wanted.iter().copied().chain(local).collect();
-        let statuses = self.routing_statuses(&asked, local, req).await?;
         let mut recent = Recent::new(&self.store, req.action, req.mode());
         if load {
             recent = recent.load().await?;
         }
-        let plan = self.plan(req, ids, &wanted, &statuses, local, diff, &recent)?;
-        Ok((plan, statuses, recent))
+        // A model that never ran can only be named by a refusal, so it is asked about then.
+        for unused in [false, true] {
+            let local = self.local(req, |id| self.kept_status(id), unused);
+            let asked: Vec<&str> = wanted.iter().copied().chain(local).collect();
+            let statuses = self.routing_statuses(&asked, local, req, unused).await?;
+            match self.plan(req, ids, &wanted, &statuses, local, diff, &recent) {
+                Err(_) if !unused && req.provider.is_none() => {}
+                plan => return Ok((plan?, statuses, recent)),
+            }
+        }
+        unreachable!("the second look returns")
     }
 
     async fn routing_statuses(
@@ -702,14 +708,15 @@ impl Manager {
         names: &[&str],
         local: Option<&str>,
         req: &RunRequest,
+        unused: bool,
     ) -> Result<Vec<Status>> {
         let mut statuses = self.statuses(names, false).await;
         if self.local_only(req) {
             restrict_to_host(&mut statuses)?;
         }
         for status in statuses.iter_mut().filter(|s| Some(s.id.as_str()) == local) {
-            let trial = Self::want(req, None, None, local, None).trial();
-            crate::provider::pi::route_health(&self.store, &mut status.models, trial).await;
+            let unused = unused || Self::want(req, None, None, local, None).trial();
+            crate::provider::pi::route_health(&self.store, &mut status.models, unused).await;
         }
         Ok(statuses)
     }
@@ -718,7 +725,7 @@ impl Manager {
     pub fn route_on(&self, req: &RunRequest, statuses: &[Status]) -> Result<Plan> {
         let (ids, wanted) = self.wanted(req)?;
         let found = |id: &str| statuses.iter().find(|s| s.id == id).cloned();
-        let local = self.local(req, found);
+        let local = self.local(req, found, true);
         let diff = (req.action != Action::Review).then_some(0);
         let recent = Recent::new(&self.store, req.action, req.mode());
         self.plan(req, ids, &wanted, statuses, local, diff, &recent)
@@ -731,6 +738,7 @@ impl Manager {
         &self,
         req: &RunRequest,
         status: impl Fn(&str) -> Option<Status>,
+        unused: bool,
     ) -> Option<&'static str> {
         let pref = req.requirements.preferred(&self.cfg);
         if pref == Preference::SubscriptionOnly {
@@ -743,8 +751,11 @@ impl Manager {
         if matches!(pref, Preference::PreferLocal | Preference::LocalOnly) {
             return Some(LOCAL_LOGIN);
         }
-        let worked =
-            |m: &ModelInfo| m.billing == Some(Billing::Local) && m.last_verified_at.is_some();
+        // One on this computer that never ran cannot be picked, but a refusal names it.
+        let worked = |m: &ModelInfo| {
+            m.billing == Some(Billing::Local)
+                && (m.last_verified_at.is_some() || unused && m.on_this_host())
+        };
         let found = status(LOCAL_LOGIN).filter(|s| !s.models.is_empty());
         if let Some(found) = found {
             return found.models.iter().any(worked).then_some(LOCAL_LOGIN);
@@ -825,7 +836,9 @@ impl Manager {
             _ => {}
         }
         if req.model.is_some() && req.provider.is_none() {
-            return Err(Failure::invalid("name the provider together with a model"));
+            return Err(Failure::invalid(
+                "name the provider together with a model: `pi` for one of Pi's, like LOGIN/MODEL",
+            ));
         }
         req.requirements.validate(
             req.model.is_some() && req.provider.is_some(),
@@ -917,6 +930,7 @@ impl Manager {
             resume: req.continue_run.is_some(),
             paid: req.consent(),
             local,
+            local_named: true,
             profile_named: req.profile.is_some(),
             task_bytes: req.task.len(),
             diff_bytes: diff,
@@ -936,7 +950,10 @@ impl Manager {
     ) -> Result<Plan> {
         let author = req.of.as_deref().map(|id| self.get(id)).transpose()?;
         let provider = req.provider.as_ref().map(|_| wanted[0]);
-        let want = Self::want(req, provider, author.as_ref(), local, diff);
+        let mut want = Self::want(req, provider, author.as_ref(), local, diff);
+        want.local_named = self
+            .switched(LOCAL_LOGIN, &req.accounts)
+            .is_ok_and(|id| id == LOCAL_LOGIN);
         let project = Project::load(Path::new(&req.cwd))?;
         let now = crate::now();
         let shaky = |id: &str| {

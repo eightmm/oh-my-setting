@@ -62,7 +62,7 @@ pub fn worker_env(
     let filter = crate::sandbox::filter_file(state).ok();
     if let (Some(bwrap), Some(home), Some(filter)) = (bwrap, &home, filter) {
         let shown = crate::sandbox::env();
-        let wrap = crate::sandbox::wrap(bwrap, &filter, named, home, &readable, &shown);
+        let wrap = crate::sandbox::wrap(bwrap, &filter, named, None, home, &readable, &shown);
         env.push(("OMS_COPY".into(), dir.display().to_string()));
         env.push((crate::sandbox::SANDBOX_ENV.into(), json(&wrap)));
     }
@@ -645,7 +645,7 @@ pub async fn panel_health(providers: &mut [Status]) {
 pub(crate) async fn route_health(
     store: &crate::store::Store,
     models: &mut [ModelInfo],
-    trial: bool,
+    unused: bool,
 ) {
     let mut endpoints = Vec::new();
     // Fresh listings already attached by Manager::verify do not consume a
@@ -662,7 +662,7 @@ pub(crate) async fn route_health(
         .chain(
             models
                 .iter()
-                .filter(|m| trial && m.last_verified_at.is_none() && m.on_this_host()),
+                .filter(|m| unused && m.last_verified_at.is_none() && m.on_this_host()),
         )
         .filter(|m| !fresh(m))
     {

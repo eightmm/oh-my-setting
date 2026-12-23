@@ -380,7 +380,7 @@ impl Manager {
         let boxed = match job.sandbox {
             true => {
                 let top = workspace::root(&cwd).await.unwrap_or_else(|| cwd.clone());
-                Some(self.boundary(&top, &cwd, &job.command).await)
+                Some(self.boundary(&top, &cwd, None, &job.command).await)
             }
             false => None,
         };

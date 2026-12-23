@@ -130,11 +130,13 @@ impl Manager {
     }
 
     /// A command run in the OMS sandbox for `copy`, starting in `cwd`: no network, an
-    /// empty home, only the copy writable. Why not, where the sandbox cannot be made.
+    /// empty home, only the copy writable. The copy is also shown where `repo`, which it
+    /// is of, has its files. Why not, where the sandbox cannot be made.
     pub async fn boundary(
         &self,
         copy: &Path,
         cwd: &Path,
+        repo: Option<&Path>,
         command: &str,
     ) -> std::result::Result<Spec, String> {
         let home = crate::sandbox::home();
@@ -144,7 +146,7 @@ impl Manager {
         let filter = crate::sandbox::filter_file(&self.paths.state)?;
         let readable = crate::sandbox::readable(Some(&home), read);
         let shown = crate::sandbox::env();
-        let mut args = crate::sandbox::wrap(&bwrap, &filter, copy, &home, &readable, &shown);
+        let mut args = crate::sandbox::wrap(&bwrap, &filter, copy, repo, &home, &readable, &shown);
         let program = std::path::PathBuf::from(args.remove(0));
         let at = cwd.display().to_string();
         let run = r#"cd "$1" || exit 1; eval "$2""#;

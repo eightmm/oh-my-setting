@@ -30,6 +30,8 @@ pub struct Want<'a> {
     /// The login whose models on computers of the user's this request may go to
     /// although nobody named them; None when `[local] auto` is off.
     pub local: Option<&'a str>,
+    /// Naming `local` reaches that login, not another account the session switched to.
+    pub local_named: bool,
     /// The caller chose the profile: a review is deep only by default.
     pub profile_named: bool,
     /// Bytes of the task, and of the diff a review carries; None when not known.
@@ -420,7 +422,7 @@ pub(crate) fn plan(
         }
     }
     let mut aside = None;
-    let mut local_option = None;
+    let mut named = Vec::new();
     let local_login = want.local.filter(|_| want.provider.is_none());
     if let Some(status) = local_login.and_then(|id| statuses.iter().find(|s| s.id == id))
         && !ranked.iter().any(|(_, _, c)| c.provider == status.id)
@@ -438,10 +440,8 @@ pub(crate) fn plan(
                 )
             })
             .and_then(|lane| local(want, status, cfg, project, lane));
-        if automatic.is_err() && !want.resume && want.diff_bytes.is_some() {
-            local_option = local(want, status, cfg, project, "explicit selection")
-                .ok()
-                .and_then(|v| v.into_iter().next());
+        if automatic.is_err() && want.local_named && !want.resume && want.diff_bytes.is_some() {
+            named = local(want, status, cfg, project, NAMED).unwrap_or_default();
         }
         match automatic {
             Ok(options) => {
@@ -599,16 +599,15 @@ pub(crate) fn plan(
         }
     }
     if choices.is_empty() {
-        if pref == Preference::LocalOnly && excluded.is_empty() {
-            return Err(aside.map(|s| s.reason).unwrap_or_else(|| {
+        let local_only = pref == Preference::LocalOnly && excluded.is_empty();
+        // One candidate: its own reason is the answer. Several: list them.
+        let mut refusal = match excluded.as_slice() {
+            _ if local_only => aside.take().map(|s| s.reason).unwrap_or_else(|| {
                 Failure::new(
                     FailureKind::PermissionDenied,
                     "local-only: no eligible models on your computers",
                 )
-            }));
-        }
-        // One candidate: its own reason is the answer. Several: list them.
-        return Err(match excluded.as_slice() {
+            }),
             [only] if only.reason.kind == FailureKind::QuotaExhausted => Failure::new(
                 only.reason.kind,
                 format!(
@@ -630,7 +629,18 @@ pub(crate) fn plan(
                     .collect::<Vec<_>>()
                     .join("; "),
             ),
-        });
+        };
+        // Who gave up here would not learn of a model that only waits to be named.
+        if let Some(out) = aside {
+            refusal.message += &format!("; {}: {}", out.provider, out.reason.message);
+        }
+        if let Some(c) = named.iter().find(|c| c.model.on_this_host()) {
+            refusal.message += &format!(
+                ". It can go to provider `{}` with model `{}` if both are named",
+                c.provider, c.model.id
+            );
+        }
+        return Err(refusal);
     }
     let keep = 1 + cfg.limits.max_fallbacks;
     let mut cut = choices.split_off(keep.min(choices.len()));
@@ -669,7 +679,7 @@ pub(crate) fn plan(
         choices,
         excluded,
         others: others.chain(aside).collect(),
-        local_option,
+        local_option: named.into_iter().next(),
     })
 }
 
@@ -759,6 +769,9 @@ fn lane(want: &Want<'_>) -> std::result::Result<&'static str, &'static str> {
     })
 }
 
+/// Not a lane but the user's or the model's own choice, which needs no experience.
+const NAMED: &str = "explicit selection";
+
 fn recent_observation(at: Option<i64>, now: i64) -> bool {
     at.is_some_and(|t| (0..=28 * 86_400).contains(&now.saturating_sub(t)))
 }
@@ -777,14 +790,16 @@ pub(crate) fn automatic_exclusion(want: &Want<'_>, model: &ModelInfo) -> Option<
 fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Result<String, String> {
     let now = crate::now();
     let trial = model.on_this_host() && want.trial();
-    if model.last_verified_at.is_none() && !trial {
+    if model.last_verified_at.is_none() && !trial && lane != NAMED {
         let how = if model.on_this_host() {
-            "name it once, or explicitly set local-only on a short fast read-only ask \
-             without tools (the config alone does not count)"
+            "until one has, it runs only when named"
         } else {
             "name it once if remote execution is permitted"
         };
         return Err(format!("no run on it has succeeded yet; {how}"));
+    }
+    if model.observed.ran > 0 && model.observed.kept.is_none() && lane != NAMED {
+        return Err("every result of it was rejected; it runs only when named".into());
     }
     let health = model.health.as_ref().ok_or("its server was not checked")?;
     if !health.up {
@@ -798,6 +813,9 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
         .ok_or("its context window is not known")?;
     context_budget(want, window)?;
     let Some(verified) = model.last_verified_at else {
+        if lane == NAMED {
+            return Ok("local: up, no run on it has succeeded yet".into());
+        }
         return Ok(format!(
             "local: reachable; first read-only trial (at most {TRIAL_SECS}s), quality and tools unknown"
         ));
@@ -1020,7 +1038,7 @@ pub(crate) fn candidate(
             format!("{id} keeps no session to continue; start a new run"),
         );
     }
-    let (model, why) = pick_model(want, status, &settings, project)?;
+    let (model, why) = pick_model(want, status, cfg, project)?;
     if want.made_by(id, &model.id) {
         return Err(Failure::invalid(format!(
             "{id} with {} made the result under check; choose a different model",
@@ -1128,9 +1146,10 @@ fn fits_task(want: &Want<'_>, model: &ModelInfo, cost: Billing) -> Result<Option
 fn pick_model(
     want: &Want<'_>,
     status: &Status,
-    settings: &crate::config::Provider,
+    cfg: &Config,
     project: &Project,
 ) -> Result<(ModelInfo, Vec<String>)> {
+    let settings = cfg.provider(&status.provider);
     let find = |name: &str| status.models.iter().find(|m| m.id == name);
     if let Some(name) = want.model {
         if let Some(model) = find(name) {
@@ -1219,10 +1238,23 @@ fn pick_model(
             }
         }
     }
+    let some = status.models.iter();
+    let plans = want.requirements.preferred(cfg) == Preference::SubscriptionOnly;
+    let some = some.filter(|m| {
+        fits(m)
+            && !project.denies(&status.provider, &m.id)
+            && (!plans || m.billing.unwrap_or(status.billing) == Billing::Subscription)
+    });
+    let some: Vec<_> = some.map(|m| m.id.as_str()).take(8).collect();
+    let some = if some.is_empty() {
+        "none that fits is known".into()
+    } else {
+        some.join(", ")
+    };
     Err(Failure::new(
         FailureKind::UnsupportedModel,
         format!(
-            "{} has no default model for this profile; name one explicitly",
+            "{} has no default model for this profile; name one explicitly: {some}",
             status.id
         ),
     ))
@@ -1384,6 +1416,7 @@ mod tests {
             resume: false,
             paid: None,
             local: None,
+            local_named: true,
             profile_named: false,
             task_bytes: 100,
             diff_bytes: Some(0),
@@ -2365,6 +2398,33 @@ mod tests {
         assert!(
             skipped(huge, &s).contains("about 50000 tokens, takes more than half of its 65536")
         );
+        // With no plan left the refusal names a local model that would take it by name,
+        // also one never used, but not one that is down.
+        let write = Want {
+            mode: Mode::Write,
+            ..want(Action::Delegate)
+        };
+        for (used_before, up) in [(true, true), (false, true), (true, false)] {
+            let mut only = spent.clone();
+            let model = &mut only[3].models[1];
+            model.last_verified_at = model.last_verified_at.filter(|_| used_before);
+            model.health.as_mut().unwrap().up = up;
+            let refused = go(&light(write.clone()), &only).unwrap_err();
+            assert_eq!(refused.kind, FailureKind::QuotaExhausted, "{refused}");
+            let said = "It can go to provider `pi` with model `vllm/qwen-9` if both are named";
+            assert_eq!(refused.message.contains(said), up, "{refused}");
+            assert!(
+                refused.message.contains("; pi: local models: "),
+                "{refused}"
+            );
+            // Where the session switched Pi to another account, `pi` would not reach it.
+            let elsewhere = Want {
+                local_named: false,
+                ..light(write.clone())
+            };
+            let refused = go(&elsewhere, &only).unwrap_err();
+            assert!(!refused.message.contains("It can go to"), "{refused}");
+        }
         let mut down = s.clone();
         down[3].models[1].health = Some(crate::provider::Health {
             up: false,
@@ -2386,7 +2446,7 @@ mod tests {
                 &fast(Action::Ask),
                 Location::Local,
                 Outcome::Skipped,
-                "explicitly set local-only on a short fast read-only ask",
+                "it runs only when named",
             ),
             (
                 &soft,
@@ -2411,6 +2471,7 @@ mod tests {
         // Off, or a provider named: as before.
         let off = Want {
             local: None,
+            local_named: true,
             ..fast(Action::Ask)
         };
         assert_eq!(ids(&go(&off, &s).unwrap()), ["codex", "claude", "agy"]);

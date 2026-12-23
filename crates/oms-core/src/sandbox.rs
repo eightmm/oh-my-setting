@@ -175,6 +175,55 @@ fn git_view(copy: &Path) -> Option<Vec<(PathBuf, PathBuf)>> {
     Some(binds)
 }
 
+/// What stands at the top of a copy, each with its place in the repository, so that a
+/// command that names a file there gets the copy's. Not a place that `held` has; a folder
+/// with one inside is shown by what it holds. Nothing if the repository is shown itself.
+fn in_place(
+    copy: &Path,
+    repo: &Path,
+    held: &[PathBuf],
+    readable: &[PathBuf],
+) -> Vec<(PathBuf, PathBuf)> {
+    // Each is a mount and three arguments.
+    const MOST: usize = 256;
+    let mut places = Vec::new();
+    if readable.iter().any(|shown| repo.starts_with(shown)) {
+        return places;
+    }
+    let mut folders = vec![(copy.to_path_buf(), repo.to_path_buf())];
+    while let Some((from, to)) = folders.pop() {
+        for entry in std::fs::read_dir(from).into_iter().flatten().flatten() {
+            let (from, to) = (entry.path(), to.join(entry.file_name()));
+            if from == copy.join(".git") || to.to_str().is_none() {
+                continue;
+            }
+            if !held.iter().any(|h| h.starts_with(&to)) {
+                places.push((from, to));
+            } else if !held.contains(&to) && entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push((from, to));
+            }
+            // Some of them would pass for all.
+            if places.len() > MOST {
+                return Vec::new();
+            }
+        }
+    }
+    if places.is_empty() {
+        return places;
+    }
+    // Git there reads the copy's state too, not that of a repository above.
+    let git = repo.join(".git");
+    match repository(copy) {
+        Some((own, common)) if common == git => {
+            let state = ["index", "HEAD"].map(|name| (own.join(name), git.join(name)));
+            places.extend(state.into_iter().filter(|(from, _)| from.exists()));
+        }
+        Some(_) => places.push((copy.join(".git"), git)),
+        None => {}
+    }
+    places
+}
+
 /// The `[core]` and `[extensions]` sections of a Git config, which say how to
 /// read the repository; every other section, and anything before the first, goes.
 fn reading_settings(config: &str) -> String {
@@ -223,11 +272,13 @@ const HAND_OVER: &str = r#"for f in /proc/self/fd/*; do n=${f##*/}; [ "$n" -gt 2
 exec 3<"$0" && exec "$@""#;
 
 /// The command that runs a program inside the boundary for `copy`, up to its
-/// `--`: a shell that hands bwrap the `filter` file, then bwrap.
+/// `--`: a shell that hands bwrap the `filter` file, then bwrap. With `repo`, the
+/// repository it is a copy of, its files are also at their place there.
 pub fn wrap(
     bwrap: &Path,
     filter: &Path,
     copy: &Path,
+    repo: Option<&Path>,
     home: &Path,
     readable: &[PathBuf],
     env: &[(String, String)],
@@ -283,6 +334,21 @@ pub fn wrap(
             &file,
             vec!["--ro-bind".into(), "/dev/null".into(), at(&file)],
         );
+    }
+    if let Some(repo) = repo {
+        let held: Vec<PathBuf> = mounts.iter().map(|(dest, _)| dest.clone()).collect();
+        for (from, to) in in_place(&real, repo, &held, readable) {
+            // A link stays one: mounted, it would show what it names on the host.
+            let words = match std::fs::read_link(&from) {
+                Ok(target) => vec!["--symlink".into(), at(&target), at(&to)],
+                Err(_) => {
+                    let git = to.starts_with(repo.join(".git"));
+                    let bind = if git { "--ro-bind" } else { "--bind" };
+                    vec![bind.into(), at(&from), at(&to)]
+                }
+            };
+            mounts.push((to, words));
+        }
     }
     mounts.sort_by_key(|(dest, _)| dest.components().count());
     let mut args = words(&["/usr/bin/env", "-i", "/bin/bash", "-c", HAND_OVER]);
@@ -455,7 +521,7 @@ async fn seal(
         std::fs::create_dir_all(d).map_err(|e| format!("sandbox check: {e}"))?;
     }
     let readable = readable(Some(home), extra);
-    let mut args = wrap(&bwrap, filter, &copy, home, &readable, &env());
+    let mut args = wrap(&bwrap, filter, &copy, None, home, &readable, &env());
     let program = PathBuf::from(args.remove(0));
     args.extend(["/bin/sh", "-c", PROBE].map(String::from));
     args.extend([&copy, &outside].map(|d| d.display().to_string()));
@@ -606,7 +672,7 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
         let readable = readable(Some(&home), &extra);
         let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
         let filter = filter_file(&base).unwrap();
-        let args = wrap(&bwrap, &filter, &copy, &home, &readable, &env);
+        let args = wrap(&bwrap, &filter, &copy, None, &home, &readable, &env);
         // Started by a parent that leaks files to its children, as a Git hook can.
         // It also names a file for Bash to run at its start.
         let startup = base.join("startup");
@@ -715,7 +781,23 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
         let _daemon = UnixListener::bind(short.join("fsmonitor--daemon.ipc")).unwrap();
         std::fs::remove_file(&short).unwrap();
         std::fs::write(copy.join("a.txt"), "changed\n").unwrap();
-        let script = r#"cd "$0" || exit 1
+        // A worker can leave a link to a login.
+        std::fs::write(home.join("login"), &key).unwrap();
+        std::os::unix::fs::symlink(&home, copy.join("link")).unwrap();
+        std::fs::create_dir(copy.join("data")).unwrap();
+        std::fs::write(repo.join("ignored"), "original\n").unwrap();
+        std::fs::write(copy.join(".gitignore"), "deep\n.gitignore\n").unwrap();
+        for (dir, name) in [(&copy, "own"), (&repo, "shown/kept")] {
+            let file = dir.join("deep").join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, format!("{name}\n")).unwrap();
+        }
+        let extra = [repo.join("deep/shown").display().to_string()];
+        let script = r#"cat "$3/a.txt" "$3/ignored" "$3/link/login" "$0/link/login" 2>/dev/null
+            touch "$3/data/new" && ls "$0/data" && rm -r "$0/data/new"
+            cat "$3/deep/own" "$3/deep/shown/kept"
+            cd "$0" && rmdir data 2>/dev/null; rm link || exit 1
+            git -C "$3" status --short
             git status --short
             git log --oneline | wc -l
             git diff --stat | tail -1
@@ -723,10 +805,10 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
             grep -rl "$1" "$2" 2>/dev/null | head -3
             ls "$2/git-crypt" "$2/fsmonitor--daemon.ipc" 2>/dev/null
             git remote"#;
-        let readable = readable(Some(&home), &[]);
+        let readable = readable(Some(&home), &extra);
         let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
         let filter = filter_file(&base).unwrap();
-        let mut args = wrap(&bwrap, &filter, &copy, &home, &readable, &env);
+        let mut args = wrap(&bwrap, &filter, &copy, Some(&repo), &home, &readable, &env);
         let program = args.remove(0);
         let out = std::process::Command::new(program)
             .args(args)
@@ -734,6 +816,7 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
             .arg(&copy)
             .arg(&key)
             .arg(repo.join(".git"))
+            .arg(&repo)
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
@@ -741,6 +824,12 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
         assert_eq!(
             lines,
             [
+                "changed",
+                "new",
+                "own",
+                "shown/kept",
+                "M a.txt",
+                "?? link",
                 "M a.txt",
                 "1",
                 "1 file changed, 1 insertion(+), 1 deletion(-)",
@@ -748,6 +837,26 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
             ],
             "{text}"
         );
+        // Started from a worktree inside the repository, Git there is still the copy's.
+        let inside = repo.join("trees/one");
+        let at = inside.to_str().unwrap();
+        git(&repo, &["worktree", "add", "-q", "--detach", at]);
+        let mut args = wrap(
+            &bwrap,
+            &filter,
+            &copy,
+            Some(&inside),
+            &home,
+            &readable,
+            &env,
+        );
+        let program = args.remove(0);
+        let out = std::process::Command::new(program)
+            .args(args)
+            .args(["/usr/bin/git", "-C", at, "diff", "--name-only"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "a.txt\n", "{out:?}");
         // The repository itself keeps its settings.
         let kept = std::fs::read_to_string(repo.join(".git/config")).unwrap();
         assert!(kept.contains(&url) && kept.contains("worktreeConfig"));
