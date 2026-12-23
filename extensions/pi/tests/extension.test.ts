@@ -1995,7 +1995,10 @@ run("a late start cannot clear a parked snapshot and an equal-sequence end beats
 		const { run, duplicate } = result as Methods["agent.run"][1];
 		assert.ok(duplicate);
 		if (++joins === 1) Object.assign(run, { seq: 1000, status: "waiting", resume_at: 4102444800 });
-		else if (joins === 2) this["options"].onNotice({ method: "agent.started", params: { run } });
+		else if (joins === 2) {
+			this["options"].onNotice({ method: "agent.started", params: { run } });
+			this["options"].onNotice({ method: "agent.progress", params: { id: run.id, seq: 1000, status: "waiting", activity: "waiting for a slot" } });
+		}
 		else Object.assign(run, { seq: 1000, status: "cancelled", resume_at: null });
 		return result;
 	});
@@ -2006,6 +2009,36 @@ run("a late start cannot clear a parked snapshot and an equal-sequence end beats
 	} finally {
 		core.mock.restore();
 		writeFileSync(join(r.home, "open"), "");
+	}
+});
+
+run("a reset behind a terminal duplicate cannot wake an earlier waiter", async (r) => {
+	const ask = { action: "ask", task: "FAKE=gate", provider: "codex" };
+	const call = Core.prototype.call;
+	let waiting = false;
+	let sendReset: (() => void) | undefined;
+	const core = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.wait") waiting = true;
+		const result = await call.apply(this, args);
+		if (args[0] === "agent.run") {
+			const { run, duplicate } = result as Methods["agent.run"][1];
+			if (duplicate) {
+				Object.assign(run, { status: "succeeded", seq: 1001 });
+				sendReset = () => this["options"].onNotice({ method: "agent.progress", params: { id: run.id, seq: 1000, status: "waiting", activity: "reset", resume_at: 4102444800 } });
+			}
+		}
+		return result;
+	});
+	try {
+		const first = r.tool("oms_agents", ask);
+		await until("the first caller waits", () => waiting && r.calls().length === 1);
+		assert.equal((await r.tool("oms_agents", ask)).details.state, "succeeded");
+		assert.ok(sendReset);
+		sendReset();
+		writeFileSync(join(r.home, "open"), "");
+		assert.match(body(await first), /let through/);
+	} finally {
+		core.mock.restore();
 	}
 });
 

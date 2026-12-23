@@ -287,10 +287,16 @@ export default function oms(pi: ExtensionAPI): void {
 		if (notice.method === "schedule.fired") return scheduling.fired(notice.params, context);
 		if (notice.method === "agent.progress") {
 			const { id, activity, status, seq, resume_at = null } = notice.params;
+			// A terminal reply can overtake progress while agent.wait is still pending.
+			if (ended.has(id)) return;
 			const run = live.get(id);
-			if (seq !== undefined && seq < (run?.seq ?? earlyReset.get(id)?.seq ?? 0)) return;
+			const current = run ?? earlyReset.get(id);
+			if (seq !== undefined && current) {
+				if (seq < (current.seq ?? 0)) return;
+				if (seq === current.seq && current.resume_at && !resume_at && status === "waiting") return;
+			}
 			if (run) Object.assign(run, { activity, resume_at }, status && { status }, seq && { seq });
-			else if (resume_at && status && seq !== undefined && !ended.has(id)) {
+			else if (resume_at && status && seq !== undefined) {
 				earlyReset.set(id, { activity, resume_at, status, seq });
 				const oldest = earlyReset.keys().next().value;
 				if (earlyReset.size > 64 && oldest) earlyReset.delete(oldest);
