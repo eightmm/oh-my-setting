@@ -4060,7 +4060,11 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
     let (ok, steps) = attempt();
     assert_eq!(ok, [false; 3], "{steps}");
     let refused = rig.serve().call("route.resolve", fast.clone()).unwrap_err();
-    assert!(refused.to_string().contains("no run on it has succeeded"));
+    assert!(
+        refused
+            .to_string()
+            .contains("every result of it was rejected")
+    );
     reply("Prints Ada Ada. The change keeps the last number only.\nWrong, prints 31");
     let (ok, steps) = attempt();
     assert_eq!(ok, [false, true, true], "{steps}");

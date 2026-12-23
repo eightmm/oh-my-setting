@@ -62,7 +62,7 @@ pub fn worker_env(
     let filter = crate::sandbox::filter_file(state).ok();
     if let (Some(bwrap), Some(home), Some(filter)) = (bwrap, &home, filter) {
         let shown = crate::sandbox::env();
-        let wrap = crate::sandbox::wrap(bwrap, &filter, named, home, &readable, &shown);
+        let wrap = crate::sandbox::wrap(bwrap, &filter, named, None, home, &readable, &shown);
         env.push(("OMS_COPY".into(), dir.display().to_string()));
         env.push((crate::sandbox::SANDBOX_ENV.into(), json(&wrap)));
     }

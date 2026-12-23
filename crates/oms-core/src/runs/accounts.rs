@@ -165,7 +165,7 @@ impl Manager {
         for model in &mut status.models {
             let found = seen.of(&status.id, model, status.version.as_deref());
             model.observed = found.unwrap_or_default();
-            model.last_verified_at = found.map(|f| f.ran).filter(|at| *at > 0);
+            model.last_verified_at = found.map(|f| f.ran);
             model.health = crate::provider::pi::kept_health(&self.store, model);
         }
     }

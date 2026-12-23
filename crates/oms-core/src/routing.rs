@@ -798,6 +798,9 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
         };
         return Err(format!("no run on it has succeeded yet; {how}"));
     }
+    if model.observed.ran > 0 && model.observed.kept.is_none() && lane != NAMED {
+        return Err("every result of it was rejected; it runs only when named".into());
+    }
     let health = model.health.as_ref().ok_or("its server was not checked")?;
     if !health.up {
         return Err(format!(

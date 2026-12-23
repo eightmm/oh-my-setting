@@ -85,6 +85,8 @@ pub enum Auth {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct Observed {
     pub ran: i64,
+    /// The last run whose result was not turned down.
+    pub kept: Option<i64>,
     pub tools: Option<i64>,
     pub wrote: Option<i64>,
     pub checked_patch: Option<i64>,
@@ -100,7 +102,8 @@ impl Observed {
         let at = |shown: bool| shown.then_some(end);
         let (tools, write) = (run.tools > 0, run.patch.is_some());
         *self = self.latest(Self {
-            ran: if good { end } else { 0 },
+            ran: end,
+            kept: at(good),
             tools: at(tools),
             wrote: at(write),
             checked_patch: at(good && write && run.verified.as_ref().is_some_and(|v| v.passed)),
@@ -113,6 +116,7 @@ impl Observed {
     pub(crate) fn latest(self, other: Self) -> Self {
         Self {
             ran: self.ran.max(other.ran),
+            kept: self.kept.max(other.kept),
             tools: self.tools.max(other.tools),
             wrote: self.wrote.max(other.wrote),
             checked_patch: self.checked_patch.max(other.checked_patch),

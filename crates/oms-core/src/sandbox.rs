@@ -175,6 +175,33 @@ fn git_view(copy: &Path) -> Option<Vec<(PathBuf, PathBuf)>> {
     Some(binds)
 }
 
+/// What stands at the top of a copy, each with its place in the repository, so that a
+/// command that names a file there gets the copy's. Not Git's folder, nor a place that
+/// `held` needs or that a folder shown read-only already has.
+fn in_place(
+    copy: &Path,
+    repo: &Path,
+    held: &[PathBuf],
+    readable: &[PathBuf],
+) -> Vec<(PathBuf, PathBuf)> {
+    // Each is a mount and two arguments.
+    const MOST: usize = 256;
+    if readable.iter().any(|shown| repo.starts_with(shown)) {
+        return Vec::new();
+    }
+    let entries = std::fs::read_dir(copy).into_iter().flatten().flatten();
+    let places = entries
+        .filter(|entry| entry.file_name() != ".git")
+        .map(|entry| (entry.path(), repo.join(entry.file_name())))
+        .filter(|(_, to)| to.to_str().is_some() && !held.iter().any(|h| h.starts_with(to)));
+    let places: Vec<_> = places.take(MOST + 1).collect();
+    // Some of them would pass for all.
+    if places.len() > MOST {
+        return Vec::new();
+    }
+    places
+}
+
 /// The `[core]` and `[extensions]` sections of a Git config, which say how to
 /// read the repository; every other section, and anything before the first, goes.
 fn reading_settings(config: &str) -> String {
@@ -223,11 +250,13 @@ const HAND_OVER: &str = r#"for f in /proc/self/fd/*; do n=${f##*/}; [ "$n" -gt 2
 exec 3<"$0" && exec "$@""#;
 
 /// The command that runs a program inside the boundary for `copy`, up to its
-/// `--`: a shell that hands bwrap the `filter` file, then bwrap.
+/// `--`: a shell that hands bwrap the `filter` file, then bwrap. With `repo`, the
+/// repository it is a copy of, its files are also at their place there.
 pub fn wrap(
     bwrap: &Path,
     filter: &Path,
     copy: &Path,
+    repo: Option<&Path>,
     home: &Path,
     readable: &[PathBuf],
     env: &[(String, String)],
@@ -283,6 +312,17 @@ pub fn wrap(
             &file,
             vec!["--ro-bind".into(), "/dev/null".into(), at(&file)],
         );
+    }
+    if let Some(repo) = repo {
+        let held: Vec<PathBuf> = mounts.iter().map(|(dest, _)| dest.clone()).collect();
+        for (from, to) in in_place(&real, repo, &held, readable) {
+            // A link stays one: mounted, it would show what it names on the host.
+            let words = match std::fs::read_link(&from) {
+                Ok(target) => vec!["--symlink".into(), at(&target), at(&to)],
+                Err(_) => vec!["--bind".into(), at(&from), at(&to)],
+            };
+            mounts.push((to, words));
+        }
     }
     mounts.sort_by_key(|(dest, _)| dest.components().count());
     let mut args = words(&["/usr/bin/env", "-i", "/bin/bash", "-c", HAND_OVER]);
@@ -455,7 +495,7 @@ async fn seal(
         std::fs::create_dir_all(d).map_err(|e| format!("sandbox check: {e}"))?;
     }
     let readable = readable(Some(home), extra);
-    let mut args = wrap(&bwrap, filter, &copy, home, &readable, &env());
+    let mut args = wrap(&bwrap, filter, &copy, None, home, &readable, &env());
     let program = PathBuf::from(args.remove(0));
     args.extend(["/bin/sh", "-c", PROBE].map(String::from));
     args.extend([&copy, &outside].map(|d| d.display().to_string()));
@@ -606,7 +646,7 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
         let readable = readable(Some(&home), &extra);
         let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
         let filter = filter_file(&base).unwrap();
-        let args = wrap(&bwrap, &filter, &copy, &home, &readable, &env);
+        let args = wrap(&bwrap, &filter, &copy, None, &home, &readable, &env);
         // Started by a parent that leaks files to its children, as a Git hook can.
         // It also names a file for Bash to run at its start.
         let startup = base.join("startup");
@@ -715,7 +755,14 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
         let _daemon = UnixListener::bind(short.join("fsmonitor--daemon.ipc")).unwrap();
         std::fs::remove_file(&short).unwrap();
         std::fs::write(copy.join("a.txt"), "changed\n").unwrap();
-        let script = r#"cd "$0" || exit 1
+        // A worker can leave a link to a login.
+        std::fs::write(home.join("login"), &key).unwrap();
+        std::os::unix::fs::symlink(&home, copy.join("link")).unwrap();
+        std::fs::create_dir(copy.join("data")).unwrap();
+        std::fs::write(repo.join("ignored"), "original\n").unwrap();
+        let script = r#"cat "$3/a.txt" "$3/ignored" "$3/link/login" "$0/link/login" 2>/dev/null
+            touch "$3/data/new" && ls "$0/data" && rm -r "$0/data/new"
+            cd "$0" && rmdir data 2>/dev/null; rm link || exit 1
             git status --short
             git log --oneline | wc -l
             git diff --stat | tail -1
@@ -726,7 +773,7 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
         let readable = readable(Some(&home), &[]);
         let env = [("PATH".to_string(), "/usr/bin:/bin".to_string())];
         let filter = filter_file(&base).unwrap();
-        let mut args = wrap(&bwrap, &filter, &copy, &home, &readable, &env);
+        let mut args = wrap(&bwrap, &filter, &copy, Some(&repo), &home, &readable, &env);
         let program = args.remove(0);
         let out = std::process::Command::new(program)
             .args(args)
@@ -734,6 +781,7 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
             .arg(&copy)
             .arg(&key)
             .arg(repo.join(".git"))
+            .arg(&repo)
             .output()
             .unwrap();
         let text = String::from_utf8_lossy(&out.stdout);
@@ -741,6 +789,8 @@ print("spawn", subprocess.run(["true"]).returncode)"#;
         assert_eq!(
             lines,
             [
+                "changed",
+                "new",
                 "M a.txt",
                 "1",
                 "1 file changed, 1 insertion(+), 1 deletion(-)",

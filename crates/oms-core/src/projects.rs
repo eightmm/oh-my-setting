@@ -337,7 +337,11 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
     // Scratch work whose folder is gone, such as that of `oms models --try`.
     let scratch = std::env::temp_dir();
     let scratch = scratch.canonicalize().unwrap_or(scratch);
-    all.retain(|root, g| !root.starts_with(&scratch) || root.exists() || !g.ids.live.is_empty());
+    all.retain(|root, g| {
+        let open = !g.ids.live.is_empty() || !g.sessions.is_empty() || g.counts.patches > 0;
+        let open = open || g.goals.active + g.goals.paused > 0;
+        open || !root.starts_with(&scratch) || root.exists()
+    });
     // A remote job joins the project here of its name, where only one has it.
     let away: Vec<PathBuf> = all.keys().filter(|k| k.is_relative()).cloned().collect();
     for name in away {

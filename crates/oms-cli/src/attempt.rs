@@ -3,7 +3,7 @@
 use oms_core::{
     provider::Billing,
     runs::Manager,
-    types::{Action, Failure, Mode, Result, RunRecord, RunRequest, Verdict},
+    types::{Action, Failure, FailureKind, Mode, Result, RunRecord, RunRequest, Verdict},
     workspace::git,
 };
 use serde_json::{Value, json};
@@ -20,8 +20,8 @@ fn judge(run: &RunRecord, text: &str) -> std::result::Result<(), String> {
     if run.tools == 0 {
         return Err("it used no tool".into());
     }
-    let last = text.trim_end().lines().last().unwrap_or_default();
-    let last = last.to_lowercase();
+    let last = text.lines().rfind(|l| l.contains(char::is_alphanumeric));
+    let last = last.unwrap_or_default().to_lowercase();
     match run.action {
         Action::Delegate if !run.verified.as_ref().is_some_and(|v| v.passed) => {
             Err("its patch did not pass the check".into())
@@ -39,6 +39,16 @@ fn judge(run: &RunRecord, text: &str) -> std::result::Result<(), String> {
 /// What each step showed, or nothing if it was stopped.
 pub async fn run(manager: &Arc<Manager>, model: &str) -> Result<Option<Vec<Value>>> {
     let statuses = manager.statuses(&["pi"], false).await;
+    if let Some(pi) = statuses.iter().find(|s| s.models.is_empty()) {
+        let why = pi.unread.clone().filter(|_| pi.installed());
+        let kind = if pi.installed() {
+            FailureKind::Unknown
+        } else {
+            FailureKind::NotInstalled
+        };
+        let why = why.unwrap_or_else(|| "pi is not installed or lists no model".into());
+        return Err(Failure::new(kind, why));
+    }
     let models = statuses.iter().flat_map(|s| &s.models);
     let local: Vec<_> = models
         .filter(|m| m.billing == Some(Billing::Local))
