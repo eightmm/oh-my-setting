@@ -954,8 +954,8 @@ Compared with `f9cf74b93` on one Linux computer, with the real Pi and a local Qw
 in cells without other providers or network. No commercial model was called. Tasks are the
 made-up ones of the earlier comparisons unless said otherwise.
 
-**With and without OMS, delegation left to the model.** 40 tasks, twice each. It never
-delegated. Both sides passed 39 of 80. Median input tokens per run:
+**With and without OMS, delegation left to the model.** 40 tasks, twice each. No worker
+ran in either. Both sides passed 39 of 80. Median input tokens per run:
 
 | Tasks | Native Pi | With OMS | Passed, native / OMS |
 | --- | ---: | ---: | ---: |
@@ -1004,7 +1004,8 @@ output, follow-ups, cancelling, time limits and context size are not tried. Its 
 in the 28 days of run times that rank routes.
 
 The first two comparisons ran on a build before the last review fixes. The delegated ones
-ran on `b88b7c9a2`; the one change since is what Git reads at the repository's path. An
+ran on `b88b7c9a2`; since then Git at the repository's path reads the copy, and folders that
+`sandbox_read` shows in part are filled from it. An
 earlier runner ended a session while workers still ran; its delegated runs were discarded.
 
 ## Not measured

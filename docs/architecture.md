@@ -176,8 +176,11 @@ runs code the worker wrote, so it runs only inside the OMS sandbox of a Pi worke
 commands (`sandbox.rs`), around the copy: no network, an empty home, the copy the only
 writable place, and what it writes stays out of the patch. The copy's files are
 also at their paths in the repository, whose own are not shown, so a command may name
-either, but what stands at the top there can be changed, not removed or replaced. It is not
-so where a system folder or `sandbox_read` shows the repository, nor with over 256 entries. A goal's check command runs
+either. The copy, where it starts, is the surer one: at the other path the top level is as
+it was when the check began and cannot be removed or replaced, toolchains and folders of
+`sandbox_read` are the host's, and Git fails with a split index or a relative worktree link.
+Nothing of the copy is there where a system folder or `sandbox_read` shows the repository,
+nor with over 256 entries. A goal's check command runs
 in the same sandbox around its repository, with `/bin/sh` and the sandbox's own
 environment, where it can be made (`job.start` with `sandbox`, which fails the job
 rather than run it outside), still only once the user approved it. Where that sandbox
