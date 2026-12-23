@@ -224,7 +224,9 @@ oms bench                   # every benchmark of this project, with its latest v
 
 The output goes through as it is, and the exit code is the command's. The number is the last one
 after the name, as in `name: 12.5`, `name = 12.5`, `name 12.5` or `"name": 12.5`. Without one, or
-with `nan` or `inf`, nothing is compared and the exit code is 1. A failed command is recorded
+with `nan` or `inf`, nothing is compared and the exit code is 1. The same goes for a printed
+number cut off after an exponent sign (`1.2e-`) or a nonzero value too small to represent
+(`4e-999`). Neither is recorded as a result. A failed command is recorded
 without a value. Each record holds the repository, the command, when it started, the machine and
 computer, the directory there and the Slurm job, the commit with the number of files that differ
 from it, and the tree of the files as they were. `--from` reads the end
