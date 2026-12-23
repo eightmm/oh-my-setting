@@ -267,6 +267,44 @@ test("the real Pi projects a compact worker checkpoint without writing it into t
 	}
 });
 
+test("in the real Pi a compaction summary names the files used last, not every file of the session", async () => {
+	const r = rig();
+	const many = (name: string) => Array.from({ length: 60 }, (_, i) => `${name}${String(i).padStart(2, "0")}.txt`);
+	for (const path of many("seen")) writeFileSync(join(r.repo, path), "x");
+	const rounds: [string, object][][] = [
+		[...many("seen").map((path): [string, object] => ["read", { path }]), ...many("made").map((path): [string, object] => ["write", { path, content: "y" }])],
+		// The oldest of each comes back into use, and one long changed is only read.
+		[["read", { path: "seen00.txt" }], ["write", { path: "made00.txt", content: "z" }], ["read", { path: "made59.txt" }], ["read", { path: "a.txt" }]],
+	];
+	const { requests, close } = await model(r.home, (_turn, request) => (/^(\[\{"type":"text","text":)?"files please"/.test(JSON.stringify(request.messages.at(-1)?.content)) ? rounds.shift() ?? "done" : "done"));
+	writeFileSync(join(r.home, ".pi/agent/settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 64 } }));
+	const session = start(r.repo, "--model", "local/local");
+	try {
+		const settled = () => session.seen.out.split('"type":"agent_settled"').length;
+		const say = async (message: string) => {
+			const before = settled();
+			session.send({ type: "prompt", message });
+			await until(message.slice(0, 20), () => settled() > before);
+		};
+		const lists: string[][][] = [];
+		for (const pass of [1, 2]) {
+			await say("files please");
+			await say("a recent note " + "here ".repeat(200));
+			session.send({ id: `cut-${pass}`, type: "compact" });
+			await session.until(new RegExp(`"id":"cut-${pass}"[^\\n]*"success"`));
+			await say("continue now");
+			const sent = requests.at(-1).messages.map((m: { content: unknown }) => (typeof m.content === "string" ? m.content : (m.content as { text?: string }[] | null)?.map((c) => c.text ?? "").join("") ?? "")).join("\n");
+			lists.push(["read", "modified"].map((kind) => new RegExp(`<${kind}-files>\n([^<]*)\n</${kind}-files>`).exec(sent)?.[1]?.split("\n") ?? []));
+		}
+		assert.deepEqual(lists[0], [many("seen").slice(10), many("made").slice(10)]);
+		assert.deepEqual(lists[1], [["a.txt", "seen00.txt", ...many("seen").slice(12)], ["made00.txt", ...many("made").slice(11)]]);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("in the real Pi a goal the model starts goes on by itself until a command verified its criteria", async () => {
 	const r = rig();
 	const goal = (args: object): Call => ["oms_goal", args];

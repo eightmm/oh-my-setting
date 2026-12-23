@@ -642,6 +642,12 @@ It does not call a model or GitHub, start a turn, or change the saved summary.
 A failed compaction leaves the previous note alone. Changing branches or closing
 the session drops even a note still being prepared. It is a snapshot, not proof.
 
+Pi ends each compaction summary with the path of every file the session ever read or
+changed, carries both lists to the next compaction and sends them with every request. In a
+session of 62 compactions they had grown to 2,000 paths, some 60,000 tokens a request.
+Before Pi summarizes, OMS leaves in Pi's own two sets the 50 paths of each used last. No
+model is asked, Pi still writes the summary, and the calls stay in the session file.
+
 `about: "context"` splits what Pi sends: Pi's prompt, the project's instructions (`AGENTS.md`
 and the like) and the skills, as the sections of Pi's system message; the tool schemas; then
 the user, the assistant, command output (`bash`, the user's shell, background commands), other

@@ -1,6 +1,6 @@
 // One tool that answers "how is everything going?", so that nobody has to type
 // a command for it. Everything is read, nothing is started.
-import { defineTool, estimateTokens, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
+import { defineTool, estimateTokens, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
@@ -266,6 +266,31 @@ async function compactState(core: StatusHost["core"], ctx: ExtensionContext, act
 	return new TextDecoder().decode(new TextEncoder().encode(lines(true)).subarray(0, 3998), { stream: true });
 }
 
+/** How many paths each of Pi's two file lists keeps in a compaction summary. */
+const FILES = 50;
+
+/**
+ * Pi ends a compaction summary with every file the session ever read or changed and sends
+ * the list with each later request, so in a long session it only grows. Keep the files
+ * used last. Pi builds its lists from these sets and carries them to the next compaction;
+ * the calls themselves stay in the session file.
+ */
+export function recentFiles({ fileOps, messagesToSummarize, turnPrefixMessages }: SessionBeforeCompactEvent["preparation"]): void {
+	const { read, written, edited } = fileOps;
+	const changed = new Set([...edited, ...written]);
+	// A path in use again moves to the end, behind those of earlier compactions.
+	for (const message of [...messagesToSummarize, ...turnPrefixMessages]) {
+		const content = message.role === "assistant" ? message.content : message.role === "toolResult" ? (message.nestedCalls?.calls ?? []) : [];
+		for (const call of content) {
+			const path = "arguments" in call ? call.arguments?.path : undefined;
+			if (typeof path === "string") for (const files of [read, changed]) if (files.delete(path)) files.add(path);
+		}
+	}
+	for (const path of changed) read.delete(path);
+	for (const path of [...read].slice(0, -FILES)) read.delete(path);
+	for (const path of [...changed].slice(0, -FILES)) for (const files of [written, edited]) files.delete(path);
+}
+
 /** Only Pi's projected summary changes, never its stored transcript. Register
  * the projection lazily: Pi otherwise clones the transcript on every request. */
 export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (session: string) => Run[] | undefined): void {
@@ -278,6 +303,7 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 	};
 	pi.on("session_tree", clear);
 	pi.on("session_shutdown", clear);
+	pi.on("session_before_compact", ({ preparation }) => recentFiles(preparation));
 	// No change on a failed or cancelled compaction.
 	pi.on("session_compact", async (_event, ctx) => {
 		clear();
