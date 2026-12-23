@@ -161,6 +161,10 @@ pub(super) fn apply(
                 Some(_) => return Err(Failure::invalid("hours must be above 0, at most 168")),
                 None => None,
             };
+            let max_turns = turns.unwrap_or(TURNS);
+            if !(1..=MAX_TURNS).contains(&max_turns) {
+                return Err(Failure::invalid(format!("turns must be 1 to {MAX_TURNS}")));
+            }
             let objective = text("objective", &objective)?;
             // An automatic check must be shown and matched exactly. Manual
             // criterion runs keep the shell prefix redacted as in run records.
@@ -216,7 +220,7 @@ pub(super) fn apply(
                 reason: None,
                 until: None,
                 turns: 0,
-                max_turns: turns.unwrap_or(TURNS).clamp(1, MAX_TURNS),
+                max_turns,
                 tokens: 0,
                 max_tokens: tokens.filter(|t| *t > 0),
                 deadline,

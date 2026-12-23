@@ -50,15 +50,47 @@ run("commands that end together share one message; success alone starts no turn"
 	assert.equal(r.status.at(-1), undefined);
 });
 
-run("ten actionable completions follow up together without steering a busy turn", async (r) => {
-	r.ctx.isIdle = () => false;
+run("ten actionable completions reach a busy turn together", async (r) => {
+	await r.emit("agent_start");
 	const ids = await Promise.all(Array.from({ length: 10 }, (_, i) => start(r, `while [ ! -e ../open ]; do sleep 0.05; done; echo ${i}`, { wake: true })));
 	writeFileSync(join(r.home, "open"), "");
+	await until("their ends", () => r.status.at(-1) === undefined);
+	await quiet();
+	// Pi takes one message a step from its queue: what the user types meanwhile must not stand behind each of them.
+	const later = await start(r, "echo later", { wake: true });
+	await until("its end", () => r.status.at(-1) === undefined);
+	await quiet();
+	assert.equal(r.messages.length, 0);
+	ids.push(later);
+	await r.emit("turn_end", { message: { role: "assistant", stopReason: "error" } });
+	assert.equal(r.messages.length, 0, "Pi reads no queue after an error");
+	await r.emit("turn_end", { message: { role: "assistant", stopReason: "toolUse" } });
 	await until("the batch", () => r.messages.length > 0);
 	await quiet();
 	assert.equal(r.messages.length, 1);
-	assert.deepEqual(r.messages[0]?.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
 	assert.deepEqual(new Set(r.messages[0]?.message.details.runs.map((run: { id: string }) => run.id)), new Set(ids));
+});
+
+run("what ends during a turn the user stops goes along with their next prompt", async (r) => {
+	await r.emit("agent_start");
+	const id = await start(r, "echo done", { wake: true });
+	await until("its end", () => r.status.at(-1) === undefined);
+	await quiet();
+	await r.emit("turn_end", { message: { role: "assistant", stopReason: "aborted" } });
+	await r.emit("agent_settled", { aborted: true });
+	await until("the notice", () => r.notes.some((note) => note.startsWith(`You stopped the turn: ${id} succeeded.`)));
+	assert.equal(r.messages.length, 0);
+	await r.emit("before_agent_start", { messageType: "user", prompt: "go on" });
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
+	// After a turn that failed by itself it wakes the model.
+	await r.emit("agent_start");
+	await start(r, "echo again", { wake: true });
+	await until("its end", () => r.status.at(-1) === undefined);
+	await quiet();
+	await r.emit("agent_settled", { aborted: false });
+	await until("the message", () => r.messages.length === 2);
+	assert.deepEqual(r.messages[1]?.options, { deliverAs: "steer", triggerTurn: true });
 });
 
 run("a billing stop survives reload without a background result buying another turn", async (r) => {
@@ -72,11 +104,11 @@ run("a billing stop survives reload without a background result buying another t
 	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "other" } });
 	assert.equal(r.messages.length, 0, "a custom event cannot consume the failure");
 	await r.emit("before_agent_start", { messageType: "user", prompt: "go on" });
-	assert.equal(r.messages[0]?.message.details.run.id, id);
+	assert.equal(r.messages[0]?.message.details.runs[0].id, id);
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
 	await start(r, "true", { wake: true });
 	await until("a new user turn allows follow-ups", () => r.messages.length > 1);
-	assert.deepEqual(r.messages[1]?.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.deepEqual(r.messages[1]?.options, { deliverAs: "steer", triggerTurn: true });
 });
 
 run("a job of an abandoned Pi branch does not wake the new branch", async (r) => {
@@ -186,7 +218,7 @@ run("a failure wakes the model, and so does a success it waits for", async (r) =
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
 	await start(r, "echo built", { wake: true });
 	await until("another", () => r.messages.length === 2);
-	assert.deepEqual(r.messages[1]?.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.deepEqual(r.messages[1]?.options, { deliverAs: "steer", triggerTurn: true });
 	await start(r, "sleep 60", { timeout: 0.5 });
 	await until("the timeout", () => r.messages.length === 3);
 	assert.match(r.messages[2]?.message.content, /timed_out[^]*stopped after 1 s[^]*It printed nothing/);
@@ -331,8 +363,8 @@ run("commands go on over /new, and an end in between reaches the session that as
 	await until("the message", () => r.messages.length === 1);
 	await quiet();
 	assert.equal(r.messages.length, 1);
-	assert.equal(r.messages[0]?.message.details.run.id, id);
-	assert.equal(r.messages[0]?.message.details.run.exit_code, 4);
+	assert.equal(r.messages[0]?.message.details.runs[0].id, id);
+	assert.equal(r.messages[0]?.message.details.runs[0].exit_code, 4);
 
 	// A session that is left before its message is due still gets it, but no turn.
 	const before = r.status.length;
@@ -341,7 +373,7 @@ run("commands go on over /new, and an end in between reaches the session that as
 	const shown = () => r.status.slice(before).some((s) => s?.startsWith("oms echo"));
 	await until("its start and end", () => shown() && r.status.at(-1) === undefined);
 	await r.replace("new", "session-2");
-	assert.equal(r.messages[1]?.message.details.run.id, last);
+	assert.equal(r.messages[1]?.message.details.runs[0].id, last);
 	assert.deepEqual(r.messages[1]?.options, { triggerTurn: false });
 	await quiet();
 	assert.equal(r.messages.length, 2);
@@ -372,7 +404,8 @@ run("a handoff takes along what runs and what has just ended, and tells each onc
 		return { cancelled: false };
 	};
 	await r.command("handoff");
-	await until("the message", () => r.messages.length > 0);
+	await quiet();
+	await r.emit("turn_end", { message: { role: "assistant", stopReason: "stop" } });
 	await quiet();
 	assert.equal(r.messages.length, 1);
 	assert.deepEqual(new Set(r.messages[0]?.message.details.runs.map((run: { id: string }) => run.id)), new Set([working, early]));
@@ -432,7 +465,7 @@ run("a script is refused, and what a lost core does not know is not made up", as
 	const { content, details } = r.messages[0]?.message ?? {};
 	assert.match(content, /the OMS core stopped[^]*What it printed until then: oms_agents result with its id\.$/);
 	assert.doesNotMatch(content, /printed nothing/);
-	assert.match(body(await r.tool("oms_agents", { action: "result", id: details.run.id })), /\nbuilding\n/);
+	assert.match(body(await r.tool("oms_agents", { action: "result", id: details.runs[0].id })), /\nbuilding\n/);
 });
 
 run("`bash = false` leaves Pi's bash alone", async (r) => {

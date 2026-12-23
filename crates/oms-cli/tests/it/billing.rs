@@ -3352,6 +3352,8 @@ fn a_login_that_became_a_key_since_the_last_look_is_not_used() {
 fn a_probe_that_fails_does_not_make_a_key_account_free_to_pick() {
     let mut rig = Rig::new();
     rig.env.push(("MY_KEY".into(), KEY.into()));
+    // The probe never answers.
+    rig.env.push(("OMS_PROBE_SECS".into(), "3".into()));
     rig.config(
         "order = [\"codex-api\", \"agy\"]\n[billing]\nsubscription_only = false\n\
          require_paid_confirmation = false\n\

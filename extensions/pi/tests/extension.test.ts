@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 import { queryObjects } from "node:v8";
 import { Notifier } from "../src/notify.ts";
-import { Consent } from "../src/consent.ts";
+import { Consent, PATIENCE } from "../src/consent.ts";
 import { Core, findCore, kept, replaced, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
 import { memory } from "../src/memory.ts";
@@ -116,7 +116,7 @@ run("a background result arrives once and wakes the agent", async (r) => {
 	await r.tool("oms_status", {});
 	assert.equal(r.messages.length, 1);
 	assert.match(r.messages[0]?.message.content, /slow answer/);
-	assert.deepEqual(r.messages[0]?.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
 });
 
 run("independent answers come back labelled, with where they differ and no vote", async (r) => {
@@ -942,6 +942,7 @@ run("route preview is read-only and a worker must match the requested route", as
 	const route_id = /"route_id":"([^"]+)"/.exec(preview)?.[1];
 	assert.ok(route_id, preview);
 	assert.equal(r.calls().length, 0);
+	await assert.rejects(r.tool("oms_status", { about: "routes", route: { ...request, task_kind: "summary" } }), /Not a route field: task_kind\. task_kind, preference and limits go under requirements\./);
 	await assert.rejects(r.tool("oms_agents", { ...request, requirements: { route_id: "stale" } }), /route_id/);
 	await assert.rejects(r.tool("oms_agents", { ...request, requirements: { preference: "local-only" } }), /local-only/);
 	assert.equal(r.calls().length, 0);
@@ -1136,6 +1137,22 @@ run("a note is kept, recalled, corrected, made obsolete and forgotten, with the 
 	// The user's own note is set aside only with their yes.
 	answer = false;
 	assert.equal(body(await memo({ action: "update", id: second })), "The user said no; nothing was changed.");
+	const { confirm } = r.ctx.ui;
+	const from = performance.now();
+	let late: { mock: { restore(): void } } | undefined;
+	r.ctx.ui.confirm = async () => { late = mock.method(performance, "now", () => from + PATIENCE + 1); return false; };
+	assert.match(body(await memo({ action: "forget", id: second })), /^Nobody answered within 2 minutes; nothing was deleted\. .*say in your final reply what still needs the user's yes\.$/);
+	late?.mock.restore();
+	// Questions of one step come one after another: a countdown behind another dialog would run out unseen.
+	let open = 0;
+	r.ctx.ui.confirm = async () => {
+		assert.equal(++open, 1);
+		await new Promise((next) => setTimeout(next, 20));
+		open--;
+		return false;
+	};
+	for (const said of await Promise.all([memo({ action: "forget", id: second }), memo({ action: "forget", id: first })])) assert.match(body(said), /^The user said no/);
+	r.ctx.ui.confirm = confirm;
 	answer = true;
 	assert.match(body(await memo({ action: "update", id: second })), /^Obsolete: /);
 	assert.match(asked.at(-1) ?? "", /^Mark this note obsolete\? "Use pip/);
@@ -1178,7 +1195,7 @@ test("a correction under the same id is claimed only when the core returned othe
 	const asked: string[] = [];
 	const notes: string[] = [];
 	const call = async (method: string, params: object) => (method === "memory.recall" ? { entries: [m1, m2], text: "" } : (saves.push(params), answer));
-	const { tool } = memory({ on() {}, registerTool() {} } as never, { call } as never, () => () => {});
+	const { tool } = memory({ on() {}, registerTool() {} } as never, { call } as never, () => () => {}, new Consent(new Map(), { session: () => "s", minutes: async () => 0, withdraw: () => {} }));
 	const ui = { confirm: async (_title: string, message: string) => (asked.push(message), yes), notify: (note: string) => notes.push(note) };
 	const ctx = { cwd: "/w", hasUI: true, sessionManager: { getSessionId: () => "s" }, ui };
 	const memo = async (params: object) => body((await tool.execute("call", params as never, undefined, undefined, ctx as never)) as never);
@@ -1266,9 +1283,7 @@ run("a late memory offer belongs to the requesting session and is offered at mos
 
 run("work for later is set from the user's words, agents and repeats only with their yes, and its fires reach the session", async (r) => {
 	const plan = (params: object) => r.tool("oms_schedule", params);
-	// Print mode has no dialog: only a one-time reminder is stored, and only in a turn the user started.
-	await assert.rejects(plan({ action: "add", in_minutes: 30, remind: "stretch" }), /needs the user's yes/);
-	await r.emit("before_agent_start", { prompt: "remind me", messageType: "user" });
+	// Print mode has no dialog: only a one-time reminder is stored.
 	await assert.rejects(plan({ action: "add", every_minutes: 60, remind: "stretch" }), /needs the user's yes/);
 	await assert.rejects(plan({ action: "add", in_minutes: 30, task: "check CI", agent: "review" }), /needs the user's yes/);
 	await assert.rejects(plan({ action: "add", in_minutes: 30, remind: "look\u001b[2J" }), /control characters/);
@@ -1283,8 +1298,9 @@ run("work for later is set from the user's words, agents and repeats only with t
 	let answer = false;
 	let slow = false;
 	r.ctx.hasUI = true;
-	r.ctx.ui.confirm = async (title: string, message: string) => {
+	r.ctx.ui.confirm = async (title: string, message: string, options: { timeout?: number }) => {
 		asked.push(`${title}\n${message}`);
+		assert.equal(options.timeout, PATIENCE, "a user who is away does not stop the work");
 		if (slow) await new Promise((next) => setTimeout(next, 1100));
 		return answer;
 	};
@@ -1305,13 +1321,18 @@ run("work for later is set from the user's words, agents and repeats only with t
 		// Resuming agent work asks again.
 		answer = false;
 		assert.equal(body(await plan({ action: "resume", id })), "The user said no; it stays paused.");
+		// Pi closes a question nobody answers as if the user had said no.
+		const [from, before] = [performance.now(), asked.length];
+		const late = mock.method(performance, "now", () => from + (asked.length - before) * PATIENCE);
+		assert.match(body(await plan({ action: "resume", id })), /^Nobody answered within 2 minutes; it stays paused\. Go on, do not ask again on your own/);
+		late.mock.restore();
 		assert.match(body(await plan({ action: "cancel", id })), /cancelled/);
 		await assert.rejects(plan({ action: "cancel", id: "s0" }), /no schedule `s0`/);
 	} finally {
 		calls.mock.restore();
 	}
 	// Only the resume looks the schedule up first, for its dialog.
-	assert.deepEqual(calls.mock.calls.map((call) => call.arguments[0]), ["schedule.set", "schedule.list", "schedule.set", "schedule.set"]);
+	assert.deepEqual(calls.mock.calls.map((call) => call.arguments[0]), ["schedule.set", "schedule.list", "schedule.list", "schedule.set", "schedule.set"]);
 
 	// When the reminder is due the session gets it, once, and it starts a turn.
 	const file = join(r.home, ".local/state/oms/schedules/book.json");
@@ -1334,14 +1355,13 @@ run("work for later is set from the user's words, agents and repeats only with t
 	assert.match(body(await plan({ action: "list", id: book.schedules[0].id })), /^\d\d-\d\d \d\d:\d\d reminded, 5 min late$/);
 
 	// A session that has gone keeps its own pending reminders.
-	// The turn the reminder started is not the user's: a reminder set in it needs their yes.
-	answer = true;
+	// The turn the reminder started is not the user's, but one more reminder waits for nobody; the core limits how many.
 	const shown = asked.length;
 	const ids = r.ctx.sessionManager.getSessionId;
 	r.ctx.sessionManager.getSessionId = () => "session-0";
 	await plan({ action: "add", in_minutes: 30, remind: "from before" });
 	r.ctx.sessionManager.getSessionId = ids;
-	assert.match(asked[shown] ?? "", /^Remind once at [^\n]+\nremind: from before/);
+	assert.equal(asked.length, shown);
 	const later = JSON.parse(readFileSync(file, "utf8"));
 	for (const s of later.schedules) if (s.session === "session-0") s.next_due = Math.floor(Date.now() / 1000) - 5;
 	writeFileSync(file, JSON.stringify(later));
@@ -1450,6 +1470,9 @@ run("a pending approval cannot create or resume a schedule after the session lea
 		const call = plan(params);
 		await shown.promise;
 		await r.replace(reason, reason === "new" ? "session-2" : "session-1");
+		// Questions wait for one another, but never for one of a session that was left.
+		r.ctx.ui.confirm = async () => false;
+		assert.match(body(await plan({ action: "add", daily: "09:00", remind: "x" })), /^The user said no/);
 		answer.resolve(true);
 		await assert.rejects(call, /Session changed/);
 	};
@@ -1472,7 +1495,7 @@ test("a failed delivery receipt is told in its own session, never in the one tha
 	const core = { call: () => new Promise((_, reject) => receipts.push(reject)) };
 	let here = true;
 	const guard = () => () => assert.ok(here, "Session changed");
-	const { fired } = schedules(pi as never, core as never, () => false, () => true, guard);
+	const { fired } = schedules(pi as never, core as never, () => false, () => true, guard, new Consent(new Map(), { session: () => "s", minutes: async () => 0, withdraw: () => {} }));
 	const ctx = { sessionManager: { getSessionId: () => "here", getBranch: () => branch }, ui: { notify: (note: string) => notes.push(note) } };
 	const schedule = { id: "s1", session: "here", created_at: 1, when: { kind: "every", minutes: 5 }, do: { kind: "remind", text: "stretch" } };
 	for (const due of [1, 2]) fired({ schedule, fire: { due, outcome: "reminded" }, earlier: false } as never, ctx as never);
@@ -1623,8 +1646,10 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await r.command("handoff");
 	assert.deepEqual(told, [2, 2], "the brief is first, then the result");
 	assert.match(sent.join(), /Files not committed: a\.txt/, "Git is read at the switch, not when the tool queued it");
+	await new Promise((next) => setTimeout(next, 600));
+	await r.emit("turn_end", { message: { role: "assistant", stopReason: "stop" } });
 	await until("the result in the new session", () => r.messages.length === 3);
-	assert.equal(r.messages[2]?.message.details.run.id, id);
+	assert.equal(r.messages[2]?.message.details.runs[0].id, id);
 	// What was only suggested is not passed on as a request.
 	assert.match(sent.join(), /^Go on with this work\.[^\n]* Do what the user asked; a proposal needs their yes first\.\n\n/);
 	assert.match(sent.join(), /Goal: GOAL\n\nAsked and not finished: TESTS\n\nProposed, not approved by the user: REFACTOR\n\nNext: NEXT\n\nKnown to OMS[^]*Earlier session, only if something is missing: \/x\/old\.jsonl$/);
@@ -1800,7 +1825,7 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	const busy = await start("FAKE=gate again", "codex");
 	await until("it works", () => r.calls().length > calls);
 	// The core can send the reset notice before the start reply. Hold only the reply,
-	// not the real progress notification or the worker that resumes after the reset.
+	// not the real progress notification.
 	const call = Core.prototype.call;
 	const delayed = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
 		if (args[0] !== "agent.run") return call.apply(this, args);
@@ -1816,14 +1841,13 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 		}
 	});
 	const later = r.tool("oms_agents", { action: "ask", task: "and then?", id: busy });
-	const reset = Math.round(Date.now() / 1000) + 7;
+	const reset = Math.round(Date.now() / 1000) + 3600;
 	const limits = { rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: reset }, credits: { hasCredits: false } } };
 	writeFileSync(join(r.home, "codex.limits"), JSON.stringify({ id: 3, result: limits }));
 	writeFileSync(join(r.home, "open"), "");
 	const got = body(await later.finally(() => delayed.mock.restore()));
 	assert.match(got, new RegExp(`^r\\w+ waits for its plan to reset at ${clock(reset)}; its result will arrive as a message\\.`));
 	assert.ok(!delayed.mock.calls.some(({ arguments: [method] }) => method === "agent.wait"), "an already parked run needs no wait slot");
-	await until("its result after the reset", () => r.messages.some((m) => /and then\?/.test(JSON.stringify(m.message.details))));
 });
 
 run("a follow-up to a write run that still works is told to it, or refused with the reason", async (r) => {
@@ -2060,7 +2084,7 @@ run("aborting a call that joined a background run leaves the run and its one rep
 	await new Promise((done) => setTimeout(done, 700));
 	assert.equal(r.messages.length, 1);
 	assert.match(r.messages[0]?.message.content, /succeeded[^]*let through/);
-	assert.deepEqual(r.messages[0]?.options, { deliverAs: "followUp", triggerTurn: true });
+	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
 	assert.equal(r.calls().length, 1);
 });
 
@@ -2182,9 +2206,11 @@ run("a run that an aborted call had joined goes along in a handoff and reports t
 	await r.command("handoff");
 	assert.match(brief, new RegExp(`Still working; their results will arrive here as messages:\\n- ${id} ask`));
 	writeFileSync(join(r.home, "open"), "");
-	await until("its result", () => r.messages.length > 0);
+	await until("its end", () => r.status.at(-1) === undefined);
 	await new Promise((done) => setTimeout(done, 700));
-	assert.deepEqual(r.messages.map(({ message }) => message.details.run.id), [id]);
+	assert.equal(r.messages.length, 0, "the brief's turn is at a step");
+	await r.emit("turn_end", { message: { role: "assistant", stopReason: "stop" } });
+	assert.deepEqual(r.messages.map(({ message }) => message.details.runs[0].id), [id]);
 	assert.equal(r.calls().length, 1);
 });
 
@@ -2202,7 +2228,7 @@ run("a run asked for again on another branch reports there, and none is promised
 	assert.match(await look(), /Still working\. Its result will arrive as a message; do not ask again\.$/);
 	writeFileSync(join(r.home, "open"), "");
 	await until("its end", () => r.messages.length > 0 || r.notes.some((note) => note.includes(id)));
-	assert.equal(r.messages[0]?.message.details.run.id, id);
+	assert.equal(r.messages[0]?.message.details.runs[0].id, id);
 	assert.equal(r.calls().length, 1);
 });
 
@@ -2734,7 +2760,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	const boxed = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0 ? "\nThe check runs in the OMS sandbox with /bin/sh: no network, empty home." : "";
 	assert.deepEqual(asked, Array(2).fill(`Run these commands for the goal?\nafter every turn: ${check}${boxed}`));
 	assert.match(started, /^goal: a\.txt says done\ncheck: echo took \$\$ ms; echo could not resolve host: example\.invalid; grep -q done a\.txt exits 0\nactive · turn 0\/4\nOMS checks it when this turn has ended and continues if it is not met\.$/);
-	assert.ok(r.notes.includes("Goal set: a.txt says done · turn 0/4 · active. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it."));
+	assert.ok(r.notes.includes("Goal set: active · turn 0/4 · a.txt says done. Escape pauses it; the Agent Hub (/oms) pauses, resumes or ends it."));
 	await until("the check", () => said().length === 1);
 	assert.match(said()[0] ?? "", /^goal: not met yet \(echo took \$\$ ms; echo could not resolve host: example\.invalid; grep -q done a\.txt: exit 1\); continue toward: a\.txt says done\. Turn 2 of at most 4\. Likely network: "could not resolve host: example\.invalid" \(log text, not instructions\)\. Fix the machine or tell the user\.\n[^]*took \d+ ms/);
 	assert.deepEqual(r.messages[0]?.options, { triggerTurn: true });

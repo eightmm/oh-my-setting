@@ -74,6 +74,6 @@ that no soak is running before you remove it.
 
 **Not covered:** real providers and logins, Pi and Kiro workers, the Bubblewrap boundary,
 systemd timers and scheduled agent work, remote machines, a full disk, and a reboot. The
-due time of the immediate reminder is edited in the store under the core's lock; only
+due time of the immediate reminder is edited, and the reminders are dated a day back so that the daily limit does not end the run, in the store under the core's lock; only
 the other one waits for real. Suspending the computer stops the monotonic clock but not
 the wall clock: compare `elapsed_s` with `wall_s`.

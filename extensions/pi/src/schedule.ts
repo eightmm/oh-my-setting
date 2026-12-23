@@ -5,7 +5,7 @@ import { statSync } from "node:fs";
 import { join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { SessionGuard } from "./consent.ts";
+import { type Consent, denied, type SessionGuard } from "./consent.ts";
 import { type Core, stateRoot } from "./core.ts";
 import * as format from "./format.ts";
 import { inspect } from "./main.ts";
@@ -45,7 +45,7 @@ export function when(s: Schedule): string {
 	}
 }
 
-const work = (s: Schedule) =>
+export const work = (s: Schedule) =>
 	s.do.kind === "remind" ? `remind: ${s.do.text}` : `${s.do.action}${s.do.provider ? ` on ${s.do.provider}` : ""}${s.do.model ? `, ${s.do.model}` : ""}: ${s.do.task}`;
 /** Each line starts with "| ", so none can pass for OMS's own. */
 const quote = (words: string) => format.clean(words).split("\n").map((l) => `| ${l}`).join("\n");
@@ -87,10 +87,8 @@ function question(s: Schedule, immediate = false): [string, string] {
 	return [title, format.clean(`${work(s)}\nWhen: ${when(s)}${first}${end}${who}`)];
 }
 
-export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () => boolean, limited: () => boolean, sessionGuard: SessionGuard) {
+export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () => boolean, limited: () => boolean, sessionGuard: SessionGuard, consent: Pick<Consent, "confirmed">) {
 	const text = (body: string) => ({ content: [{ type: "text" as const, text: body }], details: {} });
-	// Whether the user's own message started this turn and nothing else came into it since.
-	let asked = false;
 	const tool = defineTool({
 		name: "oms_schedule",
 		label: "OMS schedule",
@@ -127,9 +125,8 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			const { cwd } = ctx;
 			// The dialog is where the user's yes comes from; without one nothing that needs it is stored.
 			const yes = async ([title, message]: [string, string]) => {
-				current();
 				if (!ctx.hasUI) throw new Error("This needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was scheduled. A one-time reminder needs none.");
-				return ctx.ui.confirm(title, message, signal ? { signal } : undefined);
+				return consent.confirmed(ctx, current, title, message, signal);
 			};
 			if (action === "list" && id) {
 				const [s] = (await core.call("schedule.list", { id })).schedules;
@@ -148,7 +145,8 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 				const s = action === "resume" ? (await core.call("schedule.list", { id })).schedules[0] : undefined;
 				if (action === "resume" && !s) throw new Error(`no schedule \`${id}\``);
 				const ask = !!s && (s.do.kind === "agent" || s.when.kind === "every" || s.when.kind === "daily");
-				if (ask && !(await yes(question(s)))) return text("The user said no; it stays paused.");
+				const answer = ask ? await yes(question(s)) : "yes";
+				if (answer !== "yes") return text(denied(answer, "it stays paused"));
 				current();
 				const { schedule } = await core.call("schedule.set", { id, op: action, ...(ask ? { approved: true } : {}) });
 				return text(line(schedule));
@@ -160,12 +158,11 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			const request: ScheduleRequest = { session, cwd, ...(agent ? { action: agent } : {}) };
 			for (const key of ASKED) if (params[key] !== undefined) Object.assign(request, { [key]: params[key] });
 			const { schedule: shown, needs_approval, digest } = await core.call("schedule.set", { ...request, dry_run: true });
-			// A reminder set in a turn the user did not start could start the next turn itself.
-			const ask = needs_approval || !asked;
 			const immediate = request.in_minutes === 0;
-			if (ask && !(await yes(question(shown, immediate)))) return text("The user said no; nothing was scheduled.");
+			const answer = needs_approval ? await yes(question(shown, immediate)) : "yes";
+			if (answer !== "yes") return text(denied(answer, "nothing was scheduled"));
 			current();
-			const { schedule, note } = await core.call("schedule.set", { ...request, ...(ask ? { approved: true, digest: digest ?? undefined, until: shown.until ?? undefined } : {}) });
+			const { schedule, note } = await core.call("schedule.set", { ...request, ...(needs_approval ? { approved: true, digest: digest ?? undefined, until: shown.until ?? undefined } : {}) });
 			const saved = text(`Scheduled: ${line(schedule)}${note ? `\n${format.clean(note)}` : ""}`);
 			// It is already saved. A late reply must not move a shared core's
 			// inbox back to the outgoing session or invite a second submission.
@@ -222,7 +219,6 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			pi.sendMessage(message, { triggerTurn: false });
 			reconcile(ctx);
 		} else {
-			asked = false;
 			pi.sendMessage(message, { deliverAs: "followUp", triggerTurn: true });
 		}
 	}
@@ -233,10 +229,5 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 		void core.call("schedule.list", { session: ctx.sessionManager.getSessionId(), cwd: ctx.cwd }).catch(() => {});
 	}
 
-	/** A turn starts, or something not the user's comes into it. */
-	const begin = (user: boolean) => {
-		asked = user;
-	};
-
-	return { tool, fired, arrive, begin };
+	return { tool, fired, arrive };
 }

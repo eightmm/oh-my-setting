@@ -110,6 +110,10 @@ export default function oms(pi: ExtensionAPI): void {
 	/** Ended runs that wait for others to share their message. */
 	const ready = new Map<string, { run: Run; kind: Told }>();
 	let soon: NodeJS.Timeout | undefined;
+	/** Ended groups that wait for the end of a step, as `ready` runs do. */
+	const reports: ReturnType<typeof groupMessage>[] = [];
+	/** Whether a turn goes on. Not `isIdle`, which also says no while a compaction runs and no turn's end follows. */
+	let working = false;
 	const owners = kept?.owners ?? new Map<string, string>();
 	const owner = (run: Run) => owners.get(run.id) ?? run.session;
 	const anchors = kept?.anchors ?? new Map<string, string>();
@@ -320,16 +324,16 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`Group ${group.id} of another session ended. oms_team result shows it.`, "info");
 			return;
 		}
-		const result = { customType: "oms-result", content: format.group(report), display: true, details: { group } };
+		const result = groupMessage(report);
 		if (goal.limited()) {
 			defer(context, result);
 			context.ui.notify(`Group ${group.id} ended. Model limit: result held for the next turn.`, "warning");
 			return;
 		}
-		scheduling.begin(false);
-		const failed = !!group.combined?.conflicts.length || !!group.combined?.omitted.length || group.parts.some((p) => p.state === "failed" || p.state === "blocked" || p.state === "interrupted");
-		pi.sendMessage(result, { deliverAs: failed ? "steer" : "followUp", triggerTurn: true });
+		if (working) reports.push(result);
+		else pi.sendMessage(result, { deliverAs: "steer", triggerTurn: true });
 	}
+	const groupMessage = (report: GroupReport) => ({ customType: "oms-result", content: format.group(report), display: true, details: { group: report.group } });
 
 	function fresh(): void {
 		if (!stale) return;
@@ -501,11 +505,39 @@ export default function oms(pi: ExtensionAPI): void {
 	/** The regular end of a wait for company: with what the looks found, unless the session went first. */
 	function due(): void {
 		const timer = soon;
-		void Promise.all(looks.values()).then(() => soon === timer && flush(false));
+		void Promise.all(looks.values()).then(() => {
+			if (soon !== timer) return;
+			soon = undefined;
+			if (!working || ![...ready.values()].some(waking)) flush();
+		});
+	}
+	const waking = ({ run, kind }: { run: Run; kind: Told }) => run.status !== "succeeded" || kind === "result";
+
+	/**
+	 * The end of a step of the model, where Pi waits for this before it reads its queue. Pi takes one
+	 * message a step from it, so OMS adds one at most: what the user typed is never behind a row of results.
+	 */
+	pi.on("turn_end", ({ message }, ctx) => {
+		// After an error or an abort Pi reads no queue, and Escape empties it.
+		if (ctx.signal?.aborted) return;
+		if (message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted")) return;
+		if (ready.size && !soon) return flush();
+		const report = reports.shift();
+		if (report) pi.sendMessage(report, { deliverAs: "steer", triggerTurn: true });
+	});
+	pi.on("agent_start", () => void (working = true));
+
+	/** What no end of a step took: a turn that failed is followed by one that reads it, one the user stopped is not. */
+	function rest(stopped: boolean): void {
+		for (const report of reports.splice(0)) {
+			if (stopped || goal.limited()) defer(context, report);
+			else pi.sendMessage(report, { deliverAs: "steer", triggerTurn: true });
+		}
+		if (ready.size && !soon) flush(false, stopped);
 	}
 
 	/** A session that is being left gets them without a turn. */
-	function flush(leaving = false): void {
+	function flush(leaving = false, stopped = false): void {
 		clearTimeout(soon);
 		soon = undefined;
 		const all = [...ready.values()].filter(({ run }) => {
@@ -515,18 +547,15 @@ export default function oms(pi: ExtensionAPI): void {
 		});
 		ready.clear();
 		if (!all.length) return;
-		const critical = all.some(({ run }) => run.status !== "succeeded");
-		const wakes = !leaving && (critical || all.some(({ kind }) => kind === "result"));
+		const wakes = !leaving && all.some(waking);
 		const result = message(all.map(({ run }) => run));
 		for (const { run } of all) forget(run.id);
-		if (wakes && goal.limited()) {
+		if (wakes && (stopped || goal.limited())) {
 			defer(context, result);
-			context?.ui.notify(`Model limit: ${all.map(({ run }) => `${run.id} ${run.status}`).join(", ")}. Held for the next turn.`, "warning");
+			context?.ui.notify(`${stopped ? "You stopped the turn" : "Model limit"}: ${all.map(({ run }) => `${run.id} ${run.status}`).join(", ")}. Held for the next turn.`, "warning");
 			return;
 		}
-		if (wakes) scheduling.begin(false);
-		const deliverAs = critical ? "steer" : "followUp";
-		pi.sendMessage(result, wakes ? { deliverAs, triggerTurn: true } : { triggerTurn: false });
+		pi.sendMessage(result, wakes ? { deliverAs: "steer", triggerTurn: true } : { triggerTurn: false });
 		if (wakes || leaving) return;
 		const what = all.map(({ run }) => `${format.who(run)} succeeded in ${format.seconds(run)}s`);
 		context?.ui.notify(what.join("; "), "info");
@@ -551,7 +580,7 @@ export default function oms(pi: ExtensionAPI): void {
 		customType: "oms-result",
 		content: runs.map((run) => [format.report(run), notes.get(run.id)].filter(Boolean).join("\n")).join("\n\n"),
 		display: true,
-		details: { run: runs[0], runs },
+		details: { runs },
 	});
 
 	function lost(reason: string): void {
@@ -895,7 +924,7 @@ export default function oms(pi: ExtensionAPI): void {
 			return run;
 		},
 		waiting: () =>
-			ready.size > 0 ||
+			ready.size > 0 || reports.length > 0 ||
 			[...background].some(([id, kind]) => {
 				const run = live.get(id);
 				return kind !== "advice" && !away.has(id) && run !== undefined && owner(run) === context?.sessionManager.getSessionId();
@@ -1085,8 +1114,8 @@ export default function oms(pi: ExtensionAPI): void {
 	// Its hooks come before the advisor's below, which then shares its looks.
 	const { look, tool: changesTool } = changes(pi, core);
 	pi.registerTool({ ...teamTool, exposure: "deferred" });
-	const { tool: memoryTool } = memory(pi, core, sessionGuard);
-	const scheduling = schedules(pi, core, () => stale, goal.limited, sessionGuard);
+	const { tool: memoryTool } = memory(pi, core, sessionGuard, consent);
+	const scheduling = schedules(pi, core, () => stale, goal.limited, sessionGuard, consent);
 
 	/** Whether the user has other computers; while that is unknown their tool stays findable. */
 	let machinesHere: boolean | undefined;
@@ -1128,11 +1157,11 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const troubled = (ctx: ExtensionContext) => (error: Error) => ctx.ui.notify(`Advisor: ${error.message}`, "warning");
 	pi.on("before_agent_start", (event, ctx) => {
-		scheduling.begin(event.messageType === "user");
 		return advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx));
 	});
 	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError, event.content));
 	pi.on("agent_settled", async ({ aborted }, ctx) => {
+		working = false;
 		try {
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;
 			const found = await advisor.settle(look(ctx));
@@ -1146,6 +1175,7 @@ export default function oms(pi: ExtensionAPI): void {
 			troubled(ctx)(error as Error);
 		}
 		passing.settled(aborted, ctx);
+		if (!passing.waiting) rest(aborted);
 		// A check can take long; Pi need not wait for it.
 		void goal.settled(ctx, aborted);
 	});
@@ -1161,6 +1191,7 @@ export default function oms(pi: ExtensionAPI): void {
 		// Without live agents a new core is as good, and it may be a newer one.
 		// After a reload the same session goes on and can be woken as usual.
 		if (event.reason !== "reload") flush(true);
+		for (const report of reports.splice(0)) pi.sendMessage(report, { triggerTurn: false });
 		hold();
 		// A group can still be checking its integrated patch after its final worker left.
 		if (event.reason === "quit" || (!live.size && !groups.size)) return core.close();

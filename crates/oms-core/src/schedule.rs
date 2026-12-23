@@ -39,6 +39,10 @@ const SCHEMA: u32 = 1;
 /// Schedules that have not ended, at most.
 const MOST: usize = 50;
 const HISTORY: usize = 50;
+/// One-time reminders a session may set in [`DAY`]: they need no yes, and each
+/// starts a turn that could set the next.
+const REMINDERS: usize = 20;
+const DAY: i64 = 86_400;
 /// Ended schedules kept, at most.
 const ENDED: usize = 100;
 const PENDING: usize = 20;
@@ -523,6 +527,20 @@ pub fn add(store: &Store, mut schedule: Schedule, approved: bool) -> Result<Sche
             return Err(Failure::new(
                 FailureKind::LimitReached,
                 format!("{MOST} schedules are set already; cancel one first"),
+            ));
+        }
+        let recent = all.iter().filter(|s| {
+            !s.needs_approval()
+                && s.session == schedule.session
+                && s.created_at > schedule.created_at - DAY
+        });
+        if !schedule.needs_approval() && recent.count() >= REMINDERS {
+            return Err(Failure::new(
+                FailureKind::LimitReached,
+                format!(
+                    "this session set {REMINDERS} one-time reminders within a day; tell the user \
+                     what is left, or propose a repeating schedule, which they approve"
+                ),
             ));
         }
         all.push(schedule.clone());
