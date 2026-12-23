@@ -445,10 +445,6 @@ impl Store {
     }
 
     /// Live runs whose owner died.
-    pub fn orphans(&self) -> Result<Vec<RunRecord>> {
-        self.scan_orphans(|_| {})
-    }
-
     pub(crate) fn scan_orphans(&self, unread: impl FnMut(String)) -> Result<Vec<RunRecord>> {
         Ok(self.newest(
             self.run_ids()?,

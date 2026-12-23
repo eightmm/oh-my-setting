@@ -330,7 +330,7 @@ impl Manager {
                 match tokio::time::timeout(most, shared).await {
                     Ok(shared) => shared,
                     Err(_) => {
-                        let kept = cache::kept(&self.store, name).and_then(|k| k.value);
+                        let kept = cache::peek(&self.store, name).and_then(|k| k.value);
                         return self.standing(login, kept, late());
                     }
                 }
@@ -352,7 +352,7 @@ impl Manager {
             }
             _ => match probe(None).await {
                 Ok(status) => status,
-                Err(why) => return self.late(login, Some(why)),
+                Err(why) => return self.late(login, why),
             },
         };
         status.read = Some(started);
@@ -363,7 +363,7 @@ impl Manager {
     /// read, saying so, and billing is judged on it; after that nothing is known.
     fn standing(&self, login: &Login, kept: Option<Status>, why: Failure) -> Status {
         let Some(mut status) = kept.filter(|s| kept_for(s) > 0) else {
-            return self.late(login, Some(why));
+            return self.late(login, why);
         };
         let age = status
             .quota
@@ -386,7 +386,7 @@ impl Manager {
 
     /// A CLI that did not answer: nothing known, as after a probe that failed. Its last
     /// reading stays in the cache for `doctor`, but billing is not judged on it.
-    fn late(&self, login: &Login, why: Option<Failure>) -> Status {
+    fn late(&self, login: &Login, why: Failure) -> Status {
         let mut status = Status {
             provider: login.kind.id().into(),
             program: login.kind.find(&self.cfg),
@@ -396,10 +396,7 @@ impl Manager {
         if login.account.metered {
             status.billing = Billing::Metered;
         }
-        status
-            .notes
-            .extend(why.as_ref().map(|why| why.message.clone()));
-        status.unread = why.map(|why| why.message);
+        status.unread(why.message);
         status
     }
 
@@ -497,12 +494,7 @@ impl Manager {
         let mut statuses = self.routing_statuses(&names, local, &req).await?;
         // Discovery without an automatic local lane may still show the
         // loopback catalog. Do not overwrite the planner's health readings.
-        if local.is_none()
-            && req
-                .requirements
-                .preference
-                .unwrap_or(self.cfg.routing.preference)
-                != Preference::SubscriptionOnly
+        if local.is_none() && req.requirements.preferred(&self.cfg) != Preference::SubscriptionOnly
         {
             crate::provider::pi::panel_health(&mut statuses).await;
         }
@@ -740,10 +732,7 @@ impl Manager {
         req: &RunRequest,
         status: impl Fn(&str) -> Option<Status>,
     ) -> Option<&'static str> {
-        let pref = req
-            .requirements
-            .preference
-            .unwrap_or(self.cfg.routing.preference);
+        let pref = req.requirements.preferred(&self.cfg);
         if pref == Preference::SubscriptionOnly {
             return None;
         }
@@ -955,7 +944,7 @@ impl Manager {
                 .get(id)
                 .is_some_and(|(count, last)| *count >= 2 && now - last < 600)
         };
-        let mut plan = routing::plan_over(
+        let mut plan = routing::plan(
             &want,
             wanted,
             statuses,
@@ -1089,23 +1078,15 @@ impl Manager {
         let kept =
             serde_json::json!({"request": req, "since": since, "parks": times, "unpaid": unpaid});
         let _ = self.store.put(id, "request.json", &kept.to_string());
-        let activity = "waiting for reset".to_string();
         let parked = self.update(id, |run| {
             run.enter(RunStatus::Waiting);
-            run.activity = Some(activity.clone());
+            run.activity = Some("waiting for reset".into());
             run.resume_at = Some(at);
         });
         // Its record says when it waits for, which no event of its log carries.
         let _ = self.save_live(id);
         if let (Some(tx), Some(run)) = (&self.notices, parked) {
-            let notice = Notice::Progress {
-                id: id.into(),
-                activity,
-                status: run.status,
-                resume_at: Some(at),
-                seq: run.seq,
-            };
-            let _ = tx.send(notice).await;
+            let _ = tx.send(Notice::progress(&run)).await;
         }
         // A moment after the reset, so that the provider counts it too.
         let wake = (at - crate::now()).max(0) as u64 + 5;

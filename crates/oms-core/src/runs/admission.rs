@@ -60,10 +60,7 @@ impl Manager {
                 "task must be 1 to {MAX_TASK} bytes"
             )));
         }
-        let cwd = std::fs::canonicalize(&req.cwd)
-            .ok()
-            .filter(|p| p.is_dir())
-            .ok_or_else(|| Failure::invalid(format!("not a directory: {}", req.cwd)))?;
+        let cwd = crate::directory(&req.cwd)?;
         req.cwd = cwd.display().to_string();
         self.author_of(&mut req).await?;
         if req.continue_run.is_some() && req.mode() == Mode::Write {

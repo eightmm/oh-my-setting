@@ -22,7 +22,7 @@ pub use evidence::evidence;
 use evidence::finished_before;
 pub(crate) use evidence::{automatic, for_job, receipt, refresh, reserve};
 pub(crate) use storage::worker_budget;
-pub use storage::{elsewhere, get, workers};
+pub use storage::{elsewhere, get};
 use transition::apply;
 
 /// Turns when none are named, and the most a goal gets.

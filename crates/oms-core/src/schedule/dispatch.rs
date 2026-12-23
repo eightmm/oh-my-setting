@@ -234,25 +234,13 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
                     id: s.id.clone(),
                     due,
                     request: RunRequest {
-                        requirements: Default::default(),
                         action: *action,
                         task: task.clone(),
                         cwd: s.cwd.clone(),
                         provider: provider.clone(),
                         model: model.clone(),
-                        effort: None,
-                        profile: None,
-                        mode: None,
-                        timeout_secs: None,
-                        continue_run: None,
-                        of: None,
-                        base: None,
-                        accounts: Vec::new(),
-                        paid: None,
-                        standing: None,
-                        verify: None,
-                        main_provider: None,
                         session: s.session.clone(),
+                        ..Default::default()
                     },
                 });
             }

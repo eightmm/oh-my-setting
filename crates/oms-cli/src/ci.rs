@@ -334,11 +334,7 @@ async fn now(store: &Store, here: &Here) -> Result<Verdict> {
     };
     match &seen.pull {
         Some(pull) if github::over(pull) => {
-            text = format!(
-                "PR #{} is {}. {text}",
-                pull.number,
-                clean(&pull.state, false)
-            )
+            text = format!("{}. {text}", state_of(pull));
         }
         Some(pull) => {
             good &= pull.unresolved == 0 && pull.review.as_deref() != Some("changes_requested");

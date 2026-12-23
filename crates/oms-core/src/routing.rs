@@ -325,20 +325,7 @@ pub struct Excluded {
 }
 
 /// Looks at `ids` in this order. `history` is used only where it can change the order.
-pub fn plan(
-    want: &Want<'_>,
-    ids: &[&str],
-    statuses: &[Status],
-    cfg: &Config,
-    project: &Project,
-    shaky: &dyn Fn(&str) -> bool,
-    history: Option<&crate::store::Store>,
-) -> Result<Plan> {
-    let recent = history.map(|store| crate::usage::Recent::new(store, want.action, want.mode));
-    plan_over(want, ids, statuses, cfg, project, shaky, recent.as_ref())
-}
-
-pub(crate) fn plan_over(
+pub(crate) fn plan(
     want: &Want<'_>,
     ids: &[&str],
     statuses: &[Status],
@@ -347,6 +334,7 @@ pub(crate) fn plan_over(
     shaky: &dyn Fn(&str) -> bool,
     history: Option<&crate::usage::Recent>,
 ) -> Result<Plan> {
+    let pref = want.requirements.preferred(cfg);
     let main = want.main_provider.and_then(vendor);
     let mut excluded = Vec::new();
     let mut ranked = Vec::new();
@@ -441,10 +429,6 @@ pub(crate) fn plan_over(
             .iter()
             .any(|m| m.billing == Some(Billing::Local))
     {
-        let pref = want
-            .requirements
-            .preference
-            .unwrap_or(cfg.routing.preference);
         let prefer = matches!(pref, Preference::PreferLocal | Preference::LocalOnly);
         let automatic = lane(want)
             .map_err(|why| {
@@ -493,10 +477,6 @@ pub(crate) fn plan_over(
         }
     }
     ranked.sort_by_key(|(rank, _, _)| *rank);
-    let pref = want
-        .requirements
-        .preference
-        .unwrap_or(cfg.routing.preference);
     let history = history.filter(|_| {
         cfg.routing.history
             && ranked.len() > 1
@@ -619,13 +599,7 @@ pub(crate) fn plan_over(
         }
     }
     if choices.is_empty() {
-        if want
-            .requirements
-            .preference
-            .unwrap_or(cfg.routing.preference)
-            == Preference::LocalOnly
-            && excluded.is_empty()
-        {
+        if pref == Preference::LocalOnly && excluded.is_empty() {
             return Err(aside.map(|s| s.reason).unwrap_or_else(|| {
                 Failure::new(
                     FailureKind::PermissionDenied,
@@ -1055,7 +1029,7 @@ pub(crate) fn candidate(
     }
     let req = &want.requirements;
     let cost = model.billing.unwrap_or(status.billing);
-    match req.preference.unwrap_or(cfg.routing.preference) {
+    match req.preferred(cfg) {
         Preference::LocalOnly if !model.on_this_host() => {
             return refuse(
                 FailureKind::PermissionDenied,
@@ -1194,11 +1168,7 @@ fn pick_model(
     let excluded = settings.exclude.clone().unwrap_or_default();
     // A model paid for otherwise than the account, or on the user's own computers, runs
     // only when it is named.
-    let own = |m: &ModelInfo| {
-        m.billing.is_none_or(|b| {
-            b == status.billing && matches!(b, Billing::Subscription | Billing::Metered)
-        })
-    };
+    let own = |m: &ModelInfo| crate::catalog::elsewhere(status, m).is_none();
     // A verify passes over the model that made the result under check.
     let author = want.author.filter(|a| a.login == status.id);
     let omitted = |m: &ModelInfo| excluded.iter().any(|x| m.id.contains(x.as_str()));
@@ -2467,7 +2437,7 @@ mod tests {
         let over = |w: &Want<'_>, recent: &Recent| {
             let ids = w.provider.map_or(vec!["codex", "claude"], |id| vec![id]);
             let (cfg, project) = (Config::default(), Project::default());
-            super::plan_over(w, &ids, &s, &cfg, &project, &|_| false, Some(recent)).unwrap()
+            super::plan(w, &ids, &s, &cfg, &project, &|_| false, Some(recent)).unwrap()
         };
         let fresh = || Recent::new(&store, w.action, w.mode);
         let first = over(&w, &fresh());

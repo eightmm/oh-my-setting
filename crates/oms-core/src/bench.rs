@@ -297,15 +297,6 @@ fn scalar(value: &Value) -> Option<String> {
     }
 }
 
-/// Read conditions and an optional metric from a JSON results file.
-pub fn read_meta(
-    text: &str,
-    metric: &str,
-    picks: &[(String, String)],
-) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
-    read_fields(&parse_meta(text)?, metric, picks)
-}
-
 fn parse_meta(text: &str) -> std::result::Result<Value, String> {
     serde_json::from_str(text).or_else(|e| {
         // Python writes NaN where JSON has none; only the fields read must be finite.
@@ -574,13 +565,6 @@ pub fn at(r: &Record) -> String {
 }
 
 /// The conditions of a run, with the GPUs Slurm gave where nobody said otherwise.
-pub fn conditions(r: &Record) -> BTreeMap<String, String> {
-    comparison_fields(r)
-        .into_iter()
-        .map(|(k, v)| (k.to_owned(), v.into_owned()))
-        .collect()
-}
-
 // Comparing a history need not copy every condition of every record.
 fn comparison_fields(r: &Record) -> BTreeMap<&str, Cow<'_, str>> {
     let given = r.conditions.iter().map(|(k, v)| (&k[..], v.into()));
@@ -1328,6 +1312,14 @@ pub fn recent(all: &[Record], now: i64, most: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_meta(
+        text: &str,
+        metric: &str,
+        picks: &[(String, String)],
+    ) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
+        read_fields(&parse_meta(text)?, metric, picks)
+    }
 
     fn read(text: &str) -> Option<f64> {
         read_value(text, "name").map(|(number, _)| number.parse().unwrap())
@@ -2292,7 +2284,7 @@ mod tests {
         let mut given = job("a100");
         given.conditions.insert("gpu_model".into(), "H100".into());
         given.conditions.insert("gpu_count".into(), "2".into());
-        assert_eq!(conditions(&given)["gpu_model"], "H100");
+        assert_eq!(comparison_fields(&given)["gpu_model"], "H100");
         assert_eq!(
             disagreements(&given),
             ["gpu_model H100 was given; Slurm gave the job a100"]

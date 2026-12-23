@@ -40,19 +40,6 @@ pub fn cut_start(text: &str, width: usize) -> String {
     format!("…{keep}")
 }
 
-/// Seconds in their largest whole unit: `45s`, `12m`, `3h`, `2d`; below zero as `0s`.
-pub fn age(secs: i64) -> String {
-    if secs < 60 {
-        format!("{}s", secs.max(0))
-    } else if secs < 3600 {
-        format!("{}m", secs / 60)
-    } else if secs < 86400 {
-        format!("{}h", secs / 3600)
-    } else {
-        format!("{}d", secs / 86400)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -73,18 +60,5 @@ mod tests {
         assert_eq!(cut_start("short", 10), "short");
         assert_eq!(cut_start("abc", 1), "…");
         assert_eq!(cut_start("abc", 0), "");
-    }
-
-    #[test]
-    fn age_cases() {
-        assert_eq!(age(-5), "0s");
-        assert_eq!(age(0), "0s");
-        assert_eq!(age(59), "59s");
-        assert_eq!(age(60), "1m");
-        assert_eq!(age(3599), "59m");
-        assert_eq!(age(3600), "1h");
-        assert_eq!(age(86399), "23h");
-        assert_eq!(age(86400), "1d");
-        assert_eq!(age(200000), "2d");
     }
 }

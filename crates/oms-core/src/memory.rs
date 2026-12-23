@@ -414,10 +414,7 @@ fn bucket(e: &Entry) -> (u8, Option<&str>, usize) {
 }
 
 /// Keeps a note, or says why not. `true` when it was already known.
-pub fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
-    save_with_run(store, place, s, None)
-}
-
+///
 /// Resolve the citation before taking the notes lock. Do not disclose a run
 /// belonging to another session or directory, even by the error it returns.
 pub(crate) fn citation(store: &Store, cwd: &Path, session: &str, id: &str) -> Result<RunRecord> {
@@ -701,19 +698,6 @@ fn words(text: &str, least: usize) -> Vec<String> {
 /// of one or two letters (in, is, to) would match most notes, so they do not count.
 /// Automatic suggestions omit unverified environment guesses needing a recheck
 /// unless the prompt matches. A secret in the query is redacted before matching.
-pub fn recall(
-    store: &Store,
-    place: &Place,
-    query: Option<&str>,
-    obsolete: bool,
-    fill: bool,
-) -> Result<Vec<Entry>> {
-    Ok(ranked(store, place, query, obsolete, fill)?
-        .into_iter()
-        .map(|(_, entry)| entry)
-        .collect())
-}
-
 /// Distinct matching words for this request only. No usable query means no score.
 pub(crate) fn ranked(
     store: &Store,
@@ -827,10 +811,6 @@ impl Entry {
 
 /// One line each, at most `most` within `budget` UTF-8 bytes; the rest are counted.
 /// A note not confirmed for over a month says how long ago that was.
-pub fn lines(entries: &[Entry], most: usize, budget: usize) -> String {
-    lines_at(entries, most, budget, crate::now())
-}
-
 pub(crate) fn lines_at(entries: &[Entry], most: usize, budget: usize, now: i64) -> String {
     let mut out = Vec::new();
     let mut used = 0;
@@ -892,6 +872,27 @@ fn word(value: &impl Serialize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn save(store: &Store, place: &Place, s: Save) -> Result<(Entry, bool)> {
+        save_with_run(store, place, s, None)
+    }
+
+    fn recall(
+        store: &Store,
+        place: &Place,
+        query: Option<&str>,
+        obsolete: bool,
+        fill: bool,
+    ) -> Result<Vec<Entry>> {
+        Ok(ranked(store, place, query, obsolete, fill)?
+            .into_iter()
+            .map(|(_, entry)| entry)
+            .collect())
+    }
+
+    fn lines(entries: &[Entry], most: usize, budget: usize) -> String {
+        lines_at(entries, most, budget, crate::now())
+    }
 
     fn note(scope: Scope, kind: Kind, content: &str, source: Source) -> Save {
         Save {
