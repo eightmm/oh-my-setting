@@ -207,14 +207,16 @@ spend the workspace's credits or fail, and names the cause instead of a window:
 
 | Codex reports | Shown as | Ends |
 |---|---|---|
-| `spendControlReached` | workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply | when the admin raises it; no reset time is known |
+| `spendControlReached` | workspace spend limit reached: the admin's setting; whether a run would use the plan or credits is unknown | unknown |
 | `ordinaryUsageAllowed: false` | plan usage not allowed now; only credits would run | unknown |
 | `rateLimitReachedType`, such as `workspace_member_credits_depleted` | limit reached, in Codex's words | unknown |
 | a member's `individualLimit` without its `remainingPercent` | member cap unread: the cap may be spent | unknown |
 | Claude's `locked_reason`, on any limit, of any kind | plan locked, with its reason where it is text | unknown |
 
 Neither borrows the reset of another window, and neither expires by itself: it holds
-until a later reading no longer reports it.
+until a later reading no longer reports it. `allow_credit_overage = true` accepts that
+credits may pay, so these runs then start, except where the provider says that its
+credits are off.
 
 **What this cannot promise.** 98% is a margin, not a limit: percentages are
 rounded, arrive late, and one long request can use more than 2%. What was used
@@ -476,12 +478,7 @@ model on your computers may take the run. `oms run
 without asking a model; the Hub's report shows them for a run. Small tasks need
 no worker at all; the tool text tells the main model so.
 
-A dry run can also show an **acceptance shadow**. It compares the existing
-adoption bands across soft preferences, only when every compared choice has at
-least eight judgments or adoptions for this action and mode in 28 days. The
-first actual choice and its fallback order do not change. A named provider
-gets no competing recommendation. The shadow is not a prediction of what an
-untried alternative would have achieved. For local models, both the tie-break
+For local models, both the tie-break
 and the cost preview use only evidence from the same observed configuration.
 If rechecking a queued route reveals a policy refusal or a change of account,
 billing or endpoint, OMS stops rather than trying another login.
@@ -892,7 +889,7 @@ max_provider_workers = 3            # over all sessions, for one account
 max_nested_depth = 1
 max_fallbacks = 2
 timeout_secs = 1800                 # an agent run, a verify command, a goal's check
-keep_runs = 200
+keep_runs = 200                     # of agent runs, and as many of local commands
 job_head_mib = 16                  # local command log prefix (3–1024), plus up to 1 MiB tail
 
 [goal]

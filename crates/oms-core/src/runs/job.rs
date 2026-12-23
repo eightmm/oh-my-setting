@@ -121,7 +121,7 @@ impl Manager {
                 },
             )?;
             let name = job.name.as_deref().and_then(|n| n.trim().lines().next());
-            run.name = name.map(|n| scrub::head(&scrub::redact(n), 80).to_string());
+            run.name = name.map(|n| scrub::middle(&scrub::redact(n), 80).into_owned());
             run.enter(RunStatus::Running);
             run.workspace_observation = observation;
             run.started_at = Some(run.created_at);

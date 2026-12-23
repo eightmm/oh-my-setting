@@ -6,7 +6,7 @@ import { delimiter, join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as format from "./format.ts";
 import { inTmux, tmux } from "./pane.ts";
-import type { Run } from "./protocol.ts";
+import { type Run, undecided } from "./protocol.ts";
 
 export interface Deferred {
 	session: string;
@@ -142,7 +142,7 @@ export class Notifier {
 			const pi = { text, level: "warning" as const };
 			return this.notify({ key: `${run.id}:login`, title: "OMS: a login is needed", text: `${agent} needs a login; see Pi (run ${run.id}).`, run: run.id, pi });
 		}
-		if (run.status === "succeeded" && run.patch && !run.verdict) {
+		if (run.status === "succeeded" && undecided(run)) {
 			const files = `${run.changed_files.length} file${run.changed_files.length === 1 ? "" : "s"}`;
 			const pi = { text: `${who} changed ${files}; its patch waits for your decision in /oms agents.`, level: "info" as const };
 			const text = `${agent} changed ${files} (run ${run.id}); decide in /oms agents.`;

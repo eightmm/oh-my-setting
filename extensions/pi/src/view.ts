@@ -1,8 +1,8 @@
 // What the HUD shows, as lines of text. Nothing here reads or starts anything:
 // the same state gives the lines above the editor and the side pane.
 import type { Theme } from "@earendil-works/pi-coding-agent";
-import { sliceByColumn, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { clean, clock, flat, left, refusal, seconds, until, who } from "./format.ts";
+import { truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { clean, clock, flat, left, middle, refusal, seconds, until, who } from "./format.ts";
 import { type GitState, type Hosted, isLive, type Machine, type Provider, type Run, type Work } from "./protocol.ts";
 
 export type Paint = Pick<Theme, "fg" | "bold">;
@@ -56,15 +56,6 @@ export const ICONS: Record<Run["status"], [string, "accent" | "success" | "error
 	interrupted: ["!", "warning"],
 	orphaned: ["?", "warning"],
 };
-
-/** Cuts the middle out: the ends of branch and model names tell them apart. */
-export function middle(text: string, max: number): string {
-	const wide = visibleWidth(text);
-	if (wide <= max) return text;
-	const head = Math.ceil((max - 1) / 2);
-	const tail = Math.max(0, max - 1 - head);
-	return `${sliceByColumn(text, 0, head, true)}…${sliceByColumn(text, wide - tail, tail, true)}`;
-}
 
 export function span(total: number): string {
 	const s = Math.max(0, Math.round(total));
@@ -433,7 +424,7 @@ function agent(run: Run, theme: Paint, now: number, width: number, wide: boolean
 		return visibleWidth(time + exit) <= width ? done : theme.fg(color, exit.trim() || time);
 	}
 	const head = (text: string) => truncateToWidth(text, room, "…");
-	if (run.action === "job" || run.action === "remote") return `${theme.fg(color, icon)} ${head(`${run.action} ${flat(who(run, width))}`)}${SEP}${done}`;
+	if (run.action === "job" || run.action === "remote") return `${theme.fg(color, icon)} ${head(`${run.action} ${flat(who(run, Math.max(1, room - run.action.length - 1)))}`)}${SEP}${done}`;
 	const model = run.served_model ?? run.model;
 	const task = flat(run.task);
 	const words = wide ? task : task.split(" ").slice(0, 3).join(" ");

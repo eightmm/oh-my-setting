@@ -40,8 +40,9 @@ impl Window {
         }
         match id {
             SPEND_LIMIT => Some(
-                "the workspace spend limit is reached, which is the admin's setting: the 5h and \
-                 weekly limits do not apply, and it holds until the admin raises it"
+                "Codex reports the workspace spend limit reached, which is the admin's setting; \
+                 whether a run would still use what is left of the plan, or credits, is unknown, \
+                 and so is when that ends"
                     .into(),
             ),
             INDIVIDUAL_UNREAD => Some(
@@ -412,7 +413,7 @@ mod tests {
         assert_eq!(ids, ["5h", "weekly", SPEND_LIMIT]);
         let full = quota.fullest(None, crate::now()).unwrap();
         assert_eq!((full.id.as_str(), full.resets_at), (SPEND_LIMIT, None));
-        assert!(full.cause().unwrap().contains("until the admin raises it"));
+        assert!(full.cause().unwrap().contains("is unknown"));
         // Unlike a window that just lacks a reset time, it outlasts the hour.
         assert!(
             quota

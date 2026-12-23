@@ -364,24 +364,33 @@ pub(super) fn apply(
                 ));
             }
             // The user can clear even a file that cannot be read; the model cannot.
-            let state = match found {
-                Ok(goal) => goal.map(|g| g.state),
+            let goal = match found {
+                Ok(goal) => goal,
                 Err(e) if model => return Err(e),
                 Err(_) => None,
             };
+            let state = goal.as_ref().map(|g| g.state);
             if model && matches!(state, Some(State::Paused | State::Stopped)) {
                 return Err(Failure::invalid(
                     "only the user ends a paused or stopped goal, in the Agent Hub (/oms)",
                 ));
             }
-            // So that a model tired of the work cannot drop it in a turn of its own.
-            if model && !asked && state == Some(State::Active) {
-                return Err(Failure::invalid(
-                    "an active goal is ended only when the user asks for it in a new message, \
-                     or in the Agent Hub (/oms)",
-                ));
+            // So that a model tired of the work cannot drop it in a turn of its own. Where
+            // the goal says when to stop, its word ends the turns, and the user decides.
+            match goal {
+                Some(mut goal) if model && !asked && goal.state == State::Active => {
+                    let Some(when) = &goal.stop_when else {
+                        return Err(Failure::invalid(
+                            "an active goal is ended only when the user asks for it in a new message, \
+                             or in the Agent Hub (/oms)",
+                        ));
+                    };
+                    goal.reason = Some(format!("the model says its stop condition holds: {when}"));
+                    goal.state = State::Stopped;
+                    Some(goal)
+                }
+                _ => None,
             }
-            None
         }
         Op::Move { to, goal_id } => {
             let goal = found?.ok_or_else(none)?;

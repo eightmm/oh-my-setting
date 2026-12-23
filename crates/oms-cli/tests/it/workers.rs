@@ -1252,7 +1252,11 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     let write = |p: &str| json!({"provider": p, "mode": "write", "action": "delegate"});
     // Its verify command would run worker-written code, so only inside the sandbox.
     let mut checked = write("codex");
-    let verify = "test -f made-by-codex && touch built \"$HOME/ran\" && echo checked; exit 3";
+    // It prints keys longer than the end that is kept, and more than is held at once.
+    let verify = "test -f made-by-codex && touch built \"$HOME/ran\"; k='RSA PRIVATE KEY-----'; \
+                  for i in 1 2 3 4 5 6 7 8 9 10 11 12; do echo \"-----BEGIN $k\"; \
+                  printf '%03000d' 0 | fold; echo; echo \"-----END $k\"; done; \
+                  echo checked; exit 3";
     checked["verify"] = json!(verify);
     let a = c.run("FAKE=edit", checked);
     let b = c.run("FAKE=edit", write("claude"));
@@ -1265,8 +1269,7 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     // It sees the worker's change, writes only in the copy and adds nothing to the patch.
     assert_eq!(a["status"], "succeeded");
     if boundary() {
-        let verified =
-            json!({"command": verify, "passed": false, "exit_code": 3, "tail": "checked"});
+        let verified = json!({"command": verify, "passed": false, "exit_code": 3, "tail": "[redacted]\n".repeat(12) + "checked"});
         assert_eq!(a["verified"], verified);
     } else {
         let mut notes = a["route"].as_array().unwrap().iter();
@@ -2168,11 +2171,49 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
         format!("overlap: {quick_id} (not judged yet when this run ended) also changed a.txt");
     let moved = "overlap: changed in the repository while it worked: a.txt";
     assert_eq!(notes(&c.wait(&slow)), [open.as_str(), moved]);
-    // What was decided is not open any more.
-    for id in [quick_id, &slow] {
-        c.call("agent.verdict", json!({"id": id, "verdict": "rejected"}))
-            .unwrap();
-    }
+    // What was decided is not open any more: by a verdict, or by putting it in, until
+    // it is taken out again.
+    c.call("agent.verdict", json!({"id": slow, "verdict": "rejected"}))
+        .unwrap();
+    fs::write(rig.repo.join("a.txt"), "hello\n").unwrap();
+    let put = |c: &mut Client, id: &str, forward: bool| {
+        let change = json!({"cwd": rig.repo, "id": id, "forward": forward});
+        let entry = c.call("history.undo", change).unwrap()["entry"].take();
+        entry["id"].as_str().expect("something changed").to_string()
+    };
+    // Some of its files alone leave the rest to decide on.
+    let some = json!({"cwd": rig.repo, "id": quick_id, "forward": true, "files": ["a.txt"]});
+    let some = c.call("history.undo", some).unwrap()["entry"]["id"].take();
+    let part = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
+    assert!(part["applied_at"].is_null(), "{part}");
+    put(&mut c, some.as_str().unwrap(), false);
+    let entry = put(&mut c, quick_id, true);
+    let applied = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
+    assert!(applied["applied_at"].is_i64() && applied["verdict"].is_null());
+    let later = c.finish("after it FAKE=edit", write("claude"));
+    assert_eq!(notes(&later), [""; 0]);
+    c.call(
+        "agent.verdict",
+        json!({"id": later["id"], "verdict": "rejected"}),
+    )
+    .unwrap();
+    let out = put(&mut c, &entry, false);
+    let undone = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
+    assert!(undone["applied_at"].is_null(), "{undone}");
+    // Undone again it is in, and out once more.
+    let marked = |c: &mut Client| {
+        let run = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
+        run["applied_at"].is_i64()
+    };
+    let again = put(&mut c, &out, false);
+    assert!(marked(&mut c));
+    put(&mut c, &again, false);
+    assert!(!marked(&mut c));
+    c.call(
+        "agent.verdict",
+        json!({"id": quick_id, "verdict": "rejected"}),
+    )
+    .unwrap();
     assert_eq!(
         notes(&c.finish("again FAKE=edit", write("claude"))),
         [""; 0]
@@ -3196,9 +3237,24 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
         "history.undo",
         json!({"id": id, "forward": true, "cwd": rig.repo}),
     );
-    assert_eq!(applied.unwrap()["entry"]["of"], *id);
+    let mut entry = applied.unwrap()["entry"].take();
+    assert_eq!(entry["of"], *id);
     for name in ["x/one", "y", "z"] {
         assert!(rig.repo.join(name).is_file(), "{name}");
+    }
+    // Each part's run knows, also once the batch is taken out and put in again.
+    let mut last = entry["id"].take();
+    for put_in in [true, false, true] {
+        for part in parts {
+            let run = c.call(
+                "agent.get",
+                json!({"id": part["runs"].as_array().unwrap().last()}),
+            );
+            let run = run.unwrap()["run"].take();
+            assert_eq!(run["applied_at"].is_i64(), put_in, "{run}");
+        }
+        let undo = json!({"id": last, "cwd": rig.repo});
+        last = c.call("history.undo", undo).unwrap()["entry"]["id"].take();
     }
 }
 
@@ -3337,6 +3393,8 @@ fn an_active_group_keeps_its_record_and_parts_past_keep_runs() {
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();
     assert_eq!(left, vec![third], "the ended groups are pruned");
+    // Applied a moment ago, it is the latest until another run ends.
+    peer.finish("last", json!({}));
     assert!(!runs.join(member.as_str().unwrap()).exists());
 }
 

@@ -477,9 +477,12 @@ export class Hub implements Component {
 		this.host.redraw();
 	}
 
+	/** Lines that the key help takes beyond its first. */
+	private wrapped = 0;
+
 	private get page(): number {
 		const goal = this.tab === "agents" && !this.reader && this.host.goal?.line() ? 2 : 0;
-		return Math.max(3, Math.floor(this.host.rows() * 0.8) - 4 - goal);
+		return Math.max(3, Math.floor(this.host.rows() * 0.8) - 4 - goal - this.wrapped);
 	}
 
 	render(width: number): string[] {
@@ -509,6 +512,8 @@ export class Hub implements Component {
 						: this.tab === "schedules"
 							? "↑↓ · p pause/resume · x cancel · tab next · esc close"
 						: "↑↓ · enter details · a all logins · r refresh · tab next · esc close";
+		const help = wrapTextWithAnsi(keys, Math.max(1, width - 1)).slice(0, 2);
+		this.wrapped = help.length - 1;
 		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
 		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}  ${theme.fg("dim", "g pause/resume · e end")}`, ""] : [];
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
@@ -530,7 +535,7 @@ export class Hub implements Component {
 				? this.question(this.asking, width - 1).map((line) => theme.fg("accent", line))
 				: this.said
 					? [theme.fg("success", format.clean(this.said))]
-					: [theme.fg("dim", keys)];
+					: help.map((line) => theme.fg("dim", line));
 		return [rule, ` ${theme.bold("OMS")}  ${title}`, "", ...body, "", ...foot.map((line) => ` ${line}`), rule].map((l) =>
 			truncateToWidth(l, width),
 		);

@@ -58,6 +58,30 @@ pub fn redact(text: &str) -> Cow<'_, str> {
     secrets(text)
 }
 
+/// Redacts text that arrives line by line, where a private key spans calls.
+#[derive(Debug, Default)]
+pub struct Lines {
+    in_key: bool,
+}
+
+impl Lines {
+    /// The line as it may be kept and shown; None inside a key.
+    pub fn redact(&mut self, text: &str) -> Option<String> {
+        if self.in_key {
+            let end = text.contains("-----END ");
+            let body = |b: u8| b.is_ascii_alphanumeric() || b"+/=:,- ".contains(&b);
+            self.in_key = !end && text.trim().bytes().all(body);
+            if end || self.in_key {
+                return None;
+            }
+        }
+        self.in_key = text.contains("-----BEGIN ")
+            && text.contains("PRIVATE KEY-----")
+            && !text.contains("-----END ");
+        Some(redact(text).into_owned())
+    }
+}
+
 /// Without terminal control but with its secrets: to match against, never to keep or show.
 pub(crate) fn plain(text: &str) -> Cow<'_, str> {
     // Only CRLF needs a capture. Single redraws never contain a line break.
@@ -136,7 +160,8 @@ pub fn visible(text: &str, lines: bool) -> String {
 pub const COMMAND_BYTES: usize = 500;
 
 pub fn command(text: &str) -> String {
-    redact(head(text, COMMAND_BYTES)).into_owned()
+    // Cut last: half a key is no longer recognised as one.
+    head(&redact(text), COMMAND_BYTES).into()
 }
 
 /// Cuts on a character boundary.
@@ -149,6 +174,16 @@ pub fn head(text: &str, max: usize) -> &str {
         end -= 1;
     }
     &text[..end]
+}
+
+/// Cuts the middle out, for a command: its first words are often the same set-up, and
+/// its last ones tell it from others.
+pub fn middle(text: &str, max: usize) -> Cow<'_, str> {
+    if text.len() <= max {
+        return text.into();
+    }
+    let half = max.saturating_sub('…'.len_utf8()) / 2;
+    format!("{}…{}", head(text, half), tail(text, half)).into()
 }
 
 pub fn tail(text: &str, max: usize) -> &str {
@@ -216,6 +251,12 @@ mod tests {
         let whole = format!("a\n{begin}\nMIIabc+/=\n{end}\nrest");
         assert_eq!(redact(&whole), format!("a\n{MARK}\nrest"));
         assert_eq!(redact(&format!("a\n{begin}\nMIIabc")), format!("a\n{MARK}"));
+        // One that lies across the cut of a command is known before the cut.
+        let set = format!(
+            "{} && API_KEY=abcdefgh1234567890",
+            "x".repeat(COMMAND_BYTES - 16)
+        );
+        assert!(!command(&set).contains("abc"), "{}", command(&set));
         // A report that only mentions the header keeps its findings.
         let prose = format!("the `{begin}` line matters.\n- [high] a.rs:1 bug");
         assert_eq!(
@@ -237,6 +278,9 @@ mod tests {
     #[test]
     fn cuts_never_split_a_character() {
         assert_eq!(head("가나다", 4), "가");
+        assert_eq!(middle("cd x; make test", 11), "cd x…test");
+        assert_eq!(middle("가나다라마", 11), "가…마");
+        assert_eq!(middle("short", 5), "short");
         assert_eq!(tail("가나다", 4), "다");
     }
 }

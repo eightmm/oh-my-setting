@@ -67,7 +67,7 @@
   "project": [
     "changed_at", "changes", "counts", "current", "goals", "ids", "name", "needs_you", "root", "sessions", "summary"
   ],
-  "project_counts": ["done", "failed", "patches", "running", "waiting"],
+  "project_counts": ["commands_failed", "done", "failed", "patches", "running", "waiting"],
   "usage_summary": ["by", "groups", "quota", "since"],
   "usage_group": [
     "adopted", "cache_read_input", "cache_write_input", "cache_write_tokens", "cached_tokens", "cancelled", "credits", "failed", "failures", "fell_back", "input_tokens", "key", "mean_secs", "mean_wait_secs", "median_secs",

@@ -286,6 +286,15 @@ async fn a_turn_is_compared_with_the_files_before_it() {
     std::fs::write(repo.join("staged"), "other\n").unwrap();
     let (again, changed) = review_input(&repo, None).await.unwrap();
     assert!(prompt == again && key.is_some() && key != changed);
+    // A line that OMS cannot hold does not leave a diff that looks whole.
+    std::fs::write(repo.join("new"), "x".repeat(5 << 20)).unwrap();
+    let (prompt, key) = review_input(&repo, None).await.unwrap();
+    let prompt = prompt.unwrap();
+    assert!(key.is_some() && prompt.contains("too large to attach"));
+    assert!(
+        prompt.contains(" new ") && prompt.contains(" staged "),
+        "{prompt}"
+    );
     assert!(
         changes(Path::new("/"), None, &index)
             .await

@@ -649,17 +649,11 @@ impl Manager {
         // once, for the ranking too. Actual starts read it only if the ranking does.
         let (mut plan, statuses, recent) = self.route_over(&req, size, true).await?;
         let costs = crate::blocking(move || Ok(crate::usage::costs(&recent))).await?;
-        let mut ranked = Vec::new();
         for choice in plan.choices.iter_mut().chain(plan.local_option.iter_mut()) {
             let sample = costs.get(&choice.route_key(&statuses));
             choice
                 .reasons
                 .push(sample.map_or_else(|| "28d: no samples".into(), |(text, _)| text.clone()));
-            ranked.push((
-                choice.provider.clone(),
-                choice.model.id.clone(),
-                sample.map(|(_, s)| s),
-            ));
         }
         let chosen = &mut plan.choices[0];
         if let Some(local) = plan.local_option.take() {
@@ -670,7 +664,6 @@ impl Manager {
                 None => Some("server unknown"),
             };
             if let Some(why) = busy {
-                ranked.pop();
                 chosen
                     .reasons
                     .push(format!("{} {} busy: {why}", local.provider, local.model.id));
@@ -683,14 +676,6 @@ impl Manager {
                     local.reasons.last().expect("cost added above")
                 ));
             }
-        }
-        // Shadow only: compare sufficiently sampled choices beyond ties. No
-        // extra dispatch, no assumption about work an alternative did not do.
-        if ranked.len() > 1 && ranked.iter().all(|(_, _, s)| s.is_some_and(|s| s.of >= 8)) {
-            ranked.sort_by_key(|(_, _, s)| s.unwrap().band());
-            let (login, model, sample) = &ranked[0];
-            let s = sample.unwrap();
-            chosen.reasons.push(format!("acceptance shadow only: {login} {model} ({}/{} adopted for this action and mode); dispatch unchanged", s.yes,s.of));
         }
         Ok((plan, statuses))
     }

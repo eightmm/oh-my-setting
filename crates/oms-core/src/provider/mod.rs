@@ -806,7 +806,8 @@ fn brief(input: &Value) -> String {
         .find_map(|k| input.get(k).and_then(Value::as_str))
         .unwrap_or_default();
     let line = value.lines().next().unwrap_or_default();
-    crate::scrub::head(line, 160).to_string()
+    // Cut last: half a key is no longer recognised as one.
+    crate::scrub::head(&crate::scrub::redact(line), 160).to_string()
 }
 
 #[cfg(test)]

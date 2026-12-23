@@ -20,7 +20,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
-import { flat } from "./format.ts";
+import { flat, middle } from "./format.ts";
 import type { CheckTurn, Run } from "./protocol.ts";
 
 /** Shorter output is not worth a second look. */
@@ -107,7 +107,7 @@ export function jobs(
 		own.delete(event.toolCallId);
 		const hit = running().filter((job) => job.id !== mine && !told.has(job.id) && (inside(job.cwd, where) || (!edits && inside(where, job.cwd))));
 		for (const job of hit) told.add(job.id);
-		const what = (job: Run) => flat(job.name ?? job.task).slice(0, 60);
+		const what = (job: Run) => middle(flat(job.name ?? job.task), 60);
 		return hit.map((job) => `[job ${job.id} (${what(job)}) is still running in this tree; its result may not reflect these edits]`).join("\n") || undefined;
 	}
 	const ask = () => pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo.source === "builtin" && pi.getActiveTools().includes("bash");

@@ -548,7 +548,7 @@ impl Manager {
         }
     }
 
-    fn load_group(&self, id: &str) -> Result<Group> {
+    pub(super) fn load_group(&self, id: &str) -> Result<Group> {
         let text = std::fs::read(self.store.group_file(id)?)?;
         serde_json::from_slice(&text)
             .map_err(|e| Failure::new(FailureKind::Unknown, format!("group {id}: {e}")))

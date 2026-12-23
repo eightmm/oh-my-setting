@@ -652,6 +652,10 @@ pub struct RunRecord {
     pub attempts: Vec<Attempt>,
     pub provider_session: Option<String>,
     pub verdict: Option<Verdict>,
+    /// When its patch was put in through OMS and not taken out since: a fact, not a
+    /// verdict on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_at: Option<i64>,
     /// For a job: its name, its exit code and, once it ended, the file with its
     /// output.
     #[serde(default)]
@@ -738,6 +742,7 @@ impl RunRecord {
             provider_session: None,
             backend: None,
             verdict: None,
+            applied_at: None,
             name: None,
             exit_code: None,
             workspace_observation: None,
@@ -754,6 +759,11 @@ impl RunRecord {
             verified: None,
             remote: None,
         }
+    }
+
+    /// Someone decided on what it wrote: by a verdict, or by putting its patch in.
+    pub fn decided(&self) -> bool {
+        self.verdict.is_some() || self.applied_at.is_some()
     }
 
     /// Moves to `next` if [`RunStatus::allows`] it, and says whether it did.

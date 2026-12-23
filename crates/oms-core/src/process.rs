@@ -299,6 +299,11 @@ pub async fn capture(spec: Spec) -> Result<(i32, String, String)> {
     .await?;
     drop(helper);
     match exit.end {
+        // A caller would take what is left for all of it.
+        End::Exited(_) if exit.dropped_lines > 0 => Err(Failure::new(
+            FailureKind::MalformedOutput,
+            "helper output has a line over 4 MiB",
+        )),
         End::Exited(code) => Ok((code, out, exit.stderr)),
         End::TimedOut => Err(Failure::new(
             FailureKind::Timeout,

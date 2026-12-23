@@ -100,7 +100,7 @@ impl Manager {
                 .collect()
         };
         for other in self.list(None, 50).unwrap_or_default() {
-            let open = other.verdict.is_none()
+            let open = !other.decided()
                 && other
                     .finished_at
                     .is_none_or(|t| t > crate::now() - OPEN_SECS);

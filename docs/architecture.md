@@ -49,7 +49,7 @@ parameters, so that every provider's models can fill them in.
 | Tool | Actions | Declared |
 |---|---|---|
 | `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along; for `verify` it names the run whose result is checked); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
-| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `recap`, `checks`, `models`, `context`; `revoke_paid` | always |
+| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `usage`, `recap`, `checks`, `models`, `all_models`, `routes`, `context`, `projects`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
@@ -279,7 +279,7 @@ same `key` puts it on disk and answers as above.
 A run that has a `session` takes instructions only from that session.
 
 When a write run starts and ends, its route names files that another write run of
-the last day, not judged yet, or the user changed as well (`overlap: …`). That is
+the last day, neither judged nor applied yet, or the user changed as well (`overlap: …`). That is
 a hint; nothing is locked.
 
 OMS cores lock the common Git directory while registering or removing a worker
@@ -520,7 +520,8 @@ live extension keeps the pending batch; quitting Pi is not a durable message que
 Local background commands retain up to 16 MiB of redacted output before
 rotating the tail in two 512 KiB parts. Set `[limits] job_head_mib = 3` for the
 old prefix size, or 128 for a 100 MiB log (range 3–1024 MiB). This is per job,
-not a global reservation: 200 large logs can occupy about 3.3 GiB by default,
+not a global reservation: the 200 latest local commands are kept apart from the 200
+latest agent runs, and 200 large logs can occupy about 3.3 GiB by default,
 plus space to join rotated parts. Budget for `[limits] keep_runs` before raising it.
 A single unrotated file is renamed in place. Lines over 256 KiB are still
 shortened and progress redraws are collapsed. Worker transcripts and remote
@@ -611,7 +612,8 @@ of up to 4,000 UTF-8 bytes can accompany the projected summary: goal, stop rule,
 progress, open criteria and up to three checked criteria with run IDs, workspace,
 and up to ten live runs of this branch (including Slurm IDs where known). It
 also names up to five pending patches. Only results on this branch nominate
-patches; the core must still list each in this session without a verdict.
+patches; the core must still list each in this session, neither judged nor applied
+(`applied_at`; undoing the patch clears it).
 When descriptions would fill the checkpoint, OMS shortens progress, the last
 check and criterion labels before clipping the end. Pending decisions and live
 run IDs come before the workspace description. Use the full recap for omissions.
@@ -854,7 +856,10 @@ only once that plan has reset; every other pause is the user's to end. The model
 neither clears a paused or stopped goal nor sets a new one over it (which would
 reset its limits), unless the user began this turn: a new message of theirs allows
 one such `set`. It clears an active goal only in a turn the user's message began
-(`asked`), never in a continuation of its own nor in the turn it set that goal. A goal
+(`asked`) or in which it read one they typed meanwhile, never in a continuation of its
+own nor in the turn it set that goal. Only where the goal says when to stop
+(`stop_when`) does such a clear end the turns: the goal is then stopped, not removed,
+and the user ends or resumes it. A goal
 has a check command or CI, not both. A check command runs after every turn outside the guards of a tool
 call, in the OMS sandbox around its repository when `[goal] check_sandbox` (on by
 default) asks for it and it can be made, which `initialize` says (`goal_check_sandbox`),
@@ -1066,7 +1071,7 @@ its `.git` file (up to 4 KB), when that names a `worktrees/<name>` directory who
 worktree entry is gone are projects of their own. The answer for a directory is kept a
 minute, so a new repository or worktree shows within one. A remote job joins the project
 here of its name if exactly one has it, and is a row of its own otherwise. For each it
-gives counts (running, waiting, failed and done within a day, patches that wait), goals
+gives counts (running, waiting, agents failed, commands failed and runs done within a day, patches that wait), goals
 active or paused, the sessions there, the last change, and
 up to three ids of live and of failed runs; a goal paused and untouched for two days no
 longer waits for the user;

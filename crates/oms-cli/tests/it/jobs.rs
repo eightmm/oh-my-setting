@@ -95,6 +95,12 @@ fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
     );
     let text = String::from_utf8(rig.cli(&["agents"]).stdout).unwrap();
     assert!(text.contains("failed      job      check"), "{text}");
+    // Seen from elsewhere, a run says whose it is.
+    let away = rig.command().arg("agents").current_dir(&rig.home).output();
+    let text = String::from_utf8(away.unwrap().stdout).unwrap();
+    let project = rig.repo.file_name().unwrap().to_string_lossy();
+    let row = format!("failed      job      [{project}] check");
+    assert!(text.contains(&row), "{text}");
     assert!(rig.model_calls().is_empty());
 }
 
@@ -1447,6 +1453,7 @@ fn what_a_long_command_said_outlives_many_short_ones() {
     let rig = Rig::new();
     rig.config("[limits]\nkeep_runs = 2\n");
     let mut c = rig.serve();
+    let agent = c.finish("look", json!({}));
     let command = "echo building; while [ ! -e ../open ]; do sleep 0.02; done; echo built";
     let long = start(&mut c, &rig, command, json!({})).unwrap();
     let short: Vec<_> = (0..4)
@@ -1461,6 +1468,8 @@ fn what_a_long_command_said_outlives_many_short_ones() {
             .iter()
             .all(|run| !std::path::Path::new(run["log"].as_str().unwrap()).exists())
     });
+    // Nor do they push out what an agent reported.
+    c.call("agent.result", json!({"id": agent["id"]})).unwrap();
 }
 
 #[test]

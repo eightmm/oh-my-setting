@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
-import { clock, provider as describe } from "../src/format.ts";
+import { clock, middle, provider as describe, who } from "../src/format.ts";
 import { goesOn } from "../src/hud.ts";
 import { above } from "../src/pane.ts";
 import { elsewhere } from "../src/status.ts";
-import { activity, band, column, command, compact, goal, hosted, label, middle, NARROW, needed, type Paint, quota, span, type View, work } from "../src/view.ts";
+import { activity, band, column, command, compact, goal, hosted, label, NARROW, needed, type Paint, quota, span, type View, work } from "../src/view.ts";
 
 const now = 1_800_000_000;
 const theme: Paint = { fg: (_c, t) => t, bold: (t) => t };
@@ -66,6 +66,9 @@ test("a job shows its command, and its exit code when it failed", () => {
 	const side = column(view, theme, 40, 50, now);
 	assert.match(side.join("\n"), /^ now\n main · idle\n agents · 2 running · 1 failed\n ● job npm test · 12s\n ✗ job npm test · 12s exit 2\n ● job 한글 [^\n]*…[^\n]* · 12s\n/);
 	assert.ok(side.every((line) => visibleWidth(line) <= 40));
+	// The end tells two commands apart, so it is not cut a second time.
+	const long = { ...view, runs: [job(4, { name: "set -e; cd ~/git/somewhere/extensions/pi; npm run typecheck; cargo test --test it" })] };
+	assert.match(column(long, theme, 60, 50, now).join("\n"), /● job set -e;[^\n…]*…[^\n…]*--test it · 12s\n?/);
 });
 
 test("no line is wider than the width, whatever the text and the mode", () => {
@@ -165,7 +168,7 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	assert.equal(text(kept), "codex 8% left · low · week · 3d · read 4m ago");
 	// A refusal beside the limits names its cause and borrows no reset of theirs, now or hours later.
 	const edu = provider("codex-work", [["5h", null, 0, now + 3600], ["weekly", null, 20, now + 5 * 86400], ["spend_limit", null, 100, null]]);
-	const spent = "codex-work spend limit reached · the admin's setting, not 5h/weekly · until the admin raises it";
+	const spent = "codex-work spend limit reached · admin's setting; may bill credits · reset unknown";
 	assert.equal(text(edu), spent);
 	assert.equal(text(edu, now + 7200), `${spent} · read 2h ago`);
 	assert.match(text(provider("codex", [["weekly", null, 100, now + 86400], ["ordinary_usage_off", null, 100, null]])), /codex plan usage off · only credits would run · reset unknown$/);
@@ -173,7 +176,7 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	// Refusals in the provider's own words, as the core names them.
 	assert.match(text(provider("codex", [["weekly", null, 20, now + 86400], ["reached:workspace_member_credits_depleted", null, 100, null]])), /codex limit reached · Codex: workspace member credits depleted · reset unknown$/);
 	assert.match(text(provider("claude", [["weekly", null, 20, now + 86400], ["locked:payment_failed", null, 100, null]])), /claude plan locked · Claude: payment failed · reset unknown$/);
-	assert.match(describe(edu), /left 5h 100% [^,]*, weekly 80% [^,]*, none: workspace spend limit reached: the admin's setting; the 5h and weekly limits do not apply, until the admin raises it, credits/);
+	assert.match(describe(edu), /left 5h 100% [^,]*, weekly 80% [^,]*, none: Codex reports the workspace spend limit reached, the admin's setting; whether a run would use the plan or credits is unknown, reset unknown, credits/);
 	// Plain words for the names of limits; a model's own name stays as it is.
 	const named = (id: string, group: string | null = null) => label({ id, group, used_percent: 0, resets_at: null });
 	assert.deepEqual(
@@ -540,6 +543,12 @@ test("only a reply that says to go on keeps the goal, and deciding that is quick
 		);
 		assert.ok(took < 5, `${text}: ${took} ms`);
 	}
+});
+
+test("a command keeps both ends in a list, where its first words are often the same", () => {
+	const job = (task: string) => who(run(1, { action: "job", task }), 24);
+	assert.equal(job("set -e; cd ~/.cache/x; cargo test"), "set -e; cd ~… cargo test");
+	assert.equal(job("npm test\nmore"), "npm test");
 });
 
 test("middle cuts the middle and keeps both ends within the width", () => {

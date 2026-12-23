@@ -356,20 +356,29 @@ pub(crate) async fn review_input(
         all
     };
     let show = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
-    let mut diff = git_full(&root, &args(&show), &[], Vec::new()).await?.0;
-    // Keep edits beyond the prompt cutoff distinct for live review admission.
-    let full = (diff.len() > MAX_DIFF).then(|| crate::cache::name("diff", &[&diff]));
-    if diff.len() > MAX_DIFF {
+    let shown = git_full(&root, &args(&show), &[], Vec::new()).await;
+    let huge = matches!(&shown, Err(e) if e.kind == FailureKind::MalformedOutput);
+    let mut diff = if huge { String::new() } else { shown?.0 };
+    // Keep edits beyond the prompt cutoff distinct for live review admission; one
+    // that cannot be read counts as new each time.
+    let full = match huge {
+        true => Some(crate::cache::name("diff", &[&crate::now().to_string()])),
+        false => (diff.len() > MAX_DIFF).then(|| crate::cache::name("diff", &[&diff])),
+    };
+    if full.is_some() {
         let stat = args(&["diff", "--stat=1000"]);
         let stat = git_full(&root, &stat, &[], Vec::new()).await?.0;
         let stat = crate::scrub::head(&stat, 16 * 1024);
         let cut = crate::scrub::head(&diff, MAX_DIFF.saturating_sub(stat.len())).len();
-        diff = format!(
-            "Every changed file (`git diff --stat`):\n{stat}\n\
-             The diff is cut after {cut} of {} bytes; read the files for the rest.\n\n{}",
-            diff.len(),
-            &diff[..cut]
-        );
+        let rest = match huge {
+            true => "The diff is too large to attach; read the files.\n".into(),
+            false => format!(
+                "The diff is cut after {cut} of {} bytes; read the files for the rest.\n\n{}",
+                diff.len(),
+                &diff[..cut]
+            ),
+        };
+        diff = format!("Every changed file (`git diff --stat`):\n{stat}\n{rest}");
     }
     let mut text = String::new();
     if upto.is_none() {

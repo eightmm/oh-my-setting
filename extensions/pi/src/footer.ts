@@ -2,8 +2,8 @@
 import { basename } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { flat } from "./format.ts";
-import { level, middle } from "./view.ts";
+import { flat, middle } from "./format.ts";
+import { level } from "./view.ts";
 
 const compact = new Intl.NumberFormat("en", { notation: "compact", maximumFractionDigits: 1 });
 const count = (n: number) => compact.format(n);

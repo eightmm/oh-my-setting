@@ -785,6 +785,8 @@ pub fn compat(manager: &Manager, providers: &[Status], runs: &[RunRecord]) -> Ve
         .flat_map(|p| &p.choices)
         .map(|c| c.provider.as_str())
         .collect();
+    // Records are pruned; the ledger tells of more successes, but no failure's message.
+    let ledger = oms_core::usage::last_success(&manager.store);
     providers
         .iter()
         .map(|p| {
@@ -793,6 +795,7 @@ pub fn compat(manager: &Manager, providers: &[Status], runs: &[RunRecord]) -> Ve
             let last_success = last_success
                 .filter(|r| r.status == RunStatus::Succeeded)
                 .filter_map(|r| r.finished_at)
+                .chain(ledger.get(&p.id).copied())
                 .max();
             // A provider that failed and passed the run on failed too; a stop by the
             // user or an ended OMS says nothing of it.
@@ -860,7 +863,9 @@ impl Compat {
             "not readable"
         };
         out.push(match self.version {
-            None if self.models == 0 => "models and limits not read yet".into(),
+            None if self.models == 0 => {
+                "models and limits not read yet for this program and these settings".into()
+            }
             _ => format!("{} models; limits {limits}", self.models),
         });
         let success = self
@@ -869,7 +874,7 @@ impl Compat {
                 format!("last success {}", ago(at))
             });
         let failure = match &self.last_failure {
-            None => "no failure recorded".into(),
+            None => "no failure among the runs kept".into(),
             Some((at, e)) => {
                 let text = scrub::head(&scrub::redact(&e.to_string()), 160).to_string();
                 format!("last failure {}: {text}", ago(*at))

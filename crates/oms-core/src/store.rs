@@ -683,7 +683,8 @@ impl Store {
             .filter(|r| r.status.is_live())
             .filter_map(|r| r.of.clone())
             .collect();
-        // Remote jobs keep to a count of their own.
+        // Remote jobs keep to a count of their own, and so do shell commands below: many
+        // short ones must not push out what the agents reported.
         runs.retain(|r| {
             !r.status.is_live() && r.action != Action::Remote && !checked.contains(&r.id)
         });
@@ -705,7 +706,12 @@ impl Store {
             let saved = fs::metadata(self.dir(&r.id).join("run.json"));
             std::cmp::Reverse(saved.and_then(|m| m.modified()).ok())
         });
-        for run in runs.iter().skip(keep) {
+        let (jobs, agents): (Vec<_>, Vec<_>) = runs.iter().partition(|r| r.action == Action::Job);
+        for run in jobs
+            .into_iter()
+            .skip(keep)
+            .chain(agents.into_iter().skip(keep))
+        {
             // A failed collection can leave the only copy of a writer's
             // changes here. Retain its record too, so it stays discoverable.
             let copy = self.worktree(&run.id);
@@ -728,7 +734,7 @@ impl Store {
         Ok(Transcript {
             size: file.metadata()?.len(),
             file,
-            in_key: false,
+            lines: Default::default(),
             write_error: None,
             tail: None,
         })
@@ -742,7 +748,7 @@ impl Store {
         Ok(Transcript {
             file: part(&dir, 0)?,
             size: 0,
-            in_key: false,
+            lines: Default::default(),
             write_error: None,
             tail: Some(Tail {
                 head: head_mib.clamp(3, 1024) * 1024 * 1024,
@@ -973,8 +979,7 @@ fn sealed_parts(dir: &Path) -> Result<Vec<Part>> {
 pub struct Transcript {
     file: fs::File,
     size: u64,
-    /// Streamed text arrives line by line, so a private key spans calls.
-    in_key: bool,
+    lines: crate::scrub::Lines,
     pub(crate) write_error: Option<std::io::Error>,
     tail: Option<Tail>,
 }
@@ -986,18 +991,7 @@ impl Transcript {
         if self.write_error.is_some() || (self.tail.is_none() && self.size > MAX_TRANSCRIPT) {
             return None;
         }
-        if self.in_key {
-            let end = text.contains("-----END ");
-            let body = |b: u8| b.is_ascii_alphanumeric() || b"+/=:,- ".contains(&b);
-            self.in_key = !end && text.trim().bytes().all(body);
-            if end || self.in_key {
-                return None;
-            }
-        }
-        self.in_key = text.contains("-----BEGIN ")
-            && text.contains("PRIVATE KEY-----")
-            && !text.contains("-----END ");
-        let mut text = crate::scrub::redact(text).into_owned();
+        let mut text = self.lines.redact(text)?;
         text.push('\n');
         if let Some(tail) = &mut self.tail
             && self.size + text.len() as u64 > tail.head

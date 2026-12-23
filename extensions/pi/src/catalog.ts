@@ -2,8 +2,9 @@
 // logins: limits, billing and model capabilities always belong to a route.
 import { visibleWidth } from "@earendil-works/pi-tui";
 import * as fmt from "./format.ts";
+import { middle } from "./format.ts";
 import type { Methods, Provider, UsageGroup } from "./protocol.ts";
-import { accounts, balance, brand, connected, middle, named, type Paint, recentHealth, stale } from "./view.ts";
+import { accounts, balance, brand, connected, named, type Paint, recentHealth, stale } from "./view.ts";
 
 type Snapshot = Methods["providers.list"][1];
 type Model = Provider["models"][number];
