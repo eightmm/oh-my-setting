@@ -88,6 +88,24 @@ fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
         assert_eq!(a["name"], "check");
         assert_eq!(c.wait(a["id"].as_str().unwrap())["exit_code"], 1);
     }
+    // What only prepares for the command is no part of its name.
+    for (name, kept) in [
+        (
+            "set -euC;cd '/a b;c' && export X=\"1 2\"\nA=1; cargo test -q\ntrue",
+            "cargo test -q",
+        ),
+        ("cd /tmp && A=1 make; true", "A=1 make; true"),
+        ("cd \"$(git root)\" && make", "cd \"$(git root)\" && make"),
+        ("cd a || exit; make", "cd a || exit; make"),
+        ("cd a && \\\n  make all", "make all"),
+        ("A=${P//;/ }; make", "A=${P//;/ }; make"),
+        ("cd /tmp; ", "cd /tmp;"),
+        ("cd /tmp", "cd /tmp"),
+        ("", ""),
+    ] {
+        let run = finish(&mut c, &rig, "true", json!({"name": name}));
+        assert_eq!(run["name"], kept, "{name}");
+    }
     let ok = finish(&mut c, &rig, "true", json!({"shell": "/bin/sh"}));
     assert_eq!(
         (&ok["status"], &ok["exit_code"], &ok["error"]),
@@ -1111,7 +1129,14 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
         .unwrap_err();
     assert!(message(resumed).contains("start a new one"));
     // A check command runs only as the user approved it.
-    let mut start = json!({"session": "s2", "op": "start", "cwd": cwd, "objective": "green", "check": "cargo test", "turns": 99});
+    let mut start = json!({"session": "s2", "op": "start", "cwd": cwd, "objective": "green", "check": "cargo test"});
+    // A limit that cannot be met is refused, not lowered.
+    for turns in [0, 51] {
+        start["turns"] = json!(turns);
+        let refused = c.call("goal.update", start.clone()).unwrap_err();
+        assert!(message(refused).contains("turns must be 1 to 50"));
+    }
+    start["turns"] = json!(50);
     let unasked = c.call("goal.update", start.clone()).unwrap_err();
     assert!(message(unasked).contains("once the user approved it"));
     start["approved"] = json!(true);

@@ -39,12 +39,12 @@ const AGAIN = /try again in ~?(\d+) ?min/i;
 const NAME = "oms_goal";
 const ACTIONS = ["set", "update", "tick", "clear", "status"] as const;
 
-/** The goal in a few words for the HUD: what it is, how far, how it stands. */
+/** The goal in a few words for the HUD: how it stands and how far, which no narrow line may cut off, then what it is. */
 export function describe(goal: Goal, note?: string): string {
 	const what = goal.objective.replace(/\s+/g, " ");
 	const state =
 		goal.state === "paused" && goal.until ? `paused until ${format.clock(goal.until)}` : goal.state === "active" && note ? note : goal.state;
-	return `${what.length > 60 ? `${what.slice(0, 59)}…` : what} · turn ${goal.turns}/${goal.max_turns} · ${state}`;
+	return `${state} · turn ${goal.turns}/${goal.max_turns} · ${what.length > 60 ? `${what.slice(0, 59)}…` : what}`;
 }
 
 /** All of it, for the model and the user. */
@@ -369,7 +369,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			workers: Type.Optional(Type.Number()),
 			item: Type.Optional(Type.Number()),
 			evidence: Type.Optional(Type.String()),
-			run: Type.Optional(Type.String({ description: "Id of a run of its command" })),
+			run: Type.Optional(Type.String({ description: "Id of a run of its command; omit it for a criterion without one" })),
 			note: Type.Optional(Type.String({ description: "Progress" })),
 		}),
 		async execute(_id, params, signal, _onUpdate, ctx) {

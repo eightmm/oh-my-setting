@@ -486,6 +486,12 @@ test("the memory tab lists the notes, marks one obsolete and deletes one only af
 	await h.press(TAB as string, TAB as string, TAB as string, TAB as string);
 	assert.match(h.text(), /› m1 \[project successful procedure\] Use uv\n {3}m2 [^\n]*Old way \(obsolete, see m1\)[^]*Older \(obsolete\)[^]*o obsolete · x delete/);
 	assert.doesNotMatch(h.text(), /\u001b|missing/);
+	// All of the selected note is below the list, however narrow the Hub.
+	entries[0]!.content = `Use uv ${"for every tool of this project ".repeat(6)}and never pip`;
+	await h.hub.load();
+	assert.match(h.text(60).replace(/\s+/g, " "), /and never pip/);
+	entries[0]!.content = "Use uv\u001b[2J";
+	await h.hub.load();
 	await h.press("o", DOWN as string, "x");
 	assert.match(h.text(), /Delete note m2\? y delete/);
 	await h.press("n", "x", "y");
@@ -512,7 +518,7 @@ test("the schedules tab lists them with their last fires, pauses with p and canc
 	const fire = { due: 100, at: 160, late_secs: 0, outcome: "ended", run: "r9", status: "failed", note: null, count: 1 };
 	const plan = (id: string, state: string, cwd = "/w") => ({
 		schema: 1, id, session: "s", cwd, when: { kind: "every", minutes: 60, from: 0 },
-		do: { kind: "agent", action: "review", task: "check CI\u001b[2J" }, until: null, approved: true, state, why: null,
+		do: { kind: "agent", action: "review", task: "check CI\u001b[2J\nand its logs" }, until: null, approved: true, state, why: null,
 		created_at: 1, ended_at: null, next_due: 4000, fires: 1, history: [fire], pending: [100],
 	});
 	const starting = { ...plan("s3", "done"), when: { kind: "at", at: 100 }, history: [{ ...fire, outcome: "starting", status: null, run: null }] };
@@ -522,7 +528,7 @@ test("the schedules tab lists them with their last fires, pauses with p and canc
 	await h.press(TAB as string, TAB as string, TAB as string, TAB as string, TAB as string);
 	const shown = h.text(120);
 	assert.match(shown, /› s1 active · every 60 min · next [^·]+ · review: check CI\n {3}s2 paused · every 60 min · review: check CI \[place\]/);
-	assert.match(shown, /1 not told to its session yet\n {3}\d\d-\d\d \d\d:\d\d ended r9 failed[^]*p pause\/resume · x cancel/);
+	assert.match(shown, /1 not told to its session yet\n {3}\d\d-\d\d \d\d:\d\d ended r9 failed\n {3}review: check CI\n {3}and its logs\n[^]*p pause\/resume · x cancel/);
 	assert.doesNotMatch(shown, /\u001b/);
 	await h.press("p", DOWN as string, "p", "x");
 	assert.match(h.text(), /Cancel schedule s2\? y cancel/);
@@ -715,12 +721,15 @@ test("a patch whose verify command failed is marked, not offered, and applied on
 
 test("the goal of the session is shown above the runs, and g and e pause and end it", async (t) => {
 	const did: string[] = [];
-	let line: string | undefined = "tests pass · turn 3/20 · active";
+	let line: string | undefined = "active · turn 3/20 · tests pass";
 	const goal = { line: () => line, toggle: async () => void did.push("toggle"), stop: async () => void did.push("stop") };
 	const h = open([base], {}, false, undefined, goal);
 	t.after(() => h.hub.dispose());
 	await h.settle();
-	assert.match(h.text(), /\n goal tests pass · turn 3\/20 · active {2}g pause\/resume · e end\n\n › ✓ review/);
+	assert.match(h.text(), /\n goal active · turn 3\/20 · tests pass\n\n › ✓ review[^]*\n[^\n]*g pause\/resume · e end goal · /);
+	// However long the goal, a narrow Hub shows how it stands and every key.
+	line = `paused until 15:49 · turn 3/20 · ${"a long objective ".repeat(8)}`;
+	for (const width of [60, 72]) assert.match(h.text(width).replace(/\s+/g, " "), /goal paused until 15:49 · turn 3\/20 [^]*g pause\/resume · e end goal [^]*esc close/, `${width}`);
 	await h.press("g", "e");
 	assert.deepEqual(did, ["toggle"]);
 	assert.match(h.text(), /Press e again to end the goal\./);

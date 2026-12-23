@@ -158,8 +158,8 @@ export function jobs(
 						command,
 						cwd,
 						env,
-						// Not the user's prefix, which would be the first line of each.
-						name: params.command.trim().split("\n", 1)[0] ?? "",
+						// Not the user's prefix, which each would begin with. The core makes a short name of it.
+						name: params.command.trim(),
 						session,
 						shell: getShellConfig(shellPath).shell,
 						...(timeout ? { timeout_secs: Math.ceil(timeout) } : {}),

@@ -1040,15 +1040,8 @@ impl Server {
             })
             .await?
         } else {
-            // A one-time reminder can also have a dialog in an agent turn.
-            if approved && given.as_deref() != Some(digest.as_str()) {
-                return Err(Failure::invalid(
-                    "the user's yes was to another schedule; show them this one first",
-                )
-                .into());
-            }
             (
-                blocking(move || schedule::add(&kept, planned, approved)).await?,
+                blocking(move || schedule::add(&kept, planned, false)).await?,
                 digest,
             )
         };

@@ -32,4 +32,3 @@ jobs:
       - run: scripts/check.sh
         env:
           OMS_REQUIRE_BWRAP: "1"
-      - run: cargo build --release --locked

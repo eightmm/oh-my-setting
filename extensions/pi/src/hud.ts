@@ -285,7 +285,8 @@ export class Hud {
 	private now(): View {
 		const now = Date.now() / 1000;
 		const fresh = (run: Run) =>
-			isLive(run) || (run.finished_at ?? 0) > (run.status === "succeeded" || run.status === "cancelled" ? now - ENDED : this.asked);
+			// A failed agent stays until the user's next prompt. The model is told of a failed command at once, and tries many.
+			isLive(run) || (run.finished_at ?? 0) > (run.status === "succeeded" || run.status === "cancelled" || run.action === "job" ? now - ENDED : this.asked);
 		const runs = this.host.runs().filter(fresh);
 		this.view.runs = [...runs.filter(isLive), ...runs.filter((r) => !isLive(r)).reverse()];
 		const told = (work: Work) =>

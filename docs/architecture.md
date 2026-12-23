@@ -476,6 +476,8 @@ edits or writes a file inside the directory of a running job, or starts another
 background command there, that tool result says once per job that the job is
 still running in this tree. The job's own result names the files of its directory
 that changed while it ran, by it or by other work, from `workspace.changes`.
+Lists show a command without the steps that only prepare for it, such as
+`set -e; cd DIR &&`; its report in the Hub shows all of it.
 `oms result ID --transcript [--offset N]` shows its output as `oms_agents` `result` does.
 
 Other extensions and `bash`:
@@ -511,9 +513,12 @@ the readings. `oms_agents` `result` with `check_workspace: true` can compare the
 Git content against matching job snapshots on demand; a later difference does
 not alter the recorded command exit status or output.
 
-Ends that fall within 400 ms share one message. Failures steer the active turn;
-requested wakes on success use Pi's `followUp` instead of interrupting current
-work. A quiet success or cancellation starts no turn. An optional advisor's
+Ends that fall within 400 ms share one message. Failures and requested wakes start
+a turn in an idle session. While the model works they wait for the end of its
+current step (`turn_end`) and are sent there as one message with Pi's `steer`, so
+that every tool call has run, the next step reads them and what the user typed
+meanwhile comes first. Pi's `followUp` would hold them until the whole turn ends.
+After a turn the user stopped they go along with the next prompt. A quiet success or cancellation starts no turn. An optional advisor's
 opinion waits for `nextTurn`. When Pi's last model reply failed on a rate or
 billing limit, even actionable results wait for the next user prompt with a UI warning.
 Pi's `nextTurn` queue follows tree navigation. OMS therefore holds up to 50
@@ -778,15 +783,15 @@ now. The pane omits the redundant Pi Codex plan line when a Codex subscription
 is shown; `/oms quota` keeps each login and its own details. Now starts with
 paid approvals and what needs you, which a low
 pane keeps. Then comes Pi's own agent, `main` and what it does or how long it has been
-idle, with the goal below; its model and effort are in Pi's footer. Under an `agents` line follow the runs it started: running ones first, then those
-that ended in the last five minutes (dim when they went well). Each shows its provider, the
+idle, with the goal below; its model and effort are in Pi's footer. Under a line that counts `agents` and `commands` apart follow the runs it started: running ones first, then those
+that ended in the last five minutes (dim when they went well; a failed agent stays until the user's next prompt). Each shows its provider, the
 model that answered (else the one chosen), its kind and its time; work on other computers
 follows. Rows that find no room are counted, with where to see them (`+3 more · /oms agents`). Above Pi, repository, subscription and current activity summaries share the top
 of the pane. Agents and commands use full-width rows below them, so a long task
 can use space that would otherwise sit empty under another column. The pane beside
 Pi keeps a short task label and stacks the sections vertically. The lines above the input
-put the goal and what Pi does on one line and count the agents (`● agents 2 running`,
-`✓ 1 done`, `✗ 1 failed`). Who pays for Pi's model is shown only when it is not
+put the goal and what Pi does on one line and count the agents and commands (`✗ 1 failed`, `● agents 2 running`, `● commands 1 running`,
+`✓ 1 done`). Who pays for Pi's model is shown only when it is not
 a known plan. Colour stands for state only, and a
 word goes with it: `low` at a tenth left, `used up` at none.
 
@@ -833,6 +838,12 @@ shown and a client of its session has the terminal's focus, which tmux learns on
 `focus-events` on. Pi takes the terminal's own focus reports for itself, so outside tmux
 whether the user looks is not known, and the notice goes out. A notice answers nothing: the
 question it names still waits in Pi.
+
+A question about a note or a schedule closes after two minutes without an answer (Pi
+shows the countdown), so that a user who is away does not stop the work. OMS asks one question at a time, so no countdown runs unseen. Nothing is
+kept or scheduled then, and the model is told that nobody answered, to go on and to
+name what still needs a yes in its final reply. A question about paying or a goal's
+commands waits, since the work asked for cannot go on without it.
 
 An unanswered dialog belongs to the Pi session and extension instance that
 opened it. An old answer cannot approve a goal command, change a note or
@@ -897,7 +908,7 @@ none or it could not be read, and a core too old to check the name refuses the m
 An older extension names none, so its moves are unchecked. Pi's shell prefix is kept redacted, as runs keep
 commands. It holds the objective, the
 check (a command, or CI) or criteria, one of which it needs, when to give up, the
-limits (turns, default 20 and at most 50; tokens; hours; agents at once, which
+limits (turns, default 20 and at most 50, more is refused; tokens; hours; agents at once, which
 `agent.run` enforces for the session), the last 10 check results and the model's
 progress.
 
@@ -1382,6 +1393,9 @@ patches, or promise survival across logout or reboot.
 
 What the core enforces:
 
+- A session sets at most 20 one-time reminders within a day. They need no yes, also in a turn
+  that a reminder or a result started, so this limit is what ends a chain of them; the refusal
+  says to tell the user instead.
 - Agent work and anything that repeats is stored only with `approved`, which Pi sets only after
   the user's yes in a dialog showing the work, its account and model, when, and the end, as a
   `dry_run` returned them, and with the `digest` that `dry_run` gave: a yes counts for what it
@@ -1389,11 +1403,8 @@ What the core enforces:
   session and canonical directory and expires after ten minutes. One confirmation
   creates at most one schedule. A retry, even after reconnecting, can retrieve the
   saved schedule, not restart a paused one or authorize another copy. After a failed
-  save inspect the book before asking for a new confirmation. Pi also asks before
-  a one-time reminder that a turn not started by the
-  user's own message sets (one a reminder, a result or a job's end started), so reminders
-  cannot chain. Without a dialog (print mode, a client without one) only a one-time reminder
-  of the user's turn is stored. Resuming such a schedule asks again; the Hub's key is the
+  save inspect the book before asking for a new confirmation. Without a dialog
+  (print mode, a client without one) only a one-time reminder is stored. Resuming such a schedule asks again; the Hub's key is the
   user's yes. A look ends an agent schedule stored without it.
 - Recurring agent work, and every condition, ends after 7 days unless `until` says otherwise.
   If a core dies, `after_run` waits for recovery to record a terminal outcome.

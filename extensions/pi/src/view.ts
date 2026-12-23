@@ -535,18 +535,25 @@ function mainRow(view: View, theme: Paint, now: number): string {
 	return `${theme.fg("dim", "main")}${SEP}${doing}`;
 }
 
-/** Runs here and on other computers, by how they stand: running, done, failed. */
-function tally(view: View): [number, number, number] {
-	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
-	const all = [...view.runs.map((run) => run.status), ...afar.map((work) => fate(work, machines))];
+/** By how they stand: running, done, failed. */
+function tally(all: Run["status"][]): [number, number, number] {
 	const live = all.filter((status) => isLive({ status })).length;
 	const done = all.filter((s) => s === "succeeded" || s === "cancelled").length;
 	return [live, done, all.length - live - done];
 }
 
-function agentsTitle(view: View, theme: Paint): string {
-	const [live, done, failed] = tally(view);
-	return theme.fg("dim", ["agents", live && `${live} running`, failed && `${failed} failed`, done && `${done} done`].filter(Boolean).join(SEP));
+/** A shell command, here or on another computer, is no agent. */
+const commands = (run: Run): boolean => run.action === "job" || run.action === "remote";
+
+/** What the list holds: agents, then commands with those on other computers. One line, or two where it is narrow. */
+function runsTitle(view: View, theme: Paint, inner: number): string[] {
+	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
+	const part = (name: string, all: Run["status"][]) => {
+		const [live, done, failed] = tally(all);
+		return all.length ? theme.fg("dim", [name, live && `${live} running`, failed && `${failed} failed`, done && `${done} done`].filter(Boolean).join(SEP)) : "";
+	};
+	const status = (of: boolean) => view.runs.filter((run) => commands(run) === of).map((run) => run.status);
+	return flow([part("agents", status(false)), part("commands", [...status(true), ...afar.map((work) => fate(work, machines))])], inner, 2);
 }
 
 /** Warnings, then Pi's own agent and its goal. */
@@ -563,14 +570,15 @@ function runRows(view: View, theme: Paint, inner: number, now: number, room: num
 	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
 	const total = view.runs.length + afar.length;
 	if (!total || room < 1) return [];
-	const out = [agentsTitle(view, theme)];
-	const space = Math.min(100, room - 1);
+	const out = runsTitle(view, theme, inner).slice(0, room);
+	const titles = out.length;
+	const space = Math.min(100, room - titles);
 	const count = total > space && space > 1 ? space - 1 : space;
 	for (const run of view.runs.slice(0, count)) out.push(agent(run, theme, now, inner, wide));
-	for (const work of afar.slice(0, count + 1 - out.length)) out.push(away(work, machines, theme, now, wide ? inner : undefined));
-	const hidden = total + 1 - out.length;
+	for (const work of afar.slice(0, count + titles - out.length)) out.push(away(work, machines, theme, now, wide ? inner : undefined));
+	const hidden = total + titles - out.length;
 	if (hidden && out.length < room) out.push(theme.fg("muted", `+${hidden} more · /oms agents`));
-	else if (hidden) out[0] += theme.fg("muted", `${SEP}+${hidden} more`);
+	else if (hidden) out[titles - 1] += theme.fg("muted", `${SEP}+${hidden} more`);
 	return out;
 }
 
@@ -586,10 +594,13 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	const alerts = view.attention.map((text) => theme.fg("error", `! ${flat(text)}`));
 	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
 	// The pane lists the agents; here they are counted.
-	const [agents, done, failed] = tally({ ...view, elsewhere: undefined });
+	const [agents] = tally(view.runs.filter((run) => !commands(run)).map((run) => run.status));
+	const [here, done, failed] = tally(view.runs.map((run) => run.status));
+	// A failure first: what comes later may find no room.
 	const running = [
-		agents ? theme.fg("accent", `● agents ${agents} running`) : "",
 		failed ? theme.fg("error", `✗ ${failed} failed`) : "",
+		agents ? theme.fg("accent", `● agents ${agents} running`) : "",
+		here > agents ? theme.fg("accent", `● commands ${here - agents} running`) : "",
 		done ? theme.fg("success", `✓ ${done} done`) : "",
 		...afar.map((work) => away(work, machines, theme, now)),
 	];
@@ -604,7 +615,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 	const paid = view.paid?.length ? theme.fg("warning", `$ ${flat(view.paid.join(", "))}`) : "";
 	let lines: string[];
 	if (minimal || narrow) {
-		const live = agents + afar.filter(lives).length;
+		const live = here + afar.filter(lives).length;
 		const busy = minimal || live > 2 || failed
 			? [failed ? theme.fg("error", `✗ ${failed}`) : "", live ? theme.fg("accent", `● ${live} running`) : "", done ? theme.fg("success", `✓ ${done}`) : ""]
 			: running;
@@ -654,7 +665,7 @@ export function band(view: View, theme: Paint, width: number, height: number, no
 	const work = titled("work", workRows(view, theme, widths[0]! - 2), theme);
 	const doing = titled("now", nowRows(view, theme, widths[count === 3 ? 2 : 0]! - 2, now), theme);
 	const runs = view.runs.length + (view.elsewhere?.work.length ?? 0);
-	const reserve = runs ? Math.min(runs + 1, Math.max(3, Math.ceil(height / 2))) : 0;
+	const reserve = runs ? Math.min(runs + runsTitle(view, theme, width - 2).length, Math.max(3, Math.ceil(height / 2))) : 0;
 	const top = Math.min(height, Math.max(doing.length, height - reserve));
 	const limits = titled("subscriptions", limitRows(view, theme, widths[1]! - 2, now, Math.max(1, top - 1)), theme);
 	const groups = count === 3 ? [[work], [limits], [doing]] : [[doing, work], [limits]];

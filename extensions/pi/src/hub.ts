@@ -9,7 +9,7 @@ import { type Core, findCore, panelSnapshot } from "./core.ts";
 import * as format from "./format.ts";
 import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession, type UsageGroup } from "./protocol.ts";
 import { Diff, detail, facts, heading, said } from "./review.ts";
-import { fireLine, line } from "./schedule.ts";
+import { fireLine, line, work } from "./schedule.ts";
 import { ICONS } from "./view.ts";
 
 export const TABS = ["agents", "projects", "providers", "models", "memory", "schedules"] as const;
@@ -260,7 +260,9 @@ export class Hub implements Component {
 			// The core keeps a worker's text when it ends: after a failed attempt, not that of the one at work.
 			const whose = isLive(full) && full.attempts.length ? "Output of the last worker that ended:\n" : heading(full);
 			const output = body.trim() ? whose + body : isLive(full) ? "No output yet." : "No output captured.";
-			reader.text = [head, comparison, route].filter(Boolean).join("\n") + "\n\n" + output;
+			// Its row shows a short name.
+			const command = run.action === "job" ? `Command: ${format.clean(full.task).slice(0, 2000)}` : "";
+			reader.text = [head, command, comparison, route].filter(Boolean).join("\n") + "\n\n" + output;
 		}
 		await this.load();
 	}
@@ -495,6 +497,7 @@ export class Hub implements Component {
 		// A patch whose verify command failed is not offered; `a` still applies it. What a
 		// verify of a run wrote is never applied.
 		const apply = run?.verified?.passed === false || run?.of ? "" : "a apply · ";
+		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
 		const keys = this.reader?.diff
 			? `↑↓ scroll · n/p file · ${apply}v verdict · esc back`
 			: this.reader
@@ -502,7 +505,7 @@ export class Hub implements Component {
 				: width < 70 && (this.tab === "models" || this.tab === "providers")
 					? width < 34 ? "↵  a  r  tab  esc" : this.tab === "models" ? "↵ info  space  a  r refresh  tab" : "↵ info  a all  r refresh  tab"
 				: this.tab === "agents"
-					? `↑↓ · ${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab projects · esc ${this.only ? "all projects" : "close"}`
+					? `↑↓ · ${aim ? "g pause/resume · e end goal · " : ""}${run?.patch ? `d diff · ${apply}v verdict · m compare · ` : ""}enter report · t transcript · x cancel · tab projects · esc ${this.only ? "all projects" : "close"}`
 					: this.tab === "projects"
 						? "↑↓ · enter its runs · tab next · esc close"
 						: this.tab === "memory"
@@ -512,10 +515,9 @@ export class Hub implements Component {
 						: this.tab === "schedules"
 							? "↑↓ · p pause/resume · x cancel · tab next · esc close"
 						: "↑↓ · enter details · a all logins · r refresh · tab next · esc close";
-		const help = wrapTextWithAnsi(keys, Math.max(1, width - 1)).slice(0, 2);
+		const help = wrapTextWithAnsi(keys, Math.max(1, width - 1)).slice(0, this.host.rows() < 16 ? 2 : 3);
 		this.wrapped = help.length - 1;
-		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
-		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}  ${theme.fg("dim", "g pause/resume · e end")}`, ""] : [];
+		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}`, ""] : [];
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
 		// After the body, which knows where a diff is scrolled to.
 		const place = this.reader?.diff ? `${this.reader.diff.place(this.top)} · ` : "";
@@ -542,7 +544,7 @@ export class Hub implements Component {
 	}
 
 	private main(width: number): string[] {
-		if (this.tab === "memory") return this.memory();
+		if (this.tab === "memory") return this.memory(width);
 		if (this.tab === "projects") return this.overview(width);
 		if (this.tab === "schedules") return this.schedules(width);
 		if (this.tab !== "agents") return this.catalog?.render(this.tab, this.host.theme, width, this.page) ?? [` ${format.flat(this.message)}`];
@@ -608,16 +610,17 @@ export class Hub implements Component {
 		const current = this.plans[this.plan] as Schedule;
 		const waiting = current.pending.length ? [`${current.pending.length} not told to its session yet`] : [];
 		const fires = current.history.length ? current.history.slice(-5).map(fireLine) : ["It has not fired yet."];
-		const below = [...waiting, ...fires].flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
+		// The row shows the first words of its work; here is all of it.
+		const below = [...waiting, ...fires, ...format.clean(work(current)).split("\n")].flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}
 
-	private memory(): string[] {
+	private memory(width: number): string[] {
 		const { theme } = this.host;
 		if (!this.notes.length) return [` ${theme.fg("dim", this.message)}`];
-		const size = Math.max(1, this.page);
+		const size = Math.max(1, Math.min(this.notes.length, Math.ceil(this.page / 2)));
 		const start = Math.min(Math.max(0, this.note - size + 1), Math.max(0, this.notes.length - size));
-		return this.notes.slice(start, start + size).map((n, i) => {
+		const rows = this.notes.slice(start, start + size).map((n, i) => {
 			const mark = start + i === this.note ? theme.fg("accent", "›") : " ";
 			const where = `${n.scope} ${n.kind.replace("_", " ")}${n.key ? ` · ${format.clean(n.key)}` : ""}`;
 			const confidence = this.assessments[n.id]?.confidence;
@@ -627,6 +630,9 @@ export class Hub implements Component {
 			const next = n.superseded_by && this.notes.find((entry) => entry.id === n.superseded_by);
 			return theme.fg("dim", `${line} (obsolete${next ? `, see ${format.clean(next.id)}` : ""})`);
 		});
+		// A row is cut at the width; here is all of the selected note.
+		const whole = format.clean(this.notes[this.note]?.content ?? "").split("\n").flatMap((l) => wrapTextWithAnsi(l, Math.max(10, width - 4)));
+		return [...rows, "", ...whole.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}
 
 	private scroll(text: string, width: number): string[] {

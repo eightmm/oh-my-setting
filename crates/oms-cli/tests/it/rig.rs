@@ -63,6 +63,8 @@ impl Rig {
         }
         // `doctor` asks this one's daemon: no test may find the real one.
         symlink("/usr/bin/false", home.join("bin/tailscale")).unwrap();
+        // Nor the user's own GitHub login.
+        symlink("/usr/bin/false", home.join("bin/gh")).unwrap();
         // Nor arm a real timer.
         let systemd = fake.with_file_name("systemd.sh");
         for name in ["systemd-run", "systemctl"] {
