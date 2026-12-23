@@ -792,8 +792,7 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
     let trial = model.on_this_host() && want.trial();
     if model.last_verified_at.is_none() && !trial && lane != NAMED {
         let how = if model.on_this_host() {
-            "name it once, or explicitly set local-only on a short fast read-only ask \
-             without tools (the config alone does not count)"
+            "until one has, it runs only when named"
         } else {
             "name it once if remote execution is permitted"
         };
@@ -2439,7 +2438,7 @@ mod tests {
                 &fast(Action::Ask),
                 Location::Local,
                 Outcome::Skipped,
-                "explicitly set local-only on a short fast read-only ask",
+                "it runs only when named",
             ),
             (
                 &soft,

@@ -635,7 +635,7 @@ export default function oms(pi: ExtensionAPI): void {
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
 			requirements: requirementsSchema,
-			write: Type.Optional(Type.Boolean()),
+			write: Type.Optional(Type.Boolean({ description: "Needed to change files" })),
 			verify: Type.Optional(Type.String({ description: "write: test command OMS runs after, offline" })),
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),

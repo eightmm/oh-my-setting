@@ -743,8 +743,10 @@ impl Manager {
         if matches!(pref, Preference::PreferLocal | Preference::LocalOnly) {
             return Some(LOCAL_LOGIN);
         }
-        let worked =
-            |m: &ModelInfo| m.billing == Some(Billing::Local) && m.last_verified_at.is_some();
+        // One on this computer that never ran cannot be picked, but a refusal names it.
+        let worked = |m: &ModelInfo| {
+            m.billing == Some(Billing::Local) && (m.last_verified_at.is_some() || m.on_this_host())
+        };
         let found = status(LOCAL_LOGIN).filter(|s| !s.models.is_empty());
         if let Some(found) = found {
             return found.models.iter().any(worked).then_some(LOCAL_LOGIN);

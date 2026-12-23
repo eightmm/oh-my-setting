@@ -164,7 +164,7 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     let refused = c.call("agent.run", write.clone()).unwrap_err().to_string();
     let offer = "It can go to provider `pi` with model `loop/m` if both are named";
     assert!(refused.contains(offer), "{refused}");
-    let mut half = write;
+    let mut half = write.clone();
     half["model"] = json!("loop/m");
     let refused = c.call("agent.run", half.clone()).unwrap_err().to_string();
     assert!(refused.contains("`pi` for one of Pi's"), "{refused}");
@@ -248,6 +248,19 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
     // Any other named route goes ahead on the caller's word.
     let plain = c.finish("private", named(json!({})));
     assert_eq!(plain["status"], "succeeded", "{plain}");
+    // By default too, a refusal with no plan left speaks of it, known to be down by now.
+    rig.config(&config);
+    for plan in ["codex", "claude", "agy"] {
+        rig.uninstall(plan);
+    }
+    let mut plain = write;
+    plain.as_object_mut().unwrap().remove("requirements");
+    let refused = rig
+        .serve()
+        .call("agent.run", plain)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("loop/m: down ("), "{refused}");
 }
 
 #[test]
