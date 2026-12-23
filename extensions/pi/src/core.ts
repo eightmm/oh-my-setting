@@ -156,7 +156,7 @@ export class Core {
 	approval = (): Promise<number> => this.setting("approval", 0);
 	sandbox = (): Promise<boolean> => this.setting("sandbox", true);
 
-	batchVerify = (): Promise<boolean> => this.setting("batchVerify", true);
+	batchVerify = (): Promise<boolean> => this.setting("batchVerify", false);
 
 	private async setting<K extends "policy" | "hud" | "notify" | "bash" | "approval" | "sandbox" | "batchVerify">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
 		// A setting is no reason to start a core again once the session closed it.

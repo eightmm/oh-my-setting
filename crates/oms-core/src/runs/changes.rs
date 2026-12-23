@@ -1,6 +1,6 @@
 //! Worker checkouts, patch collection, sandbox checks and turn history.
 
-use super::{MAX_TASK, Manager, lock};
+use super::{Manager, lock};
 use crate::history::History;
 use crate::process::{End, Spec};
 use crate::types::{Action, Failure, FailureKind, Result, RunRecord, Verified};
@@ -127,35 +127,6 @@ impl Manager {
             && crate::sandbox::check(&self.paths.state, home.as_deref(), read)
                 .await
                 .is_ok()
-    }
-
-    /// Refuses a `verify` that can only fail: its sandbox shows the copy, not the
-    /// repository in `cwd` that it came from, except what `sandbox_read` names there.
-    pub(super) fn checks_the_copy(&self, command: &str, cwd: &str) -> Result<()> {
-        if command.trim().is_empty() || command.len() > MAX_TASK {
-            return Err(Failure::invalid(format!(
-                "`verify` must be 1 to {MAX_TASK} bytes"
-            )));
-        }
-        let home = crate::sandbox::home();
-        let readable = crate::sandbox::readable(home.as_deref(), &self.cfg.sandbox_read);
-        let shown = |at: &str| {
-            readable
-                .iter()
-                .any(|p| at.starts_with(&*p.to_string_lossy()))
-        };
-        let hidden = command.match_indices(cwd).any(|(at, _)| {
-            let next = command[at + cwd.len()..].chars().next();
-            let whole = next.is_none_or(|c| !(c.is_alphanumeric() || "-_.".contains(c)));
-            whole && !shown(&command[at..])
-        });
-        if hidden {
-            return Err(Failure::invalid(format!(
-                "`verify` runs in the run's own copy, where {cwd} is not shown; it starts in \
-                 the matching folder, so use relative paths"
-            )));
-        }
-        Ok(())
     }
 
     /// A command run in the OMS sandbox for `copy`, starting in `cwd`: no network, an

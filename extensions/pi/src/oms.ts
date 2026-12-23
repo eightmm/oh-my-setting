@@ -636,7 +636,7 @@ export default function oms(pi: ExtensionAPI): void {
 			profile: Type.Optional(choice(PROFILES)),
 			requirements: requirementsSchema,
 			write: Type.Optional(Type.Boolean({ description: "Needed to change files" })),
-			verify: Type.Optional(Type.String({ description: "write: test command OMS runs after, offline" })),
+			verify: Type.Optional(Type.String({ description: "write: test command OMS runs after in the copy, offline; relative paths" })),
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
@@ -817,7 +817,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (stray.length) throw new Error(`${action} takes no ${stray.join(", ")}.`);
 		const leaf = ctx.sessionManager.getLeafId?.() ?? null;
 		const failed = unconfirmed(ctx, leaf);
-		if (verify !== undefined && !(await core.batchVerify?.())) throw new Error("The core cannot verify combined patches. Update OMS and reload before starting this batch.");
+		if (verify !== undefined && !(await core.batchVerify?.())) throw new Error(core.problem ?? "The core cannot verify combined patches. Update OMS and reload before starting this batch.");
 		const started =
 			action === "independent"
 				? await core.call("agent.independent", { request: { ...request, action: review ? "review" : "ask", base: since }, accounts: named ?? [] })
