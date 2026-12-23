@@ -538,7 +538,7 @@ test("the schedules tab lists them with their last fires, pauses with p and canc
 });
 
 test("the projects tab shows each project in counts, and enter lists that project's runs alone", async () => {
-	const counts = { running: 0, waiting: 0, failed: 0, done: 0, patches: 0 };
+	const counts = { running: 0, waiting: 0, failed: 0, commands_failed: 0, done: 0, patches: 0 };
 	const project = (name: string, extra: object) => ({
 		root: `/p/${name}`, name, current: false, needs_you: false, counts, ids: { live: [], failed: [] },
 		goals: { active: 0, paused: 0, until: null }, sessions: [], changed_at: null, changes: 0, summary: "quiet", ...extra,
@@ -590,6 +590,8 @@ test("a patch is read file by file, whatever its text tries", async () => {
 	assert.match(h.text(), /tokens in, 7 out · cache reads unknown · verdict: not judged yet\n +\+2 -2 +a\.ts\n +\+0 -0 +new\.ts\n +binary +logo\.png/);
 	assert.match(h.text(), /Not in a patch as written .*data\/\. Kept in/);
 	assert.doesNotMatch(h.text(), /git -C|No file was changed/);
+	// Beside the pane the Hub is narrower than its keys: they go on in a second line.
+	assert.match(h.text(80), /↑↓ · d diff · a apply[^]*\n [^\n]*esc close\n/);
 	await h.hub.load();
 	await h.press("d");
 	const seen = h.text();

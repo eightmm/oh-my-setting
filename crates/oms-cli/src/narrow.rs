@@ -40,6 +40,18 @@ pub fn cut_start(text: &str, width: usize) -> String {
     format!("…{keep}")
 }
 
+/// `text` in at most `width` characters: cut in the middle. For commands, whose first
+/// words are often the same set-up and whose last ones tell them apart.
+pub fn cut_middle(text: &str, width: usize) -> String {
+    let count = text.chars().count();
+    if count <= width || width < 3 {
+        return cut(text, width);
+    }
+    let tail = (width - 1) / 2;
+    let head: String = text.chars().take(width - 1 - tail).collect();
+    head + &cut_start(text, tail + 1)
+}
+
 /// Seconds in their largest whole unit: `45s`, `12m`, `3h`, `2d`; below zero as `0s`.
 pub fn age(secs: i64) -> String {
     if secs < 60 {
@@ -65,6 +77,10 @@ mod tests {
         assert_eq!(cut("한글텍스트", 3), "한글…");
         assert_eq!(cut("abc", 0), "");
         assert_eq!(cut("abc", 1), "…");
+        assert_eq!(cut_middle("hello", 5), "hello");
+        assert_eq!(cut_middle("cd x;make test", 9), "cd x…test");
+        assert_eq!(cut_middle("한글텍스트", 4), "한글…트");
+        assert_eq!(cut_middle("abc", 2), "a…");
     }
 
     #[test]

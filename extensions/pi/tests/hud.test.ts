@@ -2,11 +2,11 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
-import { clock, provider as describe } from "../src/format.ts";
+import { clock, middle, provider as describe, who } from "../src/format.ts";
 import { goesOn } from "../src/hud.ts";
 import { above } from "../src/pane.ts";
 import { elsewhere } from "../src/status.ts";
-import { activity, band, column, command, compact, goal, hosted, label, middle, NARROW, needed, type Paint, quota, span, type View, work } from "../src/view.ts";
+import { activity, band, column, command, compact, goal, hosted, label, NARROW, needed, type Paint, quota, span, type View, work } from "../src/view.ts";
 
 const now = 1_800_000_000;
 const theme: Paint = { fg: (_c, t) => t, bold: (t) => t };
@@ -540,6 +540,12 @@ test("only a reply that says to go on keeps the goal, and deciding that is quick
 		);
 		assert.ok(took < 5, `${text}: ${took} ms`);
 	}
+});
+
+test("a command keeps both ends in a list, where its first words are often the same", () => {
+	const job = (task: string) => who(run(1, { action: "job", task }), 24);
+	assert.equal(job("set -e; cd ~/.cache/x; cargo test"), "set -e; cd ~… cargo test");
+	assert.equal(job("npm test\nmore"), "npm test");
 });
 
 test("middle cuts the middle and keeps both ends within the width", () => {

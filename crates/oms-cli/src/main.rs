@@ -88,13 +88,12 @@ enum Command {
     Run(Run),
     /// Recent runs, newest first.
     Agents {
+        /// At most this many.
         #[arg(long, default_value_t = 20)]
         limit: usize,
     },
     /// Follow a run, or every running one, until it ends.
-    Watch {
-        id: Option<String>,
-    },
+    Watch { id: Option<String> },
     /// Print a finished run's full report.
     Result {
         id: String,
@@ -115,11 +114,14 @@ enum Command {
     /// says which bytes it searched; secrets in what it shows are redacted. The next
     /// page is refused if the log was replaced or cut short in between, as by rotation.
     Search(search::Search),
+    /// Stop a running agent or command.
     Cancel {
+        /// Its id, as `oms agents` lists it.
         id: String,
     },
     /// Record what became of a result.
     Verdict {
+        /// The run's id, as `oms agents` lists it.
         id: String,
         verdict: Judgement,
     },
@@ -149,6 +151,7 @@ enum Command {
     /// Ends with the command's own exit code. The command goes on if the connection
     /// breaks or this one is stopped.
     On {
+        /// Its name, as `oms machines` lists it.
         machine: String,
         /// Run in this directory there, as it is, instead of on a copy of this project.
         #[arg(long = "in", value_name = "DIRECTORY")]
@@ -197,6 +200,7 @@ enum Command {
     ///
     /// Nothing there is deleted by itself, since results may lie in them.
     Storage {
+        /// Only on this machine.
         #[arg(long)]
         machine: Option<String>,
         /// A repository's directory name.
@@ -212,10 +216,13 @@ enum Command {
     /// run that used it has ended and its output was read here. The machine checks
     /// that again under the lock of the starts before it removes anything.
     Cleanup {
+        /// Only on this machine.
         #[arg(long)]
         machine: Option<String>,
+        /// A repository's directory name.
         #[arg(long)]
         project: Option<String>,
+        /// Also measure each copy, a minute at most for one.
         #[arg(long)]
         size: bool,
         /// Remove them, instead of only saying which.
@@ -249,9 +256,7 @@ enum Command {
     },
     /// Show what Pi draws in a side pane; the extension starts this itself.
     #[command(hide = true)]
-    Pane {
-        socket: PathBuf,
-    },
+    Pane { socket: PathBuf },
     /// Print the environment a Pi worker gets for a folder; the extension's
     /// tests take its boundary from here.
     #[command(hide = true)]
@@ -267,9 +272,8 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Later {
-    Cancel {
-        id: String,
-    },
+    /// End one; its id is in `oms schedule`.
+    Cancel { id: String },
     /// Fire what is due; the schedules' timer runs this.
     #[command(hide = true)]
     Tick,
@@ -281,17 +285,22 @@ struct Run {
     task: String,
     #[arg(long, value_enum, default_value_t = What::Ask)]
     action: What,
+    /// An account or provider from `oms status`. Without it OMS chooses.
     #[arg(long)]
     provider: Option<String>,
+    /// A model of that account, as `oms models` lists it.
     #[arg(long, requires = "provider")]
     model: Option<String>,
+    /// A reasoning effort that the model lists.
     #[arg(long)]
     effort: Option<String>,
+    /// How thorough, where no model or effort is named.
     #[arg(long, value_enum)]
     profile: Option<Depth>,
     /// Let the agent change files in a disposable copy; returns a patch.
     #[arg(long)]
     write: bool,
+    /// End the run after this long.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<u64>,
     /// Follow up on an earlier read-only run.
@@ -326,8 +335,10 @@ struct Run {
     /// Require previous observed tool use on this model.
     #[arg(long)]
     tools: bool,
+    /// Expected input, to weigh models by.
     #[arg(long)]
     input_tokens: Option<u64>,
+    /// Expected output, to weigh models by.
     #[arg(long)]
     output_tokens: Option<u64>,
     /// Require the previewed account, model, effort and configuration.
@@ -867,6 +878,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 Judgement::Superseded => Verdict::Superseded,
             };
             manager.judge(&id, verdict)?;
+            say!("recorded for {id}");
         }
     }
     Ok(ExitCode::SUCCESS)
@@ -1166,22 +1178,30 @@ fn run_line(r: &RunRecord) -> String {
         Action::Job => {
             let command = r.name.as_ref().unwrap_or(&r.task);
             let line = command.lines().next().unwrap_or("");
-            (Some(scrub::head(line, 60)), Some(""))
+            (Some(narrow::cut_middle(line, 60)), Some(String::new()))
         }
         Action::Remote => {
             let line = r.task.lines().next().unwrap_or("");
-            let machine = r.remote.as_ref().map(|w| w.machine.as_str());
-            (machine, Some(scrub::head(line, 60)))
+            let machine = r.remote.as_ref().map(|w| w.machine.clone());
+            (machine, Some(narrow::cut_middle(line, 60)))
         }
-        _ => (r.provider.as_deref(), r.model.as_deref()),
+        _ => (r.provider.clone(), r.model.clone()),
     };
+    // A remote run names its project, not a directory here.
+    let away = std::env::current_dir().is_ok_and(|here| here != PathBuf::from(&r.cwd));
+    let project = PathBuf::from(&r.cwd);
+    let project = project
+        .file_name()
+        .filter(|_| away)
+        .map(|p| format!("[{}] ", scrub::visible(&p.to_string_lossy(), false)));
     format!(
-        "{} {:<11} {:<8} {} {} {}s  {}",
+        "{} {:<11} {:<8} {}{} {} {}s  {}",
         r.id,
         name(json!(r.status)),
         name(json!(r.action)),
-        provider.unwrap_or("-"),
-        model.unwrap_or("-"),
+        project.unwrap_or_default(),
+        provider.as_deref().unwrap_or("-"),
+        model.as_deref().unwrap_or("-"),
         until - r.started_at.unwrap_or(r.created_at),
         r.error
             .as_ref()
@@ -1218,7 +1238,7 @@ fn fitted(r: &RunRecord, width: Option<usize>) -> String {
         r.id,
         status.as_str().unwrap_or("?"),
         narrow::age(until - r.started_at.unwrap_or(r.created_at)),
-        scrub::head(&what, 60),
+        narrow::cut_middle(&what, 60),
         said.map(|s| format!(" · {s}")).unwrap_or_default()
     );
     narrow::cut(&scrub::visible(&line, false), width)

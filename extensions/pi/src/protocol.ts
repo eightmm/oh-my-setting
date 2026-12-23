@@ -317,8 +317,9 @@ export interface TerminalSession {
 export interface ProjectCounts {
 	running: number;
 	waiting: number;
-	/** Ended within a day. */
+	/** Agents that ended within a day, then commands, here or elsewhere. */
 	failed: number;
+	commands_failed: number;
 	done: number;
 	/** Patches that wait for a decision. */
 	patches: number;

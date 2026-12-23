@@ -49,7 +49,7 @@ parameters, so that every provider's models can fill them in.
 | Tool | Actions | Declared |
 |---|---|---|
 | `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along; for `verify` it names the run whose result is checked); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
-| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `recap`, `checks`, `models`, `context`; `revoke_paid` | always |
+| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `usage`, `recap`, `checks`, `models`, `all_models`, `routes`, `context`, `projects`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background`, `wake` and `record_workspace` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
@@ -1071,7 +1071,7 @@ its `.git` file (up to 4 KB), when that names a `worktrees/<name>` directory who
 worktree entry is gone are projects of their own. The answer for a directory is kept a
 minute, so a new repository or worktree shows within one. A remote job joins the project
 here of its name if exactly one has it, and is a row of its own otherwise. For each it
-gives counts (running, waiting, failed and done within a day, patches that wait), goals
+gives counts (running, waiting, agents failed, commands failed and runs done within a day, patches that wait), goals
 active or paused, the sessions there, the last change, and
 up to three ids of live and of failed runs; a goal paused and untouched for two days no
 longer waits for the user;

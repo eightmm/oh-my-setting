@@ -30,6 +30,10 @@ is preserved at `archive/oms-v1-before-v2`. A fast-forward of an old V1
 Preserve local work first or use a fresh clone. If you already have a clean
 V2 checkout on `v2`, fetch `origin` and switch to `main` before updating.
 Retire the V1 command first, then follow the [quick start](../README.md#quick-start).
+V2 has no `oms mcp-server` or `oms dashboard`: also remove the `oms-panel` MCP server and
+the `oh-my-setting` plugins that V1 registered with Claude Code (`claude mcp remove
+oms-panel`, for your user and each project; `claude plugin uninstall
+oms-panel@oh-my-setting`) and Codex (`~/.codex/config.toml`), or they fail at every start.
 OMS does not import the old project journals.
 
 ## Existing goals and schedules

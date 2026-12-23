@@ -6,7 +6,7 @@ use crate::{
     goal::State,
     runs::orphaned,
     store::Store,
-    types::{RunRecord, RunStatus},
+    types::{Action, RunRecord, RunStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -39,8 +39,10 @@ const ABANDONED: Duration = Duration::from_secs(48 * 3600);
 pub struct Counts {
     pub running: u32,
     pub waiting: u32,
-    /// Ended within a day: failed, timed out or interrupted.
+    /// Agents that ended within a day: failed, timed out or interrupted.
     pub failed: u32,
+    /// Commands that did, here or on another machine: a test that fails is no failed agent.
+    pub commands_failed: u32,
     /// Succeeded within a day.
     pub done: u32,
     /// Write runs whose patch waits for the user's decision.
@@ -403,7 +405,8 @@ fn summary(p: &Project, now: i64, bench_at: Option<i64>) -> String {
         n(p.goals.paused, "goal paused", "goals paused"),
         n(c.running, "running", "running"),
         n(c.waiting, "waiting", "waiting"),
-        n(c.failed, "failed", "failed"),
+        n(c.failed, "agent failed", "agents failed"),
+        n(c.commands_failed, "command failed", "commands failed"),
         n(c.done, "done", "done"),
         n(p.goals.active, "goal active", "goals active"),
         n(p.sessions.len() as u32, "session", "sessions"),
@@ -446,7 +449,10 @@ fn count(c: &mut Counts, run: &RunRecord, recent: bool) {
         RunStatus::Queued | RunStatus::Waiting => c.waiting += 1,
         s if s.is_live() => c.running += 1,
         RunStatus::Succeeded if recent => c.done += 1,
-        s if recent && failed(s) => c.failed += 1,
+        s if recent && failed(s) => match run.action {
+            Action::Job | Action::Remote => c.commands_failed += 1,
+            _ => c.failed += 1,
+        },
         _ => {}
     }
     if waits(run) {
@@ -458,6 +464,7 @@ fn merge(into: &mut Counts, from: &Counts) {
     into.running += from.running;
     into.waiting += from.waiting;
     into.failed += from.failed;
+    into.commands_failed += from.commands_failed;
     into.done += from.done;
     into.patches += from.patches;
 }
@@ -546,7 +553,7 @@ pub(crate) fn young(dir: &Path, id: &str, since: i64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Action, Mode, Verdict};
+    use crate::types::{Mode, Verdict};
 
     #[test]
     fn projects_count_their_worktrees_goals_changes_and_sessions_from_files_alone() {
@@ -730,6 +737,7 @@ mod tests {
             running: 2,
             waiting: 1,
             failed: 1,
+            commands_failed: 0,
             done: 3,
             patches: 1,
         };
@@ -744,10 +752,10 @@ mod tests {
         assert_eq!((all[1].goals.active, all[1].counts.done), (1, 1));
         assert_eq!(
             repo_row.summary,
-            "1 patch waits · 1 goal paused · 2 running · 1 waiting · 1 failed · 3 done · 1 session · changed 50s ago · +2 worktrees"
+            "1 patch waits · 1 goal paused · 2 running · 1 waiting · 1 agent failed · 3 done · 1 session · changed 50s ago · +2 worktrees"
         );
         assert_eq!(all[1].summary, "1 done · 1 goal active");
-        assert_eq!(all[2].summary, "1 goal paused · 1 failed");
+        assert_eq!(all[2].summary, "1 goal paused · 1 command failed");
         // Counts, states and ids only: no task or goal text leaves.
         let text = serde_json::to_string(&all).unwrap();
         assert!(

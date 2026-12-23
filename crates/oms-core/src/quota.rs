@@ -413,7 +413,7 @@ mod tests {
         assert_eq!(ids, ["5h", "weekly", SPEND_LIMIT]);
         let full = quota.fullest(None, crate::now()).unwrap();
         assert_eq!((full.id.as_str(), full.resets_at), (SPEND_LIMIT, None));
-        assert!(full.cause().unwrap().contains("until the admin raises it"));
+        assert!(full.cause().unwrap().contains("is unknown"));
         // Unlike a window that just lacks a reset time, it outlasts the hour.
         assert!(
             quota

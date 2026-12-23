@@ -95,6 +95,12 @@ fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
     );
     let text = String::from_utf8(rig.cli(&["agents"]).stdout).unwrap();
     assert!(text.contains("failed      job      check"), "{text}");
+    // Seen from elsewhere, a run says whose it is.
+    let away = rig.command().arg("agents").current_dir(&rig.home).output();
+    let text = String::from_utf8(away.unwrap().stdout).unwrap();
+    let project = rig.repo.file_name().unwrap().to_string_lossy();
+    let row = format!("failed      job      [{project}] check");
+    assert!(text.contains(&row), "{text}");
     assert!(rig.model_calls().is_empty());
 }
 

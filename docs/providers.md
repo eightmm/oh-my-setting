@@ -894,7 +894,7 @@ max_provider_workers = 3            # over all sessions, for one account
 max_nested_depth = 1
 max_fallbacks = 2
 timeout_secs = 1800                 # an agent run, a verify command, a goal's check
-keep_runs = 200
+keep_runs = 200                     # of agent runs, and as many of local commands
 job_head_mib = 16                  # local command log prefix (3–1024), plus up to 1 MiB tail
 
 [goal]

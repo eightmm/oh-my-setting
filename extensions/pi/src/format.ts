@@ -1,6 +1,6 @@
 // Plain text for the model, the footer and non-TUI modes.
 import { randomBytes } from "node:crypto";
-import { stripTerminalSequences } from "@earendil-works/pi-tui";
+import { sliceByColumn, stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import { type Candidate, type GroupReport, isLive, type Methods, type Provider, type Run, type Shelf, type TaskEvent, type UsageGroup } from "./protocol.ts";
 
 /** Worker text is untrusted: no escape sequence of it may reach the terminal. */
@@ -18,6 +18,15 @@ export const why = (candidates: Candidate[]): string[] =>
 		const model = c.model ? ` ${c.model}` : "";
 		return clean(`${c.provider}${model} ${c.outcome}: ${c.reasons.filter((r) => !SAID.has(r)).join("; ")}`);
 	});
+
+/** Cuts the middle out: the ends of commands, branch and model names tell them apart. */
+export function middle(text: string, max: number): string {
+	const wide = visibleWidth(text);
+	if (wide <= max) return text;
+	const head = Math.ceil((max - 1) / 2);
+	const tail = Math.max(0, max - 1 - head);
+	return `${sliceByColumn(text, 0, head, true)}…${sliceByColumn(text, wide - tail, tail, true)}`;
+}
 
 /** Untrusted text as a single line. */
 export const flat = (text: string): string => clean(text).replace(/\s+/g, " ").trim();
@@ -52,8 +61,8 @@ export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" |
 
 /** The agent, or for a job what it runs. */
 export const who = (run: Run, limit = 80): string => {
-	if (run.action === "job") return (clean(run.name ?? run.task).trim().split("\n", 1)[0] ?? "").slice(0, limit);
-	if (run.action === "remote") return `${run.remote?.machine ?? "elsewhere"}: ${clean(run.task).trim().split("\n", 1)[0] ?? ""}`.slice(0, limit);
+	if (run.action === "job") return middle(clean(run.name ?? run.task).trim().split("\n", 1)[0] ?? "", limit);
+	if (run.action === "remote") return middle(`${run.remote?.machine ?? "elsewhere"}: ${clean(run.task).trim().split("\n", 1)[0] ?? ""}`, limit);
 	const paid = run.route.find((r) => r.endsWith("paid per use"));
 	return [run.provider ?? "unassigned", run.backend, run.model, run.effort, paid].filter(Boolean).join(" ");
 };
@@ -322,7 +331,7 @@ export function footer(live: Run[]): string | undefined {
 	const [run] = live;
 	if (!run) return undefined;
 	const doing = clean(activity(run) ?? run.status).slice(0, 48);
-	if (live.length === 1) return `oms ${run.action === "job" ? who(run).slice(0, 24) : (run.provider ?? "…")}: ${doing}`;
+	if (live.length === 1) return `oms ${run.action === "job" ? who(run, 24) : (run.provider ?? "…")}: ${doing}`;
 	const jobs = live.filter((r) => r.action === "job").length;
 	const count = (n: number, what: string) => (n ? [`${n} ${what}${n > 1 ? "s" : ""}`] : []);
 	return `oms ${[...count(live.length - jobs, "agent"), ...count(jobs, "job")].join(", ")}`;
