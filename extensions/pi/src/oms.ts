@@ -29,7 +29,7 @@ const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type
 // field list visible without repeating a nested schema on every model turn.
 const requirementsSchema = Type.Optional(Type.Unsafe<RouteRequirements>({
 	type: "object",
-	description: `preference (${ROUTE_PREFERENCES.join("|")}), task_kind, tools (boolean), input_tokens, output_tokens, route_id`,
+	description: `preference (${ROUTE_PREFERENCES.join("|")}), task_kind, tools (bool), input_tokens, output_tokens, route_id`,
 }));
 
 /** Runs that end within this time share a message, and so a model call. */
@@ -620,14 +620,14 @@ export default function oms(pi: ExtensionAPI): void {
 		label: "OMS agents",
 		description:
 			"Coding workers for substantial tasks. Give paths and constraints; check claims. review: changes since base or uncommitted. " +
-			"write: isolated patch for oms_changes. background: notified, never poll. cancel also stops jobs.",
+			"background: notified, never poll. cancel also stops jobs.",
 		promptGuidelines: [
 			"Skip trivial delegation. For parallel oms_agents work, omit provider to spread across eligible peers unless pinned. oms_team independent can pick two CLIs automatically.",
 		],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
-			id: Type.Optional(Type.String({ description: "Run or follow-up target" })),
+			id: Type.Optional(Type.String({ description: "An earlier run" })),
 			provider: Type.Optional(
 				Type.String({ description: "Account or omit for auto. Paid only on request" }),
 			),
@@ -635,8 +635,8 @@ export default function oms(pi: ExtensionAPI): void {
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
 			requirements: requirementsSchema,
-			write: Type.Optional(Type.Boolean({ description: "Needed to change files" })),
-			verify: Type.Optional(Type.String({ description: "write: test command OMS runs after in the copy, offline; relative paths" })),
+			write: Type.Optional(Type.Boolean({ description: "To change files, as a patch" })),
+			verify: Type.Optional(Type.String({ description: "write: offline test command for its copy" })),
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
