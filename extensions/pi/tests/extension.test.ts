@@ -3245,6 +3245,8 @@ run("a missing core is said once and stops no tool", async (r) => {
 	await turn(r, "b", [["bash", {}, () => {}]]);
 	assert.equal(r.notes.length, 1);
 	assert.match(r.notes[0] ?? "", /^This turn is not recorded for undo: OMS core not found/);
+	// The reason, not advice to update a core that did not even start.
+	await assert.rejects(r.tool("oms_team", { action: "batch", task: "x", parts: [{ task: "y" }, { task: "z" }], verify: "true" }), /OMS core not found/);
 }, { bin: "/no/such/oms" });
 
 run("a look that fails costs one turn, not the session", async (r) => {

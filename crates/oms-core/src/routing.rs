@@ -439,7 +439,7 @@ pub(crate) fn plan(
             })
             .and_then(|lane| local(want, status, cfg, project, lane));
         if automatic.is_err() && !want.resume && want.diff_bytes.is_some() {
-            local_option = local(want, status, cfg, project, "explicit selection")
+            local_option = local(want, status, cfg, project, NAMED)
                 .ok()
                 .and_then(|v| v.into_iter().next());
         }
@@ -599,16 +599,15 @@ pub(crate) fn plan(
         }
     }
     if choices.is_empty() {
-        if pref == Preference::LocalOnly && excluded.is_empty() {
-            return Err(aside.map(|s| s.reason).unwrap_or_else(|| {
+        let local_only = pref == Preference::LocalOnly && excluded.is_empty();
+        // One candidate: its own reason is the answer. Several: list them.
+        let mut refusal = match excluded.as_slice() {
+            _ if local_only => aside.take().map(|s| s.reason).unwrap_or_else(|| {
                 Failure::new(
                     FailureKind::PermissionDenied,
                     "local-only: no eligible models on your computers",
                 )
-            }));
-        }
-        // One candidate: its own reason is the answer. Several: list them.
-        return Err(match excluded.as_slice() {
+            }),
             [only] if only.reason.kind == FailureKind::QuotaExhausted => Failure::new(
                 only.reason.kind,
                 format!(
@@ -630,7 +629,18 @@ pub(crate) fn plan(
                     .collect::<Vec<_>>()
                     .join("; "),
             ),
-        });
+        };
+        // Who gave up here would not learn of a model that only waits to be named.
+        if let Some(out) = aside {
+            refusal.message += &format!("; {}: {}", out.provider, out.reason.message);
+        }
+        if let Some(c) = local_option.filter(|c| c.model.on_this_host()) {
+            refusal.message += &format!(
+                ". It can go to provider `{}` with model `{}` if both are named",
+                c.provider, c.model.id
+            );
+        }
+        return Err(refusal);
     }
     let keep = 1 + cfg.limits.max_fallbacks;
     let mut cut = choices.split_off(keep.min(choices.len()));
@@ -759,6 +769,9 @@ fn lane(want: &Want<'_>) -> std::result::Result<&'static str, &'static str> {
     })
 }
 
+/// Not a lane but the user's or the model's own choice, which needs no experience.
+const NAMED: &str = "explicit selection";
+
 fn recent_observation(at: Option<i64>, now: i64) -> bool {
     at.is_some_and(|t| (0..=28 * 86_400).contains(&now.saturating_sub(t)))
 }
@@ -777,7 +790,7 @@ pub(crate) fn automatic_exclusion(want: &Want<'_>, model: &ModelInfo) -> Option<
 fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Result<String, String> {
     let now = crate::now();
     let trial = model.on_this_host() && want.trial();
-    if model.last_verified_at.is_none() && !trial {
+    if model.last_verified_at.is_none() && !trial && lane != NAMED {
         let how = if model.on_this_host() {
             "name it once, or explicitly set local-only on a short fast read-only ask \
              without tools (the config alone does not count)"
@@ -798,6 +811,9 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
         .ok_or("its context window is not known")?;
     context_budget(want, window)?;
     let Some(verified) = model.last_verified_at else {
+        if lane == NAMED {
+            return Ok("local: up, no run on it has succeeded yet".into());
+        }
         return Ok(format!(
             "local: reachable; first read-only trial (at most {TRIAL_SECS}s), quality and tools unknown"
         ));
@@ -2365,6 +2381,26 @@ mod tests {
         assert!(
             skipped(huge, &s).contains("about 50000 tokens, takes more than half of its 65536")
         );
+        // With no plan left the refusal names a local model that would take it by name,
+        // also one never used, but not one that is down.
+        let write = Want {
+            mode: Mode::Write,
+            ..want(Action::Delegate)
+        };
+        for (used_before, up) in [(true, true), (false, true), (true, false)] {
+            let mut only = spent.clone();
+            let model = &mut only[3].models[1];
+            model.last_verified_at = model.last_verified_at.filter(|_| used_before);
+            model.health.as_mut().unwrap().up = up;
+            let refused = go(&light(write.clone()), &only).unwrap_err();
+            assert_eq!(refused.kind, FailureKind::QuotaExhausted, "{refused}");
+            let said = "It can go to provider `pi` with model `vllm/qwen-9` if both are named";
+            assert_eq!(refused.message.contains(said), up, "{refused}");
+            assert!(
+                refused.message.contains("; pi: local models: "),
+                "{refused}"
+            );
+        }
         let mut down = s.clone();
         down[3].models[1].health = Some(crate::provider::Health {
             up: false,
