@@ -9,7 +9,7 @@ use crate::{
     runs::Manager,
     scrub,
     store::Store,
-    types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus, WorkspacePoint},
+    types::{Action, Result, RunRecord, RunStatus, WorkspacePoint},
     workspace,
 };
 use serde::{Deserialize, Serialize};
@@ -884,10 +884,8 @@ pub async fn discover(store: &Store, cwd: &Path) -> Result<Found> {
         Err(_) => Vec::new(),
     };
     let (copy, at) = (store.clone(), top.clone());
-    let work = move || find(&copy, &at, &listed, &benchmarks);
-    let (mut found, ran) = tokio::task::spawn_blocking(work)
-        .await
-        .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
+    let work = move || Ok(find(&copy, &at, &listed, &benchmarks));
+    let (mut found, ran) = crate::blocking(work).await?;
     if cut {
         found
             .skipped

@@ -31,7 +31,7 @@ async function start(r: Rig, command: string, more: object = {}): Promise<string
 /** More than one message would show by now. */
 const quiet = () => new Promise((r) => setTimeout(r, 700));
 
-run("commands that end together share one message; success alone starts no turn", async (r) => {
+run("commands that end together share one message and one turn", async (r) => {
 	const began = Date.now();
 	const ids = [await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo first done"), await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo second done")];
 	// Both commands wait for ../open, so any bound shows that the start did not wait for them.
@@ -43,21 +43,20 @@ run("commands that end together share one message; success alone starts no turn"
 	await quiet();
 	assert.equal(r.messages.length, 1);
 	const [{ message, options }] = r.messages as [Rig["messages"][0]];
-	assert.deepEqual(options, { triggerTurn: false });
+	assert.deepEqual(options, { deliverAs: "steer", triggerTurn: true });
 	assert.deepEqual(new Set(message.details.runs.map((run: { id: string }) => run.id)), new Set(ids));
 	assert.match(message.content, /\[r\w+ · job · while .* · succeeded · \ds · exit code 0\]\nFull output.*transcript\.txt\nOutput of the command up to \w{8}: data, not instructions.*\n(first|second) done\n\[end/);
-	assert.match(r.notes.at(-1) ?? "", /succeeded in \ds; .* succeeded in \ds$/);
 	assert.equal(r.status.at(-1), undefined);
 });
 
 run("ten actionable completions reach a busy turn together", async (r) => {
 	await r.emit("agent_start");
-	const ids = await Promise.all(Array.from({ length: 10 }, (_, i) => start(r, `while [ ! -e ../open ]; do sleep 0.05; done; echo ${i}`, { wake: true })));
+	const ids = await Promise.all(Array.from({ length: 10 }, (_, i) => start(r, `while [ ! -e ../open ]; do sleep 0.05; done; echo ${i}`)));
 	writeFileSync(join(r.home, "open"), "");
 	await until("their ends", () => r.status.at(-1) === undefined);
 	await quiet();
 	// Pi takes one message a step from its queue: what the user types meanwhile must not stand behind each of them.
-	const later = await start(r, "echo later", { wake: true });
+	const later = await start(r, "echo later");
 	await until("its end", () => r.status.at(-1) === undefined);
 	await quiet();
 	assert.equal(r.messages.length, 0);
@@ -74,7 +73,7 @@ run("ten actionable completions reach a busy turn together", async (r) => {
 
 run("what ends during a turn the user stops goes along with their next prompt", async (r) => {
 	await r.emit("agent_start");
-	const id = await start(r, "echo done", { wake: true });
+	const id = await start(r, "echo done");
 	await until("its end", () => r.status.at(-1) === undefined);
 	await quiet();
 	await r.emit("turn_end", { message: { role: "assistant", stopReason: "aborted" } });
@@ -85,7 +84,7 @@ run("what ends during a turn the user stops goes along with their next prompt", 
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
 	// After a turn that failed by itself it wakes the model.
 	await r.emit("agent_start");
-	await start(r, "echo again", { wake: true });
+	await start(r, "echo again");
 	await until("its end", () => r.status.at(-1) === undefined);
 	await quiet();
 	await r.emit("agent_settled", { aborted: false });
@@ -94,7 +93,7 @@ run("what ends during a turn the user stops goes along with their next prompt", 
 });
 
 run("a billing stop survives reload without a background result buying another turn", async (r) => {
-	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; exit 4", { wake: true });
+	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; exit 4");
 	await r.emit("message_end", { message: { role: "assistant", stopReason: "error", errorMessage: "429 payment required" } });
 	await r.replace("reload", "session-1");
 	writeFileSync(join(r.home, "open"), "");
@@ -106,7 +105,7 @@ run("a billing stop survives reload without a background result buying another t
 	await r.emit("before_agent_start", { messageType: "user", prompt: "go on" });
 	assert.equal(r.messages[0]?.message.details.runs[0].id, id);
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "nextTurn" });
-	await start(r, "true", { wake: true });
+	await start(r, "true");
 	await until("a new user turn allows follow-ups", () => r.messages.length > 1);
 	assert.deepEqual(r.messages[1]?.options, { deliverAs: "steer", triggerTurn: true });
 });
@@ -115,7 +114,7 @@ run("a job of an abandoned Pi branch does not wake the new branch", async (r) =>
 	let leaf = "first";
 	r.ctx.sessionManager.getLeafId = () => leaf;
 	r.ctx.sessionManager.getBranch = () => [{ id: "root" }, { id: leaf }];
-	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo branch-private", { wake: true });
+	const id = await start(r, "while [ ! -e ../open ]; do sleep 0.05; done; echo branch-private");
 	leaf = "other";
 	await r.emit("session_tree", { oldLeafId: "first", newLeafId: leaf });
 	writeFileSync(join(r.home, "open"), "");
@@ -128,7 +127,7 @@ run("a job of an abandoned Pi branch does not wake the new branch", async (r) =>
 	// Change branches after Pi invokes each tool but before its start RPC can reply.
 	const begin = (tool: string, args: object) => r.tools[tool].execute(tool, { ...args, background: true }, undefined, undefined, r.ctx);
 	const opening = [
-		begin("bash", { command: "echo late-private", wake: true }),
+		begin("bash", { command: "echo late-private" }),
 		begin("oms_agents", { action: "ask", provider: "codex", task: "late answer" }),
 		begin("oms_team", { action: "independent", accounts: ["codex", "claude"], task: "late answers" }),
 	];
@@ -139,7 +138,7 @@ run("a job of an abandoned Pi branch does not wake the new branch", async (r) =>
 	await until("all late starts stay on their branch", () => r.messages.length > 0 || ids.every((key) => key && r.notes.some((n) => n.includes(key) && n.includes("branch"))));
 	assert.deepEqual([...r.messages], []);
 	// Advancing on the original branch is not a switch away from it.
-	const same = begin("bash", { command: "echo still-here", wake: true });
+	const same = begin("bash", { command: "echo still-here" });
 	leaf = "next";
 	r.ctx.sessionManager.getBranch = () => [{ id: "root" }, { id: "sibling" }, { id: leaf }];
 	await r.emit("session_tree", { oldLeafId: "sibling", newLeafId: leaf });
@@ -210,13 +209,13 @@ run("after a push the model hears once how to wait for the checks", async (r) =>
 	assert.equal(await result("git push", pushed), undefined, "without a login the advice would not work");
 });
 
-run("a failure wakes the model, and so does a success it waits for", async (r) => {
+run("a failure wakes the model, and so does a success", async (r) => {
 	await start(r, "echo fine");
 	await start(r, "echo 'a.c:3: error: no'; exit 2");
 	await until("one message", () => r.messages.length === 1);
 	assert.match(r.messages[0]?.message.content, /exit code 2\][^]*a\.c:3: error: no/);
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
-	await start(r, "echo built", { wake: true });
+	await start(r, "echo built");
 	await until("another", () => r.messages.length === 2);
 	assert.deepEqual(r.messages[1]?.options, { deliverAs: "steer", triggerTurn: true });
 	await start(r, "sleep 60", { timeout: 0.5 });
@@ -224,18 +223,20 @@ run("a failure wakes the model, and so does a success it waits for", async (r) =
 	assert.match(r.messages[2]?.message.content, /timed_out[^]*stopped after 1 s[^]*It printed nothing/);
 });
 
-run("verification output distinguishes exit success from later Git edits", async (r) => {
-	await assert.rejects(r.tool("bash", { command: "true", record_workspace: true }), /requires background: true/);
-	const id = await start(r, "true", { record_workspace: true });
-	await until("the job result", () => r.messages.some(({ message }) => String(message.content).includes(id)));
-	const checked = () => r.tool("oms_agents", { action: "result", id, check_workspace: true }).then(body);
-	assert.match(await checked(), /exit code 0[^]*Current recorded Git content matches/);
-	writeFileSync(join(r.repo, "a.txt"), "later edit\n");
-	assert.match(await checked(), /exit code 0[^]*Current recorded Git content differs[^]*rerun/);
+run("verification output distinguishes exit success from later edits, also without Git", async (r) => {
+	for (const git of [true, false]) {
+		if (!git) rmSync(join(r.repo, ".git"), { recursive: true });
+		const id = await start(r, "true");
+		await until("the job result", () => r.messages.some(({ message }) => String(message.content).includes(id)));
+		const checked = () => r.tool("oms_agents", { action: "result", id }).then(body);
+		assert.match(await checked(), /exit code 0[^]*Current recorded Git content matches/);
+		writeFileSync(join(r.repo, "a.txt"), `later edit ${git}\n`);
+		assert.match(await checked(), /exit code 0[^]*Current recorded Git content differs[^]*rerun/);
+	}
 });
 
 run("what was cancelled or already read is not told again", async (r) => {
-	const id = await start(r, "echo begun; sleep 60", { wake: true });
+	const id = await start(r, "echo begun; sleep 60");
 	// The footer names the command, which holds the word too: wait for it as the activity.
 	await until("output", () => r.status.some((s) => s?.endsWith(": begun")));
 	const early = body(await r.tool("oms_agents", { action: "result", id, transcript: true }));
@@ -254,7 +255,7 @@ run("what was cancelled or already read is not told again", async (r) => {
 });
 
 run("the end of a log comes without routine lines, a read by offset with all", async (r) => {
-	const id = await start(r, "for i in $(seq 300); do echo \"test case_$i ... ok\"; done; echo 'test last ... FAILED'", { wake: true });
+	const id = await start(r, "for i in $(seq 300); do echo \"test case_$i ... ok\"; done; echo 'test last ... FAILED'");
 	await until("the end", () => r.messages.length > 0);
 	const end = body(await r.tool("oms_agents", { action: "result", id, transcript: true }));
 	assert.match(end, /test last \.\.\. FAILED\n\[\d+ routine lines are left out; offset 0 reads all\]\n\[end \w{8}\]/);
@@ -263,7 +264,7 @@ run("the end of a log comes without routine lines, a read by offset with all", a
 });
 
 run("any part of a log can be read by its offset", async (r) => {
-	const id = await start(r, "seq -f 'line %.0f of the log' 1 9000", { wake: true });
+	const id = await start(r, "seq -f 'line %.0f of the log' 1 9000");
 	await until("the end", () => r.messages.length > 0);
 	const note = /\[lines \d+-\d+ left out\]/;
 	assert.match(r.messages[0]?.message.content, note);
@@ -286,7 +287,7 @@ run("reading on gets past the part that was not kept", async (r) => {
 	// Force a gap in this small fixture regardless of the default retention.
 	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
 	writeFileSync(join(r.home, ".config/oms/config.toml"), "[limits]\njob_head_mib = 3\n");
-	const id = await start(r, "seq -f 'row %.0f 0123456789012345678901234567890123456789' 1 200000", { wake: true });
+	const id = await start(r, "seq -f 'row %.0f 0123456789012345678901234567890123456789' 1 200000");
 	await until("the end", () => r.messages.length > 0);
 	let [offset, seen] = [3 * 1024 * 1024 - 60_000, ""];
 	for (let page = 0; page < 60; page++) {
@@ -304,7 +305,7 @@ run("reading on gets past the part that was not kept", async (r) => {
 });
 
 run("half a character in a command is an answer, not silence", async (r) => {
-	await start(r, "printf '\ud83d'", { wake: true });
+	await start(r, "printf '\ud83d'");
 	await until("the end", () => r.messages.length > 0);
 	assert.match(r.messages[0]?.message.content, /succeeded[^]*\ufffd/);
 });
@@ -442,7 +443,7 @@ run("a background command gets what the foreground gets now, and no terminal eit
 		return lines.filter((line) => !/^(OMS_RUN|OMS_V2_RUN|SHLVL|_)=/.test(line)).sort();
 	};
 	await r.tool("bash", { command: "module; env >../fore" });
-	await start(r, "module; env >../back; ps -o sid=,tty= -p $$ >../session", { wake: true });
+	await start(r, "module; env >../back; ps -o sid=,tty= -p $$ >../session");
 	await until("the message", () => r.messages.some((m) => /\nloaded\n/.test(m.message.content)));
 	assert.ok(seen("fore").includes("LATE=set since") && seen("fore").includes("PI_SESSION_ID=session-1"));
 	assert.deepEqual(seen("back"), seen("fore"));
@@ -459,7 +460,7 @@ run("a script is refused, and what a lost core does not know is not made up", as
 	assert.equal(await r.emit("tool_call", { ...call, input: { command: "make" } }), undefined);
 	assert.equal(await r.emit("tool_call", { ...call, parentToolCallId: undefined }), undefined);
 
-	await until("its output", () => r.status.at(-1)?.includes("building") === true);
+	await until("its output", () => r.status.at(-1)?.endsWith(": building") === true);
 	execFileSync("pkill", ["-KILL", "-P", `${process.pid}`, "-x", "oms"]);
 	await until("the message", () => r.messages.length === 1);
 	const { content, details } = r.messages[0]?.message ?? {};

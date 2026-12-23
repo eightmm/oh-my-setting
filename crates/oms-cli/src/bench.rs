@@ -253,7 +253,7 @@ async fn here(
         lower: args.lower,
         command: scrub::command(&line),
         machine: "local".into(),
-        computer: host(),
+        computer: Some(oms_core::verify::machine()).filter(|n| !n.is_empty()),
         job: None,
         gpus: None,
         gpu_type: None,
@@ -392,10 +392,4 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         workspace: r.directory.clone(),
         from: Some(r.id.clone()),
     }
-}
-
-pub fn host() -> Option<String> {
-    let out = std::process::Command::new("hostname").output().ok()?;
-    let name = String::from_utf8(out.stdout).ok()?;
-    Some(name.trim().to_string()).filter(|n| !n.is_empty())
 }

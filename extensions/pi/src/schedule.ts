@@ -201,8 +201,8 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 	}
 	pi.on("agent_settled", (_event, ctx) => reconcile(ctx));
 
-	function fired({ schedule, fire, earlier }: { schedule: Schedule; fire: Fire; earlier: boolean }, ctx: ExtensionContext | undefined): void {
-		if (!ctx || earlier || schedule.session !== ctx.sessionManager.getSessionId()) return;
+	function fired({ schedule, fire }: { schedule: Schedule; fire: Fire }, ctx: ExtensionContext | undefined): void {
+		if (!ctx || schedule.session !== ctx.sessionManager.getSessionId()) return;
 		const key = `${schedule.id}:${fire.due}`;
 		if (waiting.has(key)) return;
 		// Keep only IDs, never another copy of the schedule history. If Pi never

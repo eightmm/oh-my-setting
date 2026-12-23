@@ -19,6 +19,8 @@ export interface GoalHost {
 	command(ctx: ExtensionContext, line: string, expected: CheckTurn, timeout: number): Promise<Run>;
 	/** Returns what tells the user that a cancel failed. It says nothing once the session or branch that is open now was left. */
 	unconfirmed(ctx: ExtensionContext): (id: string, error: Error) => void;
+	/** The model used the end of this run, so no message needs to tell it. */
+	known(run: Run): void;
 	/** Work of this session whose end starts a turn or is told anyway. */
 	waiting(): boolean;
 	/** A handoff takes over when this turn has ended. */
@@ -95,7 +97,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 	let timer: NodeJS.Timeout | undefined;
 	let checking: number | undefined;
 	let queued: number | undefined;
-	/** The turn whose result was settled: idle() and settled() can both ask for it. */
+	/** The turn whose result was settled. */
 	let judged: number | undefined;
 	/** The check command running now. */
 	let job: { id: string; owner: { session: string; goal_id: string; turn: number }; failed: ReturnType<GoalHost["unconfirmed"]> } | undefined;
@@ -443,16 +445,18 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			} else if (action === "tick") {
 				if (item === undefined || !evidence) throw new Error("Give item and the evidence: what shows that it is done.");
 				// A command that still runs is waited for; Escape ends the wait.
+				let used: Run | undefined;
 				if (run) {
 					signal?.throwIfAborted();
 					const ended = core.call("agent.wait", { id: run }).catch(() => undefined);
 					await new Promise<void>((done, fail) => {
-						void ended.then(() => done());
+						void ended.then((reply) => done(void (used = reply?.run)));
 						signal?.addEventListener("abort", () => fail(new Error("The wait was stopped; nothing was ticked.")), { once: true });
 					});
 				}
 				current();
 				await update({ op: "update", goal_id: target, item, evidence, ...(run ? { run } : {}), ...(words ? { progress: words } : {}) });
+				if (used) host.known(used);
 			} else if (action === "clear") {
 				const { goal: left } = await update({ op: "clear", goal_id: target, model: true, ...(theirs ? { asked: true } : {}) });
 				halt();
@@ -579,13 +583,6 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				show(goal);
 				ctx.ui.notify(`goal: ${(error as Error).message}`, "warning");
 			}
-		},
-
-		/** Background work ended without a turn: the goal can be checked now. */
-		idle(): void {
-			const ctx = context;
-			if (goal?.state !== "active" || !ctx?.isIdle() || ctx.hasPendingMessages() || host.waiting()) return;
-			void judge(ctx, turn).catch((error: Error) => context?.ui.notify(`goal: ${error.message}`, "warning"));
 		},
 	};
 }

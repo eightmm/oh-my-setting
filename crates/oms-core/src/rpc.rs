@@ -361,13 +361,9 @@ fn notification(notice: Notice) -> Value {
         ),
         Notice::Finished { run } => ("agent.finished", json!({"run": view(&run)})),
         Notice::GroupFinished { report: done } => ("agent.group_finished", report(&done)),
-        Notice::Fired {
-            schedule,
-            fire,
-            earlier,
-        } => (
+        Notice::Fired { schedule, fire } => (
             "schedule.fired",
-            json!({"schedule": schedule, "fire": fire, "earlier": earlier}),
+            json!({"schedule": schedule, "fire": fire}),
         ),
     };
     json!({"jsonrpc": "2.0", "method": method, "params": params})
@@ -763,9 +759,7 @@ impl Server {
             }
             "output.digest" => {
                 let p: Long = parse(params)?;
-                let work = move || digest::Output::new(&p.text).reduced();
-                let short = tokio::task::spawn_blocking(work).await;
-                let short = short.map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
+                let short = blocking(move || Ok(digest::Output::new(&p.text).reduced())).await?;
                 json!({"text": short.text, "dropped": short.dropped})
             }
             "workspace.changes" => {

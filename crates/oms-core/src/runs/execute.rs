@@ -432,22 +432,15 @@ impl Collector<'_> {
     fn tell(&mut self, activity: String, always: bool) {
         let run = self
             .manager
-            .update(self.call.id, |run| run.activity = Some(activity.clone()));
-        let (status, seq) = run.map_or((RunStatus::Running, 0), |r| (r.status, r.seq));
+            .update(self.call.id, |run| run.activity = Some(activity));
         let due = self
             .told
             .is_none_or(|t| t.elapsed() > Duration::from_millis(250));
         if (always || due)
-            && let Some(tx) = &self.manager.notices
+            && let (Some(tx), Some(run)) = (&self.manager.notices, run)
         {
             self.told = Some(Instant::now());
-            let _ = tx.try_send(Notice::Progress {
-                id: self.call.id.into(),
-                activity,
-                status,
-                resume_at: None,
-                seq,
-            });
+            let _ = tx.try_send(Notice::progress(&run));
         }
     }
 

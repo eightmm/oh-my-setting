@@ -409,9 +409,6 @@ fn gpu_type(texts: &[&str]) -> Option<String> {
 
 /// The rows of `squeue` as [`queue`] reads them, each with what [`Listed`] adds.
 pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
-    if let Some(error) = text.lines().find(|l| l.starts_with("squeue: ")) {
-        return Err(plain(error));
-    }
     let (mut all, mut odd) = (Vec::new(), 0);
     for line in text.lines() {
         let (jobs, bad) = queue(line)?;

@@ -10,7 +10,7 @@ import * as format from "./format.ts";
 import type { Told } from "./jobs.ts";
 import { allowed, describe, inspect } from "./main.ts";
 import type { MainPolicy, Run } from "./protocol.ts";
-import { repository } from "./status.ts";
+import { repository, uncommitted } from "./status.ts";
 
 type Model = NonNullable<ExtensionContext["model"]>;
 
@@ -94,13 +94,9 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 	/** Facts come from Git and the core, not from the model's memory. */
 	async function facts(ctx: ExtensionContext): Promise<string[]> {
 		const unknown = (error: Error) => `unknown (${error.message.slice(0, 200)})`;
-		const changed = ({ files }: { files: { path: string }[] }) => {
-			const more = files.length > 20 ? ` and ${files.length - 20} more` : "";
-			return files.length ? `${files.slice(0, 20).map((f) => f.path).join(", ")}${more}` : "none";
-		};
 		const [repo, files] = await Promise.all([
 			core.call("workspace.status", { cwd: ctx.cwd }).then(repository, unknown),
-			core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(changed, unknown),
+			core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(uncommitted, unknown),
 		]);
 		return [`Directory: ${ctx.cwd}`, `Repository: ${repo}`, `Files not committed: ${files}`].map(format.clean);
 	}

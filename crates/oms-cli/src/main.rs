@@ -1249,7 +1249,7 @@ fn fitted(r: &RunRecord, width: Option<usize>) -> String {
         "{} {} {} {}{}",
         r.id,
         status.as_str().unwrap_or("?"),
-        narrow::age(until - r.started_at.unwrap_or(r.created_at)),
+        oms_core::projects::ago(until - r.started_at.unwrap_or(r.created_at)),
         scrub::middle(&what, 60),
         said.map(|s| format!(" · {s}")).unwrap_or_default()
     );

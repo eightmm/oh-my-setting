@@ -423,7 +423,8 @@ fn summary(p: &Project, now: i64, bench_at: Option<i64>) -> String {
     }
 }
 
-fn ago(secs: i64) -> String {
+/// Seconds in their largest whole unit: `45s`, `12m`, `3h`, `2d`; below zero as `0s`.
+pub fn ago(secs: i64) -> String {
     let secs = secs.max(0);
     match secs {
         0..60 => format!("{secs}s"),
@@ -554,6 +555,19 @@ pub(crate) fn young(dir: &Path, id: &str, since: i64) -> bool {
 mod tests {
     use super::*;
     use crate::types::{Mode, Verdict};
+
+    #[test]
+    fn ago_cases() {
+        assert_eq!(ago(-5), "0s");
+        assert_eq!(ago(0), "0s");
+        assert_eq!(ago(59), "59s");
+        assert_eq!(ago(60), "1m");
+        assert_eq!(ago(3599), "59m");
+        assert_eq!(ago(3600), "1h");
+        assert_eq!(ago(86399), "23h");
+        assert_eq!(ago(86400), "1d");
+        assert_eq!(ago(200000), "2d");
+    }
 
     #[test]
     fn projects_count_their_worktrees_goals_changes_and_sessions_from_files_alone() {

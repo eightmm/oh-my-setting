@@ -1,6 +1,6 @@
 // One tool that answers "how is everything going?", so that nobody has to type
 // a command for it. Everything is read, nothing is started.
-import { defineTool, estimateTokens, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
+import { defineTool, estimateTokens, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
@@ -31,6 +31,8 @@ const oneLine = (text: string, length: number): string => {
 };
 
 /** The repository in one line. */
+export const uncommitted = ({ files }: { files: { path: string }[] }): string =>
+	files.length ? `${files.slice(0, 20).map((f) => f.path).join(", ")}${files.length > 20 ? ` and ${files.length - 20} more` : ""}` : "none";
 export function repository(g: GitState): string {
 	if (!g.name) return "not a Git repository";
 	const place = `${g.name}${g.linked ? " (linked worktree)" : ""}, ${g.branch ?? "no branch"} at ${g.commit ?? "no commit yet"}`;
@@ -266,6 +268,33 @@ async function compactState(core: StatusHost["core"], ctx: ExtensionContext, act
 	return new TextDecoder().decode(new TextEncoder().encode(lines(true)).subarray(0, 3998), { stream: true });
 }
 
+/** How many paths each of Pi's two file lists keeps in a compaction summary. */
+const FILES = 50;
+
+/**
+ * Pi ends a compaction summary with every file the session ever read or changed and sends
+ * the list with each later request, so in a long session it only grows. Keep the files
+ * used last. Pi builds its lists from these sets and carries them, sorted by name, to the
+ * next compaction; the calls themselves stay in the session file.
+ */
+export function recentFiles({ preparation, branchEntries }: SessionBeforeCompactEvent): void {
+	const { read, written, edited } = preparation.fileOps;
+	const changed = new Set([...edited, ...written]);
+	// Only the calls tell which was used last: each moves its path to the end.
+	for (const entry of branchEntries) {
+		if (entry.type !== "message") continue;
+		const { message } = entry;
+		const content = message.role === "assistant" ? message.content : message.role === "toolResult" ? (message.nestedCalls?.calls ?? []) : [];
+		for (const call of content) {
+			const path = "arguments" in call ? call.arguments?.path : undefined;
+			if (typeof path === "string") for (const files of [read, changed]) if (files.delete(path)) files.add(path);
+		}
+	}
+	for (const path of changed) read.delete(path);
+	for (const path of [...read].slice(0, -FILES)) read.delete(path);
+	for (const path of [...changed].slice(0, -FILES)) for (const files of [written, edited]) files.delete(path);
+}
+
 /** Only Pi's projected summary changes, never its stored transcript. Register
  * the projection lazily: Pi otherwise clones the transcript on every request. */
 export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (session: string) => Run[] | undefined): void {
@@ -278,6 +307,7 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 	};
 	pi.on("session_tree", clear);
 	pi.on("session_shutdown", clear);
+	pi.on("session_before_compact", recentFiles);
 	// No change on a failed or cancelled compaction.
 	pi.on("session_compact", async (_event, ctx) => {
 		clear();
@@ -302,14 +332,12 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 /** What to know to pick up the work, from what OMS and Git already hold; no model is asked. */
 async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
-	const changed = ({ files }: { files: { path: string }[] }) =>
-		files.length ? `${files.slice(0, 20).map((f) => f.path).join(", ")}${files.length > 20 ? ` and ${files.length - 20} more` : ""}` : "none";
 	const [goal, { runs }, repo, files, remote, benches] = await Promise.all([
 		// An older core does not know the method; that is no error here.
 		core.call("goal.get", { session: here }).then(({ goal }) => goal, () => undefined),
 		core.call("agent.list", { session: here, limit: 50 }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
-		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(changed, orUnknown),
+		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(uncommitted, orUnknown),
 		core.call("github.status", { cwd: ctx.cwd }).then(({ reading }) => hosted(reading), () => []),
 		core.call("bench.recent", { cwd: ctx.cwd }).then(({ text }) => (text ? ["Benchmarks of this project:", ...text.split("\n").map((l) => `  ${oneLine(l, 200)}`)] : []), () => []),
 	]);

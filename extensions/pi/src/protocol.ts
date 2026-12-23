@@ -40,38 +40,8 @@ export type Verdict = (typeof VERDICTS)[number];
 /** What `oms_agents` does: start one of `ACTIONS`, or read or stop a run. */
 export const AGENT_ACTIONS = [...ACTIONS, "result", "cancel"] as const;
 
-export const CHECK_KINDS = ["static", "build", "unit", "integration", "regression", "runtime", "benchmark"] as const;
-export const CHECK_SCOPES = ["affected", "full"] as const;
-export const RESULT_STATES = ["passed", "failed", "blocked", "inconclusive", "stale"] as const;
 /** Why a check did not pass, as its files, log and earlier jobs suggest; only `code` is fixed by editing; `unknown` when nothing said. */
 export const FAILURE_CAUSES = ["code", "environment", "dependency", "network", "resources", "timeout", "flaky", "pre_existing", "unknown"] as const;
-/** A check named by one of the project's files, with the last result of the job that ran it. */
-export interface Check {
-	command: string;
-	dir: string;
-	kind: (typeof CHECK_KINDS)[number] | null;
-	scope: (typeof CHECK_SCOPES)[number] | null;
-	declared: boolean;
-	sources: string[];
-	last_seconds: number | null;
-	last: {
-		state: (typeof RESULT_STATES)[number];
-		run: string;
-		command: string;
-		cwd: string;
-		commit: string | null;
-		tree: string | null;
-		machine: string | null;
-		started_at: number | null;
-		finished_at: number | null;
-		exit_code: number | null;
-		summary: string;
-		log: string | null;
-		environment: string[];
-		cause: (typeof FAILURE_CAUSES)[number] | null;
-		evidence: string | null;
-	} | null;
-}
 export const SCOPES = ["user", "machine", "project", "task", "experiment"] as const;
 export const KINDS = ["preference", "constraint", "decision", "fact", "environment", "successful_procedure", "failure", "correction"] as const;
 export const SOURCES = ["explicit_user_instruction", "user_confirmed", "inferred"] as const;
@@ -91,9 +61,7 @@ export interface Note {
 	machine: string | null;
 	replaces: string | null;
 	superseded_by?: string;
-	updated_at?: number;
 	related_run?: string;
-	related_commit?: string;
 }
 
 /** What the core makes of a note now, by note id in a `memory.recall`; absent from a core built before it was added. */
@@ -237,8 +205,6 @@ export interface Run {
 	log: string | null;
 	workspace_observation?: {
 		goal_id?: string;
-		goal_turn?: number;
-		ready_workers?: string[];
 		before: WorkspacePoint | null;
 		after: WorkspacePoint | null;
 		machine?: string;
@@ -282,8 +248,7 @@ export interface Group {
 		outside: string[];
 	}[];
 	/** A batch's parts put together: `patch` when those that changed files fit, naming every part left out. */
-	check_required?: boolean;
-	combined: { verified?: Run["verified"] | null; checked_commit?: string; patch: string | null; parts: string[]; omitted: { part: string; why: string }[]; unchanged: string[]; conflicts: string[]; notes: string[] } | null;
+	combined: { verified?: Run["verified"] | null; patch: string | null; parts: string[]; omitted: { part: string; why: string }[]; unchanged: string[]; conflicts: string[]; notes: string[] } | null;
 	notes: string[];
 }
 
@@ -314,17 +279,6 @@ export interface TerminalSession {
 	used_at: number;
 }
 
-export interface ProjectCounts {
-	running: number;
-	waiting: number;
-	/** Agents that ended within a day, then commands, here or elsewhere. */
-	failed: number;
-	commands_failed: number;
-	done: number;
-	/** Patches that wait for a decision. */
-	patches: number;
-}
-
 /** What goes on in one project, its linked worktrees included. */
 export interface Project {
 	/** The main worktree; a remote job's project name where not one project here has it. */
@@ -333,12 +287,7 @@ export interface Project {
 	current: boolean;
 	/** A patch, or a goal paused within two days, waits for the user. */
 	needs_you: boolean;
-	counts: ProjectCounts;
-	ids: { live: string[]; failed: string[] };
-	goals: { active: number; paused: number; until: number | null };
 	sessions: TerminalSession[];
-	changed_at: number | null;
-	changes: number;
 	summary: string;
 }
 
@@ -454,8 +403,6 @@ export interface Provider {
 		/** Who pays for it where the account reaches models paid for in several ways, as Pi does. */
 		billing?: Billing | null;
 		execution_location?: "cloud" | "local" | "remote" | null;
-		/** When a run of this account on it last succeeded. */
-		last_verified_at?: number | null;
 		/** On a computer of the user's: where its server answers. */
 		endpoint?: string;
 		/** On a computer of the user's: whether its server listed it at the last look. */
@@ -788,7 +735,7 @@ export interface Methods {
 	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
 	"usage.summary": [{ since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
 	/** The checks the project's files name, none run; `text` frames them for the model. */
-	"verify.discover": [{ cwd: string }, { checks: Check[]; skipped: string[]; text: string }];
+	"verify.discover": [{ cwd: string }, { text: string }];
 	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
 	"schedule.set": [
 		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean },
@@ -806,8 +753,7 @@ export type Notice =
 	| { method: "agent.progress"; params: { id: string; activity: string; status?: RunStatus; resume_at?: number | null; seq?: number } }
 	| { method: "agent.finished"; params: { run: Run } }
 	| { method: "agent.group_finished"; params: GroupReport }
-	/** `earlier`: of a session in this directory that has gone. */
-	| { method: "schedule.fired"; params: { schedule: Schedule; fire: Fire; earlier: boolean } };
+	| { method: "schedule.fired"; params: { schedule: Schedule; fire: Fire } };
 
 export const isLive = (run: Pick<Run, "status">): boolean => LIVE.includes(run.status);
 /** It wrote something that nobody took, by a verdict or by applying it. */

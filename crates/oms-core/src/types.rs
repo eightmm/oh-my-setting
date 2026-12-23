@@ -103,9 +103,10 @@ impl From<std::io::Error> for Failure {
 
 pub type Result<T> = std::result::Result<T, Failure>;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Action {
+    #[default]
     Ask,
     Delegate,
     Review,
@@ -248,6 +249,11 @@ pub struct Requirements {
 }
 
 impl Requirements {
+    /// What this request prefers, or else the config.
+    pub(crate) fn preferred(&self, cfg: &crate::config::Config) -> Preference {
+        self.preference.unwrap_or(cfg.routing.preference)
+    }
+
     pub(crate) fn inherit_locality(&mut self, run: &RunRecord) -> Result<()> {
         if run.local_only {
             if self.preference.is_some_and(|p| p != Preference::LocalOnly) {
@@ -294,7 +300,7 @@ impl Requirements {
     }
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
     #[serde(default, skip_serializing_if = "Requirements::empty")]

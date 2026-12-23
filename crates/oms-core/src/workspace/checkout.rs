@@ -510,14 +510,9 @@ impl Checkout {
     /// places, then drops the copy. If one cannot move, or cannot be made inert,
     /// those that did go back and the copy stays.
     pub async fn shelve(self, names: &[String], to: &Path) -> std::result::Result<(), Box<Self>> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let private = std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(to);
-        let private = private
-            .and_then(|()| std::fs::set_permissions(to, std::fs::Permissions::from_mode(0o700)));
-        if private.is_err() {
+        use std::os::unix::fs::PermissionsExt;
+        let owner = std::fs::Permissions::from_mode(0o700);
+        if crate::store::private_dir(to).is_err() || std::fs::set_permissions(to, owner).is_err() {
             return Err(Box::new(self));
         }
         let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();

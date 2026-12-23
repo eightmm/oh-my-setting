@@ -52,7 +52,7 @@
     "agent.progress": ["activity", "id", "resume_at", "seq", "status"],
     "agent.finished": ["run"],
     "agent.group_finished": ["comparison", "group", "runs"],
-    "schedule.fired": ["earlier", "fire", "schedule"]
+    "schedule.fired": ["fire", "schedule"]
   },
   "run": [
     "action", "activity", "attempts", "backend", "candidates", "changed_files", "created_at", "cwd", "effort", "error",

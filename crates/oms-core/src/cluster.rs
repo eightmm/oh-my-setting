@@ -307,7 +307,7 @@ async fn gather<'a>(
                     // Its pause keeps a login that hangs from being tried at every question,
                     // where the read goes on.
                     let kept = match now {
-                        true => cache::kept::<Seen>(store, &key).map(|mut kept| {
+                        true => cache::peek::<Seen>(store, &key).map(|mut kept| {
                             kept.error = Some(error.clone());
                             kept
                         }),
