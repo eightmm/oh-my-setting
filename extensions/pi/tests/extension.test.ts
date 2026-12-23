@@ -1824,13 +1824,30 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	const calls = r.calls().length;
 	const busy = await start("FAKE=gate again", "codex");
 	await until("it works", () => r.calls().length > calls);
+	// The core can send the reset notice before the start reply. Hold only the reply,
+	// not the real progress notification.
+	const call = Core.prototype.call;
+	const delayed = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] !== "agent.run") return call.apply(this, args);
+		const options = this["options"];
+		const notice = mock.method(options, "onNotice");
+		try {
+			const reply = await call.apply(this, args) as Methods["agent.run"][1];
+			await until("the reset notice", () => notice.mock.calls.some(({ arguments: [event] }) =>
+				event.method === "agent.progress" && event.params.id === reply.run.id && !!event.params.resume_at));
+			return reply;
+		} finally {
+			notice.mock.restore();
+		}
+	});
 	const later = r.tool("oms_agents", { action: "ask", task: "and then?", id: busy });
 	const reset = Math.round(Date.now() / 1000) + 3600;
 	const limits = { rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: reset }, credits: { hasCredits: false } } };
 	writeFileSync(join(r.home, "codex.limits"), JSON.stringify({ id: 3, result: limits }));
 	writeFileSync(join(r.home, "open"), "");
-	const got = body(await later);
+	const got = body(await later.finally(() => delayed.mock.restore()));
 	assert.match(got, new RegExp(`^r\\w+ waits for its plan to reset at ${clock(reset)}; its result will arrive as a message\\.`));
+	assert.ok(!delayed.mock.calls.some(({ arguments: [method] }) => method === "agent.wait"), "an already parked run needs no wait slot");
 });
 
 run("a follow-up to a write run that still works is told to it, or refused with the reason", async (r) => {
@@ -1912,6 +1929,163 @@ async function joined(r: Rig, ask: object, signal?: AbortSignal, onUpdate?: Para
 	await next();
 	return { done };
 }
+
+run("a newer duplicate reply clears a reset, and abort wins over a reset in flight", async (r) => {
+	const ask = { action: "ask", task: "FAKE=gate", provider: "codex" };
+	await r.tool("oms_agents", { ...ask, background: true });
+	await until("the provider starts", () => r.calls().length === 1);
+	const abort = new AbortController();
+	const call = Core.prototype.call;
+	let waits = 0, joins = 0;
+	const mockCore = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.wait") waits++;
+		const answer = call.apply(this, args);
+		if (args[0] !== "agent.run") return answer;
+		return answer.then((result) => {
+			const { run, duplicate } = result as Methods["agent.run"][1];
+			// Two duplicate snapshots of the same run: first parked, then awake.
+			if (duplicate) {
+				joins++;
+				run.seq = 1000 + joins; // Above all real startup notices from the gated worker.
+				if (joins === 1) Object.assign(run, { status: "waiting", resume_at: 4102444800 });
+			} else {
+				setImmediate(() => {
+					abort.abort();
+					this["options"].onNotice({ method: "agent.progress", params: { id: run.id, status: "waiting", activity: "waiting for reset", resume_at: 4102444800 } });
+				});
+			}
+			return result;
+		});
+	});
+	try {
+		assert.match(body(await r.tool("oms_agents", ask)), /waits for its plan/);
+		assert.equal(waits, 0);
+		const joined = r.tool("oms_agents", ask);
+		await until("the join waits for the resumed worker", () => waits === 1);
+		writeFileSync(join(r.home, "open"), "");
+		assert.match(body(await joined), /let through/);
+		assert.equal(joins, 2);
+		const cancelled = await r.tool("oms_agents", { ...ask, task: "FAKE=hang" }, abort.signal);
+		assert.match(body(cancelled), /cancelled/);
+	} finally {
+		mockCore.mock.restore();
+	}
+});
+
+run("the footer follows a fallback even if both attempts start at the same sequence", async (r) => {
+	try {
+		await r.tool("oms_agents", { action: "delegate", write: true, task: "FAKE=auth@codex FAKE=gate@claude", background: true });
+		await until("the replacement is working", () => r.calls().length === 2 && !!r.status.at(-1)?.includes("working"));
+		assert.match(r.status.at(-1) ?? "", /^oms claude:/);
+	} finally {
+		writeFileSync(join(r.home, "open"), "");
+	}
+});
+
+run("a late start cannot clear a parked snapshot and an equal-sequence end beats it", async (r) => {
+	const ask = { action: "ask", task: "FAKE=gate", provider: "codex" };
+	await r.tool("oms_agents", { ...ask, background: true });
+	await until("the gated worker", () => r.calls().length === 1);
+	const call = Core.prototype.call;
+	let joins = 0;
+	const core = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.wait") throw new Error("a stale start cleared the reset");
+		const result = await call.apply(this, args);
+		if (args[0] !== "agent.run") return result;
+		const { run, duplicate } = result as Methods["agent.run"][1];
+		assert.ok(duplicate);
+		if (++joins === 1) Object.assign(run, { seq: 1000, status: "waiting", resume_at: 4102444800 });
+		else if (joins === 2) {
+			this["options"].onNotice({ method: "agent.started", params: { run } });
+			this["options"].onNotice({ method: "agent.progress", params: { id: run.id, seq: 1000, status: "waiting", activity: "waiting for a slot" } });
+		}
+		else Object.assign(run, { seq: 1000, status: "cancelled", resume_at: null });
+		return result;
+	});
+	try {
+		assert.match(body(await r.tool("oms_agents", ask)), /waits for its plan/);
+		assert.match(body(await r.tool("oms_agents", ask)), /waits for its plan/);
+		assert.equal((await r.tool("oms_agents", ask)).details.state, "cancelled");
+	} finally {
+		core.mock.restore();
+		writeFileSync(join(r.home, "open"), "");
+	}
+});
+
+run("a reset behind a terminal duplicate cannot wake an earlier waiter", async (r) => {
+	const ask = { action: "ask", task: "FAKE=gate", provider: "codex" };
+	const call = Core.prototype.call;
+	let waiting = false;
+	let sendReset: (() => void) | undefined;
+	const core = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.wait") waiting = true;
+		const result = await call.apply(this, args);
+		if (args[0] === "agent.run") {
+			const { run, duplicate } = result as Methods["agent.run"][1];
+			if (duplicate) {
+				Object.assign(run, { status: "succeeded", seq: 1001 });
+				sendReset = () => this["options"].onNotice({ method: "agent.progress", params: { id: run.id, seq: 1000, status: "waiting", activity: "reset", resume_at: 4102444800 } });
+			}
+		}
+		return result;
+	});
+	try {
+		const first = r.tool("oms_agents", ask);
+		await until("the first caller waits", () => waiting && r.calls().length === 1);
+		assert.equal((await r.tool("oms_agents", ask)).details.state, "succeeded");
+		assert.ok(sendReset);
+		sendReset();
+		writeFileSync(join(r.home, "open"), "");
+		assert.match(body(await first), /let through/);
+	} finally {
+		core.mock.restore();
+	}
+});
+
+run("a duplicate can first reveal a reset, but its late reply cannot revive an ended run", async (r) => {
+	const ask = { action: "ask", task: "FAKE=gate", provider: "codex" };
+	const call = Core.prototype.call;
+	let waiting = false, joins = 0;
+	const core = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.wait") waiting = true;
+		const result = await call.apply(this, args);
+		if (args[0] !== "agent.run") return result;
+		const { run, duplicate } = result as Methods["agent.run"][1];
+		if (duplicate) {
+			Object.assign(run, { seq: 1001, status: "waiting", resume_at: 4102444800 });
+			if (++joins === 2) {
+				const options = this["options"];
+				const notice = options.onNotice;
+				let ended = false;
+				const spy = mock.method(options, "onNotice", (event: Parameters<typeof notice>[0]) => {
+					notice(event);
+					if (event.method === "agent.finished" && event.params.run.id === run.id) ended = true;
+				});
+				try {
+					writeFileSync(join(r.home, "open"), "");
+					await until("the real result before the stale reply", () => ended);
+				} finally {
+					spy.mock.restore();
+				}
+			}
+		}
+		return result;
+	});
+	try {
+		const first = r.tool("oms_agents", ask);
+		await until("the caller is waiting", () => waiting && r.calls().length === 1);
+		assert.match(body(await r.tool("oms_agents", ask)), /waits for its plan/);
+		const late = await r.tool("oms_agents", ask);
+		assert.match(body(late), /let through/);
+		const parked = await first;
+		assert.match(body(parked), /waits for its plan/);
+		assert.equal(parked.details.state, "waiting");
+		assert.equal(parked.details.run.resume_at, 4102444800);
+		assert.equal(r.calls().length, 1);
+	} finally {
+		core.mock.restore();
+	}
+});
 
 run("aborting a call that joined a background run leaves the run and its one report alone", async (r) => {
 	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };

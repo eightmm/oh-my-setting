@@ -143,6 +143,8 @@ export default function oms(pi: ExtensionAPI): void {
 	const missed = kept?.missed ?? [];
 	/** The latest ended runs: a quick one can end before its start is handled. */
 	const ended = new Map<string, Run>();
+	// A queued run can park before its start reply, without ever starting a provider.
+	const earlyReset = new Map<string, Required<Pick<Run, "activity" | "resume_at" | "status" | "seq">>>();
 	/** The calls that wait now, for each run whose end the core was asked for. Several can wait for one run, and leave apart. */
 	const waiters = new Map<string, Set<Waiter>>();
 	let context: ExtensionContext | undefined;
@@ -285,8 +287,20 @@ export default function oms(pi: ExtensionAPI): void {
 		if (notice.method === "schedule.fired") return scheduling.fired(notice.params, context);
 		if (notice.method === "agent.progress") {
 			const { id, activity, status, seq, resume_at = null } = notice.params;
+			// A terminal reply can overtake progress while agent.wait is still pending.
+			if (ended.has(id)) return;
 			const run = live.get(id);
+			const current = run ?? earlyReset.get(id);
+			if (seq !== undefined && current) {
+				if (seq < (current.seq ?? 0)) return;
+				if (seq === current.seq && current.resume_at && !resume_at && status === "waiting") return;
+			}
 			if (run) Object.assign(run, { activity, resume_at }, status && { status }, seq && { seq });
+			else if (resume_at && status && seq !== undefined) {
+				earlyReset.set(id, { activity, resume_at, status, seq });
+				const oldest = earlyReset.keys().next().value;
+				if (earlyReset.size > 64 && oldest) earlyReset.delete(oldest);
+			} else earlyReset.delete(id);
 			for (const waiter of waiters.get(id) ?? []) waiter.heard(format.clean(activity), resume_at);
 			// The hub has its own clock while something runs.
 			if (hud.shown) hud.paint();
@@ -295,15 +309,12 @@ export default function oms(pi: ExtensionAPI): void {
 		}
 		if (notice.method === "agent.group_finished") return gone(notice.params);
 		const { run } = notice.params;
-		if (isLive(run)) live.set(run.id, run);
+		if (isLive(run)) track(run, true);
 		else {
-			live.delete(run.id);
-			ended.set(run.id, run);
+			rememberEnd(run);
 			// The advisor's reviews are no work the user waits for.
 			const checked = checks.delete(run.id);
 			if (!checked && !away.has(run.id) && owner(run) === context?.sessionManager.getSessionId() && background.get(run.id) !== "advice") notifier.ended(run);
-			const [oldest] = ended.keys();
-			if (ended.size > 50 && oldest) ended.delete(oldest);
 			deliver(run);
 			void hud.limits();
 			hud.touched();
@@ -345,9 +356,38 @@ export default function oms(pi: ExtensionAPI): void {
 		return reply;
 	}
 
-	/** The first notice of a run can be late, or far off while it waits for a slot. */
-	function track(run: Run): void {
-		if (!live.has(run.id) && !ended.has(run.id)) live.set(run.id, run);
+	function rememberEnd(run: Run): void {
+		earlyReset.delete(run.id);
+		live.delete(run.id);
+		ended.set(run.id, run);
+		const [oldest] = ended.keys();
+		if (ended.size > 50 && oldest) ended.delete(oldest);
+	}
+
+	/** Start notices and replies race. A terminal snapshot can precede its final journal entry. */
+	function track(run: Run, started = false): void {
+		if (ended.has(run.id)) return;
+		if (!isLive(run)) {
+			rememberEnd(run);
+			refresh();
+			return;
+		}
+		const current = live.get(run.id);
+		if (current) {
+			const delta = (run.seq ?? 0) - (current.seq ?? 0);
+			// Parking while waiting and starting another attempt can both reuse a sequence.
+			// At a tie keep a reset; otherwise accept a new start but not a late reply.
+			if (delta < 0 || (delta === 0 && (current.resume_at || (!started && !run.resume_at)))) return;
+		}
+		const reset = earlyReset.get(run.id);
+		earlyReset.delete(run.id);
+		if (reset && reset.seq >= (run.seq ?? 0)) Object.assign(run, reset);
+		live.set(run.id, run);
+		// A duplicate snapshot can reveal a reset before its older progress notice.
+		if (run.resume_at) {
+			for (const waiter of waiters.get(run.id) ?? []) waiter.heard(format.clean(run.activity ?? ""), run.resume_at);
+		}
+		if (current?.resume_at || run.resume_at) refresh();
 	}
 
 	/** Keep one non-cancellable wait RPC per run. A shared Promise.race would retain a reaction for every aborted join until the run ends. */
@@ -554,6 +594,7 @@ export default function oms(pi: ExtensionAPI): void {
 			deliver({ ...run, status: "interrupted", error, finished_at: Date.now() / 1000 });
 		}
 		live.clear();
+		earlyReset.clear();
 		refresh();
 	}
 
@@ -646,9 +687,14 @@ export default function oms(pi: ExtensionAPI): void {
 			const failed = unconfirmed(ctx, leaf);
 			const told = await tell(request, call);
 			if (told) return reply(told, live.get(id as string));
-			const { run, duplicate } = await consent.start(ctx, request, start, signal);
+			const { run: started, duplicate } = await consent.start(ctx, request, start, signal);
+			const run = ended.get(started.id) ?? live.get(started.id) ?? started;
+			if (!isLive(run) && (!detached || duplicate)) {
+				known(run);
+				return reply(format.report(run), run);
+			}
 			// What it says when it has to wait for the run it follows up.
-			const after = run.status === "waiting" && id ? ` It is queued: it starts on that session when ${id} has ended, and ${id}'s own result does not cover it.` : "";
+			const after = run.status === "waiting" && !run.resume_at && id ? ` It is queued: it starts on that session when ${id} has ended, and ${id}'s own result does not cover it.` : "";
 			if (detached) {
 				if (!duplicate || away.has(run.id)) announce(run.id, "result", leaf);
 				const note = duplicate ? "An identical run is already working" : "Started";
@@ -665,24 +711,25 @@ export default function oms(pi: ExtensionAPI): void {
 				heard(activity, resumeAt) {
 					onUpdate?.(text(activity, run));
 					// One that waits for its plan to reset goes on in the background.
-					if (resumeAt) resolve(resumeAt);
+					if (resumeAt && !signal?.aborted) resolve(resumeAt);
 				},
 				resolve,
 				reject,
 			};
-			const calls = waitingFor(run.id).add(waiter);
+			const reset = !signal?.aborted && run.resume_at;
+			const calls = reset || (duplicate && signal?.aborted) ? undefined : waitingFor(run.id).add(waiter);
 			try {
-				const done = await promise;
+				const done = reset || await promise;
 				if (!done) return reply(`Stopped waiting for ${run.id} without cancelling it: an earlier call started it, and its result arrives as that call said.`, live.get(run.id) ?? run);
 				if (typeof done === "number") {
 					announce(run.id, "result", leaf);
-					return reply(`${run.id} waits for its plan to reset at ${format.clock(done)}; its result will arrive as a message. Go on with other work.`, run);
+					return reply(`${run.id} waits for its plan to reset at ${format.clock(done)}; its result will arrive as a message. Go on with other work.`, live.get(run.id) ?? run);
 				}
 				// It may have joined one that an earlier call started in the background.
 				known(done);
 				return reply(format.report(done), done);
 			} finally {
-				calls.delete(waiter);
+				calls?.delete(waiter);
 				signal?.removeEventListener("abort", stop);
 			}
 		},

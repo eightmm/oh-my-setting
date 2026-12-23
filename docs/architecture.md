@@ -1616,5 +1616,8 @@ core is only in the list), `agent.group_finished` with what `agent.group` return
 `schedule.fired` with the `schedule` and the `fire`. `schedule.list` with session and cwd subscribes the client. A fire stays
 pending until the client answers `delivered`, subject to the retention limits above. At most 64 requests are open at once; more are
 refused, but a cancel always gets through. Progress is dropped when the client is slow;
-replies and results are not. `tests/fixtures/protocol.json` is the contract that
+replies and results are not. A queued run may report a plan reset before Pi gets
+its `agent.run` reply or begins waiting. Pi keeps up to 64 such early resets by
+run ID, discards them on start, finish or core loss, and uses the latest live
+state when a caller starts waiting. `tests/fixtures/protocol.json` is the contract that
 Rust and TypeScript tests both check.
