@@ -284,6 +284,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (notice.method === "agent.progress") {
 			const { id, activity, status, seq, resume_at = null } = notice.params;
 			const run = live.get(id);
+			if (seq !== undefined && seq < (run?.seq ?? earlyReset.get(id)?.seq ?? 0)) return;
 			if (run) Object.assign(run, { activity, resume_at }, status && { status }, seq && { seq });
 			else if (resume_at && status && seq !== undefined && !ended.has(id)) {
 				earlyReset.set(id, { activity, resume_at, status, seq });
@@ -351,13 +352,13 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** The first notice of a run can be late, or far off while it waits for a slot. */
 	function track(run: Run): void {
-		if (live.has(run.id) || ended.has(run.id)) return;
+		const current = live.get(run.id);
+		if (ended.has(run.id) || (current && (current.seq ?? 0) >= (run.seq ?? 0))) return;
 		const reset = earlyReset.get(run.id);
-		if (reset) {
-			if (reset.seq >= (run.seq ?? 0)) Object.assign(run, reset);
-			earlyReset.delete(run.id);
-		}
+		earlyReset.delete(run.id);
+		if (reset && reset.seq >= (run.seq ?? 0)) Object.assign(run, reset);
 		live.set(run.id, run);
+		if (current?.resume_at || run.resume_at) refresh();
 	}
 
 	/** Keep one non-cancellable wait RPC per run. A shared Promise.race would retain a reaction for every aborted join until the run ends. */
@@ -639,9 +640,10 @@ export default function oms(pi: ExtensionAPI): void {
 			const failed = unconfirmed(ctx, leaf);
 			const told = await tell(request, call);
 			if (told) return reply(told, live.get(id as string));
-			const { run, duplicate } = await consent.start(ctx, request, start, signal);
+			const { run: started, duplicate } = await consent.start(ctx, request, start, signal);
+			const run = live.get(started.id) ?? started;
 			// What it says when it has to wait for the run it follows up.
-			const after = run.status === "waiting" && id ? ` It is queued: it starts on that session when ${id} has ended, and ${id}'s own result does not cover it.` : "";
+			const after = run.status === "waiting" && !run.resume_at && id ? ` It is queued: it starts on that session when ${id} has ended, and ${id}'s own result does not cover it.` : "";
 			if (detached) {
 				if (!duplicate || away.has(run.id)) announce(run.id, "result", leaf);
 				const note = duplicate ? "An identical run is already working" : "Started";
@@ -658,16 +660,15 @@ export default function oms(pi: ExtensionAPI): void {
 				heard(activity, resumeAt) {
 					onUpdate?.(text(activity, run));
 					// One that waits for its plan to reset goes on in the background.
-					if (resumeAt) resolve(resumeAt);
+					if (resumeAt && !signal?.aborted) resolve(resumeAt);
 				},
 				resolve,
 				reject,
 			};
-			const calls = waitingFor(run.id).add(waiter);
-			const reset = live.get(run.id)?.resume_at;
-			if (reset && !signal?.aborted) resolve(reset);
+			const reset = !signal?.aborted && run.resume_at;
+			const calls = reset ? undefined : waitingFor(run.id).add(waiter);
 			try {
-				const done = await promise;
+				const done = reset || await promise;
 				if (!done) return reply(`Stopped waiting for ${run.id} without cancelling it: an earlier call started it, and its result arrives as that call said.`, live.get(run.id) ?? run);
 				if (typeof done === "number") {
 					announce(run.id, "result", leaf);
@@ -677,7 +678,7 @@ export default function oms(pi: ExtensionAPI): void {
 				known(done);
 				return reply(format.report(done), done);
 			} finally {
-				calls.delete(waiter);
+				calls?.delete(waiter);
 				signal?.removeEventListener("abort", stop);
 			}
 		},

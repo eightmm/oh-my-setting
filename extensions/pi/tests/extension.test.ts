@@ -1822,6 +1822,7 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	writeFileSync(join(r.home, "open"), "");
 	const got = body(await later.finally(() => delayed.mock.restore()));
 	assert.match(got, new RegExp(`^r\\w+ waits for its plan to reset at ${clock(reset)}; its result will arrive as a message\\.`));
+	assert.ok(!delayed.mock.calls.some(({ arguments: [method] }) => method === "agent.wait"), "an already parked run needs no wait slot");
 	await until("its result after the reset", () => r.messages.some((m) => /and then\?/.test(JSON.stringify(m.message.details))));
 });
 
@@ -1904,6 +1905,48 @@ async function joined(r: Rig, ask: object, signal?: AbortSignal, onUpdate?: Para
 	await next();
 	return { done };
 }
+
+run("a newer duplicate reply clears a reset, and abort wins over a reset in flight", async (r) => {
+	const ask = { action: "ask", task: "FAKE=gate", provider: "codex" };
+	await r.tool("oms_agents", { ...ask, background: true });
+	await until("the provider starts", () => r.calls().length === 1);
+	const abort = new AbortController();
+	const call = Core.prototype.call;
+	let waits = 0, joins = 0;
+	const mockCore = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.wait") waits++;
+		const answer = call.apply(this, args);
+		if (args[0] !== "agent.run") return answer;
+		return answer.then((result) => {
+			const { run, duplicate } = result as Methods["agent.run"][1];
+			// Two duplicate snapshots of the same run: first parked, then awake.
+			if (duplicate) {
+				joins++;
+				run.seq = (run.seq ?? 0) + joins;
+				if (joins === 1) Object.assign(run, { status: "waiting", resume_at: 4102444800 });
+			} else {
+				setImmediate(() => {
+					abort.abort();
+					this["options"].onNotice({ method: "agent.progress", params: { id: run.id, status: "waiting", activity: "waiting for reset", resume_at: 4102444800 } });
+				});
+			}
+			return result;
+		});
+	});
+	try {
+		assert.match(body(await r.tool("oms_agents", ask)), /waits for its plan/);
+		assert.equal(waits, 0);
+		const joined = r.tool("oms_agents", ask);
+		await until("the join waits for the resumed worker", () => waits === 1);
+		writeFileSync(join(r.home, "open"), "");
+		assert.match(body(await joined), /let through/);
+		assert.equal(joins, 2);
+		const cancelled = await r.tool("oms_agents", { ...ask, task: "FAKE=hang" }, abort.signal);
+		assert.match(body(cancelled), /cancelled/);
+	} finally {
+		mockCore.mock.restore();
+	}
+});
 
 run("aborting a call that joined a background run leaves the run and its one report alone", async (r) => {
 	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };
