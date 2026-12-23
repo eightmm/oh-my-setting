@@ -313,6 +313,10 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	assert.ok(!result.details.next_actions.some((n: { args: { action?: string } }) => n.args.action === "apply"));
 	assert.match(body(await r.tool("oms_changes", { id: result.details.id })), /apply would fit[^]*\+changed/);
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+	// A patch needs a writable copy. Don't treat explicit false as the default.
+	const route = { action: "verify", task: "FAKE=look", write: false, id: result.details.id };
+	await assert.rejects(r.tool("oms_agents", route), /cannot verify a patch read-only/);
+	await assert.rejects(r.tool("oms_status", { about: "routes", route }), /cannot verify a patch read-only/);
 	// What a verify of it writes is a by-product: shown, never offered or applied.
 	const tried = await r.tool("oms_agents", { action: "verify", task: "FAKE=put PUT=tried.txt", id: result.details.id });
 	assert.match(body(tried), /tried\.txt[^]*a by-product of the check, not a change to adopt\./);
@@ -443,7 +447,8 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 	assert.ok(Number(/^(\d+): /m.exec(following)?.[1]) >= more.offset);
 	await assert.rejects(r.tool("oms_agents", { ...find, verdict: "accepted" }), /without a verdict/);
 	// A verify's id names the run whose result it checks; it follows up nothing.
-	const checked = await r.tool("oms_agents", { action: "verify", task: "FAKE=clean is it so", id: details.run.id });
+	const checked = await r.tool("oms_agents", { action: "verify", task: "FAKE=clean is it so", write: false, id: details.run.id });
+	assert.equal(checked.details.run.mode, "read_only");
 	assert.equal(checked.details.run.of, details.run.id);
 	assert.match(body(checked), new RegExp(`independen[^\n]*${details.run.id}`));
 	assert.match(body(await r.tool("oms_agents", { action: "result", id: details.run.id })), new RegExp(`Checked by ${checked.details.run.id} \\(`));
@@ -1813,6 +1818,9 @@ run("a follow-up to a write run that still works is told to it, or refused with 
 	};
 	const claude = await start("claude", "FAKE=steer");
 	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
+	// An explicit read-only request cannot go to a worker that can still write.
+	await assert.rejects(r.tool("oms_agents", { ...write, write: false, task: "inspect only", id: claude }), /worktree of a write run/);
+	assert.ok(!existsSync(join(r.home, "more.claude")), "the read-only instruction did not reach the writer");
 	// A steering message cannot change the existing worker's timeout.
 	await assert.rejects(r.tool("oms_agents", { ...write, task: "different deadline", timeout_minutes: 2, id: claude }), /a follow-up continues a read-only run only/);
 	assert.ok(!existsSync(join(r.home, "more.claude")), "the rejected deadline did not reach the worker");

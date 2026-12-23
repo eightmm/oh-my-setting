@@ -555,7 +555,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 				if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Use a nonnegative route offset.");
 				const plan = await host.core.call("route.resolve", {
 					...host.base(ctx), action, task, provider, model, profile, effort, base, requirements, details: true,
-					mode: write ? "write" : mode,
+					mode: write === undefined ? mode : write ? "write" : "read_only",
 					of: of ?? (action === "verify" ? id : undefined),
 					continue_run: continue_run ?? (action !== "verify" ? id : undefined),
 				});

@@ -14,6 +14,7 @@ use std::{
     io::ErrorKind,
     os::unix::fs::{FileExt, MetadataExt},
     path::{Component, Path},
+    time::Duration,
 };
 
 #[cfg(test)]
@@ -53,8 +54,8 @@ pub fn search_project_log(
     let (main, linked) = projects::place(&cwd.canonicalize()?);
     let user = rustix::process::geteuid().as_raw();
     let file = open(&linked.unwrap_or(main), log, user)?;
-    let size = file.metadata()?.len();
-    page(&file, size, query, cursor, limit, SCAN_CAP)
+    let opened = file.metadata()?;
+    page(&file, &opened, query, cursor, limit, SCAN_CAP)
 }
 
 /// Opens a regular file of `user` below `root`, under no hidden name. Each name is
@@ -138,15 +139,16 @@ fn open(root: &Path, log: &Path, user: u32) -> Result<fs::File> {
     Ok(file)
 }
 
-/// `size` is the log's when it was opened: what comes after is for a later page.
+/// `opened` is the log as it was found: what is added after that is for a later page.
 fn page(
     file: &fs::File,
-    size: u64,
+    opened: &fs::Metadata,
     query: &str,
     cursor: Option<&str>,
     limit: usize,
     cap: u64,
 ) -> Result<LogPage> {
+    let (size, time) = (opened.len(), written(opened));
     let from = cursor.map_or(Ok(0), |cursor| resume(file, query, cursor))?;
     let before = mark(file, size)?;
     let part = Part {
@@ -158,7 +160,8 @@ fn page(
     let found = search_with_bounds(vec![part], query, from, limit, cap, CHUNK_SIZE, true);
     // Asked first, since a log that was cut short has failed that read too.
     let after = mark(file, size)?;
-    let Some(mark) = after.filter(|_| after == before) else {
+    let same = after == before && !rewritten(file, size, time)?;
+    let Some(mark) = after.filter(|_| same) else {
         return Err(again(
             "the log was truncated or rewritten during the search",
         ));
@@ -173,7 +176,7 @@ fn page(
         matches: found.matches,
         next: found
             .next
-            .map(|offset| write_cursor(offset, size, mark, query)),
+            .map(|offset| write_cursor(offset, size, time, mark, query)),
     })
 }
 
@@ -202,14 +205,39 @@ fn mark(file: &fs::File, size: u64) -> Result<Option<u64>> {
     Ok(Some(hash.finish()))
 }
 
-/// The query is only part of the check, so that the cursor does not show it.
-fn write_cursor(offset: u64, size: u64, mark: u64, query: &str) -> String {
+/// When a log was last written to, as short as a cursor has it. Not when its inode was
+/// last changed: rotation does that when it gives the log another name.
+fn written(meta: &fs::Metadata) -> u64 {
     let mut hash = DefaultHasher::new();
-    for number in [offset, size, mark] {
+    hash.write_i64(meta.mtime());
+    hash.write_i64(meta.mtime_nsec());
+    hash.finish()
+}
+
+/// Whether the log was written to after `time`, when it had `size` bytes, and is still no
+/// longer: nothing was added, so that was a rewrite. One that has grown since may have been
+/// rewritten as well, which only its `mark` can show.
+fn rewritten(file: &fs::File, size: u64, time: u64) -> Result<bool> {
+    // An append sets the time before the length: one that is under way looks the same.
+    for _ in 0..20 {
+        let now = file.metadata()?;
+        if now.len() != size || written(&now) == time {
+            return Ok(now.len() < size);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    Ok(true)
+}
+
+/// The query is only part of the check, so that the cursor does not show it. `time` stands
+/// in front as well, since it is compared by itself, and only until the log has grown.
+fn write_cursor(offset: u64, size: u64, time: u64, mark: u64, query: &str) -> String {
+    let mut hash = DefaultHasher::new();
+    for number in [offset, size, time, mark] {
         hash.write_u64(number);
     }
     hash.write(query.as_bytes());
-    format!("{offset}-{size}-{:016x}", hash.finish())
+    format!("{offset}-{size}-{time:016x}{:016x}", hash.finish())
 }
 
 /// Where a cursor goes on, if the log is still the one it was given out for, and so is
@@ -219,9 +247,20 @@ fn resume(file: &fs::File, query: &str, cursor: &str) -> Result<u64> {
     let (Some(offset), Some(size)) = (numbers.next(), numbers.next()) else {
         return Err(Failure::invalid("this is no cursor of an earlier page"));
     };
+    // Older cursors have only the query check; they cannot establish a write time.
+    let time = cursor
+        .split('-')
+        .nth(2)
+        .and_then(|check| u64::from_str_radix(check.get(..16)?, 16).ok());
     match mark(file, size)? {
         // Written anew it is the same, or a digit was lost in copying it.
-        Some(mark) if write_cursor(offset, size, mark, query) == cursor => Ok(offset),
+        Some(mark)
+            if let Some(time) = time
+                && write_cursor(offset, size, time, mark, query) == cursor
+                && !rewritten(file, size, time)? =>
+        {
+            Ok(offset)
+        }
         Some(_) => Err(again(
             "the cursor is not of this exact query on this log, \
              or the log was replaced or rewritten since that page",

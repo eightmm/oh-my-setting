@@ -275,6 +275,21 @@ fn only_like_for_like_is_better_and_the_reason_is_said() {
         err(&cut).contains("m is 1,234, not a plain number: no value recorded"),
         "{cut:?}"
     );
+    for (text, why) in [
+        ("m: 1.2e-", "not a plain number"),
+        ("m: 4e-999", "too small"),
+    ] {
+        let failed = run("exponent", "now", "", text);
+        assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+        assert!(err(&failed).contains(why), "{failed:?}");
+    }
+    assert_eq!(
+        records(&rig, "exponent")
+            .iter()
+            .filter(|r| r["value"].is_null())
+            .count(),
+        2
+    );
     let open = "printf 'm: 80'; echo '5 warnings' >&2";
     bench(&rig, &["cut", "--metric", "m", "--", open]);
     let values: Vec<_> = records(&rig, "cut")

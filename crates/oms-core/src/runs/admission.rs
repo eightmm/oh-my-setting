@@ -65,14 +65,7 @@ impl Manager {
             .filter(|p| p.is_dir())
             .ok_or_else(|| Failure::invalid(format!("not a directory: {}", req.cwd)))?;
         req.cwd = cwd.display().to_string();
-        // Its copy holds the run's patch, so a verify of a run with one writes.
-        if self
-            .author_of(&mut req)
-            .await?
-            .is_some_and(|a| a.patch.is_some())
-        {
-            req.mode = Some(Mode::Write);
-        }
+        self.author_of(&mut req).await?;
         if req.continue_run.is_some() && req.mode() == Mode::Write {
             return Err(Failure::invalid(
                 "a follow-up continues a read-only run only",
@@ -352,6 +345,11 @@ impl Manager {
             && named != used
         {
             return Err(Failure::invalid(format!("run {id} belongs to {used}")));
+        }
+        // A refused live instruction may come back as a follow-up. Do not queue it
+        // for a result we already know is being cancelled.
+        if old.status.is_live() && self.stopping(id) {
+            return Err(Failure::invalid(format!("run {id} is being stopped")));
         }
         // A follow-up sent while the run works waits for it, where its provider allows.
         let kind = old.provider.as_deref().and_then(|p| self.login(p));

@@ -196,8 +196,10 @@ and ranks the author's vendor after the main model's, which ranks after the rest
 the author's account is the only one left and its model was not named, another of its
 models that the config, the account's billing and the project allow checks.
 
-A run with a patch is checked on its own files, so that verify writes even if asked to
-read: the copy is the snapshot that run started from with its patch put on it. A patch
+A run with a patch is checked on its own files. Verify defaults to a writable copy:
+the snapshot that run started from with its patch put on it. An explicit read-only
+request (`write: false` in Pi) is refused for a patch, both in the route preview and
+at launch. Nor does Pi send a read-only follow-up to an active writer. A patch
 that no longer fits, or a snapshot no longer kept, fails the verify rather than check
 other files. What the verify writes is a by-product of the check: shown, never applied
 or undone (`history.undo` refuses it, and neither the report nor the Agent Hub offers
@@ -268,9 +270,12 @@ worker says it took it in (Claude does so once it takes in a message with a
 instead; or `unsupported` where the provider reads no instruction during a run.
 Nothing is reported as received on a write alone. The same `key` (at most 128
 bytes) is delivered once: asked again, also after the run ended, it answers with
-the first delivery and `duplicate`, and with another text under it, `rejected`.
-An instruction still `queued` when its run ended (cancelled, or unable to launch)
-was written to no worker, and asking again answers `rejected`.
+the current delivery and `duplicate`, and with another text under it, `rejected`.
+When a fallback worker starts with the instruction in its prompt, its delivery becomes
+`in_prompt`. The previous attempt's `sent` or `acknowledged` stays in the event log;
+it does not establish what the new worker read. Once cancellation is observed, a run
+refuses new instructions. An instruction still `queued` then or when its run ends
+without a worker was written to no worker, and asking again answers `rejected`.
 One that neither the run's record nor its log could keep is an error, not a delivery,
 also when asked again with its `key`. The run still has it and it is delivered once, so
 the error says how far it got, and that the next core, which finds it nowhere, may start
@@ -315,6 +320,13 @@ instead, and a success of an agent only with its result on disk; files that are
 there prove nothing else. Either way a `recovered` entry names
 what was found: the owner gone, the worker stopped or ended, the copy kept or
 discarded, and the end in the log or its absence.
+
+When listing runs or rereading an orphan during recovery, an unreadable record is
+skipped, not treated as a failed or finished run. Recovery reports up to three affected
+IDs and a count of the rest on stderr, without quoting parser input. This warning alone
+does not fail a command. Missing records, including those not created yet, are silent,
+as are incompatible records that can still be identified as remote, finished or owned
+by a live process. No instruction to stop a worker is inferred from a parse failure.
 
 If a record or log cannot be saved, recovery still settles other interrupted and cancelled
 runs. It reports each affected run on stderr and returns the first error to the command or,
@@ -553,8 +565,11 @@ cannot guarantee that every secret is hidden. Repeat with the same query and
 including a last page that began partway through the file. Appends can appear on
 the next page. A cursor checks the exact query, file identity, length and samples
 from both ends of the earlier snapshot; on mismatch, start over without it.
-`--limit` may change between pages. A middle-only rewrite or a truncate and regrow
-with the same samples can escape detection. A page already opened can finish on
+`--limit` may change between pages. While the length is unchanged, the cursor also
+checks the modification time. Touching a log can therefore invalidate its cursor.
+Restart a search begun with an older cursor that did not record this time. A middle
+rewrite that also grows the log, restores the time or falls within one clock tick
+can escape detection if both samples match. A page already opened can finish on
 the old file after rotation. Reproduce the large-file check with
 `cargo test -p oms-cli --test it -- --ignored search::huge_logs`.
 

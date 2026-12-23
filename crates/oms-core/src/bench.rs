@@ -169,7 +169,8 @@ pub fn read_value<'a>(text: &'a str, metric: &str) -> Option<(&'a str, &'a str)>
 static AFTER: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         // More of the number: `1,234`, `1.2.3`, `1:30`, `1m30s`, `1.2x10^3`.
-        r"^(?:([,._'][0-9]|:[0-9]{2}|[\p{L}×]+[+-]?[0-9])",
+        // A complete exponent was already consumed. `1.2e-` is not 1.2 in units of e.
+        r"^(?:([,._'][0-9]|:[0-9]{2}|[eE][+-]|[\p{L}×]+[+-]?[0-9])",
         // Another number beside it: `0.5/0.4`.
         r"|[ \t]*/[ \t]*[0-9]*\.[0-9]",
         // A unit on it, or the total it is a part of: `%`, `ms`, `/s`, `/50`.
@@ -211,6 +212,16 @@ pub fn settle(text: &str, metric: &str, exit: i32) -> (Option<(f64, String)>, i3
     };
     let value = number.parse().unwrap_or(f64::NAN);
     let why = match unit(number, rest) {
+        // A nonzero mantissa can round to zero when parsed as f64. It is not a zero loss.
+        Some(_)
+            if value == 0.0
+                && number
+                    .bytes()
+                    .take_while(|b| !matches!(b, b'e' | b'E'))
+                    .any(|b| matches!(b, b'1'..=b'9')) =>
+        {
+            "too small to represent as a nonzero number".into()
+        }
         Some(unit) if value.is_finite() => return (Some((value, unit)), 0, None),
         Some(_) => format!("{value}, not a finite number"),
         None => {
@@ -1362,6 +1373,10 @@ mod tests {
             ("1.234 s ±  0.010 s    [User: 1.1 s]", 1.234, " s"),
             ("987 ns/iter (+/- 56)", 987.0, " ns/iter"),
             ("2e3\tit/s\r", 2000.0, " it/s"),
+            ("2E+3ms", 2000.0, "ms"),
+            ("-0.00e-999", 0.0, ""),
+            ("5e-324", f64::from_bits(1), ""),
+            ("2eV", 2.0, "eV"),
             (r#""7 ms", "x": 1}"#, 7.0, " ms"),
             // What follows is no unit, or belongs to something else.
             ("0.9±0.02", 0.9, ""),
@@ -1387,6 +1402,8 @@ mod tests {
             "0m58.9s",
             "0x1f",
             "1.2D+05",
+            "1.2e-",
+            "3E+",
             "1.2×10^3",
         ] {
             let why = format!("name is {text}, not a plain number: no value recorded");
@@ -1423,6 +1440,11 @@ mod tests {
         assert_eq!((value, exit), (None, 1));
         assert!(note.unwrap().contains("no number"));
         assert_eq!(settle("name: nan", "name", 0).1, 1);
+        for tiny in ["4e-999", "-1E-500", "2e-324"] {
+            let (value, exit, why) = settle(&format!("name: {tiny}"), "name", 0);
+            assert_eq!((value, exit), (None, 1));
+            assert!(why.unwrap().contains("too small"));
+        }
     }
 
     fn rec(value: f64, commit: &str) -> Record {

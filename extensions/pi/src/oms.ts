@@ -616,7 +616,7 @@ export default function oms(pi: ExtensionAPI): void {
 				...(requirements !== undefined ? { requirements } : {}),
 				...(action === "verify" ? { of: id } : { continue_run: id }),
 				base: since,
-				...(write ? { mode: "write" as const } : {}),
+				mode: write === undefined ? undefined : write ? "write" : "read_only",
 				...(verify !== undefined ? { verify } : {}),
 				...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 			};

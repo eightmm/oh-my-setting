@@ -179,6 +179,8 @@ impl Manager {
             .line(&format!("# {} {}", call.login.id, call.choice.model.id));
         let (halt, halted) = watch::channel(false);
         let mut spent = None;
+        // All of these are in the prompt; what comes from here on goes to the input.
+        let carried = lock(&self.live).get(call.id).map_or(0, |l| l.added.len());
         let more = call.login.kind.message("", "").map(|_| {
             let (input, more) = mpsc::channel(UNREAD);
             self.feed(call.id, Some(input));
@@ -189,7 +191,7 @@ impl Manager {
             more,
             halted,
             |child| {
-                let started = self.update(call.id, |run| run.child = Some(child.clone()));
+                self.update(call.id, |run| run.child = Some(child.clone()));
                 let _ = self.save_live(call.id);
                 // Saved first, then checked; a canceller marks first, then looks
                 // for the child. So one of the two always sees the other.
@@ -197,13 +199,12 @@ impl Manager {
                     process::stop_orphan(Some(&child), call.id);
                     return;
                 }
-                // Only now is there a worker for the prompt that carries what was queued.
-                if started.is_some_and(|run| !run.instructions.is_empty()) {
+                // Only now is there a worker for the prompt that carries them. What the worker
+                // of a failed attempt was sent, or confirmed, says nothing of this one.
+                if carried > 0 {
                     self.update(call.id, |run| {
-                        for told in &mut run.instructions {
-                            if told.delivery == Delivery::Queued {
-                                told.delivery = Delivery::InPrompt;
-                            }
+                        for told in run.instructions.iter_mut().take(carried) {
+                            told.delivery = Delivery::InPrompt;
                         }
                     });
                 }
