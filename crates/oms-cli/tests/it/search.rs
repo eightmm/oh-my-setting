@@ -4,9 +4,10 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File, Permissions},
     io::Write,
-    os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    os::unix::fs::{FileExt, MetadataExt, PermissionsExt, symlink},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// What a refusal says; it gives no page.
@@ -108,7 +109,11 @@ fn a_cursor_goes_on_only_with_its_own_query_so_no_earlier_match_is_missed() {
     let next = first["next"].as_str().unwrap();
     let check = next.strip_prefix("19-29-").unwrap_or_default();
     let hex = check.bytes().all(|b| b.is_ascii_hexdigit());
-    assert!(hex && check.len() == 16, "{next}");
+    assert!(hex && check.len() == 32, "{next}");
+    // A cursor without a write time must not continue on an uncertain snapshot.
+    let old = format!("19-29-{}", &check[16..]);
+    let said = refusal(&rig, &["loss=NaN", "run.log", "--cursor", &old]);
+    assert!(said.contains("from the start, without a cursor"), "{said}");
 
     // The first of these stands in front of where the cursor goes on.
     for other in ["CUDA error", "loss=nan", "loss=", "loss=NaN\n"] {
@@ -141,12 +146,10 @@ fn no_page_goes_on_in_a_log_that_was_rotated_cut_short_or_rewritten() {
     let size = old.len() as u64;
     // Into the same file, as a program that opened it again would.
     let write = |text: &str| fs::write(&log, text).unwrap();
-    let cut = |size| {
-        let log = File::options().write(true).open(&log).unwrap();
-        log.set_len(size).unwrap();
-    };
+    let open = || File::options().write(true).open(&log).unwrap();
+    let cut = |size| open().set_len(size).unwrap();
     let (other, shorter) = ("replaced or rewritten", "shorter than at that page");
-    let changes: [(&str, &dyn Fn()); 9] = [
+    let changes: [(&str, &dyn Fn()); 12] = [
         // Another file in its place: longer, shorter, or the very same text.
         (other, &|| {
             fs::rename(&log, &aside).unwrap();
@@ -171,11 +174,18 @@ fn no_page_goes_on_in_a_log_that_was_rotated_cut_short_or_rewritten() {
         }),
         // As long as before.
         (other, &|| write(&old.replace("01999 hit", "01999 new"))),
+        // Also far from both ends: written anew, or overwritten in place.
+        (other, &|| write(&old.replace("01000 hit", "01000 new"))),
+        (other, &|| open().write_all_at(b"new", 10_006).unwrap()),
+        // Only its time is new. That cannot be told from a rewrite, so it counts as one.
+        (other, &|| open().set_modified(SystemTime::now()).unwrap()),
         ("No such file", &|| fs::remove_file(&log).unwrap()),
     ];
     let ask = ["search", "hit", "app.log", "--limit", "1"];
     for (n, (why, change)) in changes.into_iter().enumerate() {
         write(&old);
+        // Any later write has another time, however coarse the clock is that dates files.
+        open().set_modified(UNIX_EPOCH).unwrap();
         let first = rig.json(&ask);
         let next = first["next"].as_str().unwrap();
         let second = rig.json(&[&ask[..], &["--cursor", next]].concat());

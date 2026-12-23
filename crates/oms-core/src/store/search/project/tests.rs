@@ -20,8 +20,8 @@ fn pages_that_end_at_the_scan_cap_add_up_while_the_log_grows() {
     add(&path, &format!("MARKER\n{}", filler(9_000)));
     let ask = |query: &str, cursor: Option<&str>| {
         let file = fs::File::open(&path).unwrap();
-        let size = file.metadata().unwrap().len();
-        page(&file, size, query, cursor, 20, CAP)
+        let opened = file.metadata().unwrap();
+        page(&file, &opened, query, cursor, 20, CAP)
     };
     let look = |cursor: Option<&str>| ask("MARKER", cursor).unwrap();
     let mut pages = vec![look(None)];
@@ -51,15 +51,31 @@ fn pages_that_end_at_the_scan_cap_add_up_while_the_log_grows() {
 }
 
 #[test]
-fn a_log_that_is_cut_short_during_the_search_gives_no_page() {
-    let dir = temp_dir("short");
+fn a_log_that_is_cut_short_or_rewritten_during_the_search_gives_no_page() {
+    let dir = temp_dir("during");
     let path = dir.join("x.log");
-    add(&path, "a hit\n");
-    let file = fs::File::open(&path).unwrap();
-    // As if it had been a byte longer when its size was read.
-    let error = page(&file, 7, "hit", None, 5, SCAN_CAP).unwrap_err();
-    assert!(error.message.contains("during the search"), "{error}");
-    assert_eq!(page(&file, 6, "hit", None, 5, SCAN_CAP).unwrap().size, 6);
+    add(&path, "");
+    let log = fs::File::options().read(true).write(true).open(&path);
+    let log = log.unwrap();
+    // As if the log changed right after it was opened.
+    let during = |change: &dyn Fn()| {
+        log.set_len(0).unwrap();
+        add(&path, &"hit\n".repeat(5_000));
+        log.set_modified(std::time::UNIX_EPOCH).unwrap();
+        let opened = log.metadata().unwrap();
+        change();
+        page(&log, &opened, "hit", None, 5, SCAN_CAP)
+    };
+    // What is added meanwhile is for a later page.
+    let page = during(&|| add(&path, "hit\n")).unwrap();
+    assert_eq!((page.size, page.to), (20_000, 19));
+    let cut = || log.set_len(19_999).unwrap();
+    // Far from both ends, and as long as before.
+    let overwrite = || log.write_all_at(b"new", 10_000).unwrap();
+    for change in [&cut as &dyn Fn(), &overwrite] {
+        let error = during(change).unwrap_err();
+        assert!(error.message.contains("during the search"), "{error}");
+    }
     fs::remove_dir_all(dir).unwrap();
 }
 
