@@ -157,7 +157,6 @@ fn every_method_and_notification_keeps_its_contract() {
         ("machines.status", json!({"cwd": cwd})),
         ("machines.jobs", json!({})),
         ("machines.fit", json!({"cwd": cwd, "gpus": 1})),
-        ("output.digest", json!({"text": "x"})),
         ("history.list", json!({"cwd": cwd})),
         ("history.show", change.clone()),
         ("history.undo", change),

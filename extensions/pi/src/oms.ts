@@ -888,10 +888,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** A part of a transcript; offsets are bytes, as the core counts them. */
 	async function output(run: Run, offset?: number): Promise<{ page: string; more?: number }> {
-		const { text: raw, next: after } = await core.call("agent.output", { id: run.id, ...(offset === undefined ? {} : { offset }) });
-		// The end of a command's output without passed tests and progress lines; a read by offset stays word for word.
-		const short = run.action === "job" && offset === undefined && raw ? await core.call("output.digest", { text: raw }).catch(() => undefined) : undefined;
-		const page = short?.dropped ? `${short.text.trimEnd()}\n[${short.dropped} routine lines are left out; offset 0 reads all]` : raw;
+		const { text: page, next: after } = await core.call("agent.output", { id: run.id, ...(offset === undefined ? {} : { offset }) });
 		if (offset === undefined) return { page: `${format.quote(page.slice(-PAGE), run)}\n[the end so far; offset 0 is the beginning]` };
 		if (!page) return { page: "[nothing after this offset]" };
 		return { page: `${format.quote(page, run)}\n[continue with offset ${after}]`, more: after };
@@ -1023,7 +1020,7 @@ export default function oms(pi: ExtensionAPI): void {
 		const others = pi.getAllTools().filter((tool) => ["bash", "read", "edit", "write"].includes(tool.name) && tool.sourceInfo.source !== "builtin");
 		if (!others.length) return;
 		const lines = others.map((tool) => `${tool.name} comes from ${tool.sourceInfo.source}, not from Pi.`);
-		if (others.some((tool) => tool.name === "bash")) lines.push("Background commands and shortened command output are off while bash is not Pi's own.");
+		if (others.some((tool) => tool.name === "bash")) lines.push("Background commands are off while bash is not Pi's own.");
 		ctx.ui.notify(lines.join("\n"), "warning");
 	}
 

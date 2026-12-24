@@ -497,17 +497,9 @@ Other extensions and `bash`:
   `session_start`. Of one registered later Pi tells nobody, and it uses the one
   of the extension it loaded first. Such a `bash` therefore works only if its
   extension is loaded before OMS.
-- Where Pi cut a long output, OMS checks the displayed tail and Pi's footer.
-  For up to 3,500,000 bytes it prefers the complete structured output, then
-  a bounded read of Pi's temporary log if no complete result is supplied.
-  A missing or changing file need not lose the visible text. When only the
-  displayed part is available, the saved copy is labelled `This part`.
-  Size and tail checks cannot identify a replacement with the same size and
-  tail before the read. A handler loaded before OMS may never see earlier
-  lines that a handler loaded after OMS sees.
 
 `bash = false` in the [settings](providers.md#settings) turns all of this off:
-Pi's `bash` and its output stay as they are. A project cannot turn it on again,
+Pi's `bash` stays as it is. A project cannot turn it on again,
 and while the settings cannot be read it is off.
 
 For each such command whose first look at the directory took less than 2 s
@@ -559,14 +551,12 @@ a finished command's result names, or page through it with `transcript: true` an
 middle does not shift later parts. A missing region is not evidence that a line
 never occurred.
 
-`output.digest` leaves out lines that say a step went well: passed tests,
+The summary of a command leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
 rows, recognized errors, warnings and non-finite numbers take precedence over
 routine prefixes, including diagnostics overwritten by a progress bar. Unrecognized
 lines and JSON records stay verbatim. This is a fixed set of patterns, not a
-complete log parser. Diffs are left alone. Long
-foreground output goes through it before it first enters the context, so no
-prompt cache is lost, and the result names the file with the whole.
+complete log parser. Diffs are left alone. Foreground output stays as Pi gives it.
 
 ## Recap and context
 
@@ -646,9 +636,6 @@ estimates of characters/4. The report also counts skills from the current sessio
 prompt options and lists up to five of the largest visible descriptions by name
 and estimated size. It reads no skill bodies, names no manual-only skills and
 never filters Pi's list. Use `/skill:NAME` to load one explicitly.
-
-The end of a background command's output that `oms_agents` `result` shows goes through `output.digest`
-like foreground output; a read from an offset is word for word.
 
 ## Why a command failed
 
@@ -1501,7 +1488,6 @@ type `/reload` once they have finished.
 | `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after` | as `agent.independent` |
 | `agent.group` | `id`, `wait`, `cancel` | as `agent.independent` |
 | `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, optional `goal_check` (`id`, `turn`) for an automatic check, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
-| `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `github.status` | `cwd`, `refresh` | the `reading` for the commit here, in how many seconds it is worth asking again |

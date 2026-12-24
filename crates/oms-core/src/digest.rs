@@ -444,7 +444,7 @@ impl<'a> Output<'a> {
     }
 
     /// Everything but the noise.
-    pub fn reduced(&self) -> Digest {
+    fn reduced(&self) -> Digest {
         let Self {
             text, lines, noise, ..
         } = self;

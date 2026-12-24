@@ -487,7 +487,7 @@ run("doctor names a bash that is not Pi's own", async (r) => {
 	assert.equal(r.notes.length, 1, "nothing to add while the tools are Pi's own");
 	r.bash = "npm:pi-ssh-remote@1.0.0";
 	await r.command("doctor");
-	assert.match(r.notes.at(-1) ?? "", /^bash comes from npm:pi-ssh-remote@1.0.0, not from Pi\.\nBackground commands and shortened command output are off/);
+	assert.match(r.notes.at(-1) ?? "", /^bash comes from npm:pi-ssh-remote@1.0.0, not from Pi\.\nBackground commands are off/);
 });
 
 run("asking for a background run that still works costs one short answer", async (r) => {

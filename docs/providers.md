@@ -878,7 +878,7 @@ order = ["codex", "claude", "agy"]
 pass_env = []                       # more variables for workers, `NAME` or `PREFIX*`
 sandbox_read = []                   # more folders Pi workers may read, such as a Python environment
 tmux = true                         # open Pi inside tmux, so that it outlives its terminal
-bash = true                         # background commands and shorter output in Pi; false leaves its bash alone
+bash = true                         # background commands in Pi; false leaves its bash alone
 
 [hud]                               # or only `hud = "auto"`
 mode = "auto"                       # or "compact", "minimal", "sidebar", "off"

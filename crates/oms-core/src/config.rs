@@ -578,7 +578,7 @@ pub struct Config {
     /// How Pi shows the workspace when it starts.
     #[serde(deserialize_with = "hud_settings")]
     pub hud: HudSettings,
-    /// Let Pi's `bash` run commands in the background and shorten long output.
+    /// Let Pi's `bash` run commands in the background.
     pub bash: bool,
     pub notify: Notify,
     pub goal: GoalSettings,

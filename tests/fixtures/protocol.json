@@ -22,7 +22,6 @@
     "projects.overview": ["projects"],
     "usage.summary": ["summary", "text"],
     "job.start": ["run"],
-    "output.digest": ["dropped", "text"],
     "workspace.changes": ["files", "tree"],
     "workspace.status": [
       "added", "ahead", "behind", "branch", "changed", "commit", "conflicts", "deleted", "linked", "name", "staged", "untracked"

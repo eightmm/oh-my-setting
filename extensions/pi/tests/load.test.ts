@@ -585,12 +585,11 @@ test("the real Pi's turns are recorded, and its agent loop undoes one", async ()
 test("a background command goes through the same gate as any bash call and reports by itself", async () => {
 	const r = rig();
 	const bash = (command: string, more: object = {}) => ["bash", { command, ...more }] as const;
-	const loud = "for i in $(seq 400); do echo \"test case_$i ... ok\"; done; echo 'test last ... FAILED'; exit 1";
 	const { requests, close } = await model(r.home, (turn, request) => {
 		if (JSON.stringify(request.messages.at(-1)).includes("quiet end · succeeded")) return "noted";
 		if (JSON.stringify(request.messages.at(-1)).includes("once more")) return [bash("echo early end", { background: true }), bash("sleep 2; echo long step")];
 		if (turn === 1) return [bash("sudo touch ../blocked", { background: true }), bash("echo quiet end", { background: true })];
-		if (JSON.stringify(request.messages.at(-1)).includes("again")) return [bash(loud), bash("sleep 0.3; echo broken >&2; exit 7", { background: true })];
+		if (JSON.stringify(request.messages.at(-1)).includes("again")) return [bash("echo 'test last ... FAILED'; exit 1"), bash("sleep 0.3; echo broken >&2; exit 7", { background: true })];
 		return `turn ${turn}`;
 	});
 	const gate = join(import.meta.dirname, "../node_modules/@earendil-works/pi-coding-agent/examples/extensions/permission-gate.ts");
@@ -618,7 +617,7 @@ test("a background command goes through the same gate as any bash call and repor
 		await until("the model to hear of the failure", () => JSON.stringify(requests.at(-1)).includes("exit code 7"));
 		const last = JSON.stringify(requests.at(-1).messages);
 		assert.match(last, /quiet end · succeeded/, "what was told is still there when the model goes on");
-		assert.match(last, /\[lines 1-400 left out: 400 routine or repeated lines\]\\ntest last \.\.\. FAILED\\n\\n\\nCommand exited with code 1\\n\\n\[400 routine lines/);
+		assert.match(last, /test last \.\.\. FAILED\\n\\n\\nCommand exited with code 1/);
 
 		// A new session has tools of its own.
 		const before = requests.length;

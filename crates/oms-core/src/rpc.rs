@@ -1,7 +1,7 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, bench, blocking, cluster, digest, github, goal, machines, memory,
+    PROTOCOL_VERSION, VERSION, bench, blocking, cluster, github, goal, machines, memory,
     process::Lines,
     projects, remote,
     runs::{Manager, Notice, Report, Task},
@@ -40,7 +40,6 @@ pub const METHODS: &[&str] = &[
     "projects.overview",
     "usage.summary",
     "job.start",
-    "output.digest",
     "workspace.changes",
     "workspace.status",
     "github.status",
@@ -241,12 +240,6 @@ struct Events {
     /// Entries after this `seq`; all of them without it.
     after: Option<u64>,
     limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Long {
-    text: String,
 }
 
 #[derive(Deserialize)]
@@ -736,11 +729,6 @@ impl Server {
             "job.start" => {
                 let p: JobRequest = parse(params)?;
                 json!({"run": view(&manager.start_job(p)?)})
-            }
-            "output.digest" => {
-                let p: Long = parse(params)?;
-                let short = blocking(move || Ok(digest::Output::new(&p.text).reduced())).await?;
-                json!({"text": short.text, "dropped": short.dropped})
             }
             "workspace.changes" => {
                 let p: Since = parse(params)?;

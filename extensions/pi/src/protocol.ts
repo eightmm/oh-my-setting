@@ -712,8 +712,6 @@ export interface Methods {
 		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean; goal_check?: CheckTurn },
 		{ run: Run },
 	];
-	/** The text without routine lines, and how many of those there were. */
-	"output.digest": [{ text: string }, { text: string; dropped: number }];
 	/** `job`: a look before a background command, which starts no turn. */
 	"workspace.changes": [{ cwd: string; since?: string; job?: boolean }, Changes];
 	"workspace.status": [{ cwd: string }, GitState];
