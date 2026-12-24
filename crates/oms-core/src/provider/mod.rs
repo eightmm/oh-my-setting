@@ -327,7 +327,6 @@ impl Status {
 
 /// A run after routing: everything an adapter needs to build its command.
 pub struct Job<'a> {
-    pub program: &'a Path,
     pub prompt: &'a str,
     pub model: &'a ModelInfo,
     pub effort: Option<&'a str>,

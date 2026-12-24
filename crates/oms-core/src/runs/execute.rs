@@ -110,7 +110,6 @@ impl Manager {
             .as_ref()
             .and_then(|s| s.sandbox.clone());
         let job = Job {
-            program: call.program,
             prompt: &prompt,
             model: &call.choice.model,
             effort: call.choice.effort.as_deref(),
