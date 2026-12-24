@@ -296,10 +296,20 @@ impl Manager {
     ) -> Option<WorkspacePoint> {
         // Reuse the turn-history rules and temporary index, without changing
         // the real index or consuming the turn-history start cache.
-        let seen = tokio::time::timeout(Duration::from_secs(5), history::observe(store, cwd))
-            .await
-            .ok()?
-            .ok()?;
+        let limit = Duration::from_secs(5);
+        let seen = tokio::time::timeout(limit, history::observe(store, cwd));
+        // Only ignored files may differ: a new file is as much a change as an edit. The
+        // command waits for both walks over the files, so they go together.
+        let status = async {
+            if !before {
+                return false;
+            }
+            let args = ["status", "--porcelain", "-uall"];
+            let status = tokio::time::timeout(limit, workspace::git(cwd, &args, &[]));
+            matches!(status.await, Ok(Ok(s)) if s.trim().is_empty())
+        };
+        let (seen, clean) = tokio::join!(seen, status);
+        let seen = seen.ok()?.ok()?;
         let Some(tree) = seen.tree else {
             return workspace::directory_point(cwd).await;
         };
@@ -350,20 +360,13 @@ impl Manager {
         {
             return None;
         }
-        // Only ignored files may differ: a new file is as much a change as an edit.
-        let mut clean = false;
-        if before && head.is_some() {
-            let status = workspace::git(cwd, &["status", "--porcelain", "-uall"], &[]);
-            let status = tokio::time::timeout(Duration::from_secs(5), status).await;
-            clean = matches!(status, Ok(Ok(s)) if s.trim().is_empty());
-        }
         Some(WorkspacePoint {
             tree,
             omitted: seen.left_out.len(),
             index,
             branch: Some(Instruction::digest(&branch)),
+            clean: clean && head.is_some(),
             head,
-            clean,
         })
     }
 

@@ -270,9 +270,12 @@ impl Manager {
         since: Option<&str>,
         turn: bool,
     ) -> Result<workspace::Changes> {
+        if since.is_none() && !turn {
+            return history::tree_now(&self.store, Path::new(cwd)).await;
+        }
         let at = SystemTime::now();
         let mut seen = history::look(&self.store, Path::new(cwd), since).await?;
-        if let (None, true, Some(tree)) = (since, turn, &seen.tree) {
+        if let (None, Some(tree)) = (since, &seen.tree) {
             let mut looks = lock(&self.looks);
             let unseen = std::mem::take(&mut seen.left_out);
             looks.push_front((tree.clone(), history::Start { at, unseen }));

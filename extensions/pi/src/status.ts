@@ -496,12 +496,12 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
  * Each is named with a word that finds it alone: a search for a name finds all, by "oms".
  */
 export const later = (machines: boolean): string =>
-	`tool_search finds oms_changes by "undo" (also applies agents' patches), ` +
+	`tool_search finds oms_changes by "undo" (earlier turns' changes, agents' patches: look there, not in Git), ` +
 	`oms_goal by "persistent" (work until checked), ` +
 	`oms_handoff by "handoff" (new session; propose it when context is nearly full), ` +
-	`oms_memory by "memory" (keep, recall), ` +
+	`oms_memory by "memory" (keep, recall before asking again), ` +
 	`oms_team by "parallel" (several agents, one question), ` +
-	`oms_schedule by "schedule" (later, repeated)${
+	`oms_schedule by "schedule" (later, repeated, on an event)${
 		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
 	}.`;
 

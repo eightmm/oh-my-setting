@@ -274,6 +274,20 @@ pub async fn look(store: &Store, cwd: &Path, since: Option<&str>) -> Result<work
     workspace::changes(cwd, since, &index.0).await
 }
 
+/// The state of the files alone. What Git leaves out takes a second walk over all of them,
+/// and a background command waits for this one.
+pub(crate) async fn tree_now(store: &Store, cwd: &Path) -> Result<workspace::Changes> {
+    let Some(root) = workspace::root(cwd).await else {
+        return Ok(workspace::Changes::default());
+    };
+    let index = Temp::new(&store.history());
+    let (tree, _) = snapshot(&root, &index.0).await?;
+    Ok(workspace::Changes {
+        tree: Some(tree),
+        ..Default::default()
+    })
+}
+
 /// Compute the same Git identity in disposable storage, without retaining blobs.
 pub(crate) async fn observe(store: &Store, cwd: &Path) -> Result<workspace::Changes> {
     let temp = Temp::new(&store.history());
