@@ -425,7 +425,10 @@ pub(crate) fn plan(
     let mut named = Vec::new();
     let local_login = want.local.filter(|_| want.provider.is_none());
     if let Some(status) = local_login.and_then(|id| statuses.iter().find(|s| s.id == id))
-        && !ranked.iter().any(|(_, _, c)| c.provider == status.id)
+        // Its subscription models leave room for its local ones, unless one was named.
+        && !ranked
+            .iter()
+            .any(|(_, _, c)| c.provider == status.id && (want.model.is_some() || is_local(want, c)))
         && status
             .models
             .iter()
@@ -1171,6 +1174,7 @@ fn pick_model(
             if let Some(alias) = family {
                 model.efforts.clone_from(&alias.efforts);
                 model.default_effort.clone_from(&alias.default_effort);
+                model.quota_group.clone_from(&alias.quota_group);
             }
             return Ok((model, vec!["model requested by full name".into()]));
         }
@@ -1499,6 +1503,50 @@ mod tests {
         for name in ["claude-opus-9-1", "claude-sonnet-9", "claude-9-sonnet"] {
             assert_eq!(request(name).unwrap().choices[0].model.id, name);
         }
+
+        // Full Claude IDs inherit quota_group from their alias, so Opus's spent
+        // window does not refuse an unlisted Sonnet ID.
+        let mut grouped = status("claude", "anthropic", &["opus", "sonnet"]);
+        grouped.models[0].quota_group = Some("opus".into());
+        grouped.models[1].quota_group = Some("plan".into());
+        grouped.quota = Some(Quota {
+            windows: vec![
+                Window {
+                    id: "weekly".into(),
+                    group: None,
+                    used_percent: 50.0,
+                    resets_at: Some(crate::now() + 3600),
+                },
+                Window {
+                    id: "opus-weekly".into(),
+                    group: Some("opus".into()),
+                    used_percent: 100.0,
+                    resets_at: Some(crate::now() + 3600),
+                },
+            ],
+            overage: crate::quota::Overage::Disabled,
+            observed_at: crate::now(),
+            source: "test".into(),
+            kept: false,
+        });
+        let grouped_req = |name| {
+            go(
+                &Want {
+                    provider: Some("claude"),
+                    model: Some(name),
+                    ..want(Action::Ask)
+                },
+                std::slice::from_ref(&grouped),
+            )
+        };
+        assert_eq!(
+            grouped_req("claude-sonnet-9").unwrap().choices[0].model.id,
+            "claude-sonnet-9"
+        );
+        assert_eq!(
+            grouped_req("claude-opus-9-10").unwrap_err().kind,
+            FailureKind::QuotaExhausted
+        );
     }
 
     #[test]
@@ -2247,6 +2295,17 @@ mod tests {
         let p = go(&fast(Action::Ask), &s).unwrap();
         assert_eq!(ids(&p), ["pi", "codex", "claude"]);
         assert_eq!(p.choices[0].model.id, "vllm/qwen-9");
+        // Even when the same Pi login already contributed a subscription candidate.
+        let mut pi_first = Config {
+            order: vec!["pi".into(), "codex".into()],
+            ..Config::default()
+        };
+        pi_first.providers.entry("pi".into()).or_default().fast = Some(vec!["luna".into()]);
+        let mut prefer = fast(Action::Ask);
+        prefer.requirements.preference = Some(Preference::PreferLocal);
+        let p_same = plan(&prefer, &s, &pi_first, &Project::default(), &|_| false).unwrap();
+        assert_eq!(p_same.choices[0].model.id, "vllm/qwen-9");
+        assert_eq!(p_same.choices[1].model.id, "openai-codex/gpt-9-luna");
         let why = p.choices[0].reasons.join("; ");
         assert!(
             why.contains("local: up, verified 2h ago, a read-only question"),

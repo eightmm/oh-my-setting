@@ -1056,7 +1056,8 @@ async fn watch(manager: &Manager, id: Option<String>) -> Result<()> {
             Some(id) => vec![manager.get(id)?],
             None => manager.list(None, 50)?,
         };
-        let mut live = false;
+        // `more`: something was printed, so the next page may be waiting.
+        let (mut live, mut more) = (false, false);
         // A command on another computer has no output here; `attach` follows it.
         for run in runs.iter().filter(|r| r.action != Action::Remote) {
             live |= run.status.is_live();
@@ -1066,14 +1067,16 @@ async fn watch(manager: &Manager, id: Option<String>) -> Result<()> {
             let offset = offsets.entry(run.id.clone()).or_insert(0);
             let (text, next) = manager.store.transcript(&run.id, Some(*offset), PAGE)?;
             *offset = next;
+            more |= !text.is_empty();
             text.lines()
                 .for_each(|l| say!("{} {l}", &run.id[run.id.len() - 6..]));
         }
-        if !live {
+        if !live && !more {
             return Ok(());
         }
+        let pause = Duration::from_millis(if more { 0 } else { 500 });
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_millis(500)) => {}
+            () = tokio::time::sleep(pause) => {}
             () = stop_signal() => return Ok(()),
         }
     }

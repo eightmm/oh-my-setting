@@ -340,15 +340,21 @@ async fn gather<'a>(
     all
 }
 
-/// OMS's own jobs there, by Slurm's number, with the record that submitted each.
-fn submitted(store: &Store) -> BTreeMap<(String, String), remote::Record> {
-    let records = remote::records(store).into_iter();
-    let jobs =
-        records.filter_map(|r| Some(((r.machine.clone(), r.slurm.as_ref()?.job.clone()?), r)));
-    jobs.collect()
+/// Records by machine and Slurm's number, the newest first: numbers come round again.
+type Ours = BTreeMap<(String, String), Vec<remote::Record>>;
+
+/// OMS's own jobs there, with the records that submitted them.
+fn submitted(store: &Store) -> Ours {
+    let mut ours = Ours::new();
+    for r in remote::records(store) {
+        if let Some(job) = r.slurm.as_ref().and_then(|s| s.job.clone()) {
+            ours.entry((r.machine.clone(), job)).or_default().push(r);
+        }
+    }
+    ours
 }
 
-fn rows(name: &str, seen: &Seen, ours: &BTreeMap<(String, String), remote::Record>) -> Vec<Row> {
+fn rows(name: &str, seen: &Seen, ours: &Ours) -> Vec<Row> {
     let mut known = BTreeSet::new();
     let queued = seen.queue.iter();
     let all = queued.chain(&seen.history).filter(|l| {
@@ -382,7 +388,7 @@ fn rows(name: &str, seen: &Seen, ours: &BTreeMap<(String, String), remote::Recor
             submitted_at: job.submitted_at,
             oms: ours
                 .get(&(name.to_string(), job.id.clone()))
-                .filter(|r| r.owns(job))
+                .and_then(|all| all.iter().find(|r| r.owns(job)))
                 .map(|r| r.id.clone()),
         }
     };
@@ -439,7 +445,7 @@ pub async fn jobs(store: &Store, cfg: &Config, ask: &Ask<'_>) -> Result<Overview
                             .is_some_and(|(old, new)| new > old))
             })
         };
-        if let Some(record) = ours.values().find(ended) {
+        if let Some(record) = ours.values().flatten().find(|r| ended(r)) {
             let _ = remote::reopen(store, &record.id, &row.state);
         }
     }

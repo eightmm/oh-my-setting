@@ -13,7 +13,7 @@ use crate::{history, millis, process, scrub, store, workspace};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::task::Poll;
@@ -159,8 +159,9 @@ pub struct Manager {
     withdrawals: Mutex<HashMap<(String, Option<String>), i64>>,
     notices: Option<mpsc::Sender<Notice>>,
     closing: AtomicBool,
-    /// What the latest snapshots that may start a turn did not hold, by tree.
-    looks: Mutex<VecDeque<(String, history::Start)>>,
+    /// What the latest snapshots that may start a turn did not hold, by repository
+    /// and tree.
+    looks: Mutex<VecDeque<((PathBuf, String), history::Start)>>,
     /// Whether an older one had to make room.
     forgot: AtomicBool,
     writing: tokio::sync::Mutex<()>,

@@ -313,6 +313,36 @@ fn every_method_and_notification_keeps_its_contract() {
     c.wait(elsewhere["run"]["id"].as_str().unwrap());
     let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
     assert_eq!(found["checks"][0]["last"]["run"], ended["id"], "{found}");
+    // One check run under two spellings of its directory keeps the newer run.
+    fs::create_dir_all(rig.repo.join("sub")).unwrap();
+    fs::write(rig.repo.join("sub/Makefile"), "test:\n\ttest -f ok\n").unwrap();
+    fs::write(rig.repo.join("sub/ok"), "1\n").unwrap();
+    let in_sub = c
+        .call(
+            "job.start",
+            json!({"command": "make test", "cwd": rig.repo.join("sub"), "env": {}, "record_workspace": true}),
+        )
+        .unwrap();
+    let passed = c.wait(in_sub["run"]["id"].as_str().unwrap());
+    assert_eq!(passed["status"], "succeeded", "{passed}");
+    fs::remove_file(rig.repo.join("sub/ok")).unwrap();
+    let from_root = c
+        .call(
+            "job.start",
+            json!({"command": "cd sub && make test", "cwd": cwd, "env": {}, "record_workspace": true}),
+        )
+        .unwrap();
+    let failed = c.wait(from_root["run"]["id"].as_str().unwrap());
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    let sub_check = found["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ch| ch["dir"] == "sub" && ch["command"] == "make test")
+        .unwrap_or_else(|| panic!("missing sub check: {found}"));
+    assert_eq!(sub_check["last"]["run"], failed["id"], "{found}");
+    assert_eq!(sub_check["last"]["state"], "failed", "{found}");
     let error = c.call("agent.get", json!({"id": "nope"})).unwrap_err();
     assert_eq!(keys(&error), names(&contract["error"]));
     c.call("shutdown", json!({})).unwrap();

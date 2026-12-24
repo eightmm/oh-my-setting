@@ -277,7 +277,8 @@ impl Manager {
         if let (None, Some(tree)) = (since, &seen.tree) {
             let mut looks = lock(&self.looks);
             let unseen = std::mem::take(&mut seen.left_out);
-            looks.push_front((tree.clone(), history::Start { at, unseen }));
+            let key = (seen.root.clone(), tree.clone());
+            looks.push_front((key, history::Start { at, unseen }));
             if looks.len() > LOOKS {
                 looks.truncate(LOOKS);
                 self.forgot.store(true, Ordering::Relaxed);
@@ -299,8 +300,11 @@ impl Manager {
     }
 
     pub async fn record_turn(&self, turn: &history::Turn) -> Result<history::Recorded> {
+        let history = self.history(&turn.cwd).await?;
         let looks = lock(&self.looks).clone();
-        let start = looks.into_iter().find(|(tree, _)| *tree == turn.since);
+        let start = looks
+            .into_iter()
+            .find(|((root, tree), _)| root == history.root() && *tree == turn.since);
         // Without it a file that was only ignored would pass for a new one.
         let (_, start) = start.ok_or_else(|| {
             Failure::invalid(if self.forgot.load(Ordering::Relaxed) {
@@ -309,7 +313,7 @@ impl Manager {
                 "the OMS core was restarted during this turn".into()
             })
         })?;
-        self.history(&turn.cwd).await?.record(turn, &start).await
+        history.record(turn, &start).await
     }
 
     /// The step behind a change, or behind what a write run produced.

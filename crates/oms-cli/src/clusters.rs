@@ -42,9 +42,9 @@ fn span(text: &str) -> std::result::Result<i64, String> {
         .parse()
         .map_err(|_| format!("`{text}` is no span such as 24h"))?;
     let secs = match unit {
-        "m" => number * 60,
-        "h" | "" => number * 3600,
-        "d" => number * cluster::DAY,
+        "m" => number.saturating_mul(60),
+        "h" | "" => number.saturating_mul(3600),
+        "d" => number.saturating_mul(cluster::DAY),
         _ => return Err(format!("`{text}`: m, h or d")),
     };
     match secs <= cluster::LONGEST {

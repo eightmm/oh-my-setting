@@ -19,6 +19,18 @@ fn log(run: &Value) -> String {
 }
 
 #[test]
+fn watching_an_ended_run_prints_all_of_its_output() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    // More than one page of it.
+    let run = finish(&mut c, &rig, "seq 1 40000", json!({}));
+    let shown = rig.cli(&["watch", run["id"].as_str().unwrap()]);
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert_eq!(shown.lines().count(), 40000, "{}", shown.len());
+    assert!(shown.ends_with(" 40000\n"));
+}
+
+#[test]
 fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
     let mut rig = Rig::new();
     rig.env
