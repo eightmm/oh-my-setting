@@ -142,6 +142,7 @@ export function facts(run: Run): string {
 	if (checked) {
 		out.push(`Its verify command ${checkOutcome(checked)} in its copy: ${checked.command.replace(/\s+/g, " ").slice(0, 200)}`);
 		if (!checked.passed && checked.tail) out.push(quote(checked.tail, run));
+		if (checked.hint) out.push(checked.hint);
 	}
 	if (run.patch) {
 		out.push(
@@ -369,6 +370,7 @@ export function group({ group: g, runs, comparison }: GroupReport): string {
 		if (check) {
 			out.push(`Integration check: ${checkOutcome(check)}.`);
 			if (!check.passed && check.tail) out.push(quote(check.tail));
+			if (check.hint) out.push(check.hint);
 		}
 		diagnostics.push(...combined.conflicts.map((c) => `Conflict: ${flat(c)}`), ...combined.notes.map(flat));
 		if (!combined.patch && runs.some((run) => run.patch)) out.push("Single parts can be adopted by their run ids.");

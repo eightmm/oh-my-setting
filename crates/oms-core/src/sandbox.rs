@@ -175,6 +175,11 @@ fn git_view(copy: &Path) -> Option<Vec<(PathBuf, PathBuf)>> {
     Some(binds)
 }
 
+/// Whether a command finds the files of `copy` at the path of `repo`.
+pub fn placed(copy: &Path, repo: &Path, readable: &[PathBuf]) -> bool {
+    !in_place(copy, repo, readable, readable).is_empty()
+}
+
 /// What stands at the top of a copy, each with its place in the repository, so that a
 /// command that names a file there gets the copy's. Not a place that `held` has; a folder
 /// with one inside is shown by what it holds. Nothing if the repository is shown itself.

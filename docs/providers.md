@@ -78,6 +78,12 @@ for the worker.
   or lies in a login (`~/.ssh`, `~/.gnupg`, `~/.netrc`, `~/.aws`,
   `~/.config/gh`, `~/.pi`, `~/.codex`, `~/.claude`), even one named outright
   or reached through a link; Pi's status names each.
+- A `verify` command that failed says which folders Git ignores its copy lacks, at
+  the top of the repository and where it started, such as a Python environment,
+  and how to show one read-only: its full path in `sandbox_read`, a restart of OMS,
+  and `cd` to the repository's path at the start of the command. It leaves the second
+  part out where that path does not hold the copy's files. That the check failed for
+  this reason is not claimed.
 - `edit_file` and `write_file` refuse a target whose real path is outside the
   copy or in its `.git`, then write under bwrap, so a link swapped in after
   that check meets a read-only view. Where the copy is reached through a link,

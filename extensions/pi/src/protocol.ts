@@ -215,7 +215,7 @@ export interface Run {
 	/** A queued run that waits until then for its plan to reset. */
 	resume_at?: number | null;
 	/** How the `verify` command of a write run ended in its copy. */
-	verified?: { command: string; passed: boolean; exit_code: number | null; tail: string };
+	verified?: { command: string; passed: boolean; exit_code: number | null; tail: string; hint?: string };
 	/** What the caller added while it was queued or at work, and how far each got; absent from a core built before they were added, which Pi can keep over /reload. */
 	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
 	/** The `seq` of the last entry of its event log; absent from a core built before the log. */

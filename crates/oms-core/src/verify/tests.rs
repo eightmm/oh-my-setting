@@ -584,6 +584,7 @@ fn a_verifier_is_told_the_claim_and_the_checks_and_its_independence_is_said() {
         passed: false,
         exit_code: Some(2),
         tail,
+        hint: None,
     });
     let told = claim(&author);
     let (ours, theirs) = told.split_once("\n>").unwrap();
