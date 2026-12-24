@@ -53,8 +53,7 @@ steering and cancellation. The files under `runs/` implement the same `Manager`:
 
 To trace a goal check, `goal.rs` gathers observations before `goal/transition.rs`
 applies the request under lock. `goal/evidence.rs` ties a run to the goal;
-`verify/evidence.rs` judges the check result. Command discovery lives in
-`verify.rs` and `verify/sources.rs`, not in the presentation layer.
+`verify/evidence.rs` tells the likely cause of a failed command.
 
 For scheduled work, `schedule/clock.rs` computes times, `dispatch.rs` claims
 work and `timer.rs` starts detached ticks. For remote work, `remote/transport.rs`

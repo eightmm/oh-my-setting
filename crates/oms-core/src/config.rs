@@ -388,26 +388,6 @@ fn hud_settings<'de, D: serde::Deserializer<'de>>(
     from.deserialize_any(Either)
 }
 
-/// Where Pi tells the user that long work ended or waits for them, besides its own
-/// notices. Off unless asked for: a notice on the desktop goes where others may see it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Notify {
-    pub desktop: bool,
-    pub via: Via,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Via {
-    /// `notify-send` on a computer with a display of its own, the terminal otherwise.
-    #[default]
-    Auto,
-    /// An escape sequence that the terminal turns into a notice (OSC 9 or 777).
-    Terminal,
-    NotifySend,
-}
-
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct GoalSettings {
@@ -578,9 +558,8 @@ pub struct Config {
     /// How Pi shows the workspace when it starts.
     #[serde(deserialize_with = "hud_settings")]
     pub hud: HudSettings,
-    /// Let Pi's `bash` run commands in the background and shorten long output.
+    /// Let Pi's `bash` run commands in the background.
     pub bash: bool,
-    pub notify: Notify,
     pub goal: GoalSettings,
     pub local: LocalSettings,
     pub providers: BTreeMap<String, Provider>,
@@ -603,7 +582,6 @@ impl Default for Config {
             tmux: true,
             hud: HudSettings::default(),
             bash: true,
-            notify: Notify::default(),
             goal: GoalSettings::default(),
             local: LocalSettings::default(),
             providers: BTreeMap::new(),
@@ -618,8 +596,7 @@ impl Config {
     pub fn load(paths: &Paths) -> Result<Self> {
         let file = paths.config_file();
         match std::fs::read_to_string(&file) {
-            Ok(text) => toml::from_str::<Self>(&text)
-                .map_err(|e| e.to_string())
+            Ok(text) => Self::parse(&text)
                 .and_then(|cfg| cfg.checked(&paths.state))
                 // The message quotes the file, where a key may have been pasted.
                 .map_err(|e| {
@@ -629,6 +606,20 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(Failure::invalid(format!("{}: {e}", file.display()))),
         }
+    }
+
+    /// A key that OMS no longer has is refused like any unknown one, but by name.
+    fn parse(text: &str) -> std::result::Result<Self, String> {
+        toml::from_str::<Self>(text).map_err(|e| {
+            let given = text.parse::<toml::Table>();
+            let gone = given.is_ok_and(|table| table.contains_key("notify"));
+            let what = if gone {
+                "\nOMS no longer has desktop notices: delete the `[notify]` table"
+            } else {
+                ""
+            };
+            format!("{e}{what}")
+        })
     }
 
     pub(crate) fn hide_account_keys(&self) {
@@ -1153,14 +1144,11 @@ mod tests {
     }
 
     #[test]
-    fn desktop_notices_are_off_unless_asked_for() {
-        let notify = |text: &str| toml::from_str::<Config>(text).map(|c| c.notify);
-        assert_eq!(notify("").unwrap(), Notify::default());
-        assert!(!Notify::default().desktop);
-        let on = notify("[notify]\ndesktop = true\nvia = \"notify-send\"").unwrap();
-        assert_eq!((on.desktop, on.via), (true, Via::NotifySend));
-        assert!(notify("[notify]\nvia = \"mail\"").is_err());
-        assert!(notify("[notify]\ndesktp = true").is_err());
+    fn the_removed_notices_are_refused_with_what_to_delete() {
+        let error = Config::parse("[notify]\ndesktop = false\n").unwrap_err();
+        assert!(error.contains("delete the `[notify]` table"), "{error}");
+        let error = Config::parse("[hud]\nnotify = 1\n").unwrap_err();
+        assert!(!error.contains("delete"), "{error}");
     }
 
     #[test]

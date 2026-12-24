@@ -868,22 +868,6 @@ impl Store {
         Ok(parts)
     }
 
-    pub(crate) fn search_log(
-        &self,
-        id: &str,
-        query: &str,
-        offset: u64,
-        limit: usize,
-    ) -> Result<serde_json::Value> {
-        let parts = self.log_parts(id)?;
-        if parts.is_empty() {
-            return Err(Failure::invalid(
-                "no local transcript is available for this run",
-            ));
-        }
-        search::search(parts, query, offset, limit)
-    }
-
     /// Text from `offset`, or the last part only when no offset is given,
     /// and the next offset to read from. Where the output is no longer kept the
     /// text says so and goes on behind the gap.
@@ -921,9 +905,6 @@ impl Store {
         Ok((String::from_utf8_lossy(&text).into_owned(), next))
     }
 }
-
-mod search;
-pub use search::project::search_project_log;
 
 /// A piece of a log: where it begins in the whole output and in its file.
 struct Part {
@@ -1391,16 +1372,7 @@ mod tests {
         assert!(live[2].1 && kept > lost && kept <= late, "{live:?}");
         assert_eq!((live[0], live[1]), ((0, false), (head, false)));
         assert_eq!(live[4], (late + 100 * LINE, false));
-        let search = || {
-            store
-                .search_log(&id, &format!("{:>63}", late / LINE), lost, 5)
-                .unwrap()
-        };
-        let before = search();
-        assert_eq!(before["gaps"], serde_json::json!([{"from":lost,"to":kept}]));
-        assert_eq!(before["matches"][0]["offset"], late);
         let whole = store.seal(&id).unwrap();
-        assert_eq!(search(), before);
         assert_eq!(
             store.transcript(&id, Some(u64::MAX), PAGE).unwrap(),
             (String::new(), 7 * 1024 * 1024)

@@ -7,7 +7,6 @@ import { Type } from "typebox";
 import type { SessionGuard } from "./consent.ts";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
-import type { Told } from "./jobs.ts";
 import { allowed, describe, inspect } from "./main.ts";
 import type { MainPolicy, Run } from "./protocol.ts";
 import { repository, uncommitted } from "./status.ts";
@@ -24,7 +23,7 @@ export interface HandoffHost {
 	core: Pick<Core, "call" | "policy">;
 	sessionGuard: SessionGuard;
 	onBranch(session: string): Run[];
-	background: Map<string, Told>;
+	background: Set<string>;
 	/** Makes the results of a run arrive in another session. */
 	give(run: string, session: string): void;
 	/** Keeps news of the agents back until `release`, which may come twice. */
@@ -236,9 +235,8 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 				}
 				const file = ctx.sessionManager.getSessionFile();
 				const runs = host.onBranch(here).filter((r) => background.has(r.id));
-				const working = runs.filter((r) => background.get(r.id) !== "advice");
 				// Only words of OMS and of the main model: a worker's text must not pass for the user's.
-				const rows = working.map((r) => `- ${r.id} ${r.action} ${format.who(r)}${r.action === "job" ? "" : `: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`}`);
+				const rows = runs.map((r) => `- ${r.id} ${r.action} ${format.who(r)}${r.action === "job" ? "" : `: ${r.task.split("\n", 1)[0]?.slice(0, 120)}`}`);
 				const message = [
 					brief,
 					"",

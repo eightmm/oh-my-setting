@@ -8,6 +8,5 @@ mod jobs;
 mod remote;
 mod rig;
 mod schedule;
-mod search;
 mod session;
 mod workers;

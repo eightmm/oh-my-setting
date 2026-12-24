@@ -192,7 +192,7 @@ append `--tokenize http://127.0.0.1:8000/tokenize MODEL`. This opt-in measuremen
 sends the two synthetic Pi requests to a loopback tokenizer, not to inference.
 No prompt contents are recorded. Historical character-based figures above are
 not comparable. The regression test bounds the declarations and rules (3,938
-characters then, 3,589 since 2026-12-24); it does not use that as an estimate of provider usage.
+characters then, 3,589 on 2026-12-24, 3,487 since 2026-12-25); it does not use that as an estimate of provider usage.
 
 With Pi 1.10.0 and a Qwen4 template, one controlled first request was 1,527
 standalone (23 user and framing, 698 system, 806 tools), 2,659 with OMS.
@@ -424,7 +424,7 @@ Fake provider CLIs, release build, n = 10 unless noted.
 | B11–B13 | `pi_runs_without_the_limits_of_another_tool`, `a_second_login_is_used_by_probe_and_run`, `a_run_stops_when_the_account_starts_to_pay_extra`, `agy_windows_apply_to_their_model_group_only` |
 | M01–M06, M12 | `explicit_requests_are_met_or_refused`, `unsupported_choices_are_refused_before_any_call`, `efforts_follow_the_map_of_each_model` |
 | M09–M11 | `a_worker_cannot_start_workers`, `identical_requests_share_one_run…`, `timeout_and_cancel_keep_partial_text…` |
-| A01–A07 | `the advisor looks at what a turn changed, however it was changed`, `a_turn_is_compared_with_the_files_before_it` |
+| A01–A07 | removed with the advisor on 2026-12-25; `a_turn_is_compared_with_the_files_before_it` still covers the comparison |
 | R01–R03, R07 | `sessions_share_their_places_and_a_dead_one_gives_them_back`, `parallel_runs_respect_the_limit_and_finish_once_each` |
 | R04, R05, R08, R09 | `agents go on over /new…`, `a_killed_core_leaves_nothing_running…`, `several_processes_settle_a_dead_run_once…`, `a background result arrives once…` |
 | R06, R10 | `large_output_is_bounded_but_fully_stored`, `a_fallback_that_filled_up_meanwhile_is_passed_over` |

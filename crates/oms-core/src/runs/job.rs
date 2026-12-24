@@ -288,11 +288,7 @@ impl Manager {
         .ok()?
     }
 
-    pub(crate) async fn observe_point(
-        store: &Store,
-        cwd: &Path,
-        before: bool,
-    ) -> Option<WorkspacePoint> {
+    async fn observe_point(store: &Store, cwd: &Path, before: bool) -> Option<WorkspacePoint> {
         // Reuse the turn-history rules and temporary index, without changing
         // the real index or consuming the turn-history start cache.
         let seen = tokio::time::timeout(Duration::from_secs(5), history::observe(store, cwd))

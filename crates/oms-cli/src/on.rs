@@ -3,10 +3,9 @@ use crate::Command;
 use oms_core::{
     config::{Config, Paths, Project},
     machines,
-    process::RUN_ENV,
     remote::{self, Asked, Event, Progress, Record, facts},
     scrub,
-    store::{Store, plain_id},
+    store::Store,
     types::{Failure, Result},
     workspace,
 };
@@ -59,7 +58,6 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 submit,
                 again,
                 data: data.as_deref(),
-                started_by: std::env::var(RUN_ENV).ok().filter(|id| plain_id(id)),
             };
             let record = remote::start(&store, &cfg, &asked, &mut tell).await?;
             if let Some(slurm) = &record.slurm {

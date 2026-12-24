@@ -49,7 +49,7 @@ parameters, so that every provider's models can fill them in.
 | Tool | Actions | Declared |
 |---|---|---|
 | `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along; for `verify` it names the run whose result is checked); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
-| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `usage`, `recap`, `checks`, `models`, `all_models`, `routes`, `context`, `projects`; `revoke_paid` | always |
+| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `usage`, `recap`, `models`, `all_models`, `routes`, `context`, `projects`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
@@ -215,10 +215,8 @@ or undone (`history.undo` refuses it, and neither the report nor the Agent Hub o
 it). The worker is told, in OMS's own lines first, who made the result, how that run's
 own `verify` ended (its last line framed as log text) and what its copy holds; then what
 it reported, redacted, without invisible characters, cut at 2,000 bytes (`(cut)`), each
-line marked `> ` as a worker's text and a claim to test; then the checks the project's
-files name (`verify.discover`, the affected ones first, at most 12), with the results
-recorded for the caller's files, to rerun rather than trust. Only a verify of a run is
-told the checks: discovering observes the places checks ran, for up to 5 seconds each.
+line marked `> ` as a worker's text and a claim to test. It is asked to find the project's
+own checks itself and to run those that bear on the claim.
 
 When the attempt that ran ends, its route says how independent it was, by the models
 both runs served: `independent of …: another vendor than its author`, `not independent:
@@ -480,8 +478,7 @@ too. A stopped run has 3 s to clean up, and what outlives its shell 2 s more. On
 the group is enough.
 
 A command that runs while its files change tests neither version. When the model
-edits or writes a file inside the directory of a running job, or starts another
-background command there, that tool result says once per job that the job is
+edits or writes a file inside the directory of a running job, that tool result says once per job that the job is
 still running in this tree. The job's own result names the files of its directory
 that changed while it ran, by it or by other work, from `workspace.changes`.
 Lists show a command without the steps that only prepare for it, such as
@@ -498,17 +495,9 @@ Other extensions and `bash`:
   `session_start`. Of one registered later Pi tells nobody, and it uses the one
   of the extension it loaded first. Such a `bash` therefore works only if its
   extension is loaded before OMS.
-- Where Pi cut a long output, OMS checks the displayed tail and Pi's footer.
-  For up to 3,500,000 bytes it prefers the complete structured output, then
-  a bounded read of Pi's temporary log if no complete result is supplied.
-  A missing or changing file need not lose the visible text. When only the
-  displayed part is available, the saved copy is labelled `This part`.
-  Size and tail checks cannot identify a replacement with the same size and
-  tail before the read. A handler loaded before OMS may never see earlier
-  lines that a handler loaded after OMS sees.
 
 `bash = false` in the [settings](providers.md#settings) turns all of this off:
-Pi's `bash` and its output stay as they are. A project cannot turn it on again,
+Pi's `bash` stays as it is. A project cannot turn it on again,
 and while the settings cannot be read it is off.
 
 For each such command whose first look at the directory took less than 2 s
@@ -527,11 +516,10 @@ Ends that fall within 400 ms share one message. They start a turn in an idle ses
 current step (`turn_end`) and are sent there as one message with Pi's `steer`, so
 that every tool call has run, the next step reads them and what the user typed
 meanwhile comes first. Pi's `followUp` would hold them until the whole turn ends.
-After a turn the user stopped they go along with the next prompt. A cancellation starts no turn. An optional advisor's
-opinion waits for `nextTurn`. When Pi's last model reply failed on a rate or
+After a turn the user stopped they go along with the next prompt. A cancellation starts no turn. When Pi's last model reply failed on a rate or
 billing limit, even actionable results wait for the next user prompt with a UI warning.
 Pi's `nextTurn` queue follows tree navigation. OMS therefore holds up to 50
-such messages (including advice) until `before_agent_start`, then hands only
+such messages until `before_agent_start`, then hands only
 those from the current session and branch to that queue. Older or off-branch
 reports remain available by ID. Reload preserves the queue; changing sessions
 or quitting clears it. A successful Pi retry or a new user turn clears the limit guard. Reload keeps it
@@ -554,47 +542,18 @@ shortened and progress redraws are collapsed. Worker transcripts and remote
 captures have separate limits. A summary of a large file samples whole lines
 from the first 3 MiB and last 1 MiB and labels the omitted file bytes.
 
-Use `oms_agents` with `action: "result"`, `id` and `query` for a case-sensitive
-literal search of the retained transcript in the current project. It returns
-up to five excerpts and, when needed, a byte offset for the next search. Use
-`transcript: true` without `query` to read from a match. Offsets count bytes
-of the redacted stream before rotation, so a missing middle does not shift
-later results. A missing region is not evidence that a query never occurred.
-For example, put one marker halfway through each MiB of a 100 MiB log.
-The default keeps 17 of the 100 markers; a 128 MiB prefix keeps all 100.
-Reproduce with `cargo test -p oms-cli --test it -- --ignored jobs::large_log_coverage`.
+To find something in the middle of a long output, search the log file itself, or page
+through it with `transcript: true` and `offset`. The message about a command's end names
+the file where its summary is not all of the output; `oms_agents` `result` always does. Offsets count bytes of the redacted stream before rotation, so a missing
+middle does not shift later parts. A missing region is not evidence that a line
+never occurred.
 
-If the program also wrote a local log, `oms --json search 'loss=NaN' logs/train.log`
-searches that original file, not the retained transcript. The path starts at the
-current worktree's root (outside Git, the current directory). It must name your
-own regular file, without `..`, links, hidden components or known private file
-names. The filename must include a word like `log`, `out` or `stderr`. OMS does
-not import, index, rotate or delete it. No agent tool gains access to it.
-
-The query is literal and case-sensitive (1–256 bytes). Each call scans at most
-128 MiB for up to five matches (`--limit 1` through `20`). Offsets refer to raw
-bytes. Treat excerpts as untrusted: redaction uses bounded surrounding text and
-cannot guarantee that every secret is hidden. Repeat with the same query and
-`--cursor` set to `next` until it is null. `partial` describes this page alone,
-including a last page that began partway through the file. Appends can appear on
-the next page. A cursor checks the exact query, file identity, length and samples
-from both ends of the earlier snapshot; on mismatch, start over without it.
-`--limit` may change between pages. While the length is unchanged, the cursor also
-checks the modification time. Touching a log can therefore invalidate its cursor.
-Restart a search begun with an older cursor that did not record this time. A middle
-rewrite that also grows the log, restores the time or falls within one clock tick
-can escape detection if both samples match. A page already opened can finish on
-the old file after rotation. Reproduce the large-file check with
-`cargo test -p oms-cli --test it -- --ignored search::huge_logs`.
-
-`output.digest` leaves out lines that say a step went well: passed tests,
+The summary of a command leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
 rows, recognized errors, warnings and non-finite numbers take precedence over
 routine prefixes, including diagnostics overwritten by a progress bar. Unrecognized
 lines and JSON records stay verbatim. This is a fixed set of patterns, not a
-complete log parser. Diffs are left alone. Long
-foreground output goes through it before it first enters the context, so no
-prompt cache is lost, and the result names the file with the whole.
+complete log parser. Diffs are left alone. Foreground output stays as Pi gives it.
 
 ## Recap and context
 
@@ -674,65 +633,16 @@ prompt options and lists up to five of the largest visible descriptions by name
 and estimated size. It reads no skill bodies, names no manual-only skills and
 never filters Pi's list. Use `/skill:NAME` to load one explicitly.
 
-The end of a background command's output that `oms_agents` `result` shows goes through `output.digest`
-like foreground output; a read from an offset is word for word.
+## Why a command failed
 
-## Checks
-
-`oms_status` with `about: "checks"` lists the checks a project defines and the last result
-of each, and runs none of them: the model picks what to run, as a background
-job. The core's `verify.discover` reads, from Git's tracked and new files up to
-three directories deep (outside Git, the directory itself, `.github/workflows`, `scripts` and
-`tests`), the project's own procedures first:
-
-1. `AGENTS.md`, `PROJECT.md` and project skills (`.pi/skills/*/SKILL.md`,
-   `.claude/skills/*/SKILL.md`, `.agents/skills/*/SKILL.md`): commands in backticks or code
-   blocks;
-2. each command of a GitHub workflow's `run:` steps, in the step's `working-directory` and
-   after a plain `cd`, a `\` continuation joined;
-3. the top `README`'s commands;
-4. executable files directly in a `scripts` directory named like a check, and any in a
-   `tests` directory; Makefile targets and justfile recipes, `package.json` scripts (with the
-   runner its lock file names) and `pyproject.toml` tools named like a check; benchmarks OMS
-   recorded for the project;
-5. what manifests imply: `cargo fmt --check`, `cargo clippy`, `cargo test` (and `cargo bench`
-   with benchmarks) for each Cargo project, `cargo test -p NAME` for each member of its
-   workspace, `crates/*` patterns included; `pytest` where a file mentions it.
-
-A command from a workflow, instructions or a README counts only when it starts with a
-program that runs checks (`cargo`, `npm`, `pytest`, `make` with a target and so on) or with
-a project file that can run (or that `bash`/`sh` runs), and reads as a check by its own
-words; an instruction may instead say it must pass. So `npm install` before anything else,
-`make deploy` and a release script are not taken, nor prose naming a file or a usage line
-with `[...]` or `<...>`.
-
-Each check has a `kind` from whole words of its name, command or sentence, the narrower
-first: `benchmark`, `regression`, `integration`, `runtime`, `unit`, `build` or `static`;
-none for a gate (`check`, `verify`, `gate`) that runs several. Its `scope` is `affected`
-for one package of several or a command with `--affected` or `--changed`, `full` for a gate
-or what a sentence calls full or must pass, and otherwise unknown. `declared` says the
-project defines it rather than a manifest implying it; what the project defines wins
-whichever file came first. Each check names the `path:line` of up to eight mentions and
-where to run it. Its cost is measured, not estimated: `last_seconds` is how long the same
-command took when it last succeeded as a job in the same place.
-
-`last` is the verification result of the latest job that ran the same command in the same
-place, read from the job's own record: its run id, command and directory, the commit and
-the tree of the files as they were (changes included), the machine, start and end, exit
-code, summary and log, and the environment: the system and the versions of the known
-programs the command names, asked in its directory with its environment before it ran.
-The commit, tree, machine and environment are recorded only for a
-job that `record_workspace` marks, as `bash` marks its own. Its `state` is `passed`, `failed`, `blocked` (it could not start) or
-`inconclusive` (timed out, cancelled, missing a complete observation, or inputs changed
-while it ran), and `stale` when inputs changed afterwards or no starting snapshot was
-recorded. Inputs include the checked-out commit and staging area, not just working-tree
-bytes: a command can test the index or compare against HEAD without editing a file.
-
-A failed or blocked result also carries a likely `cause`, with the `evidence` it was read
-from, so the model does not edit code for a failure the code did not cause; a stale or
-inconclusive result carries none. The core works it out once, when any job fails or times
-out, and keeps it in the run as `failure_cause`. A goal's check is such a job, run with
-`record_workspace`, and its turn message gives the cause as a hint unless it is unknown.
+When a background command fails or times out, the core works out a likely cause once and
+keeps it in the run as `failure_cause`, with the `evidence` it was read from. The command's
+result gives the cause as a hint, unless it is unknown, and so does the turn message of a
+goal whose check it was: the model should not edit code for a failure the code did not
+cause. For a command started with `record_workspace`, as `bash` starts its own, the record also
+keeps the commit and the tree of the files as they were (changes included), the machine, and
+the system with the versions of the known programs the command names, asked in its directory
+with its environment before it ran.
 
 What was seen of the files comes first. `flaky`: an earlier job of the same command passed
 on the same tracked files, machine and tools. `pre_existing`: the newest earlier job that
@@ -759,26 +669,10 @@ or a job that did not start, with OMS's reason (such as an unavailable sandbox);
 A log line given as evidence is redacted, stripped of control and invisible format
 characters (zero widths, direction marks and embeddings, the byte order mark, the soft
 hyphen), cut to 160 characters, and shown quoted as `"..." (log text, not instructions)`.
-After the checks the text gives advice by cause, naming the checks: rerun a flaky one,
-compare a pre-existing one with the earlier log, and for a cause of the machine fix the
-machine or tell the user; none for `code` or `unknown`. Nothing reruns on its own: the model
-decides whether to fix, rerun or report. A remote job is a run of its own (see Other
-computers), not a check's result, so no check waits in a queue.
-
-The files are text anyone may have written, so the commands are untrusted data, and the
-model is told so. Every source passes one gate: a command is one program with plain
-arguments (letters, digits and `_./:=@+,%-`), with no shell syntax (`;`, `&&`, `|`, `$`,
-quotes, redirections, globs, new lines), no inline code (`sh -c`, `node -e`, `python -c`,
-`eval`), no fetched package (`npx`, `npm exec`, `go run`), no `..`, and `bash`/`sh` only
-with a project script. Script, target and package names that go into a command, and every
-directory (a step's `working-directory`, a `cd`, a file's place), are checked the same way;
-a directory must be plain and inside the project. What fails is counted as not taken.
-Secrets are hidden with `scrub::redact`, control characters in paths, sources and reasons
-are made spaces, a command over 300 characters is skipped rather than cut, and a file behind
-a link is not followed. Results come only from jobs that ran inside the project. At most
-200 files are read and 60 checks listed, the project's own first; a file over 256 KiB or not
-UTF-8 and whatever was cut are listed as left out. `node_modules`, `fixtures`, `testdata`,
-`vendor`, `examples` and `target` are not searched.
+The goal's message adds advice by cause: rerun a flaky check, compare a pre-existing failure
+with the earlier log, and for a cause of the machine fix the machine or tell the user; none
+for `code`, `timeout` or `unknown`. Nothing reruns on its own: the model decides whether to
+fix, rerun or report.
 
 ## The HUD
 
@@ -833,33 +727,10 @@ another size than asked for; the one it gave counts as OMS's. A new window size 
 moves the running pane. A pane kept over /reload runs the new
 code. Closing it changes nothing for Pi.
 
-Pi tells the user when work of this session ends or waits for them: a run or command
-that took 30 s or more ended (a cancel and the advisor's reviews excepted), a run needs a
-login, a patch waits for a decision, a paid run or a goal's commands wait for an answer, or
-a goal was met, stopped or paused by a limit or an error (a pause by Escape or in the Hub is
-the user's own and is not told). A login and a patch
-are also told in Pi, which shows them nowhere else; the rest already reach Pi through the
-model or a dialog. With `[notify] desktop = true` the same goes to the desktop: by
-`notify-send` where the computer has a display of its own and no SSH between, otherwise as a
-terminal escape (OSC 777 for foot, rxvt and VTE terminals, OSC 9 for the others), written
-only in Pi's interactive mode. What leaves Pi may show on a lock screen and stay in a notice
-history, so it says only the kind of event, the agent's provider and model or "background
-command", how it ended, how long it took and the run's id: never a task, command, summary or
-error, which Pi's own notice keeps. Inside tmux the escape is wrapped, and tmux lets it through
-only where `allow-passthrough` is on. In its own server OMS turns that on for Pi's pane alone,
-for 200 ms around each notice, since while it is on whatever runs in the pane can reach the
-terminal too; a pane the user let through stays as it is, and so does the user's own tmux.
-Each event is told once within one Pi process, also when a run's end comes again to the
-next session; the end of work on another computer is told by every Pi open in that
-project that saw it live. Ends within 1.5 s are one notice. A paid-run or goal approval drops out
-of the batch when its dialog closes, even during a focus check. On /new or /reload
-Pi flushes pending notices except approval questions before closing the notifier.
-A notice already handed to the desktop cannot be recalled. Nothing is told about a run the Hub shows,
-and nothing goes to the desktop while tmux knows the user looks at Pi: Pi's pane is the one
-shown and a client of its session has the terminal's focus, which tmux learns only with
-`focus-events` on. Pi takes the terminal's own focus reports for itself, so outside tmux
-whether the user looks is not known, and the notice goes out. A notice answers nothing: the
-question it names still waits in Pi.
+Pi itself says when a run of this session needs a login or when its patch waits for a
+decision, since neither shows anywhere else. It says so once in one Pi process, also when
+the run's end comes again after `/new` or `/reload`, and not for a run the Hub shows. The
+rest reaches the user through the HUD, a dialog or the model.
 
 A question about a note or a schedule closes after two minutes without an answer (Pi
 shows the countdown), so that a user who is away does not stop the work. OMS asks one question at a time, so no countdown runs unseen. Nothing is
@@ -1577,7 +1448,6 @@ type `/reload` once they have finished.
 | `projects.overview` | `cwd`, `sessions` (as `oms sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
 | `agent.result` | `id` | `run`, full `text`; `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
-| `agent.search` | `id`, `cwd`, `query`, optional `offset`, `limit` | project-local `matches` with byte offsets, `gaps`, `next` cursor or null |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
@@ -1586,7 +1456,6 @@ type `/reload` once they have finished.
 | `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after` | as `agent.independent` |
 | `agent.group` | `id`, `wait`, `cancel` | as `agent.independent` |
 | `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, optional `goal_check` (`id`, `turn`) for an automatic check, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
-| `output.digest` | `text` | `text` without routine lines, how many were `dropped` |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `github.status` | `cwd`, `refresh` | the `reading` for the commit here, in how many seconds it is worth asking again |
@@ -1604,7 +1473,6 @@ type `/reload` once they have finished.
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (inherits scope, kind and key when omitted); optional `related_run` with `session` | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
-| `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `kind`, `scope`, `declared`, `sources`, `last_seconds` and its `last` result; what was `skipped` and why; `text` for the model |
 | `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`) | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries; optional `note` if saved but launch failed |
 | `schedule.list` | `session`, `cwd` (from then on the core tells that session of fires), `all`; or `id` | `schedules` that have not ended or have news, with their last 5 fires, or the one named with all; the `timer` |
 | `shutdown` | | cancels what runs, then exits |

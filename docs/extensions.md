@@ -16,7 +16,7 @@ see the [README](../README.md#optional-pi-packages).
 | `pi-prs` | reference only | own poller that never stops; starts turns from comments of anybody |
 | `pi-pr-status` | rejected | blocking calls every 30 s; pasted text with a crafted pull request address runs shell commands |
 | `pi-github` | rejected | sends the GitHub token to any host named in an issue |
-| `pi-ssh-remote` | rejected | takes over `bash`, which switches off background commands and output shortening; checkpoints and Git state stay local; repeats a command whose error text looks like a lost connection |
+| `pi-ssh-remote` | rejected | takes over `bash`, which switches off background commands; checkpoints and Git state stay local; repeats a command whose error text looks like a lost connection |
 | `pi-better-ssh` | reference only | lets the model pass ssh options, which can run local commands |
 | `pi-worktree-extension` | rejected for now | deletes ignored files, such as benchmark results, with the worktree; starts from origin, not the current commit |
 | `pi-app` | reference only | pins Pi 1.7.0 |
