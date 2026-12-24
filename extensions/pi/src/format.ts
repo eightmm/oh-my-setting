@@ -116,6 +116,24 @@ export function workspaceComparison(value: Methods["agent.result"][1]["workspace
 	}[value];
 }
 
+/** What to do about a failed command, by its cause; the code's own failures need no word. */
+const ADVICE: Record<string, string> = {
+	flaky: "Rerun the command before changing code.",
+	pre_existing: "Compare with that run's log before changing code for it.",
+	environment: "Fix the machine or tell the user.",
+	dependency: "Fix the machine or tell the user.",
+	network: "Fix the machine or tell the user.",
+	resources: "Fix the machine or tell the user.",
+};
+
+/** The cause the core recorded for a failed command, said as a hint; nothing when it is unknown. */
+export function likely(run: Run): string {
+	const found = run.failure_cause;
+	if (!found || found.cause === "unknown") return "";
+	const advice = ADVICE[found.cause];
+	return ` Likely ${found.cause.replace("_", "-")}${found.evidence ? `: ${found.evidence}` : ""}.${advice ? ` ${advice}` : ""}`;
+}
+
 /** What OMS itself knows about a finished run. `whole` says that all its command printed is read with it, so its log is not named. */
 export function facts(run: Run, whole = false): string {
 	const code = run.exit_code === null ? "" : ` · exit code ${run.exit_code}`;
@@ -127,6 +145,8 @@ export function facts(run: Run, whole = false): string {
 		out.push(`Attempt ${index + 1}: ${attempt.provider}${model} · ${brief(attempt.error)}`);
 	}
 	if (run.error && !code) out.push(`Error: ${brief(run.error)}`);
+	const cause = likely(run);
+	if (cause) out.push(cause.trim());
 	// A selected model is not evidence of what the provider actually ran.
 	// Show both IDs as reported; prefixes and date aliases are not equivalence.
 	if (run.action !== "job") {

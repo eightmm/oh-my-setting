@@ -638,9 +638,10 @@ never filters Pi's list. Use `/skill:NAME` to load one explicitly.
 ## Why a command failed
 
 When a background command fails or times out, the core works out a likely cause once and
-keeps it in the run as `failure_cause`, with the `evidence` it was read from. A goal's check
-is such a command: its turn message gives the cause as a hint, unless it is unknown, so that
-the model does not edit code for a failure the code did not cause. For a command started with `record_workspace`, as `bash` starts its own, the record also
+keeps it in the run as `failure_cause`, with the `evidence` it was read from. The command's
+result gives the cause as a hint, unless it is unknown, and so does the turn message of a
+goal whose check it was: the model should not edit code for a failure the code did not
+cause. For a command started with `record_workspace`, as `bash` starts its own, the record also
 keeps the commit and the tree of the files as they were (changes included), the machine, and
 the system with the versions of the known programs the command names, asked in its directory
 with its environment before it ran.

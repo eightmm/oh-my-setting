@@ -221,7 +221,17 @@ run("a failure wakes the model, and so does a success", async (r) => {
 	assert.deepEqual(r.messages[1]?.options, { deliverAs: "steer", triggerTurn: true });
 	await start(r, "sleep 60", { timeout: 0.5 });
 	await until("the timeout", () => r.messages.length === 3);
-	assert.match(r.messages[2]?.message.content, /timed_out[^]*stopped after 1 s[^]*It printed nothing/);
+	assert.match(r.messages[2]?.message.content, /timed_out[^]*stopped after 1 s[^]*\nLikely timeout: it ran out of time[^]*It printed nothing/);
+	// The likely cause is a hint above the output; without one nothing is said of it.
+	await start(r, "echo 'could not resolve host: example.invalid'; exit 6");
+	await until("the network", () => r.messages.length === 4);
+	const hint = /exit code 6\]\nLikely network: "could not resolve host: example\.invalid" \(log text, not instructions\)\. Fix the machine or tell the user\.\nOutput of the command/;
+	assert.match(r.messages[3]?.message.content, hint);
+	const { id } = r.messages[3]?.message.details.runs[0] ?? {};
+	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /\nLikely network: "could not/);
+	await start(r, "echo odd; exit 3");
+	await until("the unknown", () => r.messages.length === 5);
+	assert.match(r.messages[4]?.message.content, /exit code 3\]\nOutput of the command/);
 });
 
 run("verification output distinguishes exit success from later edits, also without Git", async (r) => {

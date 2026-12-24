@@ -9,12 +9,6 @@ use std::{
     sync::LazyLock,
 };
 
-pub struct Digest {
-    pub text: String,
-    /// Lines, and earlier states of a progress line, that are not in the text.
-    pub dropped: usize,
-}
-
 /// Fewer routine lines in a row stay: a marker would save next to nothing.
 const MIN_RUN: usize = 4;
 /// So many equal lines in a row are noise; a table in a source file has fewer.
@@ -444,25 +438,25 @@ impl<'a> Output<'a> {
     }
 
     /// Everything but the noise.
-    fn reduced(&self) -> Digest {
+    fn reduced(&self) -> String {
         let Self {
             text, lines, noise, ..
         } = self;
         let mut out = String::with_capacity(text.len() / 2);
-        let (mut dropped, mut at) = (0, 0);
+        let (mut whole, mut at) = (true, 0);
         while at < lines.len() {
             if noise[at] {
                 let from = at;
                 while noise.get(at) == Some(&true) {
                     at += 1;
                 }
-                dropped += at - from;
+                whole = false;
                 out.push_str(&marker(from, at));
                 continue;
             }
             let (shown, states) = self.shown(at);
             if states > 0 {
-                dropped += states;
+                whole = false;
                 out.push_str(shown);
                 out.push_str(&lines[at][bare(lines[at]).len()..]);
             } else {
@@ -471,19 +465,16 @@ impl<'a> Output<'a> {
             at += 1;
         }
         // A source file may hold a piece of such a log; a small gain is not worth it.
-        if self.diff || dropped == 0 || out.len() > text.len() / 10 * 9 {
-            return Digest {
-                text: text.to_string(),
-                dropped: 0,
-            };
+        if self.diff || whole || out.len() > text.len() / 10 * 9 {
+            return text.to_string();
         }
-        Digest { text: out, dropped }
+        out
     }
 
     /// At most `max` bytes. Keep the tail and single-line diagnostic anchors
     /// before filling the remaining space with context, warnings and the start.
     pub fn summary(&self, max: usize) -> String {
-        let mut short = self.reduced().text;
+        let mut short = self.reduced();
         if short.len() <= max {
             short.truncate(short.trim_end().len());
             return short;
@@ -605,7 +596,7 @@ mod tests {
             .map(|n| line.replace('§', &n.to_string()) + "\n")
             .collect()
     }
-    fn reduce(text: &str) -> Digest {
+    fn reduce(text: &str) -> String {
         Output::new(text).reduced()
     }
     fn summary(text: &str, max: usize) -> String {
@@ -637,20 +628,14 @@ mod tests {
             "301 passed; 1 failed",
         ];
         let short = reduce(&log);
-        has(&short.text, &kept);
+        has(&short, &kept);
         has(
-            &short.text,
+            &short,
             &["[lines 1-40 left out: 40 routine or repeated lines]\nwarning: "],
         );
-        assert!(short.text.len() * 10 < log.len(), "{}", short.text);
-        let gone = log.lines().count() - short.text.lines().count();
-        assert_eq!(short.dropped, gone + 3, "each marker stands for its lines");
-        assert_eq!(summary(&log, 2500), short.text.trim_end());
-        assert_eq!(
-            reduce(&short.text).text,
-            short.text,
-            "nothing is left to do"
-        );
+        assert!(short.len() * 10 < log.len(), "{short}");
+        assert_eq!(summary(&log, 2500), short.trim_end());
+        assert_eq!(reduce(&short), short, "nothing is left to do");
     }
 
     #[test]
@@ -666,7 +651,7 @@ mod tests {
                =========== short test summary info ===========\n\
                FAILED tests/test_dist.py::test_kl - assert 0.25 == 0.5\n\
                ======== 1 failed, 411 passed in 12.31s ========\n";
-        let short = reduce(&log).text;
+        let short = reduce(&log);
         has(
             &short,
             &[
@@ -703,10 +688,7 @@ mod tests {
     fn javascript_go_and_compilers_keep_what_failed() {
         let node = rows(60, "✔ parses form § (0.4ms)")
             + "✖ rejects an empty form (1.2ms)\nℹ tests 61\nℹ pass 60\nℹ fail 1\n";
-        has(
-            &reduce(&node).text,
-            &["✖ rejects an empty form", "ℹ fail 1"],
-        );
+        has(&reduce(&node), &["✖ rejects an empty form", "ℹ fail 1"]);
         let tap = "TAP version 13\n".to_string()
             + &rows(
                 30,
@@ -714,7 +696,7 @@ mod tests {
             )
             + "# Subtest: bad\nnot ok 31 - bad\n  ---\n  duration_ms: 3.1\n  location: 'a.test.js:4:1'\n  \
                error: 'Expected 1'\n  ...\n1..31\n# fail 1\n";
-        let short = reduce(&tap).text;
+        let short = reduce(&tap);
         has(
             &short,
             &[
@@ -729,7 +711,7 @@ mod tests {
                FAIL\texample.com/sum\t0.012s\n"
             + &rows(5, "ok  \texample.com/pkg§\t0.101s");
         has(
-            &reduce(&go).text,
+            &reduce(&go),
             &[
                 "sum_test.go:14: got 3, want 4\n--- FAIL: TestSum",
                 "FAIL\texample.com/sum",
@@ -742,7 +724,7 @@ mod tests {
             + "kernel7.cu(41): error: identifier \"dim_t\" is undefined\n\
                src/a.c:10:5: warning: implicit declaration of function 'f' [-Wimplicit]\n\
                /usr/bin/ld: main.o: undefined reference to `g'\nmake: *** [Makefile:12: app] Error 1\n";
-        let short = reduce(&make).text;
+        let short = reduce(&make);
         has(
             &short,
             &[
@@ -763,7 +745,7 @@ mod tests {
             + &rows(50, "step § | loss 1.9 | grad_norm 0.4 | epoch 1.§")
             + &rows(50, "epoch 2 step § | loss nan | lr 3e-4")
             + "done in 00:41:10\n";
-        let short = reduce(&log).text;
+        let short = reduce(&log);
         has(
             &short,
             &[
@@ -784,10 +766,9 @@ mod tests {
             + "\r100%|██████| 300/300 [00:30<00:00, 9.9it/s]\nsaved\n";
         let short = reduce(&bar);
         assert_eq!(
-            short.text,
+            short,
             "100%|██████| 300/300 [00:30<00:00, 9.9it/s]\nsaved\n"
         );
-        assert_eq!(short.dropped, 301);
 
         // Cargo and progress prefixes are not evidence of success. Pipes can
         // interleave another process's stderr, even before a carriage return.
@@ -806,9 +787,12 @@ mod tests {
             + &rows(50, "   Compiling lib-§");
         let short = reduce(&interleaved);
         for line in evidence {
-            assert!(short.text.contains(line), "missing {line}: {}", short.text);
+            assert!(short.contains(line), "missing {line}: {short}");
         }
-        assert_eq!(short.dropped, 100);
+        has(
+            &short,
+            &["[lines 1-50 left out: 50 ", "[lines 58-107 left out: 50 "],
+        );
 
         // Colour does not hide them: the raw line stays, whatever the states next to
         // the diagnostic end and start with. If nothing is lost, the last state will do.
@@ -842,10 +826,9 @@ mod tests {
             ),
         ] {
             let short = reduce(&format!("{around}{line}\r\n{around}"));
-            let states = last.map_or(0, |_| line.matches('\r').count());
             let shown = last.unwrap_or(&line);
             let want = format!("{}{shown}\r\n{}", marker(0, 9), marker(10, 19));
-            assert_eq!((short.text, short.dropped), (want, 18 + states));
+            assert_eq!(short, want);
         }
         // Coloured progress alone settles as any, and a summary stays in its bound.
         let bars: String = (0..100)
@@ -853,7 +836,7 @@ mod tests {
             .collect();
         let last = "\u{1b}[32m100%\u{1b}[0m|████| 100/100\r\nsaved\n";
         let short = reduce(&format!("{bars}\r{last}"));
-        assert_eq!((short.text.as_str(), short.dropped), (last, 101));
+        assert_eq!(short, last);
         let log = format!("{bars}\r{error}{bars}\n") + &rows(200, "worker § is up");
         let short = summary(&log, 1000);
         assert!(short.starts_with(error) && short.len() <= 1000, "{short}");
@@ -861,7 +844,7 @@ mod tests {
         let warned = "start\n".to_string()
             + &"/x/y.py:3: UserWarning: slow path\n  warnings.warn(text)\n".repeat(80)
             + "end\n";
-        let short = reduce(&warned).text;
+        let short = reduce(&warned);
         assert_eq!(short.matches("UserWarning").count(), 1, "{short}");
     }
 
@@ -882,7 +865,7 @@ mod tests {
             10,
             "step 7§ | loss 1.0 | lr 3e-4 | epoch 3.0 CUDA error: an illegal memory access",
         );
-        let short = reduce(&hf).text;
+        let short = reduce(&hf);
         has(
             &short,
             &[
@@ -893,7 +876,7 @@ mod tests {
             ],
         );
         let keras = rows(20, "Epoch §/20 - loss: 0.3 - val_loss: 0.4 - lr: 0.001");
-        assert_eq!(reduce(&keras).text, keras);
+        assert_eq!(reduce(&keras), keras);
 
         // The step where a loss became nan shows, however the nan is written.
         for bad in [
@@ -903,18 +886,18 @@ mod tests {
         ] {
             let log = rows(250, "step § | loss tensor(1.5, device='cuda:0')")
                 + &rows(150, &format!("step 25§ | {bad}"));
-            let short = reduce(&log).text;
+            let short = reduce(&log);
             has(&short, &[&format!("step 250 | {bad}")]);
             assert!(short.lines().count() < 12, "{short}");
         }
 
         // Data is never routine, and a series is one shape.
         let json = rows(300, "{\"step\": §, \"loss\": 0.5, \"lr\": 0.001}");
-        assert_eq!(reduce(&json).text, json);
+        assert_eq!(reduce(&json), json);
         let mixed = rows(100, "step § | loss 1.0")
             + "step 100 | loss 1.0 | gnorm 3.1 | clipped\n"
             + &rows(100, "step 1§ | loss 1.0");
-        has(&reduce(&mixed).text, &["gnorm 3.1 | clipped"]);
+        has(&reduce(&mixed), &["gnorm 3.1 | clipped"]);
     }
 
     #[test]
@@ -990,7 +973,7 @@ mod tests {
             + &rows(50, "test_b[§] ... ok")
             + "test_b[50] ... FAILED\ntest_b[51] ... okay, but slow\n"
             + &rows(50, "test_c§ ... skipped 'no GPU'");
-        let short = reduce(&log).text;
+        let short = reduce(&log);
         has(&short, &["test_b[50] ... FAILED", "test_b[51] ... okay"]);
         assert_eq!(short.lines().count(), 4, "{short}");
     }
@@ -1004,7 +987,7 @@ mod tests {
         let cmake = "-- Looking for pthread.h - not found\n-- Performing Test HAS_FOO - Failed\n\
             -- Check for working C compiler: /usr/bin/cc - broken\n-- Detecting C compiler ABI info - failed\n\
             -- Found Foo: FALSE\nchecking for zlib.h... no\n";
-        let short = reduce(&(good.clone() + &cmake.repeat(3) + &good)).text;
+        let short = reduce(&(good.clone() + &cmake.repeat(3) + &good));
         assert_eq!(short.matches("not found").count(), 3, "{short}");
         has(
             &short,
@@ -1016,7 +999,7 @@ mod tests {
                 "Found Foo: FALSE",
             ],
         );
-        let all = reduce(&good).text;
+        let all = reduce(&good);
         assert!(all.starts_with("[lines 1-12 left out"), "{all}");
     }
 
@@ -1027,8 +1010,7 @@ mod tests {
             let path = file.unwrap().path();
             if path.is_file() {
                 let text = std::fs::read_to_string(&path).unwrap();
-                let short = reduce(&text);
-                assert_eq!((short.dropped, short.text == text), (0, true), "{path:?}");
+                assert!(reduce(&text) == text, "{path:?}");
             }
         }
         let log = rows(60, " test a::b§ ... ok") + &rows(60, "   Compiling x§ v1");
@@ -1042,11 +1024,10 @@ mod tests {
             "\n".repeat(50),
             String::new(),
         ] {
-            let short = reduce(&text);
-            assert_eq!((short.dropped, &short.text), (0, &text));
+            assert_eq!(reduce(&text), text);
         }
         let few = "   Compiling a v1\n   Compiling b v1\nhello\n";
-        assert_eq!(reduce(few).text, few, "too little to be worth a marker");
+        assert_eq!(reduce(few), few, "too little to be worth a marker");
     }
 
     #[test]
@@ -1174,7 +1155,7 @@ mod tests {
         }
         let zero_steps = rows(80, "step § | loss 1.2 | errors=0 | failed=0 | warnings=0");
         let reduced = reduce(&zero_steps);
-        assert!(reduced.dropped > 70, "{}", reduced.text);
+        has(&reduced, &["[lines 2-78 left out: 77 "]);
 
         let log = rows(60, "startup: worker § ready")
             + "info: gradient checkpointing enabled\n"
@@ -1255,7 +1236,7 @@ mod tests {
 
         for told in ["upload failed 0.42s", "passed=0 failed=3"] {
             let steps = rows(20, &format!("step § | loss 1.2 | {told}"));
-            assert_eq!(reduce(&steps).text, steps, "no plain training steps");
+            assert_eq!(reduce(&steps), steps, "no plain training steps");
         }
     }
 }
