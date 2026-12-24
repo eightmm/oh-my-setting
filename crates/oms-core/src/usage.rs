@@ -1410,6 +1410,12 @@ mod tests {
             (pi.cached_tokens, pi.cache_read_input, pi.cache_write_tokens),
             (Some(0), 7, Some(5))
         );
+        // One that reported nothing is told apart from one that used nothing.
+        let mut silent = other.clone();
+        (silent.id, silent.usage) = ("r0".into(), None);
+        ran(&store, &silent, "pi");
+        let pi = &summary(&store, WEEK, By::Login).groups[1];
+        assert_eq!((pi.runs, pi.unmeasured, pi.input_tokens), (2, 1, 7));
         // Quota rows only on change.
         let mut q = crate::quota::Quota {
             windows: vec![crate::quota::Window {
