@@ -1335,6 +1335,7 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     // A check that needs an ignored folder is told that its copy lacks it, and how to see it.
     rig.put("repo/.git/info/exclude", "/env/\ndeps/\n");
     rig.put("repo/env/tool", "exit 0\n");
+    rig.put("repo/env/lib/tool", "exit 0\n");
     rig.put("repo/web/deps/tool", "exit 0\n");
     if boundary() {
         let env = rig.repo.join("env").display().to_string();
@@ -1355,7 +1356,10 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
             !passed && hint.contains(lacks) && hint.contains(&how),
             "{hint}"
         );
-        let (_, hint) = check(&mut c, "cd web && sh deps/tool");
+        let (_, hint) = check(
+            &mut c,
+            "true && true && true && cd web && sh deps/tool && ls env",
+        );
         assert!(hint.contains("lacks them: env, web/deps."), "{hint}");
         rig.config(&format!("sandbox_read = [{env:?}]\n"));
         let mut shown = rig.serve();

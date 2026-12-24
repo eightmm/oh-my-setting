@@ -167,6 +167,8 @@ pub struct Manager {
     writing: tokio::sync::Mutex<()>,
     /// Held while the work of a dead core is collected.
     recovering: Arc<tokio::sync::Mutex<()>>,
+    /// Read while patches are looked for in the files after a turn.
+    pub(crate) noting: Arc<tokio::sync::RwLock<()>>,
     /// Groups this core drives, each with what stops it.
     groups: Mutex<HashMap<String, watch::Sender<bool>>>,
 }
@@ -261,6 +263,7 @@ impl Manager {
             forgot: AtomicBool::new(false),
             writing: Default::default(),
             recovering: Default::default(),
+            noting: Default::default(),
             groups: Mutex::default(),
         }))
     }
@@ -748,6 +751,7 @@ impl Manager {
             for mut done in pending {
                 let _ = done.wait_for(|d| *d).await;
             }
+            let _ = self.noting.write().await;
             let _ = self.writing.lock().await;
             let _ = self.recovering.lock().await;
         };

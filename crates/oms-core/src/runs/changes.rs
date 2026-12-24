@@ -195,7 +195,8 @@ impl Manager {
         // `cd web && npm test` misses what is in `web`.
         let words = command.split(|c: char| c.is_whitespace() || "'\";&|()=".contains(c));
         let into = words.filter_map(|w| history::lexical(&start.join(w)));
-        let into = into.filter(|p| p.starts_with(repo) && p.is_dir()).take(8);
+        let into = into.filter(|p| *p != start && p.starts_with(repo) && p.is_dir());
+        let into = into.take(8);
         let places: std::collections::BTreeSet<_> = [repo.to_path_buf(), start.clone()]
             .into_iter()
             .chain(into)
@@ -230,7 +231,9 @@ impl Manager {
         let ignored = workspace::git_with(repo, &["check-ignore", "-z", "--stdin"], &[], asked);
         let ignored = tokio::time::timeout(PATIENCE, ignored).await.ok()?.ok()?;
         let mut names: Vec<_> = ignored.trim_end().split_terminator('\0').collect();
-        names.sort_unstable();
+        // Not what lies in another of them; as paths, so that it follows that one.
+        names.sort_unstable_by(|a, b| Path::new(a).cmp(Path::new(b)));
+        names.dedup_by(|b, a| Path::new(b).starts_with(a));
         let names = crate::patches::listed(&names, MOST);
         let mut hint = format!("Git ignores these folders, so its copy lacks them: {names}.");
         if placed {

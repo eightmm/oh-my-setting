@@ -1,7 +1,7 @@
 //! Patches of write runs: what the Hub shows of one, and which open changes
 //! touch the same files. Both are for a reader; nothing here blocks a run.
 use crate::{
-    history::{File, Request},
+    history::{Entry, Request},
     runs::Manager,
     types::{Action, Mode, Result, RunRecord},
     workspace::{self, Changed},
@@ -78,11 +78,13 @@ impl Manager {
         read(&self.store.patch(id)).await
     }
 
-    /// A main often puts a patch in, or takes it out, with Git itself. Once files `changed`,
-    /// notes of the undecided patches to them whether all of each is there now.
-    pub async fn note_moved(&self, cwd: &str, changed: &[File]) {
+    /// A main often puts a patch in, or takes it out, with Git itself. After a change
+    /// of files, notes of the undecided patches to them whether all of each is there now.
+    pub async fn note_moved(&self, cwd: &str, entry: &Entry) {
         const MOST: usize = 8;
-        let changed: BTreeSet<&str> = changed.iter().map(|f| f.path.as_str()).collect();
+        let changed: BTreeSet<&str> = entry.files.iter().map(|f| f.path.as_str()).collect();
+        // The entry of a large change names only some of its files.
+        let more = entry.total > entry.files.len();
         if changed.is_empty() {
             return;
         }
@@ -99,9 +101,10 @@ impl Manager {
                 && run
                     .finished_at
                     .is_some_and(|t| t > crate::now() - OPEN_SECS)
-                && paths(&run.changed_files)
-                    .iter()
-                    .any(|f| changed.contains(f.as_str()))
+                && (more
+                    || paths(&run.changed_files)
+                        .iter()
+                        .any(|f| changed.contains(f.as_str())))
         };
         let runs = self.list(None, 50).unwrap_or_default();
         for run in runs.iter().filter(|run| waits(run)).take(MOST) {
