@@ -1336,6 +1336,7 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     rig.put("repo/.git/info/exclude", "/env/\ndeps/\n");
     rig.put("repo/env/tool", "exit 0\n");
     rig.put("repo/env/lib/tool", "exit 0\n");
+    std::os::unix::fs::symlink("env", rig.repo.join("link")).unwrap();
     rig.put("repo/web/deps/tool", "exit 0\n");
     if boundary() {
         let env = rig.repo.join("env").display().to_string();
@@ -1358,7 +1359,7 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
         );
         let (_, hint) = check(
             &mut c,
-            "true && true && true && cd web && sh deps/tool && ls env",
+            "true && true && true && cd web && sh deps/tool && ls env link",
         );
         assert!(hint.contains("lacks them: env, web/deps."), "{hint}");
         rig.config(&format!("sandbox_read = [{env:?}]\n"));
@@ -2349,10 +2350,18 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     let some = c.call("history.undo", some).unwrap()["entry"]["id"].take();
     let part = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(part["applied_at"].is_null(), "{part}");
+    let adopted = |c: &mut Client| {
+        let reply = c.call("usage.summary", json!({"by": "provider"})).unwrap();
+        let groups = reply["summary"]["groups"].as_array().unwrap().clone();
+        let mine = groups.into_iter().find(|g| g["key"] == "claude").unwrap();
+        mine["adopted"].clone()
+    };
+    assert_eq!(adopted(&mut c), json!({"of": 0, "yes": 0}));
     put(&mut c, some.as_str().unwrap(), false);
     let entry = put(&mut c, quick_id, true);
     let applied = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(applied["applied_at"].is_i64() && applied["verdict"].is_null());
+    assert_eq!(adopted(&mut c), json!({"of": 1, "yes": 1}));
     let later = c.finish("after it FAKE=edit", write("claude"));
     assert_eq!(notes(&later), [""; 0]);
     c.call(
@@ -2363,6 +2372,8 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     let out = put(&mut c, &entry, false);
     let undone = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(undone["applied_at"].is_null(), "{undone}");
+    // Nothing of it counts any more; the rejected run made no patch.
+    assert_eq!(adopted(&mut c), json!({"of": 0, "yes": 0}));
     // Undone again it is in, and out once more.
     let marked = |c: &mut Client| {
         let run = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
@@ -2372,7 +2383,7 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     assert!(marked(&mut c));
     put(&mut c, &again, false);
     assert!(!marked(&mut c));
-    // Put in or taken out with Git itself, it is noted soon after the turn, once all of it moved.
+    // Put in with Git itself, it is noted soon after the turn, once all of it is there.
     let patch = undone["patch"].as_str().unwrap();
     let turn = |c: &mut Client, args: &[&str]| {
         let since = c
@@ -2391,8 +2402,10 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     stays(&mut c, false);
     let rest = turn(&mut c, &["apply", "--exclude=a.txt", patch]);
     eventually("the patch is noted", || marked(&mut c));
-    turn(&mut c, &["apply", "-R", "--include=a.txt", patch]);
+    // Files without it may only be those of another branch.
+    turn(&mut c, &["apply", "-R", patch]);
     stays(&mut c, true);
+    turn(&mut c, &["apply", "--exclude=a.txt", patch]);
     // An undone turn may have been the one that put it in.
     put(&mut c, &rest, false);
     eventually("the patch waits again", || !marked(&mut c));

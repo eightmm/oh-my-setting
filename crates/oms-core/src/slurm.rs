@@ -381,9 +381,8 @@ pub fn beyond(limits: &Submit, id: &str, jobs: &[&Job]) -> Option<String> {
 
 /// What the nodes of each partition have, for whoever chooses where to submit.
 /// Free is what is not given to a job; whether a job starts is up to Slurm.
-pub fn partitions(text: &str) -> Vec<String> {
-    gpus(text)
-        .into_iter()
+pub fn partitions(gpus: &[Gpus]) -> Vec<String> {
+    gpus.iter()
         .map(|g| {
             let kind = if g.kind.is_empty() {
                 String::new()
@@ -764,7 +763,7 @@ mod tests {
             [("a", 2, 1), ("b", 4, 4), ("", 2, 2)]
         );
         assert_eq!(
-            partitions(&mixed)[2],
+            partitions(&gpus(&mixed))[2],
             "other: 1 nodes, 2 of 2 GPUs not in use, limit UNLIMITED"
         );
         let seen: Vec<_> = all

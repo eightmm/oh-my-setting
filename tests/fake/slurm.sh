@@ -75,5 +75,7 @@ sacct)
 	;;
 scancel) [ "$1" != -M ] || shift 2; [ -e scancel.later ] || sed -i 1s/.*/CANCELLED/ "$1" ;;
 scontrol) sed -i 2s/.*/Priority/ "$2" ;;
-sinfo) printf 'gpu\037mixed\037gpu:a100:4\037gpu:a100:1(IDX:0)\0371-00:00:00\037\ngpu\037down*\037gpu:a100:4\037gpu:a100:0(IDX:N/A)\0371-00:00:00\037\n' ;;
+sinfo)
+	case " $* " in *" -o "*) printf 'partition\037gpu\037up\0371-00:00:00\0376/2/0/8\03764000\n'; exit ;; esac
+	printf 'gpu\037mixed\037gpu:a100:4\037gpu:a100:1(IDX:0)\0371-00:00:00\037\ngpu\037down*\037gpu:a100:4\037gpu:a100:0(IDX:N/A)\0371-00:00:00\037\n' ;;
 esac

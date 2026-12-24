@@ -295,6 +295,232 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
 }
 
 #[test]
+fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
+    let rig = rig();
+    let settings =
+        "[machines.lab]\nhost = \"lab.invalid\"\ntailscale = \"lab\"\n[machines.plain]\n";
+    rig.config(settings);
+    let look = || rig.json(&["machines", "--discover"]);
+    let said = || out(&rig.cli(&["machines", "--discover"]));
+    // Not there, as on a computer without it: everything else goes on.
+    let none = rig.cli(&["machines", "--discover"]);
+    assert!(none.status.success(), "{none:?}");
+    assert!(out(&none).contains("Tailscale does not answer"), "{none:?}");
+    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+
+    rig.program(
+        "bin/tailscale",
+        "echo >>$HOME/tailscale-calls; cat $HOME/net.json",
+    );
+    let net = |peers: Value| {
+        let me = json!({"ID": "nMe", "DNSName": "desk.t.example.", "OS": "linux", "Online": true, "UserID": 1});
+        let all = json!({"BackendState": "Running", "Self": me, "Peer": peers, "AuthURL": "https://secret.invalid"});
+        rig.put("net.json", &all.to_string());
+    };
+    let lab = |id: &str, name: &str| {
+        json!({"ID": id, "DNSName": format!("{name}.t.example."), "HostName": "ubuntu", "OS": "linux",
+               "Online": true, "UserID": 1, "TailscaleIPs": ["100.64.0.2"]})
+    };
+    let before = connections(&rig);
+    rig.put("far.config", "plain.t.example");
+    net(json!({
+        "a": lab("nLab", "lab"),
+        "b": {"ID": "nPhone", "DNSName": "phone.t.example.", "HostName": "ubuntu", "OS": "android",
+              "Online": false, "LastSeen": "2026-01-02T00:00:00Z", "UserID": 1},
+        "c": {"DNSName": "plain.t.example.", "NewField": {"x": [1]}, "UserID": 2},
+        "d": {"ID": "nOther", "ShareeNode": true, "UserID": 3}
+    }));
+    let all = look();
+    let device = |all: &Value, name: &str| -> Value {
+        let mut found = all["devices"].as_array().unwrap().iter();
+        found.find(|d| d["name"] == name).unwrap().clone()
+    };
+    assert_eq!(all["devices"].as_array().unwrap().len(), 4, "{all}");
+    assert_eq!((&all["others"], &all["error"]), (&json!(1), &Value::Null));
+    assert_eq!(device(&all, "desk")["local"], true);
+    assert_eq!(device(&all, "lab")["machine"], "lab");
+    assert_eq!(device(&all, "phone")["machine"], Value::Null);
+    let plain = device(&all, "plain");
+    assert_eq!(
+        (&plain["online"], &plain["os"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(
+        (&plain["foreign"], &plain["looks_like"]),
+        (&json!(true), &json!("plain"))
+    );
+    let text = said();
+    assert!(
+        text.contains("last seen 2026-01-02T00:00:00Z; android; not registered"),
+        "{text}"
+    );
+    assert!(!all.to_string().contains("secret.invalid"));
+
+    // Another name or address, the same device.
+    let state = |name: &str| -> Value {
+        let all = rig.json(&["machines"])["machines"].clone();
+        let mut found = all.as_array().unwrap().iter();
+        found.find(|m| m["name"] == name).unwrap()["network"].clone()
+    };
+    assert_eq!(state("lab"), json!({"state": "online"}));
+    assert_eq!(state("plain"), json!({"state": "not_configured"}));
+    net(json!({"a": lab("nLab", "lab-2")}));
+    assert_eq!(device(&look(), "lab-2")["machine"], "lab");
+    assert_eq!(state("lab"), json!({"state": "online"}));
+    let calls = || rig.read("tailscale-calls").lines().count();
+    let asked = calls();
+    state("lab");
+    assert_eq!((calls(), connections(&rig)), (asked, before));
+
+    // The old name on a new device: nothing goes there until the user says so.
+    net(json!({"a": lab("nLab", "lab-2"), "b": lab("nNew", "lab")}));
+    assert_eq!(device(&look(), "lab")["machine"], Value::Null);
+    assert_eq!(state("lab"), json!({"state": "replaced", "id": "nNew"}));
+    let no = rig.cli(&["on", "lab", "--", "true"]);
+    assert!(err(&no).contains("set tailscale = \"nNew\""), "{no:?}");
+    assert_eq!(connections(&rig), before);
+    rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nNew\""));
+    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    // One without `tailscale` never depends on it.
+    rig.program("bin/tailscale", "echo stopped >&2; exit 1");
+    assert!(rig.cli(&["on", "plain", "--", "true"]).status.success());
+    assert!(said().contains("what it said"), "{}", said());
+}
+
+#[test]
+fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
+    let rig = rig();
+    rig.config(
+        "[machines.lab]\ndata = \"~/data\"\nscratch = \"~/none\"\n\
+         [machines.login]\nrole = \"slurm-login\"\nscheduler = \"slurm\"",
+    );
+    fs::create_dir_all(rig.home.join("far-login")).unwrap();
+    rig.put("far/data/x", "1");
+    let smi = |place: &str, text: &str| {
+        rig.program(
+            &format!("{place}/bin/nvidia-smi"),
+            &format!("#!/bin/sh\n{text}"),
+        );
+    };
+    // It may be there and say on its output that it does not work.
+    smi("far", "echo 'cannot talk to the driver'; exit 9");
+    let bad = rig.json(&["machines", "lab"]);
+    let facts = &bad["facts"];
+    assert_eq!(
+        (&facts["gpu"], &facts["cards"]),
+        (&json!("fails"), &json!([])),
+        "{bad}"
+    );
+    assert_eq!(facts["gpu_detail"], "cannot talk to the driver");
+    assert!(facts["cores"].as_u64() > Some(0) && facts["memory_kb"].as_u64() > Some(0));
+    assert_eq!(facts["driver"], Value::Null);
+    let rooms = facts["rooms"].as_array().unwrap();
+    let rooms: Vec<_> = rooms
+        .iter()
+        .map(|r| (r["what"].as_str(), r["state"].as_str()))
+        .collect();
+    let want = [
+        ("root", "writable"),
+        ("data", "writable"),
+        ("scratch", "missing"),
+    ];
+    assert_eq!(rooms, want.map(|(a, b)| (Some(a), Some(b))));
+    // Kept: no other connection, also for the list and for whoever asks at once.
+    assert_eq!(connections(&rig), 1);
+    assert!(out(&rig.cli(&["machines"])).contains("a GPU that does not answer (now)"));
+    assert_eq!(
+        (rig.json(&["machines", "lab"]) == bad, connections(&rig)),
+        (true, 1)
+    );
+
+    smi(
+        "far",
+        "case $* in\n\
+         *query-gpu*) printf 'G1, NVIDIA A100, 40960, 9000, 50, 550.1\\nG2, RTX 6000, 49152, 0, 0, 550.1\\n' ;;\n\
+         *compute*) echo G1 ;;\n*) echo '| CUDA Version: 12.4 |' ;;\nesac",
+    );
+    rig.program(
+        "far/bin/nvcc",
+        "#!/bin/sh\necho 'Cuda compilation tools, release 12.1, V12.1.105'",
+    );
+    let both = rig.json(&["machines", "lab", "--refresh"]);
+    let facts = &both["facts"];
+    let free: Vec<_> = facts["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["free"].clone())
+        .collect();
+    assert_eq!(free, [json!(false), json!(true)], "{both}");
+    assert_eq!(
+        (&facts["driver_cuda"], &facts["tools"]["nvcc"]),
+        (&json!("12.4"), &json!("12.1"))
+    );
+    assert_eq!(connections(&rig), 2);
+    // No tool there says so as well: it is unknown or none, and never a number.
+    smi("far", "exit 127");
+    let none = rig.json(&["machines", "lab", "--refresh"]);
+    assert!(["none", "no_tool", "unknown"].contains(&none["facts"]["gpu"].as_str().unwrap()));
+
+    // Unreachable, it shows what it was, and what is over by now as that.
+    rig.put(
+        "far.fail",
+        "ssh: connect to host lab port 22: Connection timed out",
+    );
+    let old = rig.cli(&["machines", "lab", "--refresh"]);
+    let text = out(&old);
+    assert!(
+        !old.status.success() && text.contains("lab does not answer now"),
+        "{text}"
+    );
+    assert!(
+        text.contains("CPU ") && text.contains("Connection timed out"),
+        "{text}"
+    );
+    rig.put("far.fail", "");
+    smi("far-login", "exit 127");
+    for tool in ["sinfo", "squeue", "sacct", "sbatch"] {
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/slurm.sh");
+        let to = rig.home.join("far-login/bin").join(tool);
+        symlink(fs::canonicalize(fake).unwrap(), to).unwrap();
+    }
+    rig.put("far-login/slurm/account", "acct");
+    // Many at once share one connection, and one that is slow holds up no other.
+    rig.put("far-login.slow", "1");
+    let before = connections(&rig);
+    let ask = || {
+        let mut ask = rig.command();
+        ask.args(["--json", "machines", "login"])
+            .stdout(std::process::Stdio::piped());
+        ask.spawn().unwrap()
+    };
+    let asked: Vec<_> = (0..5).map(|_| ask()).collect();
+    for one in asked {
+        let one = one.wait_with_output().unwrap();
+        let login: Value = serde_json::from_slice(&one.stdout).unwrap();
+        let facts = &login["facts"];
+        assert_eq!(facts["partitions"][0]["cpus_idle"], 2, "{login}");
+        assert_eq!(
+            (&facts["nodes"][0]["total"], &facts["cards"]),
+            (&json!(8), &json!([]))
+        );
+        assert!(
+            login["description"][0]
+                .as_str()
+                .unwrap()
+                .contains("login node")
+        );
+    }
+    assert_eq!(connections(&rig), before + 1);
+    let all = rig.cli(&["machines", "--refresh"]);
+    assert!(
+        all.status.success() && out(&all).contains("cores"),
+        "{all:?}"
+    );
+    assert_eq!(connections(&rig), before + 3);
+}
+
+#[test]
 fn only_machines_that_may_be_used_are_reached() {
     let rig = rig();
     rig.config(
@@ -357,16 +583,16 @@ fn only_machines_that_may_be_used_are_reached() {
     assert_eq!(rig.json(&["machines"])["running"], serde_json::json!([]));
     rig.put("far.fail", "");
     let look = rig.cli(&["machines", "lab"]);
-    assert!(out(&look).contains("has git"), "{look:?}");
+    assert!(out(&look).contains(", git "), "{look:?}");
     let before = connections(&rig);
-    let probe = rig.json(&["machines", "lab"]);
+    let probe = rig.json(&["machines", "lab", "--refresh"]);
     assert_eq!(probe["name"], "lab");
     assert!(
         probe["description"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|line| { line.as_str().is_some_and(|s| s.contains("has git")) }),
+            .any(|line| { line.as_str().is_some_and(|s| s.contains(", git ")) }),
         "{probe}"
     );
     assert_eq!(connections(&rig), before + 1);

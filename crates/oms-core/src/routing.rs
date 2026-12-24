@@ -152,9 +152,13 @@ impl Choice {
             let status = statuses.iter().find(|s| s.id == self.provider)?;
             self.local_config(status.version.as_deref())
         });
+        // The ledger names the release that served; an alias says it in its label.
+        let id = &self.model.id;
+        let release = self.model.alias_version.as_ref();
+        let release = release.map(|v| format!("claude-{id}-{v}"));
         (
             self.provider.clone(),
-            crate::served::outcome_key(&self.model.id),
+            crate::served::outcome_key(release.as_deref().unwrap_or(id)),
             local,
         )
     }
@@ -2598,6 +2602,19 @@ mod tests {
             assert_eq!((evidence[&key].runs, evidence[&key].adopted.yes), (8, yes));
         }
         assert_eq!(ids(&over(&w, &fresh())), ["codex", "claude"]);
+
+        // A floating alias meets the runs of the release its label names.
+        let mut choice = first.choices[1].clone();
+        choice.model.id = "opus".into();
+        choice.model.alias_version = Some("9.2".into());
+        let mut run = RunRecord::new("a".into(), w.action, w.mode, "task".into(), "/tmp".into());
+        run.provider = Some(choice.provider.clone());
+        run.model = Some("opus".into());
+        run.served_model = Some("claude-opus-9-2".into());
+        run.status = RunStatus::Succeeded;
+        run.finished_at = Some(run.created_at);
+        usage::ran(&store, &run, "claude");
+        assert!(usage::costs(&fresh()).contains_key(&choice.route_key(&s)));
         let _ = std::fs::remove_dir_all(top);
     }
 

@@ -38,6 +38,11 @@ enum Row {
         id: String,
         at: i64,
     },
+    /// It was taken out again.
+    Undone {
+        id: String,
+        at: i64,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -281,6 +286,14 @@ pub fn applied(store: &Store, id: &str) {
     record(store, &row);
 }
 
+pub fn undone(store: &Store, id: &str) {
+    let row = Row::Undone {
+        id: id.into(),
+        at: crate::now(),
+    };
+    record(store, &row);
+}
+
 /// A plan reading, as a row per window, when any window differs from the last row of
 /// this login. The time of a reading that changed nothing is not kept.
 pub fn read(store: &Store, login: &str, quota: &Quota) {
@@ -411,6 +424,9 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdi
         }
         Some(Row::Applied { id, .. }) => {
             applied.insert(id);
+        }
+        Some(Row::Undone { id, .. }) => {
+            applied.remove(&id);
         }
     });
     runs.into_iter().map(move |(id, mut r)| {
@@ -754,7 +770,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
     let since = now - since_secs.clamp(60, LONGEST);
     let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
     for (r, verdict, applied) in history(store, since) {
-        if r.finished > now || r.status.is_live() {
+        if r.finished > now || r.status.is_live() || r.task_kind.as_deref() == Some(TRIAL) {
             continue;
         }
         let key = match by {
@@ -1348,6 +1364,11 @@ mod tests {
         live.status = RunStatus::Running;
         live.id = "r2".into();
         ran(&store, &live, "codex");
+        // Practice is not work.
+        let mut trial = run.clone();
+        trial.id = "t1".into();
+        trial.task_kind = Some(TRIAL.into());
+        ran(&store, &trial, "codex");
         assert_eq!(summary(&store, WEEK, By::Login).groups[0].runs, 1);
         let mut other = run.clone();
         other.id = "r2".into();

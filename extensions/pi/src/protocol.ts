@@ -550,6 +550,9 @@ export interface Machine {
 	notes: string | null;
 	/** What this project does there. */
 	uses: string[];
+	/** Its processors, memory and GPUs when it was last looked at. */
+	hardware?: string | null;
+	looked_at?: number | null;
 }
 
 /** A command or Slurm job of this project on another computer. */

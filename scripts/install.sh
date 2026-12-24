@@ -63,6 +63,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ "$uninstall" = 0 ] || [ ${#ops[@]} = 0 ] || { usage >&2; exit 2; }
+[ "$register$uninstall" != 10 ] || command -v pi >/dev/null || { echo "--pi needs pi on PATH; omit --pi for CLI-only use" >&2; exit 1; }
 
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
 conflict() { echo "not replacing $1; resolve the conflict before installing OMS" >&2; exit 1; }
@@ -241,9 +242,20 @@ if [ "$uninstall" = 1 ]; then
     if [ -d "$pi_dir" ] && command -v pi >/dev/null; then
         pi remove "$pi_dir" >/dev/null 2>&1 || true
     fi
+    oms_bin=$bin
+    [ -x "$oms_bin" ] || oms_bin=$alias_bin
+    if [ -x "$oms_bin" ] && command -v systemctl >/dev/null; then
+        unit=$("$oms_bin" schedule 2>/dev/null | sed -n 's/^[[:space:]]*"unit":[[:space:]]*"\(oms-v2-schedule-[0-9a-f]\{8\}\)".*/\1/p' | tail -n 1 || true)
+        [ -z "$unit" ] || systemctl --user stop "$unit.timer" >/dev/null 2>&1 || true
+    fi
     rm -f "$bin" "$alias_bin"
     if [ "$(readlink "$share/pi" || :)" = "$share-v2/pi" ]; then rm "$share/pi"; fi
-    rm -rf "$pi_dir"
+    if [ -d "$pi_dir" ]; then
+        old=$(mktemp -d "$pi_dir.XXXXXXXX")
+        trap 'rm -rf "$old"' EXIT
+        mv -T "$pi_dir" "$old/pi"
+        rm -rf "$old"
+    fi
     rmdir "$share" "$share-v2" 2>/dev/null || true
     echo "Removed OMS. Kept, if present:"
     echo "  $config"
@@ -272,7 +284,7 @@ if [ "$pi_dir" != "$share/pi" ] && ! exists "$share/pi"; then ln -sT "$pi_dir" "
 stage=$(mktemp -d "$bin.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 bundle=$(mktemp -d "$pi_dir.XXXXXXXX")
-trap 'rm -rf "$stage" "$bundle"' EXIT
+trap 'rm -rf "$stage" "$bundle" "$bundle.old"' EXIT
 install -m 755 "$built" "$stage/oms"
 ln -s oms "$stage/oms-v2"
 cp -R "$root/extensions/pi/package.json" "$root/extensions/pi/src" "$bundle/"
@@ -286,8 +298,9 @@ fi
 echo "$revision" >"$bundle/revision"
 mv -fT "$stage/oms" "$bin"
 mv -fT "$stage/oms-v2" "$alias_bin"
-rm -rf "$pi_dir"
+if exists "$pi_dir"; then mv -T "$pi_dir" "$bundle.old"; fi
 mv -T "$bundle" "$pi_dir"
+rm -rf "$bundle.old"
 echo "Installed $("$bin" --version) to $bin"
 if [ "$register" = 1 ]; then
     pi install "$pi_dir"

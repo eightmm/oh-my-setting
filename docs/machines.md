@@ -17,7 +17,7 @@ root = "~"                        # OMS keeps its copies in ROOT/.oms-v2
 data = "~/data"                   # becomes $OMS_DATA of every command
 scratch = "/scratch/me"           # becomes $OMS_SCRATCH
 setup = "module load cuda"        # runs before every command, also Slurm's
-tailscale = "lab"                 # its name there, to show whether it is online
+tailscale = "nXyZ1CNTRL"          # its id there (or name, address), to show whether it is online
 notes = "A100s; long queue on weekdays"
 until = "2027-03-31"              # nothing new is started after this day
 enabled = true
@@ -36,11 +36,31 @@ benchmark = "local"
 
 Logins are `ssh`'s business: host, user, key and jump host belong in `~/.ssh/config`. OMS asks for
 no password, stores none, and cannot use a machine that wants a one-time code each time. Only
-machines listed here are ever contacted; OMS looks at no other device of your Tailscale network.
+machines listed here are ever contacted.
 
-`oms --json machines` lists registrations and running jobs. Adding a name,
-for example `oms --json machines lab`, probes that machine and returns `name`
-and `description` (the same lines as the text display, as an array of strings).
+**Finding them.** `oms machines --discover` lists the devices of your Tailscale network as
+`tailscale status --json` on this computer names them: system, online or not, its id and which
+registered machine it is. It connects to none of them, registers nothing and does not change the
+configuration. Devices of people you share something with are only counted. The id stays the same when a
+device gets another name or address. Where `tailscale` holds a name or an address, OMS remembers the id
+that it first belonged to: a renamed device stays that machine, and one that takes over the
+name does not become it. Commands to that machine are then refused until you write
+the new id. Without Tailscale, or while it does not answer, all else works as before, and `ssh`
+and its host keys alone decide.
+
+**What a machine has.** `oms machines lab` connects and shows system, processors, memory, GPUs, the
+driver and the newest CUDA it runs, the CUDA toolkit (`nvcc`), programs, the room in `root`, `data` and
+`scratch` and, with Slurm, the partitions, their free processors and GPUs and your accounts. Behind a login node
+its own hardware is named as that and not as the cluster's. What could not be read is
+`unknown`, never 0; a GPU counts as free when no program computes on it. The answer is kept: for a
+minute another call does not connect again, `--refresh` does, and `oms machines
+--refresh` asks every machine that may be used. When a machine does not answer, its last answer is shown with its
+age, and load, free memory and free GPUs as they were `then`; the command then ends with
+exit code 1. `fresh` in the JSON says which part still counts: hardware for a day, programs
+for 6 hours, room for 5 minutes, the rest for a minute. `oms machines` alone never connects.
+
+`oms --json machines` lists registrations and running jobs, `oms --json machines lab`
+returns `facts` with one field for each thing above, and `description` with the lines of the text.
 
 A project keeps its code off some or all of them in `.oms.toml`. Denials in
 `.oms-v2.toml` also count:
@@ -50,7 +70,8 @@ A project keeps its code off some or all of them in `.oms.toml`. Denials in
 
 ```bash
 oms machines                        # what is registered, its state, what runs there
-oms machines lab                    # connects: room, tools, free GPUs by partition
+oms machines lab                    # connects: hardware, programs, room, free GPUs by partition
+oms machines --discover             # the devices of your Tailscale network, none of them contacted
 oms on lab -- make test             # runs there, output and exit code come back
 oms on lab --in ~/work/x -- ls      # in a directory that is there already, sends no code
 oms on lab --submit -- --gpus=2 --time=4:00:00 train.sh     # what follows goes to sbatch
@@ -359,7 +380,7 @@ other untracked file in the repository is part of the code's identity.
 |---|---|
 | `registered` | nobody has connected yet |
 | `available` | the last connection worked |
-| `offline` | Tailscale does not see it |
+| `offline` | Tailscale has not seen it since, and nothing connected after that |
 | `unreachable`, `login_required` | what `ssh` said last |
 | `expired`, `disabled` | `until` is over, `enabled = false`: nothing new starts, what runs can still be followed |
 | `archived` | no longer in the configuration; the records of what ran there stay |

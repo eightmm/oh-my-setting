@@ -4,6 +4,7 @@ use crate::{
     process,
     types::{
         Action, Failure, FailureKind, Happened, ProcessId, Result, RunRecord, RunStatus, TaskEvent,
+        Verdict,
     },
 };
 use std::{
@@ -718,10 +719,35 @@ impl Store {
             .filter(|r| r.status.is_live())
             .filter_map(|r| r.of.clone())
             .collect();
+        // A local model is picked by what it has done: the newest success of each of
+        // its configurations and actions stays while it is evidence.
+        let since = crate::now() - 4 * crate::usage::WEEK;
+        let mut proofs = std::collections::HashMap::new();
+        for r in &runs {
+            if let (Some(config), Some(end)) = (&r.local_config, r.finished_at)
+                && r.status == RunStatus::Succeeded
+                && r.verdict != Some(Verdict::Rejected)
+                && !r.served_mismatch
+                && end > since
+            {
+                // A write run is its own proof, beside a read-only one of the action.
+                let kind = (
+                    std::mem::discriminant(&r.action),
+                    std::mem::discriminant(&r.mode),
+                );
+                let best = proofs.entry((config, kind)).or_insert((end, &r.id));
+                *best = (*best).max((end, &r.id));
+            }
+        }
+        let proofs: std::collections::HashSet<String> =
+            proofs.into_values().map(|(_, id)| id.clone()).collect();
         // Remote jobs keep to a count of their own, and so do shell commands below: many
         // short ones must not push out what the agents reported.
         runs.retain(|r| {
-            !r.status.is_live() && r.action != Action::Remote && !checked.contains(&r.id)
+            !r.status.is_live()
+                && r.action != Action::Remote
+                && !checked.contains(&r.id)
+                && !proofs.contains(&r.id)
         });
         if runs.len() <= keep {
             return;
@@ -1510,6 +1536,34 @@ mod tests {
         store.save(&rv).unwrap();
         store.prune(0);
         assert!(store.load("ra").is_err());
+
+        // What a local model earned outlasts the count: per configuration and
+        // action the newest success that was not rejected, for four weeks.
+        let now = crate::now();
+        for (id, config, end, verdict) in [
+            ("la", Some("one"), now - 3, None),
+            ("lb", Some("one"), now - 2, None),
+            (
+                "lc",
+                Some("one"),
+                now - 1,
+                Some(crate::types::Verdict::Rejected),
+            ),
+            ("ld", Some("two"), now - 5 * crate::usage::WEEK, None),
+            ("le", None, now, None),
+        ] {
+            let mut run = rb.clone();
+            run.id = id.into();
+            run.local_config = config.map(Into::into);
+            run.finished_at = Some(end);
+            run.verdict = verdict;
+            store.make_dir(id).unwrap();
+            store.save(&run).unwrap();
+        }
+        store.prune(1);
+        for (id, kept) in [("lb", true), ("la", false), ("ld", false), ("le", true)] {
+            assert_eq!(store.load(id).is_ok(), kept, "{id}");
+        }
         fs::remove_dir_all(root).unwrap();
     }
 }

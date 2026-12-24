@@ -151,6 +151,8 @@ test("a plan shows what is left, rounded down and never made up", () => {
 	] as [number, RegExp][]) assert.match(one(used), said, `used ${used}`);
 	for (const used of [0, 99.5, 100]) assert.doesNotMatch(one(used), /[█░]/);
 	assert.match(one(100), /0% used up/);
+	// The core calls a plan used up a little before 100% where going on may bill credits.
+	assert.equal(text(provider("codex", [["weekly", null, 98.5, now + 3 * 86400]], { state: "exhausted" })), "codex used up · week · 3d");
 	assert.match(quota(provider("codex", [["weekly", null, 8, null]]), { ...theme, bold: (s) => `[${s}]` }, now), /\[92%\] left/);
 	// Colour for state only: green, yellow from a quarter left, red from a tenth.
 	const marked: Paint = { fg: (c, t) => `<${c}>${t}`, bold: (t) => t };

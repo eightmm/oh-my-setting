@@ -610,7 +610,8 @@ so a report covers only the rows still available. `oms status --usage` reads tho
 files without starting a provider. Use `--by route --days 28` to separate
 logins offering the same model. Each key is `login/full-model-id`, ending in
 `/` if the model was not recorded. Unlike a routing preview, this groups all
-worker actions and measures execution time from start, excluding queue time.
+worker actions except `--try` practice runs, and measures execution time from
+start, excluding queue time.
 A successful exit is not a review verdict or an adopted patch.
 
 `usage.summary` reports cache reads (`cached_tokens`) and writes
@@ -643,8 +644,8 @@ progress, open criteria and up to three checked criteria with run IDs, workspace
 and up to ten live runs of this branch (including Slurm IDs where known). It
 also names up to five pending patches. Only results on this branch nominate
 patches; the core must still list each in this session, neither judged nor applied
-(`applied_at`; undoing the patch clears it). A patch put in or taken out with
-Git itself is noted soon after the turn, once all of it is in the files or gone from them.
+(`applied_at`; undoing the patch clears it). A patch put in with
+Git itself is noted soon after the turn, once all of it is in the files; undoing that turn clears it.
 When descriptions would fill the checkpoint, OMS shortens progress, the last
 check and criterion labels before clipping the end. Pending decisions and live
 run IDs come before the workspace description. Use the full recap for omissions.
@@ -1237,7 +1238,9 @@ look per machine (`cache.rs`).
 
 `~/.local/state/oms/runs/<id>/` holds `run.json` (atomic), `events.jsonl`
 (appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay, and
-apart from them the last 200 commands started elsewhere (none that still runs is dropped). `cache/` holds
+apart from them the last 200 commands started elsewhere (none that still runs is dropped). For four
+weeks the newest successful run of each local model configuration, action and mode also stays, unless
+rejected. `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` what a start or fetch
 there keeps meanwhile, `machines/` how the last
 connection to each went, `bench/` one file per project with the last 1000 measured numbers
@@ -1593,7 +1596,7 @@ type `/reload` once they have finished.
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `github.status` | `cwd`, `refresh` | the `reading` for the commit here, in how many seconds it is worth asking again |
-| `machines.status` | `cwd`, `refresh` | `machines`, the `work` of this project there, `again_secs` |
+| `machines.status` | `cwd`, `refresh` | `machines` (no connection; `hardware` as last read), the `work` of this project there, `again_secs` |
 | `machines.jobs` | `machine`, `failed`, `since_secs`, `refresh` | the user's own Slurm jobs on every cluster: `clusters` with how each answered, `jobs`, short `text`; only reads |
 | `machines.fit` | `gpus`, `gpu_type`, `hours`, `refresh` | for each Slurm machine, whether OMS may send such a job there and why not, GPUs seen free, unknowns; `text` |
 | `history.list` | `cwd` | `root`, `entries`, newest first |

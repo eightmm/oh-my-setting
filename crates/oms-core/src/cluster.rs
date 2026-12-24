@@ -15,7 +15,6 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Mutex,
     time::Duration,
 };
 use tokio::time::Instant;
@@ -26,7 +25,6 @@ pub const DAY: i64 = 86_400;
 /// How old a reading may be for anybody; for a question of the user, `SOON`.
 const PACE: i64 = 60;
 const SOON: i64 = 15;
-const MOST_TEXT: usize = 4 << 20;
 
 /// What one look at a cluster found, kept for every session.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -158,27 +156,21 @@ async fn read(
         ("SINCE", &*since),
         ("NODES", if nodes { "1" } else { "" }),
     ];
-    let texts = Mutex::new(vec![(String::new(), Vec::new())]);
     let (mut seen, mut end) = (Seen::default(), None);
     let mut said = |line: &str| {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         match word {
-            "queue" | "history" | "nodes" => texts.lock().unwrap().push((word.into(), Vec::new())),
             "unaccounted" => seen.accounting = Accounting::Off,
             "blind" => seen.accounting = Accounting::NoAnswer,
             "end" => end = rest.trim().parse::<i32>().ok(),
             _ => {}
         }
     };
-    let mut bytes = |more: &[u8]| {
-        let mut texts = texts.lock().unwrap();
-        let text = &mut texts.last_mut().expect("one is there from the start").1;
-        text.extend(more);
-        text.len() < MOST_TEXT
-    };
     let link = Link::new(store, name, machine);
     let trouble = |kind, why: String| Err(Failure::new(kind, why));
-    match link.contact(&vars, &[], &mut said, &mut bytes).await? {
+    let names = ["queue", "history", "nodes"];
+    let (contact, mut texts) = link.parts(&vars, &names, Duration::MAX, &mut said).await?;
+    match contact {
         Contact::Said => {}
         Contact::Refused(State::LoginRequired, why) => {
             return trouble(FailureKind::AuthRequired, why);
@@ -187,12 +179,7 @@ async fn read(
             return trouble(FailureKind::TransportError, why);
         }
     }
-    let texts = texts.into_inner().unwrap();
-    let text = |name: &str| {
-        let found = texts.iter().find(|(n, _)| n == name);
-        found.map(|(_, t)| String::from_utf8_lossy(t).into_owned())
-    };
-    let queue = text("queue").unwrap_or_default();
+    let queue = texts.remove("queue").unwrap_or_default();
     match end {
         Some(0) => {}
         // `exec` found no `squeue`.
@@ -210,8 +197,8 @@ async fn read(
         slurm::listed(&queue).map_err(|e| Failure::new(FailureKind::CommandFailed, e))?;
     seen.queue = rows;
     seen.odd = odd;
-    seen.history = slurm::accounted(&text("history").unwrap_or_default());
-    seen.nodes = text("nodes").map(|t| slurm::gpus(&t));
+    seen.history = slurm::accounted(&texts.remove("history").unwrap_or_default());
+    seen.nodes = texts.remove("nodes").map(|t| slurm::gpus(&t));
     Ok(seen)
 }
 

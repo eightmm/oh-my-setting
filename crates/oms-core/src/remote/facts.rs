@@ -1,0 +1,526 @@
+//! What a machine has, read over one connection and kept. Hardware seldom changes and
+//! load always does, so each part has its own time after which it is only history.
+
+use super::{Link, settled, word};
+use crate::{
+    cache::{self, Reading},
+    config::Machine,
+    scrub,
+    slurm::{self, Gpus},
+    store::Store,
+    types::Result,
+};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, time::Duration};
+
+/// Seconds that each part counts as what is there now.
+const HARDWARE: i64 = 86_400;
+const SOFTWARE: i64 = 6 * 3600;
+const STORAGE: i64 = 300;
+const LOAD: i64 = 60;
+/// For the whole look, less than another session waits for it.
+const PATIENCE: Duration = Duration::from_secs(45);
+/// Of a kept reading: another shape has another name.
+const SCHEMA: &str = "probe1";
+const SEPARATOR: char = '\u{1f}';
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GpuState {
+    /// `nvidia-smi` answers.
+    Works,
+    /// There is no NVIDIA card.
+    None,
+    /// There is a card, and no `nvidia-smi`.
+    NoTool,
+    /// `nvidia-smi` is there and fails.
+    Fails,
+    #[default]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    pub name: String,
+    /// No program computes on it.
+    pub free: Option<bool>,
+    pub memory_mb: Option<u64>,
+    pub used_mb: Option<u64>,
+    pub busy_percent: Option<u64>,
+}
+
+/// A directory of the configuration there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Room {
+    /// `root`, `data` or `scratch`.
+    pub what: String,
+    /// `writable`, `read_only`, `missing` or `no_answer`.
+    pub state: String,
+    pub free_kb: Option<u64>,
+    pub total_kb: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Partition {
+    pub name: String,
+    pub up: bool,
+    pub limit: String,
+    /// CPUs that no job has on nodes that take jobs, and all of them.
+    pub cpus_idle: Option<u64>,
+    pub cpus: Option<u64>,
+    /// The least of a node.
+    pub memory_mb: Option<u64>,
+}
+
+/// An account that may be charged, with what Slurm lets it use.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Account {
+    pub name: String,
+    pub partition: Option<String>,
+    pub qos: Vec<String>,
+}
+
+/// What a machine said of itself. `None` is what it did not say.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Facts {
+    pub computer: String,
+    pub system: Option<String>,
+    pub arch: Option<String>,
+    pub cpu: Option<String>,
+    pub cores: Option<u64>,
+    pub threads: Option<u64>,
+    /// Threads that a command of this user may use.
+    pub usable: Option<u64>,
+    pub memory_kb: Option<u64>,
+    pub gpu: GpuState,
+    /// Why `nvidia-smi` fails.
+    pub gpu_detail: Option<String>,
+    pub cards: Vec<Card>,
+    pub driver: Option<String>,
+    /// The newest CUDA that the driver runs, which says nothing about a toolkit.
+    pub driver_cuda: Option<String>,
+    /// Programs a command there finds, `nvcc` for the CUDA toolkit, with their versions.
+    pub tools: Option<BTreeMap<String, Option<String>>>,
+    pub load: Option<f64>,
+    pub memory_free_kb: Option<u64>,
+    pub rooms: Vec<Room>,
+    /// Of the cluster behind it; the fields above are those of the login node.
+    pub partitions: Vec<Partition>,
+    pub nodes: Vec<Gpus>,
+    pub accounts: Vec<Account>,
+    /// The connection ended before all was said.
+    pub incomplete: Option<String>,
+}
+
+fn whole(text: &str) -> Option<u64> {
+    text.trim().parse().ok()
+}
+
+fn some(text: &str) -> Option<String> {
+    let text = scrub::visible(&scrub::redact(text.trim()), false);
+    (!text.is_empty()).then(|| scrub::head(&text, 200).to_string())
+}
+
+impl Facts {
+    fn read(text: &str) -> Self {
+        let mut f = Self::default();
+        let mut ids = Vec::new();
+        // Of cards with a program on them, once that was asked for with success.
+        let mut busy: Option<Vec<&str>> = None;
+        for line in text.lines() {
+            let parts: Vec<_> = line.split(SEPARATOR).collect();
+            match parts[..] {
+                ["system", v] => f.system = some(v),
+                ["arch", v] => f.arch = some(v),
+                ["cpu", v] => f.cpu = some(v),
+                ["cores", v] => f.cores = whole(v).filter(|n| *n > 0),
+                ["threads", v] => f.threads = whole(v),
+                ["usable", v] => f.usable = whole(v),
+                ["memory", v] => f.memory_kb = whole(v),
+                ["available", v] => f.memory_free_kb = whole(v),
+                ["load", v] => f.load = v.trim().parse().ok(),
+                ["gpus", state, detail] => {
+                    f.gpu = match state {
+                        "works" => GpuState::Works,
+                        "none" => GpuState::None,
+                        "no_tool" => GpuState::NoTool,
+                        "fails" => GpuState::Fails,
+                        _ => GpuState::Unknown,
+                    };
+                    f.gpu_detail = some(detail);
+                }
+                ["gpu", row] => {
+                    let parts: Vec<_> = row.split(',').map(str::trim).collect();
+                    if let [id, name, total, used, load, driver] = parts[..] {
+                        f.driver = some(driver);
+                        ids.push(id.to_string());
+                        f.cards.push(Card {
+                            name: some(name).unwrap_or_else(|| "unknown".into()),
+                            free: None,
+                            memory_mb: whole(total),
+                            used_mb: whole(used),
+                            busy_percent: whole(load),
+                        });
+                    }
+                }
+                ["programs", "read"] => busy = Some(Vec::new()),
+                ["program", id] => busy.get_or_insert_default().push(id.trim()),
+                ["cuda", v] => f.driver_cuda = some(v),
+                ["tools", "read"] => f.tools = Some(BTreeMap::new()),
+                ["tool", name, version] => {
+                    let tools = f.tools.get_or_insert_default();
+                    tools.extend(some(name).map(|n| (n, some(version))));
+                }
+                ["room", what, state, free, total] => f.rooms.push(Room {
+                    what: what.into(),
+                    state: state.into(),
+                    free_kb: whole(free),
+                    total_kb: whole(total),
+                }),
+                ["partition", name, up, limit, cpus, memory] => {
+                    // Allocated, idle, other and total.
+                    let cpus: Vec<_> = cpus.split('/').map(whole).collect();
+                    let count = |at: usize| cpus.get(at).copied().flatten();
+                    f.partitions.extend(some(name).map(|name| Partition {
+                        name,
+                        up: up == "up",
+                        limit: some(limit).unwrap_or_else(|| "unknown".into()),
+                        cpus_idle: count(1),
+                        cpus: count(3),
+                        memory_mb: whole(memory.trim_end_matches('+')),
+                    }));
+                }
+                ["account", name, partition, qos] => {
+                    f.accounts.extend(some(name).map(|name| Account {
+                        name,
+                        partition: some(partition),
+                        qos: qos.split(',').filter_map(some).collect(),
+                    }));
+                }
+                _ => {}
+            }
+        }
+        for (card, id) in f.cards.iter_mut().zip(&ids) {
+            card.free = busy.as_ref().map(|b| !b.contains(&id.as_str()));
+        }
+        f
+    }
+
+    /// `2 x NVIDIA A100 40 GB`, one entry a kind.
+    fn kinds(&self) -> Vec<String> {
+        let mut all: BTreeMap<(&str, Option<u64>), usize> = BTreeMap::new();
+        for card in &self.cards {
+            *all.entry((&card.name, card.memory_mb)).or_default() += 1;
+        }
+        let line = |((name, memory), n): ((&str, Option<u64>), usize)| {
+            let memory = memory.map_or("memory unknown".into(), |mb| gb(mb << 10));
+            format!("{n} x {name} ({memory})")
+        };
+        all.into_iter().map(line).collect()
+    }
+
+    /// The machine in a few words, of what seldom changes.
+    pub fn brief(&self) -> String {
+        let mut out = Vec::new();
+        out.extend(self.cores.map(|n| format!("{n} cores")));
+        out.extend(self.memory_kb.map(|kb| format!("{} memory", gb(kb))));
+        out.extend(self.kinds());
+        match self.gpu {
+            GpuState::NoTool | GpuState::Fails => out.push("a GPU that does not answer".into()),
+            GpuState::None => out.push("no GPU".into()),
+            GpuState::Works | GpuState::Unknown => {}
+        }
+        out.join(", ")
+    }
+
+    /// For a person or a model. `age` is how many seconds ago it was read.
+    pub fn lines(&self, age: i64, cluster: bool) -> Vec<String> {
+        let unknown = || "unknown".to_string();
+        let number = |n: Option<u64>| n.map_or_else(unknown, |n| n.to_string());
+        let old = |most: i64| if age > most { " then" } else { "" };
+        let mut out = vec![format!(
+            "{}{}, {} {}",
+            self.computer,
+            if cluster {
+                " (login node; its hardware is not the cluster's)"
+            } else {
+                ""
+            },
+            self.system.clone().unwrap_or_else(unknown),
+            self.arch.clone().unwrap_or_else(unknown),
+        )];
+        let limited = self.usable.filter(|n| Some(*n) != self.threads);
+        out.push(format!(
+            "CPU {}: {} cores, {} threads{}, load {}{}",
+            self.cpu.clone().unwrap_or_else(unknown),
+            number(self.cores),
+            number(self.threads),
+            limited.map_or(String::new(), |n| format!(", {n} of them yours")),
+            self.load.map_or_else(unknown, |l| l.to_string()),
+            old(LOAD),
+        ));
+        out.push(format!(
+            "memory {}, available {}{}",
+            self.memory_kb.map_or_else(unknown, gb),
+            self.memory_free_kb.map_or_else(unknown, gb),
+            old(LOAD),
+        ));
+        let detail = self.gpu_detail.as_deref().unwrap_or("no reason given");
+        out.push(match self.gpu {
+            GpuState::Works => {
+                let used = self.cards.iter().map(|c| {
+                    let state = match c.free {
+                        Some(true) => "free",
+                        Some(false) => "in use",
+                        None => "use unknown",
+                    };
+                    let memory = c.used_mb.map(|mb| format!(", {} used", gb(mb << 10)));
+                    let busy = c.busy_percent.map(|p| format!(", {p}% busy"));
+                    format!(
+                        "{state}{}{}",
+                        memory.unwrap_or_default(),
+                        busy.unwrap_or_default()
+                    )
+                });
+                format!(
+                    "GPU {}, driver {} (runs CUDA up to {}); {}{}",
+                    self.kinds().join(", "),
+                    self.driver.clone().unwrap_or_else(unknown),
+                    self.driver_cuda.clone().unwrap_or_else(unknown),
+                    used.collect::<Vec<_>>().join(" | "),
+                    old(LOAD),
+                )
+            }
+            GpuState::None => "no NVIDIA GPU".into(),
+            GpuState::NoTool => "an NVIDIA GPU, but no nvidia-smi there".into(),
+            GpuState::Fails => format!("GPU unknown, nvidia-smi fails: {detail}"),
+            GpuState::Unknown => "GPU unknown".into(),
+        });
+        match &self.tools {
+            None => out.push("its programs are unknown".into()),
+            Some(tools) => {
+                out.push(match tools.get("nvcc") {
+                    Some(v) => format!("CUDA toolkit {}", v.clone().unwrap_or_else(unknown)),
+                    None => "no CUDA toolkit found".into(),
+                });
+                let tools = tools.iter().filter(|(name, _)| *name != "nvcc");
+                let tools = tools.map(|(name, v)| match v {
+                    Some(v) => format!("{name} {v}"),
+                    None => name.clone(),
+                });
+                out.push(format!("has {}", tools.collect::<Vec<_>>().join(", ")));
+            }
+        }
+        for room in &self.rooms {
+            out.push(match room.state.as_str() {
+                "missing" => format!("{} is not there", room.what),
+                "no_answer" => format!("{} does not answer", room.what),
+                state => format!(
+                    "{}: {} of {} free{}{}",
+                    room.what,
+                    room.free_kb.map_or_else(unknown, gb),
+                    room.total_kb.map_or_else(unknown, gb),
+                    if state == "read_only" {
+                        ", not writable"
+                    } else {
+                        ""
+                    },
+                    old(STORAGE),
+                ),
+            });
+        }
+        for p in &self.partitions {
+            out.push(format!(
+                "partition {}{}: {} of {} CPUs idle{}, {} a node, limit {}",
+                p.name,
+                if p.up { "" } else { " (down)" },
+                number(p.cpus_idle),
+                number(p.cpus),
+                old(LOAD),
+                p.memory_mb.map_or_else(unknown, |mb| gb(mb << 10)),
+                p.limit,
+            ));
+        }
+        out.extend(slurm::partitions(&self.nodes));
+        let accounts = self.accounts.iter().take(10).map(|a| {
+            let only = a.partition.as_ref().map(|p| format!(" on {p}"));
+            let qos = (!a.qos.is_empty()).then(|| format!(" (QoS {})", a.qos.join(", ")));
+            format!(
+                "{}{}{}",
+                a.name,
+                only.unwrap_or_default(),
+                qos.unwrap_or_default()
+            )
+        });
+        let accounts: Vec<_> = accounts.collect();
+        if !accounts.is_empty() {
+            out.push(format!("accounts: {}", accounts.join("; ")));
+        }
+        out.extend(
+            self.incomplete
+                .as_ref()
+                .map(|why| format!("not all was read: {why}")),
+        );
+        out
+    }
+}
+
+pub fn ago(secs: i64) -> String {
+    match secs {
+        ..=1 => "now".into(),
+        2..=119 => format!("{secs} s ago"),
+        120..=7199 => format!("{} min ago", secs / 60),
+        7200..=172_799 => format!("{} h ago", secs / 3600),
+        _ => format!("{} days ago", secs / 86_400),
+    }
+}
+
+pub(crate) fn gb(kb: u64) -> String {
+    let gb = kb as f64 / f64::from(1 << 20);
+    if gb >= 10_240.0 {
+        format!("{:.0} TB", gb / 1024.0)
+    } else if gb >= 10.0 {
+        format!("{gb:.0} GB")
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+/// Which parts of a reading still say what is there now.
+#[derive(Debug, Serialize)]
+pub struct Fresh {
+    pub hardware: bool,
+    pub software: bool,
+    pub storage: bool,
+    pub load: bool,
+}
+
+pub fn fresh(age: i64) -> Fresh {
+    Fresh {
+        hardware: age < HARDWARE,
+        software: age < SOFTWARE,
+        storage: age < STORAGE,
+        load: age < LOAD,
+    }
+}
+
+fn key(name: &str, m: &Machine) -> String {
+    let or = |t: &Option<String>| t.clone().unwrap_or_default();
+    let (data, scratch, setup) = (or(&m.data), or(&m.scratch), or(&m.setup));
+    cache::name(
+        SCHEMA,
+        &[name, m.host(name), &m.root, &data, &scratch, &setup],
+    )
+}
+
+/// What is kept of a machine, however old. Nothing connects.
+pub fn kept(store: &Store, name: &str, machine: &Machine) -> Option<Reading<Facts>> {
+    cache::peek(store, &key(name, machine))
+}
+
+/// What a machine has, from a connection of the last minute or a new one. `now` asks
+/// anew. Sessions that ask at once share one connection.
+pub async fn probe(
+    store: &Store,
+    name: &str,
+    machine: &Machine,
+    now: bool,
+) -> Result<Reading<Facts>> {
+    let link = Link::new(store, name, machine);
+    let usable = |f: &Facts, age| age < LOAD && f.incomplete.is_none();
+    cache::shared(store, &key(name, machine), now, usable, async |_| {
+        ask(&link).await
+    })
+    .await
+}
+
+async fn ask(link: &Link<'_>) -> Result<Facts> {
+    let m = link.machine;
+    let vars = [
+        ("DO", "look"),
+        ("PROJECT", "-"),
+        ("ID", "-"),
+        ("SLURM", m.scheduler.map_or("", |_| "1")),
+        ("DATA", m.data.as_deref().unwrap_or_default()),
+        ("SCRATCH", m.scratch.as_deref().unwrap_or_default()),
+    ];
+    let (mut computer, mut end) = (String::new(), None);
+    let mut said = |line: &str| match line.strip_prefix("here ") {
+        Some(name) => computer = name.into(),
+        None => end = Some(word(line)),
+    };
+    let (contact, parts) = link
+        .parts(&vars, &["facts", "nodes"], PATIENCE, &mut said)
+        .await?;
+    let mut facts = Facts::read(parts.get("facts").map_or("", String::as_str));
+    facts.nodes = slurm::gpus(parts.get("nodes").map_or("", String::as_str));
+    facts.computer = scrub::plain(&computer).into_owned();
+    match settled(contact, end) {
+        Ok(_) => Ok(facts),
+        // Broken off on the way: what came is still true.
+        Err(e) if !facts.computer.is_empty() && facts.arch.is_some() => {
+            facts.incomplete = Some(e.message);
+            Ok(facts)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_a_machine_does_not_say_stays_unknown() {
+        let text = "arch~x86_64\ncpu~\ncores~0\nthreads~8\ngpus~works~\n\
+            gpu~G1, NVIDIA A100, 40960, 1024, 7, 550.1\ngpu~G2, NVIDIA A100, 40960, 0, [N/A], 550.1\n\
+            gpu~G3, RTX 6000, [N/A], [N/A], 0, 550.1\nprograms~read\nprogram~G1\ncuda~12.4\ntool~python3~3.12.1\n\
+            room~data~missing~~\nroom~root~writable~2097152~20971520\n\
+            partition~gpu~up~1-00:00:00~6/2/0/8~64000+\naccount~lab~~normal,long\nnew~1~2~3";
+        let f = Facts::read(&text.replace('~', "\u{1f}"));
+        assert_eq!(
+            (f.cores, &f.cpu, f.memory_kb, f.load),
+            (None, &None, None, None)
+        );
+        assert_eq!(
+            f.kinds(),
+            ["2 x NVIDIA A100 (40 GB)", "1 x RTX 6000 (memory unknown)"]
+        );
+        assert_eq!((f.cards[1].busy_percent, f.cards[2].used_mb), (None, None));
+        assert_eq!(
+            (f.partitions[0].cpus_idle, f.partitions[0].cpus),
+            (Some(2), Some(8))
+        );
+        let now = f.lines(0, false).join("\n");
+        for part in [
+            "CPU unknown: unknown cores, 8 threads, load unknown",
+            "memory unknown, available unknown",
+            "driver 550.1 (runs CUDA up to 12.4); in use, 1.0 GB used, 7% busy | free, 0.0 GB used | free, 0% busy",
+            "no CUDA toolkit found",
+            "data is not there",
+            "root: 2.0 GB of 20 GB free",
+            "partition gpu: 2 of 8 CPUs idle, 62 GB a node, limit 1-00:00:00",
+            "accounts: lab (QoS normal, long)",
+        ] {
+            assert!(now.contains(part), "{part}\n{now}");
+        }
+        let later = f.lines(3600, true).join("\n");
+        assert!(
+            later.contains("2 of 8 CPUs idle then") && later.contains("login node"),
+            "{later}"
+        );
+        assert!(later.contains("root: 2.0 GB of 20 GB free then"), "{later}");
+        let smi = Facts::read("gpus\u{1f}fails\u{1f}no driver");
+        assert!(
+            smi.lines(0, false)
+                .join("\n")
+                .contains("nvidia-smi fails: no driver")
+        );
+        assert!(
+            Facts::default()
+                .lines(0, false)
+                .join("\n")
+                .contains("GPU unknown")
+        );
+    }
+}

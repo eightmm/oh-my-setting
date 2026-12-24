@@ -7,9 +7,9 @@ import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionCont
 import { Type } from "typebox";
 import type { Look } from "./advisor.ts";
 import type { Core } from "./core.ts";
-import { clean, holds, rough, who } from "./format.ts";
+import { clean, holds, KEPT_RUNS, rough, who } from "./format.ts";
 import { within } from "./jobs.ts";
-import type { Change, Changes, Methods, Run } from "./protocol.ts";
+import { type Change, type Changes, type Methods, type Run, undecided } from "./protocol.ts";
 
 /** Longer than this a look may not hold up the agent. */
 const PATIENCE = 1500;
@@ -158,8 +158,9 @@ export function changes(pi: ExtensionAPI, core: Core) {
 	async function list(ctx: ExtensionContext): Promise<string> {
 		const { root, entries } = await core.call("history.list", { cwd: ctx.cwd });
 		if (!root) return "Changes are kept only inside a Git repository.";
-		const { runs } = await core.call("agent.list", { limit: 50 });
-		const patches = runs.filter((run) => run.patch && !run.of && run.root === root).slice(0, 10);
+		const { runs } = await core.call("agent.list", { cwd: ctx.cwd, limit: KEPT_RUNS });
+		// Those that wait for a decision first: the cut must not take one for decided ones.
+		const patches = runs.filter((run) => run.patch && !run.of && run.root === root).sort((a, b) => Number(undecided(b)) - Number(undecided(a))).slice(0, 10);
 		const here = ctx.sessionManager.getSessionId();
 		const lines = entries.map((entry) => line(entry, here));
 		if (off) lines.unshift("Changes of this session are not recorded.");
@@ -217,7 +218,7 @@ function line(entry: Change, session: string): string {
 }
 
 const patch = (run: Run) =>
-	clean(`${run.id} ${who(run)} "${run.task.replace(/\s+/g, " ").slice(0, 100)}": ${run.changed_files.length} files`);
+	clean(`${run.id} ${who(run)} "${run.task.replace(/\s+/g, " ").slice(0, 100)}": ${run.changed_files.length} files${run.group ? ` (batch ${run.group})` : ""}`);
 
 function about(of: Pick<Methods["history.show"][1], "files" | "total" | "left_out">, id: string): string[] {
 	const others = /^[rg]/.test(id) ? [] : of.files.filter((file) => !file.by_tool);

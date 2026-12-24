@@ -485,7 +485,6 @@ Fake provider CLIs, release build, n = 10 unless noted.
 | Pi until it answers, without and with OMS (n = 16 each) | 169 and 188 ms |
 | Cancel until settled (n = 5) | 53 ms, at most 57 |
 | 12 workers of 1 s from 4 sessions (n = 1) | 6 at once, 2.5 s, 12 finished once |
-| Peak memory of a core | 7 MB |
 | Comparing files for the advisor | 16 to 43 ms here; 17 to 350 ms with 1,144 files |
 
 ## Which test covers what
@@ -502,7 +501,7 @@ Fake provider CLIs, release build, n = 10 unless noted.
 | R01–R03, R07 | `sessions_share_their_places_and_a_dead_one_gives_them_back`, `parallel_runs_respect_the_limit_and_finish_once_each` |
 | R04, R05, R08, R09 | `agents go on over /new…`, `a_killed_core_leaves_nothing_running…`, `several_processes_settle_a_dead_run_once…`, `a background result arrives once…` |
 | R06, R10 | `large_output_is_bounded_but_fully_stored`, `a_fallback_that_filled_up_meanwhile_is_passed_over` |
-| U01, U03–U05 | `every line fits any size…`, `a transcript follows its run…`, `a cell shows each plan window…`, `what is not known is said, not guessed` |
+| U01, U03–U05 | `every line fits any size…`, `a transcript follows its run…`, `a plan shows what is left…`, `what is not known is said and no number stands in for it` |
 
 By hand: U02, in tmux at 110 and 42 columns, resized while open. Without a test of
 their own: B05, a resumed Pi session (the check runs before every request, not at
@@ -898,7 +897,7 @@ Deferring `oms_agents` reduced the first-request median to 644 but raised total
 input for a scripted worker call from 5,308 to 9,052 tokens and added a request.
 It was not adopted. These template counts are not live inference measurements.
 
-## Lists, background commands and smaller code (2026-12-23)
+## Lists and background commands (2026-12-23)
 
 Compared with `e08667784` on one Linux computer. No commercial model was called.
 
@@ -1002,8 +1001,7 @@ has.
 
 **The trial** (`oms models --try`) took about 30 s and passed all three steps with Qwen4 in
 each of 6 runs. It covers a write with a check, a review and a verification. Structured
-output, follow-ups, cancelling, time limits and context size are not tried. Its small runs count
-in the 28 days of run times that rank routes.
+output, follow-ups, cancelling, time limits and context size are not tried.
 
 The first two comparisons ran on a build before the last review fixes. The delegated ones
 ran on `b88b7c9a2`, those of the real project on `b5832d09f`; between them Git at the repository's path came to read the copy, and folders that
@@ -1028,10 +1026,11 @@ or after 15 to 18 tool calls, so this shows the decision and not its worth.
 | `gpt-6.2-sol`, new | 4 of 4, by call 3 | 0 of 4 |
 | `gpt-6.1-terra`, new | 4 of 4, by call 1 | 0 of 4 |
 
-One further task, a security audit, the model declined itself. Three phrases about other
+The model ran at high thinking, and only Claude and agy were allowed as workers. One further
+task, a security audit, the model declined itself. Three phrases about other
 tools (undo, memory, schedule) were put back after these runs.
 
-Then real workers were used (Claude and agy, chosen by OMS), with `gpt-6.3-astra` as the
+Then real workers were used (Claude or agy, as OMS chose), with `gpt-6.3-astra` as the
 main model, in disposable clones. **Numbers:** ten numbers in `docs/` were changed, and it was
 to list every number that differs from the code. **Faults:** twelve faults were put into the
 41,000 lines of Rust, `docs/` and nearly all tests were taken out, and it was to list real bugs. With OMS
@@ -1052,7 +1051,12 @@ one; they did not find more of what was planted, and in all more tokens were use
 beyond the planted ones are right was not counted here.
 
 When the user dropped a part of the first task while three workers ran, the main model cancelled
-the one worker it concerned 10 s later and used the reports of the other two.
+the one worker it concerned 10 s later and used the reports of the other two. In none of the
+three runs was a worker started after the first 18 s, so none followed from a first result.
+
+For comparison, the kept sessions before this rule: 325 worker calls, 304 of them naming a provider,
+and one pair of nearly the same task. After 15 of 19 writing workers that ran out of time the main model
+took over the partial patch and went on itself.
 
 Of 22 suspected bugs from the second task that had not been planted, 19 were confirmed
 in the code and fixed with the help of four workers; three were as intended.
@@ -1087,11 +1091,15 @@ Where Git's index was out of date, so that each walk read the files again, it wa
 new build was not timed there in its final form.
 
 One hour of `scripts/soak.py` with a cycle every 10 s passed: 360 cycles, no failure, 8 restarts,
-at most 18.4 MB. It ran a build from just before these changes.
+at most 18.4 MB. It ran a build from just before these changes. Within a core's eight minutes its
+memory grew by 0.7 to 1.8 MB after the first ten cycles, less towards the end; that is too short to
+rule out a slow leak.
 
 ## Not measured
 
-Gemini models (their allowance was spent) and Google AI Ultra in Pi (no login),
+The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),
 crossing a real plan limit, `useG1Credits: false` at 100%, a model rerouted by
-codex (its notice is parsed from a made-up example), the Hub over SSH, a large
-repository, real work in several projects at once, and rates over many tasks.
+codex (its notice is parsed from a made-up example), the Hub over SSH, an SSH
+connection lost during a turn, edits in a large repository, real work in several projects at once,
+more than two requests at once to a local model (the default of 4 is a choice), a change
+by an unasked worker that the main model then takes over, and rates over many tasks.

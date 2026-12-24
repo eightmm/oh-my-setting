@@ -201,6 +201,7 @@ oms status --usage --days 30 --by login           # group by provider, login, mo
 oms ci                                           # waits for GitHub's checks of this commit
 oms ci --now                                     # checks, failed logs and open threads
 oms machines                                     # registered hosts and remote work
+oms machines --discover                          # devices of your Tailscale network
 oms on lab -- make bench                         # run on a registered host named lab
 oms storage                                      # inspect remote copies of the code
 oms bench NAME --metric M -- make bench          # records M with the code, compares it with earlier runs

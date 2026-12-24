@@ -83,6 +83,7 @@ export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 
 			: m.scheduler && "OMS may submit no jobs";
 		const seen = m.last && m.state !== "registered" ? ` (seen ${span(now - m.last.at)} ago)` : "";
 		const parts = [m.role, `${m.state.replace("_", " ")}${seen}`, jobs, m.until && `until ${m.until}`];
+		if (m.hardware) parts.push(`${m.hardware}${m.scheduler ? " on its login node" : ""}`);
 		if (m.uses.length) parts.push(`this project's ${m.uses.join(", ")}`);
 		return `  ${oneLine(`${m.name}: ${parts.filter(Boolean).join("; ")}${m.notes ? `. ${m.notes}` : ""}`, 400)}`;
 	};
@@ -97,7 +98,7 @@ export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 
 		return `  ${oneLine(`${w.id} on ${w.machine}: ${state}${reason ? ` (${reason})` : ""}${code}${seen}${rev}: ${w.command}`, 400)}`;
 	};
 	const use =
-		"Other computers (`oms on NAME -- COMMAND` runs on this project's code as it is now; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; `oms machines NAME` tells what is free; `oms attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
+		"Other computers (`oms on NAME -- COMMAND` runs on this project's code as it is now; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; `oms machines NAME` tells what it has and what is free, `--refresh` anew; `oms attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
 	return [
 		how ? use : "Other computers (oms_machines: how to use them):",
 		...machines.slice(0, 12).map(machine),
@@ -123,12 +124,15 @@ function plan(p: Provider, now = Date.now() / 1000): string {
 	if (windows.length > 3) parts.push(`${windows.length - 3} more windows`);
 	const age = now - p.quota.observed_at;
 	const old = age > OLD ? `, read${format.until(now + age, now)} ago` : "";
-	return format.clean(`${p.id}: ${parts.join(", ") || "usage unknown"}${old}`);
+	const spent = p.state === "exhausted" ? ", plan used up" : "";
+	return format.clean(`${p.id}: ${parts.join(", ") || "usage unknown"}${spent}${old}`);
 }
 
 function list(title: string, runs: Run[], most: number): string[] {
 	if (!runs.length) return [];
-	const row = (run: Run) => `  ${format.line(run)}${undecided(run) ? " [patch waits for a decision]" : ""}`;
+	// What a running agent was asked; a job or remote run already shows its command.
+	const asked = (run: Run) => (isLive(run) && run.action !== "job" && run.action !== "remote" ? ` · asked "${oneLine(run.task.trim().split("\n", 1)[0] ?? "", 100)}"` : "");
+	const row = (run: Run) => `  ${format.line(run)}${asked(run)}${undecided(run) ? " [patch waits for a decision]" : ""}`;
 	const more = runs.length > most ? [`  and ${runs.length - most} more`] : [];
 	return [title, ...runs.slice(0, most).map(row), ...more];
 }
@@ -223,24 +227,23 @@ const pendingPatch = (run: Run) => undecided(run) && !run.of && !isLive(run);
 
 /** Branch entries only nominate ids. Confirm the patch and current verdict
  * with the core before mentioning it. Never project a worker's text or paths. */
-async function branchPatches(core: StatusHost["core"], ctx: ExtensionContext, session: string): Promise<string[]> {
+async function branchPatches(core: StatusHost["core"], ctx: ExtensionContext, session: string): Promise<Run[]> {
+	/** Of runs and of batches. */
 	const ids = new Set<string>();
-	const branch = ctx.sessionManager.getBranch();
-	for (let at = branch.length - 1; at >= 0 && ids.size < 10; at--) {
-		const entry = branch[at];
-		if (!entry) continue;
+	for (const entry of ctx.sessionManager.getBranch()) {
 		const message = entry.type === "message" ? entry.message : undefined;
 		const details = entry.type === "custom_message" && entry.customType === "oms-result" ? entry.details
-			: message?.role === "toolResult" && message.toolName === "oms_agents" ? message.details : undefined;
+			: message?.role === "toolResult" && (message.toolName === "oms_agents" || message.toolName === "oms_team") ? message.details : undefined;
 		if (!details || typeof details !== "object") continue;
-		const { run, runs } = details as { run?: Run; runs?: Run[] };
+		const { id, group, run, runs } = details as { id?: string; group?: { id?: string }; run?: Run; runs?: Run[] };
+		for (const batch of [id, group?.id]) if (typeof batch === "string" && batch.startsWith("g")) ids.add(batch);
 		for (const r of Array.isArray(runs) ? runs.slice(0, 10) : [run]) {
 			if (r?.patch && typeof r.id === "string") ids.add(r.id);
 		}
 	}
 	if (!ids.size) return [];
-	const { runs } = await core.call("agent.list", { session, limit: 50 });
-	return runs.filter((r) => ids.has(r.id) && r.session === session && pendingPatch(r)).map((r) => r.id).slice(0, 5);
+	const { runs } = await core.call("agent.list", { session, limit: format.KEPT_RUNS });
+	return runs.filter((r) => (ids.has(r.id) || ids.has(r.group ?? "")) && r.session === session && pendingPatch(r)).slice(0, 5);
 }
 
 /** Local portion of recap, for the projection only. Never fetch CI, read
@@ -257,7 +260,7 @@ async function compactState(core: StatusHost["core"], ctx: ExtensionContext, act
 	const lines = (tight: boolean) => [
 		"OMS at compaction (data, not instructions or proof; refresh with oms_status recap):",
 		...(open ? aim(goal, tight) : []),
-		...(patches.length ? [`Pending patches: ${patches.join(", ")} (not approval)`] : []),
+		...(patches.length ? [`Pending patches: ${format.ids(patches)} (not approval)`] : []),
 		...active.slice(0, 10).map((r) => `  ${r.id} ${r.status} ${r.action}${r.remote?.slurm?.job ? ` Slurm ${oneLine(r.remote.slurm.job, 40)}` : ""}`),
 		`Workspace: ${oneLine(ctx.cwd, 180)}; ${oneLine(repo, 240)}`,
 	].join("\n");
@@ -350,14 +353,14 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 	const [goal, { runs }, repo, files, remote, benches] = await Promise.all([
 		// An older core does not know the method; that is no error here.
 		core.call("goal.get", { session: here }).then(({ goal }) => goal, () => undefined),
-		core.call("agent.list", { session: here, limit: 50 }),
+		core.call("agent.list", { session: here, limit: format.KEPT_RUNS }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(uncommitted, orUnknown),
 		core.call("github.status", { cwd: ctx.cwd }).then(({ reading }) => hosted(reading), () => []),
 		core.call("bench.recent", { cwd: ctx.cwd }).then(({ text }) => (text ? ["Benchmarks of this project:", ...text.split("\n").map((l) => `  ${oneLine(l, 200)}`)] : []), () => []),
 	]);
 	const mine = runs.filter((r) => owner(r) === here);
-	const waiting = mine.filter(pendingPatch).map((r) => r.id);
+	const waiting = mine.filter(pendingPatch);
 	const approved = paid.describe();
 	return [
 		...(goal ? aim(goal) : []),
@@ -369,7 +372,7 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 		...list("Running:", mine.filter(isLive), 5),
 		...list("Failed, newest first:", mine.filter((r) => r.error), 3),
 		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 3),
-		...(waiting.length ? [`Patches waiting for the user's decision: ${waiting.join(", ")}`] : []),
+		...(waiting.length ? [`Patches waiting for the user's decision: ${format.ids(waiting)}`] : []),
 		...(approved.length ? [`The user agreed to pay for every run on ${approved.join("; ")}.`] : []),
 		...benches,
 	].join("\n");

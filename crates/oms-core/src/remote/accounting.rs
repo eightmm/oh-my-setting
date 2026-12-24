@@ -1,8 +1,7 @@
 //! Match live and historical Slurm rows to submissions before updating or controlling jobs.
 
 use super::{
-    Event, Link, MOST_ROWS, MOST_TEXT, Progress, Record, Word, load, records, save, settled,
-    unread, word,
+    Event, Link, MOST_ROWS, Progress, Record, Word, load, records, save, settled, unread, word,
 };
 use crate::{
     cache::{self, Reading},
@@ -13,7 +12,7 @@ use crate::{
     types::{Failure, FailureKind, Result},
 };
 use serde::{Deserialize, Serialize};
-use std::{path::Path, sync::Mutex};
+use std::{path::Path, time::Duration};
 
 /// Looks that have to agree before something uncertain counts.
 const SURE: u32 = 3;
@@ -172,36 +171,30 @@ async fn ask(link: &Link<'_>, runs: &str, jobs: &str, slurm: &str) -> Result<Fou
         ("SLURM", slurm),
     ];
     let (mut found, mut ended) = (Found::default(), None);
-    let texts = Mutex::new(vec![Vec::new()]);
     let mut said = |line: &str| match word(line) {
         Word::Run(id, code) => found.runs.push((id, code)),
         Word::Clock(at) => found.clock = Some(at),
         Word::Other if line == "blind" => found.blind = true,
-        Word::Other if line == "history" => texts.lock().unwrap().push(Vec::new()),
         Word::Other => {}
         other => ended = Some(other),
     };
-    let mut bytes = |more: &[u8]| {
-        let mut texts = texts.lock().unwrap();
-        let text = texts.last_mut().expect("the queue comes first");
-        text.extend(more);
-        text.len() < MOST_TEXT
-    };
-    let contact = link.contact(&vars, &[], &mut said, &mut bytes).await?;
+    let names = ["queue", "history"];
+    let (contact, texts) = link.parts(&vars, &names, Duration::MAX, &mut said).await?;
     let code = settled(contact, ended)?;
-    let texts = texts.into_inner().unwrap();
-    let text = String::from_utf8_lossy(&texts[0]);
+    let text = |name| texts.get(name).map_or("", String::as_str);
+    let queue = text("queue");
     let failed = |why: String| Failure::new(FailureKind::CommandFailed, why);
-    let (jobs, odd) = slurm::queue(&text).map_err(failed)?;
+    let (jobs, odd) = slurm::queue(queue).map_err(failed)?;
     if code != Progress::Ended(0) {
-        return Err(failed(format!("squeue: {}", scrub::tail(text.trim(), 300))));
+        return Err(failed(format!(
+            "squeue: {}",
+            scrub::tail(queue.trim(), 300)
+        )));
     }
     found.queued = jobs.len();
     found.jobs = jobs;
     found.odd = odd;
-    found.jobs.extend(slurm::history(&String::from_utf8_lossy(
-        texts.get(1).map_or(&[][..], |t| t),
-    )));
+    found.jobs.extend(slurm::history(text("history")));
     Ok(found)
 }
 

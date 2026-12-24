@@ -195,7 +195,15 @@ impl Manager {
         // `cd web && npm test` misses what is in `web`.
         let words = command.split(|c: char| c.is_whitespace() || "'\";&|()=".contains(c));
         let into = words.filter_map(|w| history::lexical(&start.join(w)));
-        let into = into.filter(|p| *p != start && p.starts_with(repo) && p.is_dir());
+        // Git refuses to look behind a link or into another repository.
+        let plain = |p: &Path| {
+            p.canonicalize().is_ok_and(|real| real == p)
+                && !p
+                    .ancestors()
+                    .take_while(|a| *a != repo)
+                    .any(|a| a.join(".git").exists())
+        };
+        let into = into.filter(|p| *p != start && p.starts_with(repo) && p.is_dir() && plain(p));
         let into = into.take(8);
         let places: std::collections::BTreeSet<_> = [repo.to_path_buf(), start.clone()]
             .into_iter()
@@ -406,11 +414,13 @@ impl Manager {
             .flat_map(|run| paths(&run))
             .collect();
         for id in runs {
-            if forward {
-                crate::usage::applied(&self.store, &id);
-            }
             if !all || (forward && least < touched.len()) {
                 continue;
+            }
+            if forward {
+                crate::usage::applied(&self.store, &id);
+            } else {
+                crate::usage::undone(&self.store, &id);
             }
             // The files are written already; a record that cannot say so only leaves
             // the patch among those that wait.

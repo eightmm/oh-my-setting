@@ -136,21 +136,3 @@ per command gave paired median deltas of −0.03 ms (`--version`), +0.07 ms
 A temporary protocol-5 store preserved the old run, active goal, usage ledger
 prefix, config and project file across that binary change. The old Core rejected
 unknown requirements. This was not a production installation.
-
-## Endurance protocol
-
-The wall-clock experiment uses separate temporary homes for the baseline and
-an intermediate source tree (`0f3288547189`, not a commit, binary SHA-256
-`924f285249403ae8d83d70faf5ba879cbf69fa0df7345224a44beb47d45d6414`).
-It predates multiple local fallback choices and inherited locality. It cannot
-establish final-HEAD endurance or live provider stability.
-
-Over 86,400 seconds the harness schedules one sample every 30 seconds including
-both endpoints. Each sample runs a job and a fake worker, checks distinct IDs,
-worktree isolation, an active goal and two recurring reminders (5 and 7 minutes).
-Every tenth sample duplicates a deliberately hanging request and expects one
-ID and a timeout. It restarts the Core every fifth sample starting at sample 1.
-The planned counts are 2,881 samples, 5,762 IDs, 576 restarts and 288 timeouts.
-RSS, open file descriptors and state size must stay below 256,000,000 bytes,
-90 descriptors and 150,000,000 bytes respectively at each sample. Each fire must
-be pending or acknowledged once. Starting the experiment is not a pass.

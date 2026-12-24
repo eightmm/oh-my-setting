@@ -204,8 +204,16 @@ enum Command {
     Bench(bench::Bench),
     /// Your other machines, and the commands that run there.
     Machines {
-        /// Connect to this one now and say what it has, also of GPUs.
+        /// Connect to this one and say what it has: processors, memory, GPUs, programs,
+        /// room and, with Slurm, its partitions. What it said in the last minute will do.
         name: Option<String>,
+        /// Ask anew: NAME, or without one every machine that may be used.
+        #[arg(long)]
+        refresh: bool,
+        /// Also list the devices of your Tailscale network that are not registered.
+        /// Nothing connects to them.
+        #[arg(long, conflicts_with = "name")]
+        discover: bool,
     },
     /// The copies of projects that runs left on your machines, and who used them.
     ///
