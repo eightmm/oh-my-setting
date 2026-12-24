@@ -404,6 +404,26 @@ fn cluster(rig: &Rig) {
          [machines.watched]\nhost = \"lab\"\nscheduler = \"slurm\"",
     );
 }
+#[test]
+fn a_job_number_that_came_round_again_is_the_newest_submission() {
+    let rig = rig();
+    cluster(&rig);
+    let submit = || {
+        let words = ["on", "lab", "--submit", "--again", "--"];
+        let text = out(&rig.cli(&[&words[..], &["--time=1:00:00", "job.sh"]].concat()));
+        assert!(text.contains("as job 101"), "{text}");
+        let id = text.split("attach ").nth(1).unwrap().split('`').next();
+        id.unwrap().to_string()
+    };
+    submit();
+    // The cluster was set up anew, a second later.
+    fs::remove_file(rig.home.join("far/slurm/101")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let second = submit();
+    let all = rig.json(&["jobs", "--machine", "lab"]);
+    assert_eq!(all["jobs"][0]["oms"], second.as_str(), "{all:#}");
+}
+
 /// Sets one line of a job: 1 its state, 2 the reason, 5 the exit code.
 fn set(rig: &Rig, job: &str, line: usize, word: &str) {
     let file = rig.home.join("far/slurm").join(job);
@@ -1480,6 +1500,8 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         "far/slurm/fail.sacct",
         "sacct: error: Slurm accounting storage is disabled\n",
     );
+    let long = rig.cli(&["jobs", "--since", "9223372036854775807d"]);
+    assert!(err(&long).contains("7d at most"), "{long:?}");
     let none = rig.json(&["jobs", "--machine", "lab", "--since", "2h"]);
     assert_eq!(none["clusters"][0]["accounting"], "off", "{none:#}");
     assert!(

@@ -240,7 +240,14 @@ pub async fn stream(
                     (asked, until) = (true, until + REST);
                 }
             }
-            sleep(Duration::from_millis(25)).await;
+            // Read on: a child that says much while it cleans up must not block on the pipe.
+            let pause = Duration::from_millis(25);
+            if timeout(pause, drain(&mut stdout, &mut chunk, &mut open, &mut sink))
+                .await
+                .is_ok()
+            {
+                sleep(pause).await;
+            }
         }
     }
     // The leader is still unreaped here, so its PID and group cannot have been
@@ -253,17 +260,8 @@ pub async fn stream(
     }
     feed.abort();
     // Where `sweep` does nothing, a descendant could hold the pipe open forever.
-    let _ = timeout(Duration::from_secs(1), async {
-        while open {
-            match stdout.read(&mut chunk).await {
-                Ok(0) | Err(_) => open = false,
-                Ok(n) => {
-                    sink(&chunk[..n]);
-                }
-            }
-        }
-    })
-    .await;
+    let rest = drain(&mut stdout, &mut chunk, &mut open, &mut sink);
+    let _ = timeout(Duration::from_secs(1), rest).await;
     let stderr = match timeout(Duration::from_secs(1), errors).await {
         Ok(Ok(text)) => text,
         _ => String::new(),
@@ -279,6 +277,23 @@ pub async fn stream(
         stderr,
         dropped_lines: 0,
     })
+}
+
+/// Hands over what is still written until the pipe closes.
+async fn drain(
+    pipe: &mut (impl AsyncRead + Unpin),
+    chunk: &mut [u8],
+    open: &mut bool,
+    sink: &mut impl FnMut(&[u8]) -> bool,
+) {
+    while *open {
+        match pipe.read(chunk).await {
+            Ok(0) | Err(_) => *open = false,
+            Ok(n) => {
+                sink(&chunk[..n]);
+            }
+        }
+    }
 }
 
 /// Runs a short helper command and returns exit code, stdout and stderr.
@@ -585,6 +600,17 @@ mod tests {
         .await;
         assert_eq!(exit.end, End::Cancelled);
         assert!(began.elapsed() < Duration::from_secs(6));
+    }
+
+    #[tokio::test]
+    async fn output_of_a_child_that_cleans_up_is_still_read() {
+        let (_tx, rx) = watch::channel(false);
+        // More than a pipe holds, written once it is asked to end.
+        let script =
+            "trap 'yes | head -n 200000; echo cleaned; exit 0' TERM; while :; do sleep 0.1; done";
+        let (exit, seen) = go(sh(script, Duration::from_millis(300)), rx).await;
+        assert_eq!(exit.end, End::TimedOut);
+        assert_eq!(seen.last().map(String::as_str), Some("cleaned"));
     }
 
     #[tokio::test]

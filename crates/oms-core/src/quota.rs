@@ -107,15 +107,23 @@ pub struct Quota {
 }
 
 impl Quota {
-    /// The most used window that applies to `group` and has not reset since it
-    /// was observed. A window past its reset time says nothing about now, and
-    /// one without a reset time counts for an hour; a refusal (`Window::cause`)
+    /// Active windows that apply to `group` and have not reset since they were
+    /// observed. A window past its reset time says nothing about now, and one
+    /// without a reset time counts for an hour; a refusal (`Window::cause`)
     /// holds until the next reading.
-    pub fn fullest(&self, group: Option<&str>, now: i64) -> Option<&Window> {
+    pub(crate) fn active(&self, group: Option<&str>, now: i64) -> impl Iterator<Item = &Window> {
         self.windows
             .iter()
-            .filter(|w| w.group.is_none() || group.is_none() || w.group.as_deref() == group)
-            .filter(|w| w.cause().is_some() || w.resets_at.unwrap_or(self.observed_at + 3600) > now)
+            .filter(move |w| w.group.is_none() || group.is_none() || w.group.as_deref() == group)
+            .filter(move |w| {
+                w.cause().is_some() || w.resets_at.unwrap_or(self.observed_at + 3600) > now
+            })
+    }
+
+    /// The most used window that applies to `group` and has not reset since it
+    /// was observed.
+    pub fn fullest(&self, group: Option<&str>, now: i64) -> Option<&Window> {
+        self.active(group, now)
             .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
     }
 }

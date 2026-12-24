@@ -1083,8 +1083,9 @@ impl Manager {
         *times += 1;
         // A core that ends meanwhile starts it again from this, with the waits so far.
         let unpaid = self.cfg.billing.never_pay;
-        let kept =
-            serde_json::json!({"request": req, "since": since, "parks": times, "unpaid": unpaid});
+        let from = lock(&self.live).get(id).and_then(|l| l.from.clone());
+        let kept = serde_json::json!({"request": req, "since": since, "parks": times,
+            "unpaid": unpaid, "from": from});
         let _ = self.store.put(id, "request.json", &kept.to_string());
         let parked = self.update(id, |run| {
             run.enter(RunStatus::Waiting);

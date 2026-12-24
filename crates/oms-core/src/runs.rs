@@ -13,7 +13,7 @@ use crate::{history, millis, process, scrub, store, workspace};
 use regex::Regex;
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::task::Poll;
@@ -159,13 +159,16 @@ pub struct Manager {
     withdrawals: Mutex<HashMap<(String, Option<String>), i64>>,
     notices: Option<mpsc::Sender<Notice>>,
     closing: AtomicBool,
-    /// What the latest snapshots that may start a turn did not hold, by tree.
-    looks: Mutex<VecDeque<(String, history::Start)>>,
+    /// What the latest snapshots that may start a turn did not hold, by repository
+    /// and tree.
+    looks: Mutex<VecDeque<((PathBuf, String), history::Start)>>,
     /// Whether an older one had to make room.
     forgot: AtomicBool,
     writing: tokio::sync::Mutex<()>,
     /// Held while the work of a dead core is collected.
     recovering: Arc<tokio::sync::Mutex<()>>,
+    /// Read while patches are looked for in the files after a turn.
+    pub(crate) noting: Arc<tokio::sync::RwLock<()>>,
     /// Groups this core drives, each with what stops it.
     groups: Mutex<HashMap<String, watch::Sender<bool>>>,
 }
@@ -260,6 +263,7 @@ impl Manager {
             forgot: AtomicBool::new(false),
             writing: Default::default(),
             recovering: Default::default(),
+            noting: Default::default(),
             groups: Mutex::default(),
         }))
     }
@@ -747,6 +751,7 @@ impl Manager {
             for mut done in pending {
                 let _ = done.wait_for(|d| *d).await;
             }
+            let _ = self.noting.write().await;
             let _ = self.writing.lock().await;
             let _ = self.recovering.lock().await;
         };

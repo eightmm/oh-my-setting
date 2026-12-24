@@ -341,15 +341,25 @@ pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'stat
     }
 }
 
-/// When a plan that is used up for `model` has room again: the reset of the window
-/// that binds. None while it has room, or when no reset time is known.
+/// When a plan that is used up for `model` has room again: the latest reset of
+/// the windows that bind. None while it has room, or when any binding window's
+/// reset time is unknown.
 pub fn resets(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<i64> {
     let now = crate::now();
     if state_for(cfg, status, model, now) != State::Exhausted {
         return None;
     }
     let quota = status.quota.as_ref()?;
-    quota.fullest(model.quota_group.as_deref(), now)?.resets_at
+    let limit = limit(cfg, quota.overage);
+    let mut latest = None;
+    for w in quota
+        .active(model.quota_group.as_deref(), now)
+        .filter(|w| w.used_percent >= limit)
+    {
+        let at = w.resets_at?;
+        latest = Some(latest.map_or(at, |best: i64| best.max(at)));
+    }
+    latest
 }
 
 /// How a run that no known plan covers is paid for.
@@ -633,6 +643,31 @@ mod tests {
                 .kind,
             FailureKind::BillingBlocked
         );
+
+        // When several windows block a run, the plan has room only after the last resets.
+        let now = crate::now();
+        let mut multi = status(Source::Subscription, 100.0, Overage::Enabled, 0);
+        let quota = multi.quota.as_mut().unwrap();
+        quota.windows = vec![
+            Window {
+                id: "5h".into(),
+                group: None,
+                used_percent: 100.0,
+                resets_at: Some(now + 600),
+            },
+            Window {
+                id: "weekly".into(),
+                group: None,
+                used_percent: 99.0,
+                resets_at: Some(now + 20_000),
+            },
+        ];
+        assert_eq!(
+            resets(&Config::default(), &multi, &model),
+            Some(now + 20_000)
+        );
+        multi.quota.as_mut().unwrap().windows[1].resets_at = None;
+        assert_eq!(resets(&Config::default(), &multi, &model), None);
     }
 
     /// The table in `docs/providers.md`, row by row.

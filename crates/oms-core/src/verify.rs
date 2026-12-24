@@ -585,7 +585,7 @@ async fn files(cwd: &Path) -> (PathBuf, Vec<String>, bool) {
 /// successful one ended and how long it took.
 #[derive(Default)]
 struct Ran {
-    last: Option<RunRecord>,
+    last: Option<(usize, RunRecord)>,
     took: Option<(i64, i64)>,
 }
 
@@ -784,7 +784,7 @@ fn find(
             .matching(|r| finished_job(r) && Path::new(&r.cwd).starts_with(top))
             .unwrap_or_default()
     };
-    for run in history {
+    for (order, run) in history.into_iter().enumerate() {
         let place = PathBuf::from(&run.cwd);
         let entry = runs
             .entry((place, run.task.trim().to_string()))
@@ -796,7 +796,7 @@ fn find(
             entry.took = Some((end, end - start));
         }
         // Store::list is newest first, including its id tie-breaker.
-        entry.last.get_or_insert(run);
+        entry.last.get_or_insert((order, run));
     }
     if f.refused > 0 {
         let refused = f.refused;
@@ -818,11 +818,23 @@ fn find(
             top.join(&check.dir)
         };
         let moved = format!("cd {} && {}", check.dir, check.command);
-        let found = runs
-            .get(&(place, check.command.clone()))
-            .or_else(|| runs.get(&(top.to_path_buf(), moved)));
-        check.last_seconds = found.and_then(|r| r.took).map(|(_, took)| took);
-        ran.push(found.and_then(|r| r.last.clone()));
+        let both = [
+            runs.get(&(place, check.command.clone())),
+            runs.get(&(top.to_path_buf(), moved)),
+        ];
+        check.last_seconds = both
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r.took)
+            .max_by_key(|(at, _)| *at)
+            .map(|(_, took)| took);
+        ran.push(
+            both.into_iter()
+                .flatten()
+                .filter_map(|r| r.last.as_ref())
+                .min_by_key(|(order, _)| *order)
+                .map(|(_, run)| run.clone()),
+        );
     }
     let found = Found {
         checks: f.checks,

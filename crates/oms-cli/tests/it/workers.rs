@@ -313,6 +313,36 @@ fn every_method_and_notification_keeps_its_contract() {
     c.wait(elsewhere["run"]["id"].as_str().unwrap());
     let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
     assert_eq!(found["checks"][0]["last"]["run"], ended["id"], "{found}");
+    // One check run under two spellings of its directory keeps the newer run.
+    fs::create_dir_all(rig.repo.join("sub")).unwrap();
+    fs::write(rig.repo.join("sub/Makefile"), "test:\n\ttest -f ok\n").unwrap();
+    fs::write(rig.repo.join("sub/ok"), "1\n").unwrap();
+    let in_sub = c
+        .call(
+            "job.start",
+            json!({"command": "make test", "cwd": rig.repo.join("sub"), "env": {}, "record_workspace": true}),
+        )
+        .unwrap();
+    let passed = c.wait(in_sub["run"]["id"].as_str().unwrap());
+    assert_eq!(passed["status"], "succeeded", "{passed}");
+    fs::remove_file(rig.repo.join("sub/ok")).unwrap();
+    let from_root = c
+        .call(
+            "job.start",
+            json!({"command": "cd sub && make test", "cwd": cwd, "env": {}, "record_workspace": true}),
+        )
+        .unwrap();
+    let failed = c.wait(from_root["run"]["id"].as_str().unwrap());
+    assert_eq!(failed["status"], "failed", "{failed}");
+    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
+    let sub_check = found["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ch| ch["dir"] == "sub" && ch["command"] == "make test")
+        .unwrap_or_else(|| panic!("missing sub check: {found}"));
+    assert_eq!(sub_check["last"]["run"], failed["id"], "{found}");
+    assert_eq!(sub_check["last"]["state"], "failed", "{found}");
     let error = c.call("agent.get", json!({"id": "nope"})).unwrap_err();
     assert_eq!(keys(&error), names(&contract["error"]));
     c.call("shutdown", json!({})).unwrap();
@@ -1305,6 +1335,7 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     // A check that needs an ignored folder is told that its copy lacks it, and how to see it.
     rig.put("repo/.git/info/exclude", "/env/\ndeps/\n");
     rig.put("repo/env/tool", "exit 0\n");
+    rig.put("repo/env/lib/tool", "exit 0\n");
     rig.put("repo/web/deps/tool", "exit 0\n");
     if boundary() {
         let env = rig.repo.join("env").display().to_string();
@@ -1325,7 +1356,10 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
             !passed && hint.contains(lacks) && hint.contains(&how),
             "{hint}"
         );
-        let (_, hint) = check(&mut c, "cd web && sh deps/tool");
+        let (_, hint) = check(
+            &mut c,
+            "true && true && true && cd web && sh deps/tool && ls env",
+        );
         assert!(hint.contains("lacks them: env, web/deps."), "{hint}");
         rig.config(&format!("sandbox_read = [{env:?}]\n"));
         let mut shown = rig.serve();
@@ -3335,18 +3369,31 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let before = rig.git(&["status", "--porcelain"]);
-    let request = json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo});
+    // The goal lets one agent run at once, and another has that place.
+    let goal = json!({"session": "s", "op": "start", "cwd": rig.repo, "objective": "done",
+        "criteria": [{"text": "it"}], "workers": 1});
+    c.call("goal.update", goal).unwrap();
+    let other = c.run("FAKE=gate", json!({"session": "s"}));
+    let request =
+        json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo, "session": "s"});
     let tasks = json!([
         {"task": "PUT=x/one", "scope": ["x", "x"]},
         {"task": "FAKE=flaky PUT=y"},
         {"task": "PUT=z PUT=x/one", "after": [1]},
     ]);
-    let done = group(
-        &mut c,
-        "agent.batch",
-        json!({"request": request, "tasks": tasks}),
-    )
-    .unwrap();
+    let started = c
+        .call("agent.batch", json!({"request": request, "tasks": tasks}))
+        .unwrap();
+    let id = json!({"id": started["group"]["id"], "wait": true});
+    c.drain(Duration::from_secs(1));
+    let held = c.call("agent.group", json!({"id": id["id"]})).unwrap();
+    for part in held["group"]["parts"].as_array().unwrap() {
+        let states = (&part["state"], &part["error"]);
+        assert_eq!(states, (&json!("waiting"), &Value::Null), "{held}");
+    }
+    rig.put("open", "");
+    assert_eq!(c.wait(&other)["status"], "succeeded");
+    let done = c.call("agent.group", id).unwrap();
     let parts = done["group"]["parts"].as_array().unwrap();
     let states: Vec<_> = parts.iter().map(|p| &p["state"]).collect();
     assert_eq!(states, ["succeeded"; 3], "{done}");
@@ -4332,6 +4379,46 @@ fn a_group_cancel_holds_for_a_waiting_run_that_the_record_of_the_group_does_not_
         (&waits["id"], &json!("cancelled"))
     );
     assert_eq!(rig.model_calls(), [""; 0]);
+}
+
+#[test]
+fn a_part_that_waits_for_a_reset_keeps_its_group_and_files_with_the_next_core() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request =
+        json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo, "provider": "codex"});
+    let tasks = json!([{"task": "PUT=one"}, {"task": "FAKE=gate"},
+        {"task": "PUT=one PUT=two", "after": [1, 2]}]);
+    let started = c
+        .call("agent.batch", json!({"request": request, "tasks": tasks}))
+        .unwrap();
+    let id = &started["group"]["id"];
+    eventually("the first part is done", || {
+        c.call("agent.group", json!({"id": id})).unwrap()["group"]["parts"][0]["state"]
+            == "succeeded"
+    });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let hour = now.unwrap().as_secs() + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    rig.put("open", "");
+    let waits = c.until(|n| n["params"]["resume_at"] == hour);
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+    let mut c = rig.serve();
+    let old = json!({"id": waits["params"]["id"]});
+    let old = c.call("agent.get", old).unwrap()["run"].take();
+    assert_eq!(old["status"], "interrupted");
+    let route = old["route"].to_string();
+    let next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+    let next = c.wait(&next);
+    assert_eq!((&next["status"], &next["group"]), (&json!("succeeded"), id));
+    // The first part made this file, so here it is only changed.
+    assert_eq!(next["changed_files"], json!(["M\tone", "A\ttwo"]));
 }
 
 #[test]

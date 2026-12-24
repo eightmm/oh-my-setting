@@ -19,6 +19,18 @@ fn log(run: &Value) -> String {
 }
 
 #[test]
+fn watching_an_ended_run_prints_all_of_its_output() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    // More than one page of it.
+    let run = finish(&mut c, &rig, "seq 1 40000", json!({}));
+    let shown = rig.cli(&["watch", run["id"].as_str().unwrap()]);
+    let shown = String::from_utf8(shown.stdout).unwrap();
+    assert_eq!(shown.lines().count(), 40000, "{}", shown.len());
+    assert!(shown.ends_with(" 40000\n"));
+}
+
+#[test]
 fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
     let mut rig = Rig::new();
     rig.env
@@ -449,12 +461,24 @@ fn only_distinct_failed_checks_of_unchanged_work_stop_a_goal() {
         );
     }
     // Every turn counted: one while it ran, six failures and six settled again.
-    let goal = c.call("goal.get", session).unwrap()["goal"].take();
+    let goal = c.call("goal.get", session.clone()).unwrap()["goal"].take();
     assert_eq!(goal["turns"], 13);
     assert_eq!(
         goal["reason"],
         "the check failed the same way 6 times in a row"
     );
+    // A new budget allows as many failures as the first.
+    c.call("goal.update", json!({"session":"s","op":"resume"}))
+        .unwrap();
+    for same in 0..6 {
+        let run = finish(&mut c, &rig, check, session.clone());
+        let next = if same == 5 { "stopped" } else { "continue" };
+        assert_eq!(
+            settle_alike(&mut c, &run),
+            (json!(next), json!(same)),
+            "failure {same} once resumed"
+        );
+    }
 }
 
 #[test]
@@ -752,6 +776,16 @@ fn a_plan_reset_can_only_wake_its_original_pause_once_and_with_time_left() {
     let awake = a.call("goal.update", wake.clone()).unwrap();
     assert_eq!(awake["goal"]["state"], "active");
     assert!(b.call("goal.update", wake).is_err());
+    // A later limit can only put off when it goes on, never bring that forward.
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    for (told, held) in [(3600, 3600), (600, 3600), (7200, 7200)] {
+        let limit = json!({"session":"plan","op":"pause","reason":"usage limit","limit":true,"until":now + told});
+        let paused = a.call("goal.update", limit).unwrap()["goal"].take();
+        assert_eq!(paused["until"], now + held, "{paused}");
+    }
 }
 
 #[test]

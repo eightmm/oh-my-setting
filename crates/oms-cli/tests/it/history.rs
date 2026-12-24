@@ -498,6 +498,23 @@ fn lost_hidden_and_marked_files_are_named() {
 }
 
 #[test]
+fn a_look_at_another_worktree_with_the_same_files_is_not_the_start_of_a_turn_here() {
+    let mut r = Repo::new(
+        "echo '*.env' > .gitignore; git add .; git commit -qm c; git worktree add -q ../twin
+        echo mine > kept.env",
+    );
+    let since = r.call("workspace.changes", json!({})).unwrap();
+    let twin = json!({"cwd": r.rig.repo.join("../twin")});
+    let there = r.call("workspace.changes", twin).unwrap();
+    assert_eq!(since["tree"], there["tree"], "the case needs equal trees");
+    r.sh(": > .gitignore");
+    let turn = json!({"since": since["tree"], "label": "unignore"});
+    let entry = r.call("history.record", turn).unwrap()["entry"].take();
+    assert_eq!(names(&entry["files"]), [".gitignore"], "{entry}");
+    assert_eq!(names(&entry["left_out"]), ["kept.env"], "{entry}");
+}
+
+#[test]
 fn what_the_history_cannot_give_back_is_named_and_left_alone() {
     let mut r = Repo::new(
         "printf '*.log\\n/cache/\\n' > .gitignore; mkdir cache; echo data > run.log; echo c > cache/c; echo n > notes

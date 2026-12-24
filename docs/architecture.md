@@ -130,8 +130,9 @@ succeeds; if it ends otherwise, so does the follow-up. A queued run that every
 account it may use refuses as used up waits, as `waiting` with the activity `waiting for reset` and
 `resume_at`, until the earliest reset its plans report, plus 5 s, and is then
 routed and admitted again from the start; a named provider stays named and it can
-be cancelled while it waits. A reset further than 24 h away, or none known, fails
-it as before, and the message says so. A new run waits the same way when that is the
+be cancelled while it waits. A run whose worker meets the limit waits the same way once no
+fallback is left, unless it changed files or is paid for. A reset further than 24 h away,
+or none known, fails it as before, and the message says so. A new run waits the same way when that is the
 only refusal (accounts that are missing aside): it is queued instead of refused. An
 account that wants a login is a refusal the user can mend, so it fails at once, as
 does any other refusal, or one that offers to pay. A reset that is past, or less than
@@ -140,7 +141,9 @@ wait only the plans that refused are read again. The request of a waiting run is
 in its directory, with its waits so far: a core that ends meanwhile leaves the run
 `interrupted`, and the next one starts it anew as a run of its own (its route says
 which), without the consent to pay, if the reset is still within 24 h; the 3 waits
-count across these restarts. One whose record or log holds an instruction
+count across these restarts. One of a group keeps its `group`, and a part of a batch the files
+it was to start from, but the interrupted group does not take in its result.
+One whose record or log holds an instruction
 (`agent.steer`), however far that got, is not started anew: the kept request lacks it, the
 record keeps only its first 200 bytes, and the rest may be what limits the run. It stays
 `interrupted`, and its error asks for a new run with the task and all of its instructions.
@@ -1407,7 +1410,7 @@ leave work for a later tick.
 A saved receipt proves neither that the worker started nor that it succeeded.
 The Hub shows the fire and run ID even after the schedule is done firing; stop a
 running worker by its run ID in **Agents**. `until` limits when a fire may start,
-not how long its worker may run. This does not keep a goal loop alive, auto-apply
+not how long its worker may run; a schedule that would end before its first start is refused. This does not keep a goal loop alive, auto-apply
 patches, or promise survival across logout or reboot.
 
 What the core enforces:

@@ -267,7 +267,8 @@ pub(super) fn apply(
                 goal.limits = goal.limits.saturating_add(1);
             }
             let floor = BACKOFF[(goal.limits.max(1) as usize - 1).min(BACKOFF.len() - 1)];
-            let until = until.map(|at| at.max(now + floor));
+            // An earlier reset is of another limit than the one it waits for.
+            let until = until.map(|at| at.max(now + floor).max(goal.until.unwrap_or(at)));
             goal.until = until.filter(|at| at - now <= PARK_LIMIT);
             if limit && goal.until.is_none() {
                 let hours = PARK_LIMIT / 3600;
@@ -344,6 +345,7 @@ pub(super) fn apply(
                 goal.id = new_id();
                 recheck(manager, &mut goal, None);
                 (goal.turns, goal.tokens, goal.idle, goal.same) = (0, 0, 0, 0);
+                goal.signature.clear();
             }
             (goal.state, goal.reason, goal.until) = (State::Active, None, None);
             Some(goal)

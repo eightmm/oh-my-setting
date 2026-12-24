@@ -63,6 +63,21 @@ fn a_daily_time_is_local_across_a_change_of_clocks_and_fires_once_on_each_date()
     assert_eq!(first, utc("2026-11-01T05:30Z"));
     let next = daily("01:30", &[], first + 5, &new_york).unwrap();
     assert_eq!(next, utc("2026-11-02T06:30Z"));
+    // Nor in the second pass of that hour, when the first one's 01:30 lies behind.
+    let again = daily("01:30", &[], utc("2026-11-01T06:10Z"), &new_york).unwrap();
+    assert_eq!(again, utc("2026-11-02T06:30Z"));
+    let sunday = daily("01:30", &[Day::Sun], utc("2026-11-01T06:10Z"), &new_york).unwrap();
+    assert_eq!(sunday, utc("2026-11-08T06:30Z"));
+    // East of UTC too the first of a repeated time counts: Berlin's CEST ends at 01:00 UTC.
+    let berlin = |t| {
+        Ok(if t < utc("2026-10-25T01:00Z") {
+            2 * 3600
+        } else {
+            3600
+        })
+    };
+    let twice = moment("2026-10-25T02:30", &berlin).unwrap();
+    assert_eq!(twice, utc("2026-10-25T00:30Z"));
     // A time the clock skips comes an hour later.
     let skipped = daily("02:30", &[], utc("2026-03-08T05:00Z"), &new_york).unwrap();
     assert_eq!(skipped, utc("2026-03-08T07:30Z"));
@@ -265,6 +280,23 @@ fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
         Some(now + DEFAULT_END),
         "recurring agent work ends in a week"
     );
+    // One that would end before it starts is refused, not stored to end unused.
+    let weekly = |until: Option<i64>| Add {
+        every_minutes: Some(7 * 1440),
+        task: Some("check CI".into()),
+        cwd: std::env::temp_dir().display().to_string(),
+        until: until.map(Moment::Epoch),
+        ..Add::default()
+    };
+    let refused = plan(weekly(None), Facts::default(), now, &new_york).unwrap_err();
+    assert!(refused.message.contains("before it first starts"));
+    let month = plan(
+        weekly(Some(now + 30 * 86_400)),
+        Facts::default(),
+        now,
+        &new_york,
+    );
+    assert_eq!(month.unwrap().next_due, Some(now + 7 * 86_400));
     let checks = HashMap::new();
     let only_reminders = Seen {
         now: now + 600,

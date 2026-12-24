@@ -32,11 +32,11 @@ fn every_kind_of_file_names_its_checks_its_own_first_and_nothing_else_is_taken()
     put("uv.lock", "");
     put(
         "Makefile",
-        ".PHONY: test\nCC := cc\nTEST_ARGS = a:b\ntest: build\n\tcargo test\nlint:\n\tcargo clippy\nbuild:\n\tcargo build\n",
+        ".PHONY: test\nCC := cc\nTEST_ARGS = a:b\ntest: build\n\tcargo test\nlint:\n\tcargo clippy\nbuild:\n\tcargo build\nprep check:\n\ttrue\n",
     );
     put(
         "justfile",
-        "set shell := [\"bash\"]\nverify target='all':\n  echo {{target}}\n",
+        "set shell := [\"bash\"]\nverify target='all':\n  echo {{target}}\ndeploy test='1':\n  echo {{test}}\n",
     );
     put(
         ".github/workflows/ci.yml",
@@ -96,6 +96,7 @@ fn every_kind_of_file_names_its_checks_its_own_first_and_nothing_else_is_taken()
         ("cargo test --workspace", ".", Some(Unit), None, true),
         ("pnpm lint", "web", Some(Static), None, true),
         ("make build", ".", Some(Build), None, true),
+        ("make check", ".", None, Some(Full), true),
         ("just verify", ".", None, Some(Full), true),
         ("uv run pytest", ".", Some(Unit), None, true),
         ("uv run ruff check .", ".", Some(Static), None, true),

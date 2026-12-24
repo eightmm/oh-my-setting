@@ -85,6 +85,7 @@ fn parse(id: &str) -> ((&str, Option<&str>), Release) {
             && v.end() == leaf.len()
             && let Some((_, mmdd)) = v.as_str().rsplit_once('-')
             && mmdd.len() == 4
+            && mmdd.bytes().all(|b| b.is_ascii_digit())
             && let Ok(month) = mmdd[..2].parse::<u8>().unwrap().try_into()
             && Date::from_calendar_date(2000, month, mmdd[2..].parse().unwrap()).is_ok()
         {
@@ -539,6 +540,7 @@ mod tests {
             "chat-v4-0102",
             "other-v4.1024",
             "claude-opus-4-3[1m]",
+            "claude-3-12.5",
         ];
         let obsolete = [
             "p/gpt-9.9-sol",
@@ -552,6 +554,7 @@ mod tests {
             "openrouter/deepseek/deepseek-chat-v3-0324",
             "other-v4.4",
             "claude-opus-4-1[1m]",
+            "claude-3-1.25",
         ];
         for reverse in [false, true] {
             let mut models = kept

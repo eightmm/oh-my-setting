@@ -3,7 +3,7 @@
 //! from their structure, never by counting votes. A batch: parts of one change
 //! that write in parallel, each in its own copy, after the parts it needs, with
 //! their patches put together only where they fit.
-use super::{Manager, Member, Notice, lock};
+use super::{Manager, Member, Notice, admission::GOAL_FULL, lock};
 use crate::{
     history::{self, Integration},
     patches::{listed, paths},
@@ -935,6 +935,7 @@ impl Manager {
                     }
                 }
             }
+            let mut full = false;
             for &at in &order {
                 if cancelled || group.parts[at].state != PartState::Waiting {
                     continue;
@@ -956,21 +957,34 @@ impl Manager {
                     continue;
                 }
                 self.start_part(&mut group, &req, &order, at, &done).await;
+                // The goal's agents are all at work: it waits, as for any other place.
+                let part = &mut group.parts[at];
+                full = part.error.as_ref().is_some_and(|e| {
+                    e.kind == FailureKind::LimitReached && e.message.starts_with(GOAL_FULL)
+                });
+                if full {
+                    (part.state, part.error) = (PartState::Waiting, None);
+                }
                 // That may have waited long for Git or for the accounts' status.
                 if self.told_to_stop(&group.id) {
                     continue 'pass;
                 }
+                if full {
+                    break;
+                }
             }
             let saved = self.save_group(&group).is_ok();
-            if !group.parts.iter().any(|p| p.state == PartState::Running) {
+            if !full && !group.parts.iter().any(|p| p.state == PartState::Running) {
                 break;
             }
             // Each save syncs the disk and holds up this core, so without a change
-            // only one that failed is repeated.
+            // only one that failed is repeated soon. An agent outside the group can
+            // free the goal's place unseen, so that is tried again now and then.
+            let again = Duration::from_secs(if saved { 5 } else { 1 });
             let at = tokio::select! {
                 at = ended.recv() => at,
                 () = self.until_stopped(&group.id, &mut stopped), if !cancelled => None,
-                () = tokio::time::sleep(Duration::from_secs(1)), if !saved => None,
+                () = tokio::time::sleep(again), if full || !saved => None,
             };
             let Some(at) = at else { continue };
             let part = &mut group.parts[at];

@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 pub struct Changes {
     /// The files as they are now; None outside a repository.
     pub tree: Option<String>,
+    /// The repository or worktree they are in.
+    #[serde(skip)]
+    pub root: PathBuf,
     /// What differs from `since`, apart from white space.
     pub files: Vec<Changed>,
     /// Without `since`: what is there but not in `tree`, ignored files included,
@@ -218,6 +221,7 @@ async fn changes_with(
     };
     Ok(Changes {
         tree: Some(now),
+        root,
         files,
         left_out,
         incomplete,

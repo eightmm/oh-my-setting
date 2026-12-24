@@ -1085,11 +1085,16 @@ impl Fault {
     }
 }
 
-/// Not waited for: a reply that takes long ends the recording of turns.
+/// The reply does not wait for it, since one that takes long ends the recording of
+/// turns; the end of the core does.
 fn moved(manager: &Arc<Manager>, cwd: String, entry: Option<&crate::history::Entry>) {
     if let Some(entry) = entry {
-        let (manager, files) = (manager.clone(), entry.files.clone());
-        tokio::spawn(async move { manager.note_moved(&cwd, &files).await });
+        let (manager, entry) = (manager.clone(), entry.clone());
+        let noting = manager.noting.clone().try_read_owned();
+        tokio::spawn(async move {
+            manager.note_moved(&cwd, &entry).await;
+            drop(noting);
+        });
     }
 }
 

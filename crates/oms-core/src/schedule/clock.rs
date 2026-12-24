@@ -111,8 +111,9 @@ pub(super) fn clock(text: &str) -> Result<(u8, u8)> {
 /// The moment the local clock shows `wall`, counted as if it were UTC. In the hour
 /// a clock skips, the moment an hour later; in the hour it repeats, the first.
 fn local(wall: i64, offset: Offset) -> Result<i64> {
-    let a = wall - offset(wall)?;
-    let b = wall - offset(a)?;
+    // The offsets of a day before and after: those on both sides of a change.
+    let a = wall - offset(wall - 86_400)?;
+    let b = wall - offset(wall + 86_400)?;
     let fits = |t: i64| -> Result<bool> { Ok(t + offset(t)? == wall) };
     Ok(match (fits(a)?, fits(b)?) {
         (true, true) => a.min(b),
@@ -133,14 +134,16 @@ pub(super) fn daily(at: &str, days: &[Day], t: i64, offset: Offset) -> Result<i6
         date = next(date)?;
     }
     let time = Time::from_hms(hour, minute, 0).map_err(|_| bad_time(at))?;
-    for _ in 0..7 {
+    // Eight: in a repeated hour today's time may lie behind, a week before the next one.
+    for _ in 0..8 {
         if days.is_empty() || days.contains(&Day::of(date.weekday())) {
-            return local(
-                PrimitiveDateTime::new(date, time)
-                    .assume_utc()
-                    .unix_timestamp(),
-                offset,
-            );
+            let wall = PrimitiveDateTime::new(date, time)
+                .assume_utc()
+                .unix_timestamp();
+            let due = local(wall, offset)?;
+            if due > t {
+                return Ok(due);
+            }
         }
         date = next(date)?;
     }

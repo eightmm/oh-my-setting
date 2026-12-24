@@ -47,7 +47,10 @@ the text does not name this case, so automatic use is your decision: add
 
 **agy** accepts use as a subagent of another harness in its unmodified form
 ([FAQ](https://antigravity.google/docs/faq)). **Claude** runs through its own
-CLI; Pi's Anthropic login is not used as a worker.
+CLI; Pi's Anthropic login is not used as a worker. While its worker runs a
+command, the CLI's own sandbox holds an empty `config.lock` in the repository's Git
+folder (seen with 2.1.358), so `git push -u` and `git config` there say "could not lock
+config file" until that command ends. Try again then; do not delete the file.
 
 **Pi runs** inside a boundary from OMS, because it has none of its own: its
 working folder "does not prevent commands from accessing other paths". The

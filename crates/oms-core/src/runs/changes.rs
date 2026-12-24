@@ -195,7 +195,8 @@ impl Manager {
         // `cd web && npm test` misses what is in `web`.
         let words = command.split(|c: char| c.is_whitespace() || "'\";&|()=".contains(c));
         let into = words.filter_map(|w| history::lexical(&start.join(w)));
-        let into = into.filter(|p| p.starts_with(repo) && p.is_dir()).take(8);
+        let into = into.filter(|p| *p != start && p.starts_with(repo) && p.is_dir());
+        let into = into.take(8);
         let places: std::collections::BTreeSet<_> = [repo.to_path_buf(), start.clone()]
             .into_iter()
             .chain(into)
@@ -230,7 +231,9 @@ impl Manager {
         let ignored = workspace::git_with(repo, &["check-ignore", "-z", "--stdin"], &[], asked);
         let ignored = tokio::time::timeout(PATIENCE, ignored).await.ok()?.ok()?;
         let mut names: Vec<_> = ignored.trim_end().split_terminator('\0').collect();
-        names.sort_unstable();
+        // Not what lies in another of them; as paths, so that it follows that one.
+        names.sort_unstable_by(|a, b| Path::new(a).cmp(Path::new(b)));
+        names.dedup_by(|b, a| Path::new(b).starts_with(a));
         let names = crate::patches::listed(&names, MOST);
         let mut hint = format!("Git ignores these folders, so its copy lacks them: {names}.");
         if placed {
@@ -277,7 +280,8 @@ impl Manager {
         if let (None, Some(tree)) = (since, &seen.tree) {
             let mut looks = lock(&self.looks);
             let unseen = std::mem::take(&mut seen.left_out);
-            looks.push_front((tree.clone(), history::Start { at, unseen }));
+            let key = (seen.root.clone(), tree.clone());
+            looks.push_front((key, history::Start { at, unseen }));
             if looks.len() > LOOKS {
                 looks.truncate(LOOKS);
                 self.forgot.store(true, Ordering::Relaxed);
@@ -299,8 +303,11 @@ impl Manager {
     }
 
     pub async fn record_turn(&self, turn: &history::Turn) -> Result<history::Recorded> {
+        let history = self.history(&turn.cwd).await?;
         let looks = lock(&self.looks).clone();
-        let start = looks.into_iter().find(|(tree, _)| *tree == turn.since);
+        let start = looks
+            .into_iter()
+            .find(|((root, tree), _)| root == history.root() && *tree == turn.since);
         // Without it a file that was only ignored would pass for a new one.
         let (_, start) = start.ok_or_else(|| {
             Failure::invalid(if self.forgot.load(Ordering::Relaxed) {
@@ -309,7 +316,7 @@ impl Manager {
                 "the OMS core was restarted during this turn".into()
             })
         })?;
-        self.history(&turn.cwd).await?.record(turn, &start).await
+        history.record(turn, &start).await
     }
 
     /// The step behind a change, or behind what a write run produced.

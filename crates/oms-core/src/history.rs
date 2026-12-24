@@ -328,6 +328,10 @@ impl History {
         })
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     fn file(&self) -> PathBuf {
         self.dir.join(&self.key).with_extension("json")
     }

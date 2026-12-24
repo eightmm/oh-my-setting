@@ -163,26 +163,38 @@ impl Finder<'_> {
                 continue;
             }
             // A justfile recipe may take parameters; a Makefile rule may name several targets.
-            let name = head.trim().trim_start_matches('@');
-            let name = name.split_whitespace().next().unwrap_or("");
-            let plain = !name.is_empty()
-                && name
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
-            if !plain || ["set", "alias", "export", "import", "mod"].contains(&name) {
+            let mut names = head.split_whitespace();
+            let first = names.next().unwrap_or("");
+            let first = if runner == "just" {
+                first.trim_start_matches('@')
+            } else {
+                first
+            };
+            if ["set", "alias", "export", "import", "mod"].contains(&first) {
                 continue;
             }
-            let Some(what) = target(name, dir) else {
-                continue;
-            };
-            let source = format!("{path}:{}", n + 1);
-            self.add(
-                dir,
-                &format!("{runner} {name}"),
-                what,
-                Rank::Defined,
-                source,
-            );
+            let more = (runner == "make").then_some(names);
+            let targets = std::iter::once(first).chain(more.into_iter().flatten());
+            for name in targets {
+                let plain = !name.is_empty()
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b));
+                if !plain {
+                    continue;
+                }
+                let Some(what) = target(name, dir) else {
+                    continue;
+                };
+                let source = format!("{path}:{}", n + 1);
+                self.add(
+                    dir,
+                    &format!("{runner} {name}"),
+                    what,
+                    Rank::Defined,
+                    source,
+                );
+            }
         }
     }
 

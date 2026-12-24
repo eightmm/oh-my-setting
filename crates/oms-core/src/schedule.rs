@@ -480,6 +480,13 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
         When::At { at } => Some(*at),
         when => when.after(now, offset)?,
     };
+    if let (Some(due), Some(until)) = (next_due, until)
+        && due >= until
+    {
+        return Err(Failure::invalid(
+            "it would end before it first starts; give an `until` after that",
+        ));
+    }
     Ok(Schedule {
         schema: SCHEMA,
         id: new_id(),
