@@ -1934,6 +1934,12 @@ fn another_provider_goes_on_with_the_files_and_what_was_asked() {
     ]);
     let run = c.finish("again FAKE=look", json!({"continue_run": id}));
     assert_eq!(run["changed_files"], first["changed_files"]);
+    // Nor are edits lost that the user made to it.
+    rig.git(&["stash", "pop"]);
+    fs::write(rig.repo.join("a.txt"), "changed, and by me\n").unwrap();
+    let run = c.finish("again FAKE=look", json!({"continue_run": id}));
+    assert!(run["summary"].to_string().contains("and by me"), "{run}");
+    rig.git(&["checkout", "-q", "a.txt"]);
     rig.git(&["apply", first["patch"].as_str().unwrap()]);
     fs::write(rig.repo.join("later.txt"), "mine\n").unwrap();
     let run = c.finish("more FAKE=put PUT=c", json!({"continue_run": id}));
@@ -2041,6 +2047,14 @@ fn a_follow_up_goes_on_from_the_run_that_worked_and_is_told_what_happened() {
         made["id"].as_str().unwrap()
     );
     assert!(route.contains(&said), "{route}");
+
+    // One that left nothing has no part in it.
+    let none = c.finish("FAKE=ok", write("codex"));
+    let own = json!({"continue_run": none["id"], "provider": "claude"});
+    let own = c.finish("FAKE=edit", own);
+    let check = json!({"action": "verify", "of": own["id"], "provider": "codex"});
+    let route = c.finish("check it", check)["route"].to_string();
+    assert!(!route.contains("not independent"), "{route}");
 
     if boundary() {
         let mut ask = write("agy");

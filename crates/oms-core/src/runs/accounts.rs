@@ -845,9 +845,9 @@ impl Manager {
         let mut wanted: Vec<&str> = Vec::new();
         for id in ids {
             // A follow-up stays with the account that holds its session.
-            let id = match req.continue_run {
-                Some(_) => id,
-                None => self.switched(id, &req.accounts)?,
+            let id = match (&req.continue_run, &req.provider) {
+                (Some(_), Some(_)) => id,
+                _ => self.switched(id, &req.accounts)?,
             };
             let login = self.cfg.login(id)?;
             if only
@@ -1023,7 +1023,8 @@ impl Manager {
     pub(super) async fn park(
         &self,
         id: &str,
-        req: &RunRequest,
+        // With whether the caller named the model.
+        (req, named): (&RunRequest, bool),
         refused: &mut Failure,
         parked: &mut Option<(i64, u32)>,
         cancelled: &mut watch::Receiver<bool>,
@@ -1042,7 +1043,9 @@ impl Manager {
         // A core that ends meanwhile starts it again from this, with the waits so far.
         let unpaid = self.cfg.billing.never_pay;
         let from = lock(&self.live).get(id).and_then(|l| l.from.clone());
-        let kept = serde_json::json!({"request": req, "since": since, "parks": times,
+        let mut again = req.clone();
+        again.model = again.model.filter(|_| named);
+        let kept = serde_json::json!({"request": again, "since": since, "parks": times,
             "unpaid": unpaid, "from": from});
         let _ = self.store.put(id, "request.json", &kept.to_string());
         let parked = self.update(id, |run| {

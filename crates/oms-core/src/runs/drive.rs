@@ -122,7 +122,7 @@ impl Manager {
                 Err(mut e) => {
                     drop(permit);
                     match self
-                        .park(id, &req, &mut e, &mut parked, &mut cancelled)
+                        .park(id, (&req, named), &mut e, &mut parked, &mut cancelled)
                         .await
                     {
                         Ok(true) => continue 'admit,
@@ -294,7 +294,7 @@ impl Manager {
                                 return finish(snapshot(), RunStatus::Failed, Some(e));
                             }
                             return match self
-                                .park(id, &req, &mut e, &mut parked, &mut cancelled)
+                                .park(id, (&req, named), &mut e, &mut parked, &mut cancelled)
                                 .await
                             {
                                 Ok(true) => continue 'admit,
@@ -367,7 +367,7 @@ impl Manager {
                     && let Some(author) = &author
                 {
                     // A patch that others went on with is theirs too: the closest tells.
-                    let row = self.before(&author.id);
+                    let row = self.held(author);
                     let mut notes = row.iter().map(|a| crate::verify::independence(a, &ran));
                     let not = notes.find(|n| n.starts_with("not independent"));
                     let note = not.unwrap_or_else(|| crate::verify::independence(author, &ran));
@@ -458,7 +458,7 @@ impl Manager {
                     });
                 }
                 match self
-                    .park(id, &req, &mut e, &mut parked, &mut cancelled)
+                    .park(id, (&req, named), &mut e, &mut parked, &mut cancelled)
                     .await
                 {
                     Ok(true) => {

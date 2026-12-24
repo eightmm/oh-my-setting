@@ -75,11 +75,22 @@ impl Manager {
         let mut row: Vec<RunRecord> = Vec::new();
         let mut next = Some(id.to_string());
         while let Some(run) = next.take().and_then(|id| self.get(&id).ok())
-            && row.len() < 8
+            && row.len() < 64
         {
             next.clone_from(&run.continues);
             row.push(run);
         }
+        row
+    }
+
+    /// The runs whose changes the patch of `run` holds, itself first.
+    pub(super) fn held(&self, run: &RunRecord) -> Vec<RunRecord> {
+        let base = self.store.base(&run.id);
+        let mut row = self.before(&run.id);
+        row.retain(|r| r.id == run.id || r.patch.is_some());
+        let same = |r: &&RunRecord| base.is_some() && self.store.base(&r.id) == base;
+        let most = row.iter().take_while(same).count().max(1);
+        row.truncate(most);
         row
     }
 
@@ -96,16 +107,18 @@ impl Manager {
     /// with it and holds its changes.
     pub(crate) fn heir(&self, id: &str) -> Result<RunRecord> {
         let mut run = self.get(id)?;
-        for _ in 0..8 {
-            let Some(Verdict::Superseded) = run.verdict else {
-                break;
-            };
-            let next = self.list(None, 200)?.into_iter().find(|r| {
-                let holds = r.status == RunStatus::Succeeded || r.verdict == run.verdict;
-                r.continues.as_deref() == Some(&run.id) && r.patch.is_some() && holds
+        if run.verdict == Some(Verdict::Superseded) {
+            let mut later = self.list(None, 200)?;
+            later.retain(|r| {
+                r.status == RunStatus::Succeeded
+                    && r.verdict != run.verdict
+                    && r.continues.is_some()
+                    && self.held(r).iter().any(|held| held.id == id)
             });
-            let Some(next) = next else { break };
-            run = next;
+            let used = later.iter().position(|r| r.applied_at.is_some());
+            if !later.is_empty() {
+                run = later.swap_remove(used.unwrap_or(0));
+            }
         }
         Ok(run)
     }
@@ -206,12 +219,7 @@ impl Manager {
             run.route
                 .push(format!("continues {first}: nothing has changed since"));
         }
-        let base = self.store.base(&run.id);
-        let before = self.before(&first);
-        for old in before.iter().filter(|r| r.patch.is_some()) {
-            if base.is_none() || self.store.base(&old.id) != base {
-                break;
-            }
+        for old in self.held(run).iter().skip(1) {
             if !failed && !old.decided() {
                 let _ = self.judge(&old.id, Verdict::Superseded);
             }
@@ -225,20 +233,18 @@ impl Manager {
         let Some(root) = run.root.filter(|_| run.patch.is_some()) else {
             return false;
         };
-        let mut look = history::Request {
+        let look = history::Request {
             id: id.into(),
             cwd: root,
             forward: true,
             dry_run: true,
             ..Default::default()
         };
-        if self.revert(&look).await.is_ok_and(|seen| seen.already) {
-            return true;
-        }
-        // Edited since: it could still be taken out.
-        look.forward = false;
-        let out = |seen: history::Outcome| !seen.already && seen.conflicts.is_empty();
-        run.applied_at.is_some() && self.revert(&look).await.is_ok_and(out)
+        // Where it no longer fits after it was put in, the user edited it.
+        let edited =
+            |seen: &history::Outcome| run.applied_at.is_some() && !seen.conflicts.is_empty();
+        let seen = self.revert(&look).await;
+        seen.is_ok_and(|seen| seen.already || edited(&seen))
     }
 
     /// Stores what a write worker changed, finished or not, then drops its copy.
