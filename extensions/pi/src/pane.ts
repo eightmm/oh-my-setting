@@ -314,7 +314,7 @@ export class Pane {
 		this.smaller = undefined;
 		this.checked = 0;
 		const { placed, need, size } = this;
-		if (this.gone || !this.id || !need || placed?.at !== "above" || !this.window) return;
+		if (this.gone || !this.id || !need || placed?.at !== "above") return;
 		await this.moveTo("above", { at: "above", size: above(need(size[0]), this.window, this.fixed) }).catch(() => {});
 	}
 
@@ -325,8 +325,6 @@ export class Pane {
 		if (size[1] !== placed.size) return this.check();
 		if (this.pinned || this.busy) return;
 		const now = Date.now();
-		// One kept over /reload from an older version learns its window there first.
-		if (!this.window) return this.following ? undefined : this.wake(now);
 		const { at, smaller } = due(placed.size, above(need(size[0]), this.window, this.fixed), this.smaller, now, this.shrink);
 		this.smaller = smaller;
 		if (at === undefined) {

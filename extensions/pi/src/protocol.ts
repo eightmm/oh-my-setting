@@ -302,7 +302,6 @@ export interface Goal {
 	objective: string;
 	check: string | null;
 	ci: boolean;
-	head?: string | null;
 	items: { text: string; command: string | null; worker?: string; done: boolean; evidence: string | null; verified: boolean; run?: string | null; verification?: Verification }[];
 	stop_when: string | null;
 	cwd: string;

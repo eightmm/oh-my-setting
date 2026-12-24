@@ -632,8 +632,8 @@ per-login bills, cache savings or evidence of future cache reuse.
 
 `oms_status` with `about: "recap"` tells where the work stands, to pick it up after `/resume`,
 a handoff, another model or a compaction. It is made of what is already kept and asks no
-model: the session's goal, where the core keeps one (its objective, state, turns and last
-check); the goal, what is left and the next step
+model: the session's goal (its objective, state, turns and last check), that none is set, or
+why it cannot be read; the goal, what is left and the next step
 of the last handoff brief on this branch; the repository and its uncommitted files, GitHub's last answer
 for the commit, this session's running, failed and finished agents and jobs (a few of each),
 patches and paid approvals that wait for the user, and the last record of each benchmark.

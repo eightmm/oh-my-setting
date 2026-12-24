@@ -222,10 +222,10 @@ test("a pane above follows its content, but not once the user gave it a height, 
 		let rows = 2;
 		const pane = new Pane(() => Array.from({ length: rows }, (_, at) => `row ${at}`), () => {});
 		pane.need = () => rows;
-		await pane.open({ at: "above", size: 4 });
 		// As `Hud` places it.
-		const found = await area(pane.id);
+		const found = await area();
 		Object.assign(pane, { window: found?.height, area: `${found?.width} ${found?.height}` });
+		await pane.open({ at: "above", size: 4 });
 		const side = () => tmux("display", "-p", "-t", pane.id, "#{pane_height}");
 		await until("its first frame", () => tmux("capture-pane", "-p", "-t", pane.id).startsWith("row 0"));
 		const grown = Date.now();
@@ -262,9 +262,10 @@ test("a pane above shrinks once its content has needed fewer rows for a while, a
 		pane.need = () => rows;
 		// Long enough that a slow machine's late timers cannot make the flapping below look settled.
 		pane.shrink = 2500;
-		await pane.open({ at: "above", size: 6 });
-		const found = await area(pane.id);
+		// As `Hud` places it.
+		const found = await area();
 		Object.assign(pane, { window: found?.height, area: `${found?.width} ${found?.height}` });
+		await pane.open({ at: "above", size: 6 });
 		const side = () => tmux("display", "-p", "-t", pane.id, "#{pane_height}");
 		await until("its first frame", () => tmux("capture-pane", "-p", "-t", pane.id).startsWith("row 0"));
 		// Content that comes and goes sooner than that leaves it as it is.
