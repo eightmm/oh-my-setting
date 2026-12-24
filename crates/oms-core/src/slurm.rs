@@ -177,10 +177,16 @@ fn output(pattern: &str, job: &Job, raw: &str) -> Option<String> {
 
 /// The rows of `squeue`, and how many lines were none: a job's name can hold any byte.
 pub fn queue(text: &str) -> Result<(Vec<Job>, usize), String> {
+    let (all, odd) = listed(text)?;
+    Ok((all.into_iter().map(|l| l.job).collect(), odd))
+}
+
+/// The rows of `squeue` as [`queue`] reads them, each with what [`Listed`] adds.
+pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
     if let Some(error) = text.lines().find(|l| l.starts_with("squeue: ")) {
         return Err(plain(error));
     }
-    let (mut jobs, mut odd) = (Vec::new(), 0);
+    let (mut all, mut odd) = (Vec::new(), 0);
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let parts: Vec<_> = line.split(SEPARATOR).collect();
         let count = |t: &str| t.parse::<u64>().unwrap_or(0);
@@ -252,59 +258,72 @@ pub fn queue(text: &str) -> Result<(Vec<Job>, usize), String> {
             job.exit = exit(code);
         }
         job.output = output(out, &job, raw);
-        jobs.push(job);
+        // The parts of a heterogeneous job are numbered on from its first.
+        let part = match (raw.parse::<u64>(), whole_of.parse::<u64>()) {
+            (Ok(raw), Ok(first)) if first != 0 && raw >= first => Some((raw - first).to_string()),
+            _ => None,
+        };
+        all.push(Listed { job, part });
     }
-    Ok((jobs, odd))
+    Ok((all, odd))
+}
+
+/// One row of `sacct`: the id without its suffix, whether that was a part's, the
+/// resources, and the job.
+fn row(line: &str) -> Option<(&str, bool, &str, Job)> {
+    let parts: Vec<_> = line.split(SEPARATOR).collect();
+    let &[
+        id,
+        state,
+        partition,
+        nodes,
+        cpus,
+        tres,
+        elapsed,
+        limit,
+        submitted,
+        code,
+        directory,
+        name,
+    ] = &parts[..]
+    else {
+        return None;
+    };
+    // `7+1` is a part of a heterogeneous job, `7_1` a task of an array.
+    let is_part = id.contains('+');
+    let (id, task) = match id.split_once(['_', '+']) {
+        Some((id, task)) => (id, Some(task.trim_matches(['[', ']']).to_string())),
+        None => (id, None),
+    };
+    let job = Job {
+        id: plain(id),
+        name: plain(name),
+        // `CANCELLED by 1000`.
+        state: plain(state.split(' ').next().unwrap_or_default()),
+        partition: plain(partition),
+        nodes: nodes.parse().unwrap_or(0),
+        cpus: cpus.parse().unwrap_or(0),
+        gpus: counted(tres, "gres/gpu").and_then(|n| n.parse().ok()),
+        gpu_type: gpu_type(&[tres]),
+        memory: counted(tres, "mem").map(plain),
+        elapsed: plain(elapsed),
+        limit: seconds(limit),
+        submitted_at: submitted.parse().ok(),
+        exit: exit(code),
+        directory: plain(directory),
+        task,
+        ..Job::default()
+    };
+    Some((id, is_part, tres, job))
 }
 
 /// The rows of `sacct`, the last attempt of each job. Empty where a cluster keeps
 /// no accounts.
 pub fn history(text: &str) -> Vec<Job> {
-    let mut last = BTreeMap::new();
-    for line in text.lines() {
-        let parts: Vec<_> = line.split(SEPARATOR).collect();
-        let &[
-            id,
-            state,
-            partition,
-            nodes,
-            cpus,
-            tres,
-            elapsed,
-            limit,
-            submitted,
-            code,
-            directory,
-            name,
-        ] = &parts[..]
-        else {
-            continue;
-        };
-        let (id, task) = match id.split_once(['_', '+']) {
-            Some((id, task)) => (id, Some(task.trim_matches(['[', ']']).to_string())),
-            None => (id, None),
-        };
-        let job = Job {
-            id: plain(id),
-            name: plain(name),
-            // `CANCELLED by 1000`.
-            state: plain(state.split(' ').next().unwrap_or_default()),
-            partition: plain(partition),
-            nodes: nodes.parse().unwrap_or(0),
-            cpus: cpus.parse().unwrap_or(0),
-            gpus: counted(tres, "gres/gpu").and_then(|n| n.parse().ok()),
-            gpu_type: gpu_type(&[tres]),
-            memory: counted(tres, "mem").map(plain),
-            elapsed: plain(elapsed),
-            limit: seconds(limit),
-            submitted_at: submitted.parse().ok(),
-            exit: exit(code),
-            directory: plain(directory),
-            task: task.clone(),
-            ..Job::default()
-        };
-        last.insert((id.to_string(), task), job);
-    }
+    let rows = text.lines().filter_map(row);
+    let last: BTreeMap<_, _> = rows
+        .map(|(id, _, _, job)| ((id, job.task.clone()), job))
+        .collect();
     last.into_values().collect()
 }
 
@@ -407,35 +426,12 @@ fn gpu_type(texts: &[&str]) -> Option<String> {
         .next()
 }
 
-/// The rows of `squeue` as [`queue`] reads them, each with what [`Listed`] adds.
-pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
-    let (mut all, mut odd) = (Vec::new(), 0);
-    for line in text.lines() {
-        let (jobs, bad) = queue(line)?;
-        odd += bad;
-        let Some(job) = jobs.into_iter().next() else {
-            continue;
-        };
-        let parts: Vec<_> = line.split(SEPARATOR).collect();
-        // The parts of a heterogeneous job are numbered on from its first.
-        let part = match (parts[2].parse::<u64>(), parts[3].parse::<u64>()) {
-            (Ok(raw), Ok(first)) if first != 0 && raw >= first => Some((raw - first).to_string()),
-            _ => None,
-        };
-        all.push(Listed { job, part });
-    }
-    Ok((all, odd))
-}
-
 /// The rows of `sacct` as [`history`] reads them, each with what [`Listed`] adds:
 /// only jobs that ended. What waits and runs is the queue's to say; a requeued task
 /// of an array waits in both, and only `squeue` knows the range it belongs to.
 pub fn accounted(text: &str) -> Vec<Listed> {
     let mut all = BTreeMap::new();
-    for line in text.lines() {
-        let Some(job) = history(line).pop() else {
-            continue;
-        };
+    for (_, is_part, tres, job) in text.lines().filter_map(row) {
         let ended = matches!(
             job.phase(),
             Phase::Done | Phase::Failed | Phase::Broken | Phase::Cancelled
@@ -443,14 +439,12 @@ pub fn accounted(text: &str) -> Vec<Listed> {
         if !ended {
             continue;
         }
-        let parts: Vec<_> = line.split(SEPARATOR).collect();
-        // `7+1` is a part of a heterogeneous job, `7_1` a task of an array.
-        let (task, part) = match parts[0].contains('+') {
+        let (task, part) = match is_part {
             true => (None, job.task.clone()),
             false => (job.task.clone(), None),
         };
         // What was given to it, and no GPU among it.
-        let gpus = job.gpus.or((!parts[5].is_empty()).then_some(0));
+        let gpus = job.gpus.or((!tres.is_empty()).then_some(0));
         let job = Job { task, gpus, ..job };
         let key = (job.id.clone(), job.task.clone(), part.clone());
         all.insert(key, Listed { job, part });

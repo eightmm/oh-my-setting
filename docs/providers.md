@@ -79,8 +79,8 @@ for the worker.
   `~/.config/gh`, `~/.pi`, `~/.codex`, `~/.claude`), even one named outright
   or reached through a link; Pi's status names each.
 - A `verify` command that failed says which folders Git ignores its copy lacks, at
-  the top of the repository and where it started, such as a Python environment,
-  and how to show one read-only: its full path in `sandbox_read`, a restart of OMS,
+  the top of the repository, where it started and in folders it names, such as a
+  Python environment, and how to show one read-only: its full path in `sandbox_read`, a restart of OMS,
   and `cd` to the repository's path at the start of the command. It leaves the second
   part out where that path does not hold the copy's files. That the check failed for
   this reason is not claimed.

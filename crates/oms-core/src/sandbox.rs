@@ -619,11 +619,6 @@ mod tests {
         std::fs::write(home.join(".venv/python"), "venv\n").unwrap();
         std::fs::create_dir_all(home.join(".nvm/versions/node/v1/etc")).unwrap();
         std::fs::write(home.join(".nvm/versions/node/v1/etc/npmrc"), "private\n").unwrap();
-        // A socket of the host, as a desktop session or a container daemon has,
-        // outside what is shown and inside a folder that is.
-        let socket = base.join("host.sock");
-        let _listening = UnixListener::bind(&socket).unwrap();
-        let _shown = UnixListener::bind(home.join(".venv/shown.sock")).unwrap();
         let bwrap = match check(&base, Some(&home), &[]).await {
             Ok(bwrap) => bwrap,
             Err(why) => {
@@ -631,6 +626,11 @@ mod tests {
                 return required(&why);
             }
         };
+        // A socket of the host, as a desktop session or a container daemon has,
+        // outside what is shown and inside a folder that is.
+        let socket = base.join("host.sock");
+        let _listening = UnixListener::bind(&socket).unwrap();
+        let _shown = UnixListener::bind(home.join(".venv/shown.sock")).unwrap();
         std::fs::write(copy.join(".git"), "gitdir: elsewhere\n").unwrap();
         let script = r#"echo in >"$0/in"
             echo out >"$1/out" 2>/dev/null && echo wrote-outside

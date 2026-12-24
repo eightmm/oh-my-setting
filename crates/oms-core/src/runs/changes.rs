@@ -178,8 +178,8 @@ impl Manager {
     }
 
     /// The folders that Git ignores, so that `copy` lacks them, at the top of the
-    /// repository and where the command started. Not those it made itself, nor
-    /// those `sandbox_read` shows to a command that names the repository.
+    /// repository, where the command started and in folders it names. Not those it made
+    /// itself, nor those `sandbox_read` shows to a command that names the repository.
     async fn unseen(&self, copy: &Checkout, command: &str) -> Option<String> {
         const MOST: usize = 6;
         const PATIENCE: Duration = Duration::from_secs(5);
@@ -192,8 +192,14 @@ impl Manager {
         // Elsewhere that path holds the user's own files, or none: no check belongs there.
         let placed = crate::sandbox::placed(&copy.path, repo, &readable);
         let named = placed && command.contains(repo.to_str()?);
-        let mut places = vec![repo, start.as_path()];
-        places.dedup();
+        // `cd web && npm test` misses what is in `web`.
+        let words = command.split(|c: char| c.is_whitespace() || "'\";&|()=".contains(c));
+        let into = words.filter_map(|w| history::lexical(&start.join(w)));
+        let into = into.filter(|p| p.starts_with(repo) && p.is_dir()).take(8);
+        let places: std::collections::BTreeSet<_> = [repo.to_path_buf(), start.clone()]
+            .into_iter()
+            .chain(into)
+            .collect();
         let entries = places.iter().flat_map(|p| {
             std::fs::read_dir(p)
                 .into_iter()
