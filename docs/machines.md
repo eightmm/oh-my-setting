@@ -79,7 +79,7 @@ oms on lab --submit -- --gpus=2 --time=4:00:00 train.sh     # what follows goes 
 oms attach m6b1f…                   # waits for it, also after the connection broke
 oms attach m6b1f… --get results     # fetches files here, each once, and prints their directory
 oms attach m6b1f… --stop            # ends exactly this command or job
-oms attach m6b1f… --forget          # drops only the record here
+oms attach m6b1f… --forget          # drops only the record here, and gives up results not fetched yet
 ```
 
 In Pi you just say so; the agent finds the machines, limits and commands in `oms_machines`.
@@ -94,7 +94,8 @@ Submodules arrive empty and Git LFS files as pointers. The code goes over SSH to
 never through a hosting service.
 
 Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
-not finished with, whose output was not read here yet, or that holds a changed file or a new one
+not finished with, whose output was not read here yet, whose results named in the configuration were not
+all fetched, or that holds a changed file or a new one
 Git does not ignore, is never given to another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
 `target/` or `__pycache__`, so builds go on where they stopped; the code is sent only once, and
 Git's objects are shared by all copies of a project, the files of each copy are not. As in any
@@ -112,7 +113,8 @@ oms cleanup --yes                                    # removes those, and says w
 
 A copy may go only if OMS made it, its files are exactly those of its commit, and every run that
 used it has ended and its output was read here (`on` or `attach` to its end; `attach --stop` shows
-no output, so `attach` it once more). One that holds only ignored files is kept and shown as such,
+no output, so `attach` it once more). With `[projects.NAME.results]`, its named results must be here too, or
+be too large to come by themselves; `attach ID --forget` gives up the rest and lets the copy go. One that holds only ignored files is kept and shown as such,
 with its size under `--size`, for you to decide. A job has ended when Slurm no longer lists it, so
 a requeued job keeps its copy; while the queue cannot be read, every copy with a job is kept. A job
 that Slurm started again after its output was read, as when it was requeued, counts as unread

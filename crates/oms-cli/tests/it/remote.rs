@@ -1546,6 +1546,192 @@ fn used_by<'a>(copies: &'a [Value], id: &str) -> &'a Value {
 fn there(copy: &Value) -> bool {
     Path::new(copy["path"].as_str().unwrap()).exists()
 }
+/// Adds what comes back by itself to the settings.
+fn results(rig: &Rig, files: &[&str]) {
+    let text = rig.read(".config/oms/config.toml");
+    let files = json!(files);
+    rig.config(&format!(
+        "{text}\n[projects.repo.results]\nfiles = {files}\nmax_mb = 1"
+    ));
+    rig.put("repo/.gitignore", "out/\n");
+}
+/// What is known here of the files of a run, by the name of their directory.
+fn manifest(rig: &Rig, name: &str) -> Value {
+    let text = rig.read(&format!(".local/state/oms/remote/files/{name}.json"));
+    let mut all: Value = serde_json::from_str(&text).unwrap();
+    all["path"] = json!(rig.home.join(".local/state/oms/remote/files").join(name));
+    all
+}
+
+#[test]
+fn named_results_come_back_and_their_copy_waits() {
+    let rig = rig();
+    let run_file = rig.home.join("far/scratch/$OMS_RUN.json");
+    results(&rig, &["out", "!out/*.ckpt", run_file.to_str().unwrap()]);
+    let script = |more: &str| {
+        format!(
+            "mkdir -p out/deep ~/scratch; echo 1 > out/deep/r.json; echo x > out/a.ckpt; \
+             echo x > out/deep/b.ckpt; truncate -s 5M out/big; echo $OMS_RUN > ~/scratch/$OMS_RUN.json; \
+             echo $OMS_RUN >> ~/starts; echo said; {more}"
+        )
+    };
+    let first = rig.cli(&["on", "lab", "--", &script("exit 3")]);
+    let one = id(&first);
+    assert_eq!((first.status.code(), &*out(&first)), (Some(3), "said\n"));
+    let all = manifest(&rig, &one);
+    assert_eq!(all["collected"], "complete", "{all:#}");
+    assert_eq!(all["files"].as_array().unwrap().len(), 4, "{all:#}");
+    assert_eq!(came(&all, "out/deep/r.json"), "1\n");
+    assert_eq!(came(&all, &format!("{one}.out")), "said\n");
+    let scratch = rig.home.join(format!("far/scratch/{one}.json"));
+    let scratch = scratch.to_str().unwrap().trim_start_matches('/');
+    assert_eq!(came(&all, scratch), format!("{one}\n"));
+    let big = file(&all, "out/big");
+    assert_eq!(
+        (&big["level"], &big["size"], &big["name"]),
+        (&json!("remote_only"), &json!(5 << 20), &Value::Null)
+    );
+    let said = err(&first);
+    let big = format!("{}/out/big (5 MB)", place(&first));
+    assert!(
+        said.contains("results: 3 files in") && said.contains(&big),
+        "{said}"
+    );
+    // All of it is settled: following it again fetches nothing, and its copy is free.
+    let before = connections(&rig);
+    assert_eq!(rig.cli(&["attach", &one]).status.code(), Some(3));
+    assert_eq!(connections(&rig), before + 1);
+
+    // The machine goes away before the results came. The run is what it was.
+    let away = "echo 'ssh: connect to host lab.invalid port 22: Connection timed out' > ~/../far.fail; exit 3";
+    let second = rig.cli(&["on", "lab", "--", &script(away)]);
+    assert_eq!(place(&second), place(&first));
+    assert_eq!((second.status.code(), &*out(&second)), (Some(3), "said\n"));
+    let two = id(&second);
+    let said = err(&second);
+    assert!(said.contains("results not fetched yet: ssh:"), "{said}");
+    assert_eq!(run(&rig, &two)["exit_code"], 3);
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
+    let state = |id: &str| {
+        let all = copies(&rig, &["storage"]);
+        let runs = used_by(&all, id)["runs"].as_array().unwrap().clone();
+        let run = runs.into_iter().find(|r| r["id"] == id).unwrap();
+        (run["stage"].clone(), run["results"].clone())
+    };
+    assert_eq!(state(&one), (json!("read"), json!("complete")));
+    assert_eq!(state(&two), (json!("unread"), json!("partial")));
+
+    // Its copy waits: the next run gets another one, and no cleanup takes it.
+    let third = rig.cli(&["on", "lab", "--", &script(away)]);
+    let three = id(&third);
+    assert_ne!(place(&third), place(&second));
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
+    // The connection breaks inside the log, and the results still come once.
+    rig.put("far.cut", "700");
+    let more = rig.cli(&["attach", &two]);
+    assert_eq!(more.status.code(), Some(3), "{more:?}");
+    assert_eq!(came(&manifest(&rig, &two), "out/deep/r.json"), "1\n");
+    assert_eq!(state(&two), (json!("read"), json!("complete")));
+    let starts = rig.read("far/starts");
+    assert_eq!(starts.lines().filter(|l| *l == two).count(), 1);
+
+    // The user gives up what did not come of the third: its copy is free again.
+    fs::remove_dir_all(Path::new(&place(&third)).join("out")).unwrap();
+    let keep = copies(&rig, &["cleanup", "--yes"]);
+    let kept = used_by(&keep, &three);
+    assert!(there(kept), "{kept}");
+    let why = kept["keep"].as_str().unwrap();
+    assert!(why.contains("were not all fetched"), "{why}");
+    assert!(rig.cli(&["attach", &three, "--forget"]).status.success());
+    let gone = copies(&rig, &["cleanup", "--yes"]);
+    assert!(!there(used_by(&gone, &three)), "{gone:?}");
+    let shown = out(&rig.cli(&["storage", "--machine", "lab"]));
+    assert!(shown.contains("output read, results fetched"), "{shown}");
+    assert!(shown.contains("here: 6 fetched files"), "{shown}");
+    // The user can still have the large file, and that settles nothing anew.
+    let (got, all) = fetched(&rig, &one, &["out/big"]);
+    assert!(got.status.success(), "{got:?}");
+    assert_eq!(all["collected"], "complete");
+}
+
+#[test]
+fn a_pattern_that_nothing_matches_is_named_and_holds_no_copy() {
+    let rig = rig();
+    results(&rig, &["out/*.json", "out/*.jsn"]);
+    // One that failed need not have written any.
+    let failed = rig.cli(&["on", "lab", "--", "exit 4"]);
+    assert_eq!(manifest(&rig, &id(&failed))["collected"], "complete");
+    let good = rig.cli(&["on", "lab", "--", "mkdir out; echo 1 > out/r.json"]);
+    assert!(good.status.success(), "{good:?}");
+    assert_eq!(place(&good), place(&failed));
+    let said = err(&good);
+    assert!(
+        said.contains("results: 2 files in")
+            && said.contains("nothing there matches out/*.jsn")
+            && !said.contains("--forget"),
+        "{said}"
+    );
+    let all = manifest(&rig, &id(&good));
+    assert_eq!(all["collected"], "complete", "{all:#}");
+    assert_eq!(all["files"].as_array().unwrap().len(), 2, "{all:#}");
+    // The next one goes on in the same copy, with what was built there.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let next = rig.cli(&["on", "lab", "--", "echo 2 > out/s.json"]);
+    assert_eq!(place(&next), place(&good));
+    // What the one before wrote is not its result.
+    let all = manifest(&rig, &id(&next));
+    assert_eq!(came(&all, "out/s.json"), "2\n");
+    assert!(!all.to_string().contains("out/r.json"), "{all:#}");
+}
+
+#[test]
+fn a_job_brings_its_log_and_results_for_each_time_it_ran() {
+    let rig = rig();
+    cluster(&rig);
+    results(&rig, &["out/*.json"]);
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    let job = id(&sent);
+    let dir = rig.json(&["machines"])["running"][0]["directory"].clone();
+    let dir = Path::new(dir.as_str().unwrap());
+    fs::create_dir(dir.join("out")).unwrap();
+    let write = |text: &str| fs::write(dir.join("out/r.json"), text).unwrap();
+    fs::write(dir.join("slurm-101.out"), "the log\n").unwrap();
+    set(&rig, "101", 1, "COMPLETED");
+    let text = rig.read("far/slurm/101");
+    let submitted: i64 = text.lines().nth(7).unwrap().parse().unwrap();
+    let read = rig.home.join(format!(".local/state/oms/remote/{job}.read"));
+    let attach = |at: i64| {
+        let done = rig.cli(&["attach", &job, "--every", "1"]);
+        assert!(done.status.success(), "{done:?}");
+        let all = manifest(&rig, &format!("{job}-{at}"));
+        (all["collected"].clone(), read.exists(), all)
+    };
+    // Its results are not there yet, so nothing of it counts as read.
+    let (state, read, all) = attach(submitted);
+    assert_eq!((state, read), (json!("partial"), false));
+    assert_eq!(came(&all, "slurm-101.out"), "the log\n");
+
+    // Nobody knows whether it runs again: what comes may change, and comes again.
+    let squeue = "far/slurm/fail.squeue";
+    rig.put(squeue, "Unable to contact slurm controller\n");
+    write("half");
+    let (state, read, all) = attach(submitted);
+    assert_eq!((state, read), (json!("partial"), false));
+    assert_eq!(file(&all, "out/r.json")["provisional"], true);
+    fs::remove_file(rig.home.join(squeue)).unwrap();
+    write("one");
+    let (state, read, all) = attach(submitted);
+    assert_eq!((state, read), (json!("complete"), true));
+    assert_eq!(came(&all, "out/r.json"), "one");
+
+    // Slurm ran it again: that is another attempt, with results of its own.
+    set(&rig, "101", 8, &(submitted + 100).to_string());
+    write("two");
+    let (state, read, next) = attach(submitted + 100);
+    assert_eq!((state, read), (json!("complete"), true));
+    assert_eq!(came(&next, "out/r.json"), "two");
+    assert_eq!(came(&all, "out/r.json"), "one");
+}
 
 #[test]
 fn only_copies_that_hold_nothing_of_value_go_and_only_when_asked() {

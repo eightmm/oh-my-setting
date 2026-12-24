@@ -26,7 +26,8 @@ pub mod storage;
 mod transport;
 
 use accounting::{again, control, look, mine, submits, turn, vet};
-pub use fetch::fetch;
+use fetch::collect;
+pub use fetch::{Collected, fetch, kept};
 pub use records::{forget, load, records, take_over};
 use records::{prune, save};
 pub(crate) use transport::Contact;
@@ -99,6 +100,12 @@ pub struct Record {
     /// What it was given with `--data`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dataset: Option<Dataset>,
+    /// What its project named as results when it began: a later change of the settings
+    /// is not about this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<String>,
+    #[serde(default, skip_serializing_if = "none")]
+    pub results_max_mb: u64,
 }
 
 /// The dataset of a run.
@@ -118,6 +125,10 @@ impl std::fmt::Display for Dataset {
         };
         write!(f, "{}{unsure}", self.id)
     }
+}
+
+fn none(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -386,6 +397,9 @@ pub async fn start(
         Some((name, objects)) => (name.clone(), place(&name, &objects)),
         None => ("-".into(), "none".into()),
     };
+    let results = cfg.results(&project);
+    let patterns = results.iter().flat_map(|r| &r.files);
+    let patterns = patterns.map(|p| p.replace("$OMS_RUN", &id)).collect();
     let mut record = Record {
         id,
         machine: asked.machine.into(),
@@ -413,6 +427,8 @@ pub async fn start(
             id: id.into(),
             checked: false,
         }),
+        results: patterns,
+        results_max_mb: results.map_or(0, |r| r.max_mb),
     };
     let data = |r: &Record| r.dataset.as_ref().map(|d| d.id.clone());
     let twin = records(store).into_iter().find(|r| {
@@ -482,8 +498,25 @@ pub async fn start(
     done?;
     if let Some(limits) = machine.submit.as_ref().filter(|_| asked.submit) {
         vet(&link, &mut record, limits).await?;
+    } else {
+        finish(&link, &record, true, true, on).await;
     }
     Ok(record)
+}
+
+/// Its named results come first, and only then its output counts as read: until both
+/// are here, no other run gets its copy. `shown` is whether its output reached the
+/// user, `sure` whether that was of its last run.
+async fn finish(
+    link: &Link<'_>,
+    record: &Record,
+    shown: bool,
+    sure: bool,
+    on: &mut (dyn FnMut(Event) + Send),
+) {
+    if collect(link, record, sure, on).await && shown && sure {
+        seen(link.store, record);
+    }
 }
 
 /// What OMS started for a project elsewhere: all that lives, and what ended in the
@@ -525,15 +558,14 @@ pub async fn work(
     (all, again)
 }
 
-/// Waits for the end of a job and gives the last part of its output.
+/// Waits for the end of a job and gives the last part of its output. False when that
+/// did not come.
 async fn outlast(
     link: &Link<'_>,
     record: &mut Record,
     every: i64,
-    // Whether what it shows is of the job's last run, so that it counts as read.
-    sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
-) -> Result<()> {
+) -> Result<bool> {
     let (mut told, mut trouble) = (String::new(), None::<Instant>);
     let mut first = true;
     loop {
@@ -564,10 +596,7 @@ async fn outlast(
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
     let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
-        if sure {
-            seen(link.store, record);
-        }
-        return Ok(());
+        return Ok(true);
     };
     let vars = [
         ("DO", "tail"),
@@ -585,16 +614,12 @@ async fn outlast(
         on(Event::Output(b));
         true
     };
-    if let Ok(Contact::Said) = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await
-        && sure
-    {
-        seen(link.store, record);
-    }
-    Ok(())
+    let contact = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await;
+    Ok(matches!(contact, Ok(Contact::Said)))
 }
 
-/// Its output, or the end of a job's, reached the user here: what it left there
-/// may go once its files are as they came.
+/// Its output, or the end of a job's, and its named results reached the user here: what
+/// it left there may go once its files are as they came.
 /// It names where the run was, as it outlives the record.
 /// Of a job, also when Slurm had last submitted it, as a requeue submits it anew, and
 /// when Slurm was asked for what was read, by the cluster's clock (`-` for unknown).
@@ -651,7 +676,10 @@ pub async fn attach(
     }
     if record.slurm.is_some() {
         let sure = again(&link, &mut record, on).await?;
-        outlast(&link, &mut record, every, sure, on).await?;
+        let shown = outlast(&link, &mut record, every, on).await?;
+        finish(&link, &record, shown, sure, on).await;
+    } else {
+        finish(&link, &record, true, true, on).await;
     }
     Ok(record)
 }
@@ -825,7 +853,6 @@ async fn follow(
             }
             (Contact::Said, Some(Word::End(code))) => {
                 record.progress = Progress::Ended(code);
-                seen(link.store, record);
                 return Ok(());
             }
             (Contact::Said, Some(Word::Job(job))) => {
@@ -843,7 +870,6 @@ async fn follow(
                     record.because(&why);
                     return no(why);
                 }
-                seen(link.store, record);
                 return Ok(());
             }
             (Contact::Said, Some(Word::Never)) => {

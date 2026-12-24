@@ -1,6 +1,6 @@
 //! Durable remote runs, adoption of older records and retention.
 
-use super::{Progress, Record, storage};
+use super::{Progress, Record, seen, storage};
 use crate::{
     runs::lock,
     store::{Store, write_atomic},
@@ -189,7 +189,7 @@ static ADOPTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub(super) fn prune(store: &Store) {
     let old = records(store).into_iter().skip(MOST_RECORDS);
     for old in old.filter(|r| !r.live()) {
-        let _ = forget(store, &old.id);
+        let _ = discard(store, &old.id);
     }
     // What an interrupted start or fetch has left, and old records taken over that
     // no older binary wrote for a week.
@@ -213,22 +213,34 @@ pub(super) fn prune(store: &Store) {
 }
 
 /// Drops the record. What runs there goes on, and nothing there is deleted.
+/// Of a run that has ended and whose project names results, the user gives up what was
+/// not fetched, and lets its copy go.
 /// Of a job whose record is gone already and that was read before OMS kept when Slurm
 /// was asked, nobody can read it again: the user lets that read count, and its copy go.
 pub fn forget(store: &Store, id: &str) -> Result<()> {
-    if let Err(missing) = load(store, id) {
-        let file = store.remote().join(format!("{id}.read"));
-        let text = std::fs::read_to_string(&file).map_err(|_| missing)?;
-        let words: Vec<&str> = text.split(' ').map(str::trim).collect();
-        if words.get(3).is_some_and(|at| at.parse::<i64>().is_ok()) {
-            return Err(Failure::invalid(format!(
-                "{id} has no record, and its read needs no word from you"
-            )));
+    let missing = match load(store, id) {
+        Ok(record) => {
+            if !record.live() && !record.results.is_empty() {
+                seen(store, &record);
+            }
+            return discard(store, id);
         }
-        let [machine, place, submitted] = [0, 1, 2].map(|i| words.get(i).copied().unwrap_or("-"));
-        let text = format!("{machine} {place} {submitted} {}", storage::VOUCHED);
-        return write_atomic(&file, text.as_bytes());
+        Err(missing) => missing,
+    };
+    let file = store.remote().join(format!("{id}.read"));
+    let text = std::fs::read_to_string(&file).map_err(|_| missing)?;
+    let words: Vec<&str> = text.split(' ').map(str::trim).collect();
+    if words.get(3).is_some_and(|at| at.parse::<i64>().is_ok()) {
+        return Err(Failure::invalid(format!(
+            "{id} has no record, and its read needs no word from you"
+        )));
     }
+    let [machine, place, submitted] = [0, 1, 2].map(|i| words.get(i).copied().unwrap_or("-"));
+    let text = format!("{machine} {place} {submitted} {}", storage::VOUCHED);
+    write_atomic(&file, text.as_bytes())
+}
+
+fn discard(store: &Store, id: &str) -> Result<()> {
     // First the mark, so that a look under way does not write it again.
     std::fs::write(tombstone(store, id), "")?;
     let _turn = turn_of(store, id)?;

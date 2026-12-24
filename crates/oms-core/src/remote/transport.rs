@@ -360,6 +360,8 @@ pub(super) enum Word {
     Differs(String),
     /// A file that cannot be sent: why, and its name.
     Bad(String, String),
+    /// A file over what may come by itself: its size and time, and its name.
+    Stays(u64, i64, String),
     /// What Git calls the content of a file that was sent, `-` or `changed`, and its name.
     Sum(String, String),
     /// Runs that used the same copy since.
@@ -404,6 +406,14 @@ pub(super) fn word(line: &str) -> Word {
             let mut next = || parts.next().unwrap_or_default();
             match (next().parse(), next().parse(), next().parse()) {
                 (Ok(size), Ok(time), Ok(from)) => Word::File(size, time, from, next().into()),
+                _ => Word::Other,
+            }
+        }
+        "stays" => {
+            let mut parts = rest.splitn(3, ' ');
+            let mut next = || parts.next().unwrap_or_default();
+            match (next().parse(), next().parse()) {
+                (Ok(size), Ok(time)) => Word::Stays(size, time, next().into()),
                 _ => Word::Other,
             }
         }

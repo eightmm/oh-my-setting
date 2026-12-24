@@ -510,6 +510,55 @@ impl Default for Routing {
     }
 }
 
+/// What a project does on which machine or, as `results`, what comes back by itself.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected a machine's name or, for `results`, a table with files and max_mb"
+)]
+pub enum Use {
+    On(String),
+    Results(Results),
+}
+
+/// What is fetched once a run has ended. Without it, nothing is.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Results {
+    /// Patterns from the directory the command ran in, which may name `$OMS_RUN`. One
+    /// that starts with `!` leaves files out, and the last that matches counts.
+    pub files: Vec<String>,
+    /// For all of them and the log of one run; a file beyond that stays there.
+    #[serde(default = "twenty")]
+    pub max_mb: u64,
+}
+
+fn twenty() -> u64 {
+    20
+}
+
+impl Results {
+    fn check(&self) -> std::result::Result<(), String> {
+        if !(1..=1024).contains(&self.max_mb) {
+            return Err("max_mb: 1 to 1024".into());
+        }
+        if !(1..=50).contains(&self.files.len()) {
+            return Err("files: 1 to 50 patterns".into());
+        }
+        let odd = |p: &&String| {
+            let empty = p.strip_prefix('!').unwrap_or(p).is_empty();
+            empty || p.len() > 500 || p.contains(char::is_control)
+        };
+        if let Some(odd) = self.files.iter().find(odd) {
+            return Err(format!("files: `{}` is no pattern", odd.escape_debug()));
+        }
+        match self.files.iter().all(|p| p.starts_with('!')) {
+            true => Err("files: every pattern leaves files out".into()),
+            false => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -539,7 +588,7 @@ pub struct Config {
     pub machines: BTreeMap<String, Machine>,
     /// For a repository's directory name, what is done on which machine, such as
     /// `benchmark = "lab"`. The word `local` stands for this computer.
-    pub projects: BTreeMap<String, BTreeMap<String, String>>,
+    pub projects: BTreeMap<String, BTreeMap<String, Use>>,
 }
 
 impl Default for Config {
@@ -657,12 +706,39 @@ impl Config {
             machine_of(id, machine).map_err(|e| format!("machines.{id}: {e}"))?;
         }
         for (project, uses) in &self.projects {
-            let known = |m: &&String| *m != "local" && !self.machines.contains_key(*m);
-            if let Some(wrong) = uses.values().find(known) {
-                return Err(format!("projects.{project}: no machine `{wrong}`"));
+            for (what, it) in uses {
+                match it {
+                    Use::On(m) if m == "local" || self.machines.contains_key(m) => {}
+                    Use::On(m) => return Err(format!("projects.{project}: no machine `{m}`")),
+                    Use::Results(all) if what == "results" => all
+                        .check()
+                        .map_err(|e| format!("projects.{project}.results: {e}"))?,
+                    Use::Results(_) => {
+                        return Err(format!(
+                            "projects.{project}.{what}: only `results` takes a table"
+                        ));
+                    }
+                }
             }
         }
         Ok(self)
+    }
+
+    /// What a project does, and on which machine.
+    pub fn uses(&self, project: &str) -> impl Iterator<Item = (&String, &String)> {
+        let all = self.projects.get(project).into_iter().flatten();
+        all.filter_map(|(what, it)| match it {
+            Use::On(machine) => Some((what, machine)),
+            Use::Results(_) => None,
+        })
+    }
+
+    /// What of a project's runs is fetched by itself.
+    pub fn results(&self, project: &str) -> Option<&Results> {
+        match self.projects.get(project)?.get("results")? {
+            Use::Results(all) => Some(all),
+            Use::On(_) => None,
+        }
     }
 
     /// Every login, the CLIs' own ones first.
@@ -1045,6 +1121,35 @@ mod tests {
     fn a_misspelled_key_is_an_error_not_a_silent_default() {
         assert!(toml::from_str::<Config>("[billing]\nsubscripton_only = false").is_err());
         assert!(toml::from_str::<Config>("[hud]\nheigth = 9").is_err());
+    }
+
+    #[test]
+    fn results_name_a_machine_or_what_comes_back() {
+        let state = std::env::temp_dir();
+        let load = |text: &str| {
+            let text = format!("[machines.lab]\n[projects.p]\n{text}");
+            let cfg = toml::from_str::<Config>(&text).map_err(|e| e.to_string());
+            cfg.and_then(|c| c.checked(&state))
+        };
+        let cfg = load("results = \"lab\"").unwrap();
+        assert!(cfg.results("p").is_none());
+        assert_eq!(cfg.uses("p").next().unwrap().1, "lab");
+        let cfg = load("train = \"lab\"\n[projects.p.results]\nfiles = [\"out/*\"]").unwrap();
+        assert_eq!(cfg.results("p").unwrap().max_mb, 20);
+        assert_eq!(cfg.uses("p").count(), 1);
+        for (name, text, said) in [
+            ("results", "files = [\"a\"]\nmax = 1", "a table with"),
+            ("results", "files = []", "1 to 50"),
+            ("results", "files = [\"!a\"]", "leaves files out"),
+            ("results", "files = [\"a\", \"!\"]", "no pattern"),
+            ("results", "files = [\"a\\nb\"]", "no pattern"),
+            ("results", "files = [\"a\"]\nmax_mb = 0", "max_mb"),
+            ("train", "files = [\"a\"]", "only `results`"),
+        ] {
+            let error = load(&format!("[projects.p.{name}]\n{text}")).unwrap_err();
+            assert!(error.contains(said), "{error}");
+        }
+        assert!(load("train = \"lba\"").unwrap_err().contains("no machine"));
     }
 
     #[test]

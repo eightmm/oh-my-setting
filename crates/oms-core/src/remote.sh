@@ -509,6 +509,21 @@ measure() {
 	done
 }
 
+# Whether the last of the patterns that match a file lets it come. One that names a
+# directory matches all below it. What the user asked for by name always comes.
+wanted() {
+	local pattern plain out=0
+	[ -n "$MOST" ] || return 0
+	for pattern in "${PATHS[@]}"; do
+		plain=${pattern#\!}
+		plain=${plain%/}
+		[[ $1 == $plain || $1 == $plain/* || $1 == "${sub:+$sub/}"$plain || $1 == "${sub:+$sub/}"$plain/* ]] || continue
+		out=0
+		[ "${pattern:0:1}" != '!' ] || out=1
+	done
+	return $out
+}
+
 found() {
 	claim && : >"$run/never"
 	[ ! -e "$run/never" ] || {
@@ -852,7 +867,15 @@ get)
 	IFS=
 	shopt -s nullglob globstar
 	roots=()
+	# What comes by itself, MOST bytes of it, begins with the log.
+	if [ -n "$MOST" ]; then
+		[ -s "$run/slurm" ] || LOGS=$run/out
+		while read -r one; do
+			[ ! -f "$one" ] || roots+=("$one")
+		done < <(printf '%s\n' "$LOGS")
+	fi
 	for pattern in "${PATHS[@]}"; do
+		[ -z "$MOST" ] || [ "${pattern:0:1}" != '!' ] || continue
 		for dir in "./${sub:+$sub/}" ./; do
 			case $pattern in /*) dir= ;; esac
 			hits=("$dir$pattern")
@@ -860,15 +883,26 @@ get)
 			[ ! -e "$hits" ] && [ ! -L "$hits" ] || break
 			hits=()
 		done
-		[ ${#hits[@]} != 0 ] || no "nothing there matches $pattern"
+		if [ ${#hits[@]} = 0 ]; then
+			[ -n "$MOST" ] || no "nothing there matches $pattern"
+			[ -z "$STRICT" ] || say bad "$STRICT" "$pattern"
+		fi
 		roots+=("${hits[@]}")
 		[ ${#roots[@]} -le "$FILES" ] || no "more than $FILES files there match"
 	done
 	unset IFS
+	# `find` would take no root for all that is here.
+	[ ${#roots[@]} != 0 ] || {
+		say end 0
+		exit 0
+	}
 	# Names from the top, or whole ones, each once. After an empty one comes how `find`
 	# ended and what it said.
 	declare -A seen had has sent
 	send=() count=0 code= words=
+	# By itself comes only what changed since it began: an earlier run left the rest.
+	since=()
+	[ -z "$MOST" ] || [ ! -e "$run/began" ] || since=(-newerct "@$(stat -c %Y "$run/began")")
 	while IFS= read -r -d '' one; do
 		[ -n "$one" ] || {
 			IFS= read -r -d '' code
@@ -877,7 +911,7 @@ get)
 		}
 		while [[ $one == ./* ]]; do one=${one#./}; done
 		while [[ $one == *//* ]]; do one=${one//\/\//\/}; done
-		[ -n "$one" ] && [ -z "${seen[$one]}" ] || continue
+		[ -n "$one" ] && [ -z "${seen[$one]}" ] && wanted "$one" || continue
 		seen[$one]=1
 		if [[ $one == *[[:cntrl:]]* ]]; then
 			say bad name "$(printf %q "$one")"
@@ -891,7 +925,7 @@ get)
 		count=$((count + 1))
 		[ $count -le "$FILES" ] || no "more than $FILES files there match"
 	done < <(
-		{ words=$(LC_ALL=C timeout 600 find -L "${roots[@]}" \( -type f -o -type l \) -print0 2>&1 >&3); } 3>&1
+		{ words=$(LC_ALL=C timeout 600 find -L "${roots[@]}" \( -type f -o -type l \) "${since[@]}" -print0 2>&1 >&3); } 3>&1
 		printf '\0%s\0%s\0' $? "$words"
 	)
 	case $code in
@@ -903,22 +937,24 @@ get)
 	while IFS= read -r one; do
 		case $one in '' | *"File system loop detected"*) continue ;; esac
 		[[ $one =~ ^find:\ \'(\./)*(.*)\':\ [^:]*$ ]] && one=${BASH_REMATCH[2]}
+		wanted "$one" || continue
 		say bad unreadable "$one"
 		count=$((count + 1))
 		[ $count -le "$FILES" ] || no "more than $FILES files there match"
 	done < <(printf '%s\n' "$words")
-	[ $count != 0 ] || no "there is no file in what matches"
+	[ $count != 0 ] || [ -n "$MOST" ] || no "there is no file in what matches"
 	while IFS= read -r one; do
 		[[ $one =~ ^([0-9]+\ -?[0-9]+\ [0-9-]+)\ (.*)$ ]] && had[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
 	done < <(printf '%s\n' "$HAVE")
 	measure
-	listed=("${send[@]}") send=() offsets=() need=0
+	listed=("${send[@]}") send=() offsets=() need=0 left=${MOST:-0}
 	for one in "${listed[@]}"; do
 		now=${has[$one]} old=${had[$one]} offset=0
 		case $old in
 		*" -")
 			# What came whole is not sent again, whatever is there now.
 			if [ "$old" = "$now -" ]; then say same "$one"; else say differs "$one"; fi
+			left=$((left - ${old%% *}))
 			continue
 			;;
 		"$now "*) offset=${old##* } ;;
@@ -927,6 +963,11 @@ get)
 			say bad unreadable "$one"
 			continue
 		}
+		[ -z "$MOST" ] || [ "${now% *}" -le "$left" ] || {
+			say stays "$now" "$one"
+			continue
+		}
+		left=$((left - ${now% *}))
 		send+=("$one") offsets+=("$offset") sent[$one]=$now
 		need=$((need + ${now% *} - offset))
 	done

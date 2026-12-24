@@ -2,7 +2,10 @@
 use oms_core::{
     bench::ago,
     config::{Config, Paths},
-    remote::storage::{self, Asked, Copy, Place, Stage},
+    remote::{
+        self, Collected,
+        storage::{self, Asked, Copy, Place, Stage},
+    },
     scrub,
     store::Store,
     types::Result,
@@ -14,8 +17,13 @@ pub async fn run(asked: Asked<'_>, plan: bool, json: bool) -> Result<ExitCode> {
     let cfg = Config::load(&paths)?;
     let store = Store::open(&paths.state)?;
     let places = storage::survey(&store, &cfg, &asked, &mut |text| eprintln!("[{text}]")).await?;
+    let (files, bytes) = remote::kept(&store);
     if json {
-        say!("{:#}", serde_json::json!({ "machines": places }));
+        let fetched = serde_json::json!({ "files": files, "bytes": bytes });
+        say!(
+            "{:#}",
+            serde_json::json!({ "machines": places, "fetched": fetched })
+        );
         return Ok(ExitCode::SUCCESS);
     }
     if places.is_empty() {
@@ -77,6 +85,9 @@ pub async fn run(asked: Asked<'_>, plan: bool, json: bool) -> Result<ExitCode> {
         } else {
             say!("nothing may go");
         }
+    } else if files > 0 {
+        let files = count(files, "fetched file", "fetched files");
+        say!("here: {files}, {}", mb(bytes / 1024));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -116,12 +127,21 @@ fn shown(copy: &Copy, now: i64) {
             Stage::Running => "running",
             Stage::Pending => "pending",
             Stage::Read => "ended, output read",
+            // Of named results it only says that not all is here.
+            Stage::Unread if run.results.is_some() => "ended",
             Stage::Unread => "ended, output not read yet",
             Stage::Unknown => "unknown",
         };
+        let ended = matches!(run.stage, Stage::Read | Stage::Unread);
+        let results = match run.results.filter(|_| ended) {
+            None => "",
+            Some(Collected::None) => ", results not fetched yet",
+            Some(Collected::Partial) => ", results fetched in part",
+            Some(Collected::Complete) => ", results fetched",
+        };
         let command = run.command.as_deref().unwrap_or("not started from here");
         let command = scrub::head(command.lines().next().unwrap_or_default(), 60);
-        say!("    {}: {stage}: {command}", run.id);
+        say!("    {}: {stage}{results}: {command}", run.id);
     }
 }
 

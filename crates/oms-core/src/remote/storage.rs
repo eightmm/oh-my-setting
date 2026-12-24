@@ -3,7 +3,7 @@
 //! them; `cleanup` names those that hold nothing of value and, only when asked,
 //! removes what the machine itself confirms at that moment, under the lock that
 //! every start takes there.
-use super::{Contact, Link, Progress, Record, place, records};
+use super::{Collected, Contact, Link, Progress, Record, fetch::collected, place, records};
 use crate::{
     config::Config,
     machines,
@@ -47,6 +47,8 @@ pub struct Use {
     /// When it was put there.
     pub at: i64,
     pub command: Option<String>,
+    /// What came of its named results; none when its project named none.
+    pub results: Option<Collected>,
     /// Read before OMS kept when Slurm was asked for what was read.
     #[serde(skip)]
     pub unsure: bool,
@@ -200,6 +202,7 @@ async fn one(
                     },
                     at,
                     command: record.map(|r| r.command.clone()),
+                    results: record.and_then(|r| collected(store, r)),
                     unsure: again == Some("unsure"),
                 });
             }
@@ -410,6 +413,11 @@ fn keep(copy: &Copy) -> Option<String> {
     Some(match run.stage {
         Stage::Running => format!("{id} runs there"),
         Stage::Pending => format!("{id} waits in the queue"),
+        Stage::Unread if matches!(run.results, Some(Collected::None | Collected::Partial)) => {
+            format!(
+                "the results of {id} were not all fetched: `oms attach {id}`, or with --forget to give them up"
+            )
+        }
         Stage::Unread => format!("the output of {id} was not read yet: `oms attach {id}`"),
         // Nobody can read it again: only the user can say it was read in full.
         Stage::Unknown if run.unsure && run.command.is_none() => format!(

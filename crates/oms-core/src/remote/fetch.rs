@@ -1,10 +1,11 @@
 //! Brings files of a run here, into one directory for each run and attempt. A file is
 //! sent once: what came of it before a connection broke is kept aside, and the next one
 //! goes on from there. It gets its name only when it is whole and, where Git is there,
-//! has the same checksum. No link is ever made here.
+//! has the same checksum. No link is ever made here. What a project names as results
+//! comes the same way, by itself, once somebody follows a run to its end.
 
 use super::{
-    Contact, Event, Link, Progress, TRIES, Word, again, load, look, machines, settled, word,
+    Contact, Event, Link, Progress, Record, TRIES, Word, again, load, look, machines, settled, word,
 };
 use crate::{
     config::Config,
@@ -29,6 +30,9 @@ const MOST_FILES: usize = 5000;
 const MOST_LINKS: u32 = 500;
 /// Bytes that the disk here keeps free.
 const SPARE: u64 = 64 << 20;
+/// Fetched files here, of all runs, beyond which nothing more comes by itself. They are
+/// the user's, so none is ever deleted for it.
+const MOST_KEPT: u64 = 10 << 30;
 /// Files that a message names.
 const NAMED: usize = 5;
 const NOT_OURS: &str =
@@ -41,8 +45,22 @@ pub enum Level {
     Checksum,
     /// It is only as long as the one there.
     Size,
+    /// It is there, and larger than what may come by itself.
+    RemoteOnly,
     /// It did not come, or what is here now is not what came.
     Failed,
+}
+
+/// How much of the results that a project names has come.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Collected {
+    #[default]
+    None,
+    /// It was begun, or something is missing, or may still change.
+    Partial,
+    /// Each is here, or too large to come by itself.
+    Complete,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,6 +92,9 @@ pub struct Manifest {
     pub directory: Option<String>,
     /// Runs that used the same copy since, some of them.
     pub later_runs: Vec<String>,
+    /// Not told by the files: those that were asked for by name are among them.
+    #[serde(default)]
+    pub collected: Collected,
     pub files: Vec<Row>,
 }
 
@@ -102,6 +123,8 @@ impl Part {
 struct Heard {
     named: BTreeSet<String>,
     missed: BTreeMap<String, String>,
+    /// Patterns that nothing there matches, where that may be right.
+    absent: BTreeSet<String>,
     /// Finished files that stay, though something else is there now.
     kept: Vec<String>,
     sums: Vec<(String, String)>,
@@ -128,8 +151,11 @@ struct Files {
     heard: Heard,
 }
 
-/// Where a file belongs here: as `tar` had it, without a leading `/` and `..`.
-fn local(from: &str) -> Option<String> {
+/// Where a file of a run belongs here: as `tar` had it, without a leading `/` and `..`.
+fn local(run: &str, from: &str) -> Option<String> {
+    if from.ends_with(&format!("/runs/{run}/out")) {
+        return Some(format!("{run}.out"));
+    }
     let parts: Vec<_> = Path::new(from).components().collect();
     let odd = |c: &Component| !matches!(c, Component::Normal(_));
     let start = parts.iter().rposition(odd).map_or(0, |at| at + 1);
@@ -180,10 +206,10 @@ async fn hashes(files: &[&Path]) -> Result<Vec<String>> {
 }
 
 impl Files {
-    fn open(to: PathBuf, manifest: Manifest, provisional: bool) -> Self {
+    fn open(to: PathBuf, mut manifest: Manifest, provisional: bool) -> Self {
         let aside = to.with_extension("part");
-        let old = fs::read(to.with_extension("json")).ok();
-        let old = old.and_then(|t| serde_json::from_slice::<Manifest>(&t).ok());
+        let old = manifest_at(&to);
+        manifest.collected = old.as_ref().map_or(Collected::None, |m| m.collected);
         let rows = old.into_iter().flat_map(|m| m.files);
         let rows: BTreeMap<_, _> = rows.map(|r| (r.from.clone(), r)).collect();
         let (mut parts, mut serial) = (BTreeMap::new(), 0);
@@ -198,7 +224,8 @@ impl Files {
             }
         }
         parts.retain(|_, p| p.len().is_some_and(|n| n <= p.size));
-        let half = parts.keys().filter_map(|f| Some((local(f)?, f.clone())));
+        let half = parts.keys();
+        let half = half.filter_map(|f| Some((local(&manifest.run, f)?, f.clone())));
         let whole = rows.values();
         let whole = whole.filter_map(|r| Some((r.name.clone()?, r.from.clone())));
         Self {
@@ -268,6 +295,29 @@ impl Files {
         self.heard.missed.insert(from, why.into());
     }
 
+    /// It is larger than what may still come by itself.
+    fn stay(&mut self, from: String, size: u64, time: i64) {
+        let why = "larger than what may come by itself".to_string();
+        let intact = self.intact(&from);
+        if let Some(row) = self.rows.get_mut(&from).filter(|_| intact) {
+            row.level = Level::RemoteOnly;
+            row.why = Some(format!("{why}; the file here came before the run ended"));
+            return;
+        }
+        let row = Row {
+            name: None,
+            from: from.clone(),
+            size: Some(size),
+            modified_at: Some(time),
+            level: Level::RemoteOnly,
+            checksum: None,
+            why: Some(why),
+            collected_at: None,
+            provisional: self.provisional,
+        };
+        self.rows.insert(from, row);
+    }
+
     /// A finished file is never replaced: what is there now may be of another run.
     fn keep(&mut self, from: String, why: Option<String>) {
         let intact = self.intact(&from);
@@ -290,6 +340,11 @@ impl Files {
         }
         let from = match &said {
             Word::File(.., from) | Word::Same(from) | Word::Differs(from) => from.clone(),
+            Word::Stays(.., from) => from.clone(),
+            Word::Bad(why, pattern) if why == "absent" => {
+                self.heard.absent.insert(pattern.clone());
+                return;
+            }
             Word::Bad(_, from) => from.clone(),
             Word::Sum(sum, from) => {
                 return self.heard.sums.push((from.clone(), sum.clone()));
@@ -321,6 +376,7 @@ impl Files {
                     Err(e) => self.heard.trouble = Some(self.unwritten(&e.message)),
                 },
             },
+            Word::Stays(size, time, _) => self.stay(from, size, time),
             Word::Same(_) => self.keep(from, None),
             Word::Differs(_) => {
                 let why = match &self.heard.later[..] {
@@ -334,6 +390,7 @@ impl Files {
                 let why = match &*why {
                     "dangling" => "a link that leads nowhere",
                     "name" => "its name cannot be used here",
+                    "unmatched" => "nothing there matches it",
                     _ => "it cannot be read there",
                 };
                 let whole = self.rows.get(&from).is_some_and(|r| !r.provisional);
@@ -349,7 +406,7 @@ impl Files {
 
     /// Why this file can have no place here.
     fn barred(&mut self, from: &str) -> Option<String> {
-        let Some(name) = local(from) else {
+        let Some(name) = local(&self.manifest.run, from) else {
             return Some("its name cannot be used here".into());
         };
         let taken = self.to.join(&name).symlink_metadata().is_ok();
@@ -440,7 +497,7 @@ impl Files {
             };
             let checksum = id.filter(|id| *id == sum);
             let row = Row {
-                name: local(&from),
+                name: local(&self.manifest.run, &from),
                 from: from.clone(),
                 size: Some(part.size),
                 modified_at: Some(part.time),
@@ -488,14 +545,160 @@ impl Files {
         let (named, missed) = (self.heard.named.len(), &self.heard.missed);
         let here = named - missed.len();
         let mut text = format!("{here} of {named} files are in {}", self.to.display());
-        for (from, why) in missed.iter().take(NAMED) {
-            text += &format!("; {}", scrub::redact(&format!("{from}: {why}")));
-        }
-        if missed.len() > NAMED {
-            text += &format!("; and {} more", missed.len() - NAMED);
-        }
+        text += &few(missed.iter().map(|(from, why)| format!("{from}: {why}")));
         (!missed.is_empty()).then(|| text + "; the same command goes on")
     }
+}
+
+/// The first of what a message names, and how many more there are.
+fn few(all: impl ExactSizeIterator<Item = String>) -> String {
+    let more = all.len().saturating_sub(NAMED);
+    let named = all.take(NAMED);
+    let mut text: String = named
+        .map(|one| format!("; {}", scrub::redact(&one)))
+        .collect();
+    if more > 0 {
+        text += &format!("; and {more} more");
+    }
+    text
+}
+
+fn home(store: &Store) -> PathBuf {
+    store.remote().join("files")
+}
+
+/// Where the files of a run's last attempt are kept here, and which attempt that is.
+fn directory(store: &Store, record: &Record) -> (PathBuf, Option<i64>) {
+    let rows = record.slurm.iter().flat_map(|s| &s.rows);
+    let attempt = rows.filter_map(|r| r.submitted_at).max();
+    let id = &record.id;
+    let name = attempt.map_or(id.clone(), |at| format!("{id}-{at}"));
+    (home(store).join(name), attempt)
+}
+
+fn manifest_at(to: &Path) -> Option<Manifest> {
+    let text = fs::read(to.with_extension("json")).ok()?;
+    serde_json::from_slice(&text).ok()
+}
+
+/// One fetch of a run at a time.
+fn turn(store: &Store, id: &str) -> Result<File> {
+    private_dir(&home(store))?;
+    let turn = store.lock(&format!("remote/files/{id}.lock"))?;
+    turn.ok_or_else(|| Failure::invalid(format!("another fetch of {id} is under way")))
+}
+
+/// How many fetched files are here, and their bytes.
+pub fn kept(store: &Store) -> (usize, u64) {
+    let home = home(store);
+    let (mut files, mut size, mut dirs) = (0, 0, vec![home.clone()]);
+    while let Some(dir) = dirs.pop() {
+        for one in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            match one.metadata() {
+                Ok(m) if m.is_dir() => dirs.push(one.path()),
+                // Beside the directories are only locks and what is known of the files.
+                Ok(m) if m.is_file() && dir != home => (files, size) = (files + 1, size + m.len()),
+                _ => {}
+            }
+        }
+    }
+    (files, size)
+}
+
+/// How much of the named results of a run's last attempt has come; none when its
+/// project named none as it began, or when it never ran.
+pub(super) fn collected(store: &Store, record: &Record) -> Option<Collected> {
+    let state = || manifest_at(&directory(store, record).0).map(|m| m.collected);
+    let named = !record.results.is_empty() && record.progress != Progress::Never;
+    named.then(|| state().unwrap_or_default())
+}
+
+/// Fetches the log and the named results of a run that has ended. True when none of
+/// them is missing here any more: until then its output does not count as read, and
+/// its copy waits. That it fails changes nothing about the run. `sure` is whether the
+/// record is of the job's last run.
+pub(super) async fn collect(
+    link: &Link<'_>,
+    record: &Record,
+    sure: bool,
+    on: &mut (dyn FnMut(Event) + Send),
+) -> bool {
+    let state = collected(link.store, record);
+    if matches!(state, None | Some(Collected::Complete)) {
+        return true;
+    }
+    let id = &record.id;
+    let (whole, mut text) = named(link, record, sure, on)
+        .await
+        .unwrap_or_else(|e| (false, format!("results not fetched yet: {}", e.message)));
+    if !whole {
+        text += &format!(
+            "; `oms attach {id}` tries again, `oms attach {id} --forget` gives them up, \
+             and until then their copy there is kept"
+        );
+    }
+    on(Event::Note(text));
+    whole
+}
+
+async fn named(
+    link: &Link<'_>,
+    record: &Record,
+    sure: bool,
+    on: &mut (dyn FnMut(Event) + Send),
+) -> Result<(bool, String)> {
+    let _turn = turn(link.store, &record.id)?;
+    if kept(link.store).1 >= MOST_KEPT {
+        return Err(Failure::invalid(format!(
+            "{} holds {} GB, and no more comes by itself; make room there",
+            home(link.store).display(),
+            MOST_KEPT >> 30
+        )));
+    }
+    let there = record.directory.as_deref();
+    let rows = record.slurm.iter().flat_map(|s| &s.rows);
+    // A log in the run's directory goes by its name there.
+    let logs = rows.filter_map(|r| r.output.as_deref()).map(|log| {
+        let inside = there.and_then(|dir| log.strip_prefix(dir)?.strip_prefix('/'));
+        inside.map_or(log.into(), |name| format!("./{name}"))
+    });
+    let there = Path::new(there.unwrap_or_default());
+    let logs = logs.collect::<Vec<_>>().join("\n");
+    let most = (record.results_max_mb << 20).to_string();
+    // One that failed may have written none of them. Not every command writes some, but
+    // those of a job may only be late: another computer wrote them.
+    let strict = match (&record.progress, &record.slurm) {
+        (Progress::Ended(0), None) => "absent",
+        (Progress::Ended(0), Some(_)) => "unmatched",
+        _ => "",
+    };
+    let by_itself = Some([&*most, &*logs, strict]);
+    let files = bring(link, record, !sure, &record.results, by_itself, on).await?;
+    let missed = &files.heard.missed;
+    let now = |from: &String| files.heard.named.contains(from) && !missed.contains_key(from);
+    let stay = files.rows.values();
+    let stay = stay.filter(|r| r.level == Level::RemoteOnly && now(&r.from));
+    let stay: Vec<_> = stay
+        .map(|r| {
+            let size = r.size.unwrap_or(0).div_ceil(1 << 20);
+            format!("{} ({size} MB)", there.join(&r.from).display())
+        })
+        .collect();
+    let here = files.heard.named.len() - missed.len() - stay.len();
+    let one = if here == 1 { "file" } else { "files" };
+    let mut text = format!("results: {here} {one} in {}", files.to.display());
+    if !stay.is_empty() {
+        text += &format!("; {} too large, only there", stay.len());
+        text += &few(stay.into_iter());
+    }
+    text += &few(missed.iter().map(|(from, why)| format!("{from}: {why}")));
+    let absent = files.heard.absent.iter();
+    text += &few(absent.map(|pattern| format!("nothing there matches {pattern}")));
+    if !sure {
+        text += "; they may be of another run of the job";
+    }
+    let whole = files.manifest.collected == Collected::Complete;
+    Ok((whole, text))
 }
 
 /// Brings files of a run's directory here. What is here already is not sent again, and
@@ -510,11 +713,7 @@ pub async fn fetch(
     let mut record = load(store, id)?;
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
-    let home = store.remote().join("files");
-    private_dir(&home)?;
-    let turn = store.lock(&format!("remote/files/{id}.lock"))?;
-    let _turn =
-        turn.ok_or_else(|| Failure::invalid(format!("another fetch of {id} is under way")))?;
+    let _turn = turn(store, id)?;
     // Slurm may have started the job again: then these are files of another attempt.
     let sure = if record.live() {
         let reading = look(&link, true, 0).await?;
@@ -529,19 +728,42 @@ pub async fn fetch(
             "it may still write these files, so each call fetches them anew".into(),
         ));
     }
-    let rows = record.slurm.iter().flat_map(|s| &s.rows);
-    let attempt = rows.filter_map(|r| r.submitted_at).max();
-    let to = home.join(attempt.map_or(id.into(), |at| format!("{id}-{at}")));
+    let files = bring(&link, &record, provisional, paths, None, on).await?;
+    Ok(Fetched {
+        missing: files.missing(),
+        directory: files.to,
+        manifest: files.manifest,
+    })
+}
+
+/// `by_itself` is there for results that nobody asked for now: the most bytes that may
+/// come, the logs of a job, one a line, and how to call a pattern that nothing matches.
+async fn bring(
+    link: &Link<'_>,
+    record: &Record,
+    provisional: bool,
+    paths: &[String],
+    by_itself: Option<[&str; 3]>,
+    on: &mut (dyn FnMut(Event) + Send),
+) -> Result<Files> {
+    let (to, attempt) = directory(link.store, record);
     let manifest = Manifest {
         schema: 1,
-        run: id.into(),
+        run: record.id.clone(),
         attempt,
-        machine: name.clone(),
+        machine: record.machine.clone(),
         directory: record.directory.clone(),
         later_runs: Vec::new(),
+        collected: Collected::None,
         files: Vec::new(),
     };
     let mut files = Files::open(to, manifest, provisional);
+    if by_itself.is_some() {
+        files.manifest.collected = Collected::Partial;
+        files.save()?;
+    }
+    let home = home(link.store);
+    let [bytes, logs, strict] = by_itself.unwrap_or_default();
     let (mut tries, mut links, mut pause) = (0, 0, Duration::from_secs(2));
     let (mut met, mut last) = (false, false);
     loop {
@@ -554,10 +776,13 @@ pub async fn fetch(
         let vars = [
             ("DO", "get"),
             ("PROJECT", &*record.place),
-            ("ID", id),
+            ("ID", &*record.id),
             ("HAVE", &have),
             ("ROOM", &room),
             ("FILES", &most),
+            ("MOST", bytes),
+            ("LOGS", logs),
+            ("STRICT", strict),
         ];
         let mut ended = None;
         let shared = Mutex::new(&mut files);
@@ -608,6 +833,16 @@ pub async fn fetch(
         pause *= 2;
     }
     private_dir(&files.to)?;
+    if by_itself.is_some() {
+        // What an earlier try did not find, and this one did not miss.
+        let named = &files.heard.named;
+        files
+            .rows
+            .retain(|from, row| row.name.is_some() || named.contains(from));
+        if files.heard.missed.is_empty() && !provisional {
+            files.manifest.collected = Collected::Complete;
+        }
+    }
     files.save()?;
     if files.parts.is_empty() {
         let _ = fs::remove_dir_all(&files.aside);
@@ -621,9 +856,5 @@ pub async fn fetch(
             "these runs used the same copy since, so files may be theirs: {later}"
         )));
     }
-    Ok(Fetched {
-        missing: files.missing(),
-        directory: files.to,
-        manifest: files.manifest,
-    })
+    Ok(files)
 }

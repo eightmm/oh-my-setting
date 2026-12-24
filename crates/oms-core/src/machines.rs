@@ -537,7 +537,6 @@ pub async fn list(
         true => current(store).await,
         false => None,
     };
-    let uses = project.and_then(|p| cfg.projects.get(p));
     let mut all: Vec<_> = cfg
         .machines
         .iter()
@@ -554,7 +553,7 @@ pub async fn list(
                 last.as_ref().map_or(State::Registered, |l| l.state)
             };
             let kept = facts::kept(store, name, machine);
-            let here = uses.iter().flat_map(|u| u.iter());
+            let here = project.into_iter().flat_map(|p| cfg.uses(p));
             let here = here
                 .filter(|(_, m)| *m == name)
                 .map(|(what, _)| what.clone());
