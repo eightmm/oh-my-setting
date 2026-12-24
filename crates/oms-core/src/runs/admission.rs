@@ -85,7 +85,7 @@ impl Manager {
         let (size, review) = if req.action == Action::Review {
             match workspace::review_input(&cwd, req.base.as_deref()).await {
                 Ok((text, full)) => {
-                    let text = Self::reviewable(&req, text).unwrap_or_default();
+                    let text = text.unwrap_or_default();
                     let key = cache::name("review", &[&text, full.as_deref().unwrap_or_default()]);
                     (Some(text.len()), Some(key))
                 }
@@ -317,11 +317,6 @@ impl Manager {
     ) -> Result<Option<String>> {
         let old = self.get(id)?;
         requirements.inherit_locality(&old)?;
-        if old.backend.is_some() {
-            return Err(Failure::invalid(
-                "this isolated Pi child has no resumable session",
-            ));
-        }
         if old.action == Action::Job {
             return Err(Failure::invalid(format!("run {id} is a command, no agent")));
         }
@@ -396,7 +391,6 @@ impl Manager {
             owner: self.me.clone(),
             of: req.of.clone(),
             task_kind: req.requirements.task_kind.clone(),
-            backend: req.requirements.backend,
             local_only: self.local_only(req),
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)
         })

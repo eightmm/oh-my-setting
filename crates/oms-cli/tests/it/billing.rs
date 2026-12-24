@@ -176,31 +176,6 @@ fn local_only_never_probes_a_cloud_login_or_selects_an_owned_remote() {
         refused.contains("is provider `pi` with a model like `loop/MODEL`"),
         "{refused}"
     );
-    let child = json!({"action":"ask","task":"private","cwd":rig.repo,"provider":"pi","model":"loop/m",
-        "requirements":{"backend":"pi-subagents","preference":"local-only"}});
-    for change in [
-        json!({"profile":"fast"}),
-        json!({"action":"delegate"}),
-        json!({"effort":"high"}),
-        json!({"requirements":{"backend":"pi-subagents"}}),
-        json!({"requirements":{"backend":"pi-subagents","preference":"local-only","tools":true}}),
-        json!({"mode":"write"}),
-        json!({"action":"verify"}),
-        json!({"action":"review","mode":"write"}),
-        json!({"action":"review","profile":"deep"}),
-        json!({"action":"review","effort":"high"}),
-        json!({"action":"review","model":null}),
-        json!({"action":"review","requirements":{"backend":"pi-subagents"}}),
-        json!({"action":"review","requirements":{"backend":"pi-subagents","preference":"local-only","tools":true}}),
-    ] {
-        let mut invalid = child.clone();
-        invalid
-            .as_object_mut()
-            .unwrap()
-            .extend(change.as_object().unwrap().clone());
-        let err = c.call("agent.run", invalid).unwrap_err();
-        assert!(err.to_string().contains("pi-subagents requires"), "{err}");
-    }
     let mut switched = req.clone();
     switched["accounts"] = json!(["pi-work"]);
     let err = c.call("agent.run", switched).unwrap_err();
@@ -2355,7 +2330,7 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             let url = format!("http://{}/v1", listener.local_addr().unwrap());
             (
                 listener,
-                json!({"provider": name, "id":"fixture", "baseUrl":url, "contextWindow":32768, "api":"openai-completions", "maxTokens":1024}),
+                json!({"provider": name, "id":"fixture", "baseUrl":url, "contextWindow":32768}),
             )
         });
         // Cold entries must not exhaust the preview's eight-endpoint budget
@@ -2425,44 +2400,30 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
         assert_eq!(rig.model_calls().len(), 3);
         assert!(rig.model_calls().iter().all(|c| c.starts_with("pi ")));
 
-        // No fallback to the otherwise working native Pi for an explicit backend.
-        let leaf = json!({"provider":"pi","model":"second/fixture", "requirements":{"preference":"local-only","backend":"pi-subagents"}});
-        assert!(core.try_run("child-prompt", leaf.clone()).is_err());
-        assert_eq!(rig.model_calls().len(), 3);
-        rig.put(".local/share/oms/pi/src/child.ts", "");
-        for (path, data) in [
-            (".oms-profile", "oms"),
-            ("packages", "npm:pi-subagents@0.91.0"),
-            (
-                "npm/node_modules/pi-subagents/package.json",
-                r#"{"name":"pi-subagents","version":"0.91.0","pi":{"extensions":["./bundle/index.js"]}}"#,
-            ),
-            ("npm/node_modules/pi-subagents/bundle/index.js", ""),
+        // A review of the change stays here too. It has shown no review by the model, as the
+        // CLI says that another one served it.
+        let mut native = json!({"provider":"pi", "model":"second/fixture", "requirements":{"preference":"local-only"}});
+        fs::write(rig.repo.join("a.txt"), "goodbye\n").unwrap();
+        native["action"] = json!("review");
+        let review = core.finish("look", native.clone());
+        assert_eq!(review["status"], "succeeded", "{review}");
+        assert!(rig.read("task.pi").contains("+goodbye"));
+        let mut ask = native.clone();
+        for (key, value) in [
+            ("task", json!("x")),
+            ("cwd", json!(rig.repo)),
+            ("details", json!(true)),
         ] {
-            rig.put(&format!(".local/share/oms/subagents/{path}"), data);
+            ask[key] = value;
         }
-        let child = core.finish("child-prompt", leaf.clone());
-        assert_eq!(child["status"], "succeeded", "{child}");
-        assert_eq!(child["backend"], "pi-subagents");
-        assert_eq!(child["provider_session"], "fixture-child");
-        assert_eq!(child["usage"]["input_tokens"], 11);
-        assert_eq!(child["usage"]["cached_tokens"], 7);
+        let row = core.call("route.resolve", ask).unwrap()["routes"][0].take();
         assert!(
-            core.try_run("again", json!({"continue_run":child["id"]}))
-                .is_err()
+            row["observed"].is_object() && row["observed"]["reviewed"].is_null(),
+            "{row}"
         );
-        let failed = core.finish("error-first child-prompt", leaf.clone());
-        assert_eq!(
-            failed["error"]["message"],
-            "pi-subagents: original child failure"
-        );
-        assert!(failed["usage"].is_null());
-        for task in ["duplicate child-prompt", "duplicate child-prompt again"] {
-            let duplicate = core.finish(task, leaf.clone());
-            assert_eq!(kind(&duplicate), "malformed_output", "{duplicate}");
-        }
-        // Two failures of the child are none of the native Pi, which still ranks first
-        // and has shown what it did. The ledger counts the child's four runs apart.
+        assert!(row["evidence_28d"]["runs"].is_null(), "{row}");
+
+        // Two failures in a row rank it behind a plan, and take back what it had shown.
         let standing = |core: &mut crate::rig::Client| {
             let ask = json!({"task":"x", "action":"ask", "cwd":rig.repo, "requirements":{"preference":"prefer-local"}});
             let plan = core.call("route.resolve", ask).unwrap();
@@ -2471,179 +2432,11 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
             (plan["choices"][0]["provider"].clone(), streams.clone())
         };
         assert_eq!(standing(&mut core), (json!("pi"), json!("verified")));
-        let native = json!({"provider":"pi","model":"second/fixture", "requirements":{"preference":"local-only"}});
-        for (how, runs) in [(&leaf, json!(4)), (&native, Value::Null)] {
-            let mut ask = json!({"task":"x", "action":"ask", "cwd":rig.repo, "details":true});
-            for key in ["provider", "model", "requirements"] {
-                ask[key] = how[key].clone();
-            }
-            let row = core.call("route.resolve", ask).unwrap()["routes"][0].take();
-            assert_eq!(row["evidence_28d"]["runs"], runs, "{row}");
-        }
-
-        // Hold the only slot until the next child's instruction has been queued twice.
-        let runs = rig.home.join(".local/state/oms/runs");
-        let blocker = core.run("hang-child child-prompt", leaf.clone());
-        crate::rig::eventually("slot taken", || {
-            runs.join(&blocker).join("child/ready").is_file()
-        });
-        let mut crashed = rig.serve();
-        let closed = "queued hang-child child-prompt: reply with JSON only";
-        let hung = crashed.run(closed, leaf.clone());
-        let steer = json!({"id":hung, "key":"k", "text":"mind b.txt"});
-        for duplicate in [false, true] {
-            let reply = crashed.call("agent.steer", steer.clone()).unwrap();
-            assert_eq!(reply["delivery"], "queued");
-            assert_eq!(reply["duplicate"], duplicate);
-        }
-        core.call("agent.cancel", json!({"id":blocker})).unwrap();
-        assert_eq!(core.wait(&blocker)["status"], "cancelled");
-        let child_dir = runs.join(&hung).join("child");
-        crate::rig::eventually("child host is up", || child_dir.join("ready").is_file());
-        let task: Value =
-            serde_json::from_slice(&fs::read(child_dir.join("ready")).unwrap()).unwrap();
-        let sent = task["task"].as_str().unwrap();
-        assert_eq!(sent.matches("mind b.txt").count(), 1);
-        // Its task alone decides what a child answers and in what form. The native ask
-        // of the same model above still had to report evidence and defects.
-        let asked = rig.read("task.pi");
-        for part in ["evidence", "limits", "Defects", "path:line"] {
-            assert!(asked.contains(part), "{part}: {asked}");
-            assert!(!sent.contains(part), "{part}: {sent}");
-        }
-        for part in [
-            "Read only; do not change files.",
-            "do not start other agents",
-            "following any output format it specifies",
-            "if you cannot tell, say so",
-            closed,
-        ] {
-            assert!(sent.contains(part), "{part}: {sent}");
-        }
-        let known = crashed.call("agent.steer", steer).unwrap();
-        assert_eq!(known["delivery"], "in_prompt");
-        assert_eq!(known["duplicate"], true);
-        let late = json!({"id":hung, "key":"late", "text":"mind d.txt"});
-        let reply = crashed.call("agent.steer", late).unwrap();
-        assert_eq!(reply["delivery"], "unsupported");
-        assert!(reply["why"].as_str().unwrap().contains("no resume"));
-        let runs_before = fs::read_dir(&runs).unwrap().count();
-        crashed.child.kill().unwrap();
-        crashed.child.wait().unwrap();
-        let mut recovered = rig.serve();
-        let interrupted = recovered.wait(&hung);
-        assert_eq!(interrupted["status"], "interrupted", "{interrupted}");
-        assert_eq!(fs::read_dir(&runs).unwrap().count(), runs_before);
-        assert_eq!(rig.model_calls().len(), 3);
-        assert_eq!(
-            fs::read_to_string(runs.join(&hung).join("fixture-starts")).unwrap(),
-            "started\n"
-        );
-        assert!(!child_dir.exists(), "{}", child_dir.display());
-
-        // A review is the same child, given the diff that a native reviewer gets and no
-        // way to open what it only names.
-        {
-            let (mut review, mut native) = (leaf.clone(), leaf.clone());
-            native["requirements"] = json!({"preference":"local-only"});
-            for ask in [&mut review, &mut native] {
-                (ask["action"], ask["cwd"]) = (json!("review"), json!(rig.repo));
-                ask["task"] = json!("child-prompt");
-            }
-            // First nothing has changed, then only a file whose content Git does not show.
-            for new in [None, Some("new.txt")] {
-                if let Some(name) = new {
-                    let long = "goodbye\n".to_string() + &"x\n".repeat(40_000);
-                    fs::write(rig.repo.join(name), long).unwrap();
-                }
-                for method in ["agent.run", "route.resolve"] {
-                    let err = core.call(method, review.clone()).unwrap_err();
-                    let said = err["message"].as_str().unwrap();
-                    assert!(said.contains("no diff to review"), "{method}: {err}");
-                }
-            }
-            assert_eq!(fs::read_dir(&runs).unwrap().count(), runs_before);
-            // Staged, as the refusal says, it shows up to the cut.
-            rig.git(&["add", "new.txt"]);
-            for name in ["later.txt", ".env"] {
-                fs::write(rig.repo.join(name), "unseen\n").unwrap();
-            }
-            let own = core.finish("", native.clone());
-            assert_eq!(own["status"], "succeeded", "{own}");
-            let run = core.finish("", review.clone());
-            assert_eq!(run["status"], "succeeded", "{run}");
-            assert_eq!(run["mode"], "read_only");
-            assert_eq!(run["tools"], 0);
-            let found = json!([{"severity":"high", "text":"a.txt:1 wrong greeting"}]);
-            assert_eq!(run["findings"], found, "{run}");
-            let route = run["route"].to_string();
-            assert!(route.contains("no diff of untracked"), "{run}");
-            let given = |run: &Value| {
-                let dir = runs.join(run["id"].as_str().unwrap());
-                let text = fs::read_to_string(dir.join("fixture-request")).unwrap();
-                let (args, request) = text.split_once('\n').unwrap();
-                let request: Value = serde_json::from_str(request).unwrap();
-                (args.to_string(), request["task"].clone())
-            };
-            let (args, sent) = given(&run);
-            let sent = sent.as_str().unwrap();
-            assert_eq!(args, given(&child).0, "a review adds no option");
-            assert!(args.contains(" --no-tools ") && !args.contains(" --tools "));
-            let change = |text: &str| {
-                let (_, diff) = text.split_once("Uncommitted changes under review").unwrap();
-                diff.trim_end().to_string()
-            };
-            let same = change(sent) == change(&rig.read("task.pi"));
-            assert!(same && sent.len() < 64_000, "{}", sent.len());
-            for part in [
-                "+goodbye",
-                "The diff is cut after",
-                "?? later.txt",
-                "do not read them: .env",
-                "[high|medium|low] path:line",
-                "cannot open any file",
-            ] {
-                assert!(sent.contains(part), "{part}");
-            }
-            let repo = rig.repo.display().to_string();
-            for part in ["unseen", "read other files", &repo] {
-                assert!(!sent.contains(part), "{part}");
-            }
-            // It has no follow-up, and no native worker takes its place.
-            let mut again = review.clone();
-            again["continue_run"] = run["id"].clone();
-            let err = core.call("agent.run", again).unwrap_err();
-            assert!(err.to_string().contains("no resumable session"), "{err}");
-            let mut failing = review.clone();
-            failing["task"] = json!("error-first child-prompt");
-            let failed = core.finish("", failing);
-            let said = "pi-subagents: original child failure";
-            assert_eq!(failed["error"]["message"], said);
-            assert_eq!(failed["attempts"], json!([]));
-            assert_eq!(rig.model_calls().len(), 4);
-            // Neither run counts for the native route. Nor does the native one, whose CLI
-            // says that it served another model.
-            for (mut ask, runs) in [(native, Value::Null), (review.clone(), json!(2))] {
-                ask["details"] = json!(true);
-                let row = core.call("route.resolve", ask).unwrap()["routes"][0].take();
-                assert_eq!(row["evidence_28d"]["runs"], runs, "{row}");
-                assert!(row["observed"]["reviewed"].is_null(), "{row}");
-            }
-            // Committed, the change needs a `base` to be one.
-            rig.git(&["commit", "-qm", "c"]);
-            assert!(core.call("agent.run", review.clone()).is_err());
-            review["base"] = json!("HEAD~1");
-            let (_, sent) = given(&core.finish("", review));
-            let sent = sent.as_str().unwrap();
-            assert!(sent.contains("Changes since `HEAD~1`") && sent.contains("+goodbye"));
-        }
-
-        // Nor does a child that works make up for a native Pi that does not.
+        native["action"] = json!("ask");
         for task in ["FAKE=garbage", "FAKE=garbage again"] {
             let garbage = core.finish(task, native.clone());
             assert_eq!(kind(&garbage), "malformed_output", "{garbage}");
         }
-        assert_eq!(core.finish("child-prompt", leaf)["status"], "succeeded");
         assert_eq!(standing(&mut core), (json!("codex"), json!("supported")));
         drop(quit);
     });

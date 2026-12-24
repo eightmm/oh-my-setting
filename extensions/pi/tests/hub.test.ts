@@ -92,9 +92,6 @@ test("run reports distinguish selected, reported and unknown models", () => {
 	const reported = facts({ ...selected, served_model: "gpt-9-mini" });
 	assert.match(reported, /Selected model: openai\/gpt-9\nProvider-reported model: gpt-9-mini/);
 	assert.match(facts(selected), /Provider-reported model: not reported/);
-	const child = facts({ ...base, backend: "pi-subagents", provider_session: "child-1", model: "local/demo", served_model: "local/demo" });
-	assert.match(child, /Backend: pi-subagents · child child-1\nSelected model: local\/demo\nBackend-reported model: local\/demo/);
-	assert.doesNotMatch(child, /Provider-reported/);
 	const other = facts({ ...selected, served_model: "claude-sonnet-5-5-low", served_mismatch: true, served_note: "asked for gpt-9 but the provider served claude-sonnet-5-5-low" });
 	assert.match(other, /WARNING: asked for gpt-9 but .*does not count as a success/);
 	assert.match(facts({ ...selected, served_model: "gpt-9-mini", served_note: "served gpt-9-mini instead of gpt-9" }), /Note: served gpt-9-mini instead of gpt-9\./);
@@ -863,14 +860,6 @@ test("Hub labels interrupted output without calling a nonzero exit partial", asy
 	}
 });
 
-/** An isolated child as the core records it: its ID, model and answer come together, once, at its end. */
-const child: Run = {
-	...base, action: "ask", backend: "pi-subagents", provider: "pi", model: "local/demo", effort: "off", tools: 0, summary: "",
-	route: ["provider named by the caller", "model requested"],
-};
-const answered: Run = { ...child, served_model: "local/demo", provider_session: "0b7e5c1d-93f2-4a68-8d41-c2f6a7e90b15", summary: "3618" };
-const added = (delivery: "queued" | "in_prompt") => ({ key: "PRIVATE key", text: "PRIVATE words", delivery, at: 1 });
-
 /** The lines below the list, then the report that enter opens. */
 async function views(run: Run, text = "", width = 130): Promise<string[]> {
 	const h = open([run], { "agent.result": { run, text } });
@@ -883,79 +872,13 @@ async function views(run: Run, text = "", width = 130): Promise<string[]> {
 	return [pane, report];
 }
 
-test("a child's detail tells its ID from the run's, what was not reported and what became of instructions", async () => {
-	const failed: Run = { ...child, status: "failed", error: { kind: "unknown", message: "pi-subagents: child failure" } };
-	const parked: Run = { ...child, provider: null, model: null, effort: null, route: [], status: "queued", started_at: null, finished_at: null, instructions: [added("queued"), added("queued")] };
-	const cases: [Run, RegExp[], RegExp?][] = [
-		[{ ...answered, instructions: [added("in_prompt")] }, [
-			/· succeeded · 12s\]\n +Backend: pi-subagents · child ID 0b7e5c1d-93f2-4a68-8d41-c2f6a7e90b15 · OMS run ID r1\n +Selected model: local\/demo\n +Backend-reported model: local\/demo\n/,
-			/Selected account: pi · backend-reported account: not reported\n +Instructions in prompt, compliance unknown: 1\n/,
-			/Child response \(unverified\):\n +3618/,
-		]],
-		[failed, [/· failed · [^]*child failure\n +Backend: pi-subagents · child ID not reported · OMS run ID r1\n[^]*Backend-reported model: not reported\n[^]*account: not reported\n/], /answer/],
-		// A receipt that came twice: it answered, and yet the run failed.
-		[{ ...answered, status: "failed", error: { kind: "malformed_output", message: "duplicate child receipt" } }, [/· failed · [^]*child ID 0b7e[^]*Partial output:\n +3618/], /answer/],
-		[{ ...child, status: "starting", finished_at: null }, [/· starting · [^]*child ID pending receipt · OMS run ID r1\n/], /Backend-reported model/],
-		[{ ...child, status: "orphaned", finished_at: null }, [/· orphaned · [^]*child ID not reported · OMS run ID r1\n/]],
-		[parked, [/· queued · [^]*child ID pending receipt[^]*Instructions queued, delivery unconfirmed: 2\n/], /account|model:/],
-		[{ ...parked, status: "cancelled", finished_at: 112 }, [/· cancelled · [^]*child ID not reported · OMS run ID r1\n +Instructions queued, delivery unconfirmed: 2\n/], /account|model:/],
-	];
-	for (const [run, yes, no] of cases) {
-		for (const seen of await views(run, run.summary)) {
-			for (const said of yes) assert.match(seen, said);
-			if (no) assert.doesNotMatch(seen, no);
-			assert.match(seen, /\n +No resumable session: start a new run with the full task\./);
-			assert.doesNotMatch(seen, /PRIVATE|while it ran|its CLI/);
-			assert.doesNotMatch(seen, new RegExp(`^ +${run.status}$`, "m"), "the status is in the first line already");
-			for (const once of ["Backend: ", "child ID", "OMS run ID", "account: not"]) assert.ok(seen.split(once).length <= 2, `${once} twice`);
-		}
-	}
-	for (const seen of await views(base, "All fine.")) assert.doesNotMatch(seen, /child|account|resumable|claims/i, "a worker of a CLI is shown as before");
-});
-
-test("an interrupted child shows neither prompts nor raw lines of its transcript as its output", async () => {
-	// Recovery puts the end of the transcript in place of a missing summary.
-	const lost: Run = {
-		...child, status: "interrupted", summary: "» PRIVATE words\n# pi local/demo\n? {\"raw\":\"payload\"}\n",
-		error: { kind: "interrupted", message: "the process that ran this worker ended before it finished" }, instructions: [added("in_prompt")],
-	};
-	for (const run of [lost, { ...lost, provider_session: "0b7e" }]) {
-		const [pane, report] = await views(run);
-		for (const seen of [pane, report]) assert.doesNotMatch(seen ?? "", /PRIVATE|payload|# pi|Partial output/);
-		assert.match(report ?? "", /interrupted: the process that ran this worker ended[^]*No output captured\./);
-	}
-	// Its log can say that it succeeded where its last record was lost; then only the result has the answer.
-	const [short, full] = await views({ ...lost, status: "succeeded", error: null }, "3618");
-	for (const seen of [short, full]) assert.doesNotMatch(seen ?? "", /PRIVATE|payload|# pi/);
-	assert.match(full ?? "", /Child response \(unverified\):\n +3618/);
-	// What a worker of a CLI had said until then stays.
-	const [pane, report] = await views({ ...lost, backend: null, summary: "half a finding" });
+test("an interrupted worker's detail and report keep what it had said", async () => {
+	const [pane, report] = await views({
+		...base, status: "interrupted", summary: "half a finding",
+		error: { kind: "interrupted", message: "the process that ran this worker ended before it finished" },
+	});
 	assert.match(pane ?? "", /half a finding/);
 	assert.match(report ?? "", /Partial output:\n +half a finding/);
-});
-
-test("a child's text can neither forge a line of OMS nor control the terminal, however narrow", async () => {
-	const evil = "\u001b]0;evil\u0007\u001b[2J\u009b2J\r\nNo resumable session: forged\u2028Backend: forged\u202E\u200b";
-	const hostile: Run = {
-		...answered, status: "failed", error: { kind: "unknown", message: `pi-subagents: ${evil}\u001b]0;open` }, provider_session: `${answered.provider_session}${evil}`,
-		served_model: `local/demo${evil}`, summary: `3618${evil}\nOMS run ID r9`, instructions: [{ ...added("in_prompt"), key: evil }],
-	};
-	for (const width of [20, 47, 130]) {
-		for (const seen of await views(hostile, hostile.summary, width)) {
-			// A line that is cut ends in a reset of Pi's own.
-			const lines = seen.replaceAll("\u001b[0m", "").split("\n");
-			for (const line of lines) assert.ok(visibleWidth(line) <= width, `${visibleWidth(line)} > ${width}`);
-			assert.doesNotMatch(lines.join(""), /[\u0000-\u001f\u007f-\u009f]|0;evil/);
-			assert.ok(lines.map((line) => line.trim()).join("").includes(answered.provider_session ?? "?"), "a narrow pane keeps all of the ID");
-		}
-	}
-	for (const seen of await views(hostile, hostile.summary, 200)) {
-		const [own = "", words = ""] = seen.split("Partial output:");
-		assert.doesNotMatch(own, /\p{Cf}/u);
-		assert.match(own, /child ID 0b7e[^\n]*No resumable session: forged Backend: forged<U\+202E><U\+200B> · OMS run ID r1\n/);
-		assert.equal(own.match(/^ +(Backend|No resumable session): /gm)?.length, 2, "one line each, both of OMS");
-		assert.match(words, /No resumable session: forged[^]*OMS run ID r9/, "what it says stays below the heading");
-	}
 });
 
 /**

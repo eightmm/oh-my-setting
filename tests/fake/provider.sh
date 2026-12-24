@@ -59,27 +59,6 @@ case "$me $*" in
     echo '{"status":"not_ready"}'
     exit 1 ;;
 "pi auth check"*) answer "pi.auth.$4" '{"status":"not_ready"}'; [ -f "$HOME/pi.auth.$4" ] || exit 1; exit ;;
-"pi --mode rpc"*"/src/child.ts")
-    [ "$HOME" = "$PWD" ] && [ "$HOME" = "$PI_CODING_AGENT_DIR" ] && [ -n "$OMS_RUN" ] || exit 2
-    [ -f models.json ] && [ -f settings.json ] && [ -z "${NODE_OPTIONS-}${HTTPS_PROXY-}" ] || exit 3
-    case "$*" in *child-prompt*) exit 4;; esac
-    request=$(cat)
-    case "$request" in *child-prompt*) ;; *) exit 5;; esac
-    # Beside its HOME, which goes when it ends.
-    printf '%s\n' "$*" "$request" >../fixture-request
-    case "$request" in *hang-child*)
-        echo started >>../fixture-starts
-        printf '%s' "$request" >pending && mv pending ready
-        exec sleep 60;;
-    esac
-    echo '{"type":"entry_appended","entry":{"type":"usage","usage":{"input":11}}}'
-    text=answer
-    case "$request" in *"[high|medium|low]"*) text='- [high] a.txt:1 wrong greeting';; esac
-    receipt='{"type":"entry_appended","entry":{"type":"custom","customType":"oms_child","data":{"reply":{"ownerRunId":"'"$OMS_RUN"'","nodeId":"leaf","runId":"fixture-child","status":"completed","model":"second/fixture:off","agent":"delegate","exitCode":0,"result":{"kind":"text","text":"'"$text"'"},"usage":{"input":4,"cacheRead":7,"output":3,"toolCalls":0}}}}}'
-    case "$request" in *error-first*) echo '{"type":"entry_appended","entry":{"type":"custom","customType":"oms_child","data":{"error":"original child failure"}}}';; esac
-    echo "$receipt"
-    case "$request" in *duplicate*) echo "$receipt";; esac
-    exit 0 ;;
 "pi --mode rpc"*" -e "*)
     # Lists the command of the worker extension, unless it is missing or broken.
     read -r _

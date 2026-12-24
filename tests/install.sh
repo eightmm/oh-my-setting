@@ -72,47 +72,6 @@ for theirs in 'npm: pi-mobile@0.3.0' npm:pi-mobile@https://example.invalid/a.tgz
     grep -qxF "mobile: $theirs is yours; left alone" < <(PI_CODING_AGENT_DIR='~/else' scripts/install.sh --with mobile)
     cmp "$home/else/settings.json" "$home/before"
 done
-# No second tool surface in the main session, even with two user pins there.
-profile=$home/.local/share/oms/subagents
-mkdir "$profile"
-refute scripts/install.sh --with subagents >/dev/null 2>&1
-echo oms >"$profile/.oms-profile"
-printf '{"npmCommand":["%s"]}\n' "$home/.local/bin/npm" >"$profile/settings.json"
-pi install npm:pi-subagents@0.1.0 >/dev/null
-node -e 'const f=process.argv[1],j=require(f);j.packages.push({source:"npm:pi-subagents@0.91.0",skills:[]});require("fs").writeFileSync(f,JSON.stringify(j))' "$settings"
-cp "$settings" "$home/before"
-echo pi-subagents >"$home/npm.broken"
-refute scripts/install.sh --with subagents >/dev/null
-refute grep -q pi-subagents "$profile/settings.json"
-rm "$home/npm.broken"
-scripts/install.sh --with subagents >/dev/null
-n=$(installs)
-scripts/install.sh --with subagents >/dev/null
-[ "$(installs)" = "$n" ]
-grep -qxF npm:pi-subagents@0.91.0 "$profile/packages"
-refute grep -q pi-subagents "$owned"
-# Pi finished an upgrade but the final ownership record was not written.
-record=$profile/packages
-printf '%s\n' npm:pi-subagents@0.90.0 npm:pi-subagents@0.91.0 >"$record"
-scripts/install.sh --with subagents >/dev/null
-[ "$(<"$record")" = npm:pi-subagents@0.91.0 ]
-[ "$(installs)" = "$n" ]
-mv "$record" "$home/pin"
-ln -s "$home/pin" "$record"
-refute scripts/install.sh --with subagents >/dev/null 2>&1
-[ -L "$record" ] && [ "$(<"$home/pin")" = npm:pi-subagents@0.91.0 ] || exit 1
-rm "$record"
-cp "$home/pin" "$record"
-echo npm:mine@1.0.0 >>"$record"
-refute scripts/install.sh --with subagents >/dev/null 2>&1
-grep -qxF npm:mine@1.0.0 "$record"
-mv "$home/pin" "$record"
-echo 'throw new Error("broken again")' >"$profile/npm/node_modules/pi-subagents/bundle/index.js"
-refute scripts/install.sh --with subagents >/dev/null
-scripts/install.sh --without subagents >/dev/null
-refute test -e "$profile/npm/node_modules/pi-subagents"
-cmp "$settings" "$home/before"
-pi remove npm:pi-subagents >/dev/null
 # One package that Pi cannot load goes again; the other stays; the exit code tells.
 pi remove npm:pi-mobile >/dev/null
 scripts/install.sh --without lsp >/dev/null
@@ -208,7 +167,7 @@ refute grep -q pi-unicode-charts "$settings" "$owned"
 pi install npm:@howaboua/pi-unicode-charts@0.1.6 >/dev/null
 grep -q 'pi-unicode-charts@0.1.6 is yours; left alone' < <(scripts/install.sh --with charts)
 grep -q '^charts: not installed by this script' < <(scripts/install.sh --without charts)
-# mcp and web are not offered (docs/extensions.md). Such a name refuses the whole command:
+# mcp, web and subagents are not offered (docs/extensions.md). Such a name refuses the whole command:
 # the options beside it do nothing, no file changes, and neither Pi nor npm is called.
 files() { find "$home" -printf '%P %i %C@\n' | sort; } # a written file, "calls" too, has a new ctime
 refused() { # ANSWER OPTION...
@@ -218,7 +177,7 @@ refused() { # ANSWER OPTION...
     [[ "$status $said" = "2 $answer"* ]] || { echo "install.sh $*: exit $status: $said" >&2; exit 1; }
 }
 before=$(files)
-for name in mcp web nonsense; do
+for name in mcp web subagents nonsense; do
     for flag in --with --without; do
         refused "unknown package: $name" --with lsp "$flag" "$name" --without mobile
         refused "unknown package: $name" --pi --binary "$binary" "$flag" "$name"
@@ -243,6 +202,15 @@ refute grep -q pi-mobile "$settings"
 refute test -e "$owned"
 
 scripts/install.sh --uninstall >/dev/null
+# The Pi profile of an option that is gone goes with OMS if this script made it.
+profile=$home/.local/share/oms/subagents
+mkdir -p "$profile"
+echo mine >"$profile/keep"
+scripts/install.sh --uninstall >/dev/null
+[ "$(<"$profile/keep")" = mine ]
+echo oms >"$profile/.oms-profile"
+scripts/install.sh --uninstall >/dev/null
+refute test -e "$profile"
 refute test -L "$home/.local/bin/oms-v2"
 refute test -e "$home/.local/bin/oms"
 refute test -e "$home/.local/share/oms/pi"
@@ -297,16 +265,6 @@ twice=$home/twice
     run --uninstall >/dev/null
     [ "$(listed)" = '[]' ]
     refute test -e "$owned"
-    # The private profile has settings and a record of its own; an entry added there stays too.
-    profile=$twice/.local/share/oms/subagents
-    settings=$profile/settings.json owned=$profile/packages
-    old=npm:pi-subagents@0.90.0 new=npm:pi-subagents@0.91.0
-    mkdir -p "$profile"
-    echo oms >"$profile/.oms-profile"
-    list ''
-    run --binary "$binary" --with subagents >/dev/null
-    kept --with subagents
-    kept --without subagents
 )
 
 # Upgrade with a pre-rename Pi registration and unrelated V1 config files.

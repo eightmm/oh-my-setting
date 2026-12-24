@@ -140,9 +140,6 @@ pub struct ModelInfo {
     pub quota_group: Option<String>,
     /// Tokens, where the catalog says so.
     pub context_window: Option<u64>,
-    /// Known output bound for an isolated local Pi chat-completions profile.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) local_chat_max: Option<u64>,
     /// Who made the model, the same through every route to it; unknown stays empty.
     #[serde(default)]
     pub vendor: Option<String>,
@@ -214,7 +211,6 @@ impl ModelInfo {
             default_effort: None,
             quota_group: None,
             context_window: None,
-            local_chat_max: None,
             billing: None,
             execution_location: None,
             last_verified_at: None,

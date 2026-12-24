@@ -5,10 +5,7 @@ use oms_core::{
     cluster::span,
     config::Paths,
     process::{self, Spec},
-    provider::{
-        Status, find_program,
-        pi::child::{self, Fault},
-    },
+    provider::{Status, find_program},
     routing::{Candidate, Outcome},
     runs::Manager,
     scrub,
@@ -16,6 +13,8 @@ use oms_core::{
 };
 use serde_json::{Value, json};
 use std::{
+    fs,
+    io::{self, Read},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant},
@@ -150,7 +149,6 @@ pub async fn tools(paths: &Paths, deep: bool) -> Vec<Tool> {
         ),
     );
     all.extend(oms);
-    all.push(child_profile(paths));
     if let Some(listed) = &listed {
         all.extend(packages(paths, &agent, listed));
     }
@@ -610,37 +608,32 @@ fn npm_name(source: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-/// The child profile as a run would find it. Pi's settings have no say there, so they are
-/// not asked: neither those of the main session nor its own.
-fn child_profile(paths: &Paths) -> Tool {
-    let (name, install) = ("Pi subagents", "scripts/install.sh --with subagents");
-    let (state, note) = match child::installed(paths) {
-        Ok(_) => {
-            let note = "isolated child profile; runtime not probed";
-            return Tool::new(name, "installed", note).version(child::VERSION);
+/// The text of a file of less than `most` bytes, or None where there is none. What was opened
+/// is checked, not an earlier look at it: never a link, and no pipe keeps us waiting.
+fn read(path: &Path, most: u64) -> Result<Option<String>, String> {
+    use rustix::fs::{Mode, OFlags};
+    let flags =
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY;
+    let text = || -> io::Result<String> {
+        let file = fs::File::from(rustix::fs::open(path, flags, Mode::empty())?);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::other("not a regular file"));
         }
-        Err(Fault::Version(version)) => {
-            let note = format!("tested with {}; run {install}", child::VERSION);
-            return Tool::new(name, UNSUPPORTED, note).version(&version);
+        let mut text = String::new();
+        if file.take(most).read_to_string(&mut text)? as u64 == most {
+            return Err(io::Error::other("it is too long"));
         }
-        Err(Fault::Absent) => ("available", format!("install it: {install}")),
-        Err(e @ Fault::Unreadable(_)) => (NOT_CONFIGURED, e.to_string()),
-        Err(e @ Fault::Unowned(_)) => (NOT_CONFIGURED, format!("unmanaged child profile: {e}")),
-        Err(e @ Fault::Interrupted) => (
-            NOT_INSTALLED,
-            format!("{e}; possible interrupted upgrade; run {install}"),
-        ),
-        Err(e @ Fault::Damaged(_)) => {
-            let again = "scripts/install.sh --without subagents, then --with subagents";
-            (NOT_INSTALLED, format!("{e}; run {again}"))
-        }
-        Err(e @ Fault::Host) => (NOT_INSTALLED, format!("{e}; run scripts/install.sh --pi")),
+        Ok(text)
     };
-    Tool::new(name, state, note)
+    match text() {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
 }
 
 fn packages(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Vec<Tool> {
-    let ours = child::read(&paths.state.join("packages"), 65536);
+    let ours = read(&paths.state.join("packages"), 65536);
     let one = |(display, name, tested): (&'static str, &str, &str)| {
         let label = &display["Pi ".len()..];
         let install = format!("scripts/install.sh --with {label}");
@@ -654,7 +647,7 @@ fn packages(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Vec<Tool>
                 .unwrap_or_default()
                 .lines()
                 .any(|l| l == source),
-            Err(e) => return Tool::new(display, NOT_CONFIGURED, e.to_string()),
+            Err(e) => return Tool::new(display, NOT_CONFIGURED, e.clone()),
         };
         // The installer refuses its own pin over other files until they are removed. It
         // removes by name, so also a second entry, which may be the user's.
@@ -669,8 +662,8 @@ fn packages(paths: &Paths, agent: &Path, listed: &[(String, bool)]) -> Vec<Tool>
             .join("npm/node_modules")
             .join(name)
             .join("package.json");
-        let manifest: Value = match child::read(&file, 65536) {
-            Err(e) => return Tool::new(display, NOT_CONFIGURED, e.to_string()),
+        let manifest: Value = match read(&file, 65536) {
+            Err(e) => return Tool::new(display, NOT_CONFIGURED, e),
             Ok(text) => {
                 serde_json::from_str(text.as_deref().unwrap_or_default()).unwrap_or_default()
             }
@@ -923,8 +916,7 @@ mod tests {
     #[test]
     fn the_pins_are_the_ones_the_installer_installs() {
         let script = include_str!("../../../scripts/install.sh");
-        let child = ("Pi subagents", "pi-subagents", super::child::VERSION);
-        for (display, name, version) in super::PACKAGES.into_iter().chain([child]) {
+        for (display, name, version) in super::PACKAGES {
             let line = format!("{}) echo npm:{name}@{version} ;;", &display[3..]);
             assert!(script.contains(&line), "{line}");
         }
