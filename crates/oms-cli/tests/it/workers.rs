@@ -3369,18 +3369,31 @@ fn a_batch_runs_parts_after_those_they_need_and_combines_what_fits() {
     let rig = Rig::new();
     let mut c = rig.serve();
     let before = rig.git(&["status", "--porcelain"]);
-    let request = json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo});
+    // The goal lets one agent run at once, and another has that place.
+    let goal = json!({"session": "s", "op": "start", "cwd": rig.repo, "objective": "done",
+        "criteria": [{"text": "it"}], "workers": 1});
+    c.call("goal.update", goal).unwrap();
+    let other = c.run("FAKE=gate", json!({"session": "s"}));
+    let request =
+        json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo, "session": "s"});
     let tasks = json!([
         {"task": "PUT=x/one", "scope": ["x", "x"]},
         {"task": "FAKE=flaky PUT=y"},
         {"task": "PUT=z PUT=x/one", "after": [1]},
     ]);
-    let done = group(
-        &mut c,
-        "agent.batch",
-        json!({"request": request, "tasks": tasks}),
-    )
-    .unwrap();
+    let started = c
+        .call("agent.batch", json!({"request": request, "tasks": tasks}))
+        .unwrap();
+    let id = json!({"id": started["group"]["id"], "wait": true});
+    c.drain(Duration::from_secs(1));
+    let held = c.call("agent.group", json!({"id": id["id"]})).unwrap();
+    for part in held["group"]["parts"].as_array().unwrap() {
+        let states = (&part["state"], &part["error"]);
+        assert_eq!(states, (&json!("waiting"), &Value::Null), "{held}");
+    }
+    rig.put("open", "");
+    assert_eq!(c.wait(&other)["status"], "succeeded");
+    let done = c.call("agent.group", id).unwrap();
     let parts = done["group"]["parts"].as_array().unwrap();
     let states: Vec<_> = parts.iter().map(|p| &p["state"]).collect();
     assert_eq!(states, ["succeeded"; 3], "{done}");
@@ -4366,6 +4379,46 @@ fn a_group_cancel_holds_for_a_waiting_run_that_the_record_of_the_group_does_not_
         (&waits["id"], &json!("cancelled"))
     );
     assert_eq!(rig.model_calls(), [""; 0]);
+}
+
+#[test]
+fn a_part_that_waits_for_a_reset_keeps_its_group_and_files_with_the_next_core() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request =
+        json!({"action": "delegate", "task": "FAKE=put", "cwd": rig.repo, "provider": "codex"});
+    let tasks = json!([{"task": "PUT=one"}, {"task": "FAKE=gate"},
+        {"task": "PUT=one PUT=two", "after": [1, 2]}]);
+    let started = c
+        .call("agent.batch", json!({"request": request, "tasks": tasks}))
+        .unwrap();
+    let id = &started["group"]["id"];
+    eventually("the first part is done", || {
+        c.call("agent.group", json!({"id": id})).unwrap()["group"]["parts"][0]["state"]
+            == "succeeded"
+    });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let hour = now.unwrap().as_secs() + 3600;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": hour},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    rig.put("open", "");
+    let waits = c.until(|n| n["params"]["resume_at"] == hour);
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+    let mut c = rig.serve();
+    let old = json!({"id": waits["params"]["id"]});
+    let old = c.call("agent.get", old).unwrap()["run"].take();
+    assert_eq!(old["status"], "interrupted");
+    let route = old["route"].to_string();
+    let next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+    let next = c.wait(&next);
+    assert_eq!((&next["status"], &next["group"]), (&json!("succeeded"), id));
+    // The first part made this file, so here it is only changed.
+    assert_eq!(next["changed_files"], json!(["M\tone", "A\ttwo"]));
 }
 
 #[test]

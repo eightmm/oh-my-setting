@@ -8,6 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::{oneshot, watch};
 
+/// How the refusal of a goal begins whose agents at once are all at work.
+pub(super) const GOAL_FULL: &str = "the goal of this session lets";
+
 impl Manager {
     pub async fn start(self: &Arc<Self>, req: RunRequest) -> Result<Started> {
         self.launch(req, None, None, None).await
@@ -193,7 +196,7 @@ impl Manager {
                 if mine.filter(|l| l.run.action != Action::Job).count() >= max as usize {
                     return Err(Failure::new(
                         FailureKind::LimitReached,
-                        format!("the goal of this session lets {max} agents run at once"),
+                        format!("{GOAL_FULL} {max} agents run at once"),
                     ));
                 }
             }
@@ -299,10 +302,7 @@ impl Manager {
         }
         Err(Failure::new(
             FailureKind::LimitReached,
-            format!(
-                "the goal of this session lets {} agents run at once",
-                max.min(64)
-            ),
+            format!("{GOAL_FULL} {} agents run at once", max.min(64)),
         ))
     }
 

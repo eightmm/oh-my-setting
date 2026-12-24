@@ -413,16 +413,40 @@ impl Manager {
                     status.checked_at = 0;
                 }
                 let run = snapshot();
-                let next = failure.as_ref().is_some_and(|f| {
-                    f.kind.allows_fallback() && !(stay && f.kind == FailureKind::QuotaExhausted)
-                }) && req.provider.is_none()
-                    && run.changed_files.is_empty()
-                    && run.kept.is_none()
-                    && at + 1 < total;
-                if !next {
-                    return finish(run, status, failure);
+                let Some(mut e) = failure else {
+                    return finish(run, status, None);
+                };
+                let untouched = run.changed_files.is_empty() && run.kept.is_none();
+                let spent = e.kind == FailureKind::QuotaExhausted;
+                if e.kind.allows_fallback()
+                    && !(stay && spent)
+                    && req.provider.is_none()
+                    && untouched
+                    && at + 1 < total
+                {
+                    self.missed(id, choice, e);
+                    continue;
                 }
-                self.missed(id, choice, failure.expect("checked above"));
+                // As a limit known before the start: it waits, unless a login helps sooner.
+                // A yes to pay was for the worker that ran, not for one hours later.
+                let login = |x: &crate::routing::Excluded| {
+                    !stay && x.reason.kind == FailureKind::AuthRequired
+                };
+                if !spent || !untouched || req.paid.is_some() || plan.excluded.iter().any(login) {
+                    return finish(run, status, Some(e));
+                }
+                drop((_slots, permit));
+                match self
+                    .park(id, &req, &mut e, &mut parked, &mut cancelled)
+                    .await
+                {
+                    Ok(true) => {
+                        self.missed(id, choice, e);
+                        continue 'admit;
+                    }
+                    Ok(false) => return finish(snapshot(), status, Some(e)),
+                    Err(()) => return finish(snapshot(), RunStatus::Cancelled, Some(stop)),
+                }
             }
             unreachable!("a plan has at least one choice")
         }

@@ -1,11 +1,11 @@
 //! Recover the last durable status and collect orphaned work without replaying it.
 
 use super::journal::{Seen, happened};
-use super::{Manager, PARK_LIMIT};
+use super::{Manager, Member, PARK_LIMIT};
 use crate::types::{
     Action, Failure, FailureKind, Happened, Result, RunRecord, RunRequest, RunStatus,
 };
-use crate::workspace::Checkout;
+use crate::workspace::{Base, Checkout};
 use crate::{process, scrub, store};
 use std::path::Path;
 use std::sync::Arc;
@@ -238,7 +238,7 @@ impl Manager {
                             first_error.get_or_insert(e);
                             continue;
                         }
-                        match self.repark(&run.id, at, told).await {
+                        match self.repark(&run.id, run.group.clone(), at, told).await {
                             Ok(next) => run
                                 .route
                                 .push(format!("it waits on for the reset as {next}")),
@@ -331,6 +331,7 @@ impl Manager {
     async fn repark(
         self: &Arc<Self>,
         id: &str,
+        group: Option<String>,
         at: i64,
         told: bool,
     ) -> std::result::Result<String, String> {
@@ -359,6 +360,8 @@ impl Manager {
             parks: u32,
             #[serde(default)]
             unpaid: bool,
+            #[serde(default)]
+            from: Option<Base>,
         }
         let kept = self.store.dir(id).join("request.json");
         let text = std::fs::read_to_string(kept).map_err(|e| {
@@ -374,6 +377,7 @@ impl Manager {
             since,
             parks,
             unpaid,
+            from,
         } = serde_json::from_str(&text).map_err(|e| {
             // Only what and where: the rest of the message can quote the task.
             format!(
@@ -390,7 +394,15 @@ impl Manager {
             );
         }
         (request.paid, request.standing) = (None, None);
-        let started = self.launch(request, None, Some((since, parks)), None).await;
+        // Its files can hold the changes of the parts it builds on, which its task names.
+        let member = group.map(|group| Member {
+            group,
+            salt: id.into(),
+            from,
+        });
+        let started = self
+            .launch(request, member, Some((since, parks)), None)
+            .await;
         started.map(|r| r.run.id).map_err(|e| {
             // Keep the diagnostic, not the source lines a parser may quote below it.
             let said = scrub::visible(&scrub::plain(&e.to_string()), true);

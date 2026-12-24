@@ -1754,6 +1754,29 @@ fn fallback_follows_provider_trouble_only() {
         ("quota_exhausted", &json!("codex"))
     );
     assert_eq!(run["changed_files"], json!(["M\ta.txt"]));
+
+    // Where the reset is known it waits for that, as one refused before it starts does.
+    let calls = rig.model_calls().len();
+    let id = c.run("y FAKE=gatequota@codex", json!({"provider": "codex"}));
+    eventually("codex works", || rig.model_calls().len() == calls + 1);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let soon = now.unwrap().as_secs() + 10;
+    let limits = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": soon},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &limits.to_string());
+    rig.put("open", "");
+    c.until(|n| n["params"]["id"] == *id && n["params"]["resume_at"] == soon);
+    // The second worker meets a limit whose reset is not known.
+    let run = c.wait(&id);
+    assert_eq!(rig.model_calls().len(), calls + 2);
+    assert_eq!(
+        (kind(&run), &run["provider"]),
+        ("quota_exhausted", &json!("codex"))
+    );
+    let tried = run["attempts"].as_array().unwrap();
+    assert_eq!(tried.len(), 1, "{run}");
+    assert_eq!(tried[0]["error"]["kind"], "quota_exhausted");
 }
 
 #[test]
@@ -2767,9 +2790,12 @@ fn a_project_can_keep_a_provider_out_and_nothing_below_lets_it_in() {
 #[test]
 fn a_plan_that_runs_out_during_a_run_stops_it_and_keeps_the_work() {
     let rig = Rig::new();
+    // Near enough to wait for, which a run that changed files must not do.
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let hour = now.unwrap().as_secs() + 3600;
     let limits = |used: u32, credits: bool| {
         format!(
-            r#"{{"id":3,"result":{{"accountId":"acct-secret","rateLimits":{{"primary":{{"usedPercent":{used},"windowDurationMins":10080,"resetsAt":4102444800}},"credits":{{"hasCredits":{credits}}}}}}}}}"#
+            r#"{{"id":3,"result":{{"accountId":"acct-secret","rateLimits":{{"primary":{{"usedPercent":{used},"windowDurationMins":10080,"resetsAt":{hour}}},"credits":{{"hasCredits":{credits}}}}}}}}}"#
         )
     };
     rig.config("[billing]\nrecheck_secs = 1\n");

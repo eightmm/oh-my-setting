@@ -1054,6 +1054,23 @@ beyond the planted ones are right was not counted here.
 When the user dropped a part of the first task while three workers ran, the main model cancelled
 the one worker it concerned 10 s later and used the reports of the other two.
 
+Of 22 suspected bugs from the second task that had not been planted, 19 were confirmed
+in the code and fixed with the help of four workers; three were as intended.
+
+What OMS costs in small work, with `gpt-6.3-astra` and its own token counts: six small tasks,
+twice each, in turn without OMS and with it. No worker was used and none was needed.
+
+| Median of 12 | Native Pi | With OMS |
+|---|---|---|
+| First request, input tokens | 1,675 | 2,408 |
+| Whole task, input tokens, cached ones included | 31,276 | 35,003 |
+| All twelve, uncached | 158,117 | 169,029 |
+| Requests, all twelve | 60 | 59 |
+
+So 733 tokens a request. One task ended both times at the limit of 15 tool calls without OMS and
+was finished both times with it, so the native sums are too low; without it OMS used 22% more
+input in all, most of it cached. Between two runs of one task the input differed by up to 2.7 times.
+
 ### Long sessions and background commands (2026-12-24)
 
 Pi asks for an earlier compaction summary to be preserved in full, so it only grew: in two
