@@ -182,7 +182,10 @@ impl<'a> Link<'a> {
             text += &format!("{name}={}\n", sh(value));
         }
         let paths: Vec<_> = paths.iter().map(|p| sh(p)).collect();
-        text += &format!("PATHS=({})\n{SCRIPT}", paths.join(" "));
+        text += &format!("PATHS=({})\n", paths.join(" "));
+        // Each connection sends all of it; its comments are only for whoever reads the file.
+        let code = |line: &&str| !line.trim_start_matches('\t').starts_with("# ");
+        text.extend(SCRIPT.split_inclusive('\n').filter(code));
         // Any login shell reads the one word of this. The script itself comes as input: on
         // a command line every user there could read it. It is a function so that nothing
         // of it runs before all of it has arrived, and nothing in it can read the rest.
