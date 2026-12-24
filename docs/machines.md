@@ -374,6 +374,16 @@ commit is unknown. Private files that `on` leaves here, such as `.env`, are no p
 identity. The listing marks the runs of the files here now. Keep result files ignored by Git: any
 other untracked file in the repository is part of the code's identity.
 
+## Your own configuration files
+
+OMS changes no settings of a server and needs nothing on a client but `ssh`. To have the
+same shell, tmux and SSH entries everywhere, use a tool made for that, such as
+[chezmoi](https://www.chezmoi.io), with a private repository. It may hold `~/.ssh/config`,
+`~/.config/oms/config.toml` (only the workstation needs that one), and the files of your shell
+and tmux. Keep out private keys, the logins of Codex, Claude and other providers, and
+`~/.local/state/oms-v2`, which OMS writes while it runs and which means nothing on another
+computer.
+
 ## States
 
 | | |
