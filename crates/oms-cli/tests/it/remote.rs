@@ -231,7 +231,11 @@ fn the_code_goes_to_that_machine_only() {
     ]);
     rig.put("repo/whole.bin", "stored as it is");
     rig.put("repo/big data.bin", "content");
-    let large = rig.cli(&["on", "lab", "--", "cat 'big data.bin'"]);
+    // Without the Git LFS that this computer may have for all its users.
+    let mut large = rig.command();
+    large.env("GIT_CONFIG_NOSYSTEM", "1");
+    let large = large.args(["on", "lab", "--", "cat 'big data.bin'"]);
+    let large = large.output().unwrap();
     assert_eq!(out(&large), "version https://git-lfs", "{large:?}");
     let said = err(&large);
     assert!(
