@@ -72,38 +72,6 @@ for theirs in 'npm: pi-mobile@0.3.0' npm:pi-mobile@https://example.invalid/a.tgz
     grep -qxF "mobile: $theirs is yours; left alone" < <(PI_CODING_AGENT_DIR='~/else' scripts/install.sh --with mobile)
     cmp "$home/else/settings.json" "$home/before"
 done
-# The profile of a package that is offered no more goes with an install or uninstall, if the
-# mark shows it as this script's; anything else there stays and is named.
-profile=$home/.local/share/oms/subagents
-swept() { # OPTION...
-    local out mark
-    mkdir -p "$profile/npm"
-    echo oms >"$profile/.oms-profile"
-    out=$(scripts/install.sh "$@" 2>&1)
-    grep -qxF "Removed the unused subagents profile: $profile" <<<"$out"
-    refute test -e "$profile"
-    for mark in none other fifo linked link; do
-        rm -rf "$profile"
-        mkdir "$profile"
-        echo oms >"$home/mark"
-        case $mark in
-        other) printf 'oms\nmine\n' >"$profile/.oms-profile" ;;
-        fifo) mkfifo "$profile/.oms-profile" ;;
-        linked) ln -s "$home/mark" "$profile/.oms-profile" ;;
-        link)
-            rm -rf "$home/theirs"
-            mv "$profile" "$home/theirs"
-            cp "$home/mark" "$home/theirs/.oms-profile"
-            ln -s "$home/theirs" "$profile" ;;
-        esac
-        echo mine >"$profile/keep"
-        out=$(scripts/install.sh "$@" 2>&1)
-        grep -qxF "not a profile of this script; left alone: $profile" <<<"$out"
-        [ "$(<"$profile/keep")" = mine ]
-    done
-    rm -rf "$profile" "$home/theirs" "$home/mark"
-}
-swept --binary "$binary"
 # One package that Pi cannot load goes again; the other stays; the exit code tells.
 pi remove npm:pi-mobile >/dev/null
 scripts/install.sh --without lsp >/dev/null
@@ -234,7 +202,15 @@ refute grep -q pi-mobile "$settings"
 refute test -e "$owned"
 
 scripts/install.sh --uninstall >/dev/null
-swept --uninstall
+# The Pi profile of an option that is gone goes with OMS if this script made it.
+profile=$home/.local/share/oms/subagents
+mkdir -p "$profile"
+echo mine >"$profile/keep"
+scripts/install.sh --uninstall >/dev/null
+[ "$(<"$profile/keep")" = mine ]
+echo oms >"$profile/.oms-profile"
+scripts/install.sh --uninstall >/dev/null
+refute test -e "$profile"
 refute test -L "$home/.local/bin/oms-v2"
 refute test -e "$home/.local/bin/oms"
 refute test -e "$home/.local/share/oms/pi"

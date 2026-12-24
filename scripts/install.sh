@@ -180,19 +180,6 @@ package() { # with|without SOURCE LABEL
     record "$name" "$src"
     if [ -n "$have" ]; then echo "$label: upgraded from $have to $src"; else echo "$label: installed $src"; fi
 }
-# Earlier versions kept pi-subagents in a Pi profile beside ours. It goes with all it holds,
-# but only where the mark says that this script made it.
-old_profile() {
-    local dir=${pi_dir%/pi}/subagents
-    if ! exists "$dir"; then return; fi
-    if [ -d "$dir" ] && [ ! -L "$dir" ] && [ -f "$dir/.oms-profile" ] && [ ! -L "$dir/.oms-profile" ] &&
-        cmp -s "$dir/.oms-profile" <(echo oms); then
-        rm -rf "$dir"
-        echo "Removed the unused subagents profile: $dir"
-    else
-        echo "not a profile of this script; left alone: $dir" >&2
-    fi
-}
 packages() { # runs the --with and --without of the command line
     local op
     command -v pi >/dev/null && command -v node >/dev/null || { echo "packages need pi and node on PATH" >&2; exit 1; }
@@ -226,7 +213,9 @@ if [ "$uninstall" = 1 ]; then
         mv -T "$pi_dir" "$old/pi"
         rm -rf "$old"
     fi
-    old_profile
+    # An option that is gone kept a Pi profile there, with a mark of this script.
+    old=$share/subagents
+    if [ -f "$old/.oms-profile" ] && [ ! -L "$old" ]; then rm -rf "$old"; fi
     rmdir "$share" "$share-v2" 2>/dev/null || true
     echo "Removed OMS. Kept, if present:"
     echo "  $config"
@@ -278,6 +267,5 @@ if [ "$register" = 1 ]; then
 else
     echo "To use it in Pi: pi install $pi_dir"
 fi
-old_profile
 [ ${#ops[@]} = 0 ] || packages "${ops[@]}"
 exit "$failed"
