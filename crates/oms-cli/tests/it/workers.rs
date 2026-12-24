@@ -1785,7 +1785,8 @@ fn a_worker_that_ran_out_of_time_goes_on_with_its_files_and_conversation() {
         assert!(
             task.contains("stopped after 30 minutes")
                 && task.contains("change it") != resumed
-                && task.contains("Your changes so far are committed in a new one, /") == resumed,
+                && task.contains("Your copy is now /") == resumed
+                && task.contains("The changes so far are in your copy"),
             "{task}"
         );
         // Codex would start its commands in the folder that is gone.
@@ -1857,12 +1858,41 @@ fn another_provider_goes_on_with_the_files_and_what_was_asked() {
     fs::write(rig.repo.join("a.txt"), "changed, and by me\n").unwrap();
     let run = c.finish("again FAKE=look", json!({"continue_run": id}));
     assert!(run["summary"].to_string().contains("and by me"), "{run}");
+    assert!(given(&rig, "codex").contains("as they are now"));
+    rig.git(&["checkout", "-q", "a.txt"]);
+    // Nor does the part of it come back that the user took out.
+    let write = json!({"provider": "codex", "action": "delegate", "mode": "write"});
+    let two = c.finish("FAKE=edit", write);
+    let apply = json!({"cwd": rig.repo, "id": two["id"], "forward": true});
+    c.call("history.undo", apply).unwrap();
+    fs::remove_file(rig.repo.join("made-by-codex")).unwrap();
+    fs::write(rig.repo.join("made-by-me"), "").unwrap();
+    let run = c.finish("again FAKE=look", json!({"continue_run": two["id"]}));
+    let seen = run["summary"].to_string();
+    assert!(seen.contains("made: made-by-me"), "{run}");
+    assert_eq!(run["changed_files"], json!([]));
+    fs::remove_file(rig.repo.join("made-by-me")).unwrap();
     rig.git(&["checkout", "-q", "a.txt"]);
     rig.git(&["apply", first["patch"].as_str().unwrap()]);
     fs::write(rig.repo.join("later.txt"), "mine\n").unwrap();
     let run = c.finish("more FAKE=put PUT=c", json!({"continue_run": id}));
     assert_eq!(run["changed_files"], json!(["A\tc"]));
     rig.git(&["apply", run["patch"].as_str().unwrap()]);
+
+    // One queued behind a run whose files could not be read does not hide that they are left.
+    rig.put("open", "");
+    fs::remove_file(rig.home.join("open")).unwrap();
+    let calls = rig.model_calls().len();
+    let lost = c.run("FAKE=gate", json!({"continue_run": id}));
+    eventually("it works", || rig.model_calls().len() == calls + 1);
+    let queued = c.run("next", json!({"continue_run": lost}));
+    let copy = rig.home.join(format!(".local/state/oms/worktrees/{lost}"));
+    fs::rename(copy.join(".git"), copy.join("moved")).unwrap();
+    rig.put("open", "");
+    c.wait(&queued);
+    let error = c.try_run("x", json!({"continue_run": queued})).unwrap_err();
+    let why = format!("the changes of run {lost} could not be collected");
+    assert!(error["message"].to_string().contains(&why), "{error}");
 
     // What a follow-up of a change cannot be.
     let mut refused = |extra: Value, why: &str| {
@@ -1953,7 +1983,7 @@ fn a_follow_up_goes_on_from_the_run_that_worked_and_is_told_what_happened() {
         task.contains("Told while it worked: ") && task.contains("never touch the schema"),
         "{task}"
     );
-    assert!(task.contains("it left no changes"), "{task}");
+    assert!(task.contains("No changes were left so far"), "{task}");
 
     // A named model is met or refused here as anywhere.
     let named = json!({"continue_run": first, "provider": "agy", "model": "gemini-9-neon"});

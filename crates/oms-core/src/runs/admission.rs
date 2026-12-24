@@ -367,14 +367,15 @@ impl Manager {
                 )));
             }
             if !old.status.is_live() {
-                if !self.store.is_collected(id) && self.store.worktree(id).exists() {
-                    return Err(Failure::invalid(format!(
-                        "the changes of run {id} could not be collected; see its result"
-                    )));
-                }
                 old = self.worked(id).ok_or_else(|| {
                     Failure::invalid(format!("run {id} never began to work; start a new run"))
                 })?;
+                if !self.store.is_collected(&old.id) && self.store.worktree(&old.id).exists() {
+                    return Err(Failure::invalid(format!(
+                        "the changes of run {} could not be collected; see its result",
+                        old.id
+                    )));
+                }
                 // What was checked stays checked.
                 let check = old.verified.as_ref().map(|v| v.command.clone());
                 req.verify = req.verify.take().or(check);

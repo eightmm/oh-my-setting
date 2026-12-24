@@ -1039,6 +1039,10 @@ impl Manager {
         let parked = self.update(id, |run| {
             run.enter(RunStatus::Waiting);
             run.activity = Some("waiting for reset".into());
+            if run.mode == Mode::Write && run.continues.is_some() {
+                // The conversation is free for a core that takes this run over.
+                run.provider_session = None;
+            }
             run.resume_at = Some(at);
         });
         // Its record says when it waits for, which no event of its log carries.

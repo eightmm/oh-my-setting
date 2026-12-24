@@ -109,13 +109,14 @@ impl Manager {
         if run.verdict == replaced || run.status != RunStatus::Succeeded {
             let mut later = self.list(None, 200)?;
             later.retain(|r| {
-                let row = match run.patch {
+                let row = || match run.patch {
                     Some(_) => self.held(r),
                     None => self.before(&r.id),
                 };
                 r.status == RunStatus::Succeeded
                     && r.verdict != replaced
-                    && row.iter().any(|earlier| earlier.id == id)
+                    && r.continues.is_some()
+                    && row().iter().any(|earlier| earlier.id == id)
             });
             let used = later.iter().position(|r| r.applied_at.is_some());
             if !later.is_empty() {
@@ -129,12 +130,8 @@ impl Manager {
     /// oldest first, and what the last one said.
     pub(super) fn story(&self, id: &str) -> String {
         let row = self.before(id);
-        let left = match self.worked(id).is_some_and(|r| r.patch.is_some()) {
-            true => "its changes so far are in your copy, committed",
-            false => "it left no changes",
-        };
-        let mut out = format!(
-            "You go on with the work of another worker: {left}. What it was asked, the oldest first:"
+        let mut out = String::from(
+            "You go on with the work of another worker. What it was asked, the oldest first:",
         );
         let asked = |run: &RunRecord| {
             let mut text = format!("\n\n{}", run.task.trim());
@@ -226,25 +223,26 @@ impl Manager {
         }
     }
 
-    /// Whether the user's files hold the patch of `id`: then a follow-up starts from them
-    /// as they are. The mark of applying it is not enough: Git may have taken it out since.
+    /// Whether the user's files hold the patch of `id`, or what they made of it: then a
+    /// follow-up starts from them as they are. The mark of applying it is not enough: Git
+    /// may have taken all of it out since.
     pub(super) async fn in_place(&self, id: &str) -> bool {
         let Ok(run) = self.get(id) else { return false };
         let Some(root) = run.root.filter(|_| run.patch.is_some()) else {
             return false;
         };
-        let look = history::Request {
+        let mut look = history::Request {
             id: id.into(),
             cwd: root,
             forward: true,
             dry_run: true,
             ..Default::default()
         };
-        // Where it no longer fits after it was put in, the user edited it.
-        let edited =
-            |seen: &history::Outcome| run.applied_at.is_some() && !seen.conflicts.is_empty();
-        let seen = self.revert(&look).await;
-        seen.is_ok_and(|seen| seen.already || edited(&seen))
+        if self.revert(&look).await.is_ok_and(|seen| seen.already) {
+            return true;
+        }
+        look.forward = false;
+        run.applied_at.is_some() && self.revert(&look).await.is_ok_and(|seen| !seen.already)
     }
 
     /// Stores what a write worker changed, finished or not, then drops its copy.
