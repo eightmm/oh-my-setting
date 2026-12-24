@@ -2335,7 +2335,7 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     assert!(marked(&mut c));
     put(&mut c, &again, false);
     assert!(!marked(&mut c));
-    // Put in with Git itself, it counts from the end of that turn on; a part of it does not.
+    // Put in or taken out with Git itself, it is noted soon after the turn, once all of it moved.
     let patch = undone["patch"].as_str().unwrap();
     let turn = |c: &mut Client, args: &[&str]| {
         let since = c
@@ -2343,13 +2343,22 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
             .unwrap();
         rig.git(args);
         let turn = json!({"cwd": rig.repo, "since": since["tree"]});
-        c.call("history.record", turn).unwrap();
-        marked(c)
+        let done = c.call("history.record", turn).unwrap();
+        done["entry"]["id"].as_str().unwrap().to_owned()
     };
-    assert!(!turn(&mut c, &["apply", "--include=a.txt", patch]));
-    assert!(turn(&mut c, &["apply", "--exclude=a.txt", patch]));
-    put(&mut c, quick_id, false);
-    assert!(!marked(&mut c));
+    let stays = |c: &mut Client, want: bool| {
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(marked(c), want);
+    };
+    turn(&mut c, &["apply", "--include=a.txt", patch]);
+    stays(&mut c, false);
+    let rest = turn(&mut c, &["apply", "--exclude=a.txt", patch]);
+    eventually("the patch is noted", || marked(&mut c));
+    turn(&mut c, &["apply", "-R", "--include=a.txt", patch]);
+    stays(&mut c, true);
+    // An undone turn may have been the one that put it in.
+    put(&mut c, &rest, false);
+    eventually("the patch waits again", || !marked(&mut c));
     c.call(
         "agent.verdict",
         json!({"id": quick_id, "verdict": "rejected"}),

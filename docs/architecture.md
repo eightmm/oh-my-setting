@@ -640,8 +640,8 @@ progress, open criteria and up to three checked criteria with run IDs, workspace
 and up to ten live runs of this branch (including Slurm IDs where known). It
 also names up to five pending patches. Only results on this branch nominate
 patches; the core must still list each in this session, neither judged nor applied
-(`applied_at`; undoing the patch clears it). A patch put in with Git itself is noted
-at the end of the turn, once all of it is in the files.
+(`applied_at`; undoing the patch clears it). A patch put in or taken out with
+Git itself is noted soon after the turn, once all of it is in the files or gone from them.
 When descriptions would fill the checkpoint, OMS shortens progress, the last
 check and criterion labels before clipping the end. Pending decisions and live
 run IDs come before the workspace description. Use the full recap for omissions.

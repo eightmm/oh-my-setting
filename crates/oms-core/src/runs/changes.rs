@@ -310,9 +310,7 @@ impl Manager {
                 "the OMS core was restarted during this turn".into()
             })
         })?;
-        let done = self.history(&turn.cwd).await?.record(turn, &start).await?;
-        self.note_present(&turn.cwd, &done.files).await;
-        Ok(done)
+        self.history(&turn.cwd).await?.record(turn, &start).await
     }
 
     /// The step behind a change, or behind what a write run produced.

@@ -296,20 +296,10 @@ impl Manager {
     ) -> Option<WorkspacePoint> {
         // Reuse the turn-history rules and temporary index, without changing
         // the real index or consuming the turn-history start cache.
-        let limit = Duration::from_secs(5);
-        let seen = tokio::time::timeout(limit, history::observe(store, cwd));
-        // Only ignored files may differ: a new file is as much a change as an edit. The
-        // command waits for both walks over the files, so they go together.
-        let status = async {
-            if !before {
-                return false;
-            }
-            let args = ["status", "--porcelain", "-uall"];
-            let status = tokio::time::timeout(limit, workspace::git(cwd, &args, &[]));
-            matches!(status.await, Ok(Ok(s)) if s.trim().is_empty())
-        };
-        let (seen, clean) = tokio::join!(seen, status);
-        let seen = seen.ok()?.ok()?;
+        let seen = tokio::time::timeout(Duration::from_secs(5), history::observe(store, cwd))
+            .await
+            .ok()?
+            .ok()?;
         let Some(tree) = seen.tree else {
             return workspace::directory_point(cwd).await;
         };
@@ -339,6 +329,7 @@ impl Manager {
                 "rev-parse",
                 "--revs-only",
                 "HEAD",
+                "HEAD^{tree}",
                 "--symbolic-full-name",
                 "HEAD",
             ],
@@ -346,6 +337,8 @@ impl Manager {
         )
         .await
         .ok()?;
+        // Only ignored files may differ: a new file is as much a change as an edit.
+        let mut clean = false;
         let (head, branch) = if refs.is_empty() {
             // No commit yet: rev-parse has no object to name.
             let name = workspace::git(cwd, &["symbolic-ref", "HEAD"], &[])
@@ -353,7 +346,9 @@ impl Manager {
                 .ok()?;
             (None, name.trim_end_matches('\n').to_owned())
         } else {
-            let (oid, name) = refs.trim_end_matches('\n').split_once('\n')?;
+            let (oid, rest) = refs.trim_end_matches('\n').split_once('\n')?;
+            let (committed, name) = rest.split_once('\n')?;
+            clean = before && !seen.incomplete && committed == tree;
             (Some(oid.to_owned()), name.to_owned())
         };
         if branch.contains(['\n', '\u{fffd}']) || !(branch == "HEAD" || branch.starts_with("refs/"))
@@ -365,8 +360,8 @@ impl Manager {
             omitted: seen.left_out.len(),
             index,
             branch: Some(Instruction::digest(&branch)),
-            clean: clean && head.is_some(),
             head,
+            clean,
         })
     }
 

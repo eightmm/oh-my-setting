@@ -1,6 +1,7 @@
 //! Patches of write runs: what the Hub shows of one, and which open changes
 //! touch the same files. Both are for a reader; nothing here blocks a run.
 use crate::{
+    history::{File, Request},
     runs::Manager,
     types::{Action, Mode, Result, RunRecord},
     workspace::{self, Changed},
@@ -76,9 +77,9 @@ impl Manager {
         read(&self.store.patch(id)).await
     }
 
-    /// Counts an open patch as put in where all it changes is in the files after a turn
-    /// that `changed` some of them: a main often applies one with Git itself.
-    pub(crate) async fn note_present(&self, cwd: &str, changed: &[Changed]) {
+    /// A main often puts a patch in, or takes it out, with Git itself. Once files `changed`,
+    /// notes of the undecided patches to them whether all of each is there now.
+    pub async fn note_moved(&self, cwd: &str, changed: &[File]) {
         const MOST: usize = 8;
         let changed: BTreeSet<&str> = changed.iter().map(|f| f.path.as_str()).collect();
         if changed.is_empty() {
@@ -93,7 +94,7 @@ impl Manager {
                 && run.action != Action::Verify
                 && run.patch.is_some()
                 && !run.status.is_live()
-                && !run.decided()
+                && run.verdict.is_none()
                 && run
                     .finished_at
                     .is_some_and(|t| t > crate::now() - OPEN_SECS)
@@ -103,11 +104,16 @@ impl Manager {
         };
         let runs = self.list(None, 50).unwrap_or_default();
         for run in runs.iter().filter(|run| waits(run)).take(MOST) {
-            let patch = self.store.patch(&run.id).display().to_string();
-            // Only a look: it fits backwards where, and only where, all of it is there.
-            let look = ["apply", "--check", "--reverse", &patch];
-            if workspace::git(&root, &look, &[]).await.is_ok() {
-                self.note_applied(&run.id, true, usize::MAX, true);
+            let forward = run.applied_at.is_none();
+            let look = Request {
+                id: run.id.clone(),
+                cwd: place.clone(),
+                forward,
+                dry_run: true,
+                ..Default::default()
+            };
+            if self.revert(&look).await.is_ok_and(|seen| seen.already) {
+                self.note_applied(&run.id, forward, usize::MAX, true);
             }
         }
     }
