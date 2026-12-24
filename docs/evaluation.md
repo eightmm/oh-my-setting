@@ -1031,20 +1031,28 @@ or after 15 to 18 tool calls, so this shows the decision and not its worth.
 One further task, a security audit, the model declined itself. Three phrases about other
 tools (undo, memory, schedule) were put back after these runs.
 
-Then two real workers' plans were used. Ten numbers in `docs/` were changed in a clone, and
-`gpt-6.3-astra` was asked to list every number that differs from the code, once alone and
-once with OMS, which it used for four parts (Claude and agy, 71 to 183 s each):
+Then real workers were used (Claude and agy, chosen by OMS), with `gpt-6.3-astra` as the
+main model, in disposable clones. **Numbers:** ten numbers in `docs/` were changed, and it was
+to list every number that differs from the code. **Faults:** twelve faults were put into the
+41,000 lines of Rust, `docs/` and nearly all tests were taken out, and it was to list real bugs. With OMS
+it handed out four parts within 13 s each time. One run each:
 
-| | Alone | With workers |
-|---|---|---|
-| Planted errors found | 10 of 10 | 10 of 10 |
-| Further points listed, not checked one by one | 15 | 22 |
-| Time | 337 s | 450 s |
-| Main model, uncached input | 168,737 | 170,720 |
-| Main model, cached input | 4,065,586 | 6,171,900 |
+| | Numbers, alone | with workers | Faults, alone | with workers |
+|---|---|---|---|---|
+| Planted ones found | 10 of 10 | 10 of 10 | 9 of 12 | 8 of 12 |
+| Points listed in all | 25 | 32 | 21 | 22 |
+| Time | 337 s | 450 s | 678 s | 508 s |
+| Main model's requests | 42 | 63 | 76 | 48 |
+| Its uncached input tokens | 168,737 | 170,720 | 388,104 | 249,516 |
+| Its cached input tokens | 4,065,586 | 6,171,900 | 8,708,767 | 6,585,074 |
+| Workers' uncached input tokens | | 842,566 | | 510,681 |
 
-So on work that one model finishes in six minutes, workers gave breadth, not speed and no
-saving. One run each; larger work was not measured this way.
+Workers saved time and the main model's tokens in the larger task and neither in the smaller
+one; they did not find more of what was planted, and in all more tokens were used. Which points
+beyond the planted ones are right was not counted here.
+
+When the user dropped a part of the first task while three workers ran, the main model cancelled
+the one worker it concerned 10 s later and used the reports of the other two.
 
 ### Long sessions and background commands (2026-12-24)
 
@@ -1055,10 +1063,14 @@ to a summary over 40,000. On copies of these two sessions the next compaction wr
 and 79,043 characters, in 449 and 379 s; the model does not reach the limit at once. Every
 name in the constraints and key decisions was kept; what went was mostly finished work.
 
-A background command waited for five walks over the files, one after another. Now it waits
-for four, two of them at once: in a repository of 973 files it began after 250 ms, not 372,
-and the model went on after 100 ms, not 151 (medians of 8); in a clone of this one 105, not
-138, and 42, not 59.
+A background command waited for five walks over the files; now it waits for three. Medians of
+24 starts each, old and new in turn: in a repository of 973 files it began after 93 ms, not 120,
+and the model went on after 41 ms, not 53; in a clone of this one 87, not 99, and 37, not 46.
+Where Git's index was out of date, so that each walk read the files again, it was 372 before; the
+new build was not timed there in its final form.
+
+One hour of `scripts/soak.py` with a cycle every 10 s passed: 360 cycles, no failure, 8 restarts,
+at most 18.4 MB. It ran a build from just before these changes.
 
 ## Not measured
 
