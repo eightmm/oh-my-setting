@@ -87,7 +87,8 @@ In Pi you just say so; the agent finds the machines, limits and commands in `oms
 their own, which no branch sees, and sent straight to the machine with Git. It runs in a clean copy of
 that commit, so nobody's working tree there is touched and the record says which code ran.
 New files Git does not ignore go along; those that look private, such as `.env`, stay and are
-named. Data, environments and everything ignored stay where they are: use `$OMS_DATA`.
+named. So does your edit of a tracked `.env` or key file: its committed text goes. Data,
+environments and everything ignored stay where they are: use `$OMS_DATA`.
 Submodules arrive empty and Git LFS files as pointers. The code goes over SSH to your machine only,
 never through a hosting service.
 
@@ -370,9 +371,10 @@ the k-th smallest and k-th largest differences, with the largest k satisfying
 coverage bound; above 100 the exact integer calculation is omitted, not subsampled.
 
 A run read with `--from` whose files are not the ones here now is flagged, and so is a run whose
-commit is unknown. Private files that `on` leaves here, such as `.env`, are no part of the code's
-identity. The listing marks the runs of the files here now. Keep result files ignored by Git: any
-other untracked file in the repository is part of the code's identity.
+commit is unknown. New private files that `on` leaves here, such as `.env`, are no part of the code's
+identity; your edit of a tracked one is part of it for a run here. The listing marks the runs of the
+files here now. Keep result files ignored by Git: any other untracked file in the repository is part
+of the code's identity.
 
 ## Your own configuration files
 

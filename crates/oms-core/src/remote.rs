@@ -239,6 +239,15 @@ fn fresh() -> u64 {
     RandomState::new().hash_one(std::process::id())
 }
 
+/// The first ten names, and how many more there are.
+fn some(names: &[String]) -> String {
+    let shown = names[..names.len().min(10)].join(", ");
+    match names.len().saturating_sub(10) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
 /// Starts a command there and follows it to its end.
 pub async fn start(
     store: &Store,
@@ -277,8 +286,17 @@ pub async fn start(
                 Failure::new(e.kind, format!("{}; {hint}", e.message))
             })?;
             if !code.left_out.is_empty() {
-                let names = code.left_out[..code.left_out.len().min(10)].join(", ");
-                on(Event::Note(format!("stays here: {names}")));
+                on(Event::Note(format!("stays here: {}", some(&code.left_out))));
+            }
+            match &code.pointers {
+                Some(all) if all.is_empty() => {}
+                Some(all) => on(Event::Note(format!(
+                    "Git LFS files arrive as pointers: {}",
+                    some(all)
+                ))),
+                None => on(Event::Note(
+                    "nobody could tell which files are in Git LFS and arrive as pointers".into(),
+                )),
             }
             if !code.submodules.is_empty() {
                 let names = code.submodules.join(", ");
@@ -287,6 +305,11 @@ pub async fn start(
             Some(code)
         }
     };
+    if machine.scheduler.is_some() && !asked.submit {
+        on(Event::Note(
+            "runs on the login node; --submit is for computation".into(),
+        ));
+    }
     let (project, place) = match workspace::project(asked.cwd).await {
         Some((name, objects)) => (name.clone(), place(&name, &objects)),
         None => ("-".into(), "none".into()),

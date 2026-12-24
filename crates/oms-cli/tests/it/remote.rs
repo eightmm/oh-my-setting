@@ -97,6 +97,44 @@ fn a_command_runs_on_the_files_as_they_are_here_and_leaves_them_alone() {
     // Several words are a program's own arguments.
     let words = rig.cli(&["on", "lab", "--", "printf", "%s|", "a b", "$HOME", "it's"]);
     assert_eq!(out(&words), "a b|$HOME|it's|");
+
+    // Every kind of change arrives, and nothing here is touched by sending it.
+    for name in ["moved", "removed", "deleted", "run.sh", "staged"] {
+        fs::write(rig.repo.join(name), format!("{name}\n")).unwrap();
+    }
+    fs::write(rig.repo.join(".gitignore"), "ignored\n").unwrap();
+    rig.git(&["add", "."]);
+    rig.git(&["reset", "-q", "--", ".env"]);
+    rig.git(&["commit", "-qm", "files"]);
+    rig.git(&["mv", "moved", "moved to"]);
+    rig.git(&["rm", "-q", "removed"]);
+    fs::remove_file(rig.repo.join("deleted")).unwrap();
+    let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    fs::set_permissions(rig.repo.join("run.sh"), mode).unwrap();
+    symlink("a.txt", rig.repo.join("link")).unwrap();
+    fs::write(rig.repo.join("새 파일.txt"), "new\n").unwrap();
+    fs::write(rig.repo.join("staged"), "in the index\n").unwrap();
+    rig.git(&["add", "staged"]);
+    fs::write(rig.repo.join("staged"), "edited since\n").unwrap();
+    fs::write(rig.repo.join("ignored"), "x\n").unwrap();
+    let here = || {
+        (
+            fs::read(rig.repo.join(".git/index")).unwrap(),
+            rig.git(&["branch", "--show-current"]),
+            rig.git(&["--no-optional-locks", "status", "--porcelain"]),
+        )
+    };
+    let before = here();
+    let script = "find . ! -path './.git' \\( -type f -o -type l \\) | LC_ALL=C sort; \
+                  test -x run.sh && readlink link && cat staged";
+    let there = rig.cli(&["on", "lab", "--", script]);
+    assert_eq!(
+        out(&there),
+        "./.gitignore\n./a.txt\n./link\n./moved to\n./run.sh\n./staged\n./새 파일.txt\n\
+         a.txt\nedited since\n",
+        "{there:?}"
+    );
+    assert_eq!(here(), before);
 }
 
 #[test]
@@ -155,12 +193,62 @@ fn the_code_goes_to_that_machine_only() {
         );
     }
     assert_eq!(rig.git(&["-C", &origin, "for-each-ref"]), "");
+
+    // An edit of a tracked private file stays here; source that only has such a
+    // name goes.
+    rig.put("repo/secrets.py", "old");
+    rig.git(&["add", "prod.env", "secrets.py"]);
+    rig.git(&["commit", "-qm", "tracked"]);
+    rig.put("repo/prod.env", "KEY=2");
+    rig.put("repo/secrets.py", "new");
+    for i in 0..10 {
+        rig.put(&format!("repo/.env.{i}"), "x");
+    }
+    let sent = rig.cli(&["on", "lab", "--", "cat prod.env secrets.py"]);
+    assert_eq!(out(&sent), "KEY=1new", "{sent:?}");
+    let said = err(&sent);
+    assert!(said.contains(".env.9 and 1 more]"), "{said}");
+    assert!(!said.contains("pointers"), "{said}");
+    for i in 0..10 {
+        fs::remove_file(rig.repo.join(format!(".env.{i}"))).unwrap();
+    }
+    rig.put("repo/.gitattributes", "*.bin filter=lfs\n");
+    rig.git(&["config", "filter.lfs.clean", "echo pointer"]);
+    rig.put("repo/big data.bin", "content");
+    let large = rig.cli(&["on", "lab", "--", "cat 'big data.bin'"]);
+    assert_eq!(out(&large), "pointer\n", "{large:?}");
+    let said = err(&large);
+    assert!(
+        said.contains("[stays here: prod.env (your change to it)]"),
+        "{said}"
+    );
+    assert!(
+        said.contains("[Git LFS files arrive as pointers: big data.bin]"),
+        "{said}"
+    );
 }
 
 #[test]
 fn a_broken_connection_is_taken_up_again_and_nothing_runs_twice() {
     let rig = rig();
     rig.cli(&["on", "lab", "--", "true"]);
+    // The connection breaks while the code is sent: said, and nothing runs.
+    rig.put("repo/a.txt", "other");
+    rig.program(
+        "far/bin/git-receive-pack",
+        "#!/bin/sh\nPATH=${PATH#*:}\n[ ! -e ~/broke ] || exec git-receive-pack \"$@\"\n\
+         : >~/broke\nhead -c 100 | git-receive-pack \"$@\"\nexit 1\n",
+    );
+    let unsent = rig.cli(&["on", "lab", "--", "echo x >> ~/times"]);
+    assert!(!unsent.status.success(), "{unsent:?}");
+    assert!(
+        err(&unsent).contains("could not send the code"),
+        "{unsent:?}"
+    );
+    assert_eq!(rig.read("far/times"), "");
+    let next = rig.cli(&["on", "lab", "--", "cat a.txt"]);
+    assert_eq!(out(&next), "other", "{next:?}");
+    rig.git(&["checkout", "-q", "a.txt"]);
     let script =
         "echo x >> ~/times; for i in $(seq 1 400); do echo line $i; done; sleep 1; echo last";
     let want: String = (1..=400).map(|i| format!("line {i}\n")).collect();
@@ -612,6 +700,14 @@ fn only_machines_that_may_be_used_are_reached() {
         err(&nowhere).contains("no directory /nowhere"),
         "{nowhere:?}"
     );
+    let login = "runs on the login node; --submit is for computation";
+    assert!(err(&within).contains(login), "{within:?}");
+    rig.config("[machines.lab]");
+    let plain = rig.cli(&["on", "lab", "--", "true"]);
+    assert!(
+        plain.status.success() && !err(&plain).contains(login),
+        "{plain:?}"
+    );
 }
 
 fn cluster(rig: &Rig) {
@@ -1038,9 +1134,11 @@ fn tool(rig: &Rig, name: &str, text: &str) {
 }
 fn id(o: &Output) -> String {
     let text = err(o);
-    let id = text
+    // Notes come before the line that names the run.
+    let mut words = text
         .lines()
-        .find_map(|l| l.strip_prefix('[')?.split(' ').next());
+        .filter_map(|l| l.strip_prefix('[')?.split(' ').next());
+    let id = words.find(|w| w.starts_with('m') && w.len() > 8);
     id.unwrap().into()
 }
 fn copies(rig: &Rig, words: &[&str]) -> Vec<Value> {

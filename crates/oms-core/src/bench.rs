@@ -458,14 +458,15 @@ pub async fn project(cwd: &Path) -> Result<(String, String)> {
 
 /// The commit, how many files differ from it, and the tree of the files as they are.
 pub async fn identify(cwd: &Path, store: &Store) -> Result<(String, usize, String)> {
-    // As it goes to another machine, without the files that stay here, so that a run
-    // there and here on the same code have the same tree.
+    // As it goes to another machine, without the new private files, so that a run
+    // there and here on the same code have the same tree. An edit of a private file
+    // stays here but was used here: it is part of the code of a run here.
     let index = store.bench().join(format!("{}.index", std::process::id()));
     let sent = workspace::sendable(cwd, &index).await;
     let _ = std::fs::remove_file(&index);
     let sent = sent?;
-    let tree = workspace::tree(&sent.repo, &sent.commit).await?;
-    Ok((sent.head, sent.changed, tree))
+    let tree = workspace::tree(&sent.repo, &sent.here).await?;
+    Ok((sent.head, sent.changed + sent.edited, tree))
 }
 
 fn file(store: &Store, key: &str) -> std::path::PathBuf {

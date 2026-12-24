@@ -21,6 +21,39 @@ fn names_that_hold_secrets_are_known_also_quoted_or_in_a_key_directory() {
     }
 }
 
+#[tokio::test]
+async fn an_edit_of_a_private_file_is_not_sent_and_still_tells_runs_apart() {
+    let tmp = std::env::temp_dir().join(format!("oms-v2-send-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -q; git config user.name t; git config user.email t@example.invalid
+            echo one > train.env; echo one > .npmrc; echo one > credentials.py; git add .; git commit -qm i
+            echo two > train.env; echo two > .npmrc",
+    );
+    let index = tmp.join("index");
+    let two = sendable(&repo, &index).await.unwrap();
+    assert_eq!((&two.commit, two.changed, two.edited), (&two.head, 0, 2));
+    let kept = [
+        ".npmrc (your change to it)",
+        "train.env (your change to it)",
+    ];
+    assert_eq!(two.left_out, kept);
+    sh(&repo, "echo three > train.env");
+    let three = sendable(&repo, &index).await.unwrap();
+    let id = async |name: &str| tree(&repo, name).await.unwrap();
+    assert_ne!(id(&two.here).await, id(&three.here).await);
+    // Source that only has such a name goes as it is.
+    sh(&repo, "echo two > credentials.py");
+    let source = sendable(&repo, &index).await.unwrap();
+    assert_eq!((source.changed, source.edited), (1, 2));
+    let show = format!("git show {}:credentials.py {0}:train.env", source.commit);
+    assert_eq!(sh(&repo, &show), "two\none\n");
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// A copy is named after its run, and one run's end stops what carries its name.
 fn own(tmp: &Path) -> PathBuf {
     tmp.join(tmp.file_name().unwrap())

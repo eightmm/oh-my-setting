@@ -505,8 +505,14 @@ pub struct Sendable {
     pub commit: String,
     /// Files in which they differ.
     pub changed: usize,
-    /// Files that stay here.
+    /// Files and edits that stay here.
     pub left_out: Vec<String>,
+    /// The files as they are here, without the new private ones, and how many
+    /// private files were edited: what tells two runs here apart.
+    pub here: String,
+    pub edited: usize,
+    /// Files that Git LFS has; None when nobody could tell.
+    pub pointers: Option<Vec<String>>,
     /// Repositories inside it, which arrive as empty directories.
     pub submodules: Vec<String>,
     /// Where in the repository the caller is.
@@ -520,6 +526,20 @@ fn private(name: &str) -> bool {
 
 /// Names that hold secrets more often than code or logs.
 pub(crate) fn is_private(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    let file = lower.rsplit('/').next().unwrap_or(&lower);
+    let start = [
+        "credentials",
+        "service-account",
+        "service_account",
+        "secrets",
+    ];
+    secret_kind(name) || start.iter().any(|s| file.starts_with(s))
+}
+
+/// The part of `is_private` that no source code has: an edit of a tracked file is
+/// held back only for these, or `secrets.py` would run in its old version.
+fn secret_kind(name: &str) -> bool {
     let lower = name.to_lowercase();
     let mut dirs = lower.split('/').rev().skip(1);
     if dirs.any(|dir| dir == ".ssh" || dir == ".gnupg") {
@@ -550,10 +570,6 @@ pub(crate) fn is_private(name: &str) -> bool {
         "id_dsa",
         "id_ecdsa",
         "id_ed25519",
-        "credentials",
-        "service-account",
-        "service_account",
-        "secrets",
         ".npmrc",
         ".vault-token",
         "kubeconfig",
@@ -583,22 +599,49 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
     let names = git(&repo, &args, &[]).await?;
     let mut changed = names.lines().count();
     let new = names.lines().filter_map(|l| l.strip_prefix("A\t"));
-    let private: Vec<_> = new.filter(|name| private(name)).collect();
-    let mut sent = commit;
-    if !private.is_empty() {
-        let env = [("GIT_INDEX_FILE", index)];
-        let list = (private.join("\n") + "\n").into_bytes();
+    let private_new: Vec<_> = new.filter(|name| private(name)).collect();
+    let edited: HashSet<_> = names
+        .lines()
+        .filter_map(|l| l.strip_prefix("M\t").or_else(|| l.strip_prefix("T\t")))
+        .filter(|name| secret_kind(&unquote(name).to_string_lossy()))
+        .collect();
+    let env = [("GIT_INDEX_FILE", index)];
+    let (mut sent, mut here) = (commit.clone(), commit);
+    if !private_new.is_empty() {
+        let list = (private_new.join("\n") + "\n").into_bytes();
         let args = ["update-index", "--force-remove", "--stdin"];
         git_with(&repo, &args, &env, list).await?;
+        here = git(&repo, &["write-tree"], &env).await?.trim().into();
+    }
+    if !edited.is_empty() {
+        // HEAD's entries go back in their place, names quoted as Git prints them.
+        let all = git(&repo, &["ls-tree", "-r", &head], &[]).await?;
+        let kept = all.lines().filter(|l| {
+            l.split_once('\t')
+                .is_some_and(|(_, name)| edited.contains(name))
+        });
+        let list: String = kept.map(|l| format!("{l}\n")).collect();
+        let args = ["update-index", "--index-info"];
+        git_with(&repo, &args, &env, list.into_bytes()).await?;
+    }
+    changed -= private_new.len() + edited.len();
+    if !private_new.is_empty() || !edited.is_empty() {
         let tree = git(&repo, &["write-tree"], &env).await?;
         let date = git(&repo, &["log", "-1", "--format=%ct"], &[]).await?;
-        changed -= private.len();
         sent = match changed {
             0 => head.clone(),
             _ => commit_tree(&repo, tree.trim(), &head, date.trim()).await?,
         };
-        left_out.extend(private.into_iter().map(Into::into));
     }
+    left_out.extend(private_new.into_iter().map(Into::into));
+    let mut left_out: Vec<String> = left_out.iter().map(|name| readable(name)).collect();
+    // In the order Git lists them.
+    let yours = names.lines().filter_map(|l| l.split_once('\t'));
+    let yours = yours.filter(|(_, name)| edited.contains(name));
+    left_out.extend(yours.map(|(_, name)| format!("{} (your change to it)", readable(name))));
+    let args = ["ls-files", "--", ":(attr:filter=lfs)"];
+    let pointers = git(&repo, &args, &env).await.ok();
+    let pointers = pointers.map(|all| all.lines().map(readable).collect());
     let links = git(&repo, &["ls-tree", "-r", &sent], &[]).await?;
     let links = links.lines().filter(|l| l.starts_with("160000 "));
     let links = links.filter_map(|l| Some(readable(l.split_once('\t')?.1)));
@@ -608,7 +651,10 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
         head,
         commit: sent,
         changed,
-        left_out: left_out.iter().map(|name| readable(name)).collect(),
+        left_out,
+        here,
+        edited: edited.len(),
+        pointers,
         submodules: links.collect(),
         inside: inside.into(),
         repo,
