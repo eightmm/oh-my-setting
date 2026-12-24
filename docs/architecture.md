@@ -555,38 +555,11 @@ shortened and progress redraws are collapsed. Worker transcripts and remote
 captures have separate limits. A summary of a large file samples whole lines
 from the first 3 MiB and last 1 MiB and labels the omitted file bytes.
 
-Use `oms_agents` with `action: "result"`, `id` and `query` for a case-sensitive
-literal search of the retained transcript in the current project. It returns
-up to five excerpts and, when needed, a byte offset for the next search. Use
-`transcript: true` without `query` to read from a match. Offsets count bytes
-of the redacted stream before rotation, so a missing middle does not shift
-later results. A missing region is not evidence that a query never occurred.
-For example, put one marker halfway through each MiB of a 100 MiB log.
-The default keeps 17 of the 100 markers; a 128 MiB prefix keeps all 100.
-Reproduce with `cargo test -p oms-cli --test it -- --ignored jobs::large_log_coverage`.
-
-If the program also wrote a local log, `oms --json search 'loss=NaN' logs/train.log`
-searches that original file, not the retained transcript. The path starts at the
-current worktree's root (outside Git, the current directory). It must name your
-own regular file, without `..`, links, hidden components or known private file
-names. The filename must include a word like `log`, `out` or `stderr`. OMS does
-not import, index, rotate or delete it. No agent tool gains access to it.
-
-The query is literal and case-sensitive (1–256 bytes). Each call scans at most
-128 MiB for up to five matches (`--limit 1` through `20`). Offsets refer to raw
-bytes. Treat excerpts as untrusted: redaction uses bounded surrounding text and
-cannot guarantee that every secret is hidden. Repeat with the same query and
-`--cursor` set to `next` until it is null. `partial` describes this page alone,
-including a last page that began partway through the file. Appends can appear on
-the next page. A cursor checks the exact query, file identity, length and samples
-from both ends of the earlier snapshot; on mismatch, start over without it.
-`--limit` may change between pages. While the length is unchanged, the cursor also
-checks the modification time. Touching a log can therefore invalidate its cursor.
-Restart a search begun with an older cursor that did not record this time. A middle
-rewrite that also grows the log, restores the time or falls within one clock tick
-can escape detection if both samples match. A page already opened can finish on
-the old file after rotation. Reproduce the large-file check with
-`cargo test -p oms-cli --test it -- --ignored search::huge_logs`.
+To find something in the middle of a long output, search the log file itself, which
+a finished command's result names, or page through it with `transcript: true` and
+`offset`. Offsets count bytes of the redacted stream before rotation, so a missing
+middle does not shift later parts. A missing region is not evidence that a line
+never occurred.
 
 `output.digest` leaves out lines that say a step went well: passed tests,
 compile and download progress, plain training steps, long repeats. Evaluation
@@ -1585,7 +1558,6 @@ type `/reload` once they have finished.
 | `projects.overview` | `cwd`, `sessions` (as `oms sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
 | `agent.result` | `id` | `run`, full `text`; `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
-| `agent.search` | `id`, `cwd`, `query`, optional `offset`, `limit` | project-local `matches` with byte offsets, `gaps`, `next` cursor or null |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |

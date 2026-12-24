@@ -40,7 +40,6 @@ mod doctor;
 mod narrow;
 mod on;
 mod pane;
-mod search;
 mod session;
 mod storage;
 
@@ -118,13 +117,6 @@ enum Command {
         #[arg(long, requires = "transcript")]
         offset: Option<u64>,
     },
-    /// Find literal text in a log that a program of yours wrote in this project.
-    ///
-    /// For a log too long to read, of which OMS may have kept only the ends. It reads this
-    /// one file, which has to be yours, and never writes to it. A page covers 128 MiB at most and
-    /// says which bytes it searched; secrets in what it shows are redacted. The next
-    /// page is refused if the log was replaced or cut short in between, as by rotation.
-    Search(search::Search),
     /// Stop a running agent or command.
     Cancel {
         /// Its id, as `oms agents` lists it.
@@ -634,7 +626,6 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } => {
             return interruptible(on::run(command, json)).await;
         }
-        Command::Search(args) => return search::run(args, json),
         Command::Status { .. } | Command::Doctor { .. } => {
             let deep = match command {
                 Command::Doctor { deep } => Some(deep),
