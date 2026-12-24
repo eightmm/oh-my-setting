@@ -46,8 +46,8 @@ interface Kept {
 	/** What the core spoke when it started; a core of an older extension never says. */
 	protocol: number | undefined;
 	live: Map<string, Run>;
-	/** A map in an older version. */
-	background: { keys(): Iterable<string> };
+	/** Shared, as a late start reply can reach the session that left. An older version has a map. */
+	background: Set<string> | Map<string, unknown>;
 	/** Groups whose end is reported by a message. */
 	groups: Set<string>;
 	/** The sessions that took over runs of another one. */
@@ -98,7 +98,7 @@ export default function oms(pi: ExtensionAPI): void {
 	delete shelf[KEPT];
 	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */
-	const background = new Set(kept?.background.keys());
+	const background = kept?.background instanceof Set ? kept.background : new Set(kept?.background.keys());
 	const groups = kept?.groups ?? new Set<string>();
 	/** Ended runs that wait for others to share their message. */
 	const ready = new Map<string, Run>();
