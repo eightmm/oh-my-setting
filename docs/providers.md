@@ -505,10 +505,9 @@ rework and verification costs when deciding whether delegation is worthwhile.
 Actual worker starts do not scan the ledger again for this explanation.
 Pi reports provider and model separately. New records keep both as
 `provider/model` when available. Old bare names cannot be assigned to a
-provider reliably and do not count toward a qualified choice. Similarly,
-a floating Claude family alias is not evidence of a particular version:
-observations reported under a versioned model stay with that model, not
-the alias. An alias can therefore have no matching samples even after use.
+provider reliably and do not count toward a qualified choice. A floating Claude
+family alias matches observations of the release its label names now, and no
+other. Without a label it can have no matching samples even after use.
 
 ### Routing preferences and requirements
 

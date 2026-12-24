@@ -414,11 +414,13 @@ impl Manager {
             .flat_map(|run| paths(&run))
             .collect();
         for id in runs {
-            if forward {
-                crate::usage::applied(&self.store, &id);
-            }
             if !all || (forward && least < touched.len()) {
                 continue;
+            }
+            if forward {
+                crate::usage::applied(&self.store, &id);
+            } else {
+                crate::usage::undone(&self.store, &id);
             }
             // The files are written already; a record that cannot say so only leaves
             // the patch among those that wait.

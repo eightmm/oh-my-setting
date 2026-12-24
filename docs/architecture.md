@@ -610,7 +610,8 @@ so a report covers only the rows still available. `oms status --usage` reads tho
 files without starting a provider. Use `--by route --days 28` to separate
 logins offering the same model. Each key is `login/full-model-id`, ending in
 `/` if the model was not recorded. Unlike a routing preview, this groups all
-worker actions and measures execution time from start, excluding queue time.
+worker actions except `--try` practice runs, and measures execution time from
+start, excluding queue time.
 A successful exit is not a review verdict or an adopted patch.
 
 `usage.summary` reports cache reads (`cached_tokens`) and writes
@@ -1237,7 +1238,9 @@ look per machine (`cache.rs`).
 
 `~/.local/state/oms/runs/<id>/` holds `run.json` (atomic), `events.jsonl`
 (appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay, and
-apart from them the last 200 commands started elsewhere (none that still runs is dropped). `cache/` holds
+apart from them the last 200 commands started elsewhere (none that still runs is dropped). For four
+weeks the newest successful run of each local model configuration, action and mode also stays, unless
+rejected. `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` what a start or fetch
 there keeps meanwhile, `machines/` how the last
 connection to each went, `bench/` one file per project with the last 1000 measured numbers

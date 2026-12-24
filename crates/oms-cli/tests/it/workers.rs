@@ -2350,10 +2350,18 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     let some = c.call("history.undo", some).unwrap()["entry"]["id"].take();
     let part = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(part["applied_at"].is_null(), "{part}");
+    let adopted = |c: &mut Client| {
+        let reply = c.call("usage.summary", json!({"by": "provider"})).unwrap();
+        let groups = reply["summary"]["groups"].as_array().unwrap().clone();
+        let mine = groups.into_iter().find(|g| g["key"] == "claude").unwrap();
+        mine["adopted"].clone()
+    };
+    assert_eq!(adopted(&mut c), json!({"of": 0, "yes": 0}));
     put(&mut c, some.as_str().unwrap(), false);
     let entry = put(&mut c, quick_id, true);
     let applied = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(applied["applied_at"].is_i64() && applied["verdict"].is_null());
+    assert_eq!(adopted(&mut c), json!({"of": 1, "yes": 1}));
     let later = c.finish("after it FAKE=edit", write("claude"));
     assert_eq!(notes(&later), [""; 0]);
     c.call(
@@ -2364,6 +2372,8 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     let out = put(&mut c, &entry, false);
     let undone = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(undone["applied_at"].is_null(), "{undone}");
+    // Nothing of it counts any more; the rejected run made no patch.
+    assert_eq!(adopted(&mut c), json!({"of": 0, "yes": 0}));
     // Undone again it is in, and out once more.
     let marked = |c: &mut Client| {
         let run = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
