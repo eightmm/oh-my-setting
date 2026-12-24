@@ -381,7 +381,7 @@ same shell, tmux and SSH entries everywhere, use a tool made for that, such as
 [chezmoi](https://www.chezmoi.io), with a private repository. It may hold `~/.ssh/config`,
 `~/.config/oms/config.toml` (only the workstation needs that one), and the files of your shell
 and tmux. Keep out private keys, the logins of Codex, Claude and other providers, and
-`~/.local/state/oms-v2`, which OMS writes while it runs and which means nothing on another
+`~/.local/state/oms`, which OMS writes while it runs and which means nothing on another
 computer.
 
 ## States
