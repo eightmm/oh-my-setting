@@ -5,11 +5,10 @@ import { resolve } from "node:path";
 import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { Look } from "./advisor.ts";
 import type { Core } from "./core.ts";
 import { clean, holds, KEPT_RUNS, rough, who } from "./format.ts";
 import { within } from "./jobs.ts";
-import { type Change, type Changes, type Methods, type Run, undecided } from "./protocol.ts";
+import { type Change, type Methods, type Run, undecided } from "./protocol.ts";
 
 /** Longer than this a look may not hold up the agent. */
 const PATIENCE = 1500;
@@ -30,8 +29,6 @@ export function changes(pi: ExtensionAPI, core: Core) {
 	}
 	/** The state before the part of the turn that is not recorded yet; null when there is no repository. */
 	let before: string | null | undefined;
-	/** The end of the last turn, for the advisor, which asks for the same. */
-	let settled: { since: string; seen: Changes } | undefined;
 	let settling: Promise<void> | undefined;
 	let label = "";
 	let off = false;
@@ -41,8 +38,6 @@ export function changes(pi: ExtensionAPI, core: Core) {
 	const edited = new Set<string>();
 
 	const applies = (ctx: ExtensionContext) => !off && (ctx.mode === "tui" || ctx.mode === "rpc");
-	const ask = (ctx: ExtensionContext, since?: string): Promise<Changes> =>
-		core.call("workspace.changes", { cwd: ctx.cwd, ...(since ? { since } : {}) });
 
 	/** One failed look costs one turn; the next one tries again. */
 	function skip(ctx: ExtensionContext, why: string): void {
@@ -72,25 +67,23 @@ export function changes(pi: ExtensionAPI, core: Core) {
 		// A core that has yet to start says nothing about this repository.
 		const late = () => skip(ctx, "the OMS core is still starting");
 		if (!(await patiently(ctx, core.policy(), late))) return null;
-		return (await patiently(ctx, ask(ctx)))?.tree ?? null;
+		return (await patiently(ctx, core.call("workspace.changes", { cwd: ctx.cwd })))?.tree ?? null;
 	}
 
 	/** Records what changed since `before`, if anything could have. */
-	async function record(ctx: ExtensionContext): Promise<{ since: string; seen: Changes } | undefined> {
+	async function record(ctx: ExtensionContext): Promise<void> {
 		const since = before;
-		if (!since) return undefined;
+		if (!since) return;
 		before = undefined;
 		const turn = { cwd: ctx.cwd, since, label, session: ctx.sessionManager.getSessionId(), by_tool: [...edited] };
 		edited.clear();
 		const seen = await patiently(ctx, core.call("history.record", turn));
 		if (seen?.entry) missed = undefined;
-		return seen && { since, seen };
 	}
 
 	pi.on("before_agent_start", async (event, ctx) => {
 		// Nothing is left here unless a turn ended without saying so.
 		await settle(ctx);
-		settled = undefined;
 		before = undefined;
 		edited.clear();
 		// A message of an extension, such as a worker's result, continues the request before it.
@@ -106,9 +99,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 		}
 	});
 	const settle = (ctx: ExtensionContext) => {
-		settling = record(ctx).then((end) => {
-			settled = end;
-		});
+		settling = record(ctx);
 		return settling;
 	};
 	pi.on("agent_settled", (_event, ctx) => settle(ctx));
@@ -169,20 +160,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 		return lines.join("\n") || "No changes are recorded yet.";
 	}
 
-	return {
-		tool,
-		/** A look for the advisor. Where the history wants the same one, both share it. */
-		look: (ctx: ExtensionContext): Look => async (since) => {
-			if (since && since === settled?.since) return settled.seen;
-			const started = Date.now();
-			const seen = await ask(ctx, since);
-			if (!since && applies(ctx)) {
-				before = seen.tree;
-				if (Date.now() - started > PATIENCE) stop(ctx);
-			}
-			return seen;
-		},
-	};
+	return tool;
 }
 
 /** `entry` is the change an undo or apply recorded, which undoes it in turn. */

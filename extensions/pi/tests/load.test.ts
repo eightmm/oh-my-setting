@@ -100,7 +100,7 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		// What OMS adds to every request may not grow unnoticed: `node tests/context.ts` measures it whole; see docs/evaluation.md.
 		const schemas = JSON.stringify(requests[0].tools.filter((t: { function: { name: string } }) => /^(oms_|tool_search$)/.test(t.function.name)));
 		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|tool_search|background: true/.test(line));
-		assert.ok(schemas.length + rules.join("\n").length <= 3_589, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
+		assert.ok(schemas.length + rules.join("\n").length <= 3_487, `${schemas.length} + ${rules.join("\n").length} characters of OMS text`);
 		assert.match(rules.join("\n"), /oms_changes by "undo"[^\n]*not in Git[^\n]*oms_handoff by "handoff"[^\n]*context is nearly full\), oms_memory by "memory" \([^\n]*asking again\), oms_team by "parallel" \([^\n]*\), oms_schedule by "schedule" \([^\n]*on an event\)\.$/m);
 		await session.stop();
 		// With a machine its tool can be found.
@@ -143,13 +143,17 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	}
 });
 
-test("Pi only receives deferred advice and hands off workers on the requesting branch", async () => {
+test("Pi only receives a deferred result and hands off workers on the requesting branch", async () => {
 	const r = rig();
 	let next: Call | undefined;
+	let limit = false;
 	const { requests, close } = await model(r.home, () => {
 		const call = next;
 		next = undefined;
-		return call ? [call] : "done";
+		if (call) return [call];
+		if (!limit) return "done";
+		limit = false;
+		return new Error("insufficient_quota");
 	});
 	// RPC exposes fork, but tree navigation in the same session is a command API.
 	const helper = join(r.home, "tree.ts");
@@ -166,24 +170,28 @@ test("Pi only receives deferred advice and hands off workers on the requesting b
 		session.send({ type: "prompt", message });
 		await until(message, () => session.seen.out.split('"type":"agent_settled"').length >= count + turns);
 	};
-	const review = async () => {
-		const count = session.seen.out.split("has remarks").length;
-		session.send({ type: "prompt", message: "/oms advisor now" });
-		await until("the advisor", () => session.seen.out.split("has remarks").length > count);
+	/** The result of a command that ends after the model met its limit waits for the next prompt. */
+	const held = async (message: string) => {
+		const count = session.seen.out.split("Held for the next turn").length;
+		next = ["bash", { command: "while [ ! -e ../held ]; do sleep 0.05; done", background: true }];
+		limit = true;
+		await prompt(message);
+		writeFileSync(join(r.home, "held"), "");
+		await until("the held result", () => session.seen.out.split("Held for the next turn").length > count);
+		rmSync(join(r.home, "held"));
 	};
 	try {
 		await prompt("common root");
-		await prompt("old branch");
-		await review();
+		await held("old branch");
 		session.send({ type: "prompt", message: "/back" });
 		await session.until(/back on the first turn/);
 		await prompt("new branch");
-		assert.equal(requests.length, 3);
-		assert.doesNotMatch(JSON.stringify(requests[2].messages), /old branch|wrong greeting/);
-		await review();
-		await prompt("same branch");
 		assert.equal(requests.length, 4);
-		assert.match(JSON.stringify(requests[3].messages), /wrong greeting/);
+		assert.doesNotMatch(JSON.stringify(requests[3].messages), /old branch|exit code 0/);
+		await held("another job");
+		await prompt("same branch");
+		assert.equal(requests.length, 7);
+		assert.match(JSON.stringify(requests[6].messages), /exit code 0\]/);
 
 		// A session id alone cannot authorize taking a sibling branch's worker.
 		next = ["oms_agents", { action: "ask", task: "FAKE=gate private-branch", background: true }];
@@ -585,12 +593,11 @@ test("the real Pi's turns are recorded, and its agent loop undoes one", async ()
 test("a background command goes through the same gate as any bash call and reports by itself", async () => {
 	const r = rig();
 	const bash = (command: string, more: object = {}) => ["bash", { command, ...more }] as const;
-	const loud = "for i in $(seq 400); do echo \"test case_$i ... ok\"; done; echo 'test last ... FAILED'; exit 1";
 	const { requests, close } = await model(r.home, (turn, request) => {
 		if (JSON.stringify(request.messages.at(-1)).includes("quiet end · succeeded")) return "noted";
 		if (JSON.stringify(request.messages.at(-1)).includes("once more")) return [bash("echo early end", { background: true }), bash("sleep 2; echo long step")];
 		if (turn === 1) return [bash("sudo touch ../blocked", { background: true }), bash("echo quiet end", { background: true })];
-		if (JSON.stringify(request.messages.at(-1)).includes("again")) return [bash(loud), bash("sleep 0.3; echo broken >&2; exit 7", { background: true })];
+		if (JSON.stringify(request.messages.at(-1)).includes("again")) return [bash("echo 'test last ... FAILED'; exit 1"), bash("sleep 0.3; echo broken >&2; exit 7", { background: true })];
 		return `turn ${turn}`;
 	});
 	const gate = join(import.meta.dirname, "../node_modules/@earendil-works/pi-coding-agent/examples/extensions/permission-gate.ts");
@@ -618,7 +625,7 @@ test("a background command goes through the same gate as any bash call and repor
 		await until("the model to hear of the failure", () => JSON.stringify(requests.at(-1)).includes("exit code 7"));
 		const last = JSON.stringify(requests.at(-1).messages);
 		assert.match(last, /quiet end · succeeded/, "what was told is still there when the model goes on");
-		assert.match(last, /\[lines 1-400 left out: 400 routine or repeated lines\]\\ntest last \.\.\. FAILED\\n\\n\\nCommand exited with code 1\\n\\n\[400 routine lines/);
+		assert.match(last, /test last \.\.\. FAILED\\n\\n\\nCommand exited with code 1/);
 
 		// A new session has tools of its own.
 		const before = requests.length;

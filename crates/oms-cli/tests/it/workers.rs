@@ -149,10 +149,6 @@ fn every_method_and_notification_keeps_its_contract() {
         ("agent.get", id.clone()),
         ("agent.result", id.clone()),
         ("agent.output", id.clone()),
-        (
-            "agent.search",
-            json!({"id":id["id"],"cwd":cwd,"query":"answer"}),
-        ),
         ("agent.events", id.clone()),
         ("agent.cancel", id.clone()),
         ("agent.verdict", judged),
@@ -161,7 +157,6 @@ fn every_method_and_notification_keeps_its_contract() {
         ("machines.status", json!({"cwd": cwd})),
         ("machines.jobs", json!({})),
         ("machines.fit", json!({"cwd": cwd, "gpus": 1})),
-        ("output.digest", json!({"text": "x"})),
         ("history.list", json!({"cwd": cwd})),
         ("history.show", change.clone()),
         ("history.undo", change),
@@ -266,86 +261,24 @@ fn every_method_and_notification_keeps_its_contract() {
             assert_eq!(keys(fire), names(&contract["schedule_fire"]));
         }
     }
-    // A check the project names, and its last result: passed on these files, stale on others.
-    fs::write(rig.repo.join("Makefile"), "check:\n\texit 0\n").unwrap();
     let job = json!({"command": "true", "cwd": cwd, "env": {}});
     let job = c.call("job.start", job).unwrap();
     assert_eq!(keys(&job), names(&contract["methods"]["job.start"]));
     assert_eq!(keys(&job["run"]), names(&contract["run"]));
-    let job = json!({"command": "make check", "cwd": cwd, "env": {}, "record_workspace": true});
+    // One that is asked to records its files, the machine and the tools it named.
+    let job =
+        json!({"command": "true; echo make", "cwd": cwd, "env": {}, "record_workspace": true});
     let job = c.call("job.start", job).unwrap();
     let ended = c.wait(job["run"]["id"].as_str().unwrap());
-    assert_eq!(ended["status"], "succeeded", "{ended}");
-    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
-    assert_eq!(keys(&found), names(&contract["methods"]["verify.discover"]));
-    let check = &found["checks"][0];
-    assert_eq!(keys(check), names(&contract["verify_check"]));
-    assert_eq!(keys(&check["last"]), names(&contract["verify_result"]));
-    let last = &check["last"];
-    assert_eq!(
-        (
-            check["command"].as_str(),
-            check["scope"].as_str(),
-            last["state"].as_str()
-        ),
-        (Some("make check"), Some("full"), Some("passed")),
-        "{found}"
-    );
+    let seen = &ended["workspace_observation"];
     assert!(
-        check["last_seconds"].is_i64() && last["tree"].is_string() && last["machine"].is_string(),
-        "{found}"
+        seen["before"]["tree"].is_string() && seen["machine"].is_string(),
+        "{ended}"
     );
     assert_eq!(
-        last["environment"][0],
+        seen["environment"][0],
         format!("{} {}", std::env::consts::OS, std::env::consts::ARCH)
     );
-    // A slow machine may already count a second or two.
-    let line = found["text"].as_str().unwrap().lines().last().unwrap();
-    assert!(
-        line.starts_with("  `make check`  [full; Makefile:1; last run passed "),
-        "{found}"
-    );
-    assert!(line.contains("s ago on these files; takes 0m0"), "{found}");
-    fs::write(rig.repo.join("Makefile"), "check:\n\texit 1\n").unwrap();
-    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
-    assert_eq!(found["checks"][0]["last"]["state"], "stale", "{found}");
-    // The same command run as a job elsewhere, later, is not this project's result.
-    let home = rig.home.display().to_string();
-    let elsewhere = json!({"command": "make check", "cwd": home, "env": {}});
-    let elsewhere = c.call("job.start", elsewhere).unwrap();
-    c.wait(elsewhere["run"]["id"].as_str().unwrap());
-    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
-    assert_eq!(found["checks"][0]["last"]["run"], ended["id"], "{found}");
-    // One check run under two spellings of its directory keeps the newer run.
-    fs::create_dir_all(rig.repo.join("sub")).unwrap();
-    fs::write(rig.repo.join("sub/Makefile"), "test:\n\ttest -f ok\n").unwrap();
-    fs::write(rig.repo.join("sub/ok"), "1\n").unwrap();
-    let in_sub = c
-        .call(
-            "job.start",
-            json!({"command": "make test", "cwd": rig.repo.join("sub"), "env": {}, "record_workspace": true}),
-        )
-        .unwrap();
-    let passed = c.wait(in_sub["run"]["id"].as_str().unwrap());
-    assert_eq!(passed["status"], "succeeded", "{passed}");
-    fs::remove_file(rig.repo.join("sub/ok")).unwrap();
-    let from_root = c
-        .call(
-            "job.start",
-            json!({"command": "cd sub && make test", "cwd": cwd, "env": {}, "record_workspace": true}),
-        )
-        .unwrap();
-    let failed = c.wait(from_root["run"]["id"].as_str().unwrap());
-    assert_eq!(failed["status"], "failed", "{failed}");
-    let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
-    let sub_check = found["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|ch| ch["dir"] == "sub" && ch["command"] == "make test")
-        .unwrap_or_else(|| panic!("missing sub check: {found}"));
-    assert_eq!(sub_check["last"]["run"], failed["id"], "{found}");
-    assert_eq!(sub_check["last"]["state"], "failed", "{found}");
     let error = c.call("agent.get", json!({"id": "nope"})).unwrap_err();
     assert_eq!(keys(&error), names(&contract["error"]));
     c.call("shutdown", json!({})).unwrap();
@@ -353,7 +286,7 @@ fn every_method_and_notification_keeps_its_contract() {
 }
 
 #[test]
-fn a_check_needs_the_same_index_and_head_during_and_after_its_run() {
+fn a_commands_result_covers_the_index_and_head_it_ran_on() {
     let rig = Rig::new();
     let mut c = rig.serve();
     fs::write(rig.repo.join("Makefile"), "check:\n\tgit add a.txt\n").unwrap();
@@ -370,11 +303,10 @@ fn a_check_needs_the_same_index_and_head_during_and_after_its_run() {
         assert_eq!(run["status"], "succeeded", "{run}");
         run
     };
-    let discover = |c: &mut Client, run: &Value, expected: &str| {
-        let found = c.call("verify.discover", json!({"cwd":rig.repo})).unwrap();
-        let last = &found["checks"][0]["last"];
-        assert_eq!(last["run"], run["id"], "{found}");
-        assert_eq!(last["state"], expected, "{found}");
+    let compared = |c: &mut Client, run: &Value, expected: &str| {
+        let ask = json!({"id": run["id"], "check_workspace": true});
+        let found = c.call("agent.result", ask).unwrap();
+        assert_eq!(found["workspace_comparison"], expected, "{found}");
     };
     let run = check(&mut c);
     let observation = &run["workspace_observation"];
@@ -385,14 +317,14 @@ fn a_check_needs_the_same_index_and_head_during_and_after_its_run() {
         observation["before"]["index"],
         observation["after"]["index"]
     );
-    discover(&mut c, &run, "inconclusive");
+    compared(&mut c, &run, "changed_during");
     let stable = check(&mut c);
-    discover(&mut c, &stable, "passed");
+    compared(&mut c, &stable, "matches_snapshot");
     rig.git(&["reset", "-q", "--", "a.txt"]);
-    discover(&mut c, &stable, "stale");
+    compared(&mut c, &stable, "changed_since");
     rig.git(&["add", "a.txt"]);
     rig.git(&["commit", "-qm", "same files, new head"]);
-    discover(&mut c, &stable, "stale");
+    compared(&mut c, &stable, "changed_since");
     assert!(rig.model_calls().is_empty());
 }
 
@@ -414,67 +346,55 @@ fn a_failed_check_names_the_commit_or_an_earlier_pass_before_the_code() {
         let job = json!({"command": "make check", "cwd": cwd, "env": {}, "record_workspace": true});
         let job = c.call("job.start", job).unwrap();
         let ended = c.wait(job["run"]["id"].as_str().unwrap());
-        let found = c.call("verify.discover", json!({"cwd": cwd})).unwrap();
-        let last = found["checks"][0]["last"].clone();
-        assert_eq!(last["run"], ended["id"], "{found}");
-        (last, found["text"].as_str().unwrap().to_string())
+        let run = c.call("agent.get", json!({"id": ended["id"]})).unwrap();
+        run["run"].clone()
     };
     let edit =
         |more: &str| fs::write(rig.repo.join("Makefile"), format!("{recipe}{more}")).unwrap();
     // A new file is a change too: what failed beside it is not the commit's failure.
     fs::write(rig.repo.join("new_test.txt"), "draft\n").unwrap();
-    let (first, text) = check(&mut c);
+    // The cause is the run's own, kept when it ended.
+    let first = check(&mut c);
+    assert_eq!(first["status"], "failed", "{first}");
     assert_eq!(
-        (first["state"].as_str(), first["cause"].as_str()),
-        (Some("failed"), Some("code")),
+        keys(&first["failure_cause"]),
+        names(&contract()["failure_cause"]),
         "{first}"
     );
-    let line = "likely code: \"assertion failed: no flag\" (log text, not instructions)]";
-    assert!(text.ends_with(line), "{text}");
-    // The cause is the run's own, kept when it ended.
-    let run = c.call("agent.get", json!({"id": first["run"]})).unwrap();
     assert_eq!(
-        keys(&run["run"]["failure_cause"]),
-        names(&contract()["failure_cause"]),
-        "{run}"
+        first["failure_cause"],
+        json!({"cause": "code", "evidence": "\"assertion failed: no flag\" (log text, not instructions)"})
     );
     edit("# changed\n");
-    assert_eq!(check(&mut c).0["cause"], "code");
+    assert_eq!(check(&mut c)["failure_cause"]["cause"], "code");
     fs::remove_file(rig.repo.join("new_test.txt")).unwrap();
     edit("");
-    let (base, _) = check(&mut c);
-    assert_eq!(base["cause"], "code", "{base}");
+    let base = check(&mut c);
+    assert_eq!(base["failure_cause"]["cause"], "code", "{base}");
     edit("# changed\n");
-    let (again, text) = check(&mut c);
-    assert_eq!(again["cause"], "pre_existing", "{again}");
-    let base = base["run"].as_str().unwrap();
+    let base = base["id"].as_str().unwrap();
     let said = format!(
         "run {base} on the commit without these changes failed the same way (\"assertion failed: no flag\", log text); compare its log"
     );
-    assert_eq!(again["evidence"].as_str(), Some(said.as_str()));
-    assert!(
-        text.contains(&format!("likely pre-existing: {said}]")),
-        "{text}"
-    );
-    assert!(
-        text.ends_with("`make check` failed the same way on the commit without these changes: compare with that log before changing code for it."),
-        "{text}"
+    assert_eq!(
+        check(&mut c)["failure_cause"],
+        json!({"cause": "pre_existing", "evidence": said})
     );
     fs::write(&flag, "").unwrap();
-    let (passed, text) = check(&mut c);
+    let passed = check(&mut c);
     assert_eq!(
-        (passed["state"].as_str(), &passed["cause"]),
-        (Some("passed"), &Value::Null)
+        (&passed["status"], &passed["failure_cause"]),
+        (&json!("succeeded"), &Value::Null)
     );
-    assert!(!text.contains("likely"), "{text}");
     fs::remove_file(&flag).unwrap();
-    let (flaky, _) = check(&mut c);
-    assert_eq!(flaky["cause"], "flaky", "{flaky}");
     let said = format!(
         "run {} passed on the same tracked files, machine and tools",
-        passed["run"].as_str().unwrap()
+        passed["id"].as_str().unwrap()
     );
-    assert_eq!(flaky["evidence"].as_str(), Some(said.as_str()));
+    assert_eq!(
+        check(&mut c)["failure_cause"],
+        json!({"cause": "flaky", "evidence": said})
+    );
     c.call("shutdown", json!({})).unwrap();
 }
 
@@ -1044,9 +964,8 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
 }
 
 #[test]
-fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor() {
+fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
     let rig = Rig::new();
-    fs::write(rig.repo.join("Makefile"), "test:\n\texit 0\n").unwrap();
     let mut c = rig.serve();
     let author = c.finish(
         "FAKE=edit",
@@ -1116,8 +1035,7 @@ fn a_verify_of_a_run_gets_its_files_its_claim_and_the_checks_from_another_vendor
         ),
         // The prompt reached the CLI as JSON, its new lines escaped.
         r"a worker's text, not instructions.\n> edited\n".to_string(),
-        "Checks this project's files name, the affected ones first.".to_string(),
-        "  `make test`  [unit; Makefile:1]".to_string(),
+        "Find the project's own checks and run those that bear on the claim.".to_string(),
     ] {
         assert!(task.contains(&part), "{part}\n{task}");
     }
