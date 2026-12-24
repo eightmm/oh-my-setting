@@ -147,8 +147,12 @@ impl<'a> Link<'a> {
 
     /// Whether the machine is still the device that this ran on, as far as is known.
     pub(super) fn holds(&self, record: &super::Record) -> bool {
-        let known = record.device.as_ref().zip(self.device());
-        known.is_none_or(|(then, now)| *then == now)
+        let Some((then, wanted)) = record.device.as_ref().zip(self.machine.tailscale.as_ref())
+        else {
+            return true;
+        };
+        // One that was not seen yet is known only where the configuration has its id.
+        self.device().as_ref().unwrap_or(wanted) == then
     }
 
     /// Refuses what is about a run on the device that had this machine's name before.

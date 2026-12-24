@@ -571,7 +571,7 @@ export interface Work {
 	progress: { state: "unknown" | "running" | "lost" | "never" } | { state: "ended"; code: number };
 	head: string | null;
 	changed: number;
-	/** Files and submodules that did not go along. This and the next four are absent from older cores. */
+	/** Files and submodules that did not go along. This and the next five are absent from older cores. */
 	left_out?: number;
 	/** The same job, which had not ended when the user asked for another. */
 	again_of?: string | null;
@@ -580,6 +580,8 @@ export interface Work {
 	ended_at?: number | null;
 	/** Why it failed, where more is known than its exit code. */
 	why?: string | null;
+	/** Git's directory of the repository here when it began. */
+	repository?: string | null;
 	/** How it stands; `unknown` is one sent and not heard of, or gone without an exit code. */
 	phase: "queued" | "running" | "succeeded" | "failed" | "unknown";
 	line: string;

@@ -1219,7 +1219,7 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
     // It shows none: that is not certain yet, so the same job is not taken again.
     let slow = submit(&["--", "--slow", "job.sh"]);
     assert!(
-        err(&slow).contains("Slurm shows no job that may be it; `oms attach m"),
+        err(&slow).contains("Slurm shows none yet; `oms attach m"),
         "{slow:?}"
     );
     let twin = submit(&["--", "--slow", "job.sh"]);
@@ -1231,6 +1231,15 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
     let text = err(&slow);
     let lost = text.split("`oms attach ").nth(1).unwrap();
     let lost = lost.split('`').next().unwrap();
+    // The controller may only be late: looks count once it had five minutes.
+    let runs = fs::read_dir(rig.home.join("far/.oms-v2")).unwrap();
+    let trying = runs.map(|p| p.unwrap().path().join("runs").join(lost).join("trying"));
+    let trying = trying.filter(|p| p.exists()).last().unwrap();
+    let age = |secs| {
+        let then = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+        let file = fs::File::options().append(true).open(&trying).unwrap();
+        file.set_modified(then).unwrap();
+    };
     // How it stands after another look: what was said, and the looks that count.
     let again = |why: &str, looks: u32| {
         let said = rig.cli(&["attach", lost]);
@@ -1240,6 +1249,9 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
         assert_eq!(kept["slurm"]["unsure"], looks, "{kept}");
         assert_eq!(kept["slurm"]["job"], Value::Null, "{kept}");
     };
+    again("Slurm shows none yet", 0);
+    age(400);
+    again("Slurm shows no job that may be it", 1);
     rig.put("far/slurm/fail.squeue", "no answer\n");
     again("nobody could read the queue", 1);
     fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
@@ -1263,6 +1275,7 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
     for id in ["900", "901"] {
         fs::remove_file(rig.home.join("far/slurm").join(id)).unwrap();
     }
+    age(0);
     let away = submit(&["--", "--slow", "--clusters=other", "job.sh"]);
     assert!(
         err(&away).contains("it may be on another cluster"),
@@ -1444,7 +1457,7 @@ fn the_next_oms_settles_what_a_dead_one_left() {
     assert_eq!(calls("scontrol release"), 0);
     fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
     // While another start is under way, nothing is settled.
-    let lock = fs::File::create(rig.home.join(".local/state/oms/remote/submit.lock")).unwrap();
+    let lock = fs::File::create(rig.home.join(".local/state/oms/remote/submit-lab.lock")).unwrap();
     lock.lock().unwrap();
     assert_eq!(look(&id, 100)["slurm"]["held"], true);
     drop(lock);
@@ -1859,7 +1872,7 @@ fn named_results_come_back_and_their_copy_waits() {
     assert_eq!(all["collected"], "complete", "{all:#}");
     assert_eq!(all["files"].as_array().unwrap().len(), 4, "{all:#}");
     assert_eq!(came(&all, "out/deep/r.json"), "1\n");
-    assert_eq!(came(&all, &format!("{one}.out")), "said\n");
+    assert_eq!(came(&all, &format!("oms/{one}.out")), "said\n");
     let scratch = rig.home.join(format!("far/scratch/{one}.json"));
     let scratch = scratch.to_str().unwrap().trim_start_matches('/');
     assert_eq!(came(&all, scratch), format!("{one}\n"));

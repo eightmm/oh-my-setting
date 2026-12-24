@@ -285,8 +285,11 @@ async fn elsewhere(
     let before = remote::load(store, id)?;
     if before.place != key {
         return Err(Failure::invalid(format!(
-            "{id} belongs to another repository, {}",
-            before.project
+            "{id} belongs to another repository, {}{}",
+            before.project,
+            before
+                .repository
+                .map_or(String::new(), |r| format!(" ({r})"))
         )));
     }
     let cfg = Config::load(paths)?;

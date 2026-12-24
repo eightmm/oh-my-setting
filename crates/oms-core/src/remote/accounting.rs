@@ -24,14 +24,15 @@ const BRIEF: Duration = Duration::from_secs(20);
 /// Seconds after which a start nobody heard of is given up.
 const GIVEN_UP: i64 = 2 * 3600;
 
-fn try_turn(store: &Store) -> Result<Option<File>> {
-    store.lock("remote/submit.lock")
+/// One submission to a machine at a time: its limits are for all of them together.
+fn try_turn(store: &Store, machine: &str) -> Result<Option<File>> {
+    store.lock(&format!("remote/submit-{machine}.lock"))
 }
 
-pub(super) async fn turn(store: &Store) -> Result<File> {
+pub(super) async fn turn(store: &Store, machine: &str) -> Result<File> {
     let until = Instant::now() + TURN;
     loop {
-        if let Some(turn) = try_turn(store)? {
+        if let Some(turn) = try_turn(store, machine)? {
             return Ok(turn);
         }
         if Instant::now() > until {
@@ -62,7 +63,7 @@ pub(super) async fn settle(
     let limits = limits.ok_or_else(|| Failure::invalid("submitting is not allowed there"))?;
     let _turn = match turned {
         Some(turn) => turn,
-        None => turn(link.store).await?,
+        None => turn(link.store, link.name).await?,
     };
     vet(link, record, limits).await
 }
@@ -71,7 +72,7 @@ pub(super) async fn settle(
 /// before it had: the user asked for that job. Only while no start is under way, and by
 /// what the files say now: this process may have read them long ago.
 pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, age: i64) {
-    let Ok(Some(turn)) = try_turn(store) else {
+    let Ok(Some(turn)) = try_turn(store, name) else {
         return;
     };
     let before = crate::now() - age;
@@ -302,10 +303,8 @@ async fn ask(
     let failed = |why: String| Failure::new(FailureKind::CommandFailed, why);
     let (jobs, odd) = slurm::queue(queue).map_err(failed)?;
     if code != Progress::Ended(0) {
-        return Err(failed(format!(
-            "squeue: {}",
-            scrub::tail(queue.trim(), 300)
-        )));
+        let said = scrub::visible(&scrub::redact(queue.trim()), false);
+        return Err(failed(format!("squeue: {}", scrub::tail(&said, 300))));
     }
     found.queued = jobs.len();
     found.jobs = jobs;
@@ -336,6 +335,9 @@ pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading
         let given_up: Vec<_> = given_up.map(path).collect();
         let runs: Vec<_> = runs.iter().map(path).collect();
         let jobs: Vec<_> = jobs.into_iter().filter_map(|r| r.slurm?.job).collect();
+        if jobs.is_empty() && runs.is_empty() {
+            return Ok(Found::default());
+        }
         let slurm = if jobs.is_empty() { "" } else { "1" };
         let (runs, given_up) = (runs.join(" "), given_up.join(" "));
         ask(link, &runs, &given_up, &jobs.join(" "), slurm).await

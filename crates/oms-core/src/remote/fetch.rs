@@ -24,6 +24,7 @@ use std::{
     sync::Mutex,
     time::{Duration, SystemTime},
 };
+use tokio::time::Instant;
 
 const MOST_FILES: usize = 5000;
 /// Connections of one call that break, also when each of them brought something.
@@ -33,6 +34,8 @@ const SPARE: u64 = 64 << 20;
 /// Fetched files here, of all runs, beyond which nothing more comes by itself. They are
 /// the user's, so none is ever deleted for it.
 const MOST_KEPT: u64 = 10 << 30;
+/// How long a fetch waits for another one of the same run.
+const TURN: Duration = Duration::from_secs(10);
 /// Files that a message names.
 const NAMED: usize = 5;
 const NOT_OURS: &str =
@@ -154,7 +157,7 @@ struct Files {
 /// Where a file of a run belongs here: as `tar` had it, without a leading `/` and `..`.
 fn local(run: &str, from: &str) -> Option<String> {
     if from.ends_with(&format!("/runs/{run}/out")) {
-        return Some(format!("{run}.out"));
+        return Some(format!("oms/{run}.out"));
     }
     let parts: Vec<_> = Path::new(from).components().collect();
     let odd = |c: &Component| !matches!(c, Component::Normal(_));
@@ -581,11 +584,21 @@ fn manifest_at(to: &Path) -> Option<Manifest> {
     serde_json::from_slice(&text).ok()
 }
 
-/// One fetch of a run at a time.
-fn turn(store: &Store, id: &str) -> Result<File> {
+/// One fetch of a run at a time. A display's look may have begun one just now.
+async fn turn(store: &Store, id: &str) -> Result<File> {
     private_dir(&home(store))?;
-    let turn = store.lock(&format!("remote/files/{id}.lock"))?;
-    turn.ok_or_else(|| Failure::invalid(format!("another fetch of {id} is under way")))
+    let until = Instant::now() + TURN;
+    loop {
+        if let Some(turn) = store.lock(&format!("remote/files/{id}.lock"))? {
+            return Ok(turn);
+        }
+        if Instant::now() > until {
+            return Err(Failure::invalid(format!(
+                "another fetch of {id} is under way"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 /// How many fetched files are here, and their bytes.
@@ -647,7 +660,11 @@ async fn named(
     sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<(bool, String)> {
-    let _turn = turn(link.store, &record.id)?;
+    let _turn = turn(link.store, &record.id).await?;
+    if collected(link.store, record) == Some(Collected::Complete) {
+        let to = directory(link.store, record).0;
+        return Ok((true, format!("results: in {}", to.display())));
+    }
     if kept(link.store).1 >= MOST_KEPT {
         return Err(Failure::invalid(format!(
             "{} holds {} GB, and no more comes by itself; make room there",
@@ -694,6 +711,11 @@ async fn named(
     text += &few(missed.iter().map(|(from, why)| format!("{from}: {why}")));
     let absent = files.heard.absent.iter();
     text += &few(absent.map(|pattern| format!("nothing there matches {pattern}")));
+    let slurm = record.slurm.as_ref();
+    if let Some(slurm) = slurm.filter(|s| s.tasks_seen > s.rows.len() as u64) {
+        let (some, all) = (slurm.rows.len(), slurm.tasks_seen);
+        text += &format!("; the logs of {some} of its {all} tasks");
+    }
     if !sure {
         text += "; they may be of another run of the job";
     }
@@ -713,8 +735,9 @@ pub async fn fetch(
     let mut record = load(store, id)?;
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
+    machines::same_device(store, &name, link.machine).await?;
     link.held(&record)?;
-    let _turn = turn(store, id)?;
+    let _turn = turn(store, id).await?;
     // Slurm may have started the job again: then these are files of another attempt.
     let sure = if record.live() {
         let reading = look(&link, true, 0).await?;
@@ -854,7 +877,7 @@ async fn bring(
     if !files.heard.later.is_empty() && !files.got.is_empty() {
         let later = files.heard.later.join(", ");
         on(Event::Note(format!(
-            "these runs used the same copy since, so files may be theirs: {later}"
+            "these runs used the same directory at the same time or since, so files may be theirs: {later}"
         )));
     }
     Ok(files)

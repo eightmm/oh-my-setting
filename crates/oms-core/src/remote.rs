@@ -40,8 +40,6 @@ const MOST_ROWS: usize = 20;
 const MOST_TEXT: usize = 4 << 20;
 /// Logins in a row that lead nowhere. More of them can lock an address out.
 const TRIES: u32 = 3;
-/// Seconds after a submission before an empty queue counts: the controller may be late.
-const LATE: i64 = 300;
 /// Seconds between two looks at what lives on a machine.
 const PACE: i64 = 120;
 /// How long a display waits for an answer.
@@ -102,6 +100,12 @@ pub struct Record {
     /// Why it failed, where more is known than its exit code.
     #[serde(default)]
     pub why: Option<String>,
+    /// The directory there that the user named with `--in`; no code was sent then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
+    /// Git's directory of the repository here, which tells where it was once it moved.
+    #[serde(default)]
+    pub repository: Option<String>,
     /// What it was given with `--data`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dataset: Option<Dataset>,
@@ -238,10 +242,11 @@ impl Record {
                 "Slurm shows jobs that may be it, but not which one is"
             }
             "abroad" => "it may be on another cluster",
+            "early" => "Slurm shows none yet",
             _ => "nobody could read the queue",
         };
         slurm.state = "job number unknown".into();
-        let gone = slurm.unsure >= SURE && crate::now() - self.started_at >= LATE;
+        let gone = slurm.unsure >= SURE;
         self.progress = match gone {
             true => Progress::Lost,
             false => Progress::Unknown,
@@ -388,7 +393,7 @@ pub async fn start(
                 asked.machine
             )));
         }
-        _turn = Some(turn(store).await?);
+        _turn = Some(turn(store, asked.machine).await?);
     } else if machine.scheduler.is_some() && submits(asked.command) {
         return Err(Failure::invalid(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
@@ -430,8 +435,9 @@ pub async fn start(
             "runs on the login node; --submit is for computation".into(),
         ));
     }
-    let (project, place) = match workspace::project(asked.cwd).await {
-        Some((name, objects)) => (name.clone(), place(&name, &objects)),
+    let repository = workspace::project(asked.cwd).await;
+    let (project, place) = match &repository {
+        Some((name, objects)) => (name.clone(), place(name, objects)),
         None => ("-".into(), "none".into()),
     };
     let results = cfg.results(&project);
@@ -461,6 +467,8 @@ pub async fn start(
         began_at: None,
         ended_at: None,
         why: None,
+        within: asked.within.map(String::from),
+        repository: repository.map(|(_, objects)| objects.display().to_string()),
         dataset: asked.data.map(|id| Dataset {
             id: id.into(),
             checked: false,
@@ -468,19 +476,15 @@ pub async fn start(
         results: patterns,
         results_max_mb: results.map_or(0, |r| r.max_mb),
     };
-    let data = |r: &Record| r.dataset.as_ref().map(|d| d.id.clone());
-    let twin = records(store).into_iter().find(|r| {
-        let same = (&r.machine, &r.place, &r.commit, &r.command, data(r));
-        r.live()
-            && same
-                == (
-                    &record.machine,
-                    &record.place,
-                    &record.commit,
-                    &record.command,
-                    data(&record),
-                )
-    });
+    // What was asked for: without code of here, `commit` is what was found there.
+    fn same(r: &Record) -> impl PartialEq {
+        let commit = r.commit.clone().filter(|_| r.head.is_some());
+        let data = r.dataset.as_ref().map(|d| d.id.clone());
+        let (machine, place, command) = (r.machine.clone(), r.place.clone(), r.command.clone());
+        ((machine, place, command), (commit, r.within.clone(), data))
+    }
+    let twin = records(store).into_iter();
+    let twin = twin.filter(|r| r.live()).find(|r| same(r) == same(&record));
     if let Some(twin) = twin.filter(|_| asked.submit) {
         if !asked.again {
             return Err(Failure::invalid(format!(
@@ -563,15 +567,17 @@ async fn finish(
 /// all sessions; one that takes long is heard the next time. Also says in how many
 /// seconds it is worth asking again. The project is told by its [`place`]: another
 /// repository may have the same name. A look first settles a submission that a process
-/// left unfinished when it ended.
+/// left unfinished when it ended, and brings the named results of what it finds ended.
+/// With `one`, only that machine is asked and told of.
 pub async fn work(
     store: &Store,
     cfg: &Config,
     cwd: &Path,
     place: &str,
+    one: Option<&str>,
     now: bool,
 ) -> (Vec<Record>, Option<i64>) {
-    let of = |r: &Record| r.place == place;
+    let of = |r: &Record| r.place == place && one.is_none_or(|name| name == r.machine);
     let age = if now { PACE / 6 } else { PACE };
     // One of another device than the machine is now stays as it was last seen.
     let there = |r: &Record| {
@@ -580,15 +586,28 @@ pub async fn work(
     };
     let live = records(store).into_iter();
     let live = live.filter(|r| r.live() && of(r) && there(r));
-    let names: std::collections::BTreeSet<_> = live.map(|r| r.machine).collect();
+    let mut names = std::collections::BTreeMap::<_, Vec<_>>::new();
+    live.for_each(|r| names.entry(r.machine).or_default().push(r.id));
     let mut looks = Vec::new();
-    for (name, machine) in names.iter().filter_map(|n| cfg.machines.get_key_value(n)) {
+    for (name, ids) in names {
+        let Some(machine) = cfg.machines.get(&name) else {
+            continue;
+        };
         if machine.enabled {
-            let (store, name, machine) = (store.clone(), name.clone(), machine.clone());
+            let (store, machine) = (store.clone(), machine.clone());
             let (place, cwd) = (place.to_string(), cwd.to_path_buf());
             looks.push(tokio::spawn(async move {
                 resume(&store, &name, &place, &cwd, age).await;
-                let reading = look(&Link::new(&store, &name, &machine), false, age).await;
+                let link = Link::new(&store, &name, &machine);
+                let reading = look(&link, false, age).await;
+                let ended = ids.iter().filter_map(|id| load(&store, id).ok());
+                for mut record in ended.filter(|r| !r.live() && !r.results.is_empty()) {
+                    // Nobody has seen its output for that.
+                    let quiet = &mut |_: Event| {};
+                    if let Ok(sure) = again(&link, &mut record, quiet).await {
+                        finish(&link, &record, false, sure, quiet).await;
+                    }
+                }
                 reading.ok().and_then(|r| r.retry_secs()).unwrap_or(PACE)
             }));
         }
@@ -603,6 +622,13 @@ pub async fn work(
     let recent = crate::now() - 86_400;
     let mut all = records(store);
     all.retain(|r| of(r) && (r.live() || r.seen_at > recent));
+    // What lives, the newest first; then what ended, the last one first.
+    all.sort_by_key(|r| {
+        (
+            !r.live(),
+            std::cmp::Reverse(if r.live() { r.started_at } else { r.seen_at }),
+        )
+    });
     all.truncate(MOST_ROWS);
     (all, again)
 }
@@ -617,12 +643,14 @@ async fn outlast(
 ) -> Result<bool> {
     let (mut told, mut trouble) = (String::new(), None::<Instant>);
     let (mut first, mut error) = (true, None);
+    let mut said = String::new();
     loop {
         // Nothing changes any more about one that has ended.
         if record.live() {
             // Somebody asked just now: that also ends the pause after a failure.
             error = look(link, std::mem::take(&mut first), every).await?.error;
             *record = load(link.store, &record.id)?;
+            link.held(record)?;
         }
         let slurm = record.slurm.clone().unwrap_or_default();
         if slurm.state != told {
@@ -635,8 +663,14 @@ async fn outlast(
             break;
         }
         match error.take() {
-            None => trouble = None,
+            None => (trouble, said) = (None, String::new()),
+            // Another device has the name: that is no trouble that passes.
+            Some(error) if error.kind == FailureKind::InvalidRequest => return Err(error),
             Some(error) => {
+                if said != error.message {
+                    on(Event::Note(format!("{}; it is asked again", error.message)));
+                    said.clone_from(&error.message);
+                }
                 let since = *trouble.get_or_insert_with(Instant::now);
                 if since.elapsed() > PATIENCE * 36 {
                     return Err(error);
@@ -666,7 +700,17 @@ async fn outlast(
         on(Event::Output(b));
         true
     };
-    let contact = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await;
+    let mut why = None;
+    let mut said = |line: &str| {
+        if let Word::No(text) = word(line) {
+            why = Some(text);
+        }
+    };
+    let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
+    // On a compute node's own disk, nobody can read it later either.
+    if let Some(why) = why {
+        on(Event::Note(format!("its output cannot be shown: {why}")));
+    }
     Ok(matches!(contact, Ok(Contact::Said)))
 }
 
@@ -714,6 +758,7 @@ pub async fn attach(
     let name = record.machine.clone();
     let machine = machines::known(cfg, &name)?;
     let link = Link::new(store, &name, machine);
+    machines::same_device(store, &name, machine).await?;
     link.held(&record)?;
     let Some(slurm) = &record.slurm else {
         let done = follow(&link, &mut record, None, PATIENCE, on).await;
@@ -758,6 +803,7 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     let mut record = load(store, id)?;
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
+    machines::same_device(store, &name, link.machine).await?;
     link.held(&record)?;
     let slurm = record.slurm.as_mut();
     if let Some(slurm) = slurm.filter(|s| s.job.is_none() || s.held) {

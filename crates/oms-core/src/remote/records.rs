@@ -42,7 +42,17 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
             ..RunRecord::new(record.id.clone(), Action::Remote, Mode::Write, task, cwd)
         }
     });
-    let (to, error) = outcome(record);
+    let before = run.remote.take();
+    let mut record = record.clone();
+    // The exit code of a command is final: whoever did not hear it does not undo it.
+    if let Some(done) = before.as_ref().filter(|b| {
+        matches!(b.progress, Progress::Ended(_)) && record.slurm.is_none() && record.live()
+    }) {
+        record.progress = done.progress;
+        (record.began_at, record.ended_at) = (done.began_at, done.ended_at);
+        record.why.clone_from(&done.why);
+    }
+    let (to, error) = outcome(&record);
     run.revise(to);
     let ended = !to.is_live();
     // Both by that machine's clock where it was read: readers subtract them. One that
@@ -63,9 +73,8 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
         .as_ref()
         .map(|s| s.state.clone())
         .filter(|s| !ended && !s.is_empty());
-    let mut record = record.clone();
     // Whoever saves a record that it read before the user's stop does not undo that.
-    let before = run.remote.take().and_then(|r| r.slurm);
+    let before = before.and_then(|r| r.slurm);
     if let (Some(now), Some(before)) = (&mut record.slurm, before) {
         now.stopping |= before.stopping;
     }

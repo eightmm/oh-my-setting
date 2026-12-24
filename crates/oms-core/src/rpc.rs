@@ -817,12 +817,11 @@ impl Server {
                 if cfg.machines.is_empty() {
                     return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
                 }
-                let (mut work, again) = remote::work(store, cfg, cwd, &place, p.refresh).await;
+                let (work, again) = remote::work(store, cfg, cwd, &place, one, p.refresh).await;
                 let started = work.iter().map(|r| r.machine.clone()).collect();
                 let mut all = machines::list(store, cfg, Some(&project), &started, cwd).await;
                 if let Some(name) = one {
                     all.retain(|m| m.name == name);
-                    work.retain(|r| r.machine == name);
                 }
                 let rows: Vec<_> = work.iter().map(|r| machines::row(r, &all)).collect();
                 let here = machines::here(cfg, &project).filter(|_| one.is_none());

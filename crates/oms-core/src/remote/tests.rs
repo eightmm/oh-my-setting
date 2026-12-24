@@ -32,6 +32,8 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         began_at: None,
         ended_at: None,
         why: None,
+        within: None,
+        repository: None,
         dataset: None,
         results: Vec::new(),
         results_max_mb: 0,
@@ -99,7 +101,7 @@ fn a_run_took_as_long_as_one_clock_says() {
 }
 
 #[test]
-fn an_empty_queue_counts_after_three_looks_and_five_minutes() {
+fn an_empty_queue_counts_after_three_looks() {
     let mut record = job("m1", Progress::Running);
     record.slurm = Some(Submitted::default());
     record.started_at = crate::now();
@@ -108,12 +110,11 @@ fn an_empty_queue_counts_after_three_looks_and_five_minutes() {
         (record.progress, why.contains("before you submit it again"))
     };
     let (unknown, lost) = ((Progress::Unknown, false), (Progress::Lost, true));
-    for shown in ["none", "none", "none", "none"] {
-        assert_eq!(look(&mut record, shown), unknown);
-    }
-    record.started_at -= LATE;
-    // A queue that nobody could read or that cannot know does not count.
-    for shown in ["many", "none", "", "abroad", "none", ""] {
+    // A queue that nobody could read or that cannot know does not count, nor one that
+    // was asked too early.
+    for shown in [
+        "none", "early", "none", "early", "many", "none", "", "abroad", "none", "",
+    ] {
         assert_eq!(look(&mut record, shown), unknown, "{shown}");
     }
     assert_eq!(look(&mut record, "none"), lost);
@@ -137,7 +138,9 @@ fn a_record_read_before_the_user_stopped_the_job_does_not_undo_that() {
 fn a_requeued_job_runs_again_and_its_log_says_so() {
     let store = store("requeue");
     for said in [Progress::Running, Progress::Ended(0), Progress::Running] {
-        save(&store, &job("m1", said)).unwrap();
+        let mut record = job("m1", said);
+        record.slurm = Some(Submitted::default());
+        save(&store, &record).unwrap();
     }
     let run = store.load("m1").unwrap();
     assert_eq!(
@@ -145,6 +148,16 @@ fn a_requeued_job_runs_again_and_its_log_says_so() {
         (Running, None, None)
     );
     assert_eq!(moves(&store, "m1"), [Running, Succeeded, Running]);
+}
+
+#[test]
+fn the_exit_code_of_a_command_is_final() {
+    let store = store("final");
+    for said in [Progress::Running, Progress::Ended(3), Progress::Running] {
+        save(&store, &job("m1", said)).unwrap();
+    }
+    assert_eq!(load(&store, "m1").unwrap().progress, Progress::Ended(3));
+    assert_eq!(moves(&store, "m1"), [Running, Failed]);
 }
 
 #[test]

@@ -119,6 +119,8 @@ taken() {
 		say lost many
 	elif abroad; then
 		say lost abroad
+	elif [ $(($(date +%s) - since)) -lt 300 ]; then
+		say lost early
 	else
 		say lost none
 	fi
@@ -197,6 +199,8 @@ prepare() {
 			unmade "$repo"
 			no "cannot make a working copy in $home/trees: $(printf '%s' "$words" | tail -n 3 | tr '\n' ' ')"
 		}
+	# As Slurm names the directory of a job, which passes through no link.
+	tree=$(cd "$tree" && pwd -P) || no "cannot enter $tree"
 	rev=$COMMIT changed=0
 }
 
@@ -575,6 +579,9 @@ wanted() {
 	for pattern in "${PATHS[@]}"; do
 		plain=${pattern#\!}
 		plain=${plain%/}
+		while [[ $plain == ./* ]]; do plain=${plain#./}; done
+		# As it matches files: any directories, or none.
+		plain=${plain//\*\*\//?(*/)}
 		[[ $1 == $plain || $1 == $plain/* || $1 == "${sub:+$sub/}"$plain || $1 == "${sub:+$sub/}"$plain/* ]] || continue
 		out=0
 		[ "${pattern:0:1}" != '!' ] || out=1
@@ -774,6 +781,7 @@ submit)
 	finish
 	report
 	echo $$ >"$run/trying" && [ -s "$run/trying" ] || no "cannot write to $run"
+	[ ! -e "$run/refused" ] || no "this run was given up before it was submitted"
 	answer=$(timeout 60 bash -l "$run/job" 2>"$run/out")
 	code=$?
 	# Before that byte come the login files and `setup`, which may print numbers too.
@@ -803,7 +811,8 @@ submit)
 	'')
 		# The controller may have taken a job although its answer came too late.
 		case "$code $words" in
-		124\ * | *"timed out"*) taken ;;
+		124\ * | 12[89]\ * | 1[3-9][0-9]\ * | *"timed out"* | *"Zero Bytes were transmitted"* | \
+			*"Message receive failure"* | *"Message send failure"* | *"Connection reset"*) taken ;;
 		*) refuse "${words# }(exit code $code)" ;;
 		esac
 		;;
@@ -820,6 +829,8 @@ submitted)
 		say job "$(cat "$run/slurm")"
 	elif [ -s "$run/refused" ]; then
 		say refused "$(cat "$run/refused")"
+	elif [ ! -e "$run/trying" ] && [ -s "$run/host" ] && { anew || [ -n "$(find "$run/host" -mmin +120)" ]; }; then
+		refuse "it was never submitted"
 	elif ! anew && { elsewhere || [ ! -s "$run/trying" ] || kill -0 "$(cat "$run/trying")" 2>/dev/null; }; then
 		no "it is only just being submitted"
 	else
@@ -928,19 +939,24 @@ get)
 	cd "$tree" 2>/dev/null || no "$tree is gone"
 	later=()
 	while IFS= read -r one; do
-		[ ! "$one" -nt "$run/tree" ] || { one=${one%/tree} && later+=("${one##*/}"); }
+		one=${one%/tree}
+		[ "$one" != "$run" ] && [ ! -e "$one/refused" ] || continue
+		# It began after this one, or had not ended when this one began.
+		[ ! "$one/tree" -nt "$run/tree" ] && [ -e "$one/exit" ] && [ ! "$one/exit" -nt "$run/tree" ] || later+=("${one##*/}")
 	done < <(users "$tree")
 	[ ${#later[@]} = 0 ] || say later "${later[@]:0:20}"
 	sub=$(cat "$run/sub" 2>/dev/null)
 	# Patterns, with no splitting at spaces: from where it ran, then from the top.
 	IFS=
 	shopt -s nullglob globstar
-	roots=()
-	# What comes by itself, MOST bytes of it, begins with the log.
+	roots=() since=()
+	# What comes by itself, MOST bytes of it, begins with the log. Of the rest only what
+	# changed since the run got its copy: the others are of the commit or an earlier run.
 	if [ -n "$MOST" ]; then
+		since=(-newercm "$run/tree")
 		[ -s "$run/slurm" ] || LOGS=$run/out
 		while read -r one; do
-			[ ! -f "$one" ] || roots+=("$one")
+			if [ -f "$one" ]; then roots+=("$one"); elif [ -n "$one" ] && [ ! -e "$one" ]; then say bad absent "$one"; fi
 		done < <(printf '%s\n' "$LOGS")
 	fi
 	for pattern in "${PATHS[@]}"; do
@@ -958,6 +974,9 @@ get)
 		fi
 		roots+=("${hits[@]}")
 		[ ${#roots[@]} -le "$FILES" ] || no "more than $FILES files there match"
+		[ -z "$STRICT" ] || [ ${#hits[@]} = 0 ] ||
+			[ -n "$(timeout 600 find -L "${hits[@]}" \( -type f -o -type l \) "${since[@]}" -print -quit 2>/dev/null)" ] ||
+			say bad "$STRICT" "$pattern"
 	done
 	unset IFS
 	# `find` would take no root for all that is here.
@@ -969,9 +988,6 @@ get)
 	# ended and what it said.
 	declare -A seen had has sent
 	send=() count=0 code= words=
-	# By itself comes only what changed since it began: an earlier run left the rest.
-	since=()
-	[ -z "$MOST" ] || [ ! -e "$run/began" ] || since=(-newerct "@$(stat -c %Y "$run/began")")
 	while IFS= read -r -d '' one; do
 		[ -n "$one" ] || {
 			IFS= read -r -d '' code
