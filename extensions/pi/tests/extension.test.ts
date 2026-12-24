@@ -878,7 +878,7 @@ run("route preview is read-only and a worker must match the requested route", as
 	const route_id = /"route_id":"([^"]+)"/.exec(preview)?.[1];
 	assert.ok(route_id, preview);
 	assert.equal(r.calls().length, 0);
-	await assert.rejects(r.tool("oms_status", { about: "routes", route: { ...request, task_kind: "summary" } }), /Not a route field: task_kind\. task_kind, preference and limits go under requirements\./);
+	await assert.rejects(r.tool("oms_status", { about: "routes", route: { ...request, task_kind: "summary" } }), /Not a route field: task_kind\. task_kind and preference go under requirements\./);
 	await assert.rejects(r.tool("oms_agents", { ...request, requirements: { route_id: "stale" } }), /route_id/);
 	await assert.rejects(r.tool("oms_agents", { ...request, requirements: { preference: "local-only" } }), /local-only/);
 	assert.equal(r.calls().length, 0);

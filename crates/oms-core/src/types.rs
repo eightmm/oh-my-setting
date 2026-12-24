@@ -219,7 +219,6 @@ pub enum Preference {
     LocalOnly,
     SubscriptionOnly,
     QualityFirst,
-    LatencyFirst,
 }
 
 /// Optional constraints travel with the request, including retries and group parts.
@@ -231,12 +230,7 @@ pub struct Requirements {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_kind: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub input_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub output_tokens: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub route_id: Option<String>,
-    pub tools: bool,
 }
 
 impl Requirements {

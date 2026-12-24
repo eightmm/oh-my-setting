@@ -36,11 +36,11 @@ export function seconds(run: Run, now = Date.now() / 1000): number {
 }
 
 /** Cache counts are included in normalized input. Legacy run zeros were ambiguous. */
-export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" | "cached_tokens" | "cache_read_input" | "cache_write_tokens" | "cache_write_input" | "credits"> & { cached_tokens_known?: boolean }): string {
+export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" | "cached_tokens" | "cache_read_input" | "cache_write_tokens" | "cache_write_input" | "credits"> & { cached_tokens_known?: boolean; unmeasured?: number }): string {
 	const { input_tokens: input, output_tokens: output, cached_tokens: read, credits } = usage;
 	const parts: string[] = [];
 	if (input !== undefined && output !== undefined && (input > 0 || output > 0)) {
-		parts.push(`${input} tokens in, ${output} out`);
+		parts.push(`${input} tokens in, ${output} out${usage.unmeasured ? ` (${usage.unmeasured} runs reported none)` : ""}`);
 		const partial = (n: number) => n < input ? ` (partial: ${n} of ${input} input covered)` : "";
 		const covered = usage.cache_read_input ?? input;
 		const known = usage.cached_tokens_known ?? (usage.cache_read_input != null || (read ?? 0) > 0);

@@ -2027,18 +2027,6 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
             .to_string()
             .contains("first read-only trial")
     );
-    for (key, value) in [
-        ("output_tokens", json!(1025)),
-        ("input_tokens", json!(4097)),
-        ("tools", json!(true)),
-    ] {
-        let mut denied = details.clone();
-        denied["requirements"][key] = value;
-        assert!(
-            c.call("route.resolve", denied).unwrap()["refusal"].is_string(),
-            "{key}"
-        );
-    }
     assert!(rig.model_calls().is_empty());
     // Credit only the model actually served, not the fixture's default "served" alias.
     rig.put("pi.reply", &format!("{}\n", json!({"type":"message_end","message":{"role":"assistant","model":"ollama/qwen-9-coder","content":[{"type":"text","text":"summary"}],"stopReason":"stop"}})));
