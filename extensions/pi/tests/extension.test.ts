@@ -483,7 +483,7 @@ run("commands answer without a TUI", async (r) => {
 	// Expanding the catalog must not bring back superseded releases or snapshots.
 	for (const text of [r.notes[2], r.notes[5]]) {
 		assert.match(text ?? "", /^codex: logged in, subscription \(pro\), [^\n]*\n {2}gpt-9\.2-sol {2}low…high {2}default\n {2}gpt-9-luna {3}low…high {2}fast\n/);
-		assert.doesNotMatch(text ?? "", /gpt-9\.1-sol|gpt-9-luna-2026|older hidden/);
+		assert.doesNotMatch(text ?? "", /gpt-9\.1-sol|gpt-9-luna-2026/);
 	}
 	assert.match(r.notes[4] ?? "", /Unknown: \/oms nonsense/);
 	assert.deepEqual(r.calls(), []);
@@ -1534,6 +1534,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 	let tool: { execute(...args: unknown[]): Promise<{ content: { text: string }[] }> } | undefined;
 	const pi = { on() {}, registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;
 	const lists: (string | undefined)[] = [];
+	let unread = false;
 	const core = {
 		// The core filters by session, then cuts to the limit, newest first.
 		call: async (method: string, p: { session?: string; limit?: number }) => {
@@ -1543,6 +1544,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 			}
 			if (method === "providers.list") return { providers: [{ id: "codex", provider: "codex", program: "codex", auth: "ok", billing: "subscription", state: "exhausted", quota: { observed_at: Date.now() / 1000, windows: [{ id: "weekly", used_percent: 98.5, resets_at: null }] } }] };
 			if (method === "machines.status") return { machines: [], work: [] };
+			if (method === "goal.get" && unread) throw new Error("its file cannot be read");
 			if (method === "goal.get") return { goal: { objective: "ship the parser", state: "active", turns: 3, max_turns: 20, checks: [{ at: 1, said: "two tests fail", passed: false }] } };
 			if (method.startsWith("workspace.") || method === "bench.recent") throw new Error("not here");
 			return { name: null };
@@ -1563,8 +1565,11 @@ test("the status asks for this session's runs by session, so other sessions cann
 	assert.deepEqual(lists, [undefined]);
 	// The goal as the core keeps it, in one line.
 	const projection = { buildSessionProjection: () => ({ messages: [] }) };
-	const recap = (await tool?.execute("c", { about: "recap" }, undefined, undefined, { ...ctx, sessionManager: { ...ctx.sessionManager, ...projection } }))?.content[0]?.text ?? "";
+	const recapped = async () => (await tool?.execute("c", { about: "recap" }, undefined, undefined, { ...ctx, sessionManager: { ...ctx.sessionManager, ...projection } }))?.content[0]?.text ?? "";
+	const recap = await recapped();
 	assert.match(recap, /^Goal \(active, turn 3\/20\): ship the parser; last check: two tests fail\n/);
+	unread = true;
+	assert.match(await recapped(), /^Goal: unknown \(its file cannot be read\)\n/);
 });
 
 run("a handoff moves only the goal it saw when it began", async (r) => {

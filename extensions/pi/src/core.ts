@@ -57,8 +57,6 @@ interface Connection {
 	bash: boolean;
 	/** Minutes a yes to every paid run on an account holds; 0 is the whole session. */
 	approval: number;
-	/** Older cores only verified the individual patches. */
-	batchVerify: boolean;
 	/** A goal's check runs in the OMS sandbox. */
 	sandbox: boolean;
 }
@@ -98,15 +96,8 @@ export function stateRoot(): string {
 }
 
 /** The Hub and the tmux pane may ask for keyless loopback model listings. */
-export async function panelSnapshot(core: Pick<Core, "call">, refresh = false) {
-	const params = refresh ? { refresh } : {};
-	try {
-		return await core.call("providers.list", { ...params, local_health: true });
-	} catch (error) {
-		// Earlier protocol-5 cores reject new parameters before doing work.
-		if (!(error instanceof Error) || !error.message.includes("unknown field `local_health`")) throw error;
-		return core.call("providers.list", params);
-	}
+export function panelSnapshot(core: Pick<Core, "call">, refresh = false) {
+	return core.call("providers.list", { ...(refresh ? { refresh } : {}), local_health: true });
 }
 
 export class Core {
@@ -155,9 +146,7 @@ export class Core {
 	approval = (): Promise<number> => this.setting("approval", 0);
 	sandbox = (): Promise<boolean> => this.setting("sandbox", true);
 
-	batchVerify = (): Promise<boolean> => this.setting("batchVerify", false);
-
-	private async setting<K extends "policy" | "hud" | "notify" | "bash" | "approval" | "sandbox" | "batchVerify">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
+	private async setting<K extends "policy" | "hud" | "notify" | "bash" | "approval" | "sandbox">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
 		// A setting is no reason to start a core again once the session closed it.
 		if (this.closed) return unknown;
 		try {
@@ -230,7 +219,7 @@ export class Core {
 		);
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
-		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, notify: NOTIFY, bash: false, approval: 0, sandbox: true, batchVerify: false };
+		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, notify: NOTIFY, bash: false, approval: 0, sandbox: true };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
 			client: "oms-pi",
@@ -243,8 +232,7 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered, hud, hud_height, hud_mouse, notify, bash, goal_check_sandbox, batch_verify, protocol_version, paid_approval_minutes, revision } = reply as {
-				batch_verify?: boolean;
+			const { main_policy, recovered, hud, hud_height, hud_mouse, notify, bash, goal_check_sandbox, protocol_version, paid_approval_minutes, revision } = reply as {
 				main_policy?: MainPolicy;
 				goal_check_sandbox?: boolean;
 				paid_approval_minutes?: number;
@@ -268,7 +256,6 @@ export class Core {
 			connection.bash = bash ?? false;
 			connection.approval = paid_approval_minutes ?? 0;
 			connection.sandbox = goal_check_sandbox ?? true;
-			connection.batchVerify = batch_verify === true;
 			this.problem = undefined;
 			if (recovered) this.options.onRecovered(recovered);
 		} catch (error) {

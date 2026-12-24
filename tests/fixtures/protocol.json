@@ -78,7 +78,7 @@
   "group_combined": ["conflicts", "notes", "omitted", "parts", "patch", "unchanged", "verified"],
   "group_comparison": ["answers", "differences", "notes"],
   "group_answer": ["evidence", "label", "model", "run", "same_model_as", "same_vendor_as_caller", "tools"],
-  "shelf": ["all", "hidden", "id", "lines"],
+  "shelf": ["all", "id", "lines"],
   "provider": [
     "account", "auth", "auth_method", "billing", "capabilities", "checked_at", "id", "models", "models_source", "notes",
     "plan", "program", "provider", "quota", "sandbox", "state", "transport", "vendor", "version"

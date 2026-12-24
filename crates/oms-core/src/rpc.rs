@@ -587,6 +587,7 @@ impl Server {
             "bash": manager.cfg.bash,
             "notify": manager.cfg.notify,
             "goal_check_sandbox": manager.check_sandbox().await,
+            // An extension not yet reloaded refuses a checked batch without it; goes with protocol 7.
             "batch_verify": true,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))

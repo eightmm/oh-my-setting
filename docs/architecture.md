@@ -445,8 +445,7 @@ individual changes. Without `verify`, fitting together does not mean tests passe
 Cancel reaches every member and the integration check. A group whose core ended
 while it ran is shown `interrupted`, its unfinished parts `interrupted` too. Parts
 that finished can still be combined unless a required check was interrupted:
-reading a result never reruns a command. Older cores lack `batch_verify` in
-`initialize`; Pi refuses a checked batch on those cores.
+reading a result never reruns a command.
 
 “Does this still pass after I edited the config?” A successful batch check is
 about the stack it tested. Before applying a checked batch the core compares
@@ -1571,7 +1570,7 @@ type `/reload` once they have finished.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines`, `all` and `hidden` |
+| `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all` |
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
 | `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run) | `run`, `duplicate`; returns at once |
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |

@@ -70,9 +70,9 @@ Measure read-only enforcement with a live attempt to write before you claim it.
 **Change the protocol:** edit `tests/fixtures/protocol.json` first; both test
 suites then fail until `rpc.rs` and `protocol.ts` agree with it. A live core can
 survive an extension reload. Keep optional data readable on both sides. If an
-old core could silently skip a required check, negotiate it in `initialize`
-(`batch_verify`), or use a request field an older core rejects (`worker` on a
-goal criterion). Exercise the refusal before allowing work to start.
+old core could silently skip a required check, raise `PROTOCOL_VERSION`, or use a
+request field an older core rejects (`worker` on a goal criterion). Exercise the
+refusal before allowing work to start.
 
 **Reproduce a recovery issue:** use the test rig's private HOME, two instances
 of the real binary and a gated fake worker. Interrupt only the child the rig

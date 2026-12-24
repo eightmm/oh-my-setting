@@ -17,11 +17,9 @@ test("worker cache shares exclude unreported inputs and keep reported zeroes", (
 test("a cache write total names the input it covers unless that is all of it", () => {
 	const group = { input_tokens: 1000, output_tokens: 20, cached_tokens: 10, cache_read_input: 1000 };
 	for (const n of [40, 0]) {
-		const writes = (cache_write_input?: number) => spent({ ...group, cache_write_tokens: n, cache_write_input }).split(" · ").at(-1);
+		const writes = (cache_write_input: number) => spent({ ...group, cache_write_tokens: n, cache_write_input }).split(" · ").at(-1);
 		assert.equal(writes(1000), `reported cache writes ${n}`);
 		assert.equal(writes(100), `reported cache writes ${n} (partial: 100 of 1000 input covered)`);
-		// An older core sends the count of a group without what it covers.
-		assert.equal(writes(), `reported cache writes ${n} (coverage unknown)`);
 	}
 	// Calls that failed can report zeroes only, which say nothing of the others.
 	const nothing = spent({ ...group, cached_tokens: 0, cache_read_input: 0, cache_write_tokens: 0, cache_write_input: 0 });
@@ -281,7 +279,7 @@ test("limits and models are fetched once, on demand", async () => {
 	await h.press(ESC as string);
 	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 1);
 	// A core that sends its view of the models: the newest, and `a` for all of them.
-	const shelf = { id: "kiro", lines: ["  m2  low  default", "  +1 older hidden"], all: ["  m2  low  default", "  m1  low"], hidden: 1 };
+	const shelf = { id: "kiro", lines: ["  m2  low  default"], all: ["  m2  low  default", "  m1  low"] };
 	replies["providers.list"] = { providers: [{ ...provider, models: [...provider.models, { ...provider.models[0], id: "m2" }] }], models: [shelf] };
 	await h.press("r");
 	assert.deepEqual(h.calls.filter(([m]) => m === "providers.list").at(-1)?.[1], { refresh: true, local_health: true });
@@ -292,7 +290,7 @@ test("limits and models are fetched once, on demand", async () => {
 	await h.press(ENTER as string);
 	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}m1 {2}low\n/);
 	await h.press(ESC as string, "a", ENTER as string);
-	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n {3}\+1 older hidden\n[^]*\+1 older hidden: pressing a lists every model; a hidden one still runs when named\./);
+	assert.match(h.text(), /kiro: logged in[^\n]*\n {3}m2 {2}low {2}default\n[^]*pressing a lists all current variants\./);
 	await h.press(ESC as string);
 	assert.match(h.text(), /a all models · tab next/);
 	assert.equal(h.calls.filter(([m]) => m === "providers.list").length, 2, "browsing never runs another probe");
@@ -323,7 +321,7 @@ test("a floating Claude selector shows the release reported by its login", async
 
 test("panel refresh replaces a failed reading; duplicate shelves never re-pin older models", async () => {
 	const provider = { id: "codex", provider: "codex", program: "codex", auth: "ok", billing: "subscription", models: [{ id: "new" }, { id: "older-id" }], notes: [] };
-	const snapshot = { providers: [provider, { ...provider, id: "second" }], models: [{ id: "codex", lines: ["  new"], all: ["  new", "  older-id"], hidden: 1 }] };
+	const snapshot = { providers: [provider, { ...provider, id: "second" }], models: [{ id: "codex", lines: ["  new"], all: ["  new", "  older-id"] }] };
 	const replies: Record<string, unknown> = { "projects.overview": { projects: [] }, "providers.list": snapshot };
 	const h = open([], replies, true);
 	await h.press(TAB as string, TAB as string, TAB as string);
@@ -351,7 +349,7 @@ test("AGY shows each actual vendor, but the shared allowance only once", async (
 		quota: { observed_at: now, overage: "disabled", windows: [window("gemini", "weekly", 1), window("3p", "weekly", 30), window("3p", "5h", 2)] },
 		models: [model("gemini-test", "google", "gemini"), model("gemini-test-variant", "google", "gemini"),
 			model("claude-test", "anthropic", "3p"), model("gpt-test", "openai", "3p"), model("new-model", null, "3p")] };
-	const h = open([], { "providers.list": { providers: [agy], models: [{ id: "agy", lines: ["gemini-test"], all: [], hidden: 4 }] } });
+	const h = open([], { "providers.list": { providers: [agy], models: [{ id: "agy", lines: ["gemini-test"], all: [] }] } });
 	await h.settle();
 	await h.press(TAB as string, TAB as string);
 	assert.equal(h.text().match(/Claude\/GPT/g)?.length, 1);
