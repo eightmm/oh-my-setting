@@ -1884,23 +1884,21 @@ run("a follow-up to a write run that still works is told to it, or refused with 
 	const claude = await start("claude", "FAKE=steer");
 	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
 	// An explicit read-only request cannot go to a worker that can still write.
-	await assert.rejects(r.tool("oms_agents", { ...write, write: false, task: "inspect only", id: claude }), /worktree of a write run/);
+	await assert.rejects(r.tool("oms_agents", { ...write, write: false, task: "inspect only", id: claude }), /its follow-up writes too/);
 	assert.ok(!existsSync(join(r.home, "more.claude")), "the read-only instruction did not reach the writer");
-	// A steering message cannot change the existing worker's timeout.
-	await assert.rejects(r.tool("oms_agents", { ...write, task: "different deadline", timeout_minutes: 2, id: claude }), /a follow-up continues a read-only run only/);
-	assert.ok(!existsSync(join(r.home, "more.claude")), "the rejected deadline did not reach the worker");
 	const told = await r.tool("oms_agents", { ...write, task: "and b.txt", id: claude });
 	assert.match(body(told), new RegExp(`^${claude} acknowledged it: its CLI took it in`));
 	assert.match(readFileSync(join(r.home, "more.claude"), "utf8"), /and b\.txt/);
 	await until("one result", () => r.messages.length === 1);
 
-	// Told only to start a new run, a model would put a second writer beside this one.
+	// One that reads nothing during its turn: a run of its own goes on with its files.
 	const codex = await start("codex", "FAKE=gate");
-	const why = new RegExp(`run ${codex} is on codex, which takes no instruction during a run; cancel it, or start a new run when it has ended$`);
-	for (const asked of [write, { action: "delegate" }]) await assert.rejects(r.tool("oms_agents", { ...asked, task: "and c.txt", id: codex }), why);
+	const next = await r.tool("oms_agents", { action: "delegate", task: "and c.txt", id: codex, background: true });
+	assert.deepEqual([next.details.run.status, next.details.run.continues], ["waiting", codex]);
 	writeFileSync(join(r.home, "open"), "");
-	await until("its own result", () => r.messages.length === 2);
-	assert.equal(r.calls().length, 2, "no follow-up started a worker");
+	await until("both results", () => r.calls().length === 3);
+	assert.match(r.calls()[2] ?? "", /resume s-codex/);
+	await until("they came", () => r.messages.map(({ message }) => message.content).join().includes(next.details.run.id));
 });
 
 run("a follow-up arrives under any id Pi gives a call, once for each", async (r) => {

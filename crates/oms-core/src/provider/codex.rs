@@ -40,6 +40,8 @@ pub fn command(job: &Job<'_>) -> Command {
         ]);
     }
     if let Some(session) = job.resume {
+        // Its commands start where the session was before, unless it is told.
+        args.extend(["--cd".into(), job.cwd.as_os_str().to_owned()]);
         args.extend(["resume", session].map(OsString::from));
     }
     args.push("-".into());

@@ -457,7 +457,11 @@ impl Manager {
             return Ok((req, Some(bytes)));
         }
         if let Some(id) = &req.continue_run {
-            self.resumable(id, &mut req.provider, &mut req.model, &mut req.requirements)?;
+            let id = id.clone();
+            if let super::admission::Resume::Files = self.resumable(&id, &mut req)? {
+                let bytes = self.story(&id).len();
+                return Ok((req, Some(bytes)));
+            }
         }
         let diff = match req.action {
             Action::Review => workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await,
@@ -883,7 +887,8 @@ impl Manager {
                 served: r.served_model.as_deref(),
                 vendor: crate::provider::vendor_of(r),
             }),
-            resume: req.continue_run.is_some(),
+            // The files of a run that wrote can go to any worker.
+            resume: req.continue_run.is_some() && req.mode() == Mode::ReadOnly,
             paid: req.consent(),
             local,
             local_named: true,
@@ -1092,7 +1097,7 @@ impl Manager {
     }
 
     /// The account the user switched this provider to, or the provider itself.
-    fn switched<'a>(&self, id: &'a str, accounts: &'a [String]) -> Result<&'a str> {
+    pub(super) fn switched<'a>(&self, id: &'a str, accounts: &'a [String]) -> Result<&'a str> {
         for account in accounts {
             let login = self.cfg.login(account)?;
             if login.kind.id() != id {

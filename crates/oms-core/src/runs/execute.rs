@@ -39,15 +39,29 @@ impl Manager {
                 if let Some(of) = call.req.of.as_deref().filter(|_| base.is_none()) {
                     base = self.files_of(of, &at).await?;
                 }
+                // Goes on from what an earlier run left, and returns that too.
+                let mut whole = None;
+                if let Some(first) = call.req.continue_run.as_deref()
+                    && !self.in_place(first).await
+                {
+                    base = self.files_of(first, &at).await?;
+                    whole = base.as_ref().and_then(|_| self.store.base(first));
+                }
                 let made = tokio::select! {
                     copy = Checkout::create(from, &at, base.as_ref()) => Some(copy?),
                     _ = stop.wait_for(|stop| *stop) => None,
                 };
-                let Some(copy) = made else {
+                let Some(mut copy) = made else {
                     Checkout::discard(from, &at).await;
                     let text = "cancelled on request";
                     return Err(Failure::new(FailureKind::Cancelled, text));
                 };
+                if let Some(base) = whole {
+                    copy.base = base.trim().into();
+                    let first = call.req.continue_run.as_deref().unwrap_or_default();
+                    let note = format!("continues {first}: this patch holds its changes too");
+                    self.update(call.id, |run| run.route.push(note));
+                }
                 self.store.copied(call.id, &copy.base)?;
                 let skipped = copy.skipped.join(", ");
                 self.update(call.id, |run| {
@@ -70,6 +84,14 @@ impl Manager {
             None => call.req.cwd.clone().into(),
         };
         let mut prompt = call.prompt.to_string();
+        if call.resume.is_some() && checkout.is_some() {
+            // The conversation names the old folder, where some CLIs still start commands.
+            prompt.push_str(&format!(
+                "\n\nYour old folder is gone. Your changes so far are committed in a new one, {}: \
+                 work and run every command there. It returns a patch again: do not commit.",
+                cwd.display()
+            ));
+        }
         if let Some(Checkout {
             repo: Some(repo),
             skipped,
@@ -109,6 +131,18 @@ impl Manager {
             .await
             .as_ref()
             .and_then(|s| s.sandbox.clone());
+        let limit = call
+            .req
+            .timeout_secs
+            .unwrap_or(self.cfg.limits.timeout_secs);
+        let limit = call.choice.timeout_secs(limit);
+        if mode == Mode::Write && limit >= 120 {
+            // One that knows of no limit works into it, and leaves no report.
+            prompt.push_str(&format!(
+                "\n\nYou are stopped after {} minutes. Leave time to end with your report.",
+                limit / 60
+            ));
+        }
         let job = Job {
             program: call.program,
             prompt: &prompt,
@@ -132,11 +166,6 @@ impl Manager {
             env.push((key.into(), call.id.into()));
         }
         env.extend(command.env);
-        let limit = call
-            .req
-            .timeout_secs
-            .unwrap_or(self.cfg.limits.timeout_secs);
-        let limit = call.choice.timeout_secs(limit);
         let spec = Spec {
             program: call.program.into(),
             args: command.args,

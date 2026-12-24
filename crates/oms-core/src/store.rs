@@ -713,11 +713,13 @@ impl Store {
             return;
         }
         let mut runs = self.newest(ids.into_iter(), |_| true, |_| {});
-        // A run that a verify still at work checks stays, for that verify to read.
+        // A run that a verify still at work checks, or that one still at work goes on
+        // with, stays for it to read.
         let checked: std::collections::HashSet<String> = runs
             .iter()
             .filter(|r| r.status.is_live())
-            .filter_map(|r| r.of.clone())
+            .flat_map(|r| [r.of.clone(), r.continues.clone()])
+            .flatten()
             .collect();
         // A local model is picked by what it has done: the newest success of each of
         // its configurations and actions stays while it is evidence.

@@ -1,7 +1,7 @@
 //! Validate a request, reserve its places and hand it to the driver.
 
 use super::{Live, MAX_TASK, Manager, Member, Started, Writer, lock};
-use crate::provider::{Capabilities, Capability};
+use crate::provider::{Capabilities, Capability, Kind};
 use crate::types::{Action, Failure, FailureKind, Mode, Result, RunRecord, RunRequest, RunStatus};
 use crate::{cache, scrub, workspace};
 use std::collections::HashMap;
@@ -10,6 +10,16 @@ use tokio::sync::{oneshot, watch};
 
 /// How the refusal of a goal begins whose agents at once are all at work.
 pub(super) const GOAL_FULL: &str = "the goal of this session lets";
+
+/// How a follow-up goes on with an earlier run.
+pub(super) enum Resume {
+    /// Once that run has ended.
+    Wait,
+    /// In its conversation, and with its files if it wrote.
+    Session(String),
+    /// A new worker, with the files, the tasks and the report of a run that wrote.
+    Files,
+}
 
 impl Manager {
     pub async fn start(self: &Arc<Self>, req: RunRequest) -> Result<Started> {
@@ -58,24 +68,31 @@ impl Manager {
         let cwd = crate::directory(&req.cwd)?;
         req.cwd = cwd.display().to_string();
         self.author_of(&mut req).await?;
-        if req.continue_run.is_some() && req.mode() == Mode::Write {
-            return Err(Failure::invalid(
-                "a follow-up continues a read-only run only; for a new change, leave out the run id",
-            ));
-        }
         // As the caller put it, before the run it follows fills in the rest.
         let asked = req.clone();
         let (mut resume, mut after) = (None, None);
-        if let Some(id) = &req.continue_run {
-            after = lock(&self.live).get(id).map(|l| l.done.clone());
-            resume =
-                self.resumable(id, &mut req.provider, &mut req.model, &mut req.requirements)?;
-            if resume.is_some() {
-                after = None;
-            } else if after.is_none() {
+        if let Some(id) = req.continue_run.clone() {
+            let id = id.as_str();
+            let old = self.get(id)?;
+            // A change goes on from files of its own repository only.
+            if old.mode == Mode::Write
+                && workspace::root(&cwd).await
+                    != workspace::root(std::path::Path::new(&old.cwd)).await
+            {
                 return Err(Failure::invalid(format!(
-                    "run {id} is still working in another OMS process; ask again when it has ended"
+                    "run {id} worked in another repository"
                 )));
+            }
+            after = lock(&self.live).get(id).map(|l| l.done.clone());
+            match self.resumable(id, &mut req)? {
+                Resume::Wait if after.is_none() => {
+                    return Err(Failure::invalid(format!(
+                        "run {id} is still working in another OMS process; ask again when it has ended"
+                    )));
+                }
+                Resume::Wait => {}
+                Resume::Session(session) => (resume, after) = (Some(session), None),
+                Resume::Files => after = None,
             }
         }
         // Refuse an impossible request now instead of through a failed run.
@@ -306,29 +323,53 @@ impl Manager {
         ))
     }
 
-    /// The provider session a follow-up continues, or None while the run that
-    /// holds it still works. Fills in the provider and model of that run.
-    pub(super) fn resumable(
-        &self,
-        id: &str,
-        provider: &mut Option<String>,
-        model: &mut Option<String>,
-        requirements: &mut crate::types::Requirements,
-    ) -> Result<Option<String>> {
+    /// How a follow-up goes on with an earlier run. Fills in what that run settles:
+    /// its provider and model, and for one that wrote, where and how it worked.
+    pub(super) fn resumable(&self, id: &str, req: &mut RunRequest) -> Result<Resume> {
         let old = self.get(id)?;
-        requirements.inherit_locality(&old)?;
+        req.requirements.inherit_locality(&old)?;
         if old.action == Action::Job {
             return Err(Failure::invalid(format!("run {id} is a command, no agent")));
         }
-        if old.mode == Mode::Write {
-            return Err(Failure::invalid(
-                "the worktree of a write run does not outlive it; start a new run",
-            ));
+        let wrote = old.mode == Mode::Write;
+        if wrote {
+            if old.action == Action::Verify || !matches!(req.action, Action::Ask | Action::Delegate)
+            {
+                return Err(Failure::invalid(format!(
+                    "a follow-up goes on with a change; to check that of run {id}, start a verify of it"
+                )));
+            }
+            if req.mode == Some(Mode::ReadOnly) {
+                return Err(Failure::invalid(format!(
+                    "run {id} changed files, so its follow-up writes too, in a copy"
+                )));
+            }
+            if !old.status.is_live()
+                && !self.store.is_collected(id)
+                && self.store.worktree(id).exists()
+            {
+                return Err(Failure::invalid(format!(
+                    "the changes of run {id} could not be collected; see its result"
+                )));
+            }
+            (req.action, req.mode) = (Action::Delegate, Some(Mode::Write));
+            req.cwd.clone_from(&old.cwd);
+        } else if req.mode() == Mode::Write {
+            return Err(Failure::invalid(format!(
+                "run {id} was read-only; for a change, leave out the run id"
+            )));
         }
-        if let (Some(named), Some(used)) = (&provider, &old.provider)
+        let mut same = true;
+        if let (Some(named), Some(used)) = (&req.provider, &old.provider)
             && named != used
         {
-            return Err(Failure::invalid(format!("run {id} belongs to {used}")));
+            if !wrote {
+                return Err(Failure::invalid(format!("run {id} belongs to {used}")));
+            }
+            // Its files can go to any worker, its conversation cannot.
+            let named = self.switched(named, &req.accounts)?.to_string();
+            same = &named == used;
+            req.provider = Some(named);
         }
         // A refused live instruction may come back as a follow-up. Do not queue it
         // for a result we already know is being cancelled.
@@ -337,7 +378,9 @@ impl Manager {
         }
         // A follow-up sent while the run works waits for it, where its provider allows.
         let kind = old.provider.as_deref().and_then(|p| self.login(p));
-        if let Some((login, _)) = kind.filter(|_| old.status.is_live())
+        // Its shell stays in the folder where the conversation began, which is gone.
+        let stuck = kind.is_some_and(|(login, _)| login.kind == Kind::Agy);
+        if let Some((login, _)) = kind.filter(|_| old.status.is_live() && !wrote)
             && !Capabilities::of(login.kind).usable(Capability::QueuedFollowup)
         {
             let name = login.kind.id();
@@ -345,19 +388,35 @@ impl Manager {
                 "run {id} is on {name}, which takes no follow-up"
             )));
         }
-        if !old.status.is_live() && (old.provider.is_none() || old.provider_session.is_none()) {
-            return Err(Failure::invalid(format!(
-                "run {id} has no provider session"
-            )));
+        if same {
+            req.model = req.model.take().or(old.model);
         }
-        *provider = provider.take().or(old.provider);
-        *model = model.take().or(old.model);
-        Ok(old.provider_session.filter(|_| !old.status.is_live()))
+        req.provider = req.provider.take().or(old.provider);
+        if old.status.is_live() {
+            return Ok(Resume::Wait);
+        }
+        // Once another run has gone on with a conversation, it is no longer about the
+        // files that this one left.
+        let went_on = |session: &String| {
+            let runs = self.list(None, 200).unwrap_or_default();
+            runs.iter().any(|r| {
+                r.continues.as_deref() == Some(id) && r.provider_session.as_ref() == Some(session)
+            })
+        };
+        match old.provider_session.filter(|_| req.provider.is_some()) {
+            Some(session) if !wrote || (same && !stuck && !went_on(&session)) => {
+                Ok(Resume::Session(session))
+            }
+            _ if wrote => Ok(Resume::Files),
+            _ => Err(Failure::invalid(format!(
+                "run {id} has no provider session"
+            ))),
+        }
     }
 
     /// The session for a follow-up that was sent while its run still worked. It
     /// was written for a result, so without one it does not start.
-    pub(super) fn follow(&self, id: &str, req: &mut RunRequest) -> Result<String> {
+    pub(super) fn follow(&self, id: &str, req: &mut RunRequest) -> Result<Option<String>> {
         let first = self.get(id)?;
         if first.status != RunStatus::Succeeded {
             let kind = match first.status {
@@ -368,8 +427,11 @@ impl Manager {
             let text = format!("not started, because {id} ended without a result: {why}");
             return Err(Failure::new(kind, text));
         }
-        self.resumable(id, &mut req.provider, &mut req.model, &mut req.requirements)?
-            .ok_or_else(|| Failure::invalid(format!("run {id} is still working")))
+        match self.resumable(id, req)? {
+            Resume::Session(session) => Ok(Some(session)),
+            Resume::Files => Ok(None),
+            Resume::Wait => Err(Failure::invalid(format!("run {id} is still working"))),
+        }
     }
 
     pub(super) fn record(
@@ -390,6 +452,7 @@ impl Manager {
             session: req.session.clone(),
             owner: self.me.clone(),
             of: req.of.clone(),
+            continues: req.continue_run.clone(),
             task_kind: req.requirements.task_kind.clone(),
             local_only: self.local_only(req),
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)

@@ -469,7 +469,7 @@ export default function oms(pi: ExtensionAPI): void {
 		return `[While it ran, files of its repository changed, by it or by other work: ${format.clean(named)}${more}. Its result may not reflect them.]`;
 	}
 
-	/** Hands a follow-up to its run if that still works and takes instructions; otherwise it starts as a run of its own, except after a write run. */
+	/** Hands a follow-up to its run if that still works and takes instructions; otherwise it starts as a run of its own. */
 	async function tell(
 		{ continue_run: id, task, mode, provider, model, effort, profile, requirements, base, verify, timeout_secs, session }: Partial<RunRequest>,
 		call: string,
@@ -479,9 +479,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (stale || !target || target.action === "job" || !task || (mode && mode !== target.mode) || provider || model || effort || profile || requirements !== undefined || base || verify !== undefined || timeout_secs !== undefined) return undefined;
 		// Pi's id of a call can be longer than a key may be, and two can differ in their last characters only.
 		const key = createHash("sha256").update(call).digest("hex");
-		const { run, delivery, why } = await core.call("agent.steer", { id: target.id, text: task, key, session });
-		// No follow-up waits for a write run. That refusal says to start a new run, which is wrong while this one works.
-		if (why && run.mode === "write" && isLive(run)) throw new Error(why);
+		const { run, delivery } = await core.call("agent.steer", { id: target.id, text: task, key, session });
 		return {
 			queued: `Queued for ${run.id}, which has not started: its prompt will carry it.`,
 			in_prompt: `${run.id} has it in its prompt, written when it started.`,
@@ -650,7 +648,7 @@ export default function oms(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
-			id: Type.Optional(Type.String({ description: "An earlier run" })),
+			id: Type.Optional(Type.String({ description: "An earlier run, to go on with it" })),
 			provider: Type.Optional(
 				Type.String({ description: "Account or omit for auto. Paid only on request" }),
 			),
@@ -662,7 +660,7 @@ export default function oms(pi: ExtensionAPI): void {
 			verify: Type.Optional(Type.String({ description: "write: offline test command for its copy" })),
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
-			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
+			timeout_minutes: Type.Optional(Type.Number({ minimum: 1, description: "Default 30" })),
 			transcript: Type.Optional(Type.Boolean()),
 			query: Type.Optional(Type.String({ description: "result: search its transcript" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
@@ -802,7 +800,7 @@ export default function oms(pi: ExtensionAPI): void {
 			profile: Type.Optional(choice(PROFILES)),
 			effort: Type.Optional(Type.String()),
 			requirements: requirementsSchema,
-			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
+			timeout_minutes: Type.Optional(Type.Number({ minimum: 1, description: "Default 30" })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
 			id: Type.Optional(Type.String({ description: "result, cancel: the group" })),
 		}),

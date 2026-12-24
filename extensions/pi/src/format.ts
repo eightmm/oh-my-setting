@@ -157,6 +157,10 @@ export function facts(run: Run): string {
 			);
 		}
 	}
+	const undone = run.status !== "succeeded" || (checked && !checked.passed);
+	if (run.action === "delegate" && run.mode === "write" && !isLive(run) && undone) {
+		out.push(`What is left can go to this run's id: it goes on with its files and conversation, or its files with another provider.`);
+	}
 	if (run.kept) {
 		out.push(`Not in a patch as written (Git exclusions, conversions or cache): ${run.left_out.join(", ")}. Kept in ${run.kept}`);
 	} else if (!run.patch && run.action === "delegate" && run.mode === "write" && run.status === "succeeded") {
@@ -173,7 +177,7 @@ export function facts(run: Run): string {
 	const told = run.instructions ?? [];
 	const unread = told.filter((t) => t.delivery !== "acknowledged" && t.delivery !== "in_prompt").map((t) => t.delivery);
 	if (unread.length) out.push(`Instructions given while it ran: ${told.length}; not acknowledged by its CLI: ${unread.length} (${[...new Set(unread)].join(", ")}).`);
-	for (const note of run.route.filter((r) => /^(no diff|overlap: |verify did not run|independen|not independent|incomplete recording:)/.test(r))) out.push(note);
+	for (const note of run.route.filter((r) => /^(no diff|overlap: |continues |verify did not run|independen|not independent|incomplete recording:)/.test(r))) out.push(note);
 	const counts = new Map<string, number>();
 	for (const { severity } of run.findings) counts.set(severity, (counts.get(severity) ?? 0) + 1);
 	if (counts.size) out.push(`Findings, worst first in its report: ${[...counts].map(([s, n]) => `${n} ${s}`).join(", ")}.`);

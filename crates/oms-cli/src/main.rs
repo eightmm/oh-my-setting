@@ -329,15 +329,16 @@ struct Run {
     /// End the run after this long.
     #[arg(long, value_name = "SECONDS")]
     timeout: Option<u64>,
-    /// Follow up on an earlier read-only run.
+    /// Go on with an earlier run: in its conversation, and if it changed files, with
+    /// those. Another --provider goes on with the files, what was asked and its report.
     #[arg(long = "continue", value_name = "RUN")]
     continue_run: Option<String>,
     /// Review everything since this commit or branch, not only uncommitted changes;
     /// `A..B` between two states, `A...B` for B since it parted from A.
     #[arg(long, value_name = "REF")]
     base: Option<String>,
-    /// With --write: run this command in the copy afterwards and mark the patch.
-    #[arg(long, value_name = "COMMAND", requires = "write")]
+    /// For a run that writes: run this command in the copy afterwards and mark the patch.
+    #[arg(long, value_name = "COMMAND")]
     verify: Option<String>,
     /// You agree to pay for this run; for your own scripts, where no question can be
     /// asked. An agent has to leave this to the user.
@@ -1323,6 +1324,15 @@ fn report(run: &RunRecord, text: &str) {
     }
     if let Some(log) = &run.log {
         say!("\nfull output: {log}");
+    }
+    for note in run.route.iter().filter(|r| r.starts_with("continues ")) {
+        say!("\n{note}");
+    }
+    if run.mode == Mode::Write
+        && run.action == Action::Delegate
+        && (run.status != RunStatus::Succeeded || run.verified.as_ref().is_some_and(|v| !v.passed))
+    {
+        say!("\ngo on:   oms run --continue {} 'what is left'", run.id);
     }
     if let Some(copy) = &run.kept {
         say!(

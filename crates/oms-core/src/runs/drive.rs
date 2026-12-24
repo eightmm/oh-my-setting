@@ -53,7 +53,7 @@ impl Manager {
                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
             }
             match self.follow(&first, &mut req) {
-                Ok(session) => resume = Some(session),
+                Ok(session) => resume = session,
                 Err(e) if e.kind == FailureKind::Cancelled => {
                     return finish(snapshot(), RunStatus::Cancelled, Some(e));
                 }
@@ -82,6 +82,9 @@ impl Manager {
             Some(author) => self.verification_context(&req, author).await,
             None => String::new(),
         };
+        let first = req.continue_run.as_deref().filter(|_| resume.is_none());
+        let story = first.map_or(String::new(), |first| self.story(first));
+        let grouped = snapshot().group.is_some();
         'admit: loop {
             let permit = tokio::select! {
                 permit = self.slots.acquire() => permit,
@@ -104,7 +107,7 @@ impl Manager {
                 .ok()
                 .map(|d| d.as_ref().map_or(0, String::len));
             // Routed again here because limits can change while a run is queued.
-            let size = size.map(|n| n.saturating_add(context.len()));
+            let size = size.map(|n| n.saturating_add(context.len() + story.len()));
             let (mut plan, statuses, _) = match self.route_over(&req, size, false).await {
                 Ok(found) => found,
                 Err(mut e) => {
@@ -124,7 +127,8 @@ impl Manager {
                 Ok(found) => found,
                 Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
             };
-            let prompt = prompt(&req, diff.as_deref(), resume.is_some()) + &context;
+            let prompt =
+                prompt(&req, diff.as_deref(), resume.is_some(), grouped, &story) + &context;
             let total = plan.choices.len();
             let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
             for at in 0..total {
@@ -407,8 +411,9 @@ impl Manager {
                 if let Some(status) = &mut *cached.lock().await {
                     status.checked_at = 0;
                 }
-                let run = snapshot();
+                let mut run = snapshot();
                 let Some(mut e) = failure else {
+                    self.replaces(&mut run);
                     return finish(run, status, None);
                 };
                 let untouched = run.changed_files.is_empty() && run.kept.is_none();
@@ -558,7 +563,13 @@ impl Manager {
     }
 }
 
-fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
+fn prompt(
+    req: &RunRequest,
+    diff: Option<&str>,
+    follow_up: bool,
+    grouped: bool,
+    story: &str,
+) -> String {
     // The lead also keeps a CLI from reading a task as one of its slash commands.
     let mut out = if follow_up {
         String::from("Follow-up from the calling agent:\n\n")
@@ -571,8 +582,12 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
         };
         let role = match req.action {
             Action::Ask => "Answer independently with evidence and limits.",
-            Action::Delegate => {
+            // Nobody answers a part of a batch, and other parts build on it.
+            Action::Delegate if grouped => {
                 "Complete the task. Summarize results, checks and remaining limits."
+            }
+            Action::Delegate => {
+                "Complete the task. Summarize results, checks and remaining limits. If only the caller can decide something, do all that does not depend on it and end with that question."
             }
             Action::Review => {
                 "Review the change below; read other files only to check it. Lead with your conclusion and state limits."
@@ -583,7 +598,7 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             Action::Job | Action::Remote => unreachable!("routing refuses these"),
         };
         format!(
-            "Worker for another coding agent. {access} Work alone, ask no questions, and do not start other agents.\n\n{role}\n\n"
+            "Worker for another coding agent. {access} Work alone, wait for no answer, and do not start other agents.\n\n{role}\n\n"
         )
     };
     if follow_up && req.action == Action::Review {
@@ -595,6 +610,7 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             "Defects, one per line: `- [high|medium|low] path:line what is wrong and why`.\n\n",
         );
     }
+    out.push_str(story);
     out.push_str(&scrub::redact(req.task.trim()));
     let against = req.base.as_deref();
     match diff {
@@ -638,7 +654,8 @@ fn shown(
                 (Capability::Streaming, true),
                 (Capability::UsageReporting, run.usage.is_some()),
             ];
-            if run.mode == Mode::Write && !run.changed_files.is_empty() {
+            // The patch of a follow-up can hold only what the run before it wrote.
+            if run.mode == Mode::Write && !run.changed_files.is_empty() && run.continues.is_none() {
                 shown.push((Capability::Write, true));
             }
             if resumed {

@@ -147,6 +147,9 @@ impl Manager {
                 .filter(|f| !ended || mine.contains(f))
                 .collect()
         };
+        // What it goes on with is its own work.
+        let own = run.continues.as_deref().map(|id| self.before(id));
+        let own = own.unwrap_or_default();
         for other in self.list(None, 50).unwrap_or_default() {
             let open = !other.decided()
                 && other
@@ -154,6 +157,7 @@ impl Manager {
                     .is_none_or(|t| t > crate::now() - OPEN_SECS);
             // What a verifier writes is never adopted.
             if other.id == run.id
+                || own.iter().any(|r| r.id == other.id)
                 || other.root.as_ref() != Some(root)
                 || (other.mode, other.action) == (Mode::Write, Action::Verify)
                 || !open
