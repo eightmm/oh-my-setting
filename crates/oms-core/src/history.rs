@@ -1122,7 +1122,7 @@ impl Seen {
 }
 
 /// A path without `.` and `..`, by its text alone; None when it leads above its start.
-fn lexical(path: &Path) -> Option<PathBuf> {
+pub(crate) fn lexical(path: &Path) -> Option<PathBuf> {
     let mut out = PathBuf::new();
     for part in path.components() {
         match part {

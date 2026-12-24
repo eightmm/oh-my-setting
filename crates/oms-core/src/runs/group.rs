@@ -6,6 +6,7 @@
 use super::{Manager, Member, Notice, lock};
 use crate::{
     history::{self, Integration},
+    patches::{listed, paths},
     provider::{self, Billing},
     routing::Choice,
     served,
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -197,14 +198,10 @@ fn worth_retry(kind: FailureKind) -> bool {
 
 /// The parts in an order where each comes after those it needs; why not, if
 /// they need each other.
-fn order(tasks: &[Task]) -> Result<Vec<usize>> {
-    let n = tasks.len();
-    for (at, task) in tasks.iter().enumerate() {
-        if let Some(bad) = task
-            .after
-            .iter()
-            .find(|a| **a == 0 || **a > n || **a == at + 1)
-        {
+fn order(after: &[&[usize]]) -> Result<Vec<usize>> {
+    let n = after.len();
+    for (at, needed) in after.iter().enumerate() {
+        if let Some(bad) = needed.iter().find(|a| **a == 0 || **a > n || **a == at + 1) {
             return Err(Failure::invalid(format!(
                 "part {} cannot come after part {bad}: name other parts by their number, 1 to {n}",
                 at + 1
@@ -213,9 +210,8 @@ fn order(tasks: &[Task]) -> Result<Vec<usize>> {
     }
     let mut done: Vec<usize> = Vec::new();
     while done.len() < n {
-        let ready = (0..n).find(|at| {
-            !done.contains(at) && tasks[*at].after.iter().all(|a| done.contains(&(a - 1)))
-        });
+        let ready = (0..n)
+            .find(|at| !done.contains(at) && after[*at].iter().all(|a| done.contains(&(a - 1))));
         match ready {
             Some(at) => done.push(at),
             None => {
@@ -254,15 +250,7 @@ fn scoped(entry: &str, inner: &Path) -> Option<String> {
     if entry.is_empty() {
         return None;
     }
-    let mut out = inner.to_path_buf();
-    for part in Path::new(entry).components() {
-        match part {
-            Component::Normal(name) => out.push(name),
-            Component::CurDir => {}
-            Component::ParentDir if out.pop() => {}
-            _ => return None,
-        }
-    }
+    let out = history::lexical(&inner.join(entry)).filter(|p| p.is_relative())?;
     let text = out.to_string_lossy().into_owned();
     (!text.is_empty()).then_some(text)
 }
@@ -275,25 +263,6 @@ fn within(path: &str, scope: &[String]) -> bool {
                     .strip_prefix(s.as_str())
                     .is_some_and(|r| r.starts_with('/'))
         })
-}
-
-/// Paths of `M<TAB>path` and `R100<TAB>old<TAB>new` rows.
-fn paths(changed: &[String]) -> BTreeSet<String> {
-    let names = changed.iter().flat_map(|row| row.split('\t').skip(1));
-    names
-        .map(|n| workspace::unquote(n).to_string_lossy().into_owned())
-        .collect()
-}
-
-fn listed(items: &[String]) -> String {
-    let shown: Vec<_> = items.iter().take(6).map(String::as_str).collect();
-    let more = items.len() - shown.len();
-    shown.join(", ")
-        + &if more > 0 {
-            format!(" and {more} more")
-        } else {
-            String::new()
-        }
 }
 
 /// What a finding is about: a `path:line`, or a path, as its text begins.
@@ -526,7 +495,7 @@ impl Manager {
             salt: format!("{at}.{}", part.runs.len()),
             from,
         };
-        match self.start_in(req, Some(member)).await {
+        match self.launch(req, Some(member), None, None).await {
             Ok(started) => {
                 part.runs.push(started.run.id.clone());
                 part.state = PartState::Running;
@@ -596,7 +565,7 @@ impl Manager {
     /// the route chose, so a later reading cannot pick others.
     async fn two_routes(&self, req: &RunRequest) -> Result<[(Choice, String); 2]> {
         let (req, size) = self.preview(req).await?;
-        let (plan, statuses) = self.route_sized(&req, size).await?;
+        let (plan, statuses, _) = self.route_over(&req, size, false).await?;
         let mut picked = Vec::new();
         let mut kinds = Vec::new();
         let mut skipped = Vec::new();
@@ -627,7 +596,7 @@ impl Manager {
             let found = if found.is_empty() {
                 "none".into()
             } else {
-                listed(&found)
+                listed(&found, 6)
             };
             Failure::invalid(format!(
                 "two answers need eligible providers of two different CLIs, found {found}; \
@@ -849,7 +818,8 @@ impl Manager {
                 at + 1
             )));
         }
-        let order = order(&tasks)?;
+        let after: Vec<_> = tasks.iter().map(|t| t.after.as_slice()).collect();
+        let order = order(&after)?;
         self.admit_group(&mut req)?;
         if self.depth >= self.cfg.limits.max_nested_depth {
             return Err(Failure::new(
@@ -902,7 +872,7 @@ impl Manager {
         if !base.skipped.is_empty() {
             group.notes.push(format!(
                 "not copied for the workers: {}",
-                listed(&base.skipped)
+                listed(&base.skipped, 6)
             ));
         }
         group.base = Some(base);
@@ -1261,7 +1231,7 @@ impl Manager {
                 })
                 .map(|(b, _, theirs)| {
                     let both: Vec<String> = files.intersection(theirs).cloned().collect();
-                    format!("part {} ({})", group.parts[*b].label, listed(&both))
+                    format!("part {} ({})", group.parts[*b].label, listed(&both, 6))
                 })
                 .collect();
             match misfit {
@@ -1372,16 +1342,8 @@ impl Manager {
             // Its runs were settled on their own; what finished still counts.
             settle(&mut group.parts, |id| self.get(id).ok());
             if group.kind == GroupKind::Batch {
-                let tasks: Vec<Task> = group
-                    .parts
-                    .iter()
-                    .map(|p| Task {
-                        task: String::new(),
-                        scope: Vec::new(),
-                        after: p.after.clone(),
-                    })
-                    .collect();
-                let order = order(&tasks)?;
+                let after: Vec<_> = group.parts.iter().map(|p| p.after.as_slice()).collect();
+                let order = order(&after)?;
                 let at = self.store.group_dir(id).join("integration");
                 if group.check_required && at.exists() {
                     workspace::Checkout::discard(Path::new(&group.cwd), &at).await;
@@ -1632,27 +1594,13 @@ fn settle(parts: &mut [Part], get: impl Fn(&str) -> Option<RunRecord>) {
 mod tests {
     use super::*;
 
-    fn task(after: &[usize]) -> Task {
-        Task {
-            task: "x".into(),
-            scope: Vec::new(),
-            after: after.to_vec(),
-        }
-    }
-
     #[test]
     fn parts_run_after_those_they_need_and_a_cycle_is_refused() {
-        assert_eq!(
-            order(&[task(&[2]), task(&[]), task(&[1, 2])]).unwrap(),
-            [1, 0, 2]
-        );
-        let cycle = order(&[task(&[2]), task(&[1])]).unwrap_err();
+        assert_eq!(order(&[&[2], &[], &[1, 2]]).unwrap(), [1, 0, 2]);
+        let cycle = order(&[&[2], &[1]]).unwrap_err();
         assert!(cycle.message.contains("wait for each other"), "{cycle}");
-        assert!(
-            order(&[task(&[1])]).is_err(),
-            "a part needs no part of its own"
-        );
-        assert!(order(&[task(&[3]), task(&[])]).is_err());
+        assert!(order(&[&[1]]).is_err(), "a part needs no part of its own");
+        assert!(order(&[&[3], &[]]).is_err());
     }
 
     #[test]

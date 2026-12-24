@@ -13,14 +13,6 @@ impl Manager {
         self.launch(req, None, None, None).await
     }
 
-    pub(crate) async fn start_in(
-        self: &Arc<Self>,
-        req: RunRequest,
-        member: Option<Member>,
-    ) -> Result<Started> {
-        self.launch(req, member, None, None).await
-    }
-
     /// Only a durable fire may release a prepared run to its provider.
     pub(crate) async fn scheduled(
         self: &Arc<Self>,
@@ -155,7 +147,7 @@ impl Manager {
         }
         // Only plans that are used up keep it from starting: then it waits in the queue
         // for their reset, as a queued run would. A refusal that offers to pay is told.
-        if let Err(mut e) = self.route_sized(&req, size).await
+        if let Err(mut e) = self.route_over(&req, size, false).await
             && (e.paid.is_some()
                 || self
                     .resumes(&req, &mut e, parked.map_or_else(crate::now, |p| p.0))

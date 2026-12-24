@@ -3,6 +3,7 @@
 use super::{Call, Manager, Notice, lock};
 use crate::config::{OnExhausted, Project};
 use crate::provider::{Capability, ModelInfo, Status};
+use crate::routing::Choice;
 use crate::types::{
     Action, Attempt, Failure, FailureKind, Mode, Result, RunRecord, RunRequest, RunStatus,
 };
@@ -105,7 +106,7 @@ impl Manager {
                 .map(|d| d.as_ref().map_or(0, String::len));
             // Routed again here because limits can change while a run is queued.
             let size = size.map(|n| n.saturating_add(context.len()));
-            let (mut plan, statuses) = match self.route_sized(&req, size).await {
+            let (mut plan, statuses, _) = match self.route_over(&req, size, false).await {
                 Ok(found) => found,
                 Err(mut e) => {
                     drop(permit);
@@ -208,13 +209,11 @@ impl Manager {
                 let name = choice.provider.as_str();
                 let (login, cached) = self.login(name).expect("routing returns known logins");
                 let Some(_slots) = taken else {
-                    self.update(id, |run| {
-                        run.attempts.push(Attempt {
-                            provider: choice.provider.clone(),
-                            model: Some(choice.model.id.clone()),
-                            error: Failure::new(FailureKind::LimitReached, busy.clone()),
-                        });
-                    });
+                    self.missed(
+                        id,
+                        choice,
+                        Failure::new(FailureKind::LimitReached, busy.clone()),
+                    );
                     continue;
                 };
                 let status = statuses.iter().find(|s| s.id == name);
@@ -289,13 +288,7 @@ impl Manager {
                                 Err(()) => finish(snapshot(), RunStatus::Cancelled, Some(stop)),
                             };
                         }
-                        self.update(id, |run| {
-                            run.attempts.push(Attempt {
-                                provider: choice.provider.clone(),
-                                model: Some(choice.model.id.clone()),
-                                error: e,
-                            });
-                        });
+                        self.missed(id, choice, e);
                         continue;
                     }
                 }
@@ -429,16 +422,21 @@ impl Manager {
                 if !next {
                     return finish(run, status, failure);
                 }
-                self.update(id, |run| {
-                    run.attempts.push(Attempt {
-                        provider: choice.provider.clone(),
-                        model: Some(choice.model.id.clone()),
-                        error: failure.expect("checked above"),
-                    });
-                });
+                self.missed(id, choice, failure.expect("checked above"));
             }
             unreachable!("a plan has at least one choice")
         }
+    }
+
+    /// Records a login that was tried or passed over, and why.
+    fn missed(&self, id: &str, choice: &Choice, error: Failure) {
+        self.update(id, |run| {
+            run.attempts.push(Attempt {
+                provider: choice.provider.clone(),
+                model: Some(choice.model.id.clone()),
+                error,
+            });
+        });
     }
 
     pub(super) fn ended(

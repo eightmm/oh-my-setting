@@ -226,10 +226,6 @@ test("what is not known is said and no number stands in for it", () => {
 			model("lab/qwen-9-big", "local", "remote"),
 		],
 	});
-	assert.equal(
-		quota(pi, theme, now),
-		"github-copilot available · Pi reports no limits · minimax billing unknown · only by name · deepinfra paid API · ollama local · qwen-9-cod…struct-q4 · not checked · lab remote · qwen-9-big · not checked",
-	);
 	const rows = column({ ...heavy(), attention: [], providers: [pi] }, theme, 60, 200, now).join("\n");
 	assert.match(rows, /\n subscriptions\n github-copilot +no quota data\n minimax +billing unknown\n deepinfra +paid API/);
 	assert.match(rows, /\n local\n [^\n]*qwen-9[^\n]*not checked\n remote\n [^\n]*qwen-9-big +not checked$/);

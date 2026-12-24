@@ -8,6 +8,7 @@ import { Type } from "typebox";
 import type { Look } from "./advisor.ts";
 import type { Core } from "./core.ts";
 import { clean, holds, rough, who } from "./format.ts";
+import { within } from "./jobs.ts";
 import type { Change, Changes, Methods, Run } from "./protocol.ts";
 
 /** Longer than this a look may not hold up the agent. */
@@ -59,21 +60,11 @@ export function changes(pi: ExtensionAPI, core: Core) {
 
 	/** Gives up after a moment; `late` then says so. Never throws: that would block the tool. */
 	async function patiently<T>(ctx: ExtensionContext, work: Promise<T>, late = () => stop(ctx)): Promise<T | undefined> {
-		let timer: NodeJS.Timeout | undefined;
-		const given = new Promise<undefined>((done) => {
-			timer = setTimeout(() => {
-				late();
-				done(undefined);
-			}, PATIENCE);
-		});
-		try {
-			return await Promise.race([work, given]);
-		} catch (error) {
-			skip(ctx, (error as Error).message);
-			return undefined;
-		} finally {
-			clearTimeout(timer);
-		}
+		const done = await within(PATIENCE, work.then((value) => ({ value }), (error: Error) => ({ error })));
+		if (!done) late();
+		else if ("error" in done) skip(ctx, done.error.message);
+		else return done.value;
+		return undefined;
 	}
 
 	/** The state before the first change of a turn; null if there is none to compare with. */

@@ -225,15 +225,8 @@ impl Manager {
         let ignored = tokio::time::timeout(PATIENCE, ignored).await.ok()?.ok()?;
         let mut names: Vec<_> = ignored.trim_end().split_terminator('\0').collect();
         names.sort_unstable();
-        let more = names.len().saturating_sub(MOST);
-        names.truncate(MOST);
-        let more = if more > 0 {
-            format!(" and {more} more")
-        } else {
-            String::new()
-        };
-        let names = names.join(", ");
-        let mut hint = format!("Git ignores these folders, so its copy lacks them: {names}{more}.");
+        let names = crate::patches::listed(&names, MOST);
+        let mut hint = format!("Git ignores these folders, so its copy lacks them: {names}.");
         if placed {
             let at = start.display().to_string().replace('\'', r"'\''");
             hint.push_str(&format!(

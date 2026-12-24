@@ -641,7 +641,7 @@ impl Manager {
             let sample = costs.get(&choice.route_key(&statuses));
             choice
                 .reasons
-                .push(sample.map_or_else(|| "28d: no samples".into(), |(text, _)| text.clone()));
+                .push(sample.cloned().unwrap_or_else(|| "28d: no samples".into()));
         }
         let chosen = &mut plan.choices[0];
         if let Some(local) = plan.local_option.take() {
@@ -668,18 +668,9 @@ impl Manager {
         Ok((plan, statuses))
     }
 
-    /// `diff`: bytes of the diff a review carries.
-    pub(super) async fn route_sized(
-        &self,
-        req: &RunRequest,
-        diff: Option<usize>,
-    ) -> Result<(Plan, Vec<Status>)> {
-        let (plan, statuses, _) = self.route_over(req, diff, false).await?;
-        Ok((plan, statuses))
-    }
-
     /// With the runs it ranked over, read before the ranking if `load`.
-    async fn route_over(
+    /// `diff`: bytes of the diff a review carries.
+    pub(super) async fn route_over(
         &self,
         req: &RunRequest,
         diff: Option<usize>,
