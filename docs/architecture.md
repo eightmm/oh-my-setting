@@ -479,8 +479,7 @@ too. A stopped run has 3 s to clean up, and what outlives its shell 2 s more. On
 the group is enough.
 
 A command that runs while its files change tests neither version. When the model
-edits or writes a file inside the directory of a running job, or starts another
-background command there, that tool result says once per job that the job is
+edits or writes a file inside the directory of a running job, that tool result says once per job that the job is
 still running in this tree. The job's own result names the files of its directory
 that changed while it ran, by it or by other work, from `workspace.changes`.
 Lists show a command without the steps that only prepare for it, such as
@@ -544,9 +543,9 @@ shortened and progress redraws are collapsed. Worker transcripts and remote
 captures have separate limits. A summary of a large file samples whole lines
 from the first 3 MiB and last 1 MiB and labels the omitted file bytes.
 
-To find something in the middle of a long output, search the log file itself, which
-a finished command's result names, or page through it with `transcript: true` and
-`offset`. Offsets count bytes of the redacted stream before rotation, so a missing
+To find something in the middle of a long output, search the log file itself, or page
+through it with `transcript: true` and `offset`. The message about a command's end names
+the file where its summary is not all of the output; `oms_agents` `result` always does. Offsets count bytes of the redacted stream before rotation, so a missing
 middle does not shift later parts. A missing region is not evidence that a line
 never occurred.
 

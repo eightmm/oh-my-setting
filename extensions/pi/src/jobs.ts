@@ -40,21 +40,16 @@ export function jobs(
 	if (!core) return;
 
 	let ours = false;
-	/** The job a call of bash started, so that it is not told of itself. */
-	const own = new Map<string, string>();
 	/** Jobs whose tree the model was told it changes; once each. */
 	const told = new Set<string>();
 
 	/** A test that runs while its files change tests neither version; the model did not notice that on its own. */
 	function overlap(event: ToolResultEvent, ctx: ExtensionContext): string | undefined {
 		if (event.isError) return undefined;
-		const input = event.input as { path?: unknown; background?: unknown };
-		const edits = (event.toolName === "edit" || event.toolName === "write") && typeof input.path === "string";
-		if (!edits && !(event.toolName === "bash" && input.background === true)) return undefined;
-		const where = real(edits ? resolve(ctx.cwd, String(input.path).replace(/^@/, "").replace(/^~(?=\/)/, homedir())) : ctx.cwd);
-		const mine = own.get(event.toolCallId);
-		own.delete(event.toolCallId);
-		const hit = running().filter((job) => job.id !== mine && !told.has(job.id) && (below(where, job.cwd) || (!edits && below(job.cwd, where))));
+		const { path } = event.input as { path?: unknown };
+		if ((event.toolName !== "edit" && event.toolName !== "write") || typeof path !== "string") return undefined;
+		const where = real(resolve(ctx.cwd, path.replace(/^@/, "").replace(/^~(?=\/)/, homedir())));
+		const hit = running().filter((job) => !told.has(job.id) && below(where, job.cwd));
 		for (const job of hit) told.add(job.id);
 		const what = (job: Run) => middle(flat(job.name ?? job.task), 60);
 		return hit.map((job) => `[job ${job.id} (${what(job)}) is still running in this tree; its result may not reflect these edits]`).join("\n") || undefined;
@@ -105,7 +100,6 @@ export function jobs(
 						// What a test's result is worth depends on the files it saw. Where that look was slow, the command does not wait for another.
 						record_workspace: look !== undefined,
 					});
-					own.set(id, run.id);
 					started(run, look?.tree ?? undefined, leaf);
 					text = `Started in the background: ${run.id}. Do not poll; its end arrives as a message and you go on then.`;
 					return { exitCode: 0 };

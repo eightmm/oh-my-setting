@@ -116,8 +116,8 @@ export function workspaceComparison(value: Methods["agent.result"][1]["workspace
 	}[value];
 }
 
-/** What OMS itself knows about a finished run. */
-export function facts(run: Run): string {
+/** What OMS itself knows about a finished run. `whole` says that all its command printed is read with it, so its log is not named. */
+export function facts(run: Run, whole = false): string {
 	const code = run.exit_code === null ? "" : ` · exit code ${run.exit_code}`;
 	const out = [`[${run.id} · ${run.action} · ${who(run)} · ${run.status} · ${seconds(run)}s${code}]`];
 	// Provider messages are not ours either; one short line each cannot pose as more.
@@ -167,7 +167,9 @@ export function facts(run: Run): string {
 	}
 	if (run.action === "job") {
 		if (run.log && !run.summary) out.push("It printed nothing.");
-		if (run.log) out.push(`Full output, with the same line numbers: ${run.log}`);
+		if (run.log) {
+			if (!whole) out.push(`Full output, with the same line numbers: ${run.log}`);
+		}
 		// The core was lost; the next one finds the log.
 		else if (!isLive(run)) out.push("What it printed until then: oms_agents result with its id.");
 	} else if (run.status === "succeeded" && !run.tools) out.push("It used no tool: it read no file and ran nothing.");
@@ -195,9 +197,19 @@ export function quote(body: string, run?: Run | "diagnostics"): string {
 /** How a handoff brief begins, so that a recap finds the last one. */
 export const HANDED = "Go on with this work. An earlier session handed it over with this brief";
 
+/** What the core writes into a command's summary that is not all the command printed. */
+const PART = /left out|…$|were not read|incomplete command log|could not be read/m;
+/** What it writes where it cut the middle out of a worker's report. */
+const CUT = /\[… \d+ bytes omitted; read the full result …\]/;
+
 /** What the main model sees of a finished run. The full report stays in the core. */
-export const report = (run: Run): string =>
-	run.summary ? `${facts(run)}\n${run.error && run.exit_code === null ? "Partial output. " : ""}${quote(run.summary, run)}` : facts(run);
+export function report(run: Run): string {
+	const { summary } = run;
+	const known = facts(run, run.action === "job" && !PART.test(summary));
+	if (!summary) return known;
+	const said = `${known}\n${run.error && run.exit_code === null ? "Partial output. " : ""}${quote(summary, run)}`;
+	return run.action !== "job" && CUT.test(summary) ? `${said}\nThe report is cut in the middle; all of it: oms_agents result with id ${run.id}.` : said;
+}
 
 export function provider(p: Provider, notes = false): string {
 	if (!p.program) return `${p.id}: not installed`;

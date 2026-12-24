@@ -443,7 +443,9 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 });
 
 run("a long report is paged and a verdict is recorded", async (r) => {
-	const { details } = await r.tool("oms_agents", { action: "ask", task: "FAKE=huge" });
+	const huge = await r.tool("oms_agents", { action: "ask", task: "FAKE=huge" });
+	const { details } = huge;
+	assert.match(body(huge), new RegExp(`bytes omitted; read the full result …\\][^]*\\n\\[end \\w{8}\\]\\nThe report is cut in the middle; all of it: oms_agents result with id ${details.run.id}\\.$`));
 	await assert.rejects(r.tool("oms_agents", { action: "result" }), /result needs id/);
 	await assert.rejects(r.tool("oms_agents", { action: "ask" }), /ask needs task/);
 	const paged = await r.tool("oms_agents", { action: "result", id: details.run.id });
@@ -2865,7 +2867,11 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	};
 	writeFileSync(join(r.repo, "reviewed"), "");
 	const id = await background("test -f reviewed");
-	assert.match(await tick(2, id, "both done"), new RegExp(`\\[x\\] 2\\. get a review \\(run: test -f reviewed\\) \\(worker: ${details.run.id}\\) \\(verified: it passed \\(run ${id}\\)\\)[^]*\\nprogress: both done\\n`));
+	const both = await tick(2, id, "both done");
+	assert.match(both, new RegExp(`\\[x\\] 2\\. get a review \\(run: test -f reviewed\\) \\(worker: ${details.run.id}\\) \\(verified: it passed \\(run ${id}\\)\\)\\n`));
+	// What the model just wrote is not read back to it, but it is kept.
+	assert.doesNotMatch(both, /progress:/);
+	assert.match(body(await r.tool("oms_goal", { action: "status" })), /\nprogress: both done\n/);
 	// What is only claimed meets nothing; the model is told the command to run.
 	r.ctx.isIdle = () => true;
 	await goalTurn(r, 1);

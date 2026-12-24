@@ -44,8 +44,8 @@ export function describe(goal: Goal, note?: string): string {
 	return `${state} · turn ${goal.turns}/${goal.max_turns} · ${what.length > 60 ? `${what.slice(0, 59)}…` : what}`;
 }
 
-/** All of it, for the model and the user. */
-export function report(goal: Goal): string {
+/** All of it, for the model and the user; without the progress where the model just gave it. */
+export function report(goal: Goal, progress = true): string {
 	const how = goal.check ? `check: ${goal.check} exits 0` : goal.ci ? "check: the checks of the commit here pass on GitHub" : "";
 	const items = goal.items.map((item, at) => {
 		const mark = item.done ? (item.verified ? "[x]" : "[~]") : "[ ]";
@@ -70,7 +70,7 @@ export function report(goal: Goal): string {
 		`${goal.state}${until}${why} · ${limits.filter(Boolean).join(" · ")}`,
 		goal.check_run ? `check reserved: ${goal.check_run} (not yet settled)` : "",
 		last ? `last check: ${last.said}` : "",
-		goal.progress ? `progress: ${goal.progress}` : "",
+		progress && goal.progress ? `progress: ${goal.progress}` : "",
 	];
 	return format.clean(lines.filter(Boolean).join("\n"));
 }
@@ -451,7 +451,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 					: goal.state === "paused"
 						? "It waits: for its plan's reset, or for the user in the Agent Hub."
 						: "It has ended.";
-			return { content: [{ type: "text", text: `${report(goal)}\n${next}` }], details: {} };
+			return { content: [{ type: "text", text: `${report(goal, !(words && (action === "update" || action === "tick")))}\n${next}` }], details: {} };
 		},
 	});
 	pi.registerTool({ ...tool, exposure: "deferred" });

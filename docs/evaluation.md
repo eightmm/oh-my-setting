@@ -192,7 +192,7 @@ append `--tokenize http://127.0.0.1:8000/tokenize MODEL`. This opt-in measuremen
 sends the two synthetic Pi requests to a loopback tokenizer, not to inference.
 No prompt contents are recorded. Historical character-based figures above are
 not comparable. The regression test bounds the declarations and rules (3,938
-characters then, 3,589 since 2026-12-24); it does not use that as an estimate of provider usage.
+characters then, 3,589 on 2026-12-24, 3,487 since 2026-12-25); it does not use that as an estimate of provider usage.
 
 With Pi 1.10.0 and a Qwen4 template, one controlled first request was 1,527
 standalone (23 user and framing, 698 system, 806 tools), 2,659 with OMS.
