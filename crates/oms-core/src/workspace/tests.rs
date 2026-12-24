@@ -30,16 +30,14 @@ async fn an_edit_of_a_private_file_is_not_sent_and_still_tells_runs_apart() {
     sh(
         &repo,
         "git init -q; git config user.name t; git config user.email t@example.invalid
-            echo one > train.env; echo one > .npmrc; echo one > credentials.py; git add .; git commit -qm i
-            echo two > train.env; echo two > .npmrc",
+            echo one > train.env; echo one > .npmrc; echo one > credentials.py; echo one > credentials.json; git add .; git commit -qm i
+            echo two > train.env; echo two > .npmrc; echo two > credentials.json",
     );
     let index = tmp.join("index");
     let two = sendable(&repo, &index).await.unwrap();
-    assert_eq!((&two.commit, two.changed, two.edited), (&two.head, 0, 2));
-    let kept = [
-        ".npmrc (your change to it)",
-        "train.env (your change to it)",
-    ];
+    assert_eq!((&two.commit, two.changed, two.edited), (&two.head, 0, 3));
+    let kept = [".npmrc", "credentials.json", "train.env"];
+    let kept = kept.map(|name| format!("{name} (your change to it)"));
     assert_eq!(two.left_out, kept);
     sh(&repo, "echo three > train.env");
     let three = sendable(&repo, &index).await.unwrap();
@@ -48,7 +46,7 @@ async fn an_edit_of_a_private_file_is_not_sent_and_still_tells_runs_apart() {
     // Source that only has such a name goes as it is.
     sh(&repo, "echo two > credentials.py");
     let source = sendable(&repo, &index).await.unwrap();
-    assert_eq!((source.changed, source.edited), (1, 2));
+    assert_eq!((source.changed, source.edited), (1, 3));
     let show = format!("git show {}:credentials.py {0}:train.env", source.commit);
     assert_eq!(sh(&repo, &show), "two\none\n");
     let _ = std::fs::remove_dir_all(&tmp);

@@ -213,7 +213,7 @@ enum Command {
         refresh: bool,
         /// Also list the devices of your Tailscale network that are not registered.
         /// Nothing connects to them.
-        #[arg(long, conflicts_with = "name")]
+        #[arg(long, conflicts_with_all = ["name", "refresh"])]
         discover: bool,
     },
     /// The copies of projects that runs left on your machines, and who used them.

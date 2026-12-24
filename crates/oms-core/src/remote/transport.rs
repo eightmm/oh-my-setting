@@ -148,6 +148,8 @@ impl<'a> Link<'a> {
         said: &mut (dyn FnMut(&str) + Send),
         bytes: &mut (dyn FnMut(&[u8]) -> bool + Send),
     ) -> Result<Contact> {
+        // What another device says would be taken for this machine's.
+        machines::same_device(self.store, self.name, self.machine).await?;
         let mark = format!("oms-v2-{:016x}", fresh());
         let root = sh(&self.machine.root);
         let setup = sh(self.machine.setup.as_deref().unwrap_or_default());

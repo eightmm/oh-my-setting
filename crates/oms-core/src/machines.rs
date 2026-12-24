@@ -17,7 +17,7 @@ use std::{
 
 /// Seconds that Tailscale's answer counts.
 const FRESH: i64 = 30;
-const MOST_DEVICES: usize = 500;
+const MOST_DEVICES: usize = 10_000;
 
 /// What may be expected of a machine now. `last` in [`View`] says since when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,7 +197,11 @@ pub struct Tailnet {
 
 impl Tailnet {
     fn new(answer: Answer) -> Self {
-        let me = answer.own.as_ref().and_then(|p| p.user);
+        // A computer with a tag belongs to no user, and then nobody can tell whose a
+        // device is.
+        let me = answer.own.as_ref();
+        let me = me.filter(|p| p.tags.as_ref().is_none_or(Vec::is_empty));
+        let me = me.and_then(|p| p.user);
         let own = answer.own.into_iter().map(|p| Device::new(p, me, true));
         let (theirs, peers): (Vec<_>, Vec<_>) = answer
             .peer
@@ -309,7 +313,7 @@ struct Met {
     id: String,
 }
 
-fn identity(store: &Store, name: &str, wanted: &str) -> Option<String> {
+pub(crate) fn device(store: &Store, name: &str, wanted: &str) -> Option<String> {
     let text = std::fs::read(store.machines().join(format!("{name}.device"))).ok()?;
     let met: Met = serde_json::from_slice(&text).ok()?;
     (met.wanted == wanted).then_some(met.id)
@@ -325,16 +329,22 @@ fn seen(store: &Store, name: &str, machine: &Machine, net: Option<&Tailnet>) -> 
     let Some(net) = net else {
         return Net::Unavailable;
     };
-    let known = identity(store, name, wanted);
+    let known = device(store, name, wanted);
     if known.is_none()
         && net.backend == "Running"
         && let Some(id) = net.find(wanted).and_then(|d| d.id.clone())
         && let Ok(text) = serde_json::to_vec(&Met {
             wanted: wanted.clone(),
-            id,
+            id: id.clone(),
         })
     {
-        let _ = write_atomic(&store.machines().join(format!("{name}.device")), &text);
+        let file = store.machines().join(format!("{name}.device"));
+        // How connections to another device went says nothing about this one.
+        let same = |old: Vec<u8>| serde_json::from_slice::<Met>(&old).is_ok_and(|m| m.id == id);
+        if std::fs::read(&file).is_ok_and(|old| !same(old)) {
+            let _ = std::fs::remove_file(store.machines().join(name));
+        }
+        let _ = write_atomic(&file, &text);
     }
     net.sees(wanted, known.as_deref())
 }
@@ -364,18 +374,20 @@ pub async fn discovered<'a>(store: &Store, cfg: &'a Config, net: &'a Tailnet) ->
         })
         .collect();
     for (name, machine) in &cfg.machines {
-        let (device, sure) = match &machine.tailscale {
+        let (known, sure) = match &machine.tailscale {
             Some(wanted) => {
-                let known = identity(store, name, wanted);
-                let device = known.map_or_else(|| net.find(wanted), |id| net.by_id(&id));
-                (device, true)
+                let known = device(store, name, wanted);
+                (
+                    known.map_or_else(|| net.find(wanted), |id| net.by_id(&id)),
+                    true,
+                )
             }
             None => {
                 let address = ssh_address(machine.host(name)).await;
                 (address.and_then(|a| net.find(&a)), false)
             }
         };
-        for found in all.iter_mut().filter(|f| Some(f.device) == device) {
+        for found in all.iter_mut().filter(|f| Some(f.device) == known) {
             *(if sure {
                 &mut found.machine
             } else {
@@ -404,19 +416,33 @@ async fn ssh_address(host: &str) -> Option<String> {
     (code == 0).then(|| name.trim().to_string())
 }
 
-/// Refuses a machine whose Tailscale name went to another device. When Tailscale says
-/// nothing, `ssh` and the host key decide alone, as without it.
+/// Refuses a machine whose name went to another device, in Tailscale or for `ssh`. When
+/// Tailscale says nothing, `ssh` and the host key decide alone, as without it.
 pub async fn same_device(store: &Store, name: &str, machine: &Machine) -> Result<()> {
-    if machine.tailscale.is_none() {
+    let Some(wanted) = &machine.tailscale else {
         return Ok(());
-    }
-    let net = current(store).await;
-    match seen(store, name, machine, net.as_ref()) {
-        Net::Replaced { id } => Err(Failure::invalid(format!(
-            "{name}: another device has its Tailscale name now; if you mean that one, \
+    };
+    let Some(net) = current(store).await.filter(|n| n.backend == "Running") else {
+        return Ok(());
+    };
+    let other = match seen(store, name, machine, Some(&net)) {
+        Net::Replaced { id } => Some(id),
+        _ => match device(store, name, wanted) {
+            // The device is known by its id, and `ssh` still goes by a name or address.
+            Some(known) => {
+                let address = ssh_address(machine.host(name)).await;
+                let there = address.and_then(|a| net.find(&a)?.id.clone());
+                there.filter(|id| *id != known)
+            }
+            None => None,
+        },
+    };
+    match other {
+        Some(id) => Err(Failure::invalid(format!(
+            "{name}: another device has its name in Tailscale now; if you mean that one, \
              set tailscale = \"{id}\" in the configuration"
         ))),
-        _ => Ok(()),
+        None => Ok(()),
     }
 }
 
@@ -527,7 +553,10 @@ pub async fn list(
                 notes: machine.notes.clone(),
                 uses: here.collect(),
                 looked_at: kept.as_ref().map(|k| k.observed_at).filter(|at| *at > 0),
-                hardware: kept.and_then(|k| k.value).map(|f| f.brief()),
+                hardware: kept.and_then(|k| k.value).map(|f| {
+                    let login = machine.scheduler.map_or("", |_| " on its login node");
+                    f.brief() + login
+                }),
             }
         })
         .collect();

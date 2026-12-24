@@ -214,16 +214,25 @@ fn the_code_goes_to_that_machine_only() {
     let sent = rig.cli(&["on", "lab", "--", "cat prod.env secrets.py"]);
     assert_eq!(out(&sent), "KEY=1new", "{sent:?}");
     let said = err(&sent);
-    assert!(said.contains(".env.9 and 1 more]"), "{said}");
+    let first = "[stays here: prod.env (your change to it), .env.0,";
+    assert!(
+        said.contains(first) && said.contains(" and 1 more]"),
+        "{said}"
+    );
     assert!(!said.contains("pointers"), "{said}");
     for i in 0..10 {
         fs::remove_file(rig.repo.join(format!(".env.{i}"))).unwrap();
     }
     rig.put("repo/.gitattributes", "*.bin filter=lfs\n");
-    rig.git(&["config", "filter.lfs.clean", "echo pointer"]);
+    rig.git(&[
+        "config",
+        "filter.lfs.clean",
+        "sed 's|^content|version https://git-lfs|'",
+    ]);
+    rig.put("repo/whole.bin", "stored as it is");
     rig.put("repo/big data.bin", "content");
     let large = rig.cli(&["on", "lab", "--", "cat 'big data.bin'"]);
-    assert_eq!(out(&large), "pointer\n", "{large:?}");
+    assert_eq!(out(&large), "version https://git-lfs", "{large:?}");
     let said = err(&large);
     assert!(
         said.contains("[stays here: prod.env (your change to it)]"),
@@ -714,7 +723,9 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     let none = rig.cli(&["machines", "--discover"]);
     assert!(none.status.success(), "{none:?}");
     assert!(out(&none).contains("Tailscale does not answer"), "{none:?}");
-    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    let old = rig.cli(&["on", "lab", "--", "true"]);
+    assert!(old.status.success(), "{old:?}");
+    let old = id(&old);
 
     rig.program(
         "bin/tailscale",
@@ -786,9 +797,29 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     assert_eq!(state("lab"), json!({"state": "replaced", "id": "nNew"}));
     let no = rig.cli(&["on", "lab", "--", "true"]);
     assert!(err(&no).contains("set tailscale = \"nNew\""), "{no:?}");
+    // Neither a look nor a run that goes on there takes another device for it.
+    for words in [
+        &["machines", "lab"][..],
+        &["machines", "lab", "--refresh"],
+        &["attach", &old],
+    ] {
+        let no = rig.cli(words);
+        assert!(err(&no).contains("another device has its name"), "{no:?}");
+    }
     assert_eq!(connections(&rig), before);
     rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nNew\""));
     assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    // With the id in the configuration, `ssh` still goes by the name.
+    rig.put("far.config", "lab.t.example");
+    net(json!({"a": lab("nNew", "lab-3"), "b": lab("nNext", "lab")}));
+    look();
+    let no = rig.cli(&["on", "lab", "--", "true"]);
+    assert!(err(&no).contains("set tailscale = \"nNext\""), "{no:?}");
+    net(json!({"b": lab("nNext", "lab")}));
+    look();
+    assert!(!rig.cli(&["on", "lab", "--", "true"]).status.success());
+    net(json!({"a": lab("nNew", "lab")}));
+    look();
     // One without `tailscale` never depends on it.
     rig.program("bin/tailscale", "echo stopped >&2; exit 1");
     assert!(rig.cli(&["on", "plain", "--", "true"]).status.success());
@@ -835,7 +866,7 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
     assert_eq!(rooms, want.map(|(a, b)| (Some(a), Some(b))));
     // Kept: no other connection, also for the list and for whoever asks at once.
     assert_eq!(connections(&rig), 1);
-    assert!(out(&rig.cli(&["machines"])).contains("a GPU that does not answer (now)"));
+    assert!(out(&rig.cli(&["machines"])).contains("GPU unknown (nvidia-smi fails) (now)"));
     assert_eq!(
         (rig.json(&["machines", "lab"]) == bad, connections(&rig)),
         (true, 1)

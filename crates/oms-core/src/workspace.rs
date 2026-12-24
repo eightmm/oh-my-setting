@@ -527,20 +527,6 @@ fn private(name: &str) -> bool {
 /// Names that hold secrets more often than code or logs.
 pub(crate) fn is_private(name: &str) -> bool {
     let lower = name.to_lowercase();
-    let file = lower.rsplit('/').next().unwrap_or(&lower);
-    let start = [
-        "credentials",
-        "service-account",
-        "service_account",
-        "secrets",
-    ];
-    secret_kind(name) || start.iter().any(|s| file.starts_with(s))
-}
-
-/// The part of `is_private` that no source code has: an edit of a tracked file is
-/// held back only for these, or `secrets.py` would run in its old version.
-fn secret_kind(name: &str) -> bool {
-    let lower = name.to_lowercase();
     let mut dirs = lower.split('/').rev().skip(1);
     if dirs.any(|dir| dir == ".ssh" || dir == ".gnupg") {
         return true;
@@ -570,12 +556,57 @@ fn secret_kind(name: &str) -> bool {
         "id_dsa",
         "id_ecdsa",
         "id_ed25519",
+        "credentials",
+        "service-account",
+        "service_account",
+        "secrets",
         ".npmrc",
         ".vault-token",
         "kubeconfig",
     ];
-    let env = file.starts_with(".env.") && !file.ends_with(".example");
+    let example = [".example", ".sample", ".template", ".dist"];
+    let env = file.starts_with(".env.") && !example.iter().any(|e| file.ends_with(e));
     env || ending.iter().any(|e| file.ends_with(e)) || start.iter().any(|s| file.starts_with(s))
+}
+
+/// Source code, whatever its name starts with: an edit of a tracked `secrets.py` goes,
+/// or a machine would run its old version.
+fn is_source(name: &str) -> bool {
+    const KINDS: &str = " py pyi ipynb rs go c h cc cpp cxx hh hpp cu cuh js jsx mjs cjs ts tsx \
+        java kt scala rb php pl lua r jl swift m cs sh bash zsh fish sql proto html css vue svelte ";
+    let kind = Path::new(name).extension().and_then(|e| e.to_str());
+    kind.is_some_and(|e| KINDS.contains(&format!(" {} ", e.to_lowercase())))
+}
+
+/// The files of the index that are only the pointers of Git LFS. One with its attribute
+/// may well be stored whole.
+async fn pointers(repo: &Path, env: &[(&str, &Path)]) -> Result<Vec<String>> {
+    const LONGEST: u64 = 1024;
+    let args = ["ls-files", "-s", "--", ":(attr:filter=lfs)"];
+    let all = git(repo, &args, env).await?;
+    let files = || {
+        let of = |l: &'_ str| {
+            let (entry, name) = l.split_once('\t')?;
+            Some((entry.split(' ').nth(1)?.to_string(), readable(name)))
+        };
+        all.lines().filter_map(of)
+    };
+    if all.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: String = files().map(|(id, _)| id + "\n").collect();
+    let sizes = ["cat-file", "--batch-check=%(objectname) %(objectsize)"];
+    let sizes = git_with(repo, &sizes, &[], ids.into_bytes()).await?;
+    let small = sizes.lines().filter_map(|l| l.split_once(' '));
+    let small = small.filter(|(_, size)| size.parse().is_ok_and(|n: u64| n <= LONGEST));
+    let small: String = small.map(|(id, _)| format!("{id}\n")).collect();
+    let texts = git_with(repo, &["cat-file", "--batch"], &[], small.into_bytes()).await?;
+    let lines: Vec<_> = texts.lines().collect();
+    let found = lines.windows(2);
+    let found = found.filter(|w| w[1].starts_with("version https://git-lfs"));
+    let found: HashSet<_> = found.filter_map(|w| w[0].split(' ').next()).collect();
+    let mine = files().filter(|(id, _)| found.contains(id.as_str()));
+    Ok(mine.map(|(_, name)| name).collect())
 }
 
 pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
@@ -603,7 +634,11 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
     let edited: HashSet<_> = names
         .lines()
         .filter_map(|l| l.strip_prefix("M\t").or_else(|| l.strip_prefix("T\t")))
-        .filter(|name| secret_kind(&unquote(name).to_string_lossy()))
+        .filter(|name| {
+            let name = unquote(name);
+            let name = name.to_string_lossy();
+            is_private(&name) && !is_source(&name)
+        })
         .collect();
     let env = [("GIT_INDEX_FILE", index)];
     let (mut sent, mut here) = (commit.clone(), commit);
@@ -634,14 +669,14 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
         };
     }
     left_out.extend(private_new.into_iter().map(Into::into));
-    let mut left_out: Vec<String> = left_out.iter().map(|name| readable(name)).collect();
-    // In the order Git lists them.
+    // First what makes the code there differ from the code here, in Git's order.
     let yours = names.lines().filter_map(|l| l.split_once('\t'));
     let yours = yours.filter(|(_, name)| edited.contains(name));
-    left_out.extend(yours.map(|(_, name)| format!("{} (your change to it)", readable(name))));
-    let args = ["ls-files", "--", ":(attr:filter=lfs)"];
-    let pointers = git(&repo, &args, &env).await.ok();
-    let pointers = pointers.map(|all| all.lines().map(readable).collect());
+    let yours = yours.map(|(_, name)| format!("{} (your change to it)", readable(name)));
+    let left_out: Vec<String> = yours
+        .chain(left_out.iter().map(|name| readable(name)))
+        .collect();
+    let pointers = pointers(&repo, &env).await.ok();
     let links = git(&repo, &["ls-tree", "-r", &sent], &[]).await?;
     let links = links.lines().filter(|l| l.starts_with("160000 "));
     let links = links.filter_map(|l| Some(readable(l.split_once('\t')?.1)));

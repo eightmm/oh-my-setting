@@ -83,7 +83,7 @@ export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 
 			: m.scheduler && "OMS may submit no jobs";
 		const seen = m.last && m.state !== "registered" ? ` (seen ${span(now - m.last.at)} ago)` : "";
 		const parts = [m.role, `${m.state.replace("_", " ")}${seen}`, jobs, m.until && `until ${m.until}`];
-		if (m.hardware) parts.push(`${m.hardware}${m.scheduler ? " on its login node" : ""}`);
+		if (m.hardware) parts.push(m.hardware);
 		if (m.uses.length) parts.push(`this project's ${m.uses.join(", ")}`);
 		return `  ${oneLine(`${m.name}: ${parts.filter(Boolean).join("; ")}${m.notes ? `. ${m.notes}` : ""}`, 400)}`;
 	};

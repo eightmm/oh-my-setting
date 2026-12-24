@@ -8,7 +8,7 @@ use crate::{
     scrub,
     slurm::{self, Gpus, Partition},
     store::Store,
-    types::Result,
+    types::{Failure, FailureKind, Result},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
@@ -21,7 +21,7 @@ const LOAD: i64 = 60;
 /// For the whole look, less than another session waits for it.
 const PATIENCE: Duration = Duration::from_secs(45);
 /// Of a kept reading: another shape has another name.
-const SCHEMA: &str = "probe2";
+const SCHEMA: &str = "probe3";
 const SEPARATOR: char = '\u{1f}';
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +46,8 @@ pub struct Card {
     /// no program is listed and that is not so: in a container the list can come back
     /// empty.
     pub free: Option<bool>,
+    /// Split into instances (MIG): a program gets one of them and not the card.
+    pub divided: bool,
     pub memory_mb: Option<u64>,
     pub used_mb: Option<u64>,
     pub busy_percent: Option<u64>,
@@ -93,6 +95,8 @@ pub struct Facts {
     pub tools: Option<BTreeMap<String, Option<String>>>,
     pub load: Option<f64>,
     pub memory_free_kb: Option<u64>,
+    /// Where a container or this login may use less than all of it.
+    pub memory_limit_kb: Option<u64>,
     pub rooms: Vec<Room>,
     /// Of the cluster behind it; the fields above are those of the login node.
     pub partitions: Vec<Partition>,
@@ -119,6 +123,7 @@ impl Facts {
         let mut ids = Vec::new();
         // Of cards with a program on them, once that was asked for with success.
         let mut busy: Option<Vec<&str>> = None;
+        let (mut divided, mut quotas, mut limits) = (Vec::new(), Vec::new(), Vec::new());
         for line in text.lines() {
             let parts: Vec<_> = line.split(SEPARATOR).collect();
             match parts[..] {
@@ -130,6 +135,13 @@ impl Facts {
                 ["usable", v] => f.usable = whole(v),
                 ["memory", v] => f.memory_kb = whole(v),
                 ["available", v] => f.memory_free_kb = whole(v),
+                // `max`, -1 or a huge number where there is none.
+                ["quota", quota, period] => quotas.extend(whole(quota).zip(whole(period))),
+                ["limit", most, used, cache] => {
+                    let taken = whole(used).zip(whole(cache));
+                    let taken = taken.map(|(used, cache)| used.saturating_sub(cache));
+                    limits.extend(whole(most).map(|most| (most >> 10, taken)));
+                }
                 ["load", v] => f.load = v.trim().parse().ok(),
                 ["gpus", state, detail] => {
                     f.gpu = match state {
@@ -149,6 +161,7 @@ impl Facts {
                         f.cards.push(Card {
                             name: some(name).unwrap_or_else(|| "unknown".into()),
                             free: None,
+                            divided: false,
                             memory_mb: whole(total),
                             used_mb: whole(used),
                             busy_percent: whole(load),
@@ -157,6 +170,7 @@ impl Facts {
                 }
                 ["programs", "read"] => busy = Some(Vec::new()),
                 ["program", id] => busy.get_or_insert_default().push(id.trim()),
+                ["divided", id] => divided.push(id.trim()),
                 ["cuda", v] => f.driver_cuda = some(v),
                 ["tools", "read"] => f.tools = Some(BTreeMap::new()),
                 ["tool", name, version] => {
@@ -180,11 +194,23 @@ impl Facts {
             }
         }
         for (card, id) in f.cards.iter_mut().zip(&ids) {
-            let idle = card.used_mb.is_some_and(|mb| mb <= 1024);
+            card.divided = divided.contains(&id.as_str());
+            let idle = card.used_mb.is_some_and(|mb| mb <= 1024) && !card.divided;
             card.free = busy.as_ref().and_then(|b| match b.contains(&id.as_str()) {
                 true => Some(false),
                 false => idle.then_some(true),
             });
+        }
+        let quotas = quotas.into_iter().filter(|(_, period)| *period > 0);
+        let quota = quotas.map(|(quota, period)| quota.div_ceil(period)).min();
+        f.usable = f.usable.into_iter().chain(quota).min();
+        for (most, taken) in limits {
+            if f.memory_kb.is_none_or(|all| most >= all) {
+                continue;
+            }
+            f.memory_limit_kb = f.memory_limit_kb.into_iter().chain([most]).min();
+            let left = taken.map(|taken| most.saturating_sub(taken >> 10));
+            f.memory_free_kb = left.and_then(|left| Some(f.memory_free_kb?.min(left)));
         }
         f
     }
@@ -209,8 +235,9 @@ impl Facts {
         out.extend(self.memory_kb.map(|kb| format!("{} memory", gb(kb))));
         out.extend(self.kinds());
         match self.gpu {
-            GpuState::NoTool | GpuState::Fails => out.push("a GPU that does not answer".into()),
-            GpuState::None => out.push("no GPU".into()),
+            GpuState::NoTool => out.push("an NVIDIA GPU without nvidia-smi".into()),
+            GpuState::Fails => out.push("GPU unknown (nvidia-smi fails)".into()),
+            GpuState::None => out.push("no NVIDIA GPU".into()),
             GpuState::Works | GpuState::Unknown => {}
         }
         out.join(", ")
@@ -243,8 +270,9 @@ impl Facts {
             old(LOAD),
         ));
         out.push(format!(
-            "memory {}, available {}{}",
+            "memory {}{}, available {}{}",
             self.memory_kb.map_or_else(unknown, gb),
+            (self.memory_limit_kb).map_or(String::new(), |kb| format!(", {} of it yours", gb(kb))),
             self.memory_free_kb.map_or_else(unknown, gb),
             old(LOAD),
         ));
@@ -253,6 +281,7 @@ impl Facts {
             GpuState::Works => {
                 let used = self.cards.iter().map(|c| {
                     let state = match c.free {
+                        _ if c.divided => "divided into smaller ones (MIG)",
                         Some(true) => "free",
                         Some(false) => "in use",
                         None => "use unknown",
@@ -398,7 +427,15 @@ fn key(name: &str, m: &Machine) -> String {
     let (data, scratch, setup) = (or(&m.data), or(&m.scratch), or(&m.setup));
     cache::name(
         SCHEMA,
-        &[name, m.host(name), &m.root, &data, &scratch, &setup],
+        &[
+            name,
+            m.host(name),
+            &or(&m.tailscale),
+            &m.root,
+            &data,
+            &scratch,
+            &setup,
+        ],
     )
 }
 
@@ -417,9 +454,22 @@ pub async fn probe(
 ) -> Result<Reading<Facts>> {
     let link = Link::new(store, name, machine);
     let usable = |f: &Facts, age| age < LOAD && f.incomplete.is_none();
-    cache::shared(store, &key(name, machine), now, usable, async |_| {
-        ask(&link).await
-    })
+    cache::shared(
+        store,
+        &key(name, machine),
+        now,
+        usable,
+        async |old: Option<Facts>| {
+            let new = ask(&link).await?;
+            match &new.incomplete {
+                // The whole answer of before says more, with its age.
+                Some(why) if old.is_some_and(|f| f.incomplete.is_none()) => {
+                    Err(Failure::new(FailureKind::TransportError, why.clone()))
+                }
+                _ => Ok(new),
+            }
+        },
+    )
     .await
 }
 

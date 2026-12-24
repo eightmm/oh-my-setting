@@ -270,7 +270,7 @@ refuse() {
 quiet() {
 	local all code
 	# Every user can read a command line there, and only its owner the environment.
-	all=$(OMS_RUN=$ID SETUP=$SETUP timeout "${LIMIT:-60}" bash -lc 'eval "$SETUP"
+	all=$(OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
 		unset SETUP SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
 		export SLURM_TIME_FORMAT=%s
 		printf "\036"
@@ -279,6 +279,7 @@ quiet() {
 	case $all in
 	*$'\036'*) printf '%s' "${all#*$'\036'}" ;;
 	*)
+		[ $code != 124 ] || unreached="the login files or \`setup\` of this machine took more than a minute"
 		printf '%s' "$unreached${all:+ ($all)}"
 		code=1
 		;;
@@ -291,12 +292,12 @@ fields() {
 	printf '%s' "${all%,}"
 }
 # Says how `sinfo` ended, then its rows and, after the byte 0x1d, the partitions'
-# settings. It has less time than the rest: a hanging `sinfo` must not take that along.
+# settings. A hanging `sinfo` must not take the rest along.
 nodes() {
 	local rows code
-	rows=$(LIMIT=8 quiet bash -c 'sinfo --noheader -N -O "$1" || exit
+	rows=$(quiet bash -c 'timeout -k 1 8 sinfo --noheader -N -O "$1" || exit
 		printf "\035\n"
-		scontrol show partition -o 2>/dev/null
+		timeout -k 1 8 scontrol show partition -o 2>/dev/null
 		exit 0' oms "$(fields Partition Available StateLong CPUsState Memory AllocMem Gres GresUsed Time)")
 	code=$?
 	case $rows in *$'\035'*) code=0 ;; esac
@@ -317,38 +318,93 @@ hardware() {
 	fact cpu "${cpu:-$(sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo 2>/dev/null | head -n 1)}"
 	fact cores "$(LC_ALL=C lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l)"
 	fact threads "$(getconf _NPROCESSORS_ONLN 2>/dev/null)"
-	fact usable "$(nproc 2>/dev/null)"
+	fact usable "$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null)"
 	fact load "$(cut -d ' ' -f 1 /proc/loadavg 2>/dev/null)"
 	awk '/^MemTotal:/ { print "memory\037" $2 } /^MemAvailable:/ { print "available\037" $2 }' /proc/meminfo 2>/dev/null
+	limits 2>/dev/null
 }
-# `nvidia-smi` may be there and not work, and says why on its output.
+# What a container or this login may use of it, by its own control group and each above
+# it: CPU time in a period, and memory in bytes with what is used and what of that is cache.
+limits() {
+	local group path top most
+	while IFS=: read -r _ group path; do
+		case ,$group, in
+		,,) top=/sys/fs/cgroup ;;
+		*,memory,* | *,cpu,*) top=/sys/fs/cgroup/$group ;;
+		*) continue ;;
+		esac
+		while :; do
+			most=$top$path
+			if [ -f "$most/cpu.max" ]; then
+				fact quota $(cat "$most/cpu.max")
+			elif [ -f "$most/cpu.cfs_quota_us" ]; then
+				fact quota $(cat "$most/cpu.cfs_quota_us" "$most/cpu.cfs_period_us")
+			fi
+			if [ -f "$most/memory.max" ]; then
+				fact limit $(cat "$most/memory.max" "$most/memory.current"; sed -n 's/^inactive_file //p' "$most/memory.stat")
+			elif [ -f "$most/memory.limit_in_bytes" ]; then
+				fact limit $(cat "$most/memory.limit_in_bytes" "$most/memory.usage_in_bytes"; sed -n 's/^total_inactive_file //p' "$most/memory.stat")
+			fi
+			case $path in '' | /) break ;; esac
+			path=${path%/*}
+		done
+	done </proc/self/cgroup
+}
+# Into `rows` and `code`: what `nvidia-smi` says. A dead card holds it where no kill
+# reaches it: it is left behind, and all calls together have until `enough`.
+smi() {
+	local line left
+	rows= code=124
+	while left=$((enough - SECONDS)) && [ $left -gt 0 ] && IFS= read -r -t $left line; do
+		case $line in $'\036'*) code=${line#?} && break ;; esac
+		rows+=$line$'\n'
+	done < <(exec 2>/dev/null
+		# There in WSL, and in no PATH.
+		PATH=$PATH:/usr/lib/wsl/lib
+		nvidia-smi "$@" 2>&1
+		printf '\036%s\n' $?)
+}
+# It may be there and not work, and says why on its output.
 graphics() {
-	local rows code one kind
-	rows=$(timeout 20 nvidia-smi --format=csv,noheader,nounits \
-		--query-gpu=uuid,name,memory.total,memory.used,utilization.gpu,driver_version 2>&1)
-	code=$?
-	if [ $code = 0 ]; then
+	local rows code one kind enough=$((SECONDS + 15))
+	smi --format=csv,noheader,nounits \
+		--query-gpu=uuid,name,memory.total,memory.used,utilization.gpu,driver_version
+	case $code:$rows in
+	0:?*)
 		fact gpus works ''
-		while IFS= read -r one; do fact gpu "$one"; done < <(printf '%s\n' "$rows" | head -n 64)
-		if rows=$(timeout 20 nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader 2>/dev/null); then
+		while IFS= read -r one; do fact gpu "$one"; done < <(printf '%s' "$rows" | head -n 64)
+		smi --query-compute-apps=gpu_uuid --format=csv,noheader
+		if [ $code = 0 ]; then
 			fact programs read
-			while IFS= read -r one; do fact program "$one"; done < <(printf '%s\n' "$rows" | sort -u | head -n 64)
+			while IFS= read -r one; do fact program "$one"; done < <(printf '%s' "$rows" | sort -u | head -n 64)
 		fi
-		fact cuda "$(timeout 20 nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
+		# An old driver does not know the word, so it is asked apart.
+		smi --query-gpu=uuid,mig.mode.current --format=csv,noheader
+		while IFS= read -r one; do
+			case $one in *', Enabled') fact divided "${one%%,*}" ;; esac
+		done < <(printf '%s' "$rows" | head -n 64)
+		smi
+		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
 		return
-	fi
-	if [ $code != 127 ]; then
-		fact gpus fails "$(printf '%s' "$rows" | head -n 1)"
-		return
-	fi
+		;;
+	*'No devices were found'*) fact gpus none '' && return ;;
+	124:*) fact gpus fails 'no answer in 15 s' && return ;;
+	127:*) ;;
+	*) fact gpus fails "${rows%%$'\n'*}" && return ;;
+	esac
 	for one in /sys/bus/pci/devices/*; do
 		read -r kind 2>/dev/null <"$one/vendor" && [ "$kind" = 0x10de ] || continue
 		read -r kind 2>/dev/null <"$one/class"
 		case $kind in 0x03*) fact gpus no_tool '' && return ;; esac
 	done
+	# In WSL and on small boards a GPU is on no such bus.
+	for one in /dev/dxg /dev/nvidiactl /dev/nvhost-gpu; do
+		[ ! -e $one ] || { fact gpus unknown '' && return; }
+	done
 	if [ -d /sys/bus/pci/devices ]; then fact gpus none ''; else fact gpus unknown ''; fi
 }
-# As a command there finds it, after the login files and the setup.
+# As a command there finds it, after the login files and the setup. On a cluster also
+# what the user may be charged to, on this one of all that share its accounting.
 software() {
 	quiet bash -c 'printf "tools\037read\n"
 	for tool in git flock rsync python3 uv gcc nvcc sbatch squeue sacct; do
@@ -361,14 +417,12 @@ software() {
 		*) version=$(timeout 10 "$tool" --version 2>/dev/null </dev/null | grep -o "[0-9][0-9]*\.[0-9][0-9.]*" | head -n 1) ;;
 		esac
 		printf "tool\037%s\037%s\n" "$tool" "$version"
-	done'
-	echo
-}
-# What the user may be charged to.
-accounts() {
-	quiet bash -c 'command -v sacctmgr >/dev/null || exit 0
-	timeout 20 sacctmgr -n -P show assoc where user="$(id -un)" format=Account,Partition,QOS 2>/dev/null |
-		head -n 50 | awk -F "|" -v s="$1" "NF == 3 { print \"account\" s \$1 s \$2 s \$3 }"' oms $'\037'
+	done
+	[ -n "$2" ] && command -v sacctmgr >/dev/null || exit 0
+	cluster=$(timeout 8 scontrol show config 2>/dev/null | sed -n "s/^ClusterName *= *//p")
+	timeout 8 sacctmgr -n -P show assoc where user="$(id -un)" ${cluster:+cluster="$cluster"} \
+		format=Account,Partition,QOS 2>/dev/null | head -n 50 |
+		awk -F "|" -v s="$1" "NF == 3 { print \"account\" s \$1 s \$2 s \$3 }"' oms $'\037' "$SLURM"
 	echo
 }
 # WHAT PATH. A file system that is gone never answers, not even a kill: it is left behind.
@@ -377,9 +431,11 @@ room_of() {
 	[ -n "$2" ] || return 0
 	path=$(place "$2")
 	read -r -t 10 state < <(exec 2>/dev/null
+		[ "$1" != root ] || mkdir -p "$path"
 		if [ ! -d "$path" ]; then echo missing; elif [ -w "$path" ]; then echo writable; else echo read_only; fi) || state=no_answer
 	case $state in writable | read_only)
-		read -r -t 10 sizes < <(df -Pk "$path" 2>/dev/null | awk 'NR == 2 { print $4 "\037" $2 }')
+		read -r -t 10 sizes < <(exec 2>/dev/null
+			df -Pk "$path" | awk 'NR == 2 { print $4 "\037" $2 }')
 		;;
 	esac
 	fact room "$1" "$state" "${sizes:-$'\037'}"
@@ -912,16 +968,14 @@ storage)
 	say end 0
 	;;
 look)
-	mkdir -p "$base" 2>/dev/null
 	say here "${me%% *}"
 	say facts
 	hardware
-	graphics
 	software
-	[ -z "$SLURM" ] || accounts
 	room_of root "$base"
 	room_of data "$DATA"
 	room_of scratch "$SCRATCH"
+	graphics
 	[ -z "$SLURM" ] || nodes
 	say end 0
 	;;
