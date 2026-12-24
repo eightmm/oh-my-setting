@@ -37,7 +37,7 @@ fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
         .push(("GONE".into(), "since the core started".into()));
     let mut c = rig.serve();
     // An exported function, and the mark of a run that Pi itself works in.
-    let env = json!({"MY_SETTING": "from the user", "BASH_FUNC_module%%": "() { echo \"loaded $1\"; }", "OMS_RUN": "outer", "OMS_V2_RUN": "outer"});
+    let env = json!({"MY_SETTING": "from the user", "BASH_FUNC_module%%": "() { echo \"loaded $1\"; }", "OMS_RUN": "outer"});
     let command = "echo one; echo two >&2; echo three; echo \"$MY_SETTING$GONE in $PWD\"; module cuda\n\
                    read -r x || echo no input; printf 'four'; exit 3";
     let run = start(&mut c, &rig, command, json!({"session": "s1", "env": env})).unwrap();

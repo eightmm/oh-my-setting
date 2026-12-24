@@ -392,7 +392,6 @@ impl Kind {
     pub fn probe_limit(self) -> std::time::Duration {
         // For tests that wait for CLIs that never answer.
         let set = std::env::var("OMS_PROBE_SECS")
-            .or_else(|_| std::env::var("OMS_V2_PROBE_SECS"))
             .ok()
             .and_then(|s| s.parse::<u64>().ok());
         std::time::Duration::from_secs(

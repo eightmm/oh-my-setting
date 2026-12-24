@@ -1368,51 +1368,45 @@ fn a_watch_whose_job_cannot_be_verified_ends_at_once_and_one_outside_of_a_job_go
         let has = |work: &[&str]| store.recall("work", work).as_deref() == Some(id);
         has(&["ci", place]) && has(&["ci", place, "someone/thing#5"]) && !store.cancel_requested(id)
     };
-    // A core from before the new name sets only the old one.
-    for name in ["OMS_RUN", "OMS_V2_RUN"] {
-        let before = start(&mut c, &format!("{watch} --reviews"));
-        eventually("it has the work", || at_work(&before));
-        let cut = whole[..whole.len() / 2].to_vec();
-        let of = |id: &str| Some(fs::read(record(id)).unwrap());
-        for (found, why) in [
-            (Some(cut), "EOF while parsing"),
-            (None, "No such file"),
-            (of(&before), "of another run"),
-            (of(worker), "of another run"),
-        ] {
-            match found {
-                Some(found) => fs::write(record(&job), found).unwrap(),
-                None => fs::remove_file(record(&job)).unwrap(),
-            }
-            let mark = Some((name, &*job));
-            let (code, text, said) = ask(mark, "--every=1");
-            assert_eq!((code, &*text), (Some(1), ""), "{name} {why}: {said}");
-            assert!(said.contains(&format!("run {job}")), "{said}");
-            assert!(said.contains(why), "not {why}: {said}");
-            assert_eq!(ask(mark, "--now"), now, "{name} {why}");
-            assert!(at_work(&before), "{name} {why}");
+    let before = start(&mut c, &format!("{watch} --reviews"));
+    eventually("it has the work", || at_work(&before));
+    let cut = whole[..whole.len() / 2].to_vec();
+    let of = |id: &str| Some(fs::read(record(id)).unwrap());
+    for (found, why) in [
+        (Some(cut), "EOF while parsing"),
+        (None, "No such file"),
+        (of(&before), "of another run"),
+        (of(worker), "of another run"),
+    ] {
+        match found {
+            Some(found) => fs::write(record(&job), found).unwrap(),
+            None => fs::remove_file(record(&job)).unwrap(),
         }
-        fs::write(record(&job), &whole).unwrap();
-
-        // In a shell, in a worker, and in what `oms on` started from another computer.
-        std::thread::scope(|s| {
-            for mark in [None, Some(""), Some(worker), Some("m1")] {
-                s.spawn(move || {
-                    let (code, text, why) = ask(mark.map(|id| (name, id)), "--every=1");
-                    let good = code == Some(0) && text.ends_with(": 1 passed\n");
-                    assert!(good, "{name} {mark:?}: {text}{why}");
-                });
-            }
-        });
-        assert!(
-            at_work(&before),
-            "{name}: a watch outside of a job ends no other"
-        );
-        // With its record whole, that of the job does.
-        let (code, _, why) = ask(Some((name, &*job)), "--every=1");
-        assert_eq!(code, Some(0), "{name}: {why}");
-        assert_eq!(c.wait(&before)["status"], "cancelled", "{name}");
+        let mark = Some(("OMS_RUN", &*job));
+        let (code, text, said) = ask(mark, "--every=1");
+        assert_eq!((code, &*text), (Some(1), ""), "{why}: {said}");
+        assert!(said.contains(&format!("run {job}")), "{said}");
+        assert!(said.contains(why), "not {why}: {said}");
+        assert_eq!(ask(mark, "--now"), now, "{why}");
+        assert!(at_work(&before), "{why}");
     }
+    fs::write(record(&job), &whole).unwrap();
+
+    // In a shell, in a worker, and in what `oms on` started from another computer.
+    std::thread::scope(|s| {
+        for mark in [None, Some(""), Some(worker), Some("m1")] {
+            s.spawn(move || {
+                let (code, text, why) = ask(mark.map(|id| ("OMS_RUN", id)), "--every=1");
+                let good = code == Some(0) && text.ends_with(": 1 passed\n");
+                assert!(good, "{mark:?}: {text}{why}");
+            });
+        }
+    });
+    assert!(at_work(&before), "a watch outside of a job ends no other");
+    // With its record whole, that of the job does.
+    let (code, _, why) = ask(Some(("OMS_RUN", &*job)), "--every=1");
+    assert_eq!(code, Some(0), "{why}");
+    assert_eq!(c.wait(&before)["status"], "cancelled");
     // Where nobody may look for a run, none is known to be missing. That stops no root.
     if !rustix::process::geteuid().is_root() {
         let runs = rig.home.join(".local/state/oms/runs");

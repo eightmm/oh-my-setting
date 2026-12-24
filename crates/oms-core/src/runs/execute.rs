@@ -1,6 +1,6 @@
 //! Run one provider process and fold its event stream into a report.
 
-use super::{Call, DEPTH_ENV, Manager, Notice, OLD_DEPTH_ENV, PLACE, UNREAD, lock, wire_id};
+use super::{Call, DEPTH_ENV, Manager, Notice, PLACE, UNREAD, lock, wire_id};
 use crate::process::{End, Spec};
 use crate::provider::{Event, Job, Kind, classify, pi::child};
 use crate::store::Transcript;
@@ -137,12 +137,9 @@ impl Manager {
             let env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
             (call.login.kind.command(&job), cwd, env)
         };
-        for key in [DEPTH_ENV, OLD_DEPTH_ENV] {
-            env.push((key.into(), self.depth.saturating_add(1).to_string()));
-        }
-        for key in [process::RUN_ENV, process::OLD_RUN_ENV] {
-            env.push((key.into(), call.id.into()));
-        }
+        let depth = self.depth.saturating_add(1).to_string();
+        env.push((DEPTH_ENV.into(), depth));
+        env.push((process::RUN_ENV.into(), call.id.into()));
         env.extend(command.env);
         let limit = call
             .req

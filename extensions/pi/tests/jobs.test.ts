@@ -440,7 +440,7 @@ run("a background command gets what the foreground gets now, and no terminal eit
 	Object.assign(process.env, { LATE: "set since", "BASH_FUNC_module%%": "() {  echo loaded\n}" });
 	const seen = (name: string) => {
 		const lines = readFileSync(join(r.home, name), "utf8").split("\n");
-		return lines.filter((line) => !/^(OMS_RUN|OMS_V2_RUN|SHLVL|_)=/.test(line)).sort();
+		return lines.filter((line) => !/^(OMS_RUN|SHLVL|_)=/.test(line)).sort();
 	};
 	await r.tool("bash", { command: "module; env >../fore" });
 	await start(r, "module; env >../back; ps -o sid=,tty= -p $$ >../session");

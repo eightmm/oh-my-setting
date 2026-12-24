@@ -31,11 +31,8 @@ function run(name: string, work: (r: Rig) => Promise<void>, options?: { bin?: st
 }
 
 run("Pi honors the explicit core and finds an existing installation before PATH", async (r) => {
-	process.env.OMS_V2_BIN = "/legacy";
 	assert.equal(findCore(), binary);
 	delete process.env.OMS_BIN;
-	assert.equal(findCore(), "/legacy");
-	delete process.env.OMS_V2_BIN;
 	assert.equal(findCore(), "oms");
 	const bin = join(r.home, ".local/bin");
 	mkdirSync(bin, { recursive: true });

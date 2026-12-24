@@ -66,11 +66,6 @@ pub fn worker_env(
         env.push(("OMS_COPY".into(), dir.display().to_string()));
         env.push((crate::sandbox::SANDBOX_ENV.into(), json(&wrap)));
     }
-    // A still-loaded worker extension may predate the command rename.
-    for i in 0..env.len() {
-        let (name, value) = &env[i];
-        env.push((name.replacen("OMS_", "OMS_V2_", 1), value.clone()));
-    }
     env
 }
 

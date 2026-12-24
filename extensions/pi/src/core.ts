@@ -83,8 +83,7 @@ export interface CoreOptions {
 }
 
 export function findCore(): string {
-	const chosen = process.env.OMS_BIN || process.env.OMS_V2_BIN;
-	if (chosen) return chosen;
+	if (process.env.OMS_BIN) return process.env.OMS_BIN;
 	const installed = ["oms", "oms-v2"].map((name) => join(homedir(), ".local", "bin", name));
 	return installed.find((path) => existsSync(path)) ?? "oms";
 }

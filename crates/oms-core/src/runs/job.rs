@@ -205,7 +205,6 @@ impl Manager {
             }
             // Ours replaces the one of a run that Pi itself may work in.
             job.env.insert(process::RUN_ENV.into(), id.clone());
-            job.env.insert(process::OLD_RUN_ENV.into(), id.clone());
             if record {
                 let environment = crate::verify::environment(&job.command, &cwd, &job.env).await;
                 let before = me.observe_workspace(&cwd, true).await;

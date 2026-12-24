@@ -892,7 +892,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 				["read_file", { path: "fifo" }],
 			],
 		];
-		await work({ ...env, OMS_SANDBOX: JSON.stringify(wrap), OMS_V2_SANDBOX: JSON.stringify(wrap) });
+		await work({ ...env, OMS_SANDBOX: JSON.stringify(wrap) });
 		await new Promise((done) => setTimeout(done, 1500));
 		assert.ok(!existsSync(left));
 		assert.deepEqual(names(requests[0]), ["edit_file", "find_files", "grep_files", "list_dir", "read_file", "shell", "write_file"]);
@@ -939,9 +939,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 				["find_files", { pattern: "config" }],
 			],
 		];
-		const read = given(r.home, copy);
-		const keysOf = (legacy: boolean) => Object.fromEntries(Object.entries(read).filter(([key]) => key.startsWith("OMS_V2_") === legacy));
-		await work(keysOf(false));
+		await work(given(r.home, copy));
 		assert.deepEqual(names(requests[4]), ["find_files", "grep_files", "list_dir", "read_file"]);
 		const reading = answers(requests[5]);
 		assert.match(reading, /changed.*is outside what this worker may read.*\.github\/ci\.yml.*nested\/\.git\/config is outside/);
@@ -951,11 +949,6 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		// Without what the core gives, a worker has no tool at all.
 		await work({});
 		assert.deepEqual(names(requests[6]), []);
-		// A legacy core alone is fine, but two different boundaries are not.
-		await work(keysOf(true));
-		assert.deepEqual(names(requests[7]), names(requests[4]));
-		await work({ ...read, OMS_V2_READ: JSON.stringify([outside]) });
-		assert.deepEqual(names(requests[8]), []);
 	} finally {
 		host.close();
 		close();

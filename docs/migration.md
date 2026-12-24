@@ -13,9 +13,8 @@ Fresh installs use `~/.config/oms/config.toml`, `~/.local/state/oms/` and
 link the new names to existing files and directories, retaining the original
 absolute paths for worktrees, locks, schedule timers and Pi registration.
 The tmux socket and remote `.oms-v2` directories also stay in place.
-Use `OMS_BIN` instead of `OMS_V2_BIN`; the old spelling still works. Keep
-`.oms-v2.toml` until every client is updated: new clients combine its denials
-with `.oms.toml` at each level, while old ones only read the old name.
+Keep `.oms-v2.toml` until every client is updated: new clients combine its
+denials with `.oms.toml` at each level, while old ones only read the old name.
 
 To roll back an upgrade, let jobs finish, uninstall from this checkout, then
 reinstall the previous revision with `--pi` and restart Pi. The installer

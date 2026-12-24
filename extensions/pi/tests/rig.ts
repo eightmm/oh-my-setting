@@ -9,7 +9,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import oms from "../src/oms.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
-export const binary = process.env.OMS_TEST_BIN ?? process.env.OMS_V2_TEST_BIN ?? join(root, "target/debug/oms");
+export const binary = process.env.OMS_TEST_BIN ?? join(root, "target/debug/oms");
 
 // biome-ignore lint: the stand-in mirrors only what the extension touches.
 type Any = any;
