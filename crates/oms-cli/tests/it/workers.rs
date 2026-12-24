@@ -1336,6 +1336,7 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
     rig.put("repo/.git/info/exclude", "/env/\ndeps/\n");
     rig.put("repo/env/tool", "exit 0\n");
     rig.put("repo/env/lib/tool", "exit 0\n");
+    std::os::unix::fs::symlink("env", rig.repo.join("link")).unwrap();
     rig.put("repo/web/deps/tool", "exit 0\n");
     if boundary() {
         let env = rig.repo.join("env").display().to_string();
@@ -1358,7 +1359,7 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
         );
         let (_, hint) = check(
             &mut c,
-            "true && true && true && cd web && sh deps/tool && ls env",
+            "true && true && true && cd web && sh deps/tool && ls env link",
         );
         assert!(hint.contains("lacks them: env, web/deps."), "{hint}");
         rig.config(&format!("sandbox_read = [{env:?}]\n"));
@@ -2372,7 +2373,7 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     assert!(marked(&mut c));
     put(&mut c, &again, false);
     assert!(!marked(&mut c));
-    // Put in or taken out with Git itself, it is noted soon after the turn, once all of it moved.
+    // Put in with Git itself, it is noted soon after the turn, once all of it is there.
     let patch = undone["patch"].as_str().unwrap();
     let turn = |c: &mut Client, args: &[&str]| {
         let since = c
@@ -2391,8 +2392,10 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     stays(&mut c, false);
     let rest = turn(&mut c, &["apply", "--exclude=a.txt", patch]);
     eventually("the patch is noted", || marked(&mut c));
-    turn(&mut c, &["apply", "-R", "--include=a.txt", patch]);
+    // Files without it may only be those of another branch.
+    turn(&mut c, &["apply", "-R", patch]);
     stays(&mut c, true);
+    turn(&mut c, &["apply", "--exclude=a.txt", patch]);
     // An undone turn may have been the one that put it in.
     put(&mut c, &rest, false);
     eventually("the patch waits again", || !marked(&mut c));

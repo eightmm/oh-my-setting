@@ -1,7 +1,7 @@
 //! Patches of write runs: what the Hub shows of one, and which open changes
 //! touch the same files. Both are for a reader; nothing here blocks a run.
 use crate::{
-    history::{Entry, Request},
+    history::{Entry, Kind, Request},
     runs::Manager,
     types::{Action, Mode, Result, RunRecord},
     workspace::{self, Changed},
@@ -78,8 +78,9 @@ impl Manager {
         read(&self.store.patch(id)).await
     }
 
-    /// A main often puts a patch in, or takes it out, with Git itself. After a change
-    /// of files, notes of the undecided patches to them whether all of each is there now.
+    /// A main often puts a patch in with Git itself. After a turn, notes which of the
+    /// waiting patches to its files are all there now. Undoing a turn can also take one
+    /// out; a turn that does may only have changed branch, so its mark stays.
     pub async fn note_moved(&self, cwd: &str, entry: &Entry) {
         const MOST: usize = 8;
         let changed: BTreeSet<&str> = entry.files.iter().map(|f| f.path.as_str()).collect();
@@ -98,6 +99,7 @@ impl Manager {
                 && run.patch.is_some()
                 && !run.status.is_live()
                 && run.verdict.is_none()
+                && (run.applied_at.is_none() || entry.kind == Kind::Undo)
                 && run
                     .finished_at
                     .is_some_and(|t| t > crate::now() - OPEN_SECS)
