@@ -232,10 +232,13 @@ fn the_code_goes_to_that_machine_only() {
     rig.put("repo/whole.bin", "stored as it is");
     rig.put("repo/big data.bin", "content");
     // Without the Git LFS that this computer may have for all its users.
-    let mut large = rig.command();
-    large.env("GIT_CONFIG_NOSYSTEM", "1");
-    let large = large.args(["on", "lab", "--", "cat 'big data.bin'"]);
-    let large = large.output().unwrap();
+    let git = std::process::Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output();
+    let git = out(&git.unwrap());
+    let plain = "#!/bin/sh\nexport GIT_CONFIG_NOSYSTEM=1\nexec";
+    rig.program("bin/git", &format!("{plain} '{}' \"$@\"\n", git.trim()));
+    let large = rig.cli(&["on", "lab", "--", "cat 'big data.bin'"]);
     assert_eq!(out(&large), "version https://git-lfs", "{large:?}");
     let said = err(&large);
     assert!(
