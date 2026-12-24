@@ -2476,7 +2476,12 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	const clusters = body(await r.tool("oms_machines", { about: "clusters" }));
 	assert.match(clusters, /^lab: ok, 1 waiting \(ended: last 24 h\)\n {2}lab 101 a job PENDING \(Priority\), gpu, 1 a100 GPU, OMS m\w+, log \S+slurm-101\.out$/);
 	const fit = body(await r.tool("oms_machines", { about: "clusters", gpus: 2, gpu_type: "a100" }));
-	assert.match(fit, /^Where a job of 2 a100 GPUs could go\. [^\n]*\n {2}lab: not eligible: OMS jobs there hold 1 GPUs, and max_gpus = 2$/);
+	assert.match(fit, /^No registered machine fits a job of 2 a100 GPUs, [^\n]*\n {2}lab: not eligible: OMS jobs there hold 1 GPUs, and max_gpus = 2$/);
+	// Any need asks where; only the machine named, and by the project's own rules.
+	assert.match(body(await r.tool("oms_machines", { cpus: 8, machine: "lab" })), /^Where a job of 8 CPUs could go\. [^\n]*\n {2}lab: eligible; partition cpu: 16 of 16 CPUs idle/);
+	await assert.rejects(r.tool("oms_machines", { gpus: 1, machine: "labb" }), /no machine `labb`/);
+	writeFileSync(join(r.repo, ".oms.toml"), 'deny_machines = ["lab"]');
+	assert.match(body(await r.tool("oms_machines", { ram_gb: 8, hours: 1 })), /8 GB memory[^]*\n {2}lab: not eligible: this project's machine policy/);
 	const calls = readFileSync(join(r.home, "far/slurm/calls"), "utf8");
 	assert.doesNotMatch(calls.split("release 101")[1] ?? "", /scancel|scontrol (?!show )|sbatch/);
 });

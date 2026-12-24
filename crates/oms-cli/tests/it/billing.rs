@@ -870,7 +870,10 @@ fn one_unsaved_run_does_not_prevent_settling_other_dead_workers() {
     for _ in 0..2 {
         let mut c = rig.serve_raw();
         let error = c
-            .call("initialize", json!({"protocol_version": 5}))
+            .call(
+                "initialize",
+                json!({"protocol_version": oms_core::PROTOCOL_VERSION}),
+            )
             .unwrap_err();
         assert!(error.to_string().contains("Permission denied"), "{error}");
         killed(c);
@@ -1036,7 +1039,10 @@ fn a_waiting_run_is_started_again_once_and_only_if_that_can_be_saved() {
     let runs = || fs::read_dir(dir.parent().unwrap()).unwrap().count();
     let refused = || {
         let mut c = rig.serve_raw();
-        let hello = c.call("initialize", json!({"protocol_version": 5}));
+        let hello = c.call(
+            "initialize",
+            json!({"protocol_version": oms_core::PROTOCOL_VERSION}),
+        );
         let error = hello.unwrap_err().to_string();
         assert!(error.contains("Permission denied"), "{error}");
         c
@@ -1194,7 +1200,10 @@ fn a_recovery_that_dies_while_it_starts_a_run_again_leaves_open_whether_it_did()
     rig.age("codex", 901);
     rig.put("hang.codex", "");
     let mut c = rig.serve_raw();
-    c.send("initialize", json!({"protocol_version": 5}));
+    c.send(
+        "initialize",
+        json!({"protocol_version": oms_core::PROTOCOL_VERSION}),
+    );
     eventually("it asks", || !rig.read("hung").is_empty());
     killed(c);
     fs::remove_file(rig.home.join("hang.codex")).unwrap();
@@ -3555,7 +3564,10 @@ fn a_broken_config_is_an_error_everywhere() {
     );
     let mut c = rig.serve_raw();
     let error = c
-        .call("initialize", json!({"protocol_version": 5}))
+        .call(
+            "initialize",
+            json!({"protocol_version": oms_core::PROTOCOL_VERSION}),
+        )
         .unwrap_err();
     assert!(error["message"].as_str().unwrap().contains("allow_metered"));
 }

@@ -333,6 +333,8 @@ pub(super) type Span = (Option<i64>, Option<i64>);
 pub(super) enum Word {
     /// It knows the command: the commit, files that differ, the computer, the directory.
     At(String, usize, String, String),
+    /// Its dataset names the version that was asked for.
+    Checked,
     /// It lacks the commit; this is where it goes.
     Need(String),
     End(i32),
@@ -367,7 +369,7 @@ pub(super) enum Word {
 
 pub(super) fn word(line: &str) -> Word {
     let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
-    let text = || scrub::redact(rest).into_owned();
+    let text = || scrub::visible(&scrub::redact(rest), false);
     // `-` for what left no trace.
     let span = |words: &str| {
         let mut times = words.split(' ').map(|w| w.trim().parse().ok());
@@ -385,6 +387,7 @@ pub(super) fn word(line: &str) -> Word {
         "end" => rest.trim().parse().map_or(Word::Lost, Word::End),
         "lost" => Word::Lost,
         "never" => Word::Never,
+        "checked" => Word::Checked,
         "ran" => Word::Ran(span(rest)),
         "no" => Word::No(text()),
         "refused" => Word::Not(text()),

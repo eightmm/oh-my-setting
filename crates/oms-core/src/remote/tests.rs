@@ -31,6 +31,7 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         began_at: None,
         ended_at: None,
         why: None,
+        dataset: None,
     }
 }
 fn moves(store: &Store, id: &str) -> Vec<RunStatus> {

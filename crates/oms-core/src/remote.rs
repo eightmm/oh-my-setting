@@ -6,7 +6,7 @@
 //! next one asks for that name, so nothing ever starts twice.
 
 use crate::{
-    config::{Config, Machine, Project},
+    config::{self, Config, Machine, Project},
     machines::{self, State},
     scrub,
     slurm::{self, Job, Phase},
@@ -96,6 +96,28 @@ pub struct Record {
     /// Why it failed, where more is known than its exit code.
     #[serde(default)]
     pub why: Option<String>,
+    /// What it was given with `--data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<Dataset>,
+}
+
+/// The dataset of a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dataset {
+    /// `SET@VERSION`.
+    pub id: String,
+    /// Its own file VERSION named this version when the run began; else nobody knows.
+    pub checked: bool,
+}
+
+impl std::fmt::Display for Dataset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let unsure = match self.checked {
+            true => "",
+            false => " (version not checked)",
+        };
+        write!(f, "{}{unsure}", self.id)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -214,6 +236,8 @@ pub struct Asked<'a> {
     pub submit: bool,
     /// Also when the same job waits or runs already.
     pub again: bool,
+    /// `SET@VERSION`, registered there.
+    pub data: Option<&'a str>,
 }
 
 /// What happens while a command is followed.
@@ -264,12 +288,32 @@ fn fresh() -> u64 {
 }
 
 /// The first ten names, and how many more there are.
-fn some(names: &[String]) -> String {
+pub(crate) fn some(names: &[String]) -> String {
     let shown = names[..names.len().min(10)].join(", ");
     match names.len().saturating_sub(10) {
         0 => shown,
         more => format!("{shown} and {more} more"),
     }
+}
+
+/// Where a dataset is there. Another version does not stand in, and nothing is copied.
+fn located(cfg: &Config, name: &str, machine: &Machine, data: &str) -> Result<String> {
+    config::dataset(data).map_err(Failure::invalid)?;
+    machine.dataset(data).ok_or_else(|| {
+        let versions = machines::versions(machine, data);
+        let has = match versions.is_empty() {
+            true => String::new(),
+            false => format!("; it has {}", some(&versions)),
+        };
+        let holders = machines::holders(cfg, data);
+        let on = match holders.is_empty() {
+            true => "; it is registered nowhere".into(),
+            false => format!("; it is on {}", some(&holders)),
+        };
+        Failure::invalid(format!(
+            "{name}: {data} is not in [machines.{name}.datasets]{has}{on}"
+        ))
+    })
 }
 
 /// Starts a command there and follows it to its end.
@@ -281,6 +325,10 @@ pub async fn start(
 ) -> Result<Record> {
     let barred = Project::load(asked.cwd)?.bars(asked.machine);
     let machine = machines::allowed(cfg, asked.machine, barred)?;
+    let set_path = match asked.data {
+        Some(data) => located(cfg, asked.machine, machine, data)?,
+        None => String::new(),
+    };
     machines::same_device(store, asked.machine, machine).await?;
     // Two at once would not see each other's jobs.
     let mut _turn = None;
@@ -361,9 +409,14 @@ pub async fn start(
         began_at: None,
         ended_at: None,
         why: None,
+        dataset: asked.data.map(|id| Dataset {
+            id: id.into(),
+            checked: false,
+        }),
     };
+    let data = |r: &Record| r.dataset.as_ref().map(|d| d.id.clone());
     let twin = records(store).into_iter().find(|r| {
-        let same = (&r.machine, &r.place, &r.commit, &r.command);
+        let same = (&r.machine, &r.place, &r.commit, &r.command, data(r));
         r.live()
             && same
                 == (
@@ -371,6 +424,7 @@ pub async fn start(
                     &record.place,
                     &record.commit,
                     &record.command,
+                    data(&record),
                 )
     });
     if let Some(twin) = twin.filter(|_| asked.submit) {
@@ -408,6 +462,8 @@ pub async fn start(
         ("JOB", &job),
         ("DATA", machine.data.as_deref().unwrap_or_default()),
         ("SCRATCH", machine.scratch.as_deref().unwrap_or_default()),
+        ("SET", asked.data.unwrap_or_default()),
+        ("SET_PATH", &set_path),
     ];
     save(store, &record)?;
     prune(store);
@@ -702,7 +758,7 @@ async fn follow(
         if let Some(First { vars: more, .. }) = first.filter(|_| start) {
             vars.extend(more);
         }
-        let (mut last, mut met, mut span) = (None, None, None);
+        let (mut last, mut met, mut span, mut checked) = (None, None, None, false);
         let events = Mutex::new(&mut *on);
         let contact = link
             .contact(
@@ -718,6 +774,9 @@ async fn follow(
                         known.computer = Some(computer);
                         known.directory = Some(directory);
                         known.why = None;
+                        if let Some(dataset) = &mut known.dataset {
+                            dataset.checked = checked;
+                        }
                         // Saved at once: this process may not live to the end.
                         let _ = save(link.store, &known);
                         (events.lock().unwrap())(Event::About(&known));
@@ -725,6 +784,7 @@ async fn follow(
                     }
                     Word::Other => {}
                     Word::Ran(times) => span = Some(times),
+                    Word::Checked => checked = true,
                     Word::Note(text) => (events.lock().unwrap())(Event::Note(text)),
                     other => last = Some(other),
                 },

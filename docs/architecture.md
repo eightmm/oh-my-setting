@@ -1569,7 +1569,7 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 5, since runs include remote jobs and the extension asks for `verify.discover`, `goal.*` and `schedule.*`, all unknown to cores of protocol 4), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 6, since the extension names the project and more needs in `machines.fit`, which cores of protocol 5 refuse), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 
@@ -1599,7 +1599,7 @@ type `/reload` once they have finished.
 | `github.status` | `cwd`, `refresh` | the `reading` for the commit here, in how many seconds it is worth asking again |
 | `machines.status` | `cwd`, `refresh` | `machines` (no connection; `hardware` as last read), the `work` of this project there, `again_secs` |
 | `machines.jobs` | `machine`, `failed`, `since_secs`, `refresh` | the user's own Slurm jobs on every cluster: `clusters` with how each answered, `jobs`, short `text`; only reads |
-| `machines.fit` | `gpus`, `gpu_type`, `hours`, `refresh` | for each Slurm machine, whether OMS may send such a job there and why not, GPUs seen free, unknowns; `text` |
+| `machines.fit` | `cwd`, `machine`, `gpus`, `gpu_type`, `vram_gb`, `cpus`, `memory_gb`, `hours`, `data`, `refresh` | for each machine, whether such work of the project may go there and why not, what was seen free, unknowns, notes; `text` |
 | `history.list` | `cwd` | `root`, `entries`, newest first |
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |

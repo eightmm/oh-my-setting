@@ -1,5 +1,5 @@
 {
-  "protocol_version": 5,
+  "protocol_version": 6,
   "methods": {
     "initialize": ["bash", "batch_verify", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "notify", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["models", "providers"],
@@ -111,7 +111,7 @@
   "memory": [
     "content", "created_at", "id", "key", "kind", "last_verified", "machine", "project", "replaces", "scope", "source", "status", "updated_at"
   ],
-  "fit": ["eligible", "free", "name", "unknown", "why"],
+  "fit": ["eligible", "free", "name", "notes", "observed_at", "partitions", "unknown", "why"],
   "error": ["code", "data", "message"],
   "event_kinds": ["status", "activity", "instruction", "recovered", "truncated"],
   "run_status": [

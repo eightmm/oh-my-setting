@@ -458,6 +458,23 @@ pub fn closed(machine: &Machine) -> Option<(State, String)> {
     })
 }
 
+/// Said of a machine that the project's own file denies.
+pub const BARRED: &str = "this project's machine policy keeps its code off this machine";
+
+/// The machines that a dataset is registered for.
+pub fn holders(cfg: &Config, data: &str) -> Vec<String> {
+    let all = cfg.machines.iter();
+    let all = all.filter(|(_, m)| m.datasets.contains_key(data));
+    all.map(|(name, _)| name.clone()).collect()
+}
+
+/// The versions that a machine has of the same dataset.
+pub fn versions(machine: &Machine, data: &str) -> Vec<String> {
+    let set = |name: &str| name.split_once('@').map(|(set, _)| set.to_string());
+    let all = machine.datasets.keys().filter(|n| set(n) == set(data));
+    all.cloned().collect()
+}
+
 /// Whether work may go to a machine: registered, not switched off, not over, and
 /// not barred by the project. `barred` is what the project's own file says.
 pub fn allowed<'a>(cfg: &'a Config, name: &str, barred: bool) -> Result<&'a Machine> {
@@ -467,7 +484,7 @@ pub fn allowed<'a>(cfg: &'a Config, name: &str, barred: bool) -> Result<&'a Mach
         return no(&why);
     }
     if barred {
-        return no("this project's machine policy keeps its code off this machine");
+        return no(BARRED);
     }
     Ok(machine)
 }

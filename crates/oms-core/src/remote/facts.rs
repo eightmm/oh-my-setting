@@ -53,6 +53,31 @@ pub struct Card {
     pub busy_percent: Option<u64>,
 }
 
+/// Whether so many kilobytes are `size` GB as memory is sold: a card of 24 GB says
+/// 24564 MiB, and a system keeps some of its own.
+pub fn holds(kb: u64, size: u64) -> bool {
+    u128::from(kb) * 1024 >= u128::from(size) * 1_000_000_000
+}
+
+/// A registered dataset as it was found there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Set {
+    /// `SET@VERSION`, as the configuration has it.
+    pub name: String,
+    pub readable: bool,
+    /// The first line of its file VERSION; None without one.
+    pub version: Option<String>,
+}
+
+impl Set {
+    /// Whether it is the version it is registered as; None when it names none.
+    pub fn right(&self) -> Option<bool> {
+        let (_, wanted) = self.name.split_once('@')?;
+        let bare = |v: &str| v.strip_prefix('v').unwrap_or(v).to_string();
+        self.version.as_ref().map(|v| bare(v) == bare(wanted))
+    }
+}
+
 /// A directory of the configuration there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Room {
@@ -98,6 +123,8 @@ pub struct Facts {
     /// Where a container or this login may use less than all of it.
     pub memory_limit_kb: Option<u64>,
     pub rooms: Vec<Room>,
+    /// The registered datasets; one that nobody could tell of is not among them.
+    pub sets: Vec<Set>,
     /// Of the cluster behind it; the fields above are those of the login node.
     pub partitions: Vec<Partition>,
     pub nodes: Vec<Gpus>,
@@ -183,6 +210,11 @@ impl Facts {
                     free_kb: whole(free),
                     total_kb: whole(total),
                 }),
+                ["set", name, state, version] => f.sets.extend(some(name).map(|name| Set {
+                    name,
+                    readable: state == "readable",
+                    version: some(version),
+                })),
                 ["account", name, partition, qos] => {
                     f.accounts.extend(some(name).map(|name| Account {
                         name,
@@ -341,18 +373,16 @@ impl Facts {
                 ),
             });
         }
-        for p in &self.partitions {
-            out.push(format!(
-                "partition {}{}: {} of {} CPUs idle{}, {} a node, limit {}",
-                p.name,
-                if p.up { "" } else { " (down)" },
-                number(p.cpus_idle),
-                number(p.cpus),
-                old(LOAD),
-                p.memory_mb.map_or_else(unknown, |mb| gb(mb << 10)),
-                p.limit,
-            ));
+        if !self.sets.is_empty() {
+            let all = self.sets.iter().map(|s| match (&s.version, s.readable) {
+                (_, false) => format!("{} cannot be read", s.name),
+                (Some(v), _) => format!("{} says it is version {v}", s.name),
+                (None, _) => format!("{} is there, version not checked", s.name),
+            });
+            let all = all.collect::<Vec<_>>().join("; ");
+            out.push(format!("datasets{}: {all}", old(STORAGE)));
         }
+        out.extend(self.partitions.iter().map(|p| p.line(old(LOAD))));
         let gpus = self.nodes.iter().filter(|g| g.total > 0);
         out.extend(gpus.map(|g| format!("{}{}", g.line(), old(LOAD))));
         out.extend(
@@ -425,18 +455,26 @@ pub fn fresh(age: i64) -> Fresh {
 fn key(name: &str, m: &Machine) -> String {
     let or = |t: &Option<String>| t.clone().unwrap_or_default();
     let (data, scratch, setup) = (or(&m.data), or(&m.scratch), or(&m.setup));
+    let (host, sets) = (m.host(name), sets(m));
     cache::name(
         SCHEMA,
         &[
             name,
-            m.host(name),
+            host,
             &or(&m.tailscale),
             &m.root,
             &data,
             &scratch,
             &setup,
+            &sets,
         ],
     )
+}
+
+/// `SET@VERSION PATH`, one a line.
+fn sets(m: &Machine) -> String {
+    let line = |name: &String| Some(format!("{name} {}\n", m.dataset(name)?));
+    m.datasets.keys().filter_map(line).collect()
 }
 
 /// What is kept of a machine, however old. Nothing connects.
@@ -475,6 +513,7 @@ pub async fn probe(
 
 async fn ask(link: &Link<'_>) -> Result<Facts> {
     let m = link.machine;
+    let sets = sets(m);
     let vars = [
         ("DO", "look"),
         ("PROJECT", "-"),
@@ -482,6 +521,7 @@ async fn ask(link: &Link<'_>) -> Result<Facts> {
         ("SLURM", m.scheduler.map_or("", |_| "1")),
         ("DATA", m.data.as_deref().unwrap_or_default()),
         ("SCRATCH", m.scratch.as_deref().unwrap_or_default()),
+        ("SETS", &sets),
     ];
     let (mut computer, mut end, mut sinfo) = (String::new(), None, None);
     let mut said = |line: &str| match line.split_once(' ') {
@@ -521,6 +561,7 @@ mod tests {
             gpu~G1, NVIDIA A100, 40960, 1024, 7, 550.1\ngpu~G2, NVIDIA A100, 40960, 0, [N/A], 550.1\n\
             gpu~G3, RTX 6000, [N/A], 0, 0, 550.1\ngpu~G4, RTX 6000, [N/A], 22528, 0, 550.1\n\
             programs~read\nprogram~G1\ncuda~12.4\ntool~python3~3.12.1\n\
+            set~a@1~readable~v1\nset~b@2~readable~\nset~c@3~missing~\n\
             room~data~missing~~\nroom~root~writable~2097152~20971520\n\
             account~lab~~normal,long\nnew~1~2~3";
         let f = Facts::read(&text.replace('~', "\u{1f}"));
@@ -533,6 +574,9 @@ mod tests {
             ["2 x NVIDIA A100 (40 GB)", "2 x RTX 6000 (memory unknown)"]
         );
         assert_eq!((f.cards[1].busy_percent, f.cards[3].free), (None, None));
+        let right: Vec<_> = f.sets.iter().map(Set::right).collect();
+        assert_eq!(right, [Some(true), None, None]);
+        assert!(holds(24_564 << 10, 24) && !holds(24_564 << 10, 26));
         let now = f.lines(0, false).join("\n");
         for part in [
             "CPU unknown: unknown cores, 8 threads, load unknown",
@@ -540,6 +584,7 @@ mod tests {
             "driver 550.1 (runs CUDA up to 12.4); in use, 1.0 GB used, 7% busy | free, 0.0 GB used | free, 0.0 GB used, 0% busy | use unknown, 22 GB used, 0% busy",
             "no CUDA toolkit found",
             "data is not there",
+            "datasets: a@1 says it is version v1; b@2 is there, version not checked; c@3 cannot be read",
             "root: 2.0 GB of 20 GB free",
             "accounts: lab (QoS normal, long)",
         ] {

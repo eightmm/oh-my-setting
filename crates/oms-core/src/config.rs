@@ -240,6 +240,8 @@ fn few() -> u64 {
     4
 }
 
+const MOST_DATASETS: usize = 100;
+
 /// A computer the user may run work on. How to reach it and as whom is in the
 /// user's own `ssh` configuration; nothing secret belongs here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,6 +256,8 @@ pub struct Machine {
     /// Named to commands as `$OMS_DATA` and `$OMS_SCRATCH`.
     pub data: Option<String>,
     pub scratch: Option<String>,
+    /// `SET@VERSION` and where it is there: from `/`, from `~/`, or in `data`.
+    pub datasets: BTreeMap<String, String>,
     /// Lets OMS submit jobs there, within these limits. Without it, it submits none.
     pub submit: Option<Submit>,
     /// Shell lines that prepare the environment of every command.
@@ -276,6 +280,7 @@ impl Default for Machine {
             root: "~".into(),
             data: None,
             scratch: None,
+            datasets: BTreeMap::new(),
             submit: None,
             setup: None,
             tailscale: None,
@@ -289,6 +294,14 @@ impl Default for Machine {
 impl Machine {
     pub fn host<'a>(&'a self, name: &'a str) -> &'a str {
         self.host.as_deref().unwrap_or(name)
+    }
+    /// Where a registered dataset is there.
+    pub fn dataset(&self, name: &str) -> Option<String> {
+        let path = self.datasets.get(name)?;
+        Some(match (&self.data, path.starts_with(['/', '~'])) {
+            (Some(data), false) => format!("{}/{path}", data.trim_end_matches('/')),
+            _ => path.clone(),
+        })
     }
     /// Over once the last day has ended everywhere on earth.
     pub fn expired(&self, now: i64) -> bool {
@@ -748,6 +761,16 @@ impl Config {
     }
 }
 
+/// The two sides of `SET@VERSION`.
+pub fn dataset(name: &str) -> std::result::Result<(&str, &str), String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    let sides = name.split_once('@');
+    let sides = sides.filter(|(set, version)| is_word(set, plain) && is_word(version, plain));
+    sides.ok_or_else(|| {
+        format!("`{name}`: a dataset is SET@VERSION, of letters, digits, `.`, `_` and `-`")
+    })
+}
+
 fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {
     let name = |c: char| c.is_ascii_lowercase() || c == '-' || c == '_';
     if id == "local" || id.starts_with('-') || !is_word(id, name) {
@@ -768,6 +791,19 @@ fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {
         let from = path == "~" || path.starts_with("~/") || path.starts_with('/');
         if !from || path.contains(char::is_control) {
             return Err(format!("{what} takes a path that starts with `/` or `~/`"));
+        }
+    }
+    if machine.datasets.len() > MOST_DATASETS {
+        return Err(format!("datasets takes at most {MOST_DATASETS}"));
+    }
+    for (name, path) in &machine.datasets {
+        dataset(name)?;
+        let from = path.starts_with('/') || path.starts_with("~/");
+        let inside = machine.data.is_some() && !path.is_empty() && !path.starts_with('~');
+        if !(from || inside) || path.contains(char::is_control) {
+            return Err(format!(
+                "datasets: {name} takes a path that starts with `/` or `~/`, or is in `data`"
+            ));
         }
     }
     if machine.submit.is_some() && machine.scheduler.is_none() {
@@ -966,6 +1002,33 @@ mod tests {
         let mode = home.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
         std::fs::remove_dir_all(state).unwrap();
+    }
+
+    #[test]
+    fn a_dataset_has_a_version_and_a_place() {
+        let load = |text: &str| {
+            let text = format!("[machines.lab]\n{text}");
+            let cfg = toml::from_str::<Config>(&text).unwrap();
+            cfg.checked(&std::env::temp_dir())
+        };
+        for (text, said) in [
+            ("datasets = { a = \"/a\" }", "SET@VERSION"),
+            ("datasets = { \"a@1@2\" = \"/a\" }", "SET@VERSION"),
+            ("datasets = { \"a@1\" = \"in/data\" }", "or is in `data`"),
+            (
+                "data = \"/d\"\ndatasets = { \"a@1\" = \"~other/a\" }",
+                "starts with",
+            ),
+        ] {
+            let error = load(text).unwrap_err();
+            assert!(error.contains(said), "{text}: {error}");
+        }
+        let sets = "data = \"~/d/\"\ndatasets = { \"a@1\" = \"in\", \"a@2\" = \"/a\" }";
+        let cfg = load(sets).unwrap();
+        let at = |name| cfg.machines["lab"].dataset(name);
+        assert_eq!(at("a@1").as_deref(), Some("~/d/in"));
+        assert_eq!((at("a@2").as_deref(), at("a@3")), (Some("/a"), None));
+        assert!(toml::from_str::<Project>("[machines.lab.datasets]").is_err());
     }
 
     #[test]

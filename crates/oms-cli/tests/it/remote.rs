@@ -2229,6 +2229,10 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
 
     // Where 2 GPUs could go: limits first, then what the nodes have. Machines that the
     // limits rule out are not asked.
+    rig.program(
+        "far/bin/nvidia-smi",
+        "#!/bin/sh\ncase $* in *query-gpu*) echo 'G1, Tesla V100, 16384, 0, 0, 550.1' ;; esac",
+    );
     let before = (counted(&rig), connections(&rig));
     let fit = out(&rig.cli(&[
         "jobs",
@@ -2247,6 +2251,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         "down: unknown; unreachable (ssh: connect",
         "old: not eligible: its use ended on 2020-01-31",
         "slow: not eligible: OMS may not submit there",
+        "box: not eligible: it has 0 a100 GPUs",
     ] {
         assert!(fit.contains(line), "{line}\n{fit}");
     }
@@ -2272,7 +2277,9 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     );
     let other = out(&rig.cli(&["jobs", "--gpus", "2", "--gpu-type", "h100"]));
     assert!(
-        other.contains("lab: not eligible: no h100 GPUs in any partition; seen: a100"),
+        other.contains(
+            "lab: not eligible: no h100 GPUs in any partition that sinfo shows; seen: a100"
+        ),
         "{other}"
     );
     let much = out(&rig.cli(&["jobs", "--gpus", "4", "--hours", "5"]));
@@ -2282,7 +2289,8 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     );
     // What an agent gets: the same, short.
     let mut server = rig.serve();
-    let fit = server.call("machines.fit", json!({"gpus": 2})).unwrap();
+    let want = json!({"cwd": rig.repo, "gpus": 2});
+    let fit = server.call("machines.fit", want).unwrap();
     assert_eq!(keys(&fit["machines"][0]), names(&contract()["fit"]));
     assert_eq!(fit["machines"][0]["name"], "lab");
     assert_eq!(fit["machines"][0]["eligible"], true);
@@ -2290,7 +2298,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     assert_eq!(fit["machines"][1]["eligible"], Value::Null);
     let text = fit["text"].as_str().unwrap();
     assert!(
-        text.starts_with("Where a job of 2 GPUs could go.") && text.lines().count() == 7,
+        text.starts_with("Where a job of 2 GPUs could go.") && text.lines().count() == 8,
         "{text}"
     );
     let mine = server
@@ -2410,6 +2418,222 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         1,
         "only the release of its own job: {all}"
     );
+}
+
+#[test]
+fn work_goes_where_its_data_and_room_are() {
+    let rig = rig();
+    rig.config(
+        "[machines.a]\ndata = \"~/data\"\n\
+         datasets = { \"casf@2016\" = \"casf\", \"bare@1\" = \"~/bare\", \"gone@1\" = \"gone\" }\n\
+         [machines.b]\ndatasets = { \"casf@2020\" = \"/casf\" }\n[machines.c]\n\
+         [machines.hpc]\nscheduler = \"slurm\"\ndatasets = { \"casf@2016\" = \"~/casf\" }\n\
+         [machines.hpc.submit]\nmax_gpus = 8\nmax_hours = 9\n\
+         [machines.nos]\nscheduler = \"slurm\"\n[machines.nos.submit]\nmax_gpus = 8\nmax_hours = 9\n\
+         [machines.off]\nenabled = false\n[machines.old]\nuntil = \"2020-01-31\"",
+    );
+    rig.put("far-a/data/casf/VERSION", "v2016\n");
+    rig.put("far-a/bare/x", "1");
+    slurm_in(&rig, "far-hpc");
+    fs::create_dir_all(rig.home.join("far-nos")).unwrap();
+    let smi = |place: &str, text: &str| {
+        let text = format!("#!/bin/sh\n{text}");
+        rig.program(&format!("{place}/bin/nvidia-smi"), &text);
+    };
+    let gpus = |one: &str, two: &str, busy: &str| {
+        format!(
+            "case $* in\n*query-gpu*) printf 'G1, {one}, 0, 1\\nG2, {two}, 0, 1\\n' ;;\n\
+             *compute*) echo {busy} ;;\nesac"
+        )
+    };
+    let a100 = "NVIDIA A100-PCIE-40GB, 40960";
+    let (used, idle) = (format!("{a100}, 9000"), format!("{a100}, 0"));
+    smi("far-a", &gpus(&used, &idle, "G1"));
+    smi("far-b", "echo 'cannot talk to the driver'; exit 9");
+    let rtx = "NVIDIA GeForce RTX 4090, 24564, 0";
+    smi("far-c", &gpus(rtx, rtx, "''"));
+    let ask = |words: &[&str]| out(&rig.cli(&[&["jobs"], words].concat()));
+    let line = |text: &str, name: &str| {
+        let start = format!("  {name}: ");
+        let found = text.lines().find_map(|l| l.strip_prefix(&start));
+        found.unwrap_or_else(|| panic!("{name}: {text}")).to_owned()
+    };
+    let calls = |name: &str| {
+        rig.read("ssh-calls")
+            .matches(&format!("-- {name} "))
+            .count()
+    };
+
+    // Whoever has the data comes first, another version is refused, a transfer that
+    // would be needed is named, and what is ruled out here is not asked.
+    let all = rig.json(&["jobs", "--data", "casf@2016"]);
+    let all = all["machines"].as_array().unwrap();
+    let order: Vec<_> = all
+        .iter()
+        .map(|m| (m["name"].as_str().unwrap(), m["eligible"].as_bool()))
+        .collect();
+    let (yes, no) = (Some(true), Some(false));
+    assert_eq!(
+        order,
+        [
+            ("a", yes),
+            ("hpc", yes),
+            ("c", yes),
+            ("nos", None),
+            ("off", no),
+            ("old", no),
+            ("b", no)
+        ],
+        "{all:#?}"
+    );
+    assert_eq!(all[6]["why"], json!(["has casf@2020, not casf@2016"]));
+    let text = ask(&["--data", "casf@2016"]);
+    assert!(
+        text.starts_with("Where a job without GPUs on casf@2016 could go.")
+            && text.contains("This computer is not listed"),
+        "{text}"
+    );
+    for (name, part) in [
+        ("a", "casf@2016 is at ~/data/casf (checked "),
+        ("hpc", "casf@2016 is at ~/casf (not checked)"),
+        (
+            "c",
+            "needs casf@2016, which is on a, hpc; OMS copies no data",
+        ),
+        ("nos", "no slurm (squeue is not there)"),
+        ("off", "switched off in the configuration"),
+        ("old", "its use ended on 2020-01-31"),
+    ] {
+        assert!(line(&text, name).contains(part), "{part}\n{text}");
+    }
+    assert_eq!(["b", "off", "old"].map(calls), [0; 3]);
+    let nowhere = ask(&["--data", "new@1", "--machine", "c"]);
+    assert!(nowhere.contains("needs new@1, which is registered nowhere"));
+    let bare = ask(&["--data", "bare@1", "--machine", "a"]);
+    assert!(bare.contains(", version not checked)"), "{bare}");
+    let gone = ask(&["--data", "gone@1", "--machine", "a"]);
+    let why = "not eligible: gone@1 cannot be read at ~/data/gone (read ";
+    assert!(line(&gone, "a").starts_with(why), "{gone}");
+    // Of a cluster the kept look says so, and then nothing connects.
+    assert!(rig.cli(&["machines", "hpc"]).status.success());
+    let before = calls("hpc");
+    let kept = ask(&["--data", "casf@2016", "--machine", "hpc"]);
+    assert!(
+        kept.contains("casf@2016 cannot be read at ~/casf"),
+        "{kept}"
+    );
+    assert_eq!(calls("hpc"), before);
+
+    // Kind, memory, use and what nobody can read.
+    let rtx = ask(&["--gpus", "1", "--gpu-type", "rtx", "--vram-gb", "24"]);
+    for (name, part) in [
+        ("c", "eligible; 2 of 2 NVIDIA GeForce RTX 4090 GPUs free"),
+        ("a", "not eligible: it has 0 rtx GPUs"),
+        ("b", "unknown; its GPUs (cannot talk to the driver)"),
+        (
+            "hpc",
+            "not eligible: no rtx GPUs in any partition that sinfo shows; seen: a100",
+        ),
+    ] {
+        assert!(line(&rtx, name).starts_with(part), "{part}\n{rtx}");
+    }
+    let large = ask(&["--gpus", "1", "--vram-gb", "30", "--hours", "2"]);
+    for (name, part) in [
+        ("a", "eligible; 1 of 2 NVIDIA A100-PCIE-40GB GPUs free"),
+        ("a", "no time limit there"),
+        ("c", "not eligible: 0 of its 2 GPUs have 30 GB"),
+        ("hpc", "how much memory the a100 GPUs there have"),
+    ] {
+        assert!(line(&large, name).contains(part), "{part}\n{large}");
+    }
+    let two = ask(&["--gpus", "2", "--machine", "a"]);
+    assert!(two.contains("1 of 2 GPUs are in use now"), "{two}");
+
+    // Processors and memory: the partition that has them on one node.
+    let cpus = ask(&["--cpus", "8", "--memory-gb", "100", "--machine", "hpc"]);
+    let part = "hpc: eligible; partition cpu: 16 of 16 CPUs idle, 125 GB a node";
+    assert!(
+        cpus.contains(part) && !cpus.contains("partition gpu"),
+        "{cpus}"
+    );
+    let both = ask(&["--cpus", "8", "--gpus", "1", "--machine", "hpc"]);
+    let why = "not eligible: no node with 1 GPUs, 8 CPUs in any partition that sinfo shows";
+    assert!(both.contains(why), "{both}");
+    let many = ask(&["--cpus", "1000000", "--machine", "c"]);
+    assert!(
+        line(&many, "c").starts_with("not eligible: only "),
+        "{many}"
+    );
+    // One row for one machine; that none fits is said first; a name must be known.
+    assert!(
+        many.starts_with("No registered machine fits a job of 1000000 CPUs")
+            && many.lines().count() == 2,
+        "{many}"
+    );
+    let typo = rig.cli(&["jobs", "--cpus", "1", "--machine", "labb"]);
+    assert!(err(&typo).contains("no machine `labb`"), "{typo:?}");
+
+    // The project's own bar, in the command and for an agent, with no connection.
+    let before = connections(&rig);
+    fs::write(rig.repo.join(".oms.toml"), "deny_machines = [\"a\"]").unwrap();
+    let barred = ask(&["--cpus", "1", "--machine", "a"]);
+    let why = "a: not eligible: this project's machine policy keeps its code off";
+    assert!(barred.contains(why), "{barred}");
+    let mut server = rig.serve();
+    let want = json!({"cwd": rig.repo, "machine": "a", "cpus": 1});
+    let fit = server.call("machines.fit", want).unwrap();
+    assert!(fit["text"].as_str().unwrap().contains(why), "{fit}");
+    drop(server);
+    assert_eq!(connections(&rig), before);
+    fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
+
+    // A run gets the data it names, or does not begin.
+    let on = |words: &[&str]| rig.cli(&[&["on"], words].concat());
+    let show = "echo $OMS_DATA $OMS_DATASET $OMS_DATASET_ID; touch ~/ran";
+    let ran = on(&["a", "--data", "casf@2016", "--", show]);
+    let data = rig.home.join("far-a/data");
+    let data = data.display();
+    assert_eq!(
+        out(&ran),
+        format!("{data} {data}/casf casf@2016\n"),
+        "{ran:?}"
+    );
+    assert!(err(&ran).contains(", with casf@2016, in "), "{ran:?}");
+    let again = ask(&["--data", "casf@2016", "--machine", "a"]);
+    assert!(again.contains("this project last ran here "), "{again}");
+    let bare = on(&["a", "--data", "bare@1", "--", "true"]);
+    let unsure = "with bare@1 (version not checked), in ";
+    assert!(err(&bare).contains(unsure), "{bare:?}");
+    fs::remove_file(rig.home.join("far-a/ran")).unwrap();
+    rig.put("far-a/data/casf/VERSION", "2017\n");
+    for (data, why) in [
+        ("gone@1", "gone@1 is not at "),
+        ("casf@2016", "says it is version 2017, not casf@2016"),
+    ] {
+        let no = on(&["a", "--data", data, "--", show]);
+        assert!(!no.status.success() && err(&no).contains(why), "{no:?}");
+    }
+    assert!(!rig.home.join("far-a/ran").exists());
+    let before = connections(&rig);
+    let other = on(&["b", "--data", "casf@2016", "--", "true"]);
+    let why = "casf@2016 is not in [machines.b.datasets]; it has casf@2020; it is on a, hpc";
+    assert!(err(&other).contains(why), "{other:?}");
+    assert_eq!(connections(&rig), before);
+    // The same job on other data is another job.
+    rig.put("far-hpc/casf/x", "1");
+    let submit = |data: &[&str]| {
+        let job = ["--submit", "--", "--gpus=1", "--time=1:00:00", "job.sh"];
+        on(&[&["hpc"], data, &job].concat())
+    };
+    let with = ["--data", "casf@2016"];
+    assert!(submit(&with).status.success());
+    let twin = submit(&with);
+    assert!(
+        err(&twin).contains("the same job was submitted"),
+        "{twin:?}"
+    );
+    let without = submit(&[]);
+    assert!(without.status.success(), "{without:?}");
 }
 
 #[test]

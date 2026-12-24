@@ -435,6 +435,38 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         (&last["value"], &last["conditions"]["dataset"]),
         (&json!(0.4), &json!("casf"))
     );
+    // A run that was given a dataset brings it along, and what the user says wins.
+    let base = "[machines.lab]\nhost = \"lab.invalid\"\n";
+    let sets = "datasets = { \"casf@2016\" = \"~/casf\", \"bare@1\" = \"~/\" }";
+    rig.config(&format!("{base}{sets}"));
+    rig.put("far/casf/VERSION", "2016\n");
+    let run = |data: &str| {
+        let done = rig.cli(&["on", "lab", "--data", data, "--", "echo auc: 1"]);
+        let text = err(&done);
+        let start = text.find("[m").unwrap() + 1;
+        text[start..text[start..].find(' ').unwrap() + start].to_string()
+    };
+    let read = |id: &str, more: &[&str]| {
+        let words = ["data", "--metric", "auc", "--from", id];
+        let done = bench(&rig, &[&words, more].concat());
+        assert!(done.status.success(), "{done:?}");
+        let last = records(&rig, "data").pop().unwrap()["conditions"].take();
+        (last, err(&done))
+    };
+    let casf = run("casf@2016");
+    let (kept, said) = read(&casf, &[]);
+    assert_eq!(
+        kept,
+        json!({"dataset": "casf", "dataset_version": "2016"}),
+        "{said}"
+    );
+    let (kept, said) = read(&casf, &["--set", "dataset_version=2020"]);
+    assert_eq!(kept["dataset_version"], "2020");
+    let differs = "[dataset_version 2020 was given; the run had casf@2016]";
+    assert!(said.contains(differs), "{said}");
+    let (kept, said) = read(&run("bare@1"), &[]);
+    assert_eq!(kept["dataset_version"], "unknown");
+    assert!(said.contains("bare@1 (version not checked)"), "{said}");
     // One run read into another benchmark leaves this one's reading alone.
     let other = bench(&rig, &["epochs", "--metric", "loss", "--from", &ids[1]]);
     assert!(other.status.success(), "{other:?}");

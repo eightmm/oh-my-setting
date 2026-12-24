@@ -359,6 +359,13 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         job: r.slurm.as_ref().and_then(|s| s.job.clone()),
         gpus,
         gpu_type,
+        // What the user says of the run is put over these.
+        conditions: r
+            .dataset
+            .as_ref()
+            .map(bench::data_conditions)
+            .unwrap_or_default(),
+        dataset: r.dataset.clone(),
         // A command in a directory there has no commit here.
         commit: r.head.clone().or(r.commit.clone()),
         changed: r.changed + r.changed_there,

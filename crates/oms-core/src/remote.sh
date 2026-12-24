@@ -144,8 +144,19 @@ prepare() {
 
 # Into the directory where it runs, with all that is known about it written down.
 enter() {
+	local version='' wanted=${SET#*@}
+	if [ -n "$SET" ]; then
+		SET_PATH=$(place "$SET_PATH")
+		[ -r "$SET_PATH" ] || no "$SET is not at $SET_PATH there, or cannot be read"
+		version=$(version_of "$SET_PATH")
+		[ -z "$version" ] || [ "${version#v}" = "${wanted#v}" ] ||
+			no "$SET_PATH there says it is version $version, not $SET"
+		export OMS_DATASET=$SET_PATH OMS_DATASET_ID=$SET
+	fi
 	prepare
 	claim || no "this run was given up before it started"
+	# Whoever follows it later hears that the version was compared.
+	[ -z "$version" ] || : >"$run/checked"
 	# The job says first that it was reached: login files can end the shell before it.
 	printf '%s\n' "$me" >"$run/host" &&
 		printf '%s' "$tree" >"$run/tree" &&
@@ -226,7 +237,10 @@ times() {
 	local name
 	for name in began exit; do stat -c %Y "$run/$name" 2>/dev/null || echo -; done
 }
-report() { say at "$(cat "$run/code")" "$(cut -d' ' -f1 "$run/host")" "$tree"; }
+report() {
+	[ ! -e "$run/checked" ] || say checked
+	say at "$(cat "$run/code")" "$(cut -d' ' -f1 "$run/host")" "$tree"
+}
 
 follow() {
 	began=$SECONDS
@@ -439,6 +453,24 @@ room_of() {
 		;;
 	esac
 	fact room "$1" "$state" "${sizes:-$'\037'}"
+}
+# The version that a dataset names itself, in its file VERSION.
+version_of() {
+	timeout 10 head -c 200 "$1/VERSION" 2>/dev/null | sed -n '1{s/^ *//;s/ *$//;p;}' | tr -d '\000-\037'
+}
+# Each registered dataset. A file system that is gone never answers: the rest stays unsaid.
+datasets() {
+	local line name path
+	while IFS= read -r -t 15 line; do printf '%s\n' "$line"; done < <(exec 2>/dev/null
+		while read -r name path; do
+			[ -n "$name" ] || continue
+			path=$(place "$path")
+			if [ -r "$path" ]; then
+				fact set "$name" readable "$(version_of "$path")"
+			else
+				fact set "$name" missing ''
+			fi
+		done <<<"$SETS")
 }
 queue() {
 	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
@@ -975,6 +1007,7 @@ look)
 	room_of root "$base"
 	room_of data "$DATA"
 	room_of scratch "$SCRATCH"
+	datasets
 	graphics
 	[ -z "$SLURM" ] || nodes
 	say end 0

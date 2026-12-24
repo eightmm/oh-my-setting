@@ -1,6 +1,6 @@
 // The wire contract of `oms serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 
 export const RUN_STATUSES = [
 	"queued",
@@ -581,6 +581,8 @@ export interface Work {
 		state: string;
 		rows: { reason: string | null; gpus: number | null; gpu_type?: string | null; output: string | null }[];
 	} | null;
+	/** What `--data` gave it; `checked` when the dataset itself names that version. */
+	dataset?: { id: string; checked: boolean };
 }
 
 /** `value` is the last good one when `error` says why there is no newer one. */
@@ -712,8 +714,11 @@ export interface Methods {
 		{ machine?: string; failed?: boolean; since_secs?: number; refresh?: boolean },
 		{ clusters: { name: string; status: string; detail: string | null }[]; jobs: unknown[]; text: string },
 	];
-	/** Where a job of so many GPUs could go, as observations. */
-	"machines.fit": [{ gpus: number; gpu_type?: string; hours?: number; refresh?: boolean }, { machines: unknown[]; text: string }];
+	/** Where a job of `cwd` with these needs could go, as observations; `data` is SET@VERSION. */
+	"machines.fit": [
+		{ cwd: string; machine?: string; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
+		{ machines: unknown[]; text: string },
+	];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
 	"history.record": [
 		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },

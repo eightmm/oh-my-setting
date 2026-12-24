@@ -6,7 +6,7 @@ import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { describe, inspect } from "./main.ts";
-import { type GitState, type Goal, type Hosted, isLive, type Reading, type Machine, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, undecided, type Work } from "./protocol.ts";
+import { type GitState, type Goal, type Hosted, isLive, type Methods, type Reading, type Machine, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, undecided, type Work } from "./protocol.ts";
 import { lives, OLD, silent, span } from "./view.ts";
 
 export interface StatusHost {
@@ -95,10 +95,11 @@ export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 
 		const quiet = silent(w, machines);
 		const seen = lives(w) ? `; seen ${span(now - w.seen_at)} ago${quiet && `, the machine is ${quiet} now, which says nothing about the work`}` : "";
 		const rev = w.head ? `; commit ${w.head.slice(0, 8)}${w.changed ? ` and ${w.changed} uncommitted files` : ""}` : "";
-		return `  ${oneLine(`${w.id} on ${w.machine}: ${state}${reason ? ` (${reason})` : ""}${code}${seen}${rev}: ${w.command}`, 400)}`;
+		const data = w.dataset ? `; with ${w.dataset.id}${w.dataset.checked ? "" : " (version not checked)"}` : "";
+		return `  ${oneLine(`${w.id} on ${w.machine}: ${state}${reason ? ` (${reason})` : ""}${code}${seen}${rev}${data}: ${w.command}`, 400)}`;
 	};
 	const use =
-		"Other computers (`oms on NAME -- COMMAND` runs on this project's code as it is now; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; `oms machines NAME` tells what it has and what is free, `--refresh` anew; `oms attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
+		"Other computers (`oms on NAME -- COMMAND` runs on this project's code as it is now; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; either takes `--data SET@VERSION`, a dataset registered there, then at $OMS_DATASET; `oms machines NAME` tells what it has and what is free, `--refresh` anew; `oms attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
 	return [
 		how ? use : "Other computers (oms_machines: how to use them):",
 		...machines.slice(0, 12).map(machine),
@@ -386,11 +387,13 @@ async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext): Promis
 /** Only read: OMS never touches a job it did not submit. */
 async function clusters(
 	{ core }: StatusHost,
-	asked: { machine?: string; failed?: boolean; since_hours?: number; gpus?: number; gpu_type?: string; hours?: number },
+	cwd: string,
+	asked: { machine?: string; failed?: boolean; since_hours?: number; ram_gb?: number } & Omit<Methods["machines.fit"][0], "cwd" | "memory_gb" | "refresh">,
 ): Promise<string> {
-	const { machine, failed, since_hours, gpus, gpu_type, hours } = asked;
-	const reply = gpus
-		? core.call("machines.fit", { gpus, gpu_type, hours, refresh: true })
+	const { machine, failed, since_hours, ram_gb: memory_gb, ...rest } = asked;
+	const want = { ...rest, memory_gb };
+	const reply = Object.values(want).some((value) => value !== undefined)
+		? core.call("machines.fit", { ...want, machine, cwd, refresh: true })
 		: core.call("machines.jobs", { machine, failed, since_secs: since_hours && Math.round(since_hours * 3600), refresh: true });
 	const { text } = await reply;
 	return text || "No machine has scheduler = \"slurm\" in the configuration.";
@@ -649,19 +652,24 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		label: "OMS machines",
 		description:
 			"The user's other computers and Slurm clusters, read only. machines: each one, what this project has there, and how to run, submit or benchmark there. " +
-			"clusters: the user's Slurm jobs, OMS's or not (filter: machine, failed, since_hours); with gpus (gpu_type, hours): where such a job could go.",
+			"clusters: the user's Slurm jobs, OMS's or not (filter: machine, failed, since_hours); with any of gpus (gpu_type, vram_gb), cpus, ram_gb, hours, data (SET@VERSION): to which of the computers such work could go.",
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof kinds)[number]>({ type: "string", enum: kinds })),
 			machine: Type.Optional(Type.String()),
 			failed: Type.Optional(Type.Boolean()),
 			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
-			gpus: Type.Optional(Type.Integer({ minimum: 1 })),
+			gpus: Type.Optional(Type.Integer({ minimum: 0 })),
 			gpu_type: Type.Optional(Type.String()),
+			vram_gb: Type.Optional(Type.Integer({ minimum: 1 })),
+			cpus: Type.Optional(Type.Integer({ minimum: 1 })),
+			// Not "memory": that word must find oms_memory alone.
+			ram_gb: Type.Optional(Type.Integer({ minimum: 1 })),
 			hours: Type.Optional(Type.Integer({ minimum: 1 })),
+			data: Type.Optional(Type.String()),
 		}),
 		async execute(_id, { about, ...asked }, _signal, _onUpdate, ctx) {
 			const clustered = about === "clusters" || Object.values(asked).some((value) => value !== undefined);
-			const text = clustered ? await clusters(host, asked) : await elsewhereNow(host, ctx);
+			const text = clustered ? await clusters(host, ctx.cwd, asked) : await elsewhereNow(host, ctx);
 			return { content: [{ type: "text", text }], details: { about: clustered ? "clusters" : "machines" } };
 		},
 	});

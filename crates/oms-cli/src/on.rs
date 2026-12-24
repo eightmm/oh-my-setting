@@ -38,6 +38,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             within,
             submit,
             again,
+            data,
             command,
         } => {
             let line = match &command[..] {
@@ -56,6 +57,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 within: within.as_deref(),
                 submit,
                 again,
+                data: data.as_deref(),
             };
             let record = remote::start(&store, &cfg, &asked, &mut tell).await?;
             if let Some(slurm) = &record.slurm {
@@ -161,8 +163,10 @@ fn whereabouts(record: &Record) -> String {
     };
     let again = record.again_of.as_ref();
     let again = again.map_or(String::new(), |id| format!(", again of {id}"));
+    let data = record.dataset.as_ref();
+    let data = data.map_or(String::new(), |d| format!(", with {d}"));
     format!(
-        "{id} on {machine} ({}): {code}{stayed}{again}, in {}",
+        "{id} on {machine} ({}): {code}{stayed}{data}{again}, in {}",
         computer.as_deref().unwrap_or("?"),
         directory.as_deref().unwrap_or("?")
     )

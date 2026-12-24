@@ -25,7 +25,7 @@ import threading
 import time
 
 FAKE = pathlib.Path(__file__).resolve().parent.parent / "tests/fake/provider.sh"
-PROTOCOL = 5
+PROTOCOL = 6
 PROVIDERS = ("codex", "claude", "agy")
 MODEL_CALLS = ("codex exec", "claude -p", "agy --input-format")
 # All that OMS and the fake run. No provider, ssh, gh, curl or systemd is among them.

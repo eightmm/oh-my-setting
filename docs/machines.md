@@ -209,20 +209,23 @@ machine that failed alone for one to fifteen minutes. `--since` counts in whole 
 by itself: no HUD frame and no timer, only you or the agent, through `oms_machines` with `clusters`. An `until` that is over, or
 `enabled = false`, keeps a machine out of both views.
 
-`--gpus` ranks candidates, not reservations. Machines ruled out by
-`[machines.NAME.submit]` or existing OMS allocations are not contacted.
-A job must fit one permitted partition at the requested GPU type and time
-limit. OMS does not add up overlapping partitions or treat different models
-on one node as the same GPU. It lists potential fits first, then unknowns,
-then exclusions. Within a tier it prefers enough observed free GPUs, then
-more free GPUs and finally the machine name. A busy partition may still fit
-later. Check the single-node count if the job cannot span nodes.
+`--gpus` (with `--gpu-type`, `--vram-gb`), `--cpus`, `--memory-gb`, `--hours` and
+`--data SET@VERSION`, together or alone, rank candidates, not reservations: clusters and your
+other machines. Machines ruled out by the project, `[machines.NAME.submit]`, another version of the
+dataset or existing OMS allocations are not contacted.
+A job must fit one node of a permitted partition that is up, with its GPUs, processors and
+memory together, and the time limit. OMS does not add up nodes or overlapping partitions or treat
+different models on one node as the same GPU. On a machine without Slurm, what is in use now does
+not count, as nothing queues there. It lists potential fits first, then unknowns,
+then exclusions. Within a tier it prefers enough free now, then a machine
+whose data was checked, then one where it is only registered, then more free GPUs (or processors)
+and finally the machine name. A busy partition may still fit later. This computer is not listed.
 
 A missing reading, incomplete job array, or unverified allocation on a
 configured account cannot establish eligibility. The free count is conservative
 when usage cannot be attributed to a model. A queue snapshot does not predict
-wait time or establish GPU memory, RAM, dataset or environment compatibility.
-Slurm decides when a job starts. This lookup submits and cancels nothing.
+wait time or establish GPU memory or environment compatibility.
+Slurm decides when a job starts. This lookup submits and cancels nothing, and copies no data.
 
 Where something runs decides how long it lives:
 

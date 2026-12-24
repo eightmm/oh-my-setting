@@ -97,9 +97,16 @@ struct Mine {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fit {
+    cwd: String,
+    machine: Option<String>,
+    #[serde(default)]
     gpus: u64,
     gpu_type: Option<String>,
+    vram_gb: Option<u64>,
+    cpus: Option<u64>,
+    memory_gb: Option<u64>,
     hours: Option<u64>,
+    data: Option<String>,
     #[serde(default)]
     refresh: bool,
 }
@@ -818,17 +825,21 @@ impl Server {
                 let want = cluster::Want {
                     gpus: p.gpus,
                     gpu_type: p.gpu_type,
+                    vram_gb: p.vram_gb,
+                    cpus: p.cpus,
+                    memory_gb: p.memory_gb,
                     hours: p.hours,
+                    data: p.data,
                 };
                 let (store, cfg) = (&manager.store, &manager.cfg);
                 let ask = cluster::Ask {
-                    machine: None,
+                    machine: p.machine.as_deref(),
                     since: cluster::DAY,
                     refresh: p.refresh,
                     wait: WAIT,
                     now: false,
                 };
-                let all = cluster::fit(store, cfg, &want, &ask).await;
+                let all = cluster::fit(store, cfg, Path::new(&p.cwd), &want, &ask).await?;
                 let text = cluster::verdicts(&want, &all).join("\n");
                 json!({"machines": all, "text": text})
             }
