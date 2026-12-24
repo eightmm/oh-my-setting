@@ -21,7 +21,7 @@ const LOAD: i64 = 60;
 /// For the whole look, less than another session waits for it.
 const PATIENCE: Duration = Duration::from_secs(45);
 /// Of a kept reading: another shape has another name.
-const SCHEMA: &str = "probe3";
+const SCHEMA: &str = "probe4";
 const SEPARATOR: char = '\u{1f}';
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +65,8 @@ pub struct Set {
     /// `SET@VERSION`, as the configuration has it.
     pub name: String,
     pub readable: bool,
+    /// Its file VERSION is there and says nothing, or cannot be read.
+    pub nameless: bool,
     /// The first line of its file VERSION; None without one.
     pub version: Option<String>,
 }
@@ -212,7 +214,8 @@ impl Facts {
                 }),
                 ["set", name, state, version] => f.sets.extend(some(name).map(|name| Set {
                     name,
-                    readable: state == "readable",
+                    readable: state != "missing",
+                    nameless: state == "nameless",
                     version: some(version),
                 })),
                 ["account", name, partition, qos] => {
@@ -229,7 +232,8 @@ impl Facts {
             card.divided = divided.contains(&id.as_str());
             let idle = card.used_mb.is_some_and(|mb| mb <= 1024) && !card.divided;
             card.free = busy.as_ref().and_then(|b| match b.contains(&id.as_str()) {
-                true => Some(false),
+                // Another part of a divided one may be free.
+                true => (!card.divided).then_some(false),
                 false => idle.then_some(true),
             });
         }
@@ -376,6 +380,7 @@ impl Facts {
         if !self.sets.is_empty() {
             let all = self.sets.iter().map(|s| match (&s.version, s.readable) {
                 (_, false) => format!("{} cannot be read", s.name),
+                (None, _) if s.nameless => format!("{}: its VERSION names none", s.name),
                 (Some(v), _) => format!("{} says it is version {v}", s.name),
                 (None, _) => format!("{} is there, version not checked", s.name),
             });
@@ -561,7 +566,7 @@ mod tests {
             gpu~G1, NVIDIA A100, 40960, 1024, 7, 550.1\ngpu~G2, NVIDIA A100, 40960, 0, [N/A], 550.1\n\
             gpu~G3, RTX 6000, [N/A], 0, 0, 550.1\ngpu~G4, RTX 6000, [N/A], 22528, 0, 550.1\n\
             programs~read\nprogram~G1\ncuda~12.4\ntool~python3~3.12.1\n\
-            set~a@1~readable~v1\nset~b@2~readable~\nset~c@3~missing~\n\
+            set~a@1~readable~v1\nset~b@2~readable~\nset~c@3~missing~\nset~d@4~nameless~\n\
             room~data~missing~~\nroom~root~writable~2097152~20971520\n\
             account~lab~~normal,long\nnew~1~2~3";
         let f = Facts::read(&text.replace('~', "\u{1f}"));
@@ -575,7 +580,14 @@ mod tests {
         );
         assert_eq!((f.cards[1].busy_percent, f.cards[3].free), (None, None));
         let right: Vec<_> = f.sets.iter().map(Set::right).collect();
-        assert_eq!(right, [Some(true), None, None]);
+        assert_eq!(right, [Some(true), None, None, None]);
+        // One instance of a divided card is in use: the others may be free.
+        let split = "gpus~works~\ngpu~G1, NVIDIA A100, 40960, 4096, 7, 550.1\ndivided~G1\n\
+            programs~read\nprogram~G1";
+        assert_eq!(
+            Facts::read(&split.replace('~', "\u{1f}")).cards[0].free,
+            None
+        );
         assert!(holds(24_564 << 10, 24) && !holds(24_564 << 10, 26));
         let now = f.lines(0, false).join("\n");
         for part in [
@@ -584,7 +596,7 @@ mod tests {
             "driver 550.1 (runs CUDA up to 12.4); in use, 1.0 GB used, 7% busy | free, 0.0 GB used | free, 0.0 GB used, 0% busy | use unknown, 22 GB used, 0% busy",
             "no CUDA toolkit found",
             "data is not there",
-            "datasets: a@1 says it is version v1; b@2 is there, version not checked; c@3 cannot be read",
+            "datasets: a@1 says it is version v1; b@2 is there, version not checked; c@3 cannot be read; d@4: its VERSION names none",
             "root: 2.0 GB of 20 GB free",
             "accounts: lab (QoS normal, long)",
         ] {

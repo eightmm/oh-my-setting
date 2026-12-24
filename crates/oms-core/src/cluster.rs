@@ -81,6 +81,9 @@ pub struct Cluster {
     pub detail: Option<String>,
     /// When the jobs shown for it were read; older than now after a failure.
     pub observed_at: Option<i64>,
+    /// When that look began, if it is the newest one: what was learned since is newer.
+    #[serde(skip)]
+    began_at: Option<i64>,
     pub accounting: Option<Accounting>,
 }
 
@@ -196,7 +199,8 @@ async fn read(
             return Ok(seen);
         }
         Some(_) => {
-            let why = format!("squeue: {}", scrub::tail(queue.trim(), 300));
+            let said = scrub::visible(&scrub::redact(queue.trim()), false);
+            let why = format!("squeue: {}", scrub::tail(&said, 300));
             return trouble(FailureKind::CommandFailed, why);
         }
         None => return trouble(FailureKind::TransportError, "no clear answer".into()),
@@ -218,7 +222,7 @@ async fn read(
 fn key(name: &str, machine: &Machine, since: i64) -> String {
     let since = since.to_string();
     let setup = machine.setup.as_deref().unwrap_or_default();
-    cache::name("cluster", &[name, machine.host(name), &since, setup])
+    cache::name("cluster2", &[name, machine.host(name), &since, setup])
 }
 
 /// The status in words, as `login required`.
@@ -253,6 +257,7 @@ async fn gather<'a>(
             status,
             detail,
             observed_at: None,
+            began_at: None,
             accounting: None,
         };
         if machine.scheduler.is_none() {
@@ -313,9 +318,9 @@ async fn gather<'a>(
                     kept.ok_or(error)
                 }
             };
-        let (seen, observed_at, error) = match reading {
-            Ok(r) => (r.value, r.observed_at, r.error),
-            Err(error) => (None, 0, Some(error)),
+        let (seen, observed_at, began_at, error) = match reading {
+            Ok(r) => (r.value, r.observed_at, r.tried_at / 1000, r.error),
+            Err(error) => (None, 0, 0, Some(error)),
         };
         let (status, detail) = match (&error, &seen) {
             (Some(error), _) => (
@@ -330,6 +335,7 @@ async fn gather<'a>(
             status,
             detail,
             observed_at: seen.as_ref().map(|_| observed_at),
+            began_at: error.is_none().then_some(began_at),
             accounting: seen.as_ref().filter(|s| !s.no_slurm).map(|s| s.accounting),
         };
         all.push((cluster, seen));
@@ -422,7 +428,7 @@ pub async fn jobs(store: &Store, cfg: &Config, ask: &Ask<'_>) -> Result<Overview
         .filter(|r| matches!(r.phase, "running" | "waiting"))
     {
         let cluster = looked.iter().find(|(c, _)| c.name == row.machine);
-        let at = cluster.and_then(|(c, _)| c.observed_at);
+        let at = cluster.and_then(|(c, _)| c.began_at);
         let ended = |r: &&remote::Record| {
             if row.oms.as_ref() != Some(&r.id) || r.live() {
                 return false;
@@ -548,11 +554,13 @@ impl Row {
         if let Some(reason) = &self.reason {
             out += &format!(" ({reason})");
         }
-        out += &format!(
-            ", {}{}",
-            self.partition,
-            gpus(self.gpus, self.gpu_type.as_deref())
-        );
+        // Of what ended, that nobody counted them says little.
+        let lives = matches!(self.phase, "running" | "waiting");
+        let gpus = match self.gpus {
+            None if !lives => String::new(),
+            _ => gpus(self.gpus, self.gpu_type.as_deref()),
+        };
+        out += &format!(", {}{gpus}", self.partition);
         if self.phase != "waiting" {
             out += &format!(", {}", self.elapsed);
         }
@@ -617,9 +625,12 @@ impl Want {
             let kind = self.gpu_type.iter().map(|k| format!("{k} "));
             let size = self.vram_gb.map(|n| format!(" of {n} GB"));
             let kind = kind.collect::<String>();
-            format!("{} {kind}GPUs{}", self.gpus, size.unwrap_or_default())
+            let s = if self.gpus == 1 { "" } else { "s" };
+            format!("{} {kind}GPU{s}{}", self.gpus, size.unwrap_or_default())
         });
-        let cpus = self.cpus.map(|n| format!("{n} CPUs"));
+        let cpus = self
+            .cpus
+            .map(|n| format!("{n} CPU{}", if n == 1 { "" } else { "s" }));
         let memory = self.memory_gb.map(|n| format!("{n} GB memory"));
         let all: Vec<_> = [gpus, cpus, memory].into_iter().flatten().collect();
         all.join(", ")
@@ -723,13 +734,14 @@ fn absent(fit: &mut Fit, cfg: &Config, data: &str) {
         return;
     }
     let holders = machines::holders(cfg, data);
-    fit.notes.push(match holders.is_empty() {
-        true => format!("needs {data}, which is registered nowhere"),
-        false => format!(
-            "needs {data}, which is on {}; OMS copies no data",
-            remote::some(&holders)
-        ),
-    });
+    if holders.is_empty() {
+        fit.why.push(format!("{data} is registered nowhere"));
+        return;
+    }
+    fit.notes.push(format!(
+        "needs {data}, which is on {}; OMS copies no data",
+        remote::some(&holders)
+    ));
 }
 
 /// What was seen, and when, of a dataset that is registered there.
@@ -742,12 +754,21 @@ fn found(fit: &mut Fit, machine: &Machine, data: &str, seen: Option<(&Facts, i64
     let how = match set {
         None => "not checked".to_string(),
         Some((set, at)) => {
-            let ago = facts::ago(crate::now() - at);
+            let age = crate::now() - at;
+            let ago = facts::ago(age);
             let wrong = match (set.readable, set.right(), &set.version) {
                 (false, ..) => Some(format!("{data} cannot be read at {path}")),
+                _ if set.nameless => Some(format!("{path}/VERSION names no version")),
                 (_, Some(false), Some(v)) => Some(format!("{path} is version {v}, not {data}")),
                 _ => None,
             };
+            // What was so long ago decides nothing.
+            if !facts::fresh(age).storage {
+                let said = wrong.map_or(String::new(), |w| format!("; {w}"));
+                let note = format!("{data} is at {path} (last looked at {ago}{said})");
+                fit.notes.push(note);
+                return;
+            }
             if let Some(wrong) = wrong {
                 let again = format!("`oms machines {} --refresh` looks again", fit.name);
                 fit.why.push(format!("{wrong} (read {ago}; {again})"));
@@ -778,8 +799,9 @@ fn earlier(fit: &mut Fit, place: &str, records: &[remote::Record]) {
     let rows = r.slurm.iter().flat_map(|s| &s.rows);
     let took = match rows.filter_map(|j| slurm::seconds(&j.elapsed)).max() {
         Some(secs) => span(secs as i64),
+        None if r.ended_at.is_some() && r.began_at.is_some() => span(r.secs()),
         // Its end was only seen by then.
-        None => format!("at most {}", span((r.seen_at - r.started_at).max(0))),
+        None => format!("at most {}", span(r.secs())),
     };
     let code = match code {
         0 => String::new(),
@@ -970,6 +992,11 @@ fn measure(fit: &mut Fit, f: &Facts, age: i64, want: &Want) {
     fit.notes.extend(Some(f.brief()).filter(|b| !b.is_empty()));
     if want.gpus > 0 {
         match f.gpu {
+            // Of a look that broke off, cards or their use may be missing.
+            _ if f.incomplete.is_some() => {
+                let why = f.incomplete.as_deref().unwrap_or_default();
+                fit.unknown.push(format!("its GPUs ({why})"));
+            }
             GpuState::Works => graphics(fit, f, fresh.load, want),
             GpuState::None => fit.why.push("no NVIDIA GPU".into()),
             _ => {
@@ -1012,16 +1039,48 @@ fn measure(fit: &mut Fit, f: &Facts, age: i64, want: &Want) {
     if want.gpus == 0 {
         fit.room = idle.unwrap_or(0);
     }
+    // Whether a job needs them, only whoever sends it knows.
+    for room in &f.rooms {
+        match (&*room.state, &*room.what, room.free_kb) {
+            ("missing", "root", _) => {}
+            ("missing", what, _) => fit.notes.push(format!("{what} is not there")),
+            ("read_only", what @ ("root" | "scratch"), _) => {
+                fit.notes.push(format!("{what} is read-only"));
+            }
+            ("writable", "scratch", Some(free)) => {
+                fit.notes
+                    .push(format!("scratch has {} free", facts::gb(free)));
+            }
+            _ => {}
+        }
+    }
     if want.hours.is_some() {
         fit.notes.push("no time limit there".into());
     }
 }
 
+/// Whether a card is of the kind that was asked for: `a100`, `6000ada` and `rtx3090` as
+/// Slurm would name them, against `NVIDIA RTX 6000 Ada Generation`. An A1000 is no A100.
+fn is_kind(card: &str, kind: &str) -> bool {
+    let letters = |t: &str| t.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "");
+    let (card, kind) = (card.to_lowercase(), letters(kind));
+    let words = card.split(|c: char| !c.is_alphanumeric());
+    let words: Vec<_> = words.filter(|w| !w.is_empty()).collect();
+    kind.is_empty()
+        || (0..words.len()).any(|at| {
+            let mut left = Some(&*kind);
+            let mut rest = words[at..].iter();
+            while let Some(more) = left.filter(|l| !l.is_empty()) {
+                left = rest.next().and_then(|word| more.strip_prefix(word));
+            }
+            left.is_some()
+        })
+}
+
 /// `now` when their use was read just now.
 fn graphics(fit: &mut Fit, f: &Facts, now: bool, want: &Want) {
     let kind = want.gpu_type.as_deref().unwrap_or_default();
-    let named = |c: &&Card| c.name.to_lowercase().contains(&kind.to_lowercase());
-    let named: Vec<_> = f.cards.iter().filter(named).collect();
+    let named: Vec<_> = f.cards.iter().filter(|c| is_kind(&c.name, kind)).collect();
     // True, or None when its memory is not told.
     let large = |c: &Card| match (want.vram_gb, c.memory_mb) {
         (Some(size), mb) => mb.map(|mb| facts::holds(mb << 10, size)),
@@ -1212,6 +1271,11 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
         p.nodes.retain(|n| holds(n, want, false) == Some(true));
     }
     let nodes = || partitions.iter().flat_map(|p| &p.nodes);
+    if !nodes().any(|n| n.serves) {
+        let why =
+            "whether its nodes that could hold it come back: they are down, drained or reserved";
+        fit.unknown.push(why.into());
+    }
     let room = any_of(nodes().map(|n| holds(n, want, true)));
     fit.enough = room == Some(true);
     if room == Some(false) {
@@ -1262,9 +1326,25 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
 
 impl Fit {
     pub fn line(&self) -> String {
-        let mut parts: Vec<String> = self.free.iter().map(Gpus::line).collect();
+        // Those with the most room, where there are many.
+        const MOST: usize = 10;
+        let mut free: Vec<_> = self.free.iter().collect();
+        let mut rooms: Vec<_> = self.partitions.iter().collect();
+        let all = if free.is_empty() {
+            rooms.len()
+        } else {
+            free.len()
+        };
+        if all > MOST {
+            free.sort_by_key(|g| std::cmp::Reverse(g.free));
+            rooms.sort_by_key(|p| std::cmp::Reverse(p.cpus_idle));
+        }
+        let mut parts: Vec<String> = free.iter().take(MOST).map(|g| g.line()).collect();
         if parts.is_empty() {
-            parts.extend(self.partitions.iter().map(|p| p.line("")));
+            parts.extend(rooms.iter().take(MOST).map(|p| p.line("")));
+        }
+        if all > MOST {
+            parts.push(format!("and {} more partitions", all - MOST));
         }
         parts.extend(self.unknown.iter().chain(&self.notes).cloned());
         let ago = self.observed_at.map(|at| facts::ago(crate::now() - at));
@@ -1376,6 +1456,43 @@ mod tests {
             want.memory_gb = Some(memory);
             let fit = candidate(&want, "x", &[row("a", 8, 0, 0, "UNLIMITED")], &[]);
             assert_eq!((fit.eligible, fit.enough), (Some(eligible), eligible));
+        }
+        // Those that could hold it are drained: nobody knows whether they come back.
+        want = Want {
+            gpus: 1,
+            ..Want::default()
+        };
+        let drained = row("a", 8, 0, 0, "UNLIMITED").replace("mixed", "drained");
+        let gone = candidate(&want, "gone", std::slice::from_ref(&drained), &[]);
+        assert_eq!(gone.eligible, None);
+        assert!(
+            gone.line().contains("drained or reserved"),
+            "{}",
+            gone.line()
+        );
+        let one = candidate(
+            &want,
+            "one",
+            &[drained, row("a", 8, 8, 0, "UNLIMITED")],
+            &[],
+        );
+        assert_eq!((one.eligible, one.enough), (Some(true), false));
+        // A long list ends with a count, the most room first.
+        let many: Vec<_> = (0..30)
+            .map(|n| row(&format!("p{n:02}"), 8, 8 - n % 9, 0, "UNLIMITED"))
+            .collect();
+        let many = candidate(&want, "many", &many, &[]).line();
+        assert!(many.contains("p08") && !many.contains("p00"), "{many}");
+        assert!(many.contains("and 20 more partitions"), "{many}");
+        for (card, kind, is) in [
+            ("NVIDIA GeForce RTX 3090", "rtx3090", true),
+            ("NVIDIA RTX 6000 Ada Generation", "6000ada", true),
+            ("NVIDIA A100-PCIE-40GB", "a100", true),
+            ("NVIDIA GeForce RTX 4090", "RTX", true),
+            ("NVIDIA RTX A1000", "a100", false),
+            ("NVIDIA RTX A6000", "6000", false),
+        ] {
+            assert_eq!(is_kind(card, kind), is, "{card} {kind}");
         }
         rank(&mut all);
         assert_eq!(

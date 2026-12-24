@@ -760,27 +760,27 @@ pub fn phase(record: &Record) -> Phase {
 /// does not answer.
 fn work_line(r: &Record, silent: Option<State>) -> String {
     let slurm = r.slurm.as_ref();
-    let mut state = match slurm {
-        Some(s) => {
+    let mut state = match (r.progress, slurm) {
+        (Progress::Never, _) => {
+            let why = r.why.as_ref().map(|why| format!(": {why}"));
+            format!("never started{}", why.unwrap_or_default())
+        }
+        (progress, Some(s)) => {
             let job = s.job.as_deref().unwrap_or("?");
             let said = match s.held {
                 true => "on hold, not checked",
                 false => &s.state,
             };
-            let lost = match r.progress {
+            let lost = match progress {
                 Progress::Lost => ", ended, result unknown",
                 _ => "",
             };
             format!("job {job}, {said}{lost}")
         }
-        None => match r.progress {
-            Progress::Running => "running",
-            Progress::Ended(_) => "ended",
-            Progress::Never => "never started",
-            Progress::Unknown => "sent, not known whether it started",
-            Progress::Lost => "ended, result unknown",
-        }
-        .into(),
+        (Progress::Running, None) => "running".into(),
+        (Progress::Ended(_), None) => "ended".into(),
+        (Progress::Unknown, None) => "sent, not known whether it started".into(),
+        (Progress::Lost, None) => "ended, result unknown".into(),
     };
     if let Progress::Ended(code) = r.progress {
         state += &format!(", exit {code}");
@@ -876,7 +876,7 @@ pub fn text(machines: &[View], detail: &[String], work: &[Row], here: Option<Str
     out.extend(more(detail.len(), DETAIL));
     out.extend(here.map(|line| format!("  {line}")));
     if !work.is_empty() {
-        out.push("Started there, newest first:".into());
+        out.push("Started there, what lives first:".into());
         out.extend(work.iter().take(WORKS).map(|w| format!("  {}", w.line)));
         out.extend(more(work.len(), WORKS));
     }

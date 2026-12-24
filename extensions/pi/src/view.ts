@@ -445,8 +445,8 @@ function away(work: Work, machines: Machine[], theme: Paint, now: number, width?
 	const failed = !lives(work) && work.phase !== "succeeded";
 	const [icon, color] = ICONS[fate(work, machines)];
 	const reason = slurm?.rows.find((row) => row.reason)?.reason;
-	const ending = progress.state === "ended" ? `exit ${progress.code}` : progress.state === "lost" ? "result unknown" : progress.state;
-	const said = slurm ? flat(`${slurm.held ? "on hold" : slurm.state.toLowerCase()}${work.phase === "queued" && reason ? ` (${reason})` : ""}`) : failed ? ending : "";
+	const ending = progress.state === "ended" ? `exit ${progress.code}` : progress.state === "lost" ? "result unknown" : progress.state === "never" ? "never started" : progress.state;
+	const said = slurm && progress.state !== "never" ? flat(`${slurm.held ? "on hold" : slurm.state.toLowerCase()}${work.phase === "queued" && reason ? ` (${reason})` : ""}`) : failed ? ending : "";
 	const gpus = slurm?.rows.length === 1 && slurm.rows[0]?.gpus ? `${slurm.rows[0].gpus} GPU` : "";
 	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span((lives(work) ? now : work.seen_at) - work.started_at);
 	const prefix = `${theme.fg(color, icon)} ${middle(flat(work.machine), 16)}`;
@@ -527,13 +527,16 @@ const commands = (run: Run): boolean => run.action === "job" || run.action === "
 
 /** What the list holds: agents, then commands with those on other computers. One line, or two where it is narrow. */
 function runsTitle(view: View, theme: Paint, inner: number): string[] {
-	const { work: afar = [], machines = [] } = view.elsewhere ?? {};
-	const part = (name: string, all: Run["status"][]) => {
+	// How the work itself stands; one whose result is lost neither failed nor is done.
+	const stands = (work: Work): Run["status"][] => (lives(work) ? ["running"] : work.phase === "succeeded" || work.phase === "failed" ? [work.phase] : []);
+	const { work: afar = [] } = view.elsewhere ?? {};
+	const part = (name: string, all: Run["status"][], some = all.length) => {
 		const [live, done, failed] = tally(all);
-		return all.length ? theme.fg("dim", [name, live && `${live} running`, failed && `${failed} failed`, done && `${done} done`].filter(Boolean).join(SEP)) : "";
+		return some ? theme.fg("dim", [name, live && `${live} running`, failed && `${failed} failed`, done && `${done} done`].filter(Boolean).join(SEP)) : "";
 	};
 	const status = (of: boolean) => view.runs.filter((run) => commands(run) === of).map((run) => run.status);
-	return flow([part("agents", status(false)), part("commands", [...status(true), ...afar.map((work) => fate(work, machines))])], inner, 2);
+	const here = status(true);
+	return flow([part("agents", status(false)), part("commands", [...here, ...afar.flatMap(stands)], here.length + afar.length)], inner, 2);
 }
 
 /** Warnings, then Pi's own agent and its goal. */

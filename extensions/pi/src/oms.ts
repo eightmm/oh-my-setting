@@ -264,8 +264,13 @@ export default function oms(pi: ExtensionAPI): void {
 				const told = (run: Run) =>
 					run.action === "job" && run.status !== "cancelled" && attach.test(run.task) && format.seconds(run) >= LONG_SECONDS && (isLive(run) || (run.finished_at ?? 0) >= work.seen_at);
 				if ([...ended.values(), ...live.values()].filter(ours).some(told)) return;
+				// The same for a background `oms on` that began it and follows it.
+				const on = new RegExp(`\\bon\\s(?:[^;&|\\n]*\\s)?${work.machine.replace(/\W/g, "\\$&")}\\s(?![^;&|\\n]*--submit)`);
+				const began = (run: Run) =>
+					run.action === "job" && on.test(run.task) && Math.abs(work.started_at - run.created_at) <= 30 && (isLive(run) || (run.finished_at ?? 0) >= work.seen_at);
+				if (!work.slurm && [...ended.values(), ...live.values()].filter(ours).some(began)) return;
 				// By that machine's clock where both ends were read there.
-				const there = work.began_at && work.ended_at;
+				const there = !work.slurm && work.began_at && work.ended_at;
 				notifier.ended({
 					id: work.id,
 					action: "remote",

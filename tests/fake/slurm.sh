@@ -26,7 +26,7 @@ sbatch)
 	gpus=0 limit=UNLIMITED where= late=
 	for a; do case $a in --gpus=*) gpus=${a#*=} ;; --time=*) limit=${a#*=} ;; --clusters=*) where=";${a#*=}" ;; --slow | --late) late=$a ;; --broken) echo "sbatch: error: no such partition" >&2; exit 1 ;; esac done
 	id=$(($(ls | grep -c '^[0-9]*$') + 101))
-	[ "$late" = --slow ] || printf '%s\n' PENDING JobHeldUser "$gpus" "$limit" 0:0 "$OLDPWD" "" "$(date +%s)" >$id
+	[ "$late" = --slow ] || printf '%s\n' PENDING JobHeldUser "$gpus" "$limit" 0:0 "$(cd "$OLDPWD" && pwd -P)" "" "$(date +%s)" >$id
 	[ -z "$late" ] || { echo "sbatch: error: Batch job submission failed: Socket timed out on send/recv operation" >&2; exit 1; }
 	echo "a line of the login"
 	echo "$id$where"

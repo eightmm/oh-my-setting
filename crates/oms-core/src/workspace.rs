@@ -528,7 +528,9 @@ fn private(name: &str) -> bool {
 pub(crate) fn is_private(name: &str) -> bool {
     let lower = name.to_lowercase();
     let mut dirs = lower.split('/').rev().skip(1);
-    if dirs.any(|dir| dir == ".ssh" || dir == ".gnupg") {
+    if dirs.any(|dir| [".ssh", ".gnupg", ".kube"].contains(&dir))
+        || lower.ends_with(".docker/config.json")
+    {
         return true;
     }
     let file = lower.rsplit('/').next().unwrap_or(&lower);
@@ -563,6 +565,10 @@ pub(crate) fn is_private(name: &str) -> bool {
         ".npmrc",
         ".vault-token",
         "kubeconfig",
+        "client_secret",
+        "application_default_credentials",
+        ".htpasswd",
+        ".env_",
     ];
     let example = [".example", ".sample", ".template", ".dist"];
     let env = file.starts_with(".env.") && !example.iter().any(|e| file.ends_with(e));
@@ -574,8 +580,11 @@ pub(crate) fn is_private(name: &str) -> bool {
 fn is_source(name: &str) -> bool {
     const KINDS: &str = " py pyi ipynb rs go c h cc cpp cxx hh hpp cu cuh js jsx mjs cjs ts tsx \
         java kt scala rb php pl lua r jl swift m cs sh bash zsh fish sql proto html css vue svelte ";
-    let kind = Path::new(name).extension().and_then(|e| e.to_str());
-    kind.is_some_and(|e| KINDS.contains(&format!(" {} ", e.to_lowercase())))
+    let path = Path::new(name);
+    let file = path.file_name().and_then(|f| f.to_str());
+    let kind = path.extension().and_then(|e| e.to_str());
+    !file.is_some_and(|f| f.starts_with(".env"))
+        && kind.is_some_and(|e| KINDS.contains(&format!(" {} ", e.to_lowercase())))
 }
 
 /// The files of the index that are only the pointers of Git LFS. One with its attribute

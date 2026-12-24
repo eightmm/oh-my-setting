@@ -2464,9 +2464,9 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	await r.emit("tool_execution_end", { toolCallId: "a", toolName: "bash" });
 	await until("the job", () => /○ lab job 101 pending 1 GPU \d+s/.test(text()));
 	const state = await told();
-	assert.match(state, /\nOther computers \(oms_machines: how to use them\):\n {2}lab: worked \d+ min ago; development; Slurm, OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once\nStarted there, newest first:\n {2}m\w+ on lab: job 101, PENDING(?: \([^)]*\))?; seen (?:now|\d+ s ago); commit \w{8}: --gpus=1 --time=1:00:00 job\.sh\nLeft of each plan:/);
+	assert.match(state, /\nOther computers \(oms_machines: how to use them\):\n {2}lab: worked \d+ min ago; development; Slurm, OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once\nStarted there, what lives first:\n {2}m\w+ on lab: job 101, PENDING(?: \([^)]*\))?; seen (?:now|\d+ s ago); commit \w{8}: --gpus=1 --time=1:00:00 job\.sh\nLeft of each plan:/);
 	assert.doesNotMatch(state, /oms on NAME/, "how to use them is asked for separately");
-	assert.match(body(await r.tool("oms_machines", { about: "machines" })), /^Other computers \(`oms on NAME -- COMMAND`[^]*\n {2}lab: worked [^\n]*\nStarted there, newest first:\n {2}m\w+ on lab: job 101/);
+	assert.match(body(await r.tool("oms_machines", { about: "machines" })), /^Other computers \(`oms on NAME -- COMMAND`[^]*\n {2}lab: worked [^\n]*\nStarted there, what lives first:\n {2}m\w+ on lab: job 101/);
 	// One machine by name is that computer, not its cluster's jobs; a repeat keeps the reading.
 	const one = async () => body(await r.tool("oms_machines", { about: "machines", machine: "lab" }));
 	assert.match(await one(), /\n {2}lab: [^\n]*\n {4}looked at now:\n {4}/);

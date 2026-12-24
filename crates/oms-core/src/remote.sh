@@ -211,6 +211,8 @@ enter() {
 		SET_PATH=$(place "$SET_PATH")
 		[ -r "$SET_PATH" ] || no "$SET is not at $SET_PATH there, or cannot be read"
 		version=$(version_of "$SET_PATH")
+		[ -n "$version" ] || [ ! -e "$SET_PATH/VERSION" ] ||
+			no "$SET_PATH/VERSION there names no version, or cannot be read"
 		[ -z "$version" ] || [ "${version#v}" = "${wanted#v}" ] ||
 			no "$SET_PATH there says it is version $version, not $SET"
 		export OMS_DATASET=$SET_PATH OMS_DATASET_ID=$SET
@@ -522,13 +524,15 @@ version_of() {
 }
 # Each registered dataset. A file system that is gone never answers: the rest stays unsaid.
 datasets() {
-	local line name path
+	local line name path version state
 	while IFS= read -r -t 15 line; do printf '%s\n' "$line"; done < <(exec 2>/dev/null
 		while read -r name path; do
 			[ -n "$name" ] || continue
 			path=$(place "$path")
 			if [ -r "$path" ]; then
-				fact set "$name" readable "$(version_of "$path")"
+				version=$(version_of "$path") state=readable
+				[ -n "$version" ] || [ ! -e "$path/VERSION" ] || state=nameless
+				fact set "$name" "$state" "$version"
 			else
 				fact set "$name" missing ''
 			fi

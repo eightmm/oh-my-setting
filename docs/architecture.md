@@ -852,7 +852,8 @@ only where `allow-passthrough` is on. In its own server OMS turns that on for Pi
 for 200 ms around each notice, since while it is on whatever runs in the pane can reach the
 terminal too; a pane the user let through stays as it is, and so does the user's own tmux.
 Each event is told once within one Pi process, also when a run's end comes again to the
-next session; ends within 1.5 s are one notice. A paid-run or goal approval drops out
+next session; the end of work on another computer is told by every Pi open in that
+project that saw it live. Ends within 1.5 s are one notice. A paid-run or goal approval drops out
 of the batch when its dialog closes, even during a focus check. On /new or /reload
 Pi flushes pending notices except approval questions before closing the notifier.
 A notice already handed to the desktop cannot be recalled. Nothing is told about a run the Hub shows,
@@ -1597,7 +1598,7 @@ type `/reload` once they have finished.
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `github.status` | `cwd`, `refresh` | the `reading` for the commit here, in how many seconds it is worth asking again |
-| `machines.status` | `cwd`, `refresh`, `machine` | `machines` (no connection; `hardware` as last read), the `work` of this project there, the words of both in `text`, `again_secs`; with `machine` only that one, looked at over at most one connection |
+| `machines.status` | `cwd`, `refresh`, `machine` | `machines` (no connection; `hardware` as last read), the `work` of this project there, the words of both in `text`, `again_secs`; with `machine` only that one, which is asked for its facts and, where work of this project lives, for that; no other machine is |
 | `machines.jobs` | `machine`, `failed`, `since_secs`, `refresh` | the user's own Slurm jobs on every cluster: `clusters` with how each answered, `jobs`, short `text`; only reads |
 | `machines.fit` | `cwd`, `machine`, `gpus`, `gpu_type`, `vram_gb`, `cpus`, `memory_gb`, `hours`, `data`, `refresh` | for each machine, whether such work of the project may go there and why not, what was seen free, unknowns, notes; `text` |
 | `history.list` | `cwd` | `root`, `entries`, newest first |

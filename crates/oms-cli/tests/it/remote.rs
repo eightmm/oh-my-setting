@@ -1604,7 +1604,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let text = shown["text"].as_str().unwrap();
     assert!(
         text.starts_with("  lab: worked 0 min ago; ")
-            && text.contains("\nStarted there, newest first:\n  m"),
+            && text.contains("\nStarted there, what lives first:\n  m"),
         "{text}"
     );
     assert_eq!(shown["again_secs"], 120);
@@ -2021,6 +2021,43 @@ fn a_job_brings_its_log_and_results_for_each_time_it_ran() {
     assert_eq!((state, read), (json!("complete"), true));
     assert_eq!(came(&next, "out/r.json"), "two");
     assert_eq!(came(&all, "out/r.json"), "one");
+}
+
+/// Slurm names the directory of a job without the links on the way to it, and nobody
+/// follows the job: a display that looks finds its end and brings its results.
+#[test]
+fn a_look_brings_the_results_of_a_job_that_nobody_followed() {
+    let rig = rig();
+    cluster(&rig);
+    results(&rig, &["out/*.json"]);
+    fs::create_dir_all(rig.home.join("far/disk")).unwrap();
+    symlink(rig.home.join("far/disk"), rig.home.join("far/.oms-v2")).unwrap();
+    // The answer of sbatch is lost: only its directory tells which job it is.
+    let late = ["--", "--late", "--time=1:00:00", "job.sh"];
+    let sent = rig.cli(&[&["on", "lab", "--submit"], &late[..]].concat());
+    assert!(out(&sent).contains("as job 101"), "{sent:?}");
+    let job = id(&sent);
+    let submitted = rig.read("far/slurm/101");
+    let submitted = submitted.lines().nth(7).unwrap().to_string();
+    let dir = rig.json(&["machines"])["running"][0]["directory"].clone();
+    let dir = Path::new(dir.as_str().unwrap());
+    assert!(dir.starts_with(fs::canonicalize(rig.home.join("far/disk")).unwrap()));
+    fs::create_dir(dir.join("out")).unwrap();
+    fs::write(dir.join("out/r.json"), "one").unwrap();
+    fs::write(dir.join("slurm-101.out"), "the log\n").unwrap();
+    set(&rig, "101", 1, "COMPLETED");
+    let mut server = rig.serve();
+    let kept = format!(".local/state/oms/remote/files/{job}-{submitted}.json");
+    eventually("its results are here", || {
+        let ask = json!({"cwd": rig.repo, "refresh": true});
+        server.call("machines.status", ask).unwrap();
+        rig.home.join(&kept).exists() && rig.read(&kept).contains("\"complete\"")
+    });
+    let all = manifest(&rig, &format!("{job}-{submitted}"));
+    assert_eq!(came(&all, "out/r.json"), "one");
+    // Nobody has seen its output, so its copy stays.
+    let read = rig.home.join(format!(".local/state/oms/remote/{job}.read"));
+    assert!(!read.exists());
 }
 
 #[test]
@@ -2984,7 +3021,7 @@ fn work_goes_where_its_data_and_room_are() {
     }
     assert_eq!(["b", "off", "old"].map(calls), [0; 3]);
     let nowhere = ask(&["--data", "new@1", "--machine", "c"]);
-    assert!(nowhere.contains("needs new@1, which is registered nowhere"));
+    assert!(nowhere.contains("new@1 is registered nowhere"));
     let bare = ask(&["--data", "bare@1", "--machine", "a"]);
     assert!(bare.contains(", version not checked)"), "{bare}");
     let gone = ask(&["--data", "gone@1", "--machine", "a"]);
@@ -3033,7 +3070,7 @@ fn work_goes_where_its_data_and_room_are() {
         "{cpus}"
     );
     let both = ask(&["--cpus", "8", "--gpus", "1", "--machine", "hpc"]);
-    let why = "not eligible: no node with 1 GPUs, 8 CPUs in any partition that sinfo shows";
+    let why = "not eligible: no node with 1 GPU, 8 CPUs in any partition that sinfo shows";
     assert!(both.contains(why), "{both}");
     let many = ask(&["--cpus", "1000000", "--machine", "c"]);
     assert!(
@@ -3089,6 +3126,11 @@ fn work_goes_where_its_data_and_room_are() {
         let no = on(&["a", "--data", data, "--", show]);
         assert!(!no.status.success() && err(&no).contains(why), "{no:?}");
     }
+    // A VERSION that says nothing is no proof either.
+    rig.put("far-a/data/casf/VERSION", "\n");
+    let no = on(&["a", "--data", "casf@2016", "--", show]);
+    let why = "VERSION there names no version, or cannot be read";
+    assert!(!no.status.success() && err(&no).contains(why), "{no:?}");
     assert!(!rig.home.join("far-a/ran").exists());
     let before = connections(&rig);
     let other = on(&["b", "--data", "casf@2016", "--", "true"]);

@@ -599,6 +599,8 @@ test("work on another computer shows its last known state, and never a guess", (
 		[job("2 RUNNING, 1 PENDING"), machine(), "● lab job 101 2 running, 1 pending 2 GPU 10m"],
 		[job("FAILED", { phase: "failed", progress: { state: "ended", code: 3 } }), machine(), "✗ lab job 101 failed 2 GPU 9m"],
 		[job("COMPLETED", { phase: "succeeded", progress: { state: "ended", code: 0 } }), machine(), "✓ lab job 101 completed 2 GPU 9m"],
+		// Cancelled for a limit: it still says "on hold", and never began.
+		[{ ...job("", { phase: "failed", progress: { state: "never" } }), slurm: { job: "101", held: true, state: "", rows: [] } }, machine(), "✗ lab job 101 never started 9m"],
 		// Out of reach is no failure.
 		[job("RUNNING"), machine({ state: "offline" }), "! lab job 101 running 2 GPU offline, seen 1m ago"],
 		[job("", { slurm: null, command: "python train.py" }), machine(), "● lab python train.py 10m"],
@@ -609,6 +611,10 @@ test("work on another computer shows its last known state, and never a guess", (
 		assert.equal(compact(view, theme, 100, now).join("\n"), want);
 		assert.match(column(view, theme, 70, 60, now).join("\n"), new RegExp(`\n ${want.replace(/[()?]/g, "\\$&")}\n`));
 	}
+	// The title counts the work itself, whatever the machine is now.
+	const all = [job("RUNNING"), job("FAILED", { phase: "failed", progress: { state: "ended", code: 3 } }), job("", { slurm: null, phase: "unknown", progress: { state: "lost" } })];
+	const away = { ...heavy(), runs: [], elsewhere: { work: all, machines: [machine({ state: "offline" })] } };
+	assert.match(column(away, theme, 70, 60, now).join("\n"), /\n commands · 1 running · 1 failed\n/);
 	// The words are the core's; the how-to is added where it is asked for.
 	assert.deepEqual(elsewhere("  lab: offline"), ["Other computers (oms_machines: how to use them):", "  lab: offline"]);
 	const how = elsewhere("  lab: offline", true)[0] ?? "";

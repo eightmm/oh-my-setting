@@ -13,10 +13,21 @@ fn names_that_hold_secrets_are_known_also_quoted_or_in_a_key_directory() {
         ".ssh/config",
         "home/.gnupg/pubring.kbx",
         ".netrc",
+        ".kube/config",
+        "home/.docker/config.json",
+        "client_secret_1.json",
+        ".env_prod",
+        ".env.sh",
     ] {
         assert!(private(name), "{name}");
     }
-    for name in [".env.example", "src/env.rs", "ssh/config", "notes.txt"] {
+    for name in [
+        ".env.example",
+        "src/env.rs",
+        "ssh/config",
+        "notes.txt",
+        ".docker/compose.yml",
+    ] {
         assert!(!private(name), "{name}");
     }
 }
@@ -43,6 +54,8 @@ async fn an_edit_of_a_private_file_is_not_sent_and_still_tells_runs_apart() {
     let three = sendable(&repo, &index).await.unwrap();
     let id = async |name: &str| tree(&repo, name).await.unwrap();
     assert_ne!(id(&two.here).await, id(&three.here).await);
+    // Settings of the environment are no source, whatever the ending.
+    assert!(!is_source("a/.env.sh") && is_source("secrets.sh"));
     // Source that only has such a name goes as it is.
     sh(&repo, "echo two > credentials.py");
     let source = sendable(&repo, &index).await.unwrap();

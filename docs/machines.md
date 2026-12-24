@@ -96,7 +96,7 @@ In Pi you just say so; the agent finds the machines, limits and commands in `oms
 their own, which no branch sees, and sent straight to the machine with Git. It runs in a clean copy of
 that commit, so nobody's working tree there is touched and the record says which code ran.
 New files Git does not ignore go along; those that look private, such as `.env`, stay and are
-named. So does your edit of a tracked `.env` or key file: its committed text goes. Data,
+named. So does your edit of a tracked `.env` (also `.env.sh`) or key file: its committed text goes. Data,
 environments and everything ignored stay where they are: use `$OMS_DATA`.
 Submodules arrive empty and Git LFS files as pointers. The code goes over SSH to your machine only,
 never through a hosting service.
@@ -104,7 +104,7 @@ never through a hosting service.
 **Data stays where it is.** OMS copies none. `--data SET@VERSION` takes a dataset registered for that
 machine, looks before anything begins whether it can be read there, and puts its place into `$OMS_DATASET` and
 its name into `$OMS_DATASET_ID`. When the dataset has a file `VERSION`, its first line must be the version you
-asked for, or nothing starts. Without that file the run is recorded as `version not checked`. For a Slurm job
+asked for, or nothing starts; an empty or unreadable one starts nothing either. Without that file the run is recorded as `version not checked`. For a Slurm job
 the login node looks, so the path must be the same on the compute nodes. Records and
 benchmarks keep the name.
 
@@ -114,9 +114,9 @@ directory. A transfer that breaks goes on where it stopped, a file gets its name
 where Git is here its checksum must be that of the file there. A file that came is not sent again and never
 replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
 directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
-the files that match come by themselves when `on` or `attach` follows a run to its end, unless they were there before it
-began. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
-nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. More than 10 GB
+the files that match come by themselves once a run has ended: when `on` or `attach` follows it, and also when an open Pi
+or the agent looks and finds it ended. Files that were there before the run got its copy do not come. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
+nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. More than 10 GB
 of fetched files here stop this, not `--get`. OMS deletes none of them; `oms storage` says how many there are.
 
 Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
@@ -182,7 +182,8 @@ somebody has released meanwhile is left alone. If nobody can check it, a job sta
 and `attach`, or the next look at that project's jobs, checks again, unless the machine may not be
 used any more. The same command on the same code is not submitted twice while
 the first one waits or runs, unless you add `--again`; nor while `sbatch` gave no answer and
-nobody can tell whether Slurm has the job.
+nobody can tell whether Slurm has the job. That takes three looks at a queue without it, the first
+no sooner than five minutes after the submission.
 
 For a held job on this cluster or an explicit `attach --stop`, a saved number or an
 accounting row alone does not authorize release or cancellation. OMS checks the live
@@ -195,7 +196,8 @@ These limits stop mistakes. They are no wall: whoever may run commands as you ca
 `salloc`, and Slurm's own limits for your account always count.
 
 OMS looks at its jobs with one connection and one `squeue` per cluster, at most every two minutes
-while any of them lives, once for all sessions, and not at all otherwise. A job `squeue`
+while any of them lives, once for all sessions, and not at all otherwise. A submission that got no answer
+takes a connection of its own to settle. A job `squeue`
 has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
 failed, and while the accounting is out of reach it stays open. For an array, OMS
 remembers observed task indices across restarts, even when the display retains only
@@ -242,14 +244,17 @@ by itself: no HUD frame and no timer, only you or the agent, through `oms_machin
 `--gpus` (with `--gpu-type`, `--vram-gb`), `--cpus`, `--memory-gb`, `--hours` and
 `--data SET@VERSION`, together or alone, rank candidates, not reservations: clusters and your
 other machines. Machines ruled out by the project, `[machines.NAME.submit]`, another version of the
-dataset or existing OMS allocations are not contacted.
+dataset, one registered nowhere, or existing OMS allocations are not contacted.
 A job must fit one node of a permitted partition that is up, with its GPUs, processors and
-memory together, and the time limit. OMS does not add up nodes or overlapping partitions or treat
+memory together, the most that the partition gives of a node, and the time limit. Where all such nodes are
+down, drained or reserved, the answer is `unknown`. OMS does not add up nodes or overlapping partitions or treat
 different models on one node as the same GPU. On a machine without Slurm, what is in use now does
-not count, as nothing queues there. It lists potential fits first, then unknowns,
+not count, as nothing queues there, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
 then exclusions. Within a tier it prefers enough free now, then a machine
 whose data was checked, then one where it is only registered, then more free GPUs (or processors)
 and finally the machine name. A busy partition may still fit later. This computer is not listed.
+
+`--gpu-type` is the name Slurm gives it, or words of the card's name elsewhere: `a100`, `rtx3090`.
 
 A missing reading, incomplete job array, or unverified allocation on a
 configured account cannot establish eligibility. The free count is conservative

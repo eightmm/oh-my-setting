@@ -1,7 +1,7 @@
 //! `oms on`, `attach` and `machines`: work on the user's other computers.
 use crate::Command;
 use oms_core::{
-    config::{Config, Paths},
+    config::{Config, Paths, Project},
     machines,
     remote::{self, Asked, Event, Progress, Record, facts},
     scrub,
@@ -101,7 +101,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             name: Some(name),
             refresh,
             ..
-        } => return look(&store, &cfg, &name, refresh, json).await,
+        } => return look(&store, &cfg, &cwd, &name, refresh, json).await,
         Command::Machines { discover: true, .. } => return discover(&store, &cfg, json).await,
         other => {
             if matches!(other, Command::Machines { refresh: true, .. }) {
@@ -175,11 +175,12 @@ fn whereabouts(record: &Record) -> String {
 async fn look(
     store: &Store,
     cfg: &Config,
+    cwd: &Path,
     name: &str,
     refresh: bool,
     json: bool,
 ) -> Result<ExitCode> {
-    let machine = machines::allowed(cfg, name, false)?;
+    let machine = machines::allowed(cfg, name, Project::load(cwd)?.bars(name))?;
     // Someone waits for it: a failure a moment ago does not keep it from trying.
     let failed = facts::kept(store, name, machine).is_some_and(|k| k.error.is_some());
     let reading = facts::probe(store, name, machine, refresh || failed).await?;

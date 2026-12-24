@@ -416,7 +416,9 @@ fn gpu_type(texts: &[&str]) -> Option<String> {
                 .iter()
                 .find_map(|p| item.strip_prefix(p))?;
             let kind = rest.split(['=', ':', '(']).next()?;
-            let count = kind.bytes().all(|b| b.is_ascii_digit());
+            // A model may be only a number, as `3090`; then more follows.
+            let count = kind.bytes().all(|b| b.is_ascii_digit())
+                && !rest[kind.len()..].starts_with([':', '=']);
             (!count).then(|| plain(kind))
         })
         .next()
@@ -427,6 +429,8 @@ fn gpu_type(texts: &[&str]) -> Option<String> {
 /// of an array waits in both, and only `squeue` knows the range it belongs to.
 pub fn accounted(text: &str) -> Vec<Listed> {
     let mut all = BTreeMap::new();
+    // Where no job names one, the accounting may only not track them.
+    let tracked = text.contains("gres/gpu");
     for (_, is_part, tres, job) in text.lines().filter_map(row) {
         let ended = matches!(
             job.phase(),
@@ -440,7 +444,7 @@ pub fn accounted(text: &str) -> Vec<Listed> {
             false => (job.task.clone(), None),
         };
         // What was given to it, and no GPU among it.
-        let gpus = job.gpus.or((!tres.is_empty()).then_some(0));
+        let gpus = job.gpus.or((tracked && !tres.is_empty()).then_some(0));
         let job = Job { task, gpus, ..job };
         let key = (job.id.clone(), job.task.clone(), part.clone());
         all.insert(key, Listed { job, part });
@@ -512,6 +516,9 @@ pub struct Node {
     pub free_mb: Option<u64>,
     /// None when nobody can read what Slurm says of them.
     pub gpus: Option<Vec<Cards>>,
+    /// Busy, idle or asleep: it takes jobs again by itself. One that is down, drained
+    /// or reserved does not.
+    pub serves: bool,
     /// So many are like this.
     pub count: u64,
 }
@@ -554,8 +561,16 @@ pub struct Nodes {
     pub partitions: Vec<Partition>,
 }
 
-/// Each partition of `scontrol show partition -o`, and whether all are admitted.
-fn admitted(text: &str) -> BTreeMap<String, bool> {
+/// What one line of `scontrol show partition -o` says beyond `sinfo`.
+struct Rules {
+    /// All are admitted.
+    open: bool,
+    /// The most a job may have of one node.
+    cpus: Option<u64>,
+    memory_mb: Option<u64>,
+}
+
+fn rules(text: &str) -> BTreeMap<String, Rules> {
     let one = |line: &str| {
         let pairs = || line.split_whitespace().filter_map(|w| w.split_once('='));
         let (_, name) = pairs().find(|(key, _)| *key == "PartitionName")?;
@@ -564,7 +579,13 @@ fn admitted(text: &str) -> BTreeMap<String, bool> {
             "AllowAccounts" | "AllowQos" => value != "ALL",
             _ => key.starts_with("Deny") && !["", "(null)"].contains(&value),
         });
-        Some((plain(name), !limited))
+        let most = |of| pairs().find(|(key, _)| *key == of)?.1.parse().ok();
+        let rules = Rules {
+            open: !limited,
+            cpus: most("MaxCPUsPerNode"),
+            memory_mb: most("MaxMemPerNode"),
+        };
+        Some((plain(name), rules))
     };
     text.lines().filter_map(one).collect()
 }
@@ -588,7 +609,7 @@ pub fn sinfo(code: i32, text: &str) -> Result<Nodes, String> {
 
 pub fn nodes(text: &str) -> Nodes {
     let (rows, settings) = text.split_once('\u{1d}').unwrap_or((text, ""));
-    let admitted = admitted(settings);
+    let rules = rules(settings);
     let mut all: BTreeMap<(String, String), Gpus> = BTreeMap::new();
     let mut partitions: BTreeMap<String, Partition> = BTreeMap::new();
     for line in rows.lines() {
@@ -610,9 +631,11 @@ pub fn nodes(text: &str) -> Nodes {
         };
         let states = ["idle", "mixed", "allocated", "completing"];
         let up = available == "up";
-        let usable = up
-            && states.contains(&state.trim_end_matches(['*', '~', '#', '+', '-', '$', '@']))
-            && !state.ends_with(['*', '-', '$', '@']);
+        let word = state.trim_end_matches(['*', '~', '#', '%', '!', '+', '-', '$', '@', '^']);
+        let sleeps = ["planned", "powered_down", "powering_down", "powering_up"];
+        let serves =
+            (states.contains(&word) || sleeps.contains(&word)) && !state.ends_with(['*', '$']);
+        let usable = up && states.contains(&word) && !state.ends_with(['*', '-', '$', '@']);
         let name = plain(name.trim_end_matches('*'));
         let number = |t: &str| t.parse::<u64>().ok();
         // As `squeue` and `sacct` say it.
@@ -635,7 +658,7 @@ pub fn nodes(text: &str) -> Nodes {
             cpus_idle: None,
             cpus: None,
             memory_mb: None,
-            open: admitted.get(&name).copied(),
+            open: rules.get(&name).map(|r| r.open),
             nodes: Vec::new(),
         });
         if partition.limit != limit {
@@ -647,6 +670,7 @@ pub fn nodes(text: &str) -> Nodes {
             memory_mb: memory,
             free_mb: if usable { free_mb } else { Some(0) },
             gpus: None,
+            serves,
             count: 1,
         });
         let Some(mut available) = cards(gres) else {
@@ -707,6 +731,18 @@ pub fn nodes(text: &str) -> Nodes {
         (p.cpus_idle, p.cpus) = (sum(|n| n.cpus_idle), sum(|n| n.cpus));
         let memory: Option<Vec<_>> = p.nodes.iter().map(|n| n.memory_mb).collect();
         p.memory_mb = memory.and_then(|all| all.into_iter().min());
+        // A job gets no more of a node than the partition gives, however large it is.
+        if let Some(rules) = rules.get(&p.name) {
+            let cap = |has: &mut Option<u64>, most: Option<u64>| {
+                *has = has.map(|n| most.map_or(n, |most| n.min(most)));
+            };
+            for node in &mut p.nodes {
+                cap(&mut node.cpus, rules.cpus);
+                cap(&mut node.cpus_idle, rules.cpus);
+                cap(&mut node.memory_mb, rules.memory_mb);
+                cap(&mut node.free_mb, rules.memory_mb);
+            }
+        }
         p.nodes.sort();
         p.nodes.dedup_by(|next, kept| {
             next.count = kept.count;
@@ -868,6 +904,9 @@ mod tests {
             ("cpu=2,gres/gpu:6000ada", Some("6000ada")),
             ("cpu=2,mem=1G,node=1,gres/gpu=2", None),
             ("gres/gpu:2", None),
+            ("gres/gpu:2(IDX:0-1)", None),
+            ("gres/gpu:3090:2", Some("3090")),
+            ("cpu=2,gres/gpu=1,gres/gpu:3090=1", Some("3090")),
             ("cpu=2,mem=1G", None),
         ];
         for (tres, kind) in kinds {
@@ -940,6 +979,9 @@ mod tests {
         assert_eq!(all[0].job.gpu_type.as_deref(), Some("a100"));
         let counts: Vec<_> = all.iter().map(|l| l.job.gpus).collect();
         assert_eq!(counts, [Some(1), Some(0), Some(1), Some(0)]);
+        // An accounting that names none anywhere may only not track them.
+        let row = "7~COMPLETED~gpu~1~8~cpu=8,node=1~00:10:00~01:00:00~1797000000~N/A~N/A~0:0~/w~x";
+        assert_eq!(history(&row.replace('~', "\u{1f}"))[0].gpus, None);
 
         // As 23.11 prints `sinfo -N`: a node drained, one without GPUs, a partition of
         // two kinds and one that is down.
@@ -952,7 +994,7 @@ mod tests {
             "off~down~idle~0/8/0/8~64000~0~gpu:a100:4~gpu:a100:0(IDX:N/A)~1-00:00:00~",
             "both~up~idle~0/8/0/8~64000~0~gpu:a:2,gpu:b:4~gpu:a:0,gpu:b:0~1-00:00:00~",
         ];
-        let settings = "\u{1d}\nPartitionName=gpu AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL\n\
+        let settings = "\u{1d}\nPartitionName=gpu AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL MaxCPUsPerNode=4 MaxMemPerNode=UNLIMITED\n\
                         PartitionName=cpu AllowGroups=ALL AllowAccounts=lab AllowQos=ALL\n\
                         PartitionName=off AllowAccounts=ALL DenyQos=low";
         let read = nodes(&(rows.join("\n").replace('~', "\u{1f}") + "\n" + settings));
@@ -985,9 +1027,22 @@ mod tests {
             own,
             [
                 (Some(0), card("a100", 4, 0)),
-                (Some(63000), card("a100", 4, 3)),
                 (Some(32000), card("a100", 4, 4)),
+                (Some(63000), card("a100", 4, 3)),
                 (Some(64000), card("v100", 2, 2)),
+            ]
+        );
+        // No job gets more of a node than its partition gives; one that is drained does
+        // not come back by itself.
+        let own = read.partitions[2].nodes.iter();
+        let own: Vec<_> = own.map(|n| (n.cpus, n.cpus_idle, n.serves)).collect();
+        assert_eq!(
+            own,
+            [
+                (Some(4), Some(0), false),
+                (Some(4), Some(4), true),
+                (Some(4), Some(4), true),
+                (Some(4), Some(4), true),
             ]
         );
         assert_eq!(read.partitions[1].nodes[0].gpus, Some(vec![]));
