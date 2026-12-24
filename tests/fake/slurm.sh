@@ -74,8 +74,15 @@ sacct)
 	done
 	;;
 scancel) [ "$1" != -M ] || shift 2; [ -e scancel.later ] || sed -i 1s/.*/CANCELLED/ "$1" ;;
-scontrol) sed -i 2s/.*/Priority/ "$2" ;;
+scontrol)
+	[ "$1" = show ] || { sed -i 2s/.*/Priority/ "$2"; exit; }
+	printf 'PartitionName=%s AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL\n' gpu cpu ;;
 sinfo)
-	case " $* " in *" -o "*) printf 'partition\037gpu\037up\0371-00:00:00\0376/2/0/8\03764000\n'; exit ;; esac
-	printf 'gpu\037mixed\037gpu:a100:4\037gpu:a100:1(IDX:0)\0371-00:00:00\037\ngpu\037down*\037gpu:a100:4\037gpu:a100:0(IDX:N/A)\0371-00:00:00\037\n' ;;
+	[ ! -f slow.sinfo ] || sleep "$(cat slow.sinfo)"
+	printf '%s\037' gpu up mixed 2/2/0/4 64000 1000 gpu:a100:4 'gpu:a100:1(IDX:0)' 1-00:00:00
+	echo
+	printf '%s\037' gpu up 'down*' 0/0/4/4 64000 0 gpu:a100:4 'gpu:a100:0(IDX:N/A)' 1-00:00:00
+	echo
+	printf '%s\037' cpu up idle 0/16/0/16 128000 0 '(null)' gpu:0 7-00:00:00
+	echo ;;
 esac

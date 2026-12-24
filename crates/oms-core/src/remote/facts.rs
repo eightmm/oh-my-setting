@@ -6,7 +6,7 @@ use crate::{
     cache::{self, Reading},
     config::Machine,
     scrub,
-    slurm::{self, Gpus},
+    slurm::{self, Gpus, Partition},
     store::Store,
     types::Result,
 };
@@ -21,7 +21,7 @@ const LOAD: i64 = 60;
 /// For the whole look, less than another session waits for it.
 const PATIENCE: Duration = Duration::from_secs(45);
 /// Of a kept reading: another shape has another name.
-const SCHEMA: &str = "probe1";
+const SCHEMA: &str = "probe2";
 const SEPARATOR: char = '\u{1f}';
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +42,9 @@ pub enum GpuState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
     pub name: String,
-    /// No program computes on it.
+    /// No program computes on it and at most 1 GB of its memory is in use. None when
+    /// no program is listed and that is not so: in a container the list can come back
+    /// empty.
     pub free: Option<bool>,
     pub memory_mb: Option<u64>,
     pub used_mb: Option<u64>,
@@ -58,18 +60,6 @@ pub struct Room {
     pub state: String,
     pub free_kb: Option<u64>,
     pub total_kb: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Partition {
-    pub name: String,
-    pub up: bool,
-    pub limit: String,
-    /// CPUs that no job has on nodes that take jobs, and all of them.
-    pub cpus_idle: Option<u64>,
-    pub cpus: Option<u64>,
-    /// The least of a node.
-    pub memory_mb: Option<u64>,
 }
 
 /// An account that may be charged, with what Slurm lets it use.
@@ -107,6 +97,8 @@ pub struct Facts {
     /// Of the cluster behind it; the fields above are those of the login node.
     pub partitions: Vec<Partition>,
     pub nodes: Vec<Gpus>,
+    /// Why `sinfo` showed neither.
+    pub nodes_error: Option<String>,
     pub accounts: Vec<Account>,
     /// The connection ended before all was said.
     pub incomplete: Option<String>,
@@ -177,19 +169,6 @@ impl Facts {
                     free_kb: whole(free),
                     total_kb: whole(total),
                 }),
-                ["partition", name, up, limit, cpus, memory] => {
-                    // Allocated, idle, other and total.
-                    let cpus: Vec<_> = cpus.split('/').map(whole).collect();
-                    let count = |at: usize| cpus.get(at).copied().flatten();
-                    f.partitions.extend(some(name).map(|name| Partition {
-                        name,
-                        up: up == "up",
-                        limit: some(limit).unwrap_or_else(|| "unknown".into()),
-                        cpus_idle: count(1),
-                        cpus: count(3),
-                        memory_mb: whole(memory.trim_end_matches('+')),
-                    }));
-                }
                 ["account", name, partition, qos] => {
                     f.accounts.extend(some(name).map(|name| Account {
                         name,
@@ -201,7 +180,11 @@ impl Facts {
             }
         }
         for (card, id) in f.cards.iter_mut().zip(&ids) {
-            card.free = busy.as_ref().map(|b| !b.contains(&id.as_str()));
+            let idle = card.used_mb.is_some_and(|mb| mb <= 1024);
+            card.free = busy.as_ref().and_then(|b| match b.contains(&id.as_str()) {
+                true => Some(false),
+                false => idle.then_some(true),
+            });
         }
         f
     }
@@ -341,7 +324,13 @@ impl Facts {
                 p.limit,
             ));
         }
-        out.extend(slurm::partitions(&self.nodes));
+        let gpus = self.nodes.iter().filter(|g| g.total > 0);
+        out.extend(gpus.map(|g| format!("{}{}", g.line(), old(LOAD))));
+        out.extend(
+            self.nodes_error
+                .as_ref()
+                .map(|why| format!("partitions unknown: sinfo: {why}")),
+        );
         let accounts = self.accounts.iter().take(10).map(|a| {
             let only = a.partition.as_ref().map(|p| format!(" on {p}"));
             let qos = (!a.qos.is_empty()).then(|| format!(" (QoS {})", a.qos.join(", ")));
@@ -444,16 +433,22 @@ async fn ask(link: &Link<'_>) -> Result<Facts> {
         ("DATA", m.data.as_deref().unwrap_or_default()),
         ("SCRATCH", m.scratch.as_deref().unwrap_or_default()),
     ];
-    let (mut computer, mut end) = (String::new(), None);
-    let mut said = |line: &str| match line.strip_prefix("here ") {
-        Some(name) => computer = name.into(),
-        None => end = Some(word(line)),
+    let (mut computer, mut end, mut sinfo) = (String::new(), None, None);
+    let mut said = |line: &str| match line.split_once(' ') {
+        Some(("here", name)) => computer = name.into(),
+        Some(("sinfo", code)) => sinfo = code.parse().ok(),
+        _ => end = Some(word(line)),
     };
     let (contact, parts) = link
         .parts(&vars, &["facts", "nodes"], PATIENCE, &mut said)
         .await?;
     let mut facts = Facts::read(parts.get("facts").map_or("", String::as_str));
-    facts.nodes = slurm::gpus(parts.get("nodes").map_or("", String::as_str));
+    let nodes = parts.get("nodes").map_or("", String::as_str);
+    match sinfo.map(|code| slurm::sinfo(code, nodes)) {
+        Some(Ok(nodes)) => (facts.nodes, facts.partitions) = (nodes.gpus, nodes.partitions),
+        Some(Err(why)) => facts.nodes_error = Some(why),
+        None => {}
+    }
     facts.computer = scrub::plain(&computer).into_owned();
     match settled(contact, end) {
         Ok(_) => Ok(facts),
@@ -474,9 +469,10 @@ mod tests {
     fn what_a_machine_does_not_say_stays_unknown() {
         let text = "arch~x86_64\ncpu~\ncores~0\nthreads~8\ngpus~works~\n\
             gpu~G1, NVIDIA A100, 40960, 1024, 7, 550.1\ngpu~G2, NVIDIA A100, 40960, 0, [N/A], 550.1\n\
-            gpu~G3, RTX 6000, [N/A], [N/A], 0, 550.1\nprograms~read\nprogram~G1\ncuda~12.4\ntool~python3~3.12.1\n\
+            gpu~G3, RTX 6000, [N/A], 0, 0, 550.1\ngpu~G4, RTX 6000, [N/A], 22528, 0, 550.1\n\
+            programs~read\nprogram~G1\ncuda~12.4\ntool~python3~3.12.1\n\
             room~data~missing~~\nroom~root~writable~2097152~20971520\n\
-            partition~gpu~up~1-00:00:00~6/2/0/8~64000+\naccount~lab~~normal,long\nnew~1~2~3";
+            account~lab~~normal,long\nnew~1~2~3";
         let f = Facts::read(&text.replace('~', "\u{1f}"));
         assert_eq!(
             (f.cores, &f.cpu, f.memory_kb, f.load),
@@ -484,32 +480,41 @@ mod tests {
         );
         assert_eq!(
             f.kinds(),
-            ["2 x NVIDIA A100 (40 GB)", "1 x RTX 6000 (memory unknown)"]
+            ["2 x NVIDIA A100 (40 GB)", "2 x RTX 6000 (memory unknown)"]
         );
-        assert_eq!((f.cards[1].busy_percent, f.cards[2].used_mb), (None, None));
-        assert_eq!(
-            (f.partitions[0].cpus_idle, f.partitions[0].cpus),
-            (Some(2), Some(8))
-        );
+        assert_eq!((f.cards[1].busy_percent, f.cards[3].free), (None, None));
         let now = f.lines(0, false).join("\n");
         for part in [
             "CPU unknown: unknown cores, 8 threads, load unknown",
             "memory unknown, available unknown",
-            "driver 550.1 (runs CUDA up to 12.4); in use, 1.0 GB used, 7% busy | free, 0.0 GB used | free, 0% busy",
+            "driver 550.1 (runs CUDA up to 12.4); in use, 1.0 GB used, 7% busy | free, 0.0 GB used | free, 0.0 GB used, 0% busy | use unknown, 22 GB used, 0% busy",
             "no CUDA toolkit found",
             "data is not there",
             "root: 2.0 GB of 20 GB free",
-            "partition gpu: 2 of 8 CPUs idle, 62 GB a node, limit 1-00:00:00",
             "accounts: lab (QoS normal, long)",
         ] {
             assert!(now.contains(part), "{part}\n{now}");
         }
         let later = f.lines(3600, true).join("\n");
         assert!(
-            later.contains("2 of 8 CPUs idle then") && later.contains("login node"),
+            later.contains("load unknown then") && later.contains("login node"),
             "{later}"
         );
         assert!(later.contains("root: 2.0 GB of 20 GB free then"), "{later}");
+        let rows = "gpu~up~mixed~2/2/0/4~64000~0~gpu:a100:4~gpu:a100:1~1-00:00:00~";
+        let nodes = slurm::nodes(&rows.replace('~', "\u{1f}"));
+        let cluster = Facts {
+            nodes: nodes.gpus,
+            partitions: nodes.partitions,
+            ..Facts::default()
+        };
+        let now = cluster.lines(3600, true).join("\n");
+        for part in [
+            "partition gpu: 2 of 4 CPUs idle then, 62 GB a node, limit 1-00:00:00",
+            "gpu: 3 of 4 a100 GPUs free on 1 nodes, at most 3 on one, limit 1-00:00:00 then",
+        ] {
+            assert!(now.contains(part), "{part}\n{now}");
+        }
         let smi = Facts::read("gpus\u{1f}fails\u{1f}no driver");
         assert!(
             smi.lines(0, false)

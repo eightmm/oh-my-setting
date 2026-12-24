@@ -1,6 +1,6 @@
 //! Jobs of the user on a Slurm cluster, read from the output of its own programs.
 //! Every field may be missing: what Slurm does not say is not made up here.
-use crate::config::Submit;
+use crate::{config::Submit, scrub};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -379,28 +379,6 @@ pub fn beyond(limits: &Submit, id: &str, jobs: &[&Job]) -> Option<String> {
     }
 }
 
-/// What the nodes of each partition have, for whoever chooses where to submit.
-/// Free is what is not given to a job; whether a job starts is up to Slurm.
-pub fn partitions(gpus: &[Gpus]) -> Vec<String> {
-    gpus.iter()
-        .map(|g| {
-            let kind = if g.kind.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", g.kind)
-            };
-            let cards = match g.total {
-                0 => String::new(),
-                n => format!(", {} of {n}{kind} GPUs not in use", g.free),
-            };
-            format!(
-                "{}: {} nodes{cards}, limit {}",
-                g.partition, g.nodes, g.limit
-            )
-        })
-        .collect()
-}
-
 /// A row of the user's own view: a job with the part of a heterogeneous job, where
 /// it is one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -477,25 +455,146 @@ fn cards(text: &str) -> Option<BTreeMap<&str, u64>> {
     Some(counts)
 }
 
-pub fn gpus(text: &str) -> Vec<Gpus> {
+impl Gpus {
+    pub fn line(&self) -> String {
+        let kind = match self.kind.as_str() {
+            "" => String::new(),
+            kind => format!(" {kind}"),
+        };
+        format!(
+            "{}: {} of {}{kind} GPUs free on {} nodes, at most {} on one, limit {}",
+            self.partition, self.free, self.total, self.nodes, self.most_on_one, self.limit
+        )
+    }
+}
+
+/// One node of a partition. A partition that is down, like a node that takes no jobs,
+/// has nothing free.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Node {
+    pub cpus_idle: Option<u64>,
+    pub cpus: Option<u64>,
+    pub memory_mb: Option<u64>,
+    /// Memory that no job was given.
+    pub free_mb: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Partition {
+    pub name: String,
+    pub up: bool,
+    pub limit: String,
+    /// Of all its nodes; None when one of them does not say.
+    pub cpus_idle: Option<u64>,
+    pub cpus: Option<u64>,
+    /// The least of a node.
+    pub memory_mb: Option<u64>,
+    /// False when only some accounts, groups or QoS are admitted.
+    pub open: Option<bool>,
+    pub nodes: Vec<Node>,
+}
+
+/// What `sinfo -N` showed of a cluster, and what `scontrol` added.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nodes {
+    pub gpus: Vec<Gpus>,
+    pub partitions: Vec<Partition>,
+}
+
+/// Each partition of `scontrol show partition -o`, and whether all are admitted.
+fn admitted(text: &str) -> BTreeMap<String, bool> {
+    let one = |line: &str| {
+        let pairs = || line.split_whitespace().filter_map(|w| w.split_once('='));
+        let (_, name) = pairs().find(|(key, _)| *key == "PartitionName")?;
+        let limited = pairs().any(|(key, value)| match key {
+            "AllowAccounts" | "AllowQos" | "AllowGroups" => value != "ALL",
+            _ => key.starts_with("Deny") && !["", "(null)"].contains(&value),
+        });
+        Some((plain(name), !limited))
+    };
+    text.lines().filter_map(one).collect()
+}
+
+/// The answer to `sinfo`, by the code it ended with: what it shows, or why nothing.
+pub fn sinfo(code: i32, text: &str) -> Result<Nodes, String> {
+    match code {
+        0 => Ok(nodes(text)),
+        124 => Err("no answer in 8 s".into()),
+        _ => {
+            let words = scrub::redact(text.trim());
+            let words = plain(&words.split_whitespace().collect::<Vec<_>>().join(" "));
+            let words = words.strip_prefix("sinfo: ").unwrap_or(&words);
+            Err(match words {
+                "" => format!("exit code {code}"),
+                _ => words.into(),
+            })
+        }
+    }
+}
+
+pub fn nodes(text: &str) -> Nodes {
+    let (rows, settings) = text.split_once('\u{1d}').unwrap_or((text, ""));
+    let admitted = admitted(settings);
     let mut all: BTreeMap<(String, String), Gpus> = BTreeMap::new();
-    for line in text.lines() {
+    let mut partitions: BTreeMap<String, Partition> = BTreeMap::new();
+    for line in rows.lines() {
         let parts: Vec<_> = line.split(SEPARATOR).collect();
-        let &[name, state, gres, used, limit, ""] = &parts[..] else {
+        let &[
+            name,
+            available,
+            state,
+            cpus,
+            memory,
+            allocated,
+            gres,
+            used,
+            limit,
+            "",
+        ] = &parts[..]
+        else {
             continue;
         };
+        let states = ["idle", "mixed", "allocated", "completing"];
+        let up = available == "up";
+        let usable = up
+            && states.contains(&state.trim_end_matches(['*', '~', '#', '+', '-', '$', '@']))
+            && !state.ends_with(['*', '-', '$', '@']);
+        let name = plain(name.trim_end_matches('*'));
+        let number = |t: &str| t.parse::<u64>().ok();
+        // Allocated, idle, other and total.
+        let cpus: Vec<_> = cpus.split('/').map(number).collect();
+        let count = |at: usize| cpus.get(at).copied().flatten();
+        let memory = number(memory);
+        let free_mb = memory
+            .zip(number(allocated))
+            .map(|(all, given)| all.saturating_sub(given));
+        let partition = partitions.entry(name.clone()).or_insert_with(|| Partition {
+            name: name.clone(),
+            up,
+            limit: plain(limit),
+            cpus_idle: None,
+            cpus: None,
+            memory_mb: None,
+            open: admitted.get(&name).copied(),
+            nodes: Vec::new(),
+        });
+        if partition.limit != limit {
+            partition.limit = "unknown".into();
+        }
+        partition.nodes.push(Node {
+            cpus_idle: if usable { count(1) } else { Some(0) },
+            cpus: count(3),
+            memory_mb: memory,
+            free_mb: if usable { free_mb } else { Some(0) },
+        });
         let Some(mut available) = cards(gres) else {
             continue;
         };
         if available.is_empty() {
-            available.insert("", 0); // Keep CPU-only partitions in the machine view.
+            available.insert("", 0); // Says that the partition has none.
         }
         let used = cards(used).unwrap_or_default();
         let typed = used.keys().all(|kind| available.contains_key(kind));
-        let up = ["idle", "mixed", "allocated", "completing"];
-        let usable = up.contains(&state.trim_end_matches(['*', '~', '#', '+', '-', '$', '@']))
-            && !state.ends_with(['*', '-', '$', '@']);
-        let name = plain(name.trim_end_matches('*'));
         for (kind, total) in available {
             let place = all
                 .entry((name.clone(), plain(kind)))
@@ -522,14 +621,27 @@ pub fn gpus(text: &str) -> Vec<Gpus> {
             };
             place.nodes += 1;
             let Some(sum) = place.total.checked_add(total) else {
-                return Vec::new();
+                return Nodes::default();
             };
             place.total = sum;
             place.free += free;
             place.most_on_one = place.most_on_one.max(free);
         }
     }
-    all.into_values().collect()
+    for p in partitions.values_mut() {
+        let sum = |of: fn(&Node) -> Option<u64>| {
+            p.nodes
+                .iter()
+                .try_fold(0u64, |n, node| n.checked_add(of(node)?))
+        };
+        (p.cpus_idle, p.cpus) = (sum(|n| n.cpus_idle), sum(|n| n.cpus));
+        let memory: Option<Vec<_>> = p.nodes.iter().map(|n| n.memory_mb).collect();
+        p.memory_mb = memory.and_then(|all| all.into_iter().min());
+    }
+    Nodes {
+        gpus: all.into_values().collect(),
+        partitions: partitions.into_values().collect(),
+    }
 }
 
 #[cfg(test)]
@@ -741,21 +853,48 @@ mod tests {
         let counts: Vec<_> = all.iter().map(|l| l.job.gpus).collect();
         assert_eq!(counts, [Some(1), Some(0), Some(1), Some(0)]);
 
-        // As 23.11 prints `sinfo -N`: a node drained, one without GPUs, a partition of two kinds.
-        let nodes = [
-            "gpu*~mixed~gpu:a100:4(S:0-1)~gpu:a100:1(IDX:0)~1-00:00:00~",
-            "gpu*~idle~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
-            "gpu*~drained~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
-            "gpu*~idle~gpu:v100:2~gpu:v100:0(IDX:N/A)~1-00:00:00~",
-            "cpu~idle~(null)~gpu:0~7-00:00:00~",
+        // As 23.11 prints `sinfo -N`: a node drained, one without GPUs, a partition of
+        // two kinds and one that is down.
+        let rows = [
+            "gpu*~up~mixed~2/6/0/8~64000~1000~gpu:a100:4(S:0-1)~gpu:a100:1(IDX:0)~1-00:00:00~",
+            "gpu*~up~idle~0/8/0/8~32000~0~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
+            "gpu*~up~drained~0/0/8/8~64000~0~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
+            "gpu*~up~idle~0/8/0/8~64000~0~gpu:v100:2~gpu:v100:0(IDX:N/A)~1-00:00:00~",
+            "cpu~up~idle~N/A~N/A~N/A~(null)~gpu:0~7-00:00:00~",
+            "off~down~idle~0/8/0/8~64000~0~gpu:a100:4~gpu:a100:0(IDX:N/A)~1-00:00:00~",
+            "both~up~idle~0/8/0/8~64000~0~gpu:a:2,gpu:b:4~gpu:a:0,gpu:b:0~1-00:00:00~",
         ];
-        let all = gpus(&nodes.join("\n").replace('~', "\u{1f}"));
+        let settings = "\u{1d}\nPartitionName=gpu AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL\n\
+                        PartitionName=cpu AllowGroups=ALL AllowAccounts=lab AllowQos=ALL\n\
+                        PartitionName=off AllowAccounts=ALL DenyQos=low";
+        let read = nodes(&(rows.join("\n").replace('~', "\u{1f}") + "\n" + settings));
+        let parts: Vec<_> = read
+            .partitions
+            .iter()
+            .map(|p| (&*p.name, p.up, p.nodes.len(), p.cpus_idle, p.cpus, p.open))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("both", true, 1, Some(8), Some(8), None),
+                ("cpu", true, 1, None, None, Some(false)),
+                ("gpu", true, 4, Some(22), Some(32), Some(true)),
+                ("off", false, 1, Some(0), Some(8), Some(false)),
+            ]
+        );
+        assert_eq!(read.partitions[2].memory_mb, Some(32000));
+        assert_eq!(read.partitions[2].nodes[0].free_mb, Some(63000));
+        assert_eq!(
+            sinfo(1, "sinfo: error:\n  no controller\n"),
+            Err("error: no controller".into())
+        );
+        assert_eq!(sinfo(124, ""), Err("no answer in 8 s".into()));
         // Neither an unnamed GPU with socket metadata nor a second model
         // on the same node may supply extra GPUs of the first model.
-        let mixed = "gpu~mixed~gpu:a:2,gpu:b:4~gpu:a:1(IDX:0),gpu:b:0~01:00:00~\n\
-                     other~idle~gpu:2(S:0-1)~gpu:0~UNLIMITED~"
+        let mixed = "gpu~up~mixed~1/1/0/2~1~0~gpu:a:2,gpu:b:4~gpu:a:1(IDX:0),gpu:b:0~01:00:00~\n\
+                     other~up~idle~0/2/0/2~1~0~gpu:2(S:0-1)~gpu:0~UNLIMITED~"
             .replace('~', "\u{1f}");
-        let rows = gpus(&mixed);
+        let rows = nodes(&mixed).gpus;
         assert_eq!(
             rows.iter()
                 .map(|r| (r.kind.as_str(), r.total, r.free))
@@ -763,9 +902,10 @@ mod tests {
             [("a", 2, 1), ("b", 4, 4), ("", 2, 2)]
         );
         assert_eq!(
-            partitions(&gpus(&mixed))[2],
-            "other: 1 nodes, 2 of 2 GPUs not in use, limit UNLIMITED"
+            rows[2].line(),
+            "other: 2 of 2 GPUs free on 1 nodes, at most 2 on one, limit UNLIMITED"
         );
+        let all = read.gpus;
         let seen: Vec<_> = all
             .iter()
             .map(|g| {
@@ -782,9 +922,12 @@ mod tests {
         assert_eq!(
             seen,
             [
+                ("both", "a", 1, 2, 2, 2),
+                ("both", "b", 1, 4, 4, 4),
                 ("cpu", "", 1, 0, 0, 0),
                 ("gpu", "a100", 3, 12, 7, 4),
-                ("gpu", "v100", 1, 2, 2, 2)
+                ("gpu", "v100", 1, 2, 2, 2),
+                ("off", "a100", 1, 4, 0, 0)
             ]
         );
     }

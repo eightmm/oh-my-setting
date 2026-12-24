@@ -5,10 +5,10 @@
 use crate::{
     cache::{self, Reading},
     config::{Config, Machine},
-    machines::State,
+    machines::{self, State},
     remote::{self, Contact, Link},
     scrub,
-    slurm::{self, Gpus, Listed, Phase},
+    slurm::{self, Gpus, Listed, Nodes, Phase},
     store::Store,
     types::{Failure, FailureKind, Result},
 };
@@ -35,7 +35,9 @@ struct Seen {
     odd: usize,
     accounting: Accounting,
     /// What `sinfo` showed, when it was asked.
-    nodes: Option<Vec<Gpus>>,
+    nodes: Option<Nodes>,
+    /// Why it showed nothing, when it failed or was slow.
+    nodes_error: Option<String>,
     /// `squeue` is not there.
     no_slurm: bool,
 }
@@ -156,13 +158,14 @@ async fn read(
         ("SINCE", &*since),
         ("NODES", if nodes { "1" } else { "" }),
     ];
-    let (mut seen, mut end) = (Seen::default(), None);
+    let (mut seen, mut end, mut sinfo) = (Seen::default(), None, None);
     let mut said = |line: &str| {
         let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
         match word {
             "unaccounted" => seen.accounting = Accounting::Off,
             "blind" => seen.accounting = Accounting::NoAnswer,
             "end" => end = rest.trim().parse::<i32>().ok(),
+            "sinfo" => sinfo = rest.trim().parse::<i32>().ok(),
             _ => {}
         }
     };
@@ -198,25 +201,29 @@ async fn read(
     seen.queue = rows;
     seen.odd = odd;
     seen.history = slurm::accounted(&texts.remove("history").unwrap_or_default());
-    seen.nodes = texts.remove("nodes").map(|t| slurm::gpus(&t));
+    let nodes = texts.remove("nodes").unwrap_or_default();
+    match sinfo.map(|code| slurm::sinfo(code, &nodes)) {
+        Some(Ok(nodes)) => seen.nodes = Some(nodes),
+        Some(Err(why)) => seen.nodes_error = Some(why),
+        None => {}
+    }
     Ok(seen)
 }
 
 fn key(name: &str, machine: &Machine, since: i64) -> String {
     let since = since.to_string();
-    cache::name("cluster", &[name, machine.host(name), &since])
+    let setup = machine.setup.as_deref().unwrap_or_default();
+    cache::name("cluster", &[name, machine.host(name), &since, setup])
 }
 
 /// A machine that is not asked, and why.
 fn closed(machine: &Machine) -> Option<(Status, String)> {
-    if !machine.enabled {
-        return Some((Status::Disabled, "switched off in the configuration".into()));
-    }
-    if machine.expired(crate::now()) {
-        let day = machine.until.as_deref().unwrap_or_default();
-        return Some((Status::Expired, format!("its use ended on {day}")));
-    }
-    None
+    let (state, why) = machines::closed(machine)?;
+    let status = match state {
+        State::Disabled => Status::Disabled,
+        _ => Status::Expired,
+    };
+    Some((status, why))
 }
 
 /// The status in words, as `login required`.
@@ -264,8 +271,11 @@ async fn gather<'a>(
             let task = tokio::spawn({
                 let (key, name) = (key.clone(), name.clone());
                 async move {
-                    let fresh =
-                        move |seen: &Seen, old: i64| old < age && (seen.nodes.is_some() || !nodes);
+                    let fresh = move |seen: &Seen, old: i64| {
+                        // A failure of `sinfo` is an answer too.
+                        let asked = seen.nodes.is_some() || seen.nodes_error.is_some();
+                        old < age && (asked || !nodes)
+                    };
                     let read = async |_| read(&store, &name, &machine, since, nodes).await;
                     cache::shared(&store, &key, now, fresh, read).await
                 }
@@ -386,7 +396,7 @@ fn rows(name: &str, seen: &Seen, ours: &Ours) -> Vec<Row> {
 /// runs, and what ended in the last `since` seconds.
 pub async fn jobs(store: &Store, cfg: &Config, ask: &Ask<'_>) -> Result<Overview> {
     if let Some(name) = ask.machine {
-        crate::machines::known(cfg, name)?;
+        machines::known(cfg, name)?;
     }
     // In whole hours, so that callers with other windows share a reading.
     let since = (ask.since.clamp(0, LONGEST) + 3599) / 3600 * 3600;
@@ -735,19 +745,35 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
         .as_ref()
         .map(|s| s.partitions.clone())
         .unwrap_or_default();
-    let nodes = seen.nodes.clone().unwrap_or_default();
-    let mut gpus: Vec<_> = nodes
-        .into_iter()
-        .filter(|g| g.total > 0)
-        .filter(|g| allowed.is_empty() || allowed.contains(&g.partition))
-        .collect();
     let places = match allowed.is_empty() {
         true => "any partition".to_string(),
         false => format!("partitions {}", allowed.join(", ")),
     };
-    if gpus.is_empty() {
+    if let Some(why) = &seen.nodes_error {
         fit.eligible = None;
-        fit.unknown.push(format!("sinfo names no GPUs in {places}"));
+        fit.unknown
+            .push(format!("partitions unknown: sinfo: {why}"));
+        return;
+    }
+    let nodes = seen.nodes.clone().unwrap_or_default();
+    let mut gpus: Vec<_> = nodes
+        .gpus
+        .into_iter()
+        .filter(|g| allowed.is_empty() || allowed.contains(&g.partition))
+        .collect();
+    // Every partition in question was seen, so what none of them has is not there.
+    let all_seen = !gpus.is_empty()
+        && allowed
+            .iter()
+            .all(|p| gpus.iter().any(|g| &g.partition == p));
+    gpus.retain(|g| g.total > 0);
+    if gpus.is_empty() {
+        if all_seen && want.gpus > 0 {
+            fit.why.push(format!("no GPUs in {places}"));
+        } else {
+            fit.eligible = None;
+            fit.unknown.push(format!("sinfo names no GPUs in {places}"));
+        }
         return;
     }
     let mut uncertain = false;
@@ -823,23 +849,20 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
             "you have {running} running and {waiting} waiting there"
         ));
     }
+    // Said after the verdict: a list of who is admitted may well name the user.
+    for p in nodes.partitions.iter().filter(|p| p.open == Some(false)) {
+        if gpus.iter().any(|g| g.partition == p.name) {
+            let name = &p.name;
+            fit.unknown
+                .push(format!("partition {name} admits only some accounts or QoS"));
+        }
+    }
     fit.free = gpus;
 }
 
 impl Fit {
     pub fn line(&self) -> String {
-        let free = self.free.iter().map(|g| {
-            let kind = if g.kind.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", g.kind)
-            };
-            format!(
-                "{}: {} of {}{kind} GPUs free on {} nodes, at most {} on one, limit {}",
-                g.partition, g.free, g.total, g.nodes, g.most_on_one, g.limit
-            )
-        });
-        let mut parts: Vec<String> = free.collect();
+        let mut parts: Vec<String> = self.free.iter().map(Gpus::line).collect();
         parts.extend(self.unknown.iter().cloned());
         let verdict = match self.eligible {
             Some(true) if self.why.is_empty() => "eligible".to_string(),
@@ -894,7 +917,7 @@ mod tests {
             limit: limit.into(),
             ..Default::default()
         };
-        let candidate = |name: &str, nodes, unknown: Vec<String>| {
+        let candidate = |name: &str, nodes: Option<Vec<Gpus>>, unknown: Vec<String>| {
             let mut fit = Fit {
                 name: name.into(),
                 eligible: Some(false),
@@ -906,7 +929,10 @@ mod tests {
                 &mut fit,
                 &Machine::default(),
                 &Seen {
-                    nodes,
+                    nodes: nodes.map(|gpus| Nodes {
+                        gpus,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
                 &want,

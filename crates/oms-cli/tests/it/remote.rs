@@ -587,9 +587,9 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
         let one = one.wait_with_output().unwrap();
         let login: Value = serde_json::from_slice(&one.stdout).unwrap();
         let facts = &login["facts"];
-        assert_eq!(facts["partitions"][0]["cpus_idle"], 2, "{login}");
+        assert_eq!(facts["partitions"][1]["cpus_idle"], 2, "{login}");
         assert_eq!(
-            (&facts["nodes"][0]["total"], &facts["cards"]),
+            (&facts["nodes"][1]["total"], &facts["cards"]),
             (&json!(8), &json!([]))
         );
         assert!(
@@ -1123,7 +1123,8 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
 
     let look = rig.cli(&["machines", "lab"]);
     assert!(
-        out(&look).contains("gpu: 2 nodes, 3 of 8 a100 GPUs not in use, limit 1-00:00:00"),
+        out(&look)
+            .contains("gpu: 3 of 8 a100 GPUs free on 2 nodes, at most 3 on one, limit 1-00:00:00"),
         "{look:?}"
     );
 }
@@ -1873,9 +1874,11 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     );
     let calls = asked(&rig, &before.0);
     assert!(
-        calls.iter().all(|c| ["squeue --me ", "sacct ", "sinfo "]
+        calls
             .iter()
-            .any(|p| c.starts_with(p))),
+            .all(|c| ["squeue --me ", "sacct ", "sinfo ", "scontrol show "]
+                .iter()
+                .any(|p| c.starts_with(p))),
         "{calls:?}"
     );
     let other = out(&rig.cli(&["jobs", "--gpus", "2", "--gpu-type", "h100"]));
@@ -1912,6 +1915,43 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         "{mine}"
     );
     drop(server);
+    // A partition without GPUs, and as many jobs as are allowed: each with its reason.
+    let config = fs::read_to_string(rig.home.join(".config/oms/config.toml")).unwrap();
+    for (limit, why) in [
+        ("partitions = [\"cpu\"]", "no GPUs in partitions cpu"),
+        ("max_jobs = 1", "OMS has 1 jobs there, and max_jobs = 1"),
+    ] {
+        let with = format!("max_gpus = 4\n{limit}\n");
+        rig.config(&config.replacen("max_gpus = 4\n", &with, 1));
+        let fit = out(&rig.cli(&["jobs", "--gpus", "2", "--wait", "2"]));
+        let line = format!("lab: not eligible: {why}");
+        assert!(fit.contains(&line), "{line}\n{fit}");
+    }
+    // A `sinfo` that fails or hangs is said, and takes nothing else with it. Another
+    // `setup` is another reading, so each is asked anew.
+    for (n, file, text, why) in [
+        (
+            1,
+            "fail.sinfo",
+            "sinfo: error: no controller\n",
+            "error: no controller",
+        ),
+        (2, "slow.sinfo", "30", "no answer in 8 s"),
+    ] {
+        let setup = format!("[machines.lab]\nsetup = \"true {n}\"\n");
+        rig.config(&config.replacen("[machines.lab]\n", &setup, 1));
+        rig.put(&format!("far/slurm/{file}"), text);
+        let fit = rig.json(&["jobs", "--gpus", "2", "--wait", "15"]);
+        let machines = fit["machines"].as_array().unwrap();
+        let lab = machines.iter().find(|m| m["name"] == "lab").unwrap();
+        assert_eq!(lab["eligible"], Value::Null, "{fit}");
+        let why = format!("partitions unknown: sinfo: {why}");
+        assert_eq!(lab["unknown"][0], why.as_str(), "{fit}");
+        let look = out(&rig.cli(&["machines", "lab", "--refresh"]));
+        assert!(look.contains(&why), "{look}");
+        fs::remove_file(rig.home.join("far/slurm").join(file)).unwrap();
+    }
+    rig.config(&config);
     // Job numbers come round again: a job of the user in another directory, or one
     // submitted before the record began, is not OMS's job, and nothing ends it.
     let oms_job = |lines: &[(usize, &str)]| {
@@ -1977,7 +2017,7 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
         "only its own job, when asked: {all}"
     );
     assert_eq!(
-        all.matches("scontrol").count(),
+        all.matches("scontrol").count() - all.matches("scontrol show partition").count(),
         1,
         "only the release of its own job: {all}"
     );

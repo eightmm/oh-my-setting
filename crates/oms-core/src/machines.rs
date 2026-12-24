@@ -420,17 +420,25 @@ pub async fn same_device(store: &Store, name: &str, machine: &Machine) -> Result
     }
 }
 
+/// Why nothing new is started on a machine, by its own entry.
+pub fn closed(machine: &Machine) -> Option<(State, String)> {
+    if !machine.enabled {
+        let why = "switched off in the configuration (enabled = false)";
+        return Some((State::Disabled, why.into()));
+    }
+    machine.expired(crate::now()).then(|| {
+        let day = machine.until.as_deref().unwrap_or_default();
+        (State::Expired, format!("its use ended on {day}"))
+    })
+}
+
 /// Whether work may go to a machine: registered, not switched off, not over, and
 /// not barred by the project. `barred` is what the project's own file says.
 pub fn allowed<'a>(cfg: &'a Config, name: &str, barred: bool) -> Result<&'a Machine> {
     let machine = known(cfg, name)?;
     let no = |why: &str| Err(Failure::invalid(format!("{name}: {why}")));
-    if !machine.enabled {
-        return no("switched off in the configuration (enabled = false)");
-    }
-    if machine.expired(crate::now()) {
-        let day = machine.until.as_deref().unwrap_or_default();
-        return no(&format!("its use ended on {day}"));
+    if let Some((_, why)) = closed(machine) {
+        return no(&why);
     }
     if barred {
         return no("this project's machine policy keeps its code off this machine");
@@ -493,10 +501,8 @@ pub async fn list(
         .map(|(name, machine)| {
             let network = seen(store, name, machine, net.as_ref());
             let last = last(store, name);
-            let state = if !machine.enabled {
-                State::Disabled
-            } else if machine.expired(crate::now()) {
-                State::Expired
+            let state = if let Some((state, _)) = closed(machine) {
+                state
             } else if away(&network, last.as_ref()) {
                 State::Offline
             } else if matches!(network, Net::Replaced { .. }) {

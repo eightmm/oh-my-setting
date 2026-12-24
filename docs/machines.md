@@ -52,7 +52,8 @@ and its host keys alone decide.
 driver and the newest CUDA it runs, the CUDA toolkit (`nvcc`), programs, the room in `root`, `data` and
 `scratch` and, with Slurm, the partitions, their free processors and GPUs and your accounts. Behind a login node
 its own hardware is named as that and not as the cluster's. What could not be read is
-`unknown`, never 0; a GPU counts as free when no program computes on it. The answer is kept: for a
+`unknown`, never 0; a GPU counts as free when no program computes on it and at most 1 GB of its
+memory is in use. The answer is kept: for a
 minute another call does not connect again, `--refresh` does, and `oms machines
 --refresh` asks every machine that may be used. When a machine does not answer, its last answer is shown with its
 age, and load, free memory and free GPUs as they were `then`; the command then ends with

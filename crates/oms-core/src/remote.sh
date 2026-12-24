@@ -263,7 +263,7 @@ refuse() {
 quiet() {
 	local all code
 	# Every user can read a command line there, and only its owner the environment.
-	all=$(OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
+	all=$(OMS_RUN=$ID SETUP=$SETUP timeout "${LIMIT:-60}" bash -lc 'eval "$SETUP"
 		unset SETUP SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
 		export SLURM_TIME_FORMAT=%s
 		printf "\036"
@@ -283,8 +283,19 @@ fields() {
 	for name; do all+=$name:0$'\x1f',; done
 	printf '%s' "${all%,}"
 }
+# Says how `sinfo` ended, then its rows and, after the byte 0x1d, the partitions'
+# settings. It has less time than the rest: a hanging `sinfo` must not take that along.
 nodes() {
-	quiet sinfo --noheader -N -O "$(fields Partition StateLong Gres GresUsed Time)"
+	local rows code
+	rows=$(LIMIT=8 quiet bash -c 'sinfo --noheader -N -O "$1" || exit
+		printf "\035\n"
+		scontrol show partition -o 2>/dev/null
+		exit 0' oms "$(fields Partition Available StateLong CPUsState Memory AllocMem Gres GresUsed Time)")
+	code=$?
+	case $rows in *$'\035'*) code=0 ;; esac
+	say sinfo $code
+	say nodes
+	printf '%s\n' "$rows"
 }
 # One line of what this machine has, its words apart by \037.
 fact() {
@@ -346,10 +357,9 @@ software() {
 	done'
 	echo
 }
-# Of the cluster, and what the user may be charged to.
-partitions() {
-	quiet bash -c 'sinfo --noheader -o "partition$1%R$1%a$1%l$1%C$1%m"
-	command -v sacctmgr >/dev/null || exit 0
+# What the user may be charged to.
+accounts() {
+	quiet bash -c 'command -v sacctmgr >/dev/null || exit 0
 	timeout 20 sacctmgr -n -P show assoc where user="$(id -un)" format=Account,Partition,QOS 2>/dev/null |
 		head -n 50 | awk -F "|" -v s="$1" "NF == 3 { print \"account\" s \$1 s \$2 s \$3 }"' oms $'\037'
 	echo
@@ -672,7 +682,6 @@ mine)
 		else
 			case $rows in *"storage is disabled"*) say unaccounted ;; *) say blind "$(printf '%s' "$rows" | tail -n 1)" ;; esac
 		fi
-		[ -z "$NODES" ] || say nodes
 		[ -z "$NODES" ] || nodes
 	fi
 	say end $code
@@ -789,14 +798,11 @@ look)
 	hardware
 	graphics
 	software
-	[ -z "$SLURM" ] || partitions
+	[ -z "$SLURM" ] || accounts
 	room_of root "$base"
 	room_of data "$DATA"
 	room_of scratch "$SCRATCH"
-	if [ -n "$SLURM" ]; then
-		say nodes
-		nodes
-	fi
+	[ -z "$SLURM" ] || nodes
 	say end 0
 	;;
 esac
