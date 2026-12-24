@@ -964,7 +964,7 @@ fn only_machines_that_may_be_used_are_reached() {
     let rig = rig();
     rig.config(
         "[machines.lab]\nrole = \"slurm-login\"\nscheduler = \"slurm\"\n[machines.off]\nenabled = false\n\
-         [machines.old]\nuntil = \"2020-01-31\"\n[projects.repo]\nbenchmark = \"lab\"",
+         [machines.old]\nuntil = \"2020-01-31\"\n[projects.repo]\nbenchmark = \"lab\"\ntrain = \"local\"",
     );
     for (name, why) in [
         ("off", "switched off"),
@@ -1036,7 +1036,12 @@ fn only_machines_that_may_be_used_are_reached() {
     );
     assert_eq!(connections(&rig), before + 1);
     assert_eq!(state("lab"), "available");
-    assert!(out(&rig.cli(&["machines"])).contains("for benchmark"));
+    let all = out(&rig.cli(&["machines"]));
+    assert!(all.contains("for benchmark"), "{all}");
+    assert!(
+        all.ends_with("this project's train: this computer\n"),
+        "{all}"
+    );
 
     // A directory of the user's there: said as what it is, and not touched.
     rig.put("far/mine/x", "1");
@@ -1338,14 +1343,46 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let shown = json!({"cwd": rig.repo, "refresh": true});
     let shown = server.call("machines.status", shown).unwrap();
     let work = &shown["work"][0];
-    let parts = [("machine", &shown["machines"][0]), ("work", work)];
-    for (name, part) in parts
-        .into_iter()
-        .chain([("job", &work["slurm"]["rows"][0])])
-    {
+    for (name, part) in [
+        ("machine", &shown["machines"][0]),
+        ("job", &work["slurm"]["rows"][0]),
+    ] {
         assert_eq!(keys(part), names(&contract()[name]), "{name}");
     }
+    let mut row = names(&contract()["work"]);
+    row.extend(names(&contract()["work_row"]));
+    assert_eq!(keys(work), row);
+    assert_eq!(work["phase"], "running");
+    let text = shown["text"].as_str().unwrap();
+    assert!(
+        text.starts_with("  lab: worked 0 min ago; ")
+            && text.contains("\nStarted there, newest first:\n  m"),
+        "{text}"
+    );
     assert_eq!(shown["again_secs"], 120);
+    // One machine, with what a look at it finds; asked again, the reading is kept.
+    let one = json!({"cwd": rig.repo, "machine": "lab"});
+    let looked = server.call("machines.status", one.clone()).unwrap();
+    let text = looked["text"].as_str().unwrap();
+    assert!(text.contains("\n    looked at now:\n    "), "{text}");
+    let before = connections(&rig);
+    server.call("machines.status", one.clone()).unwrap();
+    assert_eq!(connections(&rig), before);
+    let unknown = json!({"cwd": rig.repo, "machine": "nope"});
+    let unknown = server.call("machines.status", unknown).unwrap_err();
+    assert!(
+        unknown.to_string().contains("no machine `nope`"),
+        "{unknown}"
+    );
+    // A project that keeps off it gets no look either.
+    fs::write(rig.repo.join(".oms.toml"), "deny_machines = [\"lab\"]").unwrap();
+    let barred = server.call("machines.status", one).unwrap_err();
+    assert!(
+        barred.to_string().contains("keeps its code off"),
+        "{barred}"
+    );
+    fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
+    assert_eq!(connections(&rig), before);
     // Another repository of the same name has nothing to do with it.
     let twin = rig.home.join("other/repo");
     rig.git(&["init", "-q", twin.to_str().unwrap()]);

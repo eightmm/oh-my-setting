@@ -6,8 +6,8 @@ import type { Core } from "./core.ts";
 import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { describe, inspect } from "./main.ts";
-import { type GitState, type Goal, type Hosted, isLive, type Methods, type Reading, type Machine, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, undecided, type Work } from "./protocol.ts";
-import { lives, OLD, silent, span } from "./view.ts";
+import { type GitState, type Goal, type Hosted, isLive, type Methods, type Reading, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, undecided } from "./protocol.ts";
+import { OLD } from "./view.ts";
 
 export interface StatusHost {
 	core: Pick<Core, "call">;
@@ -72,39 +72,12 @@ export function hosted(reading: Reading<Hosted> | null): string[] {
 	return lines;
 }
 
-/** The user's other computers and what this project has there, with how to use them if `how`; nothing while none is registered. */
-export function elsewhere(machines: Machine[], work: Work[], now = Date.now() / 1000, how = false): string[] {
-	if (!machines.length) return [];
-	const machine = (m: Machine) => {
-		const { submit: s } = m;
-		// What OMS may submit, not what runs there: the user's own jobs may hold GPUs all the same.
-		const jobs = s
-			? `OMS may submit ${s.max_gpus ? `jobs of ≤ ${s.max_gpus} GPUs` : "CPU-only jobs"}, ≤ ${s.max_hours} h, ≤ ${s.max_jobs} at once${s.partitions.length ? `, in ${s.partitions.join(", ")}` : ""}`
-			: m.scheduler && "OMS may submit no jobs";
-		const seen = m.last && m.state !== "registered" ? ` (seen ${span(now - m.last.at)} ago)` : "";
-		const parts = [m.role, `${m.state.replace("_", " ")}${seen}`, jobs, m.until && `until ${m.until}`];
-		if (m.hardware) parts.push(m.hardware);
-		if (m.uses.length) parts.push(`this project's ${m.uses.join(", ")}`);
-		return `  ${oneLine(`${m.name}: ${parts.filter(Boolean).join("; ")}${m.notes ? `. ${m.notes}` : ""}`, 400)}`;
-	};
-	const job = (w: Work) => {
-		const { slurm, progress } = w;
-		const state = slurm ? `job ${slurm.job}, ${slurm.held ? "on hold, not checked" : slurm.state}` : progress.state;
-		const reason = lives(w) && slurm?.rows.find((r) => r.reason)?.reason;
-		const code = progress.state === "ended" ? `, exit ${progress.code}` : "";
-		const quiet = silent(w, machines);
-		const seen = lives(w) ? `; seen ${span(now - w.seen_at)} ago${quiet && `, the machine is ${quiet} now, which says nothing about the work`}` : "";
-		const rev = w.head ? `; commit ${w.head.slice(0, 8)}${w.changed ? ` and ${w.changed} uncommitted files` : ""}` : "";
-		const data = w.dataset ? `; with ${w.dataset.id}${w.dataset.checked ? "" : " (version not checked)"}` : "";
-		return `  ${oneLine(`${w.id} on ${w.machine}: ${state}${reason ? ` (${reason})` : ""}${code}${seen}${rev}${data}: ${w.command}`, 400)}`;
-	};
-	const use =
-		"Other computers (`oms on NAME -- COMMAND` runs on this project's code as it is now; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; either takes `--data SET@VERSION`, a dataset registered there, then at $OMS_DATASET; `oms machines NAME` tells what it has and what is free, `--refresh` anew; `oms attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
-	return [
-		how ? use : "Other computers (oms_machines: how to use them):",
-		...machines.slice(0, 12).map(machine),
-		...(work.length ? ["Started there, newest first:", ...work.slice(0, 10).map(job)] : []),
-	];
+const HOW_TO =
+	"Other computers (`oms on NAME -- COMMAND` runs on this project's code as it is now; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; either takes `--data SET@VERSION`, a dataset registered there, then at $OMS_DATASET; `oms machines NAME` tells what it has and what is free, `--refresh` anew; `oms machines --discover` lists devices not registered, only when the user asks for new ones; `oms jobs` lists Slurm jobs, with `--gpus N` or other needs where one could go; `oms attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
+
+/** The core's words on the other computers, with how to use them if `how`; nothing while none is registered. */
+export function elsewhere(text: string, how = false): string[] {
+	return text ? [how ? HOW_TO : "Other computers (oms_machines: how to use them):", text] : [];
 }
 
 /** What is left of a plan, never rounded up. */
@@ -168,7 +141,7 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		core.call("github.status", { cwd: ctx.cwd, refresh: true }).then(({ reading }) => hosted(reading), (error: Error) => [`GitHub: ${orUnknown(error)}`]),
 		core.call("machines.status", { cwd: ctx.cwd, refresh: true }).then(
-			({ machines, work }) => elsewhere(machines, work),
+			({ text }) => elsewhere(text),
 			(error: Error) => [`Other computers: ${orUnknown(error)}`],
 		),
 		core.call("providers.list", {}).then(
@@ -379,9 +352,9 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 	].join("\n");
 }
 
-async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext): Promise<string> {
-	const { machines, work } = await core.call("machines.status", { cwd: ctx.cwd, refresh: true });
-	return elsewhere(machines, work, undefined, true).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md).";
+async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext, machine?: string): Promise<string> {
+	const { text } = await core.call("machines.status", { cwd: ctx.cwd, refresh: true, machine });
+	return elsewhere(text, true).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md).";
 }
 
 /** Only read: OMS never touches a job it did not submit. */
@@ -668,8 +641,12 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 			data: Type.Optional(Type.String()),
 		}),
 		async execute(_id, { about, ...asked }, _signal, _onUpdate, ctx) {
-			const clustered = about === "clusters" || Object.values(asked).some((value) => value !== undefined);
-			const text = clustered ? await clusters(host, ctx.cwd, asked) : await elsewhereNow(host, ctx);
+			// `machine` with about = machines asks about that computer, not about its cluster's jobs.
+			const { machine, ...filters } = asked;
+			const filtered = Object.values(filters).some((value) => value !== undefined);
+			const one = about === "machines" && !filtered;
+			const clustered = !one && (about === "clusters" || filtered || machine !== undefined);
+			const text = clustered ? await clusters(host, ctx.cwd, asked) : await elsewhereNow(host, ctx, machine);
 			return { content: [{ type: "text", text }], details: { about: clustered ? "clusters" : "machines" } };
 		},
 	});

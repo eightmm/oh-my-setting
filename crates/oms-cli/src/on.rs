@@ -2,14 +2,14 @@
 use crate::Command;
 use oms_core::{
     config::{Config, Paths},
-    machines::{self, Last, Net, State, View},
+    machines,
     remote::{self, Asked, Event, Progress, Record, facts},
     scrub,
     store::Store,
     types::{Failure, Result},
     workspace,
 };
-use std::{collections::BTreeSet, io::Write, process::ExitCode};
+use std::{collections::BTreeSet, io::Write, path::Path, process::ExitCode};
 
 pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
     let paths = Paths::from_env()?;
@@ -107,8 +107,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             if matches!(other, Command::Machines { refresh: true, .. }) {
                 refresh_all(&store, &cfg).await;
             }
-            let project = workspace::project(&cwd).await.map(|(name, _)| name);
-            list(&store, &cfg, project.as_deref(), json).await;
+            list(&store, &cfg, &cwd, json).await;
             return Ok(ExitCode::SUCCESS);
         }
     };
@@ -298,11 +297,13 @@ async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn list(store: &Store, cfg: &Config, project: Option<&str>, json: bool) {
+async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
+    let project = workspace::project(cwd).await.map(|(name, _)| name);
     let records = remote::records(store);
     let started: BTreeSet<_> = records.iter().map(|r| r.machine.clone()).collect();
-    let all = machines::list(store, cfg, project, &started).await;
-    let live: Vec<_> = records.iter().filter(|r| r.live()).collect();
+    let all = machines::list(store, cfg, project.as_deref(), &started, cwd).await;
+    let live = records.iter().filter(|r| r.live());
+    let live: Vec<_> = live.map(|r| machines::row(r, &all)).collect();
     if json {
         say!(
             "{:#}",
@@ -315,63 +316,12 @@ async fn list(store: &Store, cfg: &Config, project: Option<&str>, json: bool) {
     }
     let wide = all.iter().map(|m| m.name.len()).max().unwrap_or(0);
     for m in &all {
-        say!("{:<wide$}  {}", m.name, line(m));
+        say!("{:<wide$}  {}", m.name, m.line);
+    }
+    if let Some(here) = project.and_then(|p| machines::here(cfg, &p)) {
+        say!("{here}");
     }
     for r in live {
-        let ago = (oms_core::now() - r.seen_at) / 60;
-        let state = r.slurm.as_ref().map_or("ran", |s| &s.state);
-        say!(
-            "{} on {}: {state} {ago} min ago: {}",
-            r.id,
-            r.machine,
-            scrub::head(r.command.lines().next().unwrap_or_default(), 80)
-        );
+        say!("{}", r.line);
     }
-}
-
-fn line(m: &View) -> String {
-    let mut out = vec![match (&m.state, &m.last) {
-        (State::Available, Some(Last { at, .. })) => {
-            format!("worked {} min ago", (oms_core::now() - at) / 60)
-        }
-        (State::Registered, _) => "not tried yet".into(),
-        (State::Disabled, _) => "switched off".into(),
-        (State::Expired, _) => format!("over since {}", m.until.as_deref().unwrap_or("?")),
-        (State::Archived, _) => "no longer in the configuration".into(),
-        (State::LoginRequired, _) => "login needed".into(),
-        (State::Offline, _) => "offline".into(),
-        (State::Unreachable, _) => "not reachable".into(),
-        (State::Available | State::Unknown, _) => "unknown".into(),
-    }];
-    let trouble = !matches!(m.state, State::Available | State::Disabled | State::Expired);
-    if let Some(why) = m
-        .last
-        .as_ref()
-        .and_then(|l| l.detail.as_ref())
-        .filter(|_| trouble)
-    {
-        out[0] += &format!(" ({why})");
-    }
-    out.extend(match &m.network {
-        Net::Local => Some("this computer".into()),
-        Net::Online => Some("online in Tailscale".into()),
-        Net::Offline { since } => Some(format!("last in Tailscale {since}")),
-        Net::Replaced { id } => Some(format!(
-            "its Tailscale name belongs to another device now ({id}); set tailscale to that if you mean it"
-        )),
-        Net::Unavailable => Some("Tailscale does not answer or is not connected".into()),
-        Net::Unknown => Some("unknown to Tailscale".into()),
-        Net::NotConfigured => None,
-    });
-    if m.scheduler.is_some() {
-        out.push("Slurm".into());
-    }
-    if !m.uses.is_empty() {
-        out.push(format!("for {}", m.uses.join(", ")));
-    }
-    if let (Some(what), Some(at)) = (&m.hardware, m.looked_at) {
-        out.push(format!("{what} ({})", facts::ago(oms_core::now() - at)));
-    }
-    out.extend(m.notes.clone());
-    out.join("; ")
 }

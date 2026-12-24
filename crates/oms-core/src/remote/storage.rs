@@ -345,8 +345,8 @@ fn copy(rest: &str) -> Option<Copy> {
 fn local(record: &Record, read: bool) -> Stage {
     match record.progress {
         Progress::Unknown => Stage::Unknown,
-        Progress::Running => match &record.slurm {
-            Some(s) if s.held || s.state.contains("PENDING") => Stage::Pending,
+        Progress::Running => match machines::phase(record) {
+            machines::Phase::Queued => Stage::Pending,
             _ => Stage::Running,
         },
         // It never ran, so it has no output.

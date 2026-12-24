@@ -1597,7 +1597,7 @@ type `/reload` once they have finished.
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `github.status` | `cwd`, `refresh` | the `reading` for the commit here, in how many seconds it is worth asking again |
-| `machines.status` | `cwd`, `refresh` | `machines` (no connection; `hardware` as last read), the `work` of this project there, `again_secs` |
+| `machines.status` | `cwd`, `refresh`, `machine` | `machines` (no connection; `hardware` as last read), the `work` of this project there, the words of both in `text`, `again_secs`; with `machine` only that one, looked at over at most one connection |
 | `machines.jobs` | `machine`, `failed`, `since_secs`, `refresh` | the user's own Slurm jobs on every cluster: `clusters` with how each answered, `jobs`, short `text`; only reads |
 | `machines.fit` | `cwd`, `machine`, `gpus`, `gpu_type`, `vram_gb`, `cpus`, `memory_gb`, `hours`, `data`, `refresh` | for each machine, whether such work of the project may go there and why not, what was seen free, unknowns, notes; `text` |
 | `history.list` | `cwd` | `root`, `entries`, newest first |

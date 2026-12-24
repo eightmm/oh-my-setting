@@ -422,7 +422,8 @@ function agent(run: Run, theme: Paint, now: number, width: number, wide: boolean
 	return `${theme.fg(color, icon)} ${row}${SEP}${done}`;
 }
 
-export const lives = ({ progress }: Work): boolean => progress.state === "running" || progress.state === "unknown";
+/** Whether it may still run there; `unknown` is both one just sent and one that is gone. */
+export const lives = ({ phase, progress }: Work): boolean => phase === "queued" || phase === "running" || progress.state === "unknown";
 
 /** A machine that does not answer says nothing about what runs there. */
 export function silent(work: Work, machines: Machine[]): string {
@@ -432,21 +433,20 @@ export function silent(work: Work, machines: Machine[]): string {
 
 /** What a run on another computer amounts to, in the words of a run. */
 function fate(work: Work, machines: Machine[]): Run["status"] {
-	const waits = work.slurm && (work.slurm.held || /^\d* ?(PENDING|REQUEUED|on hold)/.test(work.slurm.state));
 	if (silent(work, machines)) return "interrupted";
-	if (!lives(work)) return work.progress.state === "ended" && work.progress.code === 0 ? "succeeded" : "failed";
-	return waits ? "queued" : "running";
+	if (work.phase !== "unknown") return work.phase;
+	return lives(work) ? "starting" : "orphaned";
 }
 
 /** One command or job on another computer; its state is the last one that was seen. */
 function away(work: Work, machines: Machine[], theme: Paint, now: number, width?: number): string {
 	const { progress, slurm } = work;
 	const quiet = silent(work, machines);
-	const waits = slurm && (slurm.held || /^\d* ?(PENDING|REQUEUED|on hold)/.test(slurm.state));
-	const failed = !lives(work) && !(progress.state === "ended" && progress.code === 0);
+	const failed = !lives(work) && work.phase !== "succeeded";
 	const [icon, color] = ICONS[fate(work, machines)];
 	const reason = slurm?.rows.find((row) => row.reason)?.reason;
-	const said = slurm ? flat(`${slurm.held ? "on hold" : slurm.state.toLowerCase()}${waits && reason ? ` (${reason})` : ""}`) : failed ? (progress.state === "ended" ? `exit ${progress.code}` : progress.state) : "";
+	const ending = progress.state === "ended" ? `exit ${progress.code}` : progress.state === "lost" ? "result unknown" : progress.state;
+	const said = slurm ? flat(`${slurm.held ? "on hold" : slurm.state.toLowerCase()}${work.phase === "queued" && reason ? ` (${reason})` : ""}`) : failed ? ending : "";
 	const gpus = slurm?.rows.length === 1 && slurm.rows[0]?.gpus ? `${slurm.rows[0].gpus} GPU` : "";
 	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span((lives(work) ? now : work.seen_at) - work.started_at);
 	const prefix = `${theme.fg(color, icon)} ${middle(flat(work.machine), 16)}`;

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
 import { clock, middle, provider as describe, who } from "../src/format.ts";
-import { goesOn } from "../src/hud.ts";
+import { goesOn, Hud } from "../src/hud.ts";
 import { above } from "../src/pane.ts";
 import { elsewhere } from "../src/status.ts";
 import { activity, band, column, command, compact, goal, hosted, label, NARROW, needed, type Paint, quota, span, type View, work } from "../src/view.ts";
@@ -585,37 +585,49 @@ test("span says seconds, minutes, then hours", () => {
 
 const machine = (extra: Partial<Machine> = {}): Machine => ({
 	name: "lab", state: "available", role: "slurm-login", scheduler: "slurm", submit: { max_gpus: 2, max_hours: 4, max_jobs: 4, partitions: [], account: null },
-	last: { at: now - 60, detail: null }, until: null, notes: null, uses: [], ...extra,
+	last: { at: now - 60, detail: null }, until: null, notes: null, uses: [], data: null, barred: false, line: "", ...extra,
 });
 const job = (state: string, extra: Partial<Work> = {}, row: Partial<NonNullable<Work["slurm"]>["rows"][number]> = {}): Work => ({
-	id: "m1", machine: "lab", command: "job.sh", started_at: now - 600, seen_at: now - 60, progress: { state: "running" }, head: "abc1234def", changed: 2,
+	id: "m1", machine: "lab", command: "job.sh", started_at: now - 600, seen_at: now - 60, progress: { state: "running" }, head: "abc1234def", changed: 2, phase: "running", line: "",
 	slurm: { job: "101", held: false, state, rows: [{ reason: null, gpus: 2, output: null, ...row }] }, ...extra,
 });
 
 test("work on another computer shows its last known state, and never a guess", () => {
 	const cases: [Work, Machine, string][] = [
 		[job("RUNNING"), machine(), "● lab job 101 running 2 GPU 10m"],
-		[job("PENDING", {}, { reason: "Resources" }), machine(), "○ lab job 101 pending (Resources) 2 GPU 10m"],
+		[job("PENDING", { phase: "queued" }, { reason: "Resources" }), machine(), "○ lab job 101 pending (Resources) 2 GPU 10m"],
 		[job("2 RUNNING, 1 PENDING"), machine(), "● lab job 101 2 running, 1 pending 2 GPU 10m"],
-		[job("FAILED", { progress: { state: "ended", code: 3 } }), machine(), "✗ lab job 101 failed 2 GPU 9m"],
-		[job("COMPLETED", { progress: { state: "ended", code: 0 } }), machine(), "✓ lab job 101 completed 2 GPU 9m"],
+		[job("FAILED", { phase: "failed", progress: { state: "ended", code: 3 } }), machine(), "✗ lab job 101 failed 2 GPU 9m"],
+		[job("COMPLETED", { phase: "succeeded", progress: { state: "ended", code: 0 } }), machine(), "✓ lab job 101 completed 2 GPU 9m"],
 		// Out of reach is no failure.
 		[job("RUNNING"), machine({ state: "offline" }), "! lab job 101 running 2 GPU offline, seen 1m ago"],
 		[job("", { slurm: null, command: "python train.py" }), machine(), "● lab python train.py 10m"],
-		[job("", { slurm: null, command: "make", progress: { state: "lost" } }), machine(), "✗ lab make lost 9m"],
+		[job("", { slurm: null, command: "make", phase: "unknown", progress: { state: "lost" } }), machine(), "? lab make result unknown 9m"],
 	];
 	for (const [work, at, want] of cases) {
 		const view = { ...heavy(), objective: undefined, runs: [], attention: [], git: null, hosted: null, providers: [], elsewhere: { work: [work], machines: [at] } };
 		assert.equal(compact(view, theme, 100, now).join("\n"), want);
-		assert.match(column(view, theme, 70, 60, now).join("\n"), new RegExp(`\n ${want.replace(/[()]/g, "\\$&")}\n`));
+		assert.match(column(view, theme, 70, 60, now).join("\n"), new RegExp(`\n ${want.replace(/[()?]/g, "\\$&")}\n`));
 	}
-	const told = elsewhere([machine({ state: "offline", uses: ["train"], notes: "shared" })], [job("RUNNING")], now).join("\n");
-	assert.match(told, /^Other computers \(oms_machines: how to use them\):\n {2}lab: slurm-login; offline \(seen 1m ago\); OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once; this project's train\. shared\n/);
-	// Its limits are about what OMS sends, not what runs there.
-	const cpu = machine({ submit: { max_gpus: 0, max_hours: 1, max_jobs: 2, partitions: [], account: null } });
-	assert.match(elsewhere([cpu], [], now, true).join("\n"), /^Other computers \(`oms on NAME[^\n]*\n {2}lab: [^\n]*OMS may submit CPU-only jobs, ≤ 1 h, ≤ 2 at once$/);
-	assert.match(told, /\n {2}m1 on lab: job 101, RUNNING; seen 1m ago, the machine is offline now, which says nothing about the work; commit abc1234d and 2 uncommitted files: job\.sh$/);
-	assert.deepEqual(elsewhere([], []), []);
+	// The words are the core's; the how-to is added where it is asked for.
+	assert.deepEqual(elsewhere("  lab: offline"), ["Other computers (oms_machines: how to use them):", "  lab: offline"]);
+	const how = elsewhere("  lab: offline", true)[0] ?? "";
+	for (const part of ["oms machines NAME", "--refresh", "--discover", "oms jobs", "--get"]) assert.ok(how.includes(part), part);
+	assert.ok(how.length < 1100, `${how.length}`);
+	assert.deepEqual(elsewhere(""), []);
+});
+
+test("an end that the HUD saw coming is told once", async () => {
+	const ended: string[] = [];
+	const running = job("RUNNING");
+	const done = job("COMPLETED", { phase: "succeeded", progress: { state: "ended", code: 0 } });
+	// The first look shows what ended before it; only a change after it is news.
+	const looks = [[{ ...done, id: "m0" }, running], [{ ...done, id: "m0" }, done], [done]];
+	const call = async () => ({ work: looks.shift() ?? [], machines: [], text: "", again_secs: null });
+	const hud = new Hud({ core: { call } as never, runs: () => [], accounts: () => [], approvals: () => [], ended: (work) => ended.push(work.id) }, "auto");
+	Object.assign(hud, { ctx: { cwd: "/repo" } });
+	for (let look = 0; look < 3; look++) await (hud as unknown as { elsewhere(): Promise<void> }).elsewhere();
+	assert.deepEqual(ended, ["m1"]);
 });
 
 // The wide tmux layout: the columns above, every agent and job across the whole width below.

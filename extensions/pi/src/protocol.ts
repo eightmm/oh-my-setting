@@ -221,7 +221,7 @@ export interface Run {
 	/** The `seq` of the last entry of its event log; absent from a core built before the log. */
 	seq?: number;
 	/** Of a `remote` run: what was last learned there. */
-	remote?: Work;
+	remote?: Omit<Work, "phase" | "line">;
 	/** The group it belongs to. */
 	group?: string | null;
 	/** Of a verify: the run whose result it checks. */
@@ -553,6 +553,12 @@ export interface Machine {
 	/** Its processors, memory and GPUs when it was last looked at. */
 	hardware?: string | null;
 	looked_at?: number | null;
+	/** Where its datasets are. */
+	data: string | null;
+	/** This project's code may not be sent there. */
+	barred: boolean;
+	/** It in the words of every reader. */
+	line: string;
 }
 
 /** A command or Slurm job of this project on another computer. */
@@ -574,6 +580,9 @@ export interface Work {
 	ended_at?: number | null;
 	/** Why it failed, where more is known than its exit code. */
 	why?: string | null;
+	/** How it stands; `unknown` is one sent and not heard of, or gone without an exit code. */
+	phase: "queued" | "running" | "succeeded" | "failed" | "unknown";
+	line: string;
 	slurm: {
 		job: string | null;
 		held: boolean;
@@ -707,8 +716,11 @@ export interface Methods {
 	"workspace.status": [{ cwd: string }, GitState];
 	/** `reading` is null where GitHub has no part; `again_secs` tells when something is due. */
 	"github.status": [{ cwd: string; refresh?: boolean }, { reading: Reading<Hosted> | null; again_secs: number | null }];
-	/** What OMS started elsewhere for this project; empty without registered machines. */
-	"machines.status": [{ cwd: string; refresh?: boolean }, { machines: Machine[]; work: Work[]; again_secs: number | null }];
+	/**
+	 * What OMS started elsewhere for this project; empty without registered machines. `text` has a
+	 * line for each. `machine` asks about that one only, with all that a look at it finds.
+	 */
+	"machines.status": [{ cwd: string; refresh?: boolean; machine?: string }, { machines: Machine[]; work: Work[]; text: string; again_secs: number | null }];
 	/** The user's own Slurm jobs on every cluster, also those OMS did not submit; only read. */
 	"machines.jobs": [
 		{ machine?: string; failed?: boolean; since_secs?: number; refresh?: boolean },

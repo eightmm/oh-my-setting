@@ -143,6 +143,16 @@ struct Hosted {
     refresh: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Looked {
+    cwd: String,
+    #[serde(default)]
+    refresh: bool,
+    /// Only this one, with all that a look at it finds.
+    machine: Option<String>,
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct List {
@@ -791,21 +801,33 @@ impl Server {
                 })
             }
             "machines.status" => {
-                let p: Hosted = parse(params)?;
-                let (store, cfg) = (&manager.store, &manager.cfg);
-                let project = workspace::project(Path::new(&p.cwd)).await;
+                let p: Looked = parse(params)?;
+                let (store, cfg, cwd) = (&manager.store, &manager.cfg, Path::new(&p.cwd));
+                let project = workspace::project(cwd).await;
                 let project = project.map(|(name, common)| {
                     let place = remote::place(&name, &common);
                     (name, place)
                 });
                 let (project, place) = project.unwrap_or_default();
+                let one = p.machine.as_deref();
+                let detail = match one {
+                    Some(name) => machines::detail(store, cfg, name, cwd).await?,
+                    None => Vec::new(),
+                };
                 if cfg.machines.is_empty() {
-                    return Ok(json!({"machines": [], "work": [], "again_secs": null}));
+                    return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
                 }
-                let (work, again) = remote::work(store, cfg, &place, p.refresh).await;
+                let (mut work, again) = remote::work(store, cfg, &place, p.refresh).await;
                 let started = work.iter().map(|r| r.machine.clone()).collect();
-                let all = machines::list(store, cfg, Some(&project), &started).await;
-                json!({"machines": all, "work": work, "again_secs": again})
+                let mut all = machines::list(store, cfg, Some(&project), &started, cwd).await;
+                if let Some(name) = one {
+                    all.retain(|m| m.name == name);
+                    work.retain(|r| r.machine == name);
+                }
+                let rows: Vec<_> = work.iter().map(|r| machines::row(r, &all)).collect();
+                let here = machines::here(cfg, &project).filter(|_| one.is_none());
+                let text = machines::text(&all, &detail, &rows, here);
+                json!({"machines": all, "work": rows, "text": text, "again_secs": again})
             }
             "machines.jobs" => {
                 let p: Mine = parse(params)?;

@@ -66,6 +66,8 @@ export interface HudHost {
 	goal?(): string | undefined;
 	/** Says so when an install has replaced this extension. */
 	replaced?(): string | undefined;
+	/** A job or command on another computer ended while the HUD watched it. */
+	ended(work: Work): void;
 }
 
 export class Hud {
@@ -86,7 +88,7 @@ export class Hud {
 	private git: { timer?: NodeJS.Timeout; busy: boolean; again: boolean; next: number } = { busy: false, again: false, next: 0 };
 	/** What GitHub was asked about last, and how often. */
 	private hosted: { at?: string; ahead?: number | null; turn: number; asking?: boolean; timer?: NodeJS.Timeout } = { turn: 0 };
-	private afar: { work: Work[]; machines: Machine[]; timer?: NodeJS.Timeout } = { work: [], machines: [] };
+	private afar: { cwd?: string; work: Work[]; machines: Machine[]; timer?: NodeJS.Timeout } = { work: [], machines: [] };
 	/** Failures from before this time were there when the user last spoke. */
 	private asked = 0;
 	private resizing: NodeJS.Timeout | undefined;
@@ -435,7 +437,12 @@ export class Hud {
 		const reply = await this.host.core.call("machines.status", { cwd: ctx.cwd }).catch(() => undefined);
 		if (this.ctx !== ctx) return;
 		clearTimeout(this.afar.timer);
-		if (reply) this.afar = { work: reply.work, machines: reply.machines };
+		if (reply) {
+			// What this directory saw live and has ended since is news.
+			const before = this.afar.cwd === ctx.cwd ? this.afar.work.filter(lives) : [];
+			for (const work of reply.work) if (!lives(work) && before.some((was) => was.id === work.id)) this.host.ended(work);
+			this.afar = { cwd: ctx.cwd, work: reply.work, machines: reply.machines };
+		}
 		const again = reply ? reply.again_secs : RETRY_SECS;
 		if (again) this.afar.timer = setTimeout(() => void this.elsewhere(), again * 1000).unref();
 		if (reply) this.paint();

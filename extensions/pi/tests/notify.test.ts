@@ -84,6 +84,11 @@ test("a long run's end is told once, a batch together, and never while the user 
 	notifier.ended({ ...run, id: "r10" });
 	await settled();
 	assert.equal(said.ran.length, 3);
+	// A job elsewhere that left no exit code is not called failed.
+	const afar = rig({ desktop: true });
+	afar.notifier.ended({ ...run, id: "m1", action: "remote", status: "orphaned", remote: { machine: "lab" } as Run["remote"] });
+	await until("the job", () => afar.said.ran.length === 1);
+	assert.deepEqual(afar.said.ran[0]?.slice(3), ["OMS: remote job on lab ended, result unknown", "after 60s (run m1)"]);
 	// A login and a patch keep their whole text for Pi; the desktop gets neither the error nor the files.
 	const other = rig({ desktop: true });
 	other.notifier.ended({ ...run, id: "r<1>&", status: "failed", error: { kind: "auth_required", message: "token for me@example.invalid expired" } });
