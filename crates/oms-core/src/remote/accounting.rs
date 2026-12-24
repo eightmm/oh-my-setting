@@ -1,7 +1,8 @@
 //! Match live and historical Slurm rows to submissions before updating or controlling jobs.
 
 use super::{
-    Event, Link, MOST_ROWS, Progress, Record, Word, load, records, save, settled, unread, word,
+    Event, Link, MOST_ROWS, Progress, Record, Span, Word, load, records, save, settled, unread,
+    word,
 };
 use crate::{
     cache::{self, Reading},
@@ -81,12 +82,11 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
         .filter(|j| j.live() && ours.contains(&&j.id));
     if let Some(why) = slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>()) {
         control(link, record, "scancel").await?;
+        let why = format!("job {job} was cancelled before it started: {why}");
         record.progress = Progress::Never;
+        record.because(&why);
         save(link.store, record)?;
-        return Err(Failure::new(
-            FailureKind::LimitReached,
-            format!("job {job} was cancelled before it started: {why}"),
-        ));
+        return Err(Failure::new(FailureKind::LimitReached, why));
     }
     control(link, record, "scontrol release").await?;
     if let Some(slurm) = &mut record.slurm {
@@ -124,8 +124,8 @@ pub(super) async fn control(link: &Link<'_>, record: &Record, how: &str) -> Resu
 /// What one look at a machine found out about what OMS started there.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Found {
-    /// Commands that have ended, with the exit code if they left one.
-    runs: Vec<(String, Option<i32>)>,
+    /// Commands that have ended, with the exit code if they left one, and when.
+    runs: Vec<(String, Option<i32>, Span)>,
     jobs: Vec<Job>,
     /// Only the prefix came from squeue. Accounting cannot authorize control.
     #[serde(default)]
@@ -172,7 +172,7 @@ async fn ask(link: &Link<'_>, runs: &str, jobs: &str, slurm: &str) -> Result<Fou
     ];
     let (mut found, mut ended) = (Found::default(), None);
     let mut said = |line: &str| match word(line) {
-        Word::Run(id, code) => found.runs.push((id, code)),
+        Word::Run(id, code, span) => found.runs.push((id, code, span)),
         Word::Clock(at) => found.clock = Some(at),
         Word::Other if line == "blind" => found.blind = true,
         Word::Other => {}
@@ -244,9 +244,11 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     let owned: Vec<_> = found.jobs.iter().filter(|j| record.owns(j)).collect();
     let listed = found.jobs.iter().take(found.queued).any(|j| record.owns(j));
     let Some(slurm) = &mut record.slurm else {
-        let mine = found.runs.iter().find(|(id, _)| *id == record.id);
-        if let Some((_, code)) = mine {
+        let mine = found.runs.iter().find(|(id, ..)| *id == record.id);
+        if let Some((_, code, span)) = mine {
             record.progress = code.map_or(Progress::Lost, Progress::Ended);
+            record.ran(*span);
+            record.why = None;
         }
         return mine.is_some();
     };
@@ -293,6 +295,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         }
     };
     record.progress = Progress::Running;
+    record.why = None;
     let worst = states.keys().map(|(phase, _)| *phase);
     if !rows.iter().any(|r| r.live()) {
         let mut worst = worst.min().unwrap_or(Phase::Unknown);
@@ -329,17 +332,23 @@ fn learn(record: &mut Record, found: &Found) -> bool {
                 Phase::Unknown => Progress::Lost,
                 _ => Progress::Ended(code.filter(|c| *c != 0).unwrap_or(1)),
             };
+            // Slurm's word: a job over its limits has no exit code of its own to show.
+            let code = code.filter(|c| *c != 0 && worst != Phase::Unknown);
+            let code = code.map_or(String::new(), |c| format!(" with exit code {c}"));
+            let why = format!("{}{code}", slurm.state);
+            record.why = (worst != Phase::Done).then(|| scrub::tail(&why, 300).into());
         }
     } else {
         slurm.unsure = 0;
     }
     // Only the queue names the file of the output, and it forgets a job in minutes.
     let named = |row: &Job| before.iter().find(|b| b.task == row.task)?.output.clone();
-    let rows = rows
-        .into_iter()
-        .take(MOST_ROWS)
-        .map(|row| newer(row).unwrap_or(row));
+    let rows = rows.into_iter().map(|row| newer(row).unwrap_or(row));
+    // Of all tasks, not only of the rows that are kept.
+    let began = rows.clone().filter_map(|r| r.started_at).min();
+    let ended = rows.clone().filter_map(|r| r.ended_at).max();
     slurm.rows = rows
+        .take(MOST_ROWS)
         .map(|row| Job {
             output: row.output.clone().or_else(|| named(row)),
             gpu_type: (row.gpu_type.clone())
@@ -351,6 +360,9 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     // and its last run from an earlier one.
     if slurm.rows.is_empty() {
         slurm.rows = before;
+    } else {
+        let ended = ended.filter(|_| !record.live());
+        record.ran((began, ended));
     }
     true
 }
@@ -605,5 +617,41 @@ mod tests {
         (1..SURE).for_each(|_| assert!(learn(&mut oversized, &listed)));
         assert_eq!(oversized.progress, Progress::Lost);
         assert!(oversized.slurm.unwrap().task_ids.is_empty());
+    }
+
+    #[test]
+    fn a_job_says_why_and_when_it_ended_and_forgets_what_was_thought_before() {
+        let mut record = job("r1", Progress::Lost);
+        record.slurm = Some(Submitted {
+            job: Some("7".into()),
+            ..Default::default()
+        });
+        // Its number came late: then it is not true any more that there is none.
+        record.because("sbatch gave no job number");
+        let mut observe = |state: &str, exit, started_at, ended_at| {
+            let row = Job {
+                id: "7".into(),
+                state: state.into(),
+                exit,
+                started_at,
+                ended_at,
+                ..Job::default()
+            };
+            let found = Found {
+                jobs: vec![row],
+                ..Default::default()
+            };
+            assert!(learn(&mut record, &found));
+            (record.why.clone(), record.began_at, record.ended_at)
+        };
+        let why = |text: &str| Some(text.to_string());
+        let live = observe("RUNNING", None, Some(50), None);
+        assert_eq!(live, (None, Some(50), None));
+        let late = observe("TIMEOUT", Some((0, 15)), Some(50), Some(90));
+        assert_eq!(late, (why("TIMEOUT"), Some(50), Some(90)));
+        let failed = observe("FAILED", Some((3, 0)), Some(50), Some(60));
+        assert_eq!(failed.0, why("FAILED with exit code 3"));
+        let good = observe("COMPLETED", Some((0, 0)), Some(50), Some(60));
+        assert_eq!(good.0, None);
     }
 }

@@ -96,7 +96,7 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         .map(bench::stamp);
     let (mut record, tail) = match &args.from {
         Some(id) => {
-            let at = (cwd.as_path(), &paths, &store, project.as_str(), id.as_str());
+            let at = (cwd.as_path(), &paths, &store, key.as_str(), id.as_str());
             elsewhere(at, &name, &metric, args.lower, &mut notes).await?
         }
         None if args.command.is_empty() => {
@@ -276,16 +276,16 @@ async fn pump(
 /// The output of a command or job that has ended, the way `attach` gets it, and
 /// whether it ran on the files that are here now.
 async fn elsewhere(
-    (cwd, paths, store, project, id): (&std::path::Path, &Paths, &Store, &str, &str),
+    (cwd, paths, store, key, id): (&std::path::Path, &Paths, &Store, &str, &str),
     name: &str,
     metric: &str,
     lower: bool,
     notes: &mut Vec<String>,
 ) -> Result<(Record, Tail)> {
     let before = remote::load(store, id)?;
-    if before.project != project {
+    if before.place != key {
         return Err(Failure::invalid(format!(
-            "{id} belongs to the project {}",
+            "{id} belongs to another repository, {}",
             before.project
         )));
     }
@@ -345,7 +345,7 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
     let rows = || r.slurm.iter().flat_map(|s| &s.rows);
     // A job's time in the queue is no time of the benchmark.
     let ran = rows().find_map(|j| slurm::seconds(&j.elapsed));
-    let secs = ran.map_or(r.seen_at - r.started_at, |s| s as i64);
+    let secs = ran.map_or(r.secs(), |s| s as i64);
     // What the job had on its compute nodes, not what the login node has.
     let rows: Vec<_> = rows().cloned().collect();
     let (gpus, gpu_type) = bench::allocated(&rows);

@@ -31,6 +31,10 @@ pub struct Job {
     /// Seconds; none for no limit.
     pub limit: Option<u64>,
     pub submitted_at: Option<i64>,
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    #[serde(default)]
+    pub ended_at: Option<i64>,
     pub exit: Option<(i32, i32)>,
     pub account: Option<String>,
     pub directory: String,
@@ -70,6 +74,15 @@ impl Job {
     }
     pub fn live(&self) -> bool {
         matches!(self.phase(), Phase::Running | Phase::Waiting)
+    }
+    /// When it started and ended. Before that Slurm prints what it expects.
+    fn timed(mut self, started: &str, ended: &str) -> Self {
+        let phase = self.phase();
+        let began = !matches!(phase, Phase::Waiting | Phase::Unknown);
+        let over = began && phase != Phase::Running;
+        self.started_at = started.parse().ok().filter(|_| began);
+        self.ended_at = ended.parse().ok().filter(|_| over);
+        self
     }
     /// How many tasks one row stands for, as in `1-3,7%2`.
     pub fn tasks(&self) -> u64 {
@@ -208,6 +221,8 @@ pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
             elapsed,
             limit,
             submitted,
+            started,
+            ended,
             code,
             account,
             reason,
@@ -251,7 +266,8 @@ pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
             account: known(account),
             directory: plain(directory),
             ..Job::default()
-        };
+        }
+        .timed(started, ended);
         if job.phase() == Phase::Waiting {
             job.reason = known(reason);
         } else if !job.live() {
@@ -282,6 +298,8 @@ fn row(line: &str) -> Option<(&str, bool, &str, Job)> {
         elapsed,
         limit,
         submitted,
+        started,
+        ended,
         code,
         directory,
         name,
@@ -313,7 +331,8 @@ fn row(line: &str) -> Option<(&str, bool, &str, Job)> {
         directory: plain(directory),
         task,
         ..Job::default()
-    };
+    }
+    .timed(started, ended);
     Some((id, is_part, tres, job))
 }
 
@@ -656,12 +675,12 @@ mod tests {
     #[test]
     fn rows_of_the_queue_are_read_for_what_they_say() {
         let (jobs, odd) = read(&[
-            "18~N/A~18~0~PENDING~gpu~1~0~2~cpu=2,mem=300M,node=1,billing=2,gres/gpu=2,gres/gpu:a100=2~gres/gpu:a100:2~N/A~N/A~0:00~1-02:00:00~1797000000~0:0~acct~Resources~/work~/work/logs/%x-%j.out~name with|pipe~",
-            "24~1-3,7%2~24~0~PENDING~main~1~0~1~cpu=1,mem=10M,node=1~N/A~N/A~N/A~0:00~10:00~1797000000~0:0~acct~JobArrayTaskLimit~/work~/work/%x-%A_%a.out~arr~",
+            "18~N/A~18~0~PENDING~gpu~1~0~2~cpu=2,mem=300M,node=1,billing=2,gres/gpu=2,gres/gpu:a100=2~gres/gpu:a100:2~N/A~N/A~0:00~1-02:00:00~1797000000~1797000500~1797094100~0:0~acct~Resources~/work~/work/logs/%x-%j.out~name with|pipe~",
+            "24~1-3,7%2~24~0~PENDING~main~1~0~1~cpu=1,mem=10M,node=1~N/A~N/A~N/A~0:00~10:00~1797000000~N/A~N/A~0:0~acct~JobArrayTaskLimit~/work~/work/%x-%A_%a.out~arr~",
             // A task of an array without -o: 23.11 names slurm-26.out, which does not exist.
-            "24~0~26~0~FAILED~main~1~0~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~arr~",
-            "9~N/A~9~0~RUNNING~gpu~1~0~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~0:0~acct~None~/work~/work/%N.out~x~",
-            "4~N/A~4~RUNNING~gpu~1~1~cpu=1~N/A~N/A~N/A~0:28~10:00~1797000000~0:0~acct~None~/work~/w~two",
+            "24~0~26~0~FAILED~main~1~0~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~1797000100~1797000128~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~arr~",
+            "9~N/A~9~0~RUNNING~gpu~1~0~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~1797000100~1797000700~0:0~acct~None~/work~/work/%N.out~x~",
+            "4~N/A~4~RUNNING~gpu~1~1~cpu=1~N/A~N/A~N/A~0:28~10:00~1797000000~N/A~N/A~0:0~acct~None~/work~/w~two",
             "lines~of one name~",
         ]);
         assert_eq!(odd, 2);
@@ -689,6 +708,13 @@ mod tests {
         assert_eq!((task.limit, &task.reason), (None, &None));
         // GPUs were asked for and the cluster does not count them.
         assert_eq!((silent.gpus, &silent.output), (None, &None));
+        // What Slurm only expects is no start and no end.
+        let times = [wait, silent, task].map(|j| (j.started_at, j.ended_at));
+        let start = Some(1_797_000_100);
+        assert_eq!(
+            times,
+            [(None, None), (start, None), (start, Some(1_797_000_128))]
+        );
         let failed = "x\nsqueue: error: Invalid job format specification: Foo";
         assert!(queue(failed).is_err());
 
@@ -711,9 +737,9 @@ mod tests {
     #[test]
     fn all_parts_and_all_nodes_count() {
         let (jobs, odd) = read(&[
-            "126~N/A~126~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~5:00~1797524594~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-126.out~wrap~",
-            "127~N/A~127~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~10:00:00~1797524594~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-127.out~wrap~",
-            "123~N/A~123~0~PENDING~gpu~1~4~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres/gpu:2~N/A~N/A~0:00~5:00~1797524588~0:0~acct~Priority~/home/u/t~/home/u/t/slurm-%j.out~range~",
+            "126~N/A~126~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~5:00~1797524594~N/A~N/A~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-126.out~wrap~",
+            "127~N/A~127~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~10:00:00~1797524594~N/A~N/A~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-127.out~wrap~",
+            "123~N/A~123~0~PENDING~gpu~1~4~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres/gpu:2~N/A~N/A~0:00~5:00~1797524588~N/A~N/A~0:0~acct~Priority~/home/u/t~/home/u/t/slurm-%j.out~range~",
         ]);
         assert_eq!(odd, 0);
         let [first, second, range] = &jobs[..] else {
@@ -734,7 +760,7 @@ mod tests {
     /// Each waiting task is shown once, by the queue.
     #[test]
     fn requeued_tasks_of_an_array_wait_in_the_queue_only() {
-        let queue = "147015~0-1,4-6~147015~0~PENDING~gpu~1~0~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1~gres/gpu:6000ada:1~N/A~N/A~0:00~1-00:00:00~1797000000~0:0~acct~JobArrayTaskLimit~/w~/w/slurm-%A_%a.out~sweep~";
+        let queue = "147015~0-1,4-6~147015~0~PENDING~gpu~1~0~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1~gres/gpu:6000ada:1~N/A~N/A~0:00~1-00:00:00~1797000000~N/A~N/A~0:0~acct~JobArrayTaskLimit~/w~/w/slurm-%A_%a.out~sweep~";
         let (rows, odd) = listed(&queue.replace('~', "\u{1f}")).unwrap();
         assert_eq!(odd, 0);
         let row = &rows[0].job;
@@ -747,12 +773,12 @@ mod tests {
         assert_eq!(seen, (Some("0-1,4-6"), Some(1), Some("6000ada"), 5));
         assert_eq!(row.reason.as_deref(), Some("JobArrayTaskLimit"));
         let accounts = [
-            "147015_0~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
-            "147015_1~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
-            "147015_2~RUNNING~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~02:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
-            "147015_3~COMPLETED~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~03:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
-            "147015_[4-6]~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
-            "147016~PREEMPTED~gpu~1~4~cpu=4,gres/gpu=1,gres/gpu:6000ada=1~00:10:00~1-00:00:00~1797000000~0:0~/w~other",
+            "147015_0~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~sweep",
+            "147015_1~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~sweep",
+            "147015_2~RUNNING~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~02:00:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~sweep",
+            "147015_3~COMPLETED~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~03:00:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~sweep",
+            "147015_[4-6]~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~sweep",
+            "147016~PREEMPTED~gpu~1~4~cpu=4,gres/gpu=1,gres/gpu:6000ada=1~00:10:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~other",
         ];
         let ended = accounted(&accounts.join("\n").replace('~', "\u{1f}"));
         let ended: Vec<_> = ended
@@ -785,7 +811,7 @@ mod tests {
         for (tres, kind) in kinds {
             assert_eq!(gpu_type(&[tres]).as_deref(), kind, "{tres}");
         }
-        let row = "7~COMPLETED~gpu~1~8~cpu=8,gres/gpu=4,gres/gpu:tesla=4~00:10:00~01:00:00~1797000000~0:0~/w~x";
+        let row = "7~COMPLETED~gpu~1~8~cpu=8,gres/gpu=4,gres/gpu:tesla=4~00:10:00~01:00:00~1797000000~N/A~N/A~0:0~/w~x";
         let job = &history(&row.replace('~', "\u{1f}"))[0];
         assert_eq!(
             (job.gpus, job.gpu_type.as_deref()),
@@ -800,9 +826,9 @@ mod tests {
     #[test]
     fn every_row_of_the_user_is_told_apart() {
         let rows = [
-            "126~N/A~126~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2,gres/gpu:a100=2~gres:gpu:a100:2~N/A~N/A~1:00~5:00~1797524594~0:0~acct~None~/home/u/t~/home/u/t/slurm-126.out~het~",
-            "127~N/A~127~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=1~gres/gpu:1~N/A~N/A~1:00~5:00~1797524594~0:0~acct~None~/home/u/t~/home/u/t/slurm-127.out~het~",
-            "300~4~304~0~PENDING~gpu~1~0~1~cpu=1,mem=1G,node=1~N/A~gres/gpu:v100:1~N/A~0:00~1:00:00~1797524594~0:0~acct~QOSMaxGRESPerUser~/w~/w/%x_%A_%a.out~sweep~",
+            "126~N/A~126~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2,gres/gpu:a100=2~gres:gpu:a100:2~N/A~N/A~1:00~5:00~1797524594~N/A~N/A~0:0~acct~None~/home/u/t~/home/u/t/slurm-126.out~het~",
+            "127~N/A~127~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=1~gres/gpu:1~N/A~N/A~1:00~5:00~1797524594~N/A~N/A~0:0~acct~None~/home/u/t~/home/u/t/slurm-127.out~het~",
+            "300~4~304~0~PENDING~gpu~1~0~1~cpu=1,mem=1G,node=1~N/A~gres/gpu:v100:1~N/A~0:00~1:00:00~1797524594~N/A~N/A~0:0~acct~QOSMaxGRESPerUser~/w~/w/%x_%A_%a.out~sweep~",
         ];
         let (all, odd) = listed(&rows.join("\n").replace('~', "\u{1f}")).unwrap();
         assert_eq!(odd, 0);
@@ -822,11 +848,11 @@ mod tests {
         assert_eq!(all[2].job.output.as_deref(), Some("/w/sweep_300_4.out"));
 
         let rows = [
-            "40+0~COMPLETED~gpu~1~2~cpu=2,gres/gpu=1,gres/gpu:a100=1~00:10:00~01:00:00~1797000000~0:0~/w~het",
-            "40+1~FAILED~cpu~1~2~cpu=2~00:10:00~01:00:00~1797000000~1:0~/w~het",
-            "41_[6-10]~PENDING~gpu~1~1~~00:00:00~01:00:00~1797000000~0:0~/w~arr",
-            "41_5~TIMEOUT~gpu~1~1~cpu=1,gres/gpu=1~01:00:12~01:00:00~1797000000~0:15~/w~arr",
-            "42~OUT_OF_MEMORY~gpu~1~1~cpu=1~00:00:30~01:00:00~1797000000~0:125~/w~big",
+            "40+0~COMPLETED~gpu~1~2~cpu=2,gres/gpu=1,gres/gpu:a100=1~00:10:00~01:00:00~1797000000~N/A~N/A~0:0~/w~het",
+            "40+1~FAILED~cpu~1~2~cpu=2~00:10:00~01:00:00~1797000000~N/A~N/A~1:0~/w~het",
+            "41_[6-10]~PENDING~gpu~1~1~~00:00:00~01:00:00~1797000000~N/A~N/A~0:0~/w~arr",
+            "41_5~TIMEOUT~gpu~1~1~cpu=1,gres/gpu=1~01:00:12~01:00:00~1797000000~N/A~N/A~0:15~/w~arr",
+            "42~OUT_OF_MEMORY~gpu~1~1~cpu=1~00:00:30~01:00:00~1797000000~N/A~N/A~0:125~/w~big",
         ];
         let all = accounted(&rows.join("\n").replace('~', "\u{1f}"));
         let seen: Vec<_> = all
@@ -935,14 +961,16 @@ mod tests {
     #[test]
     fn the_accounts_give_the_last_attempt() {
         let rows = [
-            "4~NODE_FAIL~gpu~1~2~cpu=2~00:01:00~00:30:00~1797000000~0:0~/work~long",
-            "4~CANCELLED by 1000~gpu~1~2~cpu=2,gres/gpu=2~00:02:00~00:30:00~1797000000~0:15~/work~long",
-            "9_5~COMPLETED~main~1~1~cpu=1~00:00:07~00:05:00~1797000000~0:0~/work~arr",
+            "4~NODE_FAIL~gpu~1~2~cpu=2~00:01:00~00:30:00~1797000000~N/A~N/A~0:0~/work~long",
+            "4~CANCELLED by 1000~gpu~1~2~cpu=2,gres/gpu=2~00:02:00~00:30:00~1797000000~N/A~N/A~0:15~/work~long",
+            "9_5~COMPLETED~main~1~1~cpu=1~00:00:07~00:05:00~1797000000~1797000100~1797000107~0:0~/work~arr",
             "sacct: error: Slurm accounting storage is disabled",
         ];
         let jobs = history(&rows.join("\n").replace('~', "\u{1f}"));
         assert_eq!(jobs.len(), 2);
         assert_eq!((jobs[0].phase(), jobs[0].gpus), (Phase::Cancelled, Some(2)));
         assert_eq!((&*jobs[1].id, jobs[1].task.as_deref()), ("9", Some("5")));
+        let times = (jobs[1].started_at, jobs[1].ended_at);
+        assert_eq!(times, (Some(1_797_000_100), Some(1_797_000_107)));
     }
 }

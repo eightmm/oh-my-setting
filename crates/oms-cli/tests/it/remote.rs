@@ -33,6 +33,12 @@ fn place(o: &Output) -> String {
         .into()
 }
 
+/// What is kept of a run here.
+fn run(rig: &Rig, id: &str) -> Value {
+    let text = rig.read(&format!(".local/state/oms/runs/{id}/run.json"));
+    serde_json::from_str(&text).unwrap()
+}
+
 #[test]
 fn a_command_runs_on_the_files_as_they_are_here_and_leaves_them_alone() {
     let rig = rig();
@@ -53,7 +59,8 @@ fn a_command_runs_on_the_files_as_they_are_here_and_leaves_them_alone() {
     assert_eq!(out(&first), "changed\nnew\n.git\na.txt\nsub\nyes\nbad\n");
     let said = err(&first);
     assert!(said.contains("[stays here: .env]"), "{said}");
-    assert!(said.contains("with your 2 changed files"), "{said}");
+    let code = "with your 2 changed files (1 file or submodule stayed here)";
+    assert!(said.contains(code), "{said}");
     assert!(
         said.contains("ended after") && said.contains("exit code 3"),
         "{said}"
@@ -287,12 +294,39 @@ fn a_broken_connection_is_taken_up_again_and_nothing_runs_twice() {
     here.kill().unwrap();
     here.wait().unwrap();
     assert!(alive(rig.read("far/pid").trim()));
+    let place = live()[0]["place"].as_str().unwrap().to_string();
     rig.put("far/go", "");
+    // It ended while nobody followed, by a clock that is far ahead of this one.
+    let there = rig.home.join(format!("far/.oms-v2/{place}/runs/{id}"));
+    eventually("it ends there", || there.join("exit").exists());
+    for (name, at) in [("began", 2_000_000_000), ("exit", 2_000_000_005)] {
+        let file = fs::File::options().write(true).open(there.join(name));
+        let at = std::time::UNIX_EPOCH + std::time::Duration::from_secs(at);
+        file.unwrap().set_modified(at).unwrap();
+    }
+    let times = || {
+        let run = run(&rig, &id);
+        (
+            run["started_at"].as_i64().unwrap(),
+            run["finished_at"].as_i64().unwrap(),
+        )
+    };
+    let mut server = rig.serve();
+    // A look counts only when it is later than what the record last learned.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let look = json!({"cwd": rig.repo, "refresh": true});
+    server.call("machines.status", look).unwrap();
+    drop(server);
+    let real = times();
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs() as i64;
+    assert!(real.1 - real.0 == 5 && real.1 <= now, "{real:?}");
     let found = rig.cli(&["attach", &id]);
     assert_eq!(
         (out(&found), found.status.code()),
         ("done\n".into(), Some(0))
     );
+    assert!(err(&found).contains("ended after 5s"), "{found:?}");
+    assert_eq!(times(), real);
     assert_eq!(live(), serde_json::json!([]));
 }
 
@@ -737,11 +771,14 @@ fn a_job_number_that_came_round_again_is_the_newest_submission() {
         let id = text.split("attach ").nth(1).unwrap().split('`').next();
         id.unwrap().to_string()
     };
-    submit();
+    let first = submit();
     // The cluster was set up anew, a second later.
     fs::remove_file(rig.home.join("far/slurm/101")).unwrap();
     std::thread::sleep(std::time::Duration::from_millis(1100));
     let second = submit();
+    // An attempt of its own, which names the one before.
+    assert_eq!(run(&rig, &first)["remote"]["again_of"], Value::Null);
+    assert_eq!(run(&rig, &second)["remote"]["again_of"], first.as_str());
     let all = rig.json(&["jobs", "--machine", "lab"]);
     assert_eq!(all["jobs"][0]["oms"], second.as_str(), "{all:#}");
 }
@@ -811,6 +848,17 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
         text.contains("no such partition") && !text.contains("looking again"),
         "{text}"
     );
+    // What was said once stays with the run.
+    let kept = |command: &str| {
+        let all = fs::read_dir(rig.home.join(".local/state/oms/runs")).unwrap();
+        let mut all = all.map(|d| run(&rig, d.unwrap().file_name().to_str().unwrap()));
+        let found = all.find(|r| r["task"] == command).unwrap();
+        found["error"]["message"].as_str().unwrap().to_string()
+    };
+    let refused = kept("--broken job.sh");
+    assert!(refused.contains("no such partition"), "{refused}");
+    let over = kept("--time=1-00:00:00 big.sh");
+    assert!(over.contains("over max_hours = 4"), "{over}");
     // The number that the login files print is the first job, which nobody touched.
     assert!(!rig.read("far/slurm/calls").contains("scancel 101"));
     let slow = submit(&["--", "--slow", "job.sh"]);
@@ -953,10 +1001,19 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
             .stderr(std::process::Stdio::piped());
         wait.spawn().unwrap()
     };
+    // By the clock of that cluster, or what it expects as long as the job waits or runs.
+    rig.put("far/slurm/101.start", "2000000000");
+    rig.put("far/slurm/101.end", "2000000700");
+    let times = || {
+        let row = &job()["rows"][0];
+        [row["started_at"].clone(), row["ended_at"].clone()]
+    };
     let mut first = wait();
     eventually("it waits", || job()["rows"][0]["reason"] == "Priority");
+    assert_eq!(times(), [Value::Null, Value::Null]);
     set(&rig, "101", 1, "RUNNING");
     eventually("it runs", || job()["state"] == "RUNNING");
+    assert_eq!(times(), [json!(2_000_000_000), Value::Null]);
     assert_eq!(job()["rows"][0]["gpus"], 1);
     // The kind too, which a benchmark compares.
     assert_eq!(job()["rows"][0]["gpu_type"], "a100");
@@ -972,7 +1029,20 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         assert_eq!(keys(part), names(&contract()[name]), "{name}");
     }
     assert_eq!(shown["again_secs"], 120);
+    // Another repository of the same name has nothing to do with it.
+    let twin = rig.home.join("other/repo");
+    rig.git(&["init", "-q", twin.to_str().unwrap()]);
+    let shown = json!({"cwd": twin, "refresh": true});
+    let shown = server.call("machines.status", shown).unwrap();
+    assert_eq!(shown["work"], json!([]));
     drop(server);
+    let mut read = rig.command();
+    read.args(["bench", "speed", "--metric", "epoch", "--from", id]);
+    let read = read.current_dir(&twin).output().unwrap();
+    assert!(
+        err(&read).contains("belongs to another repository, repo"),
+        "{read:?}"
+    );
     // The cluster does not answer, and later has forgotten the job.
     rig.put(
         "far/slurm/fail.squeue",
@@ -1010,8 +1080,10 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         out(&done).ends_with(&format!("[{id}: job 101 on lab: FAILED]\n")),
         "{done:?}"
     );
-    let kept = rig.read(&format!(".local/state/oms/runs/{id}/run.json"));
-    let kept: Value = serde_json::from_str(&kept).unwrap();
+    let kept = run(&rig, id);
+    let at = |name: &str| kept[name].as_i64().unwrap();
+    assert_eq!(at("finished_at") - at("started_at"), 700);
+    assert_eq!(kept["error"]["message"], "FAILED with exit code 3");
     assert_eq!(
         kept["remote"]["slurm"]["rows"][0]["gpu_type"], "a100",
         "{kept}"

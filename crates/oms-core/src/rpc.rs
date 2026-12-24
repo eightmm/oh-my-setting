@@ -787,11 +787,15 @@ impl Server {
                 let p: Hosted = parse(params)?;
                 let (store, cfg) = (&manager.store, &manager.cfg);
                 let project = workspace::project(Path::new(&p.cwd)).await;
-                let project = project.map_or(String::new(), |(name, _)| name);
+                let project = project.map(|(name, common)| {
+                    let place = remote::place(&name, &common);
+                    (name, place)
+                });
+                let (project, place) = project.unwrap_or_default();
                 if cfg.machines.is_empty() {
                     return Ok(json!({"machines": [], "work": [], "again_secs": null}));
                 }
-                let (work, again) = remote::work(store, cfg, &project, p.refresh).await;
+                let (work, again) = remote::work(store, cfg, &place, p.refresh).await;
                 let started = work.iter().map(|r| r.machine.clone()).collect();
                 let all = machines::list(store, cfg, Some(&project), &started).await;
                 json!({"machines": all, "work": work, "again_secs": again})

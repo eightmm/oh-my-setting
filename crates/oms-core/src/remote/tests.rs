@@ -26,6 +26,11 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         directory: None,
         computer: None,
         slurm: None,
+        left_out: 0,
+        again_of: None,
+        began_at: None,
+        ended_at: None,
+        why: None,
     }
 }
 fn moves(store: &Store, id: &str) -> Vec<RunStatus> {
@@ -52,9 +57,41 @@ fn what_a_computer_says_is_a_status_of_the_table() {
         ),
         (Progress::Never, Failed, Some(Unknown)),
     ] {
-        let (to, error) = outcome(said);
+        let mut record = job("m1", said);
+        let (to, error) = outcome(&record);
         assert_eq!((to, error.map(|e| e.kind)), (status, kind), "{said:?}");
+        // The real reason, where it is known, and only of a failure.
+        record.because("no such partition");
+        let error = outcome(&record).1.map(|e| (e.kind, e.message));
+        assert_eq!(error, kind.map(|k| (k, "no such partition".into())));
     }
+}
+
+/// It names directories on every machine: another value would lose what is there.
+#[test]
+fn the_place_of_a_project_never_changes() {
+    let at = |dir: &str| place("my repo", Path::new(dir));
+    assert_eq!(at("/home/me/my repo/.git"), "my_repo-d34cf075");
+    assert_ne!(at("/home/me/my repo/.git"), at("/srv/my repo/.git"));
+}
+
+#[test]
+fn a_run_took_as_long_as_one_clock_says() {
+    let store = store("clock");
+    let mut record = job("m1", Progress::Ended(0));
+    record.seen_at = 900;
+    let times = |record: &Record| {
+        save(&store, record).unwrap();
+        let run = store.load("m1").unwrap();
+        (run.started_at, run.finished_at, record.secs())
+    };
+    // Nobody could read when: it was seen to have ended then.
+    assert_eq!(times(&record), (Some(1), Some(900), 899));
+    // That clock is ahead of this one.
+    record.ran((Some(5000), Some(5005)));
+    assert_eq!(times(&record), (Some(895), Some(900), 5));
+    record.ran((Some(5000), Some(4000)));
+    assert_eq!(record.ended_at, None);
 }
 
 #[test]

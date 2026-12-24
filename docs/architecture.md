@@ -1119,7 +1119,8 @@ its `.git` file (up to 4 KB), when that names a `worktrees/<name>` directory who
 `gitdir` points back to this checkout, and counted under it; a submodule, a directory outside Git and a checkout whose
 worktree entry is gone are projects of their own. The answer for a directory is kept a
 minute, so a new repository or worktree shows within one. A remote job joins the project
-here of its name if exactly one has it, and is a row of its own otherwise. For each it
+here whose common Git directory it was started from, never one that only has the same name,
+and is a row of its own where that project is not seen. For each it
 gives counts (running, waiting, agents failed, commands failed and runs done within a day, patches that wait), goals
 active or paused, the sessions there, the last change, and
 up to three ids of live and of failed runs; a goal paused and untouched for two days no

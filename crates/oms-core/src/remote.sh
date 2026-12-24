@@ -216,9 +216,14 @@ lost() {
 	elif alive; then
 		return 1
 	fi
-	# Whoever ended it may not have come to say so.
-	[ ! -e "$run/stopped" ] || echo 143 >"$run/exit"
+	# Whoever ended it may not have come to say so: it ended then, not now.
+	[ ! -e "$run/stopped" ] || { echo 143 >"$run/exit" && touch -r "$run/stopped" "$run/exit"; }
 	[ ! -e "$run/exit" ]
+}
+# When it began and ended, by this machine's clock; - for what left no trace.
+times() {
+	local name
+	for name in began exit; do stat -c %Y "$run/$name" 2>/dev/null || echo -; done
 }
 report() { say at "$(cat "$run/code")" "$(cut -d' ' -f1 "$run/host")" "$tree"; }
 
@@ -235,6 +240,7 @@ follow() {
 			tail -c "+$((at + 1))" "$run/out" | head -c "$((size - at))"
 			at=$size
 		elif [ -n "$ended" ]; then
+			say ran $(times)
 			say end "$(cat "$run/exit")"
 			return
 		elif lost; then
@@ -380,7 +386,7 @@ room_of() {
 queue() {
 	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
 		Partition NumNodes MaxNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
-		TimeLimit SubmitTime exit_code Account Reason WorkDir StdOut Name)")
+		TimeLimit SubmitTime StartTime EndTime exit_code Account Reason WorkDir StdOut Name)")
 	code=$?
 	say queue
 	printf '%s\n' "$rows"
@@ -392,7 +398,7 @@ queue() {
 	done
 	[ -n "$gone" ] || return 0
 	if rows=$(quiet sacct -X -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
-		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,ExitCode,WorkDir,JobName); then
+		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName); then
 		say history
 	else
 		# Out of reach, it cannot say that a job is forgotten. Switched off, it never will.
@@ -661,9 +667,9 @@ state)
 	for one in $RUNS; do
 		run=$base/$one
 		if [ -e "$run/exit" ]; then
-			say run "${one##*/}" "$(cat "$run/exit")"
+			say run "${one##*/}" "$(cat "$run/exit")" $(times)
 		elif [ -e "$run/pid" ] && began=$SECONDS && lost; then
-			say run "${one##*/}" "$(cat "$run/exit" 2>/dev/null || echo lost)"
+			say run "${one##*/}" "$(cat "$run/exit" 2>/dev/null || echo lost)" $(times)
 		fi
 	done
 	[ -z "$SLURM" ] || queue
@@ -676,7 +682,7 @@ mine)
 	code=$?
 	if [ $code = 0 ]; then
 		if rows=$(quiet sacct -X -n -P --delimiter=$'\x1f' -u "$(id -un)" --starttime "now-$SINCE" --endtime now \
-			-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,ExitCode,WorkDir,JobName); then
+			-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName); then
 			say history
 			printf '%s\n' "$rows" | tail -n 3000
 		else
@@ -706,6 +712,7 @@ follow)
 stop)
 	found
 	[ ! -e "$run/exit" ] || {
+		say ran $(times)
 		say end "$(cat "$run/exit")"
 		exit 0
 	}
@@ -729,6 +736,7 @@ stop)
 	done
 	! alive || no "some of it cannot be ended: $(members | tr '\n' ' ')"
 	[ -e "$run/exit" ] || echo 143 >"$run/exit"
+	say ran $(times)
 	say end "$(cat "$run/exit")"
 	;;
 get)

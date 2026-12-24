@@ -281,7 +281,7 @@ export interface TerminalSession {
 
 /** What goes on in one project, its linked worktrees included. */
 export interface Project {
-	/** The main worktree; a remote job's project name where not one project here has it. */
+	/** The main worktree; for a remote job whose project is not seen here, the key of its copies there. */
 	root: string;
 	name: string;
 	current: boolean;
@@ -565,6 +565,15 @@ export interface Work {
 	progress: { state: "unknown" | "running" | "lost" | "never" } | { state: "ended"; code: number };
 	head: string | null;
 	changed: number;
+	/** Files and submodules that did not go along. This and the next four are absent from older cores. */
+	left_out?: number;
+	/** The same job, which had not ended when the user asked for another. */
+	again_of?: string | null;
+	/** Both by that machine's clock. */
+	began_at?: number | null;
+	ended_at?: number | null;
+	/** Why it failed, where more is known than its exit code. */
+	why?: string | null;
 	slurm: {
 		job: string | null;
 		held: boolean;

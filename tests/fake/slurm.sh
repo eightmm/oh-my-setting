@@ -6,8 +6,8 @@
 # array N. With N.bare the accounting names no GPU of it. An eighth line is when it
 # was submitted. With scancel.later a cancel takes effect only later. `squeue -o`
 # names only jobs that wait or run, as Slurm does without -t, and with `-t all` also
-# those that ended, with their submit time. N.start says when it last started, for
-# `sacct -o JobID,Start,Submit,State`; N.lag holds the submit time and state that
+# those that ended, with their submit time. N.start says when it last started and
+# N.end when it ended, or what Slurm expects of both; N.lag holds the submit time and state that
 # the accounting still names, as before it has recorded a rerun.
 cd "$HOME/slurm" || exit 1
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
@@ -16,6 +16,7 @@ row() {
 	owner= submitted=
 	{ read -r state; read -r reason; read -r gpus; read -r limit; read -r code; read -r dir; read -r owner; read -r submitted; } <"$1"
 	submitted=${submitted:-1797000000}
+	started=$(cat "$1.start" 2>/dev/null || echo Unknown) ended=$(cat "$1.end" 2>/dev/null || echo Unknown)
 	tres=cpu=2,mem=1G,node=1,billing=2,gres/gpu=$gpus,gres/gpu:a100=$gpus
 }
 case ${0##*/} in
@@ -47,7 +48,7 @@ squeue)
 		task=${id#*_} raw=$id
 		[ "$task" != "$id" ] || task=N/A
 		[ "$task" = N/A ] || raw=${id%_*}0$task
-		printf '%s\037' "${id%_*}" "$task" "$raw" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" "$submitted" "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
+		printf '%s\037' "${id%_*}" "$task" "$raw" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" "$submitted" "$started" "$ended" "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
 		echo
 	done
 	printf 'broken\nname\n'
@@ -58,7 +59,7 @@ sacct)
 			for one in $(ls | grep -e "^$id\$" -e "^${id}_[0-9]*\$"); do
 				row "$one"
 				[ ! -e "$one.lag" ] || { read -r submitted; read -r state; } <"$one.lag"
-				echo "$one|$(cat "$one.start" 2>/dev/null || echo Unknown)|$submitted|$state"
+				echo "$one|$started|$submitted|$state"
 			done
 		done
 		exit 0
@@ -70,7 +71,7 @@ sacct)
 		row "$id"
 		case " $* " in *" -u "*) [ "$owner" != other ] || continue ;; esac
 		[ ! -e "$id.bare" ] || tres=cpu=2
-		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\037%s\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$submitted" "$code" "$dir"
+		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\037%s\037%s\037%s\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$submitted" "$started" "$ended" "$code" "$dir"
 	done
 	;;
 scancel) [ "$1" != -M ] || shift 2; [ -e scancel.later ] || sed -i 1s/.*/CANCELLED/ "$1" ;;

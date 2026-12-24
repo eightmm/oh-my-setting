@@ -42,11 +42,17 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
             ..RunRecord::new(record.id.clone(), Action::Remote, Mode::Write, task, cwd)
         }
     });
-    let (to, error) = outcome(record.progress);
+    let (to, error) = outcome(record);
     run.revise(to);
     let ended = !to.is_live();
-    run.started_at = Some(record.started_at);
-    run.finished_at = ended.then_some(run.finished_at.unwrap_or(record.seen_at));
+    // Both by that machine's clock where it was read: readers subtract them. One that
+    // is ahead of this clock is set back, or the run would have ended in the future.
+    let start = record.began_at.unwrap_or(record.started_at);
+    let known = run.finished_at.unwrap_or(record.seen_at);
+    let end = record.ended_at.unwrap_or(known).max(start);
+    let ahead = (if ended { end } else { start } - known).max(0);
+    run.started_at = Some(start - ahead);
+    run.finished_at = ended.then_some(end - ahead);
     run.exit_code = match record.progress {
         Progress::Ended(code) => Some(code),
         _ => None,
@@ -91,9 +97,10 @@ fn gone(store: &Store, id: &str) -> bool {
 }
 
 /// A remote job's status by what its computer said last.
-pub(super) fn outcome(progress: Progress) -> (RunStatus, Option<Failure>) {
-    let failed = |kind, text: String| Some(Failure::new(kind, text));
-    match progress {
+pub(super) fn outcome(record: &Record) -> (RunStatus, Option<Failure>) {
+    let why = record.why.clone();
+    let failed = |kind, text: String| Some(Failure::new(kind, why.unwrap_or(text)));
+    match record.progress {
         Progress::Unknown => (RunStatus::Starting, None),
         Progress::Running => (RunStatus::Running, None),
         Progress::Ended(0) => (RunStatus::Succeeded, None),

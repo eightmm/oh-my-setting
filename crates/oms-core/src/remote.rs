@@ -36,7 +36,7 @@ use accounting::{again, control, look, mine, submits, turn, vet};
 pub use records::{forget, load, records, take_over};
 use records::{prune, save};
 pub(crate) use transport::Contact;
-use transport::{Word, settled, word};
+use transport::{Span, Word, settled, word};
 
 /// How long a broken connection is tried again while nothing answers.
 const PATIENCE: Duration = Duration::from_secs(600);
@@ -69,9 +69,10 @@ pub enum Progress {
 pub struct Record {
     pub id: String,
     pub machine: String,
-    /// The repository's directory name and, with it, the place of its copies there.
+    /// The repository's directory name.
     pub project: String,
-    place: String,
+    /// The place of its copies there, which tells it from others of that name.
+    pub place: String,
     pub command: String,
     pub started_at: i64,
     /// When `progress` was last learned.
@@ -88,6 +89,20 @@ pub struct Record {
     pub computer: Option<String>,
     /// For a job that was submitted instead of a command that was started.
     pub slurm: Option<Submitted>,
+    /// Files and submodules that did not go along.
+    #[serde(default)]
+    pub left_out: usize,
+    /// The same job, which had not ended when the user asked for another.
+    #[serde(default)]
+    pub again_of: Option<String>,
+    /// When it began and ended there, both by that machine's clock.
+    #[serde(default)]
+    pub began_at: Option<i64>,
+    #[serde(default)]
+    pub ended_at: Option<i64>,
+    /// Why it failed, where more is known than its exit code.
+    #[serde(default)]
+    pub why: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -161,6 +176,22 @@ impl Submitted {
 impl Record {
     pub fn live(&self) -> bool {
         matches!(self.progress, Progress::Running | Progress::Unknown)
+    }
+    /// How long it ran, by one clock: that machine's, or, where nobody could read
+    /// that, this one's until somebody looked.
+    pub fn secs(&self) -> i64 {
+        let there = self.ended_at.zip(self.began_at);
+        let there = there.map(|(end, start)| end - start);
+        there.unwrap_or(self.seen_at - self.started_at).max(0)
+    }
+    /// An end before the start is no end.
+    fn ran(&mut self, (began, ended): Span) {
+        self.began_at = began;
+        self.ended_at = ended.filter(|end| began.is_none_or(|start| *end >= start));
+    }
+    /// Its words were redacted where they came in.
+    fn because(&mut self, why: &str) {
+        self.why = Some(scrub::tail(why, 300).into());
     }
     /// Whether a job that Slurm shows under this record's number is the one it
     /// submitted: numbers come round again, and a cluster set up anew starts over. It
@@ -330,6 +361,13 @@ pub async fn start(
         directory: None,
         computer: None,
         slurm: asked.submit.then(Submitted::default),
+        left_out: code
+            .as_ref()
+            .map_or(0, |c| c.left_out.len() + c.submodules.len()),
+        again_of: None,
+        began_at: None,
+        ended_at: None,
+        why: None,
     };
     let twin = records(store).into_iter().find(|r| {
         let same = (&r.machine, &r.place, &r.commit, &r.command);
@@ -342,11 +380,14 @@ pub async fn start(
                     &record.command,
                 )
     });
-    if let Some(twin) = twin.filter(|_| asked.submit && !asked.again) {
-        return Err(Failure::invalid(format!(
-            "the same job was submitted as {} and has not ended; --again submits another",
-            twin.id
-        )));
+    if let Some(twin) = twin.filter(|_| asked.submit) {
+        if !asked.again {
+            return Err(Failure::invalid(format!(
+                "the same job was submitted as {} and has not ended; --again submits another",
+                twin.id
+            )));
+        }
+        record.again_of = Some(twin.id);
     }
     let setup = machine.setup.as_deref().unwrap_or_default();
     let command = match &machine.submit {
@@ -399,14 +440,15 @@ pub async fn start(
 /// What OMS started for a project elsewhere: all that lives, and what ended in the
 /// last day. Machines are asked only about what lives on them, seldom, and once for
 /// all sessions; one that takes long is heard the next time. Also says in how many
-/// seconds it is worth asking again.
+/// seconds it is worth asking again. The project is told by its [`place`]: another
+/// repository may have the same name.
 pub async fn work(
     store: &Store,
     cfg: &Config,
-    project: &str,
+    place: &str,
     now: bool,
 ) -> (Vec<Record>, Option<i64>) {
-    let of = |r: &Record| r.project == project;
+    let of = |r: &Record| r.place == place;
     let age = if now { PACE / 6 } else { PACE };
     let live = records(store).into_iter().filter(|r| r.live() && of(r));
     let names: std::collections::BTreeSet<_> = live.map(|r| r.machine).collect();
@@ -577,6 +619,8 @@ pub fn reopen(store: &Store, id: &str, state: &str) -> Result<()> {
     slurm.unsure = 0;
     record.progress = Progress::Running;
     record.seen_at = crate::now();
+    record.ran((None, None));
+    record.why = None;
     unread(store, id);
     save(store, &record)
 }
@@ -605,18 +649,23 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
         }
         return Ok(record);
     }
-    let mut heard = None;
+    let (mut heard, mut span) = (None, (None, None));
     let vars = [("DO", "stop"), ("PROJECT", &*record.place), ("ID", id)];
     let contact = link
         .contact(
             &vars,
             &[],
-            &mut |line| heard = Some(word(line)),
+            &mut |line| match word(line) {
+                Word::Ran(times) => span = times,
+                other => heard = Some(other),
+            },
             &mut |_| true,
         )
         .await?;
     let progress = settled(contact, heard)?;
     record.progress = progress;
+    record.ran(span);
+    record.why = None;
     record.seen_at = crate::now();
     save(store, &record)?;
     Ok(record)
@@ -732,7 +781,7 @@ async fn follow(
         if let Some(First { vars: more, .. }) = first.filter(|_| start) {
             vars.extend(more);
         }
-        let (mut last, mut met) = (None, None);
+        let (mut last, mut met, mut span) = (None, None, None);
         let events = Mutex::new(&mut *on);
         let contact = link
             .contact(
@@ -747,12 +796,14 @@ async fn follow(
                         known.changed_there = changed;
                         known.computer = Some(computer);
                         known.directory = Some(directory);
+                        known.why = None;
                         // Saved at once: this process may not live to the end.
                         let _ = save(link.store, &known);
                         (events.lock().unwrap())(Event::About(&known));
                         met = Some(known);
                     }
                     Word::Other => {}
+                    Word::Ran(times) => span = Some(times),
                     Word::Note(text) => (events.lock().unwrap())(Event::Note(text)),
                     other => last = Some(other),
                 },
@@ -769,16 +820,21 @@ async fn follow(
             (start, quiet, tries, pause) = (false, None, 0, Duration::from_secs(2));
         }
         record.seen_at = crate::now();
+        if let Some(span) = span {
+            record.ran(span);
+        }
         let no = |why: String| Err(Failure::new(FailureKind::CommandFailed, why));
         let why = match (contact, last) {
             (Contact::Said, Some(Word::Need(repo))) => {
                 let code = first.and_then(|f| f.code).filter(|_| start && !sent);
                 let Some(code) = code else {
                     record.progress = Progress::Never;
-                    return match unsent.take() {
-                        Some(e) => Err(e),
-                        None => no("the code was sent and is not there".into()),
-                    };
+                    let e = unsent.take().unwrap_or_else(|| {
+                        let why = "the code was sent and is not there";
+                        Failure::new(FailureKind::CommandFailed, why)
+                    });
+                    record.because(&e.message);
+                    return Err(e);
                 };
                 sent = true;
                 // Another start may have sent the same at the same time, and one of the
@@ -802,7 +858,9 @@ async fn follow(
                 record.progress = Progress::Lost;
                 if record.slurm.is_some() {
                     let hint = "see with squeue whether it is there before you submit it again";
-                    return no(format!("sbatch gave no job number; {hint}"));
+                    let why = format!("sbatch gave no job number; {hint}");
+                    record.because(&why);
+                    return no(why);
                 }
                 seen(link.store, record);
                 return Ok(());
@@ -813,16 +871,19 @@ async fn follow(
             }
             (Contact::Said, Some(Word::Not(why))) => {
                 record.progress = Progress::Never;
+                record.because(&why);
                 return no(why);
             }
             (Contact::Said, Some(Word::No(why))) if start => {
                 record.progress = Progress::Never;
+                record.because(&why);
                 return no(why);
             }
             (Contact::Said, Some(Word::No(why))) => why,
             (Contact::Said, _) => "no clear answer".into(),
             (Contact::Refused(_, why), _) if start => {
                 record.progress = Progress::Never;
+                record.because(&why);
                 return Err(Failure::new(FailureKind::TransportError, why));
             }
             // Of a command that is known to run, a machine that restarts is waited for.

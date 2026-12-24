@@ -481,20 +481,11 @@ pub fn load(store: &Store, key: &str) -> Vec<Record> {
         .collect()
 }
 
-/// An activity hint, not a measurement. Use the same key as `project` only
-/// where the main worktree's common directory is unambiguous without Git.
+/// An activity hint, not a measurement.
 pub(crate) fn activity(store: &Store, root: &Path, since: i64, now: i64) -> Option<i64> {
     use std::io::{Read, Seek, SeekFrom};
     const TAIL: u64 = 16 * 1024;
-    if !root.is_absolute() {
-        return None;
-    }
-    let git = root.join(".git");
-    if !git.is_dir() || git.canonicalize().ok()? != git {
-        return None;
-    }
-    let key = remote::place(root.file_name()?.to_str()?, &git);
-    let path = file(store, &key);
+    let path = file(store, &crate::projects::key(root)?);
     if !path.symlink_metadata().ok()?.is_file() {
         return None;
     }

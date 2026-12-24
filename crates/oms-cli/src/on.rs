@@ -99,7 +99,6 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
         }
     };
     let Record { id, machine, .. } = &record;
-    let after = oms_core::now() - record.started_at;
     if let Some(slurm) = &record.slurm {
         let job = slurm.job.as_deref().unwrap_or("?");
         say!("[{id}: job {job} on {machine}: {}]", slurm.state);
@@ -111,6 +110,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
     }
     match record.progress {
         Progress::Ended(code) => {
+            let after = record.secs();
             eprintln!("[{id} on {machine} ended after {after}s with exit code {code}]");
             Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
         }
@@ -142,8 +142,15 @@ fn whereabouts(record: &Record) -> String {
             n => format!("commit {} with your {}", short(head), files(n)),
         },
     };
+    let stayed = match record.left_out {
+        0 => String::new(),
+        1 => " (1 file or submodule stayed here)".into(),
+        n => format!(" ({n} files or submodules stayed here)"),
+    };
+    let again = record.again_of.as_ref();
+    let again = again.map_or(String::new(), |id| format!(", again of {id}"));
     format!(
-        "{id} on {machine} ({}): {code}, in {}",
+        "{id} on {machine} ({}): {code}{stayed}{again}, in {}",
         computer.as_deref().unwrap_or("?"),
         directory.as_deref().unwrap_or("?")
     )
