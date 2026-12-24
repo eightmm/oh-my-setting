@@ -5,14 +5,18 @@ use crate::{
     config::Machine,
     machines::{self, State},
     process::{self, End, Spec},
-    scrub, slurm,
+    scrub,
     store::Store,
     types::{Failure, FailureKind, Result},
     workspace::Sendable,
 };
 use std::{
+    collections::HashMap,
     ffi::OsString,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    },
     time::Duration,
 };
 use tokio::sync::watch;
@@ -283,35 +287,40 @@ impl<'a> Link<'a> {
         }
     }
 
-    /// One short look: is it there, and what has it got. The user asked for it.
-    pub async fn describe(&self) -> Result<Vec<String>> {
-        let slurm = self.machine.scheduler.map_or("", |_| "1");
-        let vars = [
-            ("DO", "look"),
-            ("PROJECT", "-"),
-            ("ID", "-"),
-            ("SLURM", slurm),
-        ];
-        let (mut answer, mut heard, mut text) = (String::new(), None, Vec::new());
-        let mut said = |line: &str| match line.strip_prefix("here ") {
-            Some(line) => answer = line.into(),
-            None => heard = Some(word(line)),
+    /// Runs the script for an answer in parts, each begun by the word in `names`.
+    pub(crate) async fn parts(
+        &self,
+        vars: &[(&str, &str)],
+        names: &[&'static str],
+        limit: Duration,
+        said: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<(Contact, HashMap<&'static str, String>)> {
+        let texts = Mutex::new(Vec::<(&'static str, Vec<u8>)>::new());
+        let mut word = |line: &str| match names.iter().find(|n| **n == line) {
+            Some(name) => texts.lock().unwrap().push((name, Vec::new())),
+            None => said(line),
         };
         let mut bytes = |more: &[u8]| {
+            let mut texts = texts.lock().unwrap();
+            let Some((_, text)) = texts.last_mut() else {
+                return true;
+            };
             text.extend(more);
             text.len() < MOST_TEXT
         };
-        let contact = self.contact(&vars, &[], &mut said, &mut bytes).await?;
-        settled(contact, heard)?;
-        let mut words = answer.split(' ');
-        let computer = words.next().unwrap_or("?");
-        let room = words.next().and_then(|r| r.parse::<u64>().ok());
-        let room = room.map(|kb| format!("{} GB free", kb >> 20));
-        let room = room.unwrap_or_else(|| "nothing can be written".into());
-        let tools: Vec<_> = words.filter(|w| !w.is_empty()).collect();
-        let mut out = vec![format!("{computer}, {room}, has {}", tools.join(" "))];
-        out.extend(slurm::partitions(&String::from_utf8_lossy(&text)));
-        Ok(out)
+        let contact = self.contact(vars, &[], &mut word, &mut bytes);
+        // What had come until then counts.
+        let contact = match tokio::time::timeout(limit, contact).await {
+            Ok(contact) => contact?,
+            Err(_) => {
+                let why = format!("no whole answer in {} s", limit.as_secs());
+                machines::met(self.store, self.name, State::Unknown, Some(why.clone()));
+                Contact::Broke(why, true)
+            }
+        };
+        let texts = texts.into_inner().unwrap().into_iter();
+        let read = |(name, text): (_, Vec<u8>)| (name, String::from_utf8_lossy(&text).into_owned());
+        Ok((contact, texts.map(read).collect()))
     }
 }
 

@@ -1,9 +1,11 @@
 //! The computers the user registered, and what is known of them without asking
 //! them: Tailscale's word, and how the last connection went. Nothing here connects.
 use crate::{
-    cache::{self, Reading},
+    cache,
     config::{Config, Machine, Role, Scheduler, Submit},
     process::{self, Spec},
+    quota,
+    remote::facts,
     store::{Store, write_atomic},
     types::{Failure, FailureKind, Result},
 };
@@ -79,6 +81,9 @@ pub struct View {
     pub notes: Option<String>,
     /// What this project does there.
     pub uses: Vec<String>,
+    /// Its processors, memory and GPUs when it was last looked at; never looked at now.
+    pub hardware: Option<String>,
+    pub looked_at: Option<i64>,
 }
 
 /// `tailscale status --json`. Versions add and drop fields, so each may be missing.
@@ -223,7 +228,7 @@ impl Tailnet {
     /// gone over to another device does not stand for the machine any more.
     fn sees(&self, wanted: &str, known: Option<&str>) -> Net {
         if self.backend != "Running" {
-            return Net::Unknown;
+            return Net::Unavailable;
         }
         let known = known.filter(|k| *k != wanted);
         match (self.find(wanted), known) {
@@ -262,10 +267,39 @@ async fn tailnet() -> Result<Tailnet> {
     Ok(Tailnet::new(answer))
 }
 
-/// Tailscale's last word, at most [`FRESH`] old unless it fails; every session shares it.
-pub async fn network(store: &Store, now: bool) -> Result<Reading<Tailnet>> {
-    let fresh = |_: &Tailnet, age| age < FRESH;
-    cache::shared(store, "tailnet", now, fresh, async |_| tailnet().await).await
+/// The network as Tailscale last told it, and why it tells nothing now. A failure is
+/// kept no longer than an answer: this call is cheap, and a daemon comes back at once.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Heard {
+    pub net: Option<Tailnet>,
+    pub at: Option<i64>,
+    pub error: Option<String>,
+}
+
+/// At most [`FRESH`] old, or asked `now`; every session shares it.
+pub async fn network(store: &Store, now: bool) -> Result<Heard> {
+    let fresh = |_: &Heard, age| age < FRESH;
+    let reading = cache::shared(store, "tailnet", now, fresh, async |last| {
+        Ok(match tailnet().await {
+            Ok(net) => Heard {
+                net: Some(net),
+                at: Some(crate::now()),
+                error: None,
+            },
+            Err(e) => Heard {
+                error: Some(e.message),
+                ..last.unwrap_or_default()
+            },
+        })
+    });
+    let heard = reading.await?.value;
+    heard.ok_or_else(|| Failure::invalid("Tailscale was not asked"))
+}
+
+/// What it says now.
+async fn current(store: &Store) -> Option<Tailnet> {
+    let heard = network(store, false).await.ok()?;
+    heard.net.filter(|_| heard.error.is_none())
 }
 
 /// Which device a machine's `tailscale` meant when it was first seen.
@@ -376,8 +410,7 @@ pub async fn same_device(store: &Store, name: &str, machine: &Machine) -> Result
     if machine.tailscale.is_none() {
         return Ok(());
     }
-    let net = network(store, false).await.ok();
-    let net = net.filter(|r| r.error.is_none()).and_then(|r| r.value);
+    let net = current(store).await;
     match seen(store, name, machine, net.as_ref()) {
         Net::Replaced { id } => Err(Failure::invalid(format!(
             "{name}: another device has its Tailscale name now; if you mean that one, \
@@ -432,6 +465,15 @@ fn last(store: &Store, name: &str) -> Option<Last> {
     serde_json::from_slice(&std::fs::read(store.machines().join(name)).ok()?).ok()
 }
 
+/// Not in Tailscale since the last connection, which may have gone another way.
+fn away(net: &Net, last: Option<&Last>) -> bool {
+    let Net::Offline { since } = net else {
+        return false;
+    };
+    let worked = last.filter(|l| l.state == State::Available);
+    worked.is_none_or(|l| quota::epoch(since).is_none_or(|gone| l.at <= gone))
+}
+
 /// The registered machines, those of `project` first. `started` names the
 /// machines of earlier commands.
 pub async fn list(
@@ -441,10 +483,9 @@ pub async fn list(
     started: &BTreeSet<String>,
 ) -> Vec<View> {
     let net = match cfg.machines.values().any(|m| m.tailscale.is_some()) {
-        true => network(store, false).await.ok(),
+        true => current(store).await,
         false => None,
     };
-    let net = net.filter(|r| r.error.is_none()).and_then(|r| r.value);
     let uses = project.and_then(|p| cfg.projects.get(p));
     let mut all: Vec<_> = cfg
         .machines
@@ -456,13 +497,14 @@ pub async fn list(
                 State::Disabled
             } else if machine.expired(crate::now()) {
                 State::Expired
-            } else if matches!(network, Net::Offline { .. }) {
+            } else if away(&network, last.as_ref()) {
                 State::Offline
             } else if matches!(network, Net::Replaced { .. }) {
                 State::Unknown
             } else {
                 last.as_ref().map_or(State::Registered, |l| l.state)
             };
+            let kept = facts::kept(store, name, machine);
             let here = uses.iter().flat_map(|u| u.iter());
             let here = here
                 .filter(|(_, m)| *m == name)
@@ -478,6 +520,8 @@ pub async fn list(
                 until: machine.until.clone(),
                 notes: machine.notes.clone(),
                 uses: here.collect(),
+                looked_at: kept.as_ref().map(|k| k.observed_at).filter(|at| *at > 0),
+                hardware: kept.and_then(|k| k.value).map(|f| f.brief()),
             }
         })
         .collect();
@@ -496,6 +540,8 @@ pub async fn list(
                 until: None,
                 notes: None,
                 uses: Vec::new(),
+                hardware: None,
+                looked_at: None,
             }),
     );
     all.sort_by_key(|v| v.uses.is_empty());
@@ -532,10 +578,10 @@ mod tests {
                 .contains("login.example")
         );
         net.backend = "Stopped".into();
-        assert_eq!(net.sees("lab", None), Net::Unknown);
+        assert_eq!(net.sees("lab", None), Net::Unavailable);
         // As it answers before the first login.
         let out = r#"{"BackendState":"NeedsLogin","Self":{"DNSName":"","TailscaleIPs":null},"Peer":null}"#;
         let net = Tailnet::new(serde_json::from_str(out).unwrap());
-        assert_eq!(net.sees("lab", None), Net::Unknown);
+        assert_eq!(net.sees("lab", None), Net::Unavailable);
     }
 }

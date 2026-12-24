@@ -388,6 +388,139 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
 }
 
 #[test]
+fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
+    let rig = rig();
+    rig.config(
+        "[machines.lab]\ndata = \"~/data\"\nscratch = \"~/none\"\n\
+         [machines.login]\nrole = \"slurm-login\"\nscheduler = \"slurm\"",
+    );
+    fs::create_dir_all(rig.home.join("far-login")).unwrap();
+    rig.put("far/data/x", "1");
+    let smi = |place: &str, text: &str| {
+        rig.program(
+            &format!("{place}/bin/nvidia-smi"),
+            &format!("#!/bin/sh\n{text}"),
+        );
+    };
+    // It may be there and say on its output that it does not work.
+    smi("far", "echo 'cannot talk to the driver'; exit 9");
+    let bad = rig.json(&["machines", "lab"]);
+    let facts = &bad["facts"];
+    assert_eq!(
+        (&facts["gpu"], &facts["cards"]),
+        (&json!("fails"), &json!([])),
+        "{bad}"
+    );
+    assert_eq!(facts["gpu_detail"], "cannot talk to the driver");
+    assert!(facts["cores"].as_u64() > Some(0) && facts["memory_kb"].as_u64() > Some(0));
+    assert_eq!(facts["driver"], Value::Null);
+    let rooms = facts["rooms"].as_array().unwrap();
+    let rooms: Vec<_> = rooms
+        .iter()
+        .map(|r| (r["what"].as_str(), r["state"].as_str()))
+        .collect();
+    let want = [
+        ("root", "writable"),
+        ("data", "writable"),
+        ("scratch", "missing"),
+    ];
+    assert_eq!(rooms, want.map(|(a, b)| (Some(a), Some(b))));
+    // Kept: no other connection, also for the list and for whoever asks at once.
+    assert_eq!(connections(&rig), 1);
+    assert!(out(&rig.cli(&["machines"])).contains("a GPU that does not answer (now)"));
+    assert_eq!(
+        (rig.json(&["machines", "lab"]) == bad, connections(&rig)),
+        (true, 1)
+    );
+
+    smi(
+        "far",
+        "case $* in\n\
+         *query-gpu*) printf 'G1, NVIDIA A100, 40960, 9000, 50, 550.1\\nG2, RTX 6000, 49152, 0, 0, 550.1\\n' ;;\n\
+         *compute*) echo G1 ;;\n*) echo '| CUDA Version: 12.4 |' ;;\nesac",
+    );
+    rig.program(
+        "far/bin/nvcc",
+        "#!/bin/sh\necho 'Cuda compilation tools, release 12.1, V12.1.105'",
+    );
+    let both = rig.json(&["machines", "lab", "--refresh"]);
+    let facts = &both["facts"];
+    let free: Vec<_> = facts["cards"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["free"].clone())
+        .collect();
+    assert_eq!(free, [json!(false), json!(true)], "{both}");
+    assert_eq!(
+        (&facts["driver_cuda"], &facts["tools"]["nvcc"]),
+        (&json!("12.4"), &json!("12.1"))
+    );
+    assert_eq!(connections(&rig), 2);
+    // No tool there says so as well: it is unknown or none, and never a number.
+    smi("far", "exit 127");
+    let none = rig.json(&["machines", "lab", "--refresh"]);
+    assert!(["none", "no_tool", "unknown"].contains(&none["facts"]["gpu"].as_str().unwrap()));
+
+    // Unreachable, it shows what it was, and what is over by now as that.
+    rig.put(
+        "far.fail",
+        "ssh: connect to host lab port 22: Connection timed out",
+    );
+    let old = rig.cli(&["machines", "lab", "--refresh"]);
+    let text = out(&old);
+    assert!(
+        !old.status.success() && text.contains("lab does not answer now"),
+        "{text}"
+    );
+    assert!(
+        text.contains("CPU ") && text.contains("Connection timed out"),
+        "{text}"
+    );
+    rig.put("far.fail", "");
+    smi("far-login", "exit 127");
+    for tool in ["sinfo", "squeue", "sacct", "sbatch"] {
+        let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/slurm.sh");
+        let to = rig.home.join("far-login/bin").join(tool);
+        symlink(fs::canonicalize(fake).unwrap(), to).unwrap();
+    }
+    rig.put("far-login/slurm/account", "acct");
+    // Many at once share one connection, and one that is slow holds up no other.
+    rig.put("far-login.slow", "1");
+    let before = connections(&rig);
+    let ask = || {
+        let mut ask = rig.command();
+        ask.args(["--json", "machines", "login"])
+            .stdout(std::process::Stdio::piped());
+        ask.spawn().unwrap()
+    };
+    let asked: Vec<_> = (0..5).map(|_| ask()).collect();
+    for one in asked {
+        let one = one.wait_with_output().unwrap();
+        let login: Value = serde_json::from_slice(&one.stdout).unwrap();
+        let facts = &login["facts"];
+        assert_eq!(facts["partitions"][0]["cpus_idle"], 2, "{login}");
+        assert_eq!(
+            (&facts["nodes"][0]["total"], &facts["cards"]),
+            (&json!(8), &json!([]))
+        );
+        assert!(
+            login["description"][0]
+                .as_str()
+                .unwrap()
+                .contains("login node")
+        );
+    }
+    assert_eq!(connections(&rig), before + 1);
+    let all = rig.cli(&["machines", "--refresh"]);
+    assert!(
+        all.status.success() && out(&all).contains("cores"),
+        "{all:?}"
+    );
+    assert_eq!(connections(&rig), before + 3);
+}
+
+#[test]
 fn only_machines_that_may_be_used_are_reached() {
     let rig = rig();
     rig.config(
@@ -450,7 +583,7 @@ fn only_machines_that_may_be_used_are_reached() {
     assert_eq!(rig.json(&["machines"])["running"], serde_json::json!([]));
     rig.put("far.fail", "");
     let look = rig.cli(&["machines", "lab"]);
-    assert!(out(&look).contains("has git"), "{look:?}");
+    assert!(out(&look).contains(", git "), "{look:?}");
     let before = connections(&rig);
     let probe = rig.json(&["machines", "lab"]);
     assert_eq!(probe["name"], "lab");
@@ -459,7 +592,7 @@ fn only_machines_that_may_be_used_are_reached() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|line| { line.as_str().is_some_and(|s| s.contains("has git")) }),
+            .any(|line| { line.as_str().is_some_and(|s| s.contains(", git ")) }),
         "{probe}"
     );
     assert_eq!(connections(&rig), before + 1);

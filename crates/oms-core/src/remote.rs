@@ -27,6 +27,7 @@ use std::{
 use tokio::time::Instant;
 
 mod accounting;
+pub mod facts;
 mod records;
 pub mod storage;
 mod transport;

@@ -3,7 +3,7 @@ use crate::Command;
 use oms_core::{
     config::{Config, Paths},
     machines::{self, Last, Net, State, View},
-    remote::{self, Asked, Event, Link, Progress, Record},
+    remote::{self, Asked, Event, Progress, Record, facts},
     scrub,
     store::Store,
     types::{Failure, Result},
@@ -84,22 +84,15 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             remote::attach(&store, &cfg, &id, every.max(1), &mut tell).await?
         }
         Command::Machines {
-            name: Some(name), ..
-        } => {
-            let machine = machines::allowed(&cfg, &name, false)?;
-            let lines = Link::new(&store, &name, machine).describe().await?;
-            if json {
-                say!(
-                    "{:#}",
-                    serde_json::json!({"name": name, "description": lines})
-                );
-            } else {
-                say!("{name}: {}", lines.join("\n  "));
-            }
-            return Ok(ExitCode::SUCCESS);
-        }
+            name: Some(name),
+            refresh,
+            ..
+        } => return look(&store, &cfg, &name, refresh, json).await,
         Command::Machines { discover: true, .. } => return discover(&store, &cfg, json).await,
-        _ => {
+        other => {
+            if matches!(other, Command::Machines { refresh: true, .. }) {
+                refresh_all(&store, &cfg).await;
+            }
             let project = workspace::project(&cwd).await.map(|(name, _)| name);
             list(&store, &cfg, project.as_deref(), json).await;
             return Ok(ExitCode::SUCCESS);
@@ -156,17 +149,77 @@ fn whereabouts(record: &Record) -> String {
     )
 }
 
+/// One machine as it is, or as it was when it last answered.
+async fn look(
+    store: &Store,
+    cfg: &Config,
+    name: &str,
+    refresh: bool,
+    json: bool,
+) -> Result<ExitCode> {
+    let machine = machines::allowed(cfg, name, false)?;
+    // Someone waits for it: a failure a moment ago does not keep it from trying.
+    let failed = facts::kept(store, name, machine).is_some_and(|k| k.error.is_some());
+    let reading = facts::probe(store, name, machine, refresh || failed).await?;
+    let Some(facts) = reading.value else {
+        return Err(reading
+            .error
+            .unwrap_or_else(|| Failure::invalid("no answer")));
+    };
+    let age = (oms_core::now() - reading.observed_at).max(0);
+    let lines = facts.lines(age, machine.scheduler.is_some());
+    if json {
+        say!(
+            "{:#}",
+            serde_json::json!({
+                "name": name,
+                "host": machine.host(name),
+                "source": "ssh",
+                "observed_at": reading.observed_at,
+                "fresh": facts::fresh(age),
+                "error": reading.error,
+                "facts": facts,
+                "description": lines,
+            })
+        );
+    } else {
+        if let Some(e) = &reading.error {
+            say!("{name} does not answer now: {}", e.message);
+        }
+        say!("{name}, {}: {}", facts::ago(age), lines.join("\n  "));
+    }
+    Ok(match reading.error {
+        None => ExitCode::SUCCESS,
+        Some(_) => ExitCode::FAILURE,
+    })
+}
+
+/// Asks every machine that may be used, at once: one that does not answer holds up
+/// no other, and its trouble is shown in the list.
+async fn refresh_all(store: &Store, cfg: &Config) {
+    let _ = machines::network(store, true).await;
+    let usable = |(name, _): &(&String, _)| machines::allowed(cfg, name, false).is_ok();
+    let looks = cfg.machines.iter().filter(usable);
+    let looks = looks.map(async |(name, machine)| {
+        let look = facts::probe(store, name, machine, true).await;
+        if let Some(e) = look.map_or_else(Some, |r| r.error) {
+            eprintln!("[{name}: {}]", e.message);
+        }
+    });
+    oms_core::runs::together(looks).await;
+}
+
 async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
-    let reading = machines::network(store, true).await?;
-    let net = reading.value.unwrap_or_default();
+    let heard = machines::network(store, true).await?;
+    let net = heard.net.unwrap_or_default();
     let devices = machines::discovered(store, cfg, &net).await;
     if json {
         say!(
             "{:#}",
             serde_json::json!({
                 "source": "tailscale status --json",
-                "observed_at": reading.observed_at,
-                "error": reading.error,
+                "observed_at": heard.at,
+                "error": heard.error,
                 "backend": net.backend,
                 "devices": devices,
                 "others": net.others,
@@ -174,11 +227,10 @@ async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
         );
         return Ok(ExitCode::SUCCESS);
     }
-    if let Some(e) = &reading.error {
-        say!("Tailscale does not answer: {}", e.message);
-        if !devices.is_empty() {
-            let ago = (oms_core::now() - reading.observed_at) / 60;
-            say!("what it said {ago} min ago:");
+    if let Some(e) = &heard.error {
+        say!("Tailscale does not answer: {e}");
+        if let Some(at) = heard.at {
+            say!("what it said {}:", facts::ago(oms_core::now() - at));
         }
     } else if net.backend != "Running" {
         say!("Tailscale is not connected: {}", net.backend);
@@ -284,7 +336,7 @@ fn line(m: &View) -> String {
         Net::Replaced { id } => Some(format!(
             "its Tailscale name belongs to another device now ({id}); set tailscale to that if you mean it"
         )),
-        Net::Unavailable => Some("Tailscale does not answer".into()),
+        Net::Unavailable => Some("Tailscale does not answer or is not connected".into()),
         Net::Unknown => Some("unknown to Tailscale".into()),
         Net::NotConfigured => None,
     });
@@ -293,6 +345,9 @@ fn line(m: &View) -> String {
     }
     if !m.uses.is_empty() {
         out.push(format!("for {}", m.uses.join(", ")));
+    }
+    if let (Some(what), Some(at)) = (&m.hardware, m.looked_at) {
+        out.push(format!("{what} ({})", facts::ago(oms_core::now() - at)));
     }
     out.extend(m.notes.clone());
     out.join("; ")

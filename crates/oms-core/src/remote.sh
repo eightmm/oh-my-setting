@@ -283,6 +283,90 @@ fields() {
 	for name; do all+=$name:0$'\x1f',; done
 	printf '%s' "${all%,}"
 }
+nodes() {
+	quiet sinfo --noheader -N -O "$(fields Partition StateLong Gres GresUsed Time)"
+}
+# One line of what this machine has, its words apart by \037.
+fact() {
+	local IFS=$'\037'
+	printf '%s\n' "$*"
+}
+hardware() {
+	local cpu
+	cpu=$(LC_ALL=C lscpu 2>/dev/null | sed -n 's/^Model name: *//p' | head -n 1)
+	fact system "$(. /etc/os-release 2>/dev/null && printf '%s' "$PRETTY_NAME")"
+	fact arch "$(uname -m)"
+	fact cpu "${cpu:-$(sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo 2>/dev/null | head -n 1)}"
+	fact cores "$(LC_ALL=C lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l)"
+	fact threads "$(getconf _NPROCESSORS_ONLN 2>/dev/null)"
+	fact usable "$(nproc 2>/dev/null)"
+	fact load "$(cut -d ' ' -f 1 /proc/loadavg 2>/dev/null)"
+	awk '/^MemTotal:/ { print "memory\037" $2 } /^MemAvailable:/ { print "available\037" $2 }' /proc/meminfo 2>/dev/null
+}
+# `nvidia-smi` may be there and not work, and says why on its output.
+graphics() {
+	local rows code one kind
+	rows=$(timeout 20 nvidia-smi --format=csv,noheader,nounits \
+		--query-gpu=uuid,name,memory.total,memory.used,utilization.gpu,driver_version 2>&1)
+	code=$?
+	if [ $code = 0 ]; then
+		fact gpus works ''
+		while IFS= read -r one; do fact gpu "$one"; done < <(printf '%s\n' "$rows" | head -n 64)
+		if rows=$(timeout 20 nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader 2>/dev/null); then
+			fact programs read
+			while IFS= read -r one; do fact program "$one"; done < <(printf '%s\n' "$rows" | sort -u | head -n 64)
+		fi
+		fact cuda "$(timeout 20 nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
+		return
+	fi
+	if [ $code != 127 ]; then
+		fact gpus fails "$(printf '%s' "$rows" | head -n 1)"
+		return
+	fi
+	for one in /sys/bus/pci/devices/*; do
+		read -r kind 2>/dev/null <"$one/vendor" && [ "$kind" = 0x10de ] || continue
+		read -r kind 2>/dev/null <"$one/class"
+		case $kind in 0x03*) fact gpus no_tool '' && return ;; esac
+	done
+	if [ -d /sys/bus/pci/devices ]; then fact gpus none ''; else fact gpus unknown ''; fi
+}
+# As a command there finds it, after the login files and the setup.
+software() {
+	quiet bash -c 'printf "tools\037read\n"
+	for tool in git flock rsync python3 uv gcc nvcc sbatch squeue sacct; do
+		path=$(command -v "$tool") || path=
+		[ -n "$path" ] || [ "$tool" != nvcc ] || [ ! -x /usr/local/cuda/bin/nvcc ] || path=/usr/local/cuda/bin/nvcc
+		[ -n "$path" ] || continue
+		case $tool in
+		sbatch | squeue | sacct) version= ;;
+		nvcc) version=$(timeout 10 "$path" --version 2>/dev/null | sed -n "s/.*release \([0-9.]*\).*/\1/p") ;;
+		*) version=$(timeout 10 "$tool" --version 2>/dev/null </dev/null | grep -o "[0-9][0-9]*\.[0-9][0-9.]*" | head -n 1) ;;
+		esac
+		printf "tool\037%s\037%s\n" "$tool" "$version"
+	done'
+	echo
+}
+# Of the cluster, and what the user may be charged to.
+partitions() {
+	quiet bash -c 'sinfo --noheader -o "partition$1%R$1%a$1%l$1%C$1%m"
+	command -v sacctmgr >/dev/null || exit 0
+	timeout 20 sacctmgr -n -P show assoc where user="$(id -un)" format=Account,Partition,QOS 2>/dev/null |
+		head -n 50 | awk -F "|" -v s="$1" "NF == 3 { print \"account\" s \$1 s \$2 s \$3 }"' oms $'\037'
+	echo
+}
+# WHAT PATH. A file system that is gone never answers, not even a kill: it is left behind.
+room_of() {
+	local path state sizes=
+	[ -n "$2" ] || return 0
+	path=$(place "$2")
+	read -r -t 10 state < <(exec 2>/dev/null
+		if [ ! -d "$path" ]; then echo missing; elif [ -w "$path" ]; then echo writable; else echo read_only; fi) || state=no_answer
+	case $state in writable | read_only)
+		read -r -t 10 sizes < <(df -Pk "$path" 2>/dev/null | awk 'NR == 2 { print $4 "\037" $2 }')
+		;;
+	esac
+	fact room "$1" "$state" "${sizes:-$'\037'}"
+}
 queue() {
 	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
 		Partition NumNodes MaxNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
@@ -589,7 +673,7 @@ mine)
 			case $rows in *"storage is disabled"*) say unaccounted ;; *) say blind "$(printf '%s' "$rows" | tail -n 1)" ;; esac
 		fi
 		[ -z "$NODES" ] || say nodes
-		[ -z "$NODES" ] || quiet sinfo --noheader -N -O "$(fields Partition StateLong Gres GresUsed Time)"
+		[ -z "$NODES" ] || nodes
 	fi
 	say end $code
 	;;
@@ -699,18 +783,19 @@ storage)
 	say end 0
 	;;
 look)
-	mkdir -p "$base" 2>/dev/null && [ -w "$base" ] && room=$(df -Pk "$base" | awk 'NR == 2 { print $4 }')
-	tools=
-	for tool in git flock nvidia-smi; do
-		! command -v "$tool" >/dev/null || tools="$tools $tool"
-	done
-	[ -z "$SLURM" ] || tools=$tools$(quiet bash -c 'for tool in sbatch squeue sacct; do
-		! command -v "$tool" >/dev/null || printf " %s" "$tool"
-	done')
-	say here "${me%% *}" "${room:--}" "$tools"
+	mkdir -p "$base" 2>/dev/null
+	say here "${me%% *}"
+	say facts
+	hardware
+	graphics
+	software
+	[ -z "$SLURM" ] || partitions
+	room_of root "$base"
+	room_of data "$DATA"
+	room_of scratch "$SCRATCH"
 	if [ -n "$SLURM" ]; then
 		say nodes
-		quiet sinfo --noheader -N -O "$(fields Partition StateLong Gres GresUsed Time)"
+		nodes
 	fi
 	say end 0
 	;;
