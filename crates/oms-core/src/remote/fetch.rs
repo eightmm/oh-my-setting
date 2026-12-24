@@ -34,7 +34,8 @@ const SPARE: u64 = 64 << 20;
 /// Fetched files here, of all runs, beyond which nothing more comes by itself. They are
 /// the user's, so none is ever deleted for it.
 const MOST_KEPT: u64 = 10 << 30;
-/// How long a fetch waits for another one of the same run.
+/// How long a fetch that somebody asked for waits for another one of the same run. What
+/// comes by itself waits longer: the other one brings the same.
 const TURN: Duration = Duration::from_secs(10);
 /// Files that a message names.
 const NAMED: usize = 5;
@@ -149,6 +150,8 @@ struct Files {
     names: BTreeMap<String, String>,
     serial: u32,
     provisional: bool,
+    /// Runs that had ended before this one began.
+    over: BTreeSet<String>,
     /// What came in this call.
     got: BTreeSet<String>,
     heard: Heard,
@@ -240,6 +243,7 @@ impl Files {
             parts,
             serial,
             provisional,
+            over: BTreeSet::new(),
             got: BTreeSet::new(),
             heard: Heard::default(),
         }
@@ -353,7 +357,8 @@ impl Files {
                 return self.heard.sums.push((from.clone(), sum.clone()));
             }
             Word::Later(ids) => {
-                let ids = ids.split(' ').filter(|id| plain_id(id)).take(20);
+                let ids = ids.split(' ').filter(|id| plain_id(id));
+                let ids = ids.filter(|id| !self.over.contains(*id)).take(20);
                 self.heard.later = ids.map(String::from).collect();
                 return;
             }
@@ -584,10 +589,34 @@ fn manifest_at(to: &Path) -> Option<Manifest> {
     serde_json::from_slice(&text).ok()
 }
 
+/// In how many seconds the named results of a run that has ended may be tried again by
+/// themselves, 0 for now; None when they are here or are given up after a day. Each try
+/// waits as long as all before it took together.
+pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
+    let now = crate::now();
+    if record.live() || record.seen_at < now - 86_400 {
+        return None;
+    }
+    let state = collected(store, record)?;
+    if state == Collected::Complete || kept(store).1 >= MOST_KEPT {
+        return None;
+    }
+    let known = directory(store, record).0.with_extension("json");
+    let tried = known.metadata().and_then(|m| m.modified()).ok();
+    let tried = tried.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
+    let next = match tried.map(|at| at.as_secs() as i64) {
+        Some(at) => at + (at - record.seen_at).max(300),
+        // Whoever followed a command to its end fetches them just now.
+        None if record.slurm.is_none() => record.seen_at + 60,
+        None => now,
+    };
+    Some((next - now).max(0))
+}
+
 /// One fetch of a run at a time. A display's look may have begun one just now.
-async fn turn(store: &Store, id: &str) -> Result<File> {
+async fn turn(store: &Store, id: &str, wait: Duration) -> Result<File> {
     private_dir(&home(store))?;
-    let until = Instant::now() + TURN;
+    let until = Instant::now() + wait;
     loop {
         if let Some(turn) = store.lock(&format!("remote/files/{id}.lock"))? {
             return Ok(turn);
@@ -636,9 +665,17 @@ pub(super) async fn collect(
     sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> bool {
-    let state = collected(link.store, record);
-    if matches!(state, None | Some(Collected::Complete)) {
-        return true;
+    // What a run may still write is not its result.
+    if record.live() {
+        return false;
+    }
+    match collected(link.store, record) {
+        None => return true,
+        Some(Collected::Complete) => {
+            on(Event::Note(brought(link.store, record)));
+            return true;
+        }
+        _ => {}
     }
     let id = &record.id;
     let (whole, mut text) = named(link, record, sure, on)
@@ -654,16 +691,29 @@ pub(super) async fn collect(
     whole
 }
 
+/// Where all of it is that came before, as when nobody was there to be told.
+fn brought(store: &Store, record: &Record) -> String {
+    let to = directory(store, record).0;
+    let mut text = format!("results: in {}", to.display());
+    let rows = manifest_at(&to).map_or(Vec::new(), |m| m.files);
+    let stay = rows.iter().filter(|r| r.level == Level::RemoteOnly);
+    let stay: Vec<_> = stay.map(|r| r.from.clone()).collect();
+    if !stay.is_empty() {
+        text += &format!("; {} too large, only there", stay.len());
+        text += &few(stay.into_iter());
+    }
+    text
+}
+
 async fn named(
     link: &Link<'_>,
     record: &Record,
     sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<(bool, String)> {
-    let _turn = turn(link.store, &record.id).await?;
+    let _turn = turn(link.store, &record.id, TURN * 60).await?;
     if collected(link.store, record) == Some(Collected::Complete) {
-        let to = directory(link.store, record).0;
-        return Ok((true, format!("results: in {}", to.display())));
+        return Ok((true, brought(link.store, record)));
     }
     if kept(link.store).1 >= MOST_KEPT {
         return Err(Failure::invalid(format!(
@@ -712,8 +762,9 @@ async fn named(
     let absent = files.heard.absent.iter();
     text += &few(absent.map(|pattern| format!("nothing there matches {pattern}")));
     let slurm = record.slurm.as_ref();
-    if let Some(slurm) = slurm.filter(|s| s.tasks_seen > s.rows.len() as u64) {
-        let (some, all) = (slurm.rows.len(), slurm.tasks_seen);
+    let logs = slurm.map_or(0, |s| s.rows.iter().filter(|r| r.output.is_some()).count());
+    if let Some(slurm) = slurm.filter(|s| s.tasks_seen.max(1) > logs as u64) {
+        let (some, all) = (logs, slurm.tasks_seen.max(1));
         text += &format!("; the logs of {some} of its {all} tasks");
     }
     if !sure {
@@ -737,7 +788,7 @@ pub async fn fetch(
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
     machines::same_device(store, &name, link.machine).await?;
     link.held(&record)?;
-    let _turn = turn(store, id).await?;
+    let _turn = turn(store, id, TURN).await?;
     // Slurm may have started the job again: then these are files of another attempt.
     let sure = if record.live() {
         let reading = look(&link, true, 0).await?;
@@ -782,6 +833,16 @@ async fn bring(
         files: Vec::new(),
     };
     let mut files = Files::open(to, manifest, provisional);
+    // Both by the clock there.
+    let slurm = record.slurm.iter().flat_map(|s| &s.rows);
+    let began = slurm.filter_map(|r| r.submitted_at).min();
+    if let Some(began) = began.or(record.began_at) {
+        let before = |r: &Record| {
+            r.machine == record.machine && !r.live() && r.ended_at.is_some_and(|at| at <= began)
+        };
+        let before = super::records(link.store).into_iter().filter(before);
+        files.over = before.map(|r| r.id).collect();
+    }
     if by_itself.is_some() {
         files.manifest.collected = Collected::Partial;
         files.save()?;

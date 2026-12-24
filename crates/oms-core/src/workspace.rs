@@ -568,10 +568,11 @@ pub(crate) fn is_private(name: &str) -> bool {
         "client_secret",
         "application_default_credentials",
         ".htpasswd",
-        ".env_",
     ];
-    let example = [".example", ".sample", ".template", ".dist"];
-    let env = file.starts_with(".env.") && !example.iter().any(|e| file.ends_with(e));
+    let example = ["example", "sample", "template", "dist"].iter();
+    let example = example.filter_map(|e| file.strip_suffix(e));
+    let env = (file.starts_with(".env.") || file.starts_with(".env_"))
+        && !example.into_iter().any(|f| f.ends_with(['.', '_']));
     env || ending.iter().any(|e| file.ends_with(e)) || start.iter().any(|s| file.starts_with(s))
 }
 

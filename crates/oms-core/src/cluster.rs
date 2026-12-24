@@ -990,13 +990,14 @@ fn measure(fit: &mut Fit, f: &Facts, age: i64, want: &Want) {
         return;
     }
     fit.notes.extend(Some(f.brief()).filter(|b| !b.is_empty()));
+    // Of a look that broke off, a limit may be missing as well.
+    if let Some(why) = &f.incomplete {
+        fit.unknown.push(format!("what else it has ({why})"));
+    }
     if want.gpus > 0 {
         match f.gpu {
-            // Of a look that broke off, cards or their use may be missing.
-            _ if f.incomplete.is_some() => {
-                let why = f.incomplete.as_deref().unwrap_or_default();
-                fit.unknown.push(format!("its GPUs ({why})"));
-            }
+            // Cards or their use may be missing.
+            _ if f.incomplete.is_some() => {}
             GpuState::Works => graphics(fit, f, fresh.load, want),
             GpuState::None => fit.why.push("no NVIDIA GPU".into()),
             _ => {
@@ -1309,10 +1310,12 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
         ));
     }
     // No part of the verdict: a list of who is admitted may well name the user.
-    for p in partitions.iter().filter(|p| p.open == Some(false)) {
-        let name = &p.name;
+    let some = partitions.iter().filter(|p| p.open == Some(false));
+    let some: Vec<_> = some.map(|p| p.name.clone()).collect();
+    if !some.is_empty() {
+        let some = remote::some(&some);
         fit.notes
-            .push(format!("partition {name} admits only some accounts or QoS"));
+            .push(format!("only some accounts or QoS are admitted to {some}"));
     }
     if want.gpus > 0 {
         let of = |g: &Gpus| partitions.iter().any(|p| p.name == g.partition);
@@ -1344,7 +1347,7 @@ impl Fit {
             parts.extend(rooms.iter().take(MOST).map(|p| p.line("")));
         }
         if all > MOST {
-            parts.push(format!("and {} more partitions", all - MOST));
+            parts.push(format!("and {} more", all - MOST));
         }
         parts.extend(self.unknown.iter().chain(&self.notes).cloned());
         let ago = self.observed_at.map(|at| facts::ago(crate::now() - at));
@@ -1483,7 +1486,7 @@ mod tests {
             .collect();
         let many = candidate(&want, "many", &many, &[]).line();
         assert!(many.contains("p08") && !many.contains("p00"), "{many}");
-        assert!(many.contains("and 20 more partitions"), "{many}");
+        assert!(many.contains("and 20 more"), "{many}");
         for (card, kind, is) in [
             ("NVIDIA GeForce RTX 3090", "rtx3090", true),
             ("NVIDIA RTX 6000 Ada Generation", "6000ada", true),

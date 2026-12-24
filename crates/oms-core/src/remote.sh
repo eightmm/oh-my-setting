@@ -227,6 +227,8 @@ enter() {
 		printf '%s' "$SUB" >"$run/sub" &&
 		printf '%s' "$rev $changed" >"$run/code" &&
 		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || unused "cannot write to $run"
+	# Where times are whole seconds, what it writes at once would seem to be from before.
+	case $(stat -c %y "$run/tree") in *.000000000*) sleep 1 ;; esac
 	# Until here no cleanup can take the copy: its run says now that it uses it.
 	exec 9>&-
 	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || unused "cannot enter $tree/$SUB"
@@ -593,6 +595,16 @@ wanted() {
 	return $out
 }
 
+# Whether these hold a file that is new and that no pattern leaves out.
+brings() {
+	local one
+	while IFS= read -r -d '' one; do
+		while [[ $one == ./* ]]; do one=${one#./}; done
+		while [[ $one == *//* ]]; do one=${one//\/\//\/}; done
+		! wanted "$one" || return 0
+	done < <(timeout 600 find -L "$@" \( -type f -o -type l \) "${since[@]}" -print0 2>/dev/null)
+	return 1
+}
 found() {
 	claim && : >"$run/never"
 	[ ! -e "$run/never" ] || {
@@ -783,8 +795,8 @@ case $DO in
 submit)
 	enter
 	finish
-	report
 	echo $$ >"$run/trying" && [ -s "$run/trying" ] || no "cannot write to $run"
+	report
 	[ ! -e "$run/refused" ] || no "this run was given up before it was submitted"
 	answer=$(timeout 60 bash -l "$run/job" 2>"$run/out")
 	code=$?
@@ -833,7 +845,7 @@ submitted)
 		say job "$(cat "$run/slurm")"
 	elif [ -s "$run/refused" ]; then
 		say refused "$(cat "$run/refused")"
-	elif [ ! -e "$run/trying" ] && [ -s "$run/host" ] && { anew || [ -n "$(find "$run/host" -mmin +120)" ]; }; then
+	elif [ ! -s "$run/trying" ] && [ -s "$run/host" ] && { anew || [ -n "$(find "$run/host" -mmin +120)" ]; }; then
 		refuse "it was never submitted"
 	elif ! anew && { elsewhere || [ ! -s "$run/trying" ] || kill -0 "$(cat "$run/trying")" 2>/dev/null; }; then
 		no "it is only just being submitted"
@@ -941,13 +953,19 @@ stop)
 get)
 	found
 	cd "$tree" 2>/dev/null || no "$tree is gone"
-	later=()
+	later=() along=()
 	while IFS= read -r one; do
 		one=${one%/tree}
 		[ "$one" != "$run" ] && [ ! -e "$one/refused" ] || continue
-		# It began after this one, or had not ended when this one began.
-		[ ! "$one/tree" -nt "$run/tree" ] && [ -e "$one/exit" ] && [ ! "$one/exit" -nt "$run/tree" ] || later+=("${one##*/}")
+		if [ "$one/tree" -nt "$run/tree" ]; then
+			later+=("${one##*/}")
+		elif [ ! -e "$one/exit" ] || [ "$one/exit" -nt "$run/tree" ]; then
+			# It may not have ended when this one began. Of a copy that OMS made, `free` knew
+			# that it had; of a job there is no file that says so, and the workstation knows.
+			case $tree in "$(cd "$home" && pwd -P)"/trees/*) ;; *) along+=("${one##*/}") ;; esac
+		fi
 	done < <(users "$tree")
+	later+=("${along[@]}")
 	[ ${#later[@]} = 0 ] || say later "${later[@]:0:20}"
 	sub=$(cat "$run/sub" 2>/dev/null)
 	# Patterns, with no splitting at spaces: from where it ran, then from the top.
@@ -979,8 +997,7 @@ get)
 		roots+=("${hits[@]}")
 		[ ${#roots[@]} -le "$FILES" ] || no "more than $FILES files there match"
 		[ -z "$STRICT" ] || [ ${#hits[@]} = 0 ] ||
-			[ -n "$(timeout 600 find -L "${hits[@]}" \( -type f -o -type l \) "${since[@]}" -print -quit 2>/dev/null)" ] ||
-			say bad "$STRICT" "$pattern"
+			brings "${hits[@]}" || say bad "$STRICT" "$pattern"
 	done
 	unset IFS
 	# `find` would take no root for all that is here.

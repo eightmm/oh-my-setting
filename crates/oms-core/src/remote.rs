@@ -103,6 +103,12 @@ pub struct Record {
     /// The directory there that the user named with `--in`; no code was sent then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub within: Option<String>,
+    /// The directory within the code that it ran in; None without code of here.
+    #[serde(default)]
+    pub inside: Option<String>,
+    /// The background command here that started it and tells of its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<String>,
     /// Git's directory of the repository here, which tells where it was once it moved.
     #[serde(default)]
     pub repository: Option<String>,
@@ -291,6 +297,8 @@ pub struct Asked<'a> {
     pub again: bool,
     /// `SET@VERSION`, registered there.
     pub data: Option<&'a str>,
+    /// The background command here that this is part of.
+    pub started_by: Option<String>,
 }
 
 /// What happens while a command is followed.
@@ -468,6 +476,8 @@ pub async fn start(
         ended_at: None,
         why: None,
         within: asked.within.map(String::from),
+        inside: code.as_ref().map(|c| c.inside.display().to_string()),
+        started_by: asked.started_by.clone(),
         repository: repository.map(|(_, objects)| objects.display().to_string()),
         dataset: asked.data.map(|id| Dataset {
             id: id.into(),
@@ -481,10 +491,15 @@ pub async fn start(
         let commit = r.commit.clone().filter(|_| r.head.is_some());
         let data = r.dataset.as_ref().map(|d| d.id.clone());
         let (machine, place, command) = (r.machine.clone(), r.place.clone(), r.command.clone());
-        ((machine, place, command), (commit, r.within.clone(), data))
+        ((machine, place, command), (commit, data))
     }
-    let twin = records(store).into_iter();
-    let twin = twin.filter(|r| r.live()).find(|r| same(r) == same(&record));
+    // An older version did not record where: such a job may be the same.
+    let where_ = |r: &Record| r.within.clone().or(r.inside.clone());
+    let there = |r: &Record| where_(r).is_none() || where_(r) == where_(&record);
+    let twin = records(store).into_iter().filter(|r| r.live());
+    let twin = twin
+        .into_iter()
+        .find(|r| same(r) == same(&record) && there(r));
     if let Some(twin) = twin.filter(|_| asked.submit) {
         if !asked.again {
             return Err(Failure::invalid(format!(
@@ -567,7 +582,7 @@ async fn finish(
 /// all sessions; one that takes long is heard the next time. Also says in how many
 /// seconds it is worth asking again. The project is told by its [`place`]: another
 /// repository may have the same name. A look first settles a submission that a process
-/// left unfinished when it ended, and brings the named results of what it finds ended.
+/// left unfinished when it ended, and brings the named results of what has ended.
 /// With `one`, only that machine is asked and told of.
 pub async fn work(
     store: &Store,
@@ -584,12 +599,15 @@ pub async fn work(
         let machine = cfg.machines.get(&r.machine);
         machine.is_some_and(|m| Link::new(store, &r.machine, m).holds(r))
     };
-    let live = records(store).into_iter();
-    let live = live.filter(|r| r.live() && of(r) && there(r));
-    let mut names = std::collections::BTreeMap::<_, Vec<_>>::new();
-    live.for_each(|r| names.entry(r.machine).or_default().push(r.id));
+    // Whether anything lives there, or only results are to come.
+    let mut names = std::collections::BTreeMap::new();
+    for r in records(store).into_iter().filter(|r| of(r) && there(r)) {
+        if r.live() || fetch::owed(store, &r).is_some() {
+            *names.entry(r.machine.clone()).or_insert(false) |= r.live();
+        }
+    }
     let mut looks = Vec::new();
-    for (name, ids) in names {
+    for (name, live) in names {
         let Some(machine) = cfg.machines.get(&name) else {
             continue;
         };
@@ -597,27 +615,42 @@ pub async fn work(
             let (store, machine) = (store.clone(), machine.clone());
             let (place, cwd) = (place.to_string(), cwd.to_path_buf());
             looks.push(tokio::spawn(async move {
-                resume(&store, &name, &place, &cwd, age).await;
                 let link = Link::new(&store, &name, &machine);
-                let reading = look(&link, false, age).await;
-                let ended = ids.iter().filter_map(|id| load(&store, id).ok());
-                for mut record in ended.filter(|r| !r.live() && !r.results.is_empty()) {
-                    // Nobody has seen its output for that.
-                    let quiet = &mut |_: Event| {};
-                    if let Ok(sure) = again(&link, &mut record, quiet).await {
-                        finish(&link, &record, false, sure, quiet).await;
+                let mut next = None;
+                if live {
+                    resume(&store, &name, &place, &cwd, age).await;
+                    let reading = look(&link, false, age).await.ok();
+                    let pause = reading.as_ref().and_then(|r| r.retry_secs());
+                    next = Some(pause.unwrap_or(PACE));
+                    if reading.is_none_or(|r| r.error.is_some()) {
+                        return next;
                     }
                 }
-                reading.ok().and_then(|r| r.retry_secs()).unwrap_or(PACE)
+                // Also of what another look, project or command found ended.
+                let ours = records(&store).into_iter();
+                for mut record in ours.filter(|r| r.place == place && r.machine == name) {
+                    if fetch::owed(&store, &record) == Some(0) && link.holds(&record) {
+                        // Nobody has seen its output for that.
+                        let quiet = &mut |_: Event| {};
+                        if let Ok(sure) = again(&link, &mut record, quiet).await {
+                            finish(&link, &record, false, sure, quiet).await;
+                        }
+                    }
+                    let wait = fetch::owed(&store, &record).map(|secs| secs.max(PACE / 6));
+                    next = next.into_iter().chain(wait).min();
+                }
+                next
             }));
         }
     }
     let until = Instant::now() + SOON;
     let mut again = None;
     for look in looks {
-        let pause = tokio::time::timeout_at(until, look).await;
-        let pause = pause.map_or(SOON.as_secs() as i64, |p| p.unwrap_or(PACE));
-        again = Some(again.map_or(pause, |a: i64| a.min(pause)));
+        let pause = match tokio::time::timeout_at(until, look).await {
+            Ok(pause) => pause.unwrap_or(Some(PACE)),
+            Err(_) => Some(SOON.as_secs() as i64),
+        };
+        again = again.into_iter().chain(pause).min();
     }
     let recent = crate::now() - 86_400;
     let mut all = records(store);
@@ -682,6 +715,8 @@ async fn outlast(
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
     let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
+        let why = "Slurm names the file of its output no more: it is in the directory of the job";
+        on(Event::Note(why.into()));
         return Ok(true);
     };
     let vars = [
@@ -951,6 +986,7 @@ async fn follow(
             record.ran(span);
         }
         let no = |why: String| Err(Failure::new(FailureKind::CommandFailed, why));
+        let answered = matches!(contact, Contact::Said);
         let why = match (contact, last) {
             (Contact::Said, Some(Word::Need(repo))) => {
                 let code = first.and_then(|f| f.code).filter(|_| start && !sent);
@@ -1035,8 +1071,13 @@ async fn follow(
         save(link.store, record)?;
         let since = *quiet.get_or_insert_with(Instant::now);
         if since.elapsed() >= patience || tries >= TRIES {
+            // Whoever asks by itself leaves alone a machine that gave no answer.
+            let kind = match answered {
+                true => FailureKind::CommandFailed,
+                false => FailureKind::TransportError,
+            };
             return Err(Failure::new(
-                FailureKind::TransportError,
+                kind,
                 format!("nobody can tell whether it runs: {why}"),
             ));
         }

@@ -709,6 +709,10 @@ fn a_fetched_result_is_never_replaced_by_that_of_another_run() {
     assert_eq!(came(&all, "out/m.json"), "of the first");
     fs::remove_file(rig.home.join(squeue)).unwrap();
 
+    // The first one had ended before the second one got the copy.
+    let (_, own) = fetched(&rig, &second, &["out/n.json"]);
+    assert_eq!(own["later_runs"], json!([]));
+
     // Slurm ran it again: those are the files of another attempt.
     let job = rig.read("far/slurm/101");
     let submitted: i64 = job.lines().nth(7).unwrap().parse().unwrap();
@@ -1978,12 +1982,14 @@ fn a_pattern_that_nothing_matches_is_named_and_holds_no_copy() {
 fn a_job_brings_its_log_and_results_for_each_time_it_ran() {
     let rig = rig();
     cluster(&rig);
-    results(&rig, &["out/*.json"]);
+    results(&rig, &["out", "!out/*.log"]);
     let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
     let job = id(&sent);
     let dir = rig.json(&["machines"])["running"][0]["directory"].clone();
     let dir = Path::new(dir.as_str().unwrap());
     fs::create_dir(dir.join("out")).unwrap();
+    // It is new and left out, so it is no result that came.
+    fs::write(dir.join("out/run.log"), "x").unwrap();
     let write = |text: &str| fs::write(dir.join("out/r.json"), text).unwrap();
     fs::write(dir.join("slurm-101.out"), "the log\n").unwrap();
     set(&rig, "101", 1, "COMPLETED");
@@ -2024,12 +2030,14 @@ fn a_job_brings_its_log_and_results_for_each_time_it_ran() {
 }
 
 /// Slurm names the directory of a job without the links on the way to it, and nobody
-/// follows the job: a display that looks finds its end and brings its results.
+/// follows the job: a display that looks brings its results, also when something else
+/// had learned that it ended.
 #[test]
 fn a_look_brings_the_results_of_a_job_that_nobody_followed() {
     let rig = rig();
     cluster(&rig);
     results(&rig, &["out/*.json"]);
+    fs::create_dir_all(rig.repo.join("exp")).unwrap();
     fs::create_dir_all(rig.home.join("far/disk")).unwrap();
     symlink(rig.home.join("far/disk"), rig.home.join("far/.oms-v2")).unwrap();
     // The answer of sbatch is lost: only its directory tells which job it is.
@@ -2046,6 +2054,13 @@ fn a_look_brings_the_results_of_a_job_that_nobody_followed() {
     fs::write(dir.join("out/r.json"), "one").unwrap();
     fs::write(dir.join("slurm-101.out"), "the log\n").unwrap();
     set(&rig, "101", 1, "COMPLETED");
+    // The same words from another directory are another job, and its check sees that the
+    // first one ended.
+    let mut next = rig.command();
+    let next = next.args(["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    let next = next.current_dir(rig.repo.join("exp")).output().unwrap();
+    assert!(next.status.success(), "{next:?}");
+    assert_eq!(run(&rig, &job)["status"], "succeeded");
     let mut server = rig.serve();
     let kept = format!(".local/state/oms/remote/files/{job}-{submitted}.json");
     eventually("its results are here", || {

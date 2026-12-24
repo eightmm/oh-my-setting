@@ -33,6 +33,8 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         ended_at: None,
         why: None,
         within: None,
+        inside: None,
+        started_by: None,
         repository: None,
         dataset: None,
         results: Vec::new(),

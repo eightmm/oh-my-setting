@@ -23,6 +23,7 @@ fn names_that_hold_secrets_are_known_also_quoted_or_in_a_key_directory() {
     }
     for name in [
         ".env.example",
+        ".env_example",
         "src/env.rs",
         "ssh/config",
         "notes.txt",

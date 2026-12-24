@@ -98,7 +98,7 @@
   ],
   "work": [
     "again_of", "began_at", "changed", "changed_there", "command", "commit", "computer", "directory", "ended_at", "head", "id",
-    "left_out", "machine", "place", "progress", "project", "repository", "seen_at", "slurm", "started_at", "why"
+    "inside", "left_out", "machine", "place", "progress", "project", "repository", "seen_at", "slurm", "started_at", "why"
   ],
   "work_row": ["line", "phase"],
   "job": [

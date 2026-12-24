@@ -104,8 +104,14 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
     }
     let mut quiet = |_: Event| {};
     let done = settle(&link, &mut record, Duration::ZERO, Some(turn), &mut quiet);
-    // What it did not come to, the next look does.
-    let _ = tokio::time::timeout(BRIEF, done).await;
+    // What it did not come to, the next look does. A machine that did not answer is left
+    // alone for longer each time, as by the look.
+    let error = match tokio::time::timeout(BRIEF, done).await {
+        Ok(Err(e)) if e.kind != FailureKind::CommandFailed => e,
+        Ok(_) => return,
+        Err(_) => Failure::new(FailureKind::Timeout, "no answer in time"),
+    };
+    cache::gave_up::<Found>(store, &shared(&link), error);
 }
 
 /// The name of the reading of a machine that every session shares.
@@ -491,6 +497,11 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     } else {
         let ended = ended.filter(|_| !record.live());
         record.ran((began, ended));
+    }
+    // One that ended on hold, as cancelled, is not waiting to be checked.
+    let live = record.live();
+    if let Some(slurm) = record.slurm.as_mut().filter(|_| !live) {
+        slurm.held = false;
     }
     true
 }

@@ -115,7 +115,8 @@ where Git is here its checksum must be that of the file there. A file that came 
 replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
 directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
 the files that match come by themselves once a run has ended: when `on` or `attach` follows it, and also when an open Pi
-or the agent looks and finds it ended. Files that were there before the run got its copy do not come. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
+or the agent looks and finds it ended. What did not come then is tried again for a day, each time after a longer pause.
+Files that were there before the run got its copy do not come. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
 nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. More than 10 GB
 of fetched files here stop this, not `--get`. OMS deletes none of them; `oms storage` says how many there are.
 

@@ -161,6 +161,12 @@ impl<'a> Link<'a> {
             return Ok(());
         }
         let (id, name) = (&record.id, self.name);
+        if self.device().is_none() {
+            return Err(Failure::invalid(format!(
+                "Tailscale cannot tell now whether {name} is still the device that {id} was \
+                 started on; try again when it answers"
+            )));
+        }
         let then = record.device.as_deref().unwrap_or_default();
         Err(Failure::invalid(format!(
             "{id} was started on the device that was {name} before ({then}); \

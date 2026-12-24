@@ -635,7 +635,8 @@ pub fn nodes(text: &str) -> Nodes {
         let sleeps = ["planned", "powered_down", "powering_down", "powering_up"];
         let serves =
             (states.contains(&word) || sleeps.contains(&word)) && !state.ends_with(['*', '$']);
-        let usable = up && states.contains(&word) && !state.ends_with(['*', '-', '$', '@']);
+        let usable =
+            up && states.contains(&word) && !state.ends_with(['*', '-', '$', '@', '^', '%', '!']);
         let name = plain(name.trim_end_matches('*'));
         let number = |t: &str| t.parse::<u64>().ok();
         // As `squeue` and `sacct` say it.
@@ -988,6 +989,7 @@ mod tests {
         let rows = [
             "gpu*~up~mixed~2/6/0/8~64000~1000~gpu:a100:4(S:0-1)~gpu:a100:1(IDX:0)~1-00:00:00~",
             "gpu*~up~idle~0/8/0/8~32000~0~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
+            "wake~up~idle^~0/8/0/8~64000~0~gpu:a100:4~gpu:a100:0(IDX:N/A)~1-00:00:00~",
             "gpu*~up~drained~0/0/8/8~64000~0~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
             "gpu*~up~idle~0/8/0/8~64000~0~gpu:v100:2~gpu:v100:0(IDX:N/A)~1-00:00:00~",
             "cpu~up~idle~N/A~N/A~N/A~(null)~gpu:0~7-00:00:00~",
@@ -1013,6 +1015,8 @@ mod tests {
                 ("cpu", true, 1, None, None, Some(false)),
                 ("gpu", true, 4, Some(22), Some(32), Some(true)),
                 ("off", false, 1, Some(0), Some(8), Some(false)),
+                // It restarts: nothing is free there now, and it comes back by itself.
+                ("wake", true, 1, Some(0), Some(8), None),
             ]
         );
         assert_eq!(read.partitions[2].memory_mb, Some(32000));
@@ -1045,6 +1049,7 @@ mod tests {
                 (Some(4), Some(4), true),
             ]
         );
+        assert!(read.partitions[4].nodes[0].serves);
         assert_eq!(read.partitions[1].nodes[0].gpus, Some(vec![]));
         let many = vec![rows[1]; 1000].join("\n").replace('~', "\u{1f}");
         let many = &nodes(&many).partitions[0];
@@ -1093,7 +1098,8 @@ mod tests {
                 ("cpu", "", 1, 0, 0, 0),
                 ("gpu", "a100", 3, 12, 7, 4),
                 ("gpu", "v100", 1, 2, 2, 2),
-                ("off", "a100", 1, 4, 0, 0)
+                ("off", "a100", 1, 4, 0, 0),
+                ("wake", "a100", 1, 4, 0, 0)
             ]
         );
     }
