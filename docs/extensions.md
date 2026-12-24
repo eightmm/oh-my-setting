@@ -7,7 +7,7 @@ see the [README](../README.md#optional-pi-packages).
 |---|---|---|
 | `@ian-pascoe/pi-lsp` 0.15.6 | optional install (`lsp`) | starts no server until set up; adds ten tools, about 8,500 characters or 2,200 tokens, to every request; see [below](#language-servers-only-where-they-are-used) |
 | `pi-mobile` 0.4.0 | optional install (`mobile`) | Pi on the phone; off until `/remote`, which starts `tailscale serve` and stays on for later sessions; also brings `/dictate` and `/voice` (OpenAI), whose answers to dialogs come from a model, so approve [paid runs](providers.md#paid-runs) by tap or in the terminal; one-user machines only |
-| `pi-subagents` 0.91.0 | optional install (`subagents`) | [isolated local-only ask or diff review](providers.md#optional-isolated-pi-child), not a second set of delegation tools in the main session |
+| `pi-subagents` 0.91.0 | not offered | its steering, resume and questions work only for Pi's own child sessions, not for the CLIs OMS runs; an install or uninstall of OMS removes the separate `subagents` profile that its installer once made |
 | `@howaboua/pi-unicode-charts` 0.1.7 | optional install (`charts`) | Pi 1.10+ renders fenced `chart` blocks in the terminal; adds a short UI prompt and no tools. Saved Markdown stays text. |
 | `pi-mcp-adapter` 7.0.1 | deferred | ordinary loading can disable Pi's own MCP in settings; keep native MCP |
 | `pi-web-access` 0.49.0 | deferred | a search provider allowlist does not limit all page requests |

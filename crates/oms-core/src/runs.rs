@@ -365,9 +365,6 @@ impl Manager {
         let digest = Instruction::digest(&text);
         let run = self.get(id)?;
         let instead = match run.mode {
-            Mode::ReadOnly if run.backend.is_some() => {
-                "this child has no resume; start a fresh task instead"
-            }
             Mode::ReadOnly => "a follow-up with continue_run starts when it has ended",
             Mode::Write => "cancel it, or start a new run when it has ended",
         };

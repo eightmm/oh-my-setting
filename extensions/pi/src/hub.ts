@@ -8,7 +8,7 @@ import { Catalog } from "./catalog.ts";
 import { type Core, findCore, panelSnapshot } from "./core.ts";
 import * as format from "./format.ts";
 import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession, type UsageGroup } from "./protocol.ts";
-import { Diff, detail, facts, heading, said } from "./review.ts";
+import { Diff, detail, heading } from "./review.ts";
 import { fireLine, line, work } from "./schedule.ts";
 import { ICONS } from "./view.ts";
 
@@ -54,7 +54,7 @@ export function terminals(): Promise<TerminalSession[]> {
  * run are of one before.
  */
 const sofar = (run: Run): string =>
-	facts(isLive(run) ? { ...run, findings: [], served_model: run.served_model && format.flat(run.served_model) } : run);
+	format.facts(isLive(run) ? { ...run, findings: [], served_model: run.served_model && format.flat(run.served_model) } : run);
 
 export class Hub implements Component {
 	private readonly host: HubHost;
@@ -255,7 +255,7 @@ export class Hub implements Component {
 			const chosen = new Set(full.candidates?.find((c) => c.outcome === "chosen")?.reasons);
 			const notes = full.candidates?.length ? full.route.filter((r) => !chosen.has(r) && !r.startsWith("skipped ")) : full.route;
 			const route = [...format.why(full.candidates ?? []), format.clean(notes.join("; "))].filter(Boolean).join("\n");
-			const body = format.clean(text || said(full));
+			const body = format.clean(text || full.summary);
 			// The core keeps a worker's text when it ends: after a failed attempt, not that of the one at work.
 			const whose = isLive(full) && full.attempts.length ? "Output of the last worker that ended:\n" : heading(full);
 			const output = body.trim() ? whose + body : isLive(full) ? "No output yet." : "No output captured.";

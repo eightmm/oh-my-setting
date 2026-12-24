@@ -131,15 +131,6 @@ impl Manager {
             if !run.status.is_live() {
                 continue;
             }
-            if run.backend == Some(crate::types::Backend::PiSubagents) {
-                match crate::provider::pi::child::cleanup(&self.store.dir(&run.id)) {
-                    Ok(true) => facts.push("its private child profile was removed".into()),
-                    Ok(false) => {}
-                    Err(e) => {
-                        facts.push(format!("could not remove its private child profile: {e}"))
-                    }
-                }
-            }
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
                 if self.store.is_collected(&run.id) {
