@@ -1220,13 +1220,8 @@ learned there under `remote`, and its log each change of status. Every process t
 looks writes it, and a later look can take an end back, as when Slurm requeues a job.
 No process here owns it, so no core takes it for the work of one that died; neither
 `agent.cancel`, an instruction nor a verdict reaches it, only `attach --stop` by the user,
-and `agent.wait` returns it at once as it was last seen. The
-records an older version kept in `remote/<id>.json` are taken over under the same id.
-The old file stays, so an older binary still attached to the job goes on; what it
-writes there later and newer is taken over again. A start in a later process removes
-it once its run holds it all and nothing wrote it for a week; forgetting the run removes
-it at once, and leaves a mark that keeps a look under way from writing it again. An older
-binary cannot attach to a job the new one started: it knows no file for it.
+and `agent.wait` returns it at once as it was last seen. Forgetting the run
+leaves a mark that keeps a look under way from writing it again.
 A run is a directory there, made by whoever comes first: the start, or the first look for it, which then marks it as never
 started. So a start that arrives late cannot run twice. The command has a process group of its own and writes
 output and exit code to files; `on` follows those files.

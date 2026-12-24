@@ -3543,20 +3543,27 @@ fn a_late_answer_from_before_a_requeue_ends_no_job() {
 }
 
 #[test]
-fn a_remote_job_an_older_version_kept_becomes_a_run_and_keeps_its_rules() {
-    // These jobs belong to another project: nothing looks for them there.
+fn a_remote_job_is_a_run_that_no_model_stops_and_no_core_takes_for_its_own() {
     let rig = rig();
-    let state = rig.home.join(".local/state/oms");
-    fs::create_dir_all(state.join("remote")).unwrap();
-    let old = |id: &str, progress: Value, seen: i64| {
-        let record = json!({"id": id, "machine": "lab", "project": "elsewhere", "place": "p",
-            "command": "train", "started_at": 100, "seen_at": seen, "progress": progress,
-            "head": null, "changed": 0, "commit": null, "changed_there": 0, "directory": null,
-            "computer": null, "slurm": null});
-        fs::write(state.join(format!("remote/{id}.json")), record.to_string()).unwrap();
-    };
-    old("m1", json!({"state": "running"}), 200);
-    old("m2", json!({"state": "ended", "code": 0}), 200);
+    let m2 = id(&rig.cli(&["on", "lab", "--", "true"]));
+    // The same job, but still running and of another project: nothing looks for it there.
+    let runs = rig.home.join(".local/state/oms/runs");
+    let mut record: Value =
+        serde_json::from_slice(&fs::read(runs.join(&m2).join("run.json")).unwrap()).unwrap();
+    for (field, value) in [
+        ("id", json!("m1")),
+        ("cwd", json!("elsewhere")),
+        ("status", json!("running")),
+        ("finished_at", Value::Null),
+        ("exit_code", Value::Null),
+    ] {
+        record[field] = value;
+    }
+    record["remote"]["id"] = json!("m1");
+    record["remote"]["project"] = json!("elsewhere");
+    record["remote"]["progress"] = json!({"state": "running"});
+    fs::create_dir(runs.join("m1")).unwrap();
+    fs::write(runs.join("m1/run.json"), record.to_string()).unwrap();
     let mut c = rig.serve();
     let get = |c: &mut crate::rig::Client, id: &str| {
         c.call("agent.get", json!({"id": id})).unwrap()["run"].take()
@@ -3570,13 +3577,11 @@ fn a_remote_job_an_older_version_kept_becomes_a_run_and_keeps_its_rules() {
     let fields = fields.chain(names(&contract()["remote_run"])).collect();
     assert_eq!(keys(&m1), fields);
     assert_eq!(keys(&m1["remote"]), names(&contract()["work"]));
-    let m2 = get(&mut c, "m2");
+    let done = get(&mut c, &m2);
     assert_eq!(
-        (&m2["status"], &m2["exit_code"]),
+        (&done["status"], &done["exit_code"]),
         (&json!("succeeded"), &json!(0))
     );
-    // The old file stays, for an older binary that may still follow the job.
-    assert!(state.join("remote/m1.json").exists());
     let listed = c.call("agent.list", json!({})).unwrap();
     assert_eq!(listed["runs"].as_array().unwrap().len(), 2);
     // Only the user stops it, and nothing here can steer it.
@@ -3596,46 +3601,7 @@ fn a_remote_job_an_older_version_kept_becomes_a_run_and_keeps_its_rules() {
     c.child.wait().unwrap();
     let mut c = rig.serve();
     assert_eq!(get(&mut c, "m1")["status"], "running");
-    // An older version that learned more later is taken over again.
-    old("m1", json!({"state": "ended", "code": 2}), 300);
-    c.call("machines.status", json!({"cwd": rig.repo})).unwrap();
-    let m1 = get(&mut c, "m1");
-    assert_eq!(
-        (&m1["status"], &m1["exit_code"]),
-        (&json!("failed"), &json!(2))
-    );
-    let log = c.call("agent.events", json!({"id": "m1"})).unwrap();
-    let moves: Vec<_> = log["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| e["to"].clone())
-        .collect();
-    assert_eq!(moves, [json!("running"), json!("failed")]);
-    // A start prunes an old file that nothing wrote for a week and that its run holds,
-    // but not one it took over itself, nor one written lately.
-    let aged = |id: &str| {
-        let file = fs::File::options()
-            .write(true)
-            .open(state.join(format!("remote/{id}.json")));
-        let week = std::time::Duration::from_secs(8 * 86_400);
-        file.unwrap()
-            .set_modified(std::time::SystemTime::now() - week)
-            .unwrap();
-    };
-    old("m5", json!({"state": "ended", "code": 0}), 200);
-    for id in ["m1", "m5"] {
-        aged(id);
-    }
-    rig.cli(&["on", "lab", "--", "true"]);
-    assert!(!state.join("remote/m1.json").exists());
-    assert!(state.join("remote/m5.json").exists());
-    assert!(state.join("remote/m2.json").exists());
-    rig.cli(&["on", "lab", "--", "true"]);
-    assert!(!state.join("remote/m5.json").exists());
-    assert_eq!(get(&mut c, "m5")["status"], "succeeded");
-    // Forgetting a run removes its old file too, which would bring it back.
-    assert!(rig.cli(&["attach", "m2", "--forget"]).status.success());
-    assert!(!state.join("remote/m2.json").exists());
-    assert!(c.call("agent.get", json!({"id": "m2"})).is_err());
+    // One that the user forgot is no run any more.
+    assert!(rig.cli(&["attach", &m2, "--forget"]).status.success());
+    assert!(c.call("agent.get", json!({"id": m2})).is_err());
 }

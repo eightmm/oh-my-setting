@@ -28,7 +28,7 @@ mod transport;
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
 use fetch::collect;
 pub use fetch::{Collected, fetch, kept};
-pub use records::{forget, load, records, take_over};
+pub use records::{forget, load, records};
 use records::{prune, save};
 pub(crate) use transport::Contact;
 use transport::{Span, Word, settled, word};

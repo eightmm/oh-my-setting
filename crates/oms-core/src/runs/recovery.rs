@@ -42,8 +42,6 @@ impl Manager {
         let Some(claim) = self.store.claim_recovery()? else {
             return Ok((0, tokio::spawn(async { Ok(()) })));
         };
-        // Remote jobs that an older version kept elsewhere join the list first.
-        crate::remote::take_over(&self.store);
         let manager = self.clone();
         let mut orphans = Vec::new();
         let mut unread = Unread::default();
