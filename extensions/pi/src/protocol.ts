@@ -27,7 +27,6 @@ export const ROUTE_PREFERENCES = ["balanced", "prefer-local", "local-only", "qua
 export type RoutePreference = (typeof ROUTE_PREFERENCES)[number];
 
 export interface RouteRequirements {
-	backend?: "pi-subagents";
 	preference?: RoutePreference;
 	task_kind?: string;
 	tools?: boolean;
@@ -160,7 +159,6 @@ interface WorkspacePoint {
 }
 
 export interface Run {
-	backend?: RouteRequirements["backend"] | null;
 	id: string;
 	action: (typeof RUN_ACTIONS)[number];
 	mode: "read_only" | "write";

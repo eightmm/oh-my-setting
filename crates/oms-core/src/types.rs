@@ -222,19 +222,10 @@ pub enum Preference {
     LatencyFirst,
 }
 
-/// An explicitly required executor, distinct from the provider login.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum Backend {
-    PiSubagents,
-}
-
 /// Optional constraints travel with the request, including retries and group parts.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Requirements {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backend: Option<Backend>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preference: Option<Preference>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -596,8 +587,6 @@ pub struct Verified {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRecord {
     pub id: String,
-    #[serde(default)]
-    pub backend: Option<Backend>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_kind: Option<String>,
     /// Follow-ups and checks may carry the original task and result.
@@ -749,7 +738,6 @@ impl RunRecord {
             candidates: vec![],
             attempts: vec![],
             provider_session: None,
-            backend: None,
             verdict: None,
             applied_at: None,
             name: None,
@@ -1033,12 +1021,14 @@ mod tests {
 
     #[test]
     fn a_record_written_before_candidates_existed_still_loads() {
-        let old = r#"{"id":"r1","action":"ask","mode":"read_only","task":"t","cwd":"/w",
+        // Nor does the name of a removed backend stand in the way.
+        let old = r#"{"id":"r1","backend":"pi-subagents","action":"ask","mode":"read_only","task":"t","cwd":"/w",
             "status":"succeeded","created_at":1,"summary":"","findings":[],"evidence":[],
             "changed_files":[],"route":["chosen"],"attempts":[]}"#;
         let run: super::RunRecord = serde_json::from_str(old).unwrap();
         assert!(run.candidates.is_empty());
         assert_eq!(run.route, ["chosen"]);
+        assert!(!serde_json::to_string(&run).unwrap().contains("backend"));
     }
 
     #[test]
