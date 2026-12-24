@@ -1908,6 +1908,7 @@ fn a_follow_up_goes_on_from_the_run_that_worked_and_is_told_what_happened() {
         task.contains("first job") && task.contains("second job"),
         "{task}"
     );
+    assert!(!task.contains("Its last words"), "{task}");
     let judged = c.call("agent.get", json!({"id": first})).unwrap();
     assert_eq!(judged["run"]["verdict"], "superseded");
     let text = String::from_utf8_lossy(&rig.cli(&["result", &first]).stdout).into_owned();
@@ -1916,9 +1917,16 @@ fn a_follow_up_goes_on_from_the_run_that_worked_and_is_told_what_happened() {
         "{text}"
     );
 
+    // One that worked and left nothing is no such run: its conversation goes on.
+    let none = c.finish("FAKE=ok", write("claude"));
+    let more = c.finish("FAKE=ok", json!({"continue_run": none["id"]}));
+    let calls = rig.model_calls().len();
+    c.finish("FAKE=ok", json!({"continue_run": more["id"]}));
+    assert!(rig.model_calls()[calls].contains("--resume s-claude"));
+
     // Of two that wait for one conversation, one gets it; the other gets the files.
     let gate = c.run("FAKE=gate", write("codex"));
-    eventually("it works", || rig.model_calls().len() == 3);
+    eventually("it works", || rig.model_calls().len() == calls + 2);
     let both = ["PUT=x", "PUT=y"]
         .map(|put| c.run(&format!("FAKE=put {put}"), json!({"continue_run": gate})));
     rig.put("open", "");

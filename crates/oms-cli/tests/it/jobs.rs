@@ -842,8 +842,12 @@ fn a_required_worker_must_finish_and_its_patch_must_be_in_the_checked_tree() {
         "FAKE=edit",
         json!({"provider":"codex","action":"delegate","mode":"write","session":"s"}),
     );
+    // One that left nothing, and that another goes on with later.
+    let short = json!({"provider":"codex","action":"delegate","mode":"write","session":"s","timeout_secs":1});
+    let none = c.finish("FAKE=hang", short);
     let criterion = |worker: &str| json!({"text":"checked","command":"true","worker":worker});
-    let items = json!([criterion(&gate), criterion(patch["id"].as_str().unwrap())]);
+    let worker = |run: &Value| criterion(run["id"].as_str().unwrap());
+    let items = json!([criterion(&gate), worker(&patch), worker(&none)]);
     let mut start = json!({"session":"other","op":"start","objective":"integrate","criteria":items,"approved":true,"cwd":rig.repo});
     let foreign = c.call("goal.update", start.clone()).unwrap_err();
     assert!(
@@ -884,8 +888,9 @@ fn a_required_worker_must_finish_and_its_patch_must_be_in_the_checked_tree() {
     );
     let apply = json!({"cwd":rig.repo,"id":more["id"],"forward":true});
     assert!(c.call("history.undo", apply).unwrap()["entry"].is_object());
+    c.finish("FAKE=ok", json!({"continue_run":none["id"],"session":"s"}));
     let done = finish(&mut c, &rig, "true", mine);
-    for n in 1..=2 {
+    for n in 1..=3 {
         c.call("goal.update", tick(n, &done)).unwrap();
     }
     drop(c);
