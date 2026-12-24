@@ -96,7 +96,7 @@ impl Manager {
             self.collected(run)?;
         }
         if let Some((spec, stop)) = verify {
-            run.verified = Some(verified(spec, stop).await);
+            run.verified = Some(self.verified(&copy, spec, stop).await);
         }
         if done {
             copy.remove().await;
@@ -161,6 +161,88 @@ impl Manager {
             hold_stdin: false,
             timeout: Duration::from_secs(self.cfg.limits.timeout_secs.clamp(1, 7 * 24 * 3600)),
         })
+    }
+
+    /// Runs the check of `copy`, and says what it could not see if it fails.
+    pub(super) async fn verified(
+        &self,
+        copy: &Checkout,
+        spec: Spec,
+        stop: watch::Receiver<bool>,
+    ) -> Verified {
+        let mut check = verified(spec, stop).await;
+        if check.exit_code.is_some_and(|code| code != 0) {
+            check.hint = self.unseen(copy, &check.command).await;
+        }
+        check
+    }
+
+    /// The folders that Git ignores, so that `copy` lacks them, at the top of the
+    /// repository and where the command started. Not those it made itself, nor
+    /// those `sandbox_read` shows to a command that names the repository.
+    async fn unseen(&self, copy: &Checkout, command: &str) -> Option<String> {
+        const MOST: usize = 6;
+        const PATIENCE: Duration = Duration::from_secs(5);
+        let repo = copy.repo.as_deref()?;
+        // By its parts: joined with nothing it would end in a slash.
+        let below = copy.cwd.strip_prefix(&copy.path).ok()?;
+        let start: std::path::PathBuf = repo.components().chain(below.components()).collect();
+        let home = crate::sandbox::home();
+        let readable = crate::sandbox::readable(home.as_deref(), &self.cfg.sandbox_read);
+        // Elsewhere that path holds the user's own files, or none: no check belongs there.
+        let placed = crate::sandbox::placed(&copy.path, repo, &readable);
+        let named = placed && command.contains(repo.to_str()?);
+        let mut places = vec![repo, start.as_path()];
+        places.dedup();
+        let entries = places.iter().flat_map(|p| {
+            std::fs::read_dir(p)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .take(1000)
+        });
+        let mut asked = Vec::new();
+        for path in entries.map(|e| e.path()).filter(|p| p.is_dir()) {
+            let shown = named && readable.iter().any(|r| path.starts_with(r));
+            let Some(name) = path.strip_prefix(repo).ok().and_then(Path::to_str) else {
+                continue;
+            };
+            let barred = || {
+                let entry = [path.display().to_string()];
+                !crate::sandbox::refused(&entry, home.as_deref()).is_empty()
+            };
+            if !name.contains(char::is_control)
+                && !shown
+                && !barred()
+                && copy.path.join(name).symlink_metadata().is_err()
+            {
+                asked.extend_from_slice(name.as_bytes());
+                asked.push(0);
+            }
+        }
+        // It fails where none is ignored.
+        let ignored = workspace::git_with(repo, &["check-ignore", "-z", "--stdin"], &[], asked);
+        let ignored = tokio::time::timeout(PATIENCE, ignored).await.ok()?.ok()?;
+        let mut names: Vec<_> = ignored.trim_end().split_terminator('\0').collect();
+        names.sort_unstable();
+        let more = names.len().saturating_sub(MOST);
+        names.truncate(MOST);
+        let more = if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        };
+        let names = names.join(", ");
+        let mut hint = format!("Git ignores these folders, so its copy lacks them: {names}{more}.");
+        if placed {
+            let at = start.display().to_string().replace('\'', r"'\''");
+            hint.push_str(&format!(
+                " If the check reads one, such as an environment, put the folder's full path in \
+                 `sandbox_read` in the config, restart OMS and start the command with \
+                 `cd '{at}'`: it is shown there, read-only."
+            ));
+        }
+        Some(hint)
     }
 
     /// Saves what was taken from a run's copy, through the live copy while there
@@ -339,7 +421,7 @@ impl Manager {
 
 /// Runs the `verify` command of a write run in the OMS sandbox. What it prints
 /// comes from code the worker wrote, so only its redacted end is kept.
-pub(super) async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verified {
+async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verified {
     const TAIL: usize = 2000;
     let command = spec
         .args
@@ -376,5 +458,6 @@ pub(super) async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verifie
         passed: exit_code == Some(0),
         exit_code,
         tail: scrub::tail(out.trim_end(), TAIL).into(),
+        hint: None,
     }
 }

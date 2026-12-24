@@ -588,6 +588,9 @@ pub struct Verified {
     pub exit_code: Option<i32>,
     /// The end of what it printed.
     pub tail: String,
+    /// Folders of the repository that it could not see, and how to show them, if it failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

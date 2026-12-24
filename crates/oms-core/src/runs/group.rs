@@ -1355,7 +1355,7 @@ impl Manager {
             tokio::select! {
                 biased;
                 () = watch_cancel => Err(Failure::invalid("cancelled")),
-                result = super::changes::verified(spec, stop.clone()) => Ok(result),
+                result = self.verified(&copy, spec, stop.clone()) => Ok(result),
             }
         }
         .await;

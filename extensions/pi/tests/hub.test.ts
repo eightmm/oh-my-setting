@@ -701,6 +701,7 @@ test("a patch whose verify command failed is marked, not offered, and applied on
 	const failed = { ...written, verified };
 	assert.match(facts(failed), /Its verify command failed with exit code 101 in its copy: cargo test\n[^]*test a \.\.\. FAILED[^]*not offered for applying/);
 	assert.doesNotMatch(facts(failed), /oms_changes/);
+	assert.match(facts({ ...written, verified: { ...verified, hint: "its copy lacks .venv" } }), /FAILED[^]*\nits copy lacks \.venv\n/);
 	assert.match(facts({ ...written, verified: { ...verified, passed: true, exit_code: 0 } }), /Its verify command passed in its copy: cargo test\n[^]*oms_changes/);
 	const h = open([failed], { "agent.patch": patch, "agent.result": { run: failed } });
 	t.after(() => h.hub.dispose());

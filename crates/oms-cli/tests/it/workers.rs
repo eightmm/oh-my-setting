@@ -1302,6 +1302,38 @@ fn parallel_writers_return_separate_patches_and_touch_nothing() {
         fs::read_to_string(rig.repo.join("made-by-codex")).unwrap(),
         "by codex\n"
     );
+    // A check that needs an ignored folder is told that its copy lacks it, and how to see it.
+    rig.put("repo/.git/info/exclude", "/env/\n");
+    rig.put("repo/env/tool", "exit 0\n");
+    if boundary() {
+        let env = rig.repo.join("env").display().to_string();
+        let repo = rig.repo.display().to_string();
+        let at = format!("cd '{repo}' && test -f made-by-codex && sh env/tool");
+        let fails = format!("{at} && exit 7");
+        let lacks = "lacks them: env.";
+        let how = format!("start the command with `cd '{repo}'`");
+        let check = |core: &mut Client, command: &str| {
+            let mut run = write("codex");
+            run["verify"] = json!(command);
+            let run = core.finish("FAKE=edit", run);
+            let hint = run["verified"]["hint"].as_str().unwrap_or_default();
+            (run["verified"]["passed"] == true, hint.to_string())
+        };
+        let (passed, hint) = check(&mut c, &at);
+        assert!(
+            !passed && hint.contains(lacks) && hint.contains(&how),
+            "{hint}"
+        );
+        rig.config(&format!("sandbox_read = [{env:?}]\n"));
+        let mut shown = rig.serve();
+        // It sees the folder and the worker's change; if it fails, not for want of the folder.
+        assert_eq!(check(&mut shown, &at), (true, String::new()));
+        assert_eq!(check(&mut shown, &fails), (false, String::new()));
+        // Where that path holds the user's own files, no check is sent there.
+        rig.config(&format!("sandbox_read = [{repo:?}]\n"));
+        let (passed, hint) = check(&mut rig.serve(), "sh env/tool");
+        assert!(!passed && hint.ends_with(lacks), "{hint}");
+    }
     // Where the sandbox cannot be made it does not run, and the route says why.
     rig.break_bwrap();
     let mut again = write("codex");

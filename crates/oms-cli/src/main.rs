@@ -1325,11 +1325,12 @@ fn report(run: &RunRecord, text: &str) {
         );
         match (&run.verified, &run.root) {
             (Some(v), _) if !v.passed => say!(
-                "verify:  failed ({}): {}\n{}\nNot offered for applying.",
+                "verify:  failed ({}): {}\n{}\n{}Not offered for applying.",
                 v.exit_code
                     .map_or("no exit code".into(), |c| format!("exit {c}")),
                 v.command,
-                v.tail
+                v.tail,
+                v.hint.as_ref().map_or(String::new(), |h| format!("{h}\n"))
             ),
             (verified, Some(root)) => {
                 if let Some(v) = verified {

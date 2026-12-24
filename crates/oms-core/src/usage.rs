@@ -1104,6 +1104,7 @@ mod tests {
             passed: false,
             exit_code: Some(1),
             tail: String::new(),
+            hint: None,
         });
         let key = ("login".into(), "model".into(), None);
         let get = || evidence(&store, Action::Delegate, Mode::Write, Some("bug-fix"));
