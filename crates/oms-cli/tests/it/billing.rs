@@ -1761,6 +1761,23 @@ fn fallback_follows_provider_trouble_only() {
     let tried = run["attempts"].as_array().unwrap();
     assert_eq!(tried.len(), 1, "{run}");
     assert_eq!(tried[0]["error"]["kind"], "quota_exhausted");
+
+    // So does a follow-up that has changed nothing but holds what the run before it did.
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    let write = json!({"provider": "codex", "action": "delegate", "mode": "write"});
+    let first = c.finish("z FAKE=edit", write);
+    fs::remove_file(rig.home.join("open")).unwrap();
+    let calls = rig.model_calls().len();
+    let id = c.run("FAKE=gatequota", json!({"continue_run": first["id"]}));
+    eventually("codex works", || rig.model_calls().len() == calls + 1);
+    let later = json!({"id": 3, "result": {"rateLimits": {
+        "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": soon + 3600},
+        "credits": {"hasCredits": false}}}});
+    rig.put("codex.limits", &later.to_string());
+    rig.put("open", "");
+    c.until(|n| n["params"]["id"] == *id && n["params"]["resume_at"] == soon + 3600);
+    let waits = c.call("agent.get", json!({"id": id})).unwrap();
+    assert_eq!(waits["run"]["patch"], Value::Null, "{waits}");
 }
 
 #[test]

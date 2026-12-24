@@ -1837,7 +1837,7 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	const codex = await start("FAKE=gate", "codex");
 	await assert.rejects(r.tool("oms_agents", { ...ask, task: "private", id: codex, requirements: { preference: "local-only" } }), /local-only/);
 	const queued = await r.tool("oms_agents", { ...ask, task: "and why?", id: codex });
-	assert.match(body(queued), new RegExp(`^Started: r\\w+, waiting for ${codex}\\. It is queued: it starts on that session when ${codex} has ended`));
+	assert.match(body(queued), new RegExp(`^Started: r\\w+, waiting for ${codex}\\. It is queued: it goes on with that work once ${codex} has succeeded`));
 	assert.match(body(await r.tool("oms_status", {})), new RegExp(`waiting ask .*waiting for ${codex}`));
 	writeFileSync(join(r.home, "open"), "");
 	await until("both results", () => r.messages.flatMap((m) => m.message.details.runs).length === 3);

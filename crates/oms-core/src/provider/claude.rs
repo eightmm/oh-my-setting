@@ -74,26 +74,31 @@ fn root(cwd: &Path) -> &Path {
 /// of the user, the first of a name. Codex, agy and Pi find these themselves; Claude would
 /// not even with all of the user's settings.
 fn skills(repo: &Path, home: Option<&Path>) -> Vec<(String, String, String)> {
-    const MOST: usize = 24;
+    // Of each place, so that a repository with many leaves room for the user's own.
+    const MOST: usize = 12;
     let mut found: Vec<(String, String, String)> = Vec::new();
     let repo = repo.canonicalize().unwrap_or_default();
     for place in [Some(repo.as_path()), home].into_iter().flatten() {
         let dirs = std::fs::read_dir(place.join(".agents/skills"));
-        let dirs = dirs.into_iter().flatten().flatten();
+        let dirs = dirs.into_iter().flatten().flatten().take(200);
         let mut dirs: Vec<_> = dirs.filter_map(|d| d.path().canonicalize().ok()).collect();
-        // A link in a repository opens nothing outside it; the user's own may.
-        dirs.retain(|d| Some(place) == home || d.starts_with(&repo));
         dirs.sort();
+        let most = found.len() + MOST;
         for dir in dirs {
-            let (mut head, file) = (String::new(), dir.join("SKILL.md"));
-            // Never a pipe, which would keep us waiting.
-            let Some(file) = Some(file).filter(|f| f.is_file()) else {
+            if found.len() == most {
+                break;
+            }
+            // A link in a repository opens nothing outside it; the user's own may. Never a
+            // pipe, which would keep us waiting.
+            let inside = |p: &Path| Some(place) == home || p.starts_with(&repo);
+            let file = dir.join("SKILL.md").canonicalize().ok();
+            let file = file.filter(|f| f.is_file() && inside(f) && inside(&dir));
+            let Some(file) = file.and_then(|f| std::fs::File::open(f).ok()) else {
                 continue;
             };
-            let Ok(file) = std::fs::File::open(file) else {
-                continue;
-            };
-            let _ = file.take(16 << 10).read_to_string(&mut head);
+            let mut head = Vec::new();
+            let _ = file.take(16 << 10).read_to_end(&mut head);
+            let head = String::from_utf8_lossy(&head);
             let Some((head, _)) = head
                 .strip_prefix("---\n")
                 .and_then(|t| t.split_once("\n---"))
@@ -115,7 +120,6 @@ fn skills(repo: &Path, home: Option<&Path>) -> Vec<(String, String, String)> {
             let at = dir.display().to_string();
             if let (Some(name), Some(about)) = (field("name:"), field("description:"))
                 && at.chars().all(plain)
-                && found.len() < MOST
                 && !found.iter().any(|(n, _, _)| *n == name)
             {
                 found.push((name, about, at));
@@ -396,13 +400,30 @@ mod tests {
             "---\nname: leak\ndescription: x\n---\n",
         );
         std::os::unix::fs::symlink(home.join("private"), repo.join(".agents/skills/leak")).unwrap();
+        std::fs::create_dir_all(repo.join(".agents/skills/in")).unwrap();
+        let link = repo.join(".agents/skills/in/SKILL.md");
+        std::os::unix::fs::symlink(home.join("private/SKILL.md"), link).unwrap();
+        let long = "가".repeat(9000);
+        let text = |n: &str| format!("---\nname: {n}\ndescription: long\n---\n{n}{long}");
+        for n in ["z", "zz", "zzz"] {
+            put(home.join(".agents/skills").join(n), &text(n));
+        }
         let found = skills(&repo, Some(&home));
         let _ = std::fs::remove_dir_all(&at);
         let shown: Vec<_> = found
             .iter()
             .map(|(n, d, _)| (n.as_str(), d.as_str()))
             .collect();
-        assert_eq!(shown, [("own", "ours"), ("papers", "Find papers.")]);
+        assert_eq!(
+            shown,
+            [
+                ("own", "ours"),
+                ("papers", "Find papers."),
+                ("z", "long"),
+                ("zz", "long"),
+                ("zzz", "long")
+            ]
+        );
         assert!(
             found[1].2.ends_with("/home/.agents/skills/papers"),
             "{found:?}"

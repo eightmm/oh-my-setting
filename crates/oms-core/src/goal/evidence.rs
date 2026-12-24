@@ -106,8 +106,8 @@ pub(crate) fn for_job(
         .items
         .iter()
         .filter_map(|i| i.worker.as_ref())
-        .filter(|id| manager.get(id).is_ok_and(|r| worker_ready(&r)))
-        .cloned()
+        .filter_map(|id| manager.heir(id).ok().filter(worker_ready))
+        .map(|r| r.id)
         .collect();
     Some(WorkspaceObservation {
         goal_id: Some(goal.id),
@@ -202,7 +202,7 @@ pub(super) fn recheck(manager: &Manager, goal: &mut Goal, point: Option<&Workspa
                     && r.exit_code == Some(0)
                     && item.worker.as_ref().is_none_or(|id| {
                         manager
-                            .get(id)
+                            .heir(id)
                             .is_ok_and(|worker| finished_before(&worker, r))
                     })
             })

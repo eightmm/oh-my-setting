@@ -458,8 +458,10 @@ impl Manager {
         }
         if let Some(id) = &req.continue_run {
             let id = id.clone();
-            if let super::admission::Resume::Files = self.resumable(&id, &mut req)? {
-                let bytes = self.story(&id).len();
+            let cwd = crate::directory(&req.cwd)?;
+            self.at_home(&self.get(&id)?, &cwd).await?;
+            if let super::admission::Resume::Files = self.resumable(&id, &mut req, None)? {
+                let bytes = self.story(&id).len() + self.unfinished(&id).len();
                 return Ok((req, Some(bytes)));
             }
         }

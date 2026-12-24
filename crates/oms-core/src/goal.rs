@@ -344,7 +344,7 @@ pub async fn update(
                             item.command.as_deref().unwrap_or_default()
                         )));
                     }
-                    let required = manager.get(worker)?;
+                    let required = manager.heir(worker)?;
                     if !finished_before(&required, &job) {
                         return Err(Failure::invalid(format!(
                             "worker {worker} must succeed before its check"
@@ -353,7 +353,7 @@ pub async fn update(
                     if required.patch.is_some() && required.action != Action::Verify {
                         let preview = manager
                             .revert(&crate::history::Request {
-                                id: worker.clone(),
+                                id: required.id.clone(),
                                 cwd: goal.cwd.clone(),
                                 forward: true,
                                 dry_run: true,

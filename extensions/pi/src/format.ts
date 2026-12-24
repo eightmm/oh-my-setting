@@ -137,6 +137,7 @@ export function facts(run: Run): string {
 		}
 	}
 	const checked = run.verified;
+	const replaced = run.verdict === "superseded";
 	if (checked) {
 		out.push(`Its verify command ${checkOutcome(checked)} in its copy: ${checked.command.replace(/\s+/g, " ").slice(0, 200)}`);
 		if (!checked.passed && checked.tail) out.push(quote(checked.tail, run));
@@ -149,6 +150,7 @@ export function facts(run: Run): string {
 		);
 		if (run.of) out.push(`It wrote this checking ${run.of}: a by-product of the check, not a change to adopt.`);
 		else if (run.applied_at) out.push("oms_changes can undo that.");
+		else if (replaced) out.push("Superseded: a later run took its place.");
 		else if (checked && !checked.passed) out.push("So it is not offered for applying; the user can still apply it in the Agent Hub (/oms).");
 		else if (run.root) {
 			out.push(
@@ -157,9 +159,9 @@ export function facts(run: Run): string {
 			);
 		}
 	}
-	const undone = run.status !== "succeeded" || (checked && !checked.passed);
+	const undone = !replaced && (run.root || run.continues) && (run.status !== "succeeded" || (checked && !checked.passed));
 	if (run.action === "delegate" && run.mode === "write" && !isLive(run) && undone) {
-		out.push(`What is left can go to this run's id: it goes on with its files and conversation, or its files with another provider.`);
+		out.push("What is left can go to this run's id: it goes on with its files and conversation, or its files with another provider.");
 	}
 	if (run.kept) {
 		out.push(`Not in a patch as written (Git exclusions, conversions or cache): ${run.left_out.join(", ")}. Kept in ${run.kept}`);

@@ -1819,11 +1819,18 @@ fn a_waiting_follow_up_ends_with_a_run_that_has_no_result() {
 
 #[test]
 fn a_worker_that_ran_out_of_time_goes_on_with_its_files_and_conversation() {
-    let write = |p: &str| json!({"provider": p, "action": "delegate", "mode": "write"});
-    for provider in ["claude", "codex", "agy"] {
+    let mut write = json!({"action": "delegate", "mode": "write"});
+    for provider in ["claude", "codex", "agy", "pi"] {
+        if provider == "pi" {
+            if !boundary() {
+                continue;
+            }
+            write["model"] = json!("openai-codex/gpt-9-luna");
+        }
+        write["provider"] = json!(provider);
         let rig = Rig::new();
         let mut c = rig.serve();
-        let mut short = write(provider);
+        let mut short = write.clone();
         short["timeout_secs"] = json!(2);
         let first = c.finish("change it FAKE=editgate", short);
         assert_eq!(first["status"], "timed_out", "{first}");
@@ -1852,8 +1859,9 @@ fn a_worker_that_ran_out_of_time_goes_on_with_its_files_and_conversation() {
             "{route}"
         );
         let call = rig.model_calls().pop().unwrap();
-        // The shell of agy would stay in the folder that is gone, so a new worker goes on.
-        let resumed = provider != "agy";
+        // The shell of agy would stay in the folder that is gone, and Pi keeps no
+        // conversation, so a new worker goes on.
+        let resumed = ["claude", "codex"].contains(&provider);
         assert_eq!(call.contains(&format!("s-{provider}")), resumed, "{call}");
         let task = given(&rig, provider);
         assert!(
@@ -1913,7 +1921,19 @@ fn another_provider_goes_on_with_the_files_and_what_was_asked() {
     assert!(at("finish it") < at("> a.txt: changed"));
     assert!(at("> a.txt: changed") < at("polish"));
 
-    // One whose change is in the user's files goes on from those.
+    // One whose change is in the user's files goes on from those, not where Git took it out.
+    let apply = json!({"cwd": rig.repo, "id": id, "forward": true});
+    c.call("history.undo", apply).unwrap();
+    rig.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "stash",
+        "-u",
+    ]);
+    let run = c.finish("again FAKE=look", json!({"continue_run": id}));
+    assert_eq!(run["changed_files"], first["changed_files"]);
     rig.git(&["apply", first["patch"].as_str().unwrap()]);
     fs::write(rig.repo.join("later.txt"), "mine\n").unwrap();
     let run = c.finish("more FAKE=put PUT=c", json!({"continue_run": id}));
@@ -1940,6 +1960,126 @@ fn another_provider_goes_on_with_the_files_and_what_was_asked() {
 }
 
 #[test]
+fn a_follow_up_goes_on_from_the_run_that_worked_and_is_told_what_happened() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let write = |p: &str| json!({"provider": p, "action": "delegate", "mode": "write"});
+    // One that never started has no files; those of the run before it are meant.
+    let mut short = write("codex");
+    short["timeout_secs"] = json!(3);
+    let first = c.run("first job FAKE=editgate", short);
+    eventually("it works", || rig.model_calls().len() == 1);
+    let second = c.run("second job", json!({"continue_run": first}));
+    let ended = c.wait(&second);
+    assert!(
+        ended["error"]["message"]
+            .to_string()
+            .contains("not started")
+    );
+    let third = c.finish("third FAKE=look", json!({"continue_run": second}));
+    assert_eq!(third["provider"], "codex");
+    assert_eq!(third["changed_files"], json!(["M\ta.txt"]));
+    let task = given(&rig, "codex");
+    assert!(
+        task.contains("first job") && task.contains("second job"),
+        "{task}"
+    );
+    let judged = c.call("agent.get", json!({"id": first})).unwrap();
+    assert_eq!(judged["run"]["verdict"], "superseded");
+    let text = String::from_utf8_lossy(&rig.cli(&["result", &first]).stdout).into_owned();
+    assert!(
+        text.contains("superseded: a later run") && !text.contains("apply:"),
+        "{text}"
+    );
+
+    // Of two that wait for one conversation, one gets it; the other gets the files.
+    let gate = c.run("FAKE=gate", write("codex"));
+    eventually("it works", || rig.model_calls().len() == 3);
+    let both = ["PUT=x", "PUT=y"]
+        .map(|put| c.run(&format!("FAKE=put {put}"), json!({"continue_run": gate})));
+    rig.put("open", "");
+    for id in &both {
+        assert_eq!(c.wait(id)["status"], "succeeded");
+    }
+    let resumed = |l: &&String| l.contains("resume s-codex");
+    assert_eq!(rig.model_calls().iter().filter(resumed).count(), 1);
+
+    // What was said while it worked is part of what was asked.
+    let mut listens = write("claude");
+    listens["timeout_secs"] = json!(4);
+    let id = c.run("FAKE=listen", listens);
+    c.until(|n| n["params"]["id"] == *id && n["params"]["activity"] == "listening");
+    let steer = json!({"id": id, "text": "never touch the schema"});
+    delivered(|| c.call("agent.steer", steer.clone()));
+    c.wait(&id);
+    c.finish(
+        "go on FAKE=ok",
+        json!({"continue_run": id, "provider": "codex"}),
+    );
+    let task = given(&rig, "codex");
+    assert!(
+        task.contains("Told while it worked: ") && task.contains("never touch the schema"),
+        "{task}"
+    );
+    assert!(task.contains("it left no changes"), "{task}");
+
+    // A named model is met or refused here as anywhere.
+    let named = json!({"continue_run": first, "provider": "agy", "model": "gemini-9-neon"});
+    let run = c.finish("x FAKE=ok SERVED=claude-sonnet-5-5-low", named);
+    assert_eq!(kind(&run), "model_substituted", "{run}");
+
+    // Whoever wrote the files that another went on with does not check them unnoticed.
+    let made = c.finish("make FAKE=edit", write("codex"));
+    let more = c.finish(
+        "more FAKE=look",
+        json!({"continue_run": made["id"], "provider": "claude"}),
+    );
+    let check = json!({"action": "verify", "of": more["id"], "provider": "codex"});
+    let route = c.finish("check it", check)["route"].to_string();
+    let said = format!(
+        "the same model as the author of {}",
+        made["id"].as_str().unwrap()
+    );
+    assert!(route.contains(&said), "{route}");
+
+    if boundary() {
+        let mut ask = write("agy");
+        ask["verify"] = json!("echo boom; exit 3");
+        let failed = c.finish("fix FAKE=edit", ask);
+        assert_eq!(failed["verified"]["passed"], false);
+        let run = c.finish("again FAKE=look", json!({"continue_run": failed["id"]}));
+        // It is told, and its files are checked again.
+        let task = given(&rig, "agy");
+        assert!(
+            task.contains("`echo boom; exit 3`") && task.contains("> boom"),
+            "{task}"
+        );
+        assert_eq!(run["verified"]["passed"], false, "{run}");
+        let judged = c.call("agent.get", json!({"id": failed["id"]})).unwrap();
+        assert_eq!(judged["run"]["verdict"], Value::Null);
+    }
+}
+
+#[test]
+fn claude_is_told_of_the_shared_skills_and_may_read_only_those() {
+    let rig = Rig::new();
+    let skill = rig.repo.join(".agents/skills/port");
+    fs::create_dir_all(&skill).unwrap();
+    let text = "---\nname: port\ndescription: How modules are ported here.\n---\n";
+    fs::write(skill.join("SKILL.md"), text).unwrap();
+    rig.json(&["run", "--provider", "claude", "x"]);
+    let at = skill.canonicalize().unwrap().display().to_string();
+    let call = rig.model_calls().pop().unwrap();
+    assert!(
+        call.contains(&format!("--allowedTools=Read(/{at}/**)")),
+        "{call}"
+    );
+    let task = given(&rig, "claude");
+    let line = format!("- port: How modules are ported here. ({at}/SKILL.md)");
+    assert!(task.contains(&line), "{task}");
+}
+
+#[test]
 fn the_command_line_goes_on_with_a_change_and_the_run_before_it_is_kept_meanwhile() {
     let rig = Rig::new();
     let args = ["run", "--action", "delegate", "--write", "--provider"];
@@ -1947,7 +2087,7 @@ fn the_command_line_goes_on_with_a_change_and_the_run_before_it_is_kept_meanwhil
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let id = rig.json(&["agents"])[0]["id"].as_str().unwrap().to_string();
     assert!(
-        text.contains(&format!("go on:   oms run --continue {id} ")),
+        text.contains(&format!("' && oms run --continue {id} ")),
         "{text}"
     );
     rig.config("[limits]\nkeep_runs = 1\n");

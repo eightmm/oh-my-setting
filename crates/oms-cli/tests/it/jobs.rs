@@ -885,7 +885,12 @@ fn a_required_worker_must_finish_and_its_patch_must_be_in_the_checked_tree() {
         stale["message"].as_str().unwrap().contains("worker"),
         "{stale}"
     );
-    let apply = json!({"cwd":rig.repo,"id":patch["id"],"forward":true});
+    // A follow-up that holds its changes too stands for it from then on.
+    let more = c.finish(
+        "FAKE=put PUT=more",
+        json!({"continue_run":patch["id"],"session":"s"}),
+    );
+    let apply = json!({"cwd":rig.repo,"id":more["id"],"forward":true});
     assert!(c.call("history.undo", apply).unwrap()["entry"].is_object());
     let done = finish(&mut c, &rig, "true", mine);
     for n in 1..=2 {

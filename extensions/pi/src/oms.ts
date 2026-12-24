@@ -648,7 +648,7 @@ export default function oms(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
-			id: Type.Optional(Type.String({ description: "An earlier run, to go on with it" })),
+			id: Type.Optional(Type.String({ description: "An earlier run" })),
 			provider: Type.Optional(
 				Type.String({ description: "Account or omit for auto. Paid only on request" }),
 			),
@@ -660,7 +660,7 @@ export default function oms(pi: ExtensionAPI): void {
 			verify: Type.Optional(Type.String({ description: "write: offline test command for its copy" })),
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
-			timeout_minutes: Type.Optional(Type.Number({ minimum: 1, description: "Default 30" })),
+			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			transcript: Type.Optional(Type.Boolean()),
 			query: Type.Optional(Type.String({ description: "result: search its transcript" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
@@ -715,7 +715,7 @@ export default function oms(pi: ExtensionAPI): void {
 				return reply(format.report(run), run);
 			}
 			// What it says when it has to wait for the run it follows up.
-			const after = run.status === "waiting" && !run.resume_at && id ? ` It is queued: it starts on that session when ${id} has ended, and ${id}'s own result does not cover it.` : "";
+			const after = run.status === "waiting" && !run.resume_at && id ? ` It is queued: it goes on with that work once ${id} has succeeded, and does not start if ${id} fails. ${id}'s own result does not cover it.` : "";
 			if (detached) {
 				if (!duplicate || away.has(run.id)) announce(run.id, "result", leaf);
 				const note = duplicate ? "An identical run is already working" : "Started";
@@ -800,7 +800,7 @@ export default function oms(pi: ExtensionAPI): void {
 			profile: Type.Optional(choice(PROFILES)),
 			effort: Type.Optional(Type.String()),
 			requirements: requirementsSchema,
-			timeout_minutes: Type.Optional(Type.Number({ minimum: 1, description: "Default 30" })),
+			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
 			id: Type.Optional(Type.String({ description: "result, cancel: the group" })),
 		}),

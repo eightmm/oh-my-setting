@@ -30,6 +30,8 @@ impl Manager {
             ));
         }
         let mode = call.req.mode();
+        let goes_on = call.req.continue_run.as_deref();
+        let goes_on = goes_on.and_then(|id| self.worked(id));
         let checkout = match mode {
             Mode::Write => {
                 let at = self.store.worktree(call.id);
@@ -41,11 +43,11 @@ impl Manager {
                 }
                 // Goes on from what an earlier run left, and returns that too.
                 let mut whole = None;
-                if let Some(first) = call.req.continue_run.as_deref()
-                    && !self.in_place(first).await
+                if let Some(first) = &goes_on
+                    && !self.in_place(&first.id).await
                 {
-                    base = self.files_of(first, &at).await?;
-                    whole = base.as_ref().and_then(|_| self.store.base(first));
+                    base = self.files_of(&first.id, &at).await?;
+                    whole = base.as_ref().and_then(|_| self.store.base(&first.id));
                 }
                 let made = tokio::select! {
                     copy = Checkout::create(from, &at, base.as_ref()) => Some(copy?),
@@ -58,7 +60,7 @@ impl Manager {
                 };
                 if let Some(base) = whole {
                     copy.base = base.trim().into();
-                    let first = call.req.continue_run.as_deref().unwrap_or_default();
+                    let first = goes_on.as_ref().map_or("", |r| &r.id);
                     let note = format!("continues {first}: this patch holds its changes too");
                     self.update(call.id, |run| run.route.push(note));
                 }
@@ -86,9 +88,13 @@ impl Manager {
         let mut prompt = call.prompt.to_string();
         if call.resume.is_some() && checkout.is_some() {
             // The conversation names the old folder, where some CLIs still start commands.
+            let left = match goes_on.is_some_and(|r| r.patch.is_some()) {
+                true => "Your changes so far are committed in a new one",
+                false => "It held no changes. Go on in a new one",
+            };
             prompt.push_str(&format!(
-                "\n\nYour old folder is gone. Your changes so far are committed in a new one, {}: \
-                 work and run every command there. It returns a patch again: do not commit.",
+                "\n\nYour old folder is gone. {left}, {}: work and run every command there. \
+                 It returns a patch again: do not commit.",
                 cwd.display()
             ));
         }

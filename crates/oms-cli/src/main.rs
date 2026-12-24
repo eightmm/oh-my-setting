@@ -1297,6 +1297,7 @@ fn provider_short(p: &Status) -> String {
 }
 
 fn report(run: &RunRecord, text: &str) {
+    let replaced = run.verdict == Some(Verdict::Superseded);
     say!("{}\n", run_line(run));
     say!("{}", if text.is_empty() { &run.summary } else { text });
     if let Some(patch) = &run.patch {
@@ -1305,6 +1306,7 @@ fn report(run: &RunRecord, text: &str) {
             run.changed_files.join(", ")
         );
         match (&run.verified, &run.root) {
+            _ if replaced => {}
             (Some(v), _) if !v.passed => say!(
                 "verify:  failed ({}): {}\n{}\n{}Not offered for applying.",
                 v.exit_code
@@ -1328,11 +1330,21 @@ fn report(run: &RunRecord, text: &str) {
     for note in run.route.iter().filter(|r| r.starts_with("continues ")) {
         say!("\n{note}");
     }
-    if run.mode == Mode::Write
+    let from = run
+        .root
+        .as_ref()
+        .or(run.continues.as_ref().map(|_| &run.cwd));
+    if replaced {
+        say!("\nsuperseded: a later run took its place");
+    } else if let Some(at) = from
+        && run.mode == Mode::Write
         && run.action == Action::Delegate
         && (run.status != RunStatus::Succeeded || run.verified.as_ref().is_some_and(|v| !v.passed))
     {
-        say!("\ngo on:   oms run --continue {} 'what is left'", run.id);
+        say!(
+            "\ngo on:   cd '{at}' && oms run --continue {} 'what is left'",
+            run.id
+        );
     }
     if let Some(copy) = &run.kept {
         say!(

@@ -25,7 +25,8 @@ impl Manager {
     pub(super) async fn drive(
         &self,
         id: &str,
-        mut req: RunRequest,
+        // With whether the caller named the model.
+        (mut req, named): (RunRequest, bool),
         mut resume: Option<String>,
         after: Option<watch::Receiver<bool>>,
         mut cancelled: watch::Receiver<bool>,
@@ -36,7 +37,6 @@ impl Manager {
                 .expect("run is live until drive returns")
         };
         let finish = |run, status, error| self.ended(run, status, error);
-        let named = req.model.is_some() && req.continue_run.is_none();
         let stop = Failure::new(FailureKind::Cancelled, "cancelled on request");
         // It takes no place while it waits: the run it waits for may need one.
         if let (Some(mut done), Some(first)) = (after, req.continue_run.clone()) {
@@ -52,7 +52,7 @@ impl Manager {
             if !ended {
                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
             }
-            match self.follow(&first, &mut req) {
+            match self.follow(&first, &mut req, id) {
                 Ok(session) => resume = session,
                 Err(e) if e.kind == FailureKind::Cancelled => {
                     return finish(snapshot(), RunStatus::Cancelled, Some(e));
@@ -63,6 +63,12 @@ impl Manager {
                 run.enter(RunStatus::Queued);
                 run.activity = None;
             });
+        }
+        // Another follow-up may have been sent at the same moment.
+        if let (Some(session), Some(first), Mode::Write) = (&resume, &req.continue_run, req.mode())
+            && self.went_on(first, session, Some(id))
+        {
+            resume = None;
         }
         // Once more after a wait for a used-up plan to reset.
         // What a verify is told besides its task: the result it checks and the
@@ -80,7 +86,10 @@ impl Manager {
         };
         let context = match author.as_ref().filter(|_| resume.is_none()) {
             Some(author) => self.verification_context(&req, author).await,
-            None => String::new(),
+            None => match (req.continue_run.as_deref(), req.mode()) {
+                (Some(first), Mode::Write) => self.unfinished(first),
+                _ => String::new(),
+            },
         };
         let first = req.continue_run.as_deref().filter(|_| resume.is_none());
         let story = first.map_or(String::new(), |first| self.story(first));
@@ -357,7 +366,11 @@ impl Manager {
                 if ran.status != RunStatus::Starting
                     && let Some(author) = &author
                 {
-                    let note = crate::verify::independence(author, &ran);
+                    // A patch that others went on with is theirs too: the closest tells.
+                    let row = self.before(&author.id);
+                    let mut notes = row.iter().map(|a| crate::verify::independence(a, &ran));
+                    let not = notes.find(|n| n.starts_with("not independent"));
+                    let note = not.unwrap_or_else(|| crate::verify::independence(author, &ran));
                     self.update(id, |run| run.route.push(note));
                 }
                 let mut mismatch = false;
@@ -416,7 +429,8 @@ impl Manager {
                     self.replaces(&mut run);
                     return finish(run, status, None);
                 };
-                let untouched = run.changed_files.is_empty() && run.kept.is_none();
+                let unmoved = self.unmoved(&run);
+                let untouched = run.kept.is_none() && (run.changed_files.is_empty() || unmoved);
                 let spent = e.kind == FailureKind::QuotaExhausted;
                 if e.kind.allows_fallback()
                     && !(stay && spent)
@@ -436,6 +450,13 @@ impl Manager {
                     return finish(run, status, Some(e));
                 }
                 drop((_slots, permit));
+                if unmoved {
+                    // Only what the run before it left; it stays with that one.
+                    self.update(id, |run| {
+                        (run.patch, run.patch_identity) = (None, None);
+                        run.changed_files.clear();
+                    });
+                }
                 match self
                     .park(id, &req, &mut e, &mut parked, &mut cancelled)
                     .await

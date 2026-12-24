@@ -205,7 +205,8 @@ A `verify` may name with `of` an ended worker run in the same repository whose r
 it checks: independent verification, the result checked by another than its author.
 Worktrees of one repository are separate copies, so they count as two repositories, and
 a directory outside Git is refused (`… is not in a git repository`); `route.resolve`
-refuses what `agent.run` would. The author is the account and the model that run served.
+refuses what `agent.run` would. The author is the account and the model that run served; where its patch holds the changes of runs before
+it, the result says so too if the check is not independent of one of them.
 Routing never gives the check to that account with that model, also when it is named,
 and ranks the author's vendor after the main model's, which ranks after the rest. Where
 the author's account is the only one left and its model was not named, another of its
