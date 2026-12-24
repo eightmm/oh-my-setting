@@ -129,9 +129,6 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Split the change, then test the parts together before I apply them": ask for a
   [checked batch](docs/architecture.md#groups-of-runs). A failed integration test
   leaves the individual patches available for review, not a combined patch to apply.
-- "How do I test this project?": the checks its instructions, CI, scripts and manifests
-  define, by kind, with each one's last result, whether the files changed since, and for a
-  failure its likely cause: the code, the machine, the network, a flaky test or the commit.
 - "Remember that this project uses uv", "forget that": a short note for later sessions of this
   project, this machine or every project. It asks you first for a preference or decision, for a
   note beyond this project and before deleting one; the code wins over a note.
@@ -142,7 +139,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
   checks GitHub CI or runs the commands you approved. A model's claim alone doesn't
   count as success. If you edit or stage files after a check, OMS asks for fresh
   [evidence](docs/architecture.md#a-goal). A passing CI run must cover the clean
-  commit checked out here. Pi stops at its limits (20 turns by default, 50 maximum), after
+  commit checked out here. When a check fails, Pi is also told its likely cause: the code,
+  the machine, the network, a flaky test or a failure the commit already had. Pi stops at its limits (20 turns by default, 50 maximum), after
   three turns without a tool call, or when the same failure persists. Escape pauses
   the goal. In the Agent Hub, `g` pauses or resumes it and `e` ends it. Goals survive
   `/reload` and handoffs. A new session in the same directory may suggest `/resume`
@@ -158,7 +156,7 @@ a sandbox with a command of its own, it must be loaded before OMS, or OMS's `bas
 stays in use outside the sandbox. `bash = false` in the [settings](docs/providers.md#settings)
 leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
 
-The model decides when to ask for help. Automatic advisor reviews are off by default.
+The model decides when to ask for help.
 
 What you need to know stays in view: uncommitted work, the checks of your commit, what is **left** of each
 plan, running agents and whatever waits for you. With `oms` in tmux `auto` shows
@@ -181,7 +179,6 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 | `/oms footer oms`, `/oms footer pi` | two aligned rows below the editor, or restore Pi's own footer; lasts until Pi quits |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
 | `/oms hud height auto`, `/oms hud height N` | the pane above Pi follows its content again, or keeps N rows |
-| `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
 
 Pi keeps its own footer by default. `/oms footer oms` takes the single custom footer slot. `↑` and `↓` are session input and output, `R` and `W` are cache reads and writes, and `CH` is the last assistant response's read share of its prompt, not a session average. `CTX` shows current context use. The estimated dollar amount is not a bill. Narrow terminals drop secondary fields first. Other extensions' status messages stay below these rows.
 
@@ -208,7 +205,6 @@ oms run --dry-run --candidates --preference local-only x  # inspect loopback cho
 oms cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms agents                                       # recent runs and their IDs
 oms result ID --patch                            # inspect a worker's patch
-oms search 'loss=NaN' logs/train.log             # search a local project log, not a run transcript
 oms schedule                                     # list work scheduled in Pi
 oms status --usage --days 30 --by login           # group by provider, login, model or action
 oms ci                                           # waits for GitHub's checks of this commit
@@ -234,7 +230,7 @@ By default, OMS routes work to subscription logins and can use
 [Routing preferences](docs/providers.md#routing-preferences-and-requirements) can
 restrict workers to this computer or to subscriptions, or let prior tool use and
 checked patches qualify local models for more work. A worker restriction does
-not change the main model. See [what was measured](docs/routing-evaluation.md).
+not change the main model. See [what was measured](docs/evaluation.md).
 You can use [multiple accounts](docs/providers.md#several-accounts) per provider.
 OMS does not pass API keys from your shell to workers. Metered or unknown billing
 is blocked by default. See [paid runs](docs/providers.md#paid-runs) for the settings

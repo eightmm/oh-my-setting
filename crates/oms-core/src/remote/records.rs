@@ -1,19 +1,16 @@
-//! Durable remote runs, adoption of older records and retention.
+//! Durable remote runs and their retention.
 
 use super::{Progress, Record, seen, storage};
 use crate::{
-    runs::lock,
     store::{Store, write_atomic},
     types::{Action, Failure, FailureKind, Happened, Mode, Result, RunRecord, RunStatus},
 };
-use std::{path::PathBuf, sync::Mutex, time::Duration};
+use std::{path::PathBuf, time::Duration};
 
 const MOST_RECORDS: usize = 200;
 
 /// A remote job is a run of action `remote`: `runs/<id>/run.json` holds it, with
-/// what is known there in `remote`, and its event log each change of status. The
-/// id is the one it had in `remote/`, so taking an old record over again changes
-/// nothing.
+/// what is known there in `remote`, and its event log each change of status.
 pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
     store.make_dir(&record.id)?;
     let _turn = turn_of(store, &record.id)?;
@@ -138,7 +135,6 @@ pub(super) fn outcome(record: &Record) -> (RunStatus, Option<Failure>) {
 }
 
 pub fn load(store: &Store, id: &str) -> Result<Record> {
-    adopt(store, id);
     let run = store.load(id).ok().filter(|r| r.action == Action::Remote);
     let record = run.and_then(|r| r.remote);
     record
@@ -148,7 +144,6 @@ pub fn load(store: &Store, id: &str) -> Result<Record> {
 
 /// Newest first.
 pub fn records(store: &Store) -> Vec<Record> {
-    take_over(store);
     // Their ids start with `m`, those of other runs with `r`: no other record is read.
     let dirs = std::fs::read_dir(store.dir("")).into_iter().flatten();
     let ids = dirs.filter_map(|d| d.ok()?.file_name().into_string().ok());
@@ -158,56 +153,13 @@ pub fn records(store: &Store) -> Vec<Record> {
     all
 }
 
-/// Takes over every record that an older version kept in `remote/`.
-pub fn take_over(store: &Store) {
-    let files = std::fs::read_dir(store.remote()).into_iter().flatten();
-    let names = files.filter_map(|f| f.ok()?.file_name().into_string().ok());
-    for id in names.filter_map(|n| n.strip_suffix(".json").map(String::from)) {
-        adopt(store, &id);
-    }
-}
-
-/// Takes over a record that an older version kept in `remote/<id>.json`. The old
-/// file stays where it is, so that an older binary still attached to the job goes
-/// on; when that wrote it again and learned more, it is taken over again. A prune
-/// removes it once nothing wrote it for a week.
-fn adopt(store: &Store, id: &str) {
-    let plain = !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric()) && !gone(store, id);
-    let old = store.remote().join(format!("{id}.json"));
-    let Some(text) = plain.then(|| std::fs::read(&old).ok()).flatten() else {
-        return;
-    };
-    let Ok(record) = serde_json::from_slice::<Record>(&text) else {
-        return;
-    };
-    let current = store.load(id).ok().and_then(|r| r.remote);
-    if current.is_none_or(|c| record.seen_at > c.seen_at) && save(store, &record).is_ok() {
-        lock(&ADOPTED).push(id.into());
-    }
-}
-
-/// Whether the run holds all that the old record of `id` says.
-fn taken_over(store: &Store, id: &str) -> bool {
-    let old = std::fs::read(store.remote().join(format!("{id}.json")));
-    let old = old
-        .ok()
-        .and_then(|t| serde_json::from_slice::<Record>(&t).ok());
-    let run = store.load(id).ok().and_then(|r| r.remote);
-    matches!((old, run), (Some(old), Some(run)) if run.seen_at >= old.seen_at)
-}
-
-/// Old records this process took over: removed by a later one, never in the same
-/// step.
-static ADOPTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
 /// Ended ones make room; one that may still run is kept, whatever its age.
 pub(super) fn prune(store: &Store) {
     let old = records(store).into_iter().skip(MOST_RECORDS);
     for old in old.filter(|r| !r.live()) {
         let _ = discard(store, &old.id);
     }
-    // What an interrupted start or fetch has left, and old records taken over that
-    // no older binary wrote for a week.
+    // What an interrupted start or fetch has left.
     let day = Duration::from_secs(86_400);
     for file in std::fs::read_dir(store.remote()).into_iter().flatten() {
         let Ok(file) = file else { continue };
@@ -216,12 +168,6 @@ pub(super) fn prune(store: &Store) {
         let marks =
             name.ends_with(".gone") && crate::store::age(&file).is_some_and(|a| a > day * 7);
         if marks || (old && (name.contains(".index") || name.ends_with(".tar"))) {
-            let _ = std::fs::remove_file(file.path());
-        }
-        let week = crate::store::age(&file).is_some_and(|age| age > day * 7);
-        let now = |id: &str| lock(&ADOPTED).iter().any(|r| r == id);
-        let taken = name.strip_suffix(".json").filter(|id| !id.contains('.'));
-        if week && taken.is_some_and(|id| !now(id) && taken_over(store, id)) {
             let _ = std::fs::remove_file(file.path());
         }
     }
@@ -260,7 +206,5 @@ fn discard(store: &Store, id: &str) -> Result<()> {
     std::fs::write(tombstone(store, id), "")?;
     let _turn = turn_of(store, id)?;
     std::fs::remove_dir_all(store.dir(id))?;
-    // Or the next look would take it over again.
-    let _ = std::fs::remove_file(store.remote().join(format!("{id}.json")));
     Ok(())
 }

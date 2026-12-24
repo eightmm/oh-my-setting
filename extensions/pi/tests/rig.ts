@@ -9,7 +9,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import oms from "../src/oms.ts";
 
 const root = resolve(import.meta.dirname, "../../..");
-export const binary = process.env.OMS_TEST_BIN ?? process.env.OMS_V2_TEST_BIN ?? join(root, "target/debug/oms");
+export const binary = process.env.OMS_TEST_BIN ?? join(root, "target/debug/oms");
 
 // biome-ignore lint: the stand-in mirrors only what the extension touches.
 type Any = any;
@@ -200,10 +200,10 @@ export type Call = readonly [name: string, args: object];
 export type Request = any;
 
 /**
- * Local models that answer each request with text or with tool calls. Each
+ * Local models that answer each request with text, with tool calls or with an error. Each
  * provider has an address of its own: any but the first counts as remote.
  */
-export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Promise<string | Call[]>, ids: Record<string, string[]> = { local: ["local"] }) {
+export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Error | Promise<string | Call[] | Error>, ids: Record<string, string[]> = { local: ["local"] }) {
 	const requests: Request[] = [];
 	const listen = async (request: IncomingMessage, response: ServerResponse) => {
 		let body = "";
@@ -211,6 +211,10 @@ export async function model(home: string, answer: (turn: number, request: Reques
 		const sent = JSON.parse(body);
 		requests.push(sent);
 		const said = await answer(requests.length, sent);
+		if (said instanceof Error) {
+			response.writeHead(429, { "content-type": "application/json" });
+			return void response.end(JSON.stringify({ error: { message: said.message } }));
+		}
 		const calls = (said: Call[]) =>
 			said.map(([name, args], index) => ({
 				index,

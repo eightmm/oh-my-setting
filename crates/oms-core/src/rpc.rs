@@ -1,14 +1,14 @@
 //! JSON-RPC 2.0, one message per line. `docs/architecture.md` lists the
 //! methods; `tests/fixtures/protocol.json` is the contract both sides test.
 use crate::{
-    PROTOCOL_VERSION, VERSION, bench, blocking, cluster, digest, github, goal, machines, memory,
+    PROTOCOL_VERSION, VERSION, bench, blocking, cluster, github, goal, machines, memory,
     process::Lines,
     projects, remote,
     runs::{Manager, Notice, Report, Task},
     schedule,
     store::{PAGE, PART},
     types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
-    verify, workspace,
+    workspace,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -28,7 +28,6 @@ pub const METHODS: &[&str] = &[
     "agent.get",
     "agent.result",
     "agent.output",
-    "agent.search",
     "agent.events",
     "agent.patch",
     "agent.steer",
@@ -41,7 +40,6 @@ pub const METHODS: &[&str] = &[
     "projects.overview",
     "usage.summary",
     "job.start",
-    "output.digest",
     "workspace.changes",
     "workspace.status",
     "github.status",
@@ -58,7 +56,6 @@ pub const METHODS: &[&str] = &[
     "memory.save",
     "memory.forget",
     "bench.recent",
-    "verify.discover",
     "schedule.set",
     "schedule.list",
     "shutdown",
@@ -238,27 +235,11 @@ struct Output {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Search {
-    id: String,
-    cwd: String,
-    query: String,
-    offset: Option<u64>,
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Events {
     id: String,
     /// Entries after this `seq`; all of them without it.
     after: Option<u64>,
     limit: Option<usize>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Long {
-    text: String,
 }
 
 #[derive(Deserialize)]
@@ -585,8 +566,8 @@ impl Server {
             "hud_height": manager.cfg.hud.height,
             "hud_mouse": manager.cfg.hud.mouse,
             "bash": manager.cfg.bash,
-            "notify": manager.cfg.notify,
             "goal_check_sandbox": manager.check_sandbox().await,
+            // An extension not yet reloaded refuses a checked batch without it; goes with protocol 7.
             "batch_verify": true,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
@@ -683,31 +664,6 @@ impl Server {
                 let (text, next) = manager.store.transcript(&p.id, p.offset, limit)?;
                 json!({"text": text, "next": next})
             }
-            "agent.search" => {
-                let p: Search = parse(params)?;
-                let run = manager.get(&p.id)?;
-                let store = manager.store.clone();
-                blocking(move || {
-                    let cwd = Path::new(&p.cwd);
-                    let origin = Path::new(&run.cwd);
-                    // Run admission stored a canonical cwd. Resolve the caller's
-                    // symlinks before interpreting `..` or looking for a Git root.
-                    // Never retarget an old run through a replacement symlink.
-                    if !cwd.is_absolute()
-                        || !origin.is_absolute()
-                        || !origin.canonicalize().is_ok_and(|path| path == origin)
-                        || !cwd.canonicalize().is_ok_and(|path| {
-                            path.is_dir() && projects::place(&path).0 == projects::place(origin).0
-                        })
-                    {
-                        return Err(Failure::invalid(
-                            "search requires a local run in this project",
-                        ));
-                    }
-                    store.search_log(&p.id, &p.query, p.offset.unwrap_or(0), p.limit.unwrap_or(5))
-                })
-                .await?
-            }
             "agent.events" => {
                 let p: Events = parse(params)?;
                 let limit = p.limit.unwrap_or(200).clamp(1, 1000);
@@ -773,11 +729,6 @@ impl Server {
             "job.start" => {
                 let p: JobRequest = parse(params)?;
                 json!({"run": view(&manager.start_job(p)?)})
-            }
-            "output.digest" => {
-                let p: Long = parse(params)?;
-                let short = blocking(move || Ok(digest::Output::new(&p.text).reduced())).await?;
-                json!({"text": short.text, "dropped": short.dropped})
             }
             "workspace.changes" => {
                 let p: Since = parse(params)?;
@@ -908,12 +859,6 @@ impl Server {
                 };
                 let all = bench::load(&manager.store, &key);
                 json!({"text": bench::recent(&all, crate::now(), 5).join("\n")})
-            }
-            "verify.discover" => {
-                let p: Place = parse(params)?;
-                let found = verify::discover(&manager.store, Path::new(&p.cwd)).await?;
-                let text = verify::text(&found, crate::now());
-                json!({"checks": found.checks, "skipped": found.skipped, "text": text})
             }
             "memory.recall" => {
                 let p: Recall = parse(params)?;

@@ -71,10 +71,8 @@ impl Manager {
             resume = None;
         }
         // Once more after a wait for a used-up plan to reset.
-        // What a verify is told besides its task: the result it checks and the
-        // project's checks. A follow-up has it already.
-        // Only for a verify of a run: discovering reads the files and observes the places
-        // checks ran, for up to seconds, which no other verify pays for.
+        // What a verify is told besides its task: the result it checks. A follow-up has
+        // it already.
         // The run it checks, once: one pruned while this waited fails it, never lets it
         // run unaware of whose result it checks.
         let author = match req.of.as_deref().map(|of| self.get(of)) {
@@ -85,7 +83,7 @@ impl Manager {
             found => found.and_then(Result::ok),
         };
         let context = match author.as_ref().filter(|_| resume.is_none()) {
-            Some(author) => self.verification_context(&req, author).await,
+            Some(author) => crate::verify::claim(author),
             None => match (req.continue_run.as_deref(), req.mode()) {
                 (Some(first), Mode::Write) => self.unfinished(first),
                 _ => String::new(),

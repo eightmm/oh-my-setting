@@ -73,7 +73,7 @@ export function inTmux(): "ours" | "theirs" | undefined {
 	return ours !== undefined && real(process.env.TMUX.split(",")[0] ?? "") === ours ? "ours" : "theirs";
 }
 
-export const tmux = (...args: string[]): Promise<string> =>
+const tmux = (...args: string[]): Promise<string> =>
 	new Promise((resolve, reject) => {
 		execFile("tmux", args, { timeout: 5000 }, (error, out) => (error ? reject(error) : resolve(out.trim())));
 	});
@@ -205,27 +205,9 @@ export class Pane {
 		this.ended = ended;
 	}
 
-	/** A pane kept over /reload, which may come from an older version: from now on it runs this version's code. */
+	/** A pane kept over /reload: from now on it runs this version's code. */
 	static adopt(kept: Pane): Pane {
-		if (!(kept instanceof Pane)) Object.setPrototypeOf(kept, Pane.prototype);
-		kept.window ??= 0;
-		kept.due ??= 0;
-		kept.checked ??= 0;
-		kept.busy ??= false;
-		kept.moved ??= 0;
-		kept.shrink ??= SHRINK_MS;
-		return kept;
-	}
-
-	/**
-	 * Where it is, for a pane whose place an older version did not keep: a size that
-	 * some version of OMS gives it there was not the user's, so it follows its content.
-	 */
-	claim({ at, width, size }: NonNullable<Awaited<ReturnType<typeof area>>>): void {
-		if (this.placed || !at || size === undefined) return;
-		// Above, earlier versions gave 9 to 12 rows.
-		const ours = at === "beside" ? size === part(width / 5, 38, 60) : size >= 4 && size <= 12;
-		if (ours) this.placed = { at, size };
+		return kept instanceof Pane ? kept : Object.setPrototypeOf(kept, Pane.prototype);
 	}
 
 	async open({ at, size }: Place): Promise<void> {
@@ -332,7 +314,7 @@ export class Pane {
 		this.smaller = undefined;
 		this.checked = 0;
 		const { placed, need, size } = this;
-		if (this.gone || !this.id || !need || placed?.at !== "above" || !this.window) return;
+		if (this.gone || !this.id || !need || placed?.at !== "above") return;
 		await this.moveTo("above", { at: "above", size: above(need(size[0]), this.window, this.fixed) }).catch(() => {});
 	}
 
@@ -343,8 +325,6 @@ export class Pane {
 		if (size[1] !== placed.size) return this.check();
 		if (this.pinned || this.busy) return;
 		const now = Date.now();
-		// One kept over /reload from an older version learns its window there first.
-		if (!this.window) return this.following ? undefined : this.wake(now);
 		const { at, smaller } = due(placed.size, above(need(size[0]), this.window, this.fixed), this.smaller, now, this.shrink);
 		this.smaller = smaller;
 		if (at === undefined) {

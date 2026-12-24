@@ -5,7 +5,7 @@ use oms_core::{
     config::Paths,
     digest,
     github::{self, CheckState, Checks, Here, Hosted, Pull},
-    process::{OLD_RUN_ENV, RUN_ENV},
+    process::RUN_ENV,
     scrub,
     store::Store,
     types::{Action, Failure, FailureKind, Result},
@@ -128,8 +128,8 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
 /// has no such run, as for a command that `oms on` started from another computer. A record that
 /// is there but cannot be trusted is an error: nobody could end the watch, or know of it.
 fn own_job(store: &Store) -> Result<Option<String>> {
-    let mark = std::env::var(RUN_ENV).or_else(|_| std::env::var(OLD_RUN_ENV));
-    let Some(id) = mark.ok().filter(|id| oms_core::store::plain_id(id)) else {
+    let mark = std::env::var(RUN_ENV).ok();
+    let Some(id) = mark.filter(|id| oms_core::store::plain_id(id)) else {
         return Ok(None);
     };
     let why = match store.known(&id) {

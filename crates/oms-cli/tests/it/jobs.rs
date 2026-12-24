@@ -37,7 +37,7 @@ fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
         .push(("GONE".into(), "since the core started".into()));
     let mut c = rig.serve();
     // An exported function, and the mark of a run that Pi itself works in.
-    let env = json!({"MY_SETTING": "from the user", "BASH_FUNC_module%%": "() { echo \"loaded $1\"; }", "OMS_RUN": "outer", "OMS_V2_RUN": "outer"});
+    let env = json!({"MY_SETTING": "from the user", "BASH_FUNC_module%%": "() { echo \"loaded $1\"; }", "OMS_RUN": "outer"});
     let command = "echo one; echo two >&2; echo three; echo \"$MY_SETTING$GONE in $PWD\"; module cuda\n\
                    read -r x || echo no input; printf 'four'; exit 3";
     let run = start(&mut c, &rig, command, json!({"session": "s1", "env": env})).unwrap();
@@ -703,16 +703,8 @@ fn a_missing_automatic_check_needs_inspection_not_another_try() {
     let rig = Rig::new();
     let mut a = rig.serve();
     let command = "printf x >> ../checks";
-    let mut g = a.call("goal.update", json!({"session":"lost","op":"start","cwd":rig.repo,"objective":"once","approved":true,"check":command})).unwrap()["goal"].take();
+    let g = a.call("goal.update", json!({"session":"lost","op":"start","cwd":rig.repo,"objective":"once","approved":true,"check":command})).unwrap()["goal"].take();
     let request = json!({"session":"lost","goal_check":{"id":g["id"],"turn":0}});
-    let file = rig
-        .home
-        .join(".local/state/oms/cache")
-        .join(oms_core::cache::name("goal", &["lost"]));
-    g.as_object_mut().unwrap().remove("check_secs");
-    fs::write(&file, serde_json::to_vec(&g).unwrap()).unwrap();
-    let old = a.call("goal.get", json!({"session":"lost"})).unwrap();
-    assert!(old["goal"]["check_secs"].as_u64().unwrap() > 1);
     let run = finish(&mut a, &rig, command, request.clone());
     drop(a);
     fs::remove_file(
@@ -1367,31 +1359,6 @@ fn the_middle_of_a_ten_mib_job_survives_by_default() {
         json!({}),
     );
     assert_eq!(run["exit_code"], 17);
-    let query = json!({"cwd":rig.repo,"id":run["id"],"query":"CUDA kernel.cu:73"});
-    let found = c.call("agent.search", query.clone()).unwrap();
-    assert_eq!(found["matches"][0]["offset"], 5 * 1024 * 1024);
-    assert!(found["next"].is_null());
-    assert_eq!(found["gaps"], json!([]));
-    let alias = rig.home.join("project-alias");
-    std::os::unix::fs::symlink(&rig.repo, &alias).unwrap();
-    let mut linked = query.clone();
-    linked["cwd"] = json!(alias);
-    assert_eq!(c.call("agent.search", linked).unwrap(), found);
-    let outside_dir = rig.home.join("outside/child");
-    std::fs::create_dir_all(&outside_dir).unwrap();
-    let link = rig.repo.join("linked-dir");
-    std::os::unix::fs::symlink(&outside_dir, &link).unwrap();
-    for other in [
-        json!(rig.repo.parent().unwrap()),
-        json!(link.join("..")),
-        json!("."),
-        Value::Null,
-    ] {
-        let mut outside = query.clone();
-        outside["cwd"] = other;
-        let error = c.call("agent.search", outside).unwrap_err();
-        assert!(!error.to_string().contains("CUDA"));
-    }
     let page = c
         .call("agent.output", json!({"id":run["id"],"offset":5*1024*1024}))
         .unwrap();
@@ -1401,61 +1368,6 @@ fn the_middle_of_a_ten_mib_job_survives_by_default() {
             .unwrap()
             .starts_with("CUDA kernel.cu:73\n")
     );
-}
-
-#[test]
-#[ignore = "writes two 100 MiB logs to check retention and paginated search"]
-fn large_log_coverage() {
-    const MIB: u64 = 1024 * 1024;
-    for expanded in [false, true] {
-        let rig = Rig::new();
-        if expanded {
-            rig.config("[limits]\njob_head_mib = 128\n");
-        }
-        let mut c = rig.serve();
-        let run = finish(
-            &mut c,
-            &rig,
-            r#"awk 'BEGIN {for (i=0;i<102400;i++) printf "%-1023s\n", (i%1024==512 ? "failure at stage " int(i/1024) : "progress") }'; exit 17"#,
-            json!({"timeout_secs": 120}),
-        );
-        assert_eq!(run["exit_code"], 17);
-        assert!(run["summary"].as_str().unwrap().len() <= 2500);
-        let mut offsets = Vec::new();
-        let mut gaps = Vec::new();
-        let mut offset = 0;
-        for _ in 0..=20 {
-            let page = c
-                .call(
-                    "agent.search",
-                    json!({"cwd":rig.repo, "id":run["id"],
-                "query":"failure at stage", "offset":offset, "limit":5}),
-                )
-                .unwrap();
-            let hits = page["matches"].as_array().unwrap();
-            assert!(hits.len() <= 5);
-            offsets.extend(hits.iter().map(|hit| hit["offset"].as_u64().unwrap()));
-            gaps.extend_from_slice(page["gaps"].as_array().unwrap());
-            if page["next"].is_null() {
-                offset = 0;
-                break;
-            }
-            let next = page["next"].as_u64().unwrap();
-            assert!(next > offset);
-            offset = next;
-        }
-        assert_eq!(offset, 0, "search did not reach the end");
-        let expected: Vec<_> = (0..100)
-            .filter(|&i| expanded || i < 16 || i == 99)
-            .map(|i| i * MIB + MIB / 2)
-            .collect();
-        assert_eq!(offsets, expected);
-        if expanded {
-            assert!(gaps.is_empty());
-        } else {
-            assert_eq!(gaps, [json!({"from":16*MIB,"to":99*MIB})]);
-        }
-    }
 }
 
 #[test]

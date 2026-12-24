@@ -325,8 +325,7 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
 	const [goal, { runs }, repo, files, remote, benches] = await Promise.all([
-		// An older core does not know the method; that is no error here.
-		core.call("goal.get", { session: here }).then(({ goal }) => goal, () => undefined),
+		core.call("goal.get", { session: here }).then(({ goal }) => (goal ? aim(goal) : ["No goal is set."]), (error: Error) => [`Goal: ${orUnknown(error)}`]),
 		core.call("agent.list", { session: here, limit: format.KEPT_RUNS }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(uncommitted, orUnknown),
@@ -337,8 +336,7 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 	const waiting = mine.filter(pendingPatch);
 	const approved = paid.describe();
 	return [
-		...(goal ? aim(goal) : []),
-		...(goal === null ? ["No goal is set."] : []),
+		...goal,
 		...handed(ctx),
 		`Repository: ${repo}`,
 		`Files not committed: ${format.clean(files)}`,
@@ -545,7 +543,7 @@ const routeRow = (c: RouteRow): string =>
 	}`;
 
 export function status(pi: ExtensionAPI, host: StatusHost) {
-	const abouts = ["work", "projects", "recap", "checks", "models", "all_models", "routes", "usage", "context"] as const;
+	const abouts = ["work", "projects", "recap", "models", "all_models", "routes", "usage", "context"] as const;
 	// Pi tells of its skills when a run starts, not in a tool call. Handlers after this one may still
 	// change them, and Pi builds the prompt from this same object, so it is kept rather than copied.
 	let prompt: { skills: Skill[] } | undefined;
@@ -557,7 +555,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_status",
 		label: "OMS status",
 		description:
-			"Git, CI, PR, jobs, limits. recap after resume. checks: known tests. models: accounts. routes: worker preview. revoke_paid only on request.",
+			"Git, CI, PR, jobs, limits. recap after resume. models: accounts. routes: worker preview. revoke_paid only on request.",
 		promptGuidelines: [
 			"For status, progress or limits call oms_status once and answer from it alone.",
 		],
@@ -609,8 +607,6 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 					? context(pi, ctx, prompt?.skills)
 					: about === "recap"
 						? await recap(host, ctx)
-					: about === "checks"
-						? (await host.core.call("verify.discover", { cwd: ctx.cwd })).text
 					: about === "models" || about === "all_models"
 						? await models(host, ctx, about === "all_models")
 					: about === "usage"

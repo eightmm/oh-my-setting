@@ -438,22 +438,10 @@ impl Manager {
         }
     }
 
-    pub(super) async fn verification_context(
-        &self,
-        req: &RunRequest,
-        author: &RunRecord,
-    ) -> String {
-        let mut text = crate::verify::claim(author);
-        if let Ok(found) = crate::verify::discover(&self.store, Path::new(&req.cwd)).await {
-            text.push_str(&crate::verify::brief(&found, crate::now()));
-        }
-        text
-    }
-
     pub(super) async fn preview(&self, req: &RunRequest) -> Result<(RunRequest, Option<usize>)> {
         let mut req = req.clone();
         if let Some(author) = self.author_of(&mut req).await? {
-            let bytes = self.verification_context(&req, &author).await.len();
+            let bytes = crate::verify::claim(&author).len();
             return Ok((req, Some(bytes)));
         }
         if let Some(id) = &req.continue_run {

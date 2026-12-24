@@ -205,7 +205,6 @@ impl Manager {
             }
             // Ours replaces the one of a run that Pi itself may work in.
             job.env.insert(process::RUN_ENV.into(), id.clone());
-            job.env.insert(process::OLD_RUN_ENV.into(), id.clone());
             if record {
                 let environment = crate::verify::environment(&job.command, &cwd, &job.env).await;
                 let before = me.observe_workspace(&cwd, true).await;
@@ -289,11 +288,7 @@ impl Manager {
         .ok()?
     }
 
-    pub(crate) async fn observe_point(
-        store: &Store,
-        cwd: &Path,
-        before: bool,
-    ) -> Option<WorkspacePoint> {
+    async fn observe_point(store: &Store, cwd: &Path, before: bool) -> Option<WorkspacePoint> {
         // Reuse the turn-history rules and temporary index, without changing
         // the real index or consuming the turn-history start cache.
         let seen = tokio::time::timeout(Duration::from_secs(5), history::observe(store, cwd))

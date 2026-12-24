@@ -302,7 +302,6 @@ export interface Goal {
 	objective: string;
 	check: string | null;
 	ci: boolean;
-	head?: string | null;
 	items: { text: string; command: string | null; worker?: string; done: boolean; evidence: string | null; verified: boolean; run?: string | null; verification?: Verification }[];
 	stop_when: string | null;
 	cwd: string;
@@ -369,12 +368,11 @@ export type TaskEvent = { seq: number; at: number } & (
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
 export type Billing = "subscription" | "metered" | "unknown" | "local";
 
-/** An account's models: `lines` the newest of each family, `all` every one; `hidden` are in `all` only. */
+/** An account's models: `lines` the newest of each family, `all` every one. */
 export interface Shelf {
 	id: string;
 	lines: string[];
 	all: string[];
-	hidden: number;
 }
 
 export interface Provider {
@@ -580,8 +578,6 @@ export interface Work {
 	ended_at?: number | null;
 	/** Why it failed, where more is known than its exit code. */
 	why?: string | null;
-	/** The background command here that started it, which tells of its end. */
-	started_by?: string;
 	/** The directory within the code that it ran in. */
 	inside?: string | null;
 	/** Git's directory of the repository here when it began. */
@@ -698,9 +694,6 @@ export interface Methods {
 		},
 	];
 	"agent.output": [{ id: string; offset?: number }, { text: string; next: number }];
-	"agent.search": [{ id: string; cwd: string; query: string; offset?: number; limit?: number }, {
-		matches: { offset: number; text: string }[]; gaps: { from: number; to: number }[]; next: number | null;
-	}];
 	/** Its event log after `after`, oldest first, and its `seq` now. */
 	"agent.events": [{ id: string; after?: number; limit?: number }, { events: TaskEvent[]; seq: number }];
 	"agent.patch": [{ id: string }, Patch];
@@ -715,8 +708,6 @@ export interface Methods {
 		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean; goal_check?: CheckTurn },
 		{ run: Run },
 	];
-	/** The text without routine lines, and how many of those there were. */
-	"output.digest": [{ text: string }, { text: string; dropped: number }];
 	/** `job`: a look before a background command, which starts no turn. */
 	"workspace.changes": [{ cwd: string; since?: string; job?: boolean }, Changes];
 	"workspace.status": [{ cwd: string }, GitState];
@@ -769,8 +760,6 @@ export interface Methods {
 	"bench.recent": [{ cwd: string }, { text: string }];
 	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
 	"usage.summary": [{ since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
-	/** The checks the project's files name, none run; `text` frames them for the model. */
-	"verify.discover": [{ cwd: string }, { text: string }];
 	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
 	"schedule.set": [
 		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean },

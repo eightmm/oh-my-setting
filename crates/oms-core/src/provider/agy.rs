@@ -311,7 +311,6 @@ mod tests {
         };
         for resume in [None, Some("conv")] {
             let job = Job {
-                program: Path::new("agy"),
                 prompt: "x",
                 model: &model,
                 effort: None,

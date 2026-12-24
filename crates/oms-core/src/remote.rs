@@ -28,7 +28,7 @@ mod transport;
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
 use fetch::collect;
 pub use fetch::{Collected, fetch, kept};
-pub use records::{forget, load, records, take_over};
+pub use records::{forget, load, records};
 use records::{prune, save};
 pub(crate) use transport::Contact;
 use transport::{Span, Word, settled, word};
@@ -106,9 +106,6 @@ pub struct Record {
     /// The directory within the code that it ran in; None without code of here.
     #[serde(default)]
     pub inside: Option<String>,
-    /// The background command here that started it and tells of its end.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub started_by: Option<String>,
     /// Git's directory of the repository here, which tells where it was once it moved.
     #[serde(default)]
     pub repository: Option<String>,
@@ -297,8 +294,6 @@ pub struct Asked<'a> {
     pub again: bool,
     /// `SET@VERSION`, registered there.
     pub data: Option<&'a str>,
-    /// The background command here that this is part of.
-    pub started_by: Option<String>,
 }
 
 /// What happens while a command is followed.
@@ -477,7 +472,6 @@ pub async fn start(
         why: None,
         within: asked.within.map(String::from),
         inside: code.as_ref().map(|c| c.inside.display().to_string()),
-        started_by: asked.started_by.clone(),
         repository: repository.map(|(_, objects)| objects.display().to_string()),
         dataset: asked.data.map(|id| Dataset {
             id: id.into(),

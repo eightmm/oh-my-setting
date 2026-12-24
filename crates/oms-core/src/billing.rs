@@ -107,7 +107,7 @@ pub fn worker_env(
                 && (own(name) || name != CLAUDE_TOKEN)
                 && !is_account_key(cfg, name)
                 // Even `pass_env = ["*"]` must not supply a missing worker boundary.
-                && !matches!(name.strip_prefix("OMS_V2_").or_else(|| name.strip_prefix("OMS_")),
+                && !matches!(name.strip_prefix("OMS_"),
                     Some("READ" | "HIDE" | "RG" | "COPY" | "SANDBOX" | "PART_OF" | "RUN" | "DEPTH"))
                 // A worker's shell would run what they name, outside any boundary.
                 && !crate::sandbox::starts_code(name)
@@ -163,7 +163,6 @@ const SESSION_ENV: &[&str] = &[
     "CARGO_HOME",
     "RUSTUP_HOME",
     "NVM_DIR",
-    "OMS_V2_*",
     "OMS_DEPTH",
     "OMS_RUN",
     "OMS_PART_OF",
@@ -772,7 +771,7 @@ mod tests {
         ];
         let names = |cfg: &Config, kind: Kind| -> Vec<String> {
             let all = keys.iter().chain(logins.iter().map(|(name, _)| name));
-            let vars = all.chain(&["PATH", "CUDA_HOME", "OMS_SANDBOX", "OMS_V2_COPY"]);
+            let vars = all.chain(&["PATH", "CUDA_HOME", "OMS_SANDBOX", "OMS_COPY"]);
             let login = cfg.login(kind.id()).unwrap();
             let env = worker_env(cfg, &login, vars.map(|n| (n.to_string(), "x".into())));
             env.into_iter().map(|(name, _)| name).collect()

@@ -6,7 +6,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { above, area, due, inTmux, mouseBack, mouseOn, Pane, place, SHRINK_MS, tmuxColour } from "../src/pane.ts";
-import { passing } from "../src/notify.ts";
 import { binary, until } from "./rig.ts";
 
 const BESIDE = { at: "beside", size: 38 } as const;
@@ -115,7 +114,10 @@ test("on OMS's own tmux server the pane stands apart from Pi, and nothing else c
 		await mouseBack();
 		assert.equal(tmux("show-options", "-v", "-t", "s", "mouse"), "off");
 		assert.equal(tmux("show-options", "-q", "-t", "s", "@oms-mouse-was"), "");
-		// A pane kept over /reload is marked again, without colours when the theme has none.
+		// A pane kept over /reload runs the code of now, whatever made it.
+		Object.setPrototypeOf(pane, {});
+		assert.ok(Pane.adopt(pane) === pane && pane instanceof Pane);
+		// It is marked again, without colours when the theme has none.
 		pane.look = {};
 		tmux("set-option", "-wu", "-t", pane.id, "pane-border-lines");
 		await pane.mark();
@@ -219,10 +221,10 @@ test("a pane above follows its content, but not once the user gave it a height, 
 		let rows = 2;
 		const pane = new Pane(() => Array.from({ length: rows }, (_, at) => `row ${at}`), () => {});
 		pane.need = () => rows;
-		await pane.open({ at: "above", size: 4 });
 		// As `Hud` places it.
-		const found = await area(pane.id);
+		const found = await area();
 		Object.assign(pane, { window: found?.height, area: `${found?.width} ${found?.height}` });
+		await pane.open({ at: "above", size: 4 });
 		const side = () => tmux("display", "-p", "-t", pane.id, "#{pane_height}");
 		await until("its first frame", () => tmux("capture-pane", "-p", "-t", pane.id).startsWith("row 0"));
 		const grown = Date.now();
@@ -259,9 +261,10 @@ test("a pane above shrinks once its content has needed fewer rows for a while, a
 		pane.need = () => rows;
 		// Long enough that a slow machine's late timers cannot make the flapping below look settled.
 		pane.shrink = 2500;
-		await pane.open({ at: "above", size: 6 });
-		const found = await area(pane.id);
+		// As `Hud` places it.
+		const found = await area();
 		Object.assign(pane, { window: found?.height, area: `${found?.width} ${found?.height}` });
+		await pane.open({ at: "above", size: 6 });
 		const side = () => tmux("display", "-p", "-t", pane.id, "#{pane_height}");
 		await until("its first frame", () => tmux("capture-pane", "-p", "-t", pane.id).startsWith("row 0"));
 		// Content that comes and goes sooner than that leaves it as it is.
@@ -288,34 +291,6 @@ test("a pane above shrinks once its content has needed fewer rows for a while, a
 		await until("looked at the new size", () => Date.now() - resized > 1500 && !Reflect.get(pane, "checking"));
 		assert.equal(pane.pinned, undefined, "a new window size is not the user's");
 		pane.close();
-	});
-});
-
-test("a pane an older version left above Pi follows its content after /reload, unless the user sized it", { skip: !hasTmux && "no tmux here" }, async () => {
-	await inside(async (tmux, main) => {
-		const reload = async (size: number) => {
-			const kept = new Pane(() => ["row"], () => {});
-			await kept.open({ at: "above", size });
-			await until("its first frame", () => tmux("capture-pane", "-p", "-t", kept.id).startsWith("row"));
-			// As a version before this one left it: other code, and no note of the height it gave.
-			const { moveTo, close } = Pane.prototype;
-			Object.setPrototypeOf(kept, { moveTo, close, paint() {} });
-			for (const field of ["placed", "window", "due", "checked", "busy"]) Reflect.deleteProperty(kept, field);
-			const pane = Pane.adopt(kept);
-			pane.need = () => 7;
-			pane.claim((await area(pane.id)) ?? { width: 0, height: 0 });
-			pane.paint();
-			return pane;
-		};
-		const height = (pane: Pane) => tmux("display", "-p", "-t", pane.id, "#{pane_height}");
-		const given = await reload(5);
-		await until("the height of its content", () => height(given) === "7");
-		given.close();
-		await until("it is gone", () => panes(tmux).length === 1 && panes(tmux)[0] === main);
-		const sized = await reload(15);
-		await new Promise((resolve) => setTimeout(resolve, 2000));
-		assert.equal(height(sized), "15", "a height no version of OMS gives is the user's");
-		sized.close();
 	});
 });
 
@@ -381,20 +356,4 @@ test("a pane without a place for its socket says so, and one closed early opens 
 		pane.close(false);
 		assert.deepEqual([pane.gone, ended], [true, [false]]);
 	});
-});
-
-test("a notice is let through Pi's pane alone, only while it is written", { skip: !hasTmux && "no tmux here" }, async () => {
-	await inside(async (tmux, pane) => {
-		const other = tmux("split-window", "-d", "-P", "-F", "#{pane_id}", "-t", pane, "sleep 600");
-		const seen = (target: string) => tmux("display", "-p", "-t", target, "#{allow-passthrough}");
-		let during: string[] = [];
-		await passing(pane, () => (during = [seen(pane), seen(other)]));
-		assert.deepEqual(during, ["on", "off"]);
-		assert.equal(seen(pane), "off");
-		assert.equal(tmux("show-options", "-p", "-t", pane, "-v", "allow-passthrough"), "", "the pane's own setting is gone again");
-		// One the user turned on stays on.
-		tmux("set-option", "-p", "-t", pane, "allow-passthrough", "all");
-		await passing(pane, () => {});
-		assert.equal(seen(pane), "all");
-	}, "oms-v2");
 });
