@@ -234,7 +234,7 @@ By default, OMS routes work to subscription logins and can use
 [Routing preferences](docs/providers.md#routing-preferences-and-requirements) can
 restrict workers to this computer or to subscriptions, or let prior tool use and
 checked patches qualify local models for more work. A worker restriction does
-not change the main model. See [what was measured](docs/routing-evaluation.md).
+not change the main model. See [what was measured](docs/evaluation.md).
 You can use [multiple accounts](docs/providers.md#several-accounts) per provider.
 OMS does not pass API keys from your shell to workers. Metered or unknown billing
 is blocked by default. See [paid runs](docs/providers.md#paid-runs) for the settings
