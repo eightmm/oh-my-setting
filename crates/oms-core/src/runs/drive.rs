@@ -93,8 +93,7 @@ impl Manager {
             let placed = std::time::Instant::now();
             let review = req.action == Action::Review;
             let diff = if review {
-                let found = workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await;
-                found.map(|text| Self::reviewable(&req, text))
+                workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
             } else {
                 Ok(None)
             };
@@ -232,7 +231,9 @@ impl Manager {
                     }
                     _ => None,
                 };
-                let local_config = choice.local_config(status.and_then(|s| s.version.as_deref()));
+                let local_config = choice
+                    .model
+                    .local_config(status.and_then(|s| s.version.as_deref()));
                 if at > 0 || waited || old || down.is_some() || strict {
                     let admitted = match down {
                         Some(e) => Err(e),
@@ -308,9 +309,6 @@ impl Manager {
                         run.route
                             .push("no diff attached: nothing has changed".into());
                     }
-                    if review && choice.backend.is_some() {
-                        run.route.push("no diff of untracked, left-out or cut parts: this child opens no file, so they are not reviewed".into());
-                    }
                     run.tools = 0;
                     run.served_model = None;
                     run.served_mismatch = false;
@@ -374,12 +372,9 @@ impl Manager {
                         }
                     }
                 }
-                // How an isolated child fares says nothing of its login's native CLI.
-                let native = choice.backend.is_none();
                 // The version read before the run, unless its program changed since.
                 if let Some((status, version)) =
                     status.and_then(|s| Some((s, s.version.as_deref()?)))
-                    && native
                     && unchanged(status)
                 {
                     let run = snapshot();
@@ -398,7 +393,7 @@ impl Manager {
                     Some(_) => RunStatus::Failed,
                 };
                 // A run of another vendor's model says nothing of this one's health.
-                if native && !(mismatch && failure.is_none()) {
+                if !(mismatch && failure.is_none()) {
                     self.note_health(name, failure.as_ref());
                 }
                 if status == RunStatus::Succeeded
@@ -562,10 +557,6 @@ impl Manager {
 }
 
 fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
-    // The private child has no tools to find evidence with and joins no group that
-    // compares findings, so only its task and the diff of a review decide what the
-    // answer holds.
-    let isolated = req.requirements.backend == Some(crate::types::Backend::PiSubagents);
     // The lead also keeps a CLI from reading a task as one of its slash commands.
     let mut out = if follow_up {
         String::from("Follow-up from the calling agent:\n\n")
@@ -577,15 +568,9 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             }
         };
         let role = match req.action {
-            Action::Ask if isolated => {
-                "Answer only what the task below asks, following any output format it specifies. Never present a guess as fact; if you cannot tell, say so."
-            }
             Action::Ask => "Answer independently with evidence and limits.",
             Action::Delegate => {
                 "Complete the task. Summarize results, checks and remaining limits."
-            }
-            Action::Review if isolated => {
-                "Review the change below from its text alone. You cannot open any file, even where the text says to read one: name such parts as not reviewed and never guess what they hold. Lead with your conclusion and state limits."
             }
             Action::Review => {
                 "Review the change below; read other files only to check it. Lead with your conclusion and state limits."
@@ -603,7 +588,7 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
         out.push_str("Re-review the current change. Say of each earlier finding whether it is fixed or still present, then list new ones. State limits.\n");
     }
     // Independent answers are compared by the locations of their findings.
-    if req.action == Action::Review || (!follow_up && req.action == Action::Ask && !isolated) {
+    if req.action == Action::Review || (!follow_up && req.action == Action::Ask) {
         out.push_str(
             "Defects, one per line: `- [high|medium|low] path:line what is wrong and why`.\n\n",
         );

@@ -2,7 +2,7 @@
 
 use super::{Call, DEPTH_ENV, Manager, Notice, OLD_DEPTH_ENV, PLACE, UNREAD, lock, wire_id};
 use crate::process::{End, Spec};
-use crate::provider::{Event, Job, Kind, classify, pi::child};
+use crate::provider::{Event, Job, Kind, classify};
 use crate::store::Transcript;
 use crate::types::{
     Delivery, Failure, FailureKind, Finding, Mode, Result, RunRecord, RunStatus, Usage,
@@ -123,20 +123,8 @@ impl Manager {
             sandbox: sandbox.as_deref(),
         };
         let log = self.store.open_transcript(call.id)?;
-        let isolated = call.choice.backend.is_some();
-        let (command, cwd, mut env) = if isolated {
-            let dir = self.store.dir(call.id).join("child");
-            let command = child::prepare(&self.paths, &dir, job.model, &prompt)?;
-            let path = std::env::var("PATH").unwrap_or_default();
-            (
-                command,
-                dir,
-                vec![process::absolute_path(("PATH".into(), path))],
-            )
-        } else {
-            let env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
-            (call.login.kind.command(&job), cwd, env)
-        };
+        let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
+        let command = call.login.kind.command(&job);
         for key in [DEPTH_ENV, OLD_DEPTH_ENV] {
             env.push((key.into(), self.depth.saturating_add(1).to_string()));
         }
@@ -233,12 +221,6 @@ impl Manager {
             }
         };
         self.feed(call.id, None);
-        if isolated && child::cleanup(&self.store.dir(call.id)).is_err() {
-            self.update(call.id, |run| {
-                run.route
-                    .push("could not remove the private child profile".into())
-            });
-        }
         let text = seen.finish();
         let outcome = match (spent, exit) {
             // It may have finished just before it was stopped.
@@ -316,21 +298,7 @@ impl Collector<'_> {
             }
             return true;
         };
-        let events = if self.call.choice.backend.is_some() {
-            let receipt = child::events(&row, self.call.id, &self.call.choice.model.id);
-            if !receipt.is_empty() && self.events != 0 {
-                // Never let a second receipt mask a reported failure or
-                // contribute another answer or usage record.
-                self.error.get_or_insert_with(|| {
-                    Failure::new(FailureKind::MalformedOutput, "duplicate child receipt")
-                });
-                return true;
-            }
-            receipt
-        } else {
-            self.call.login.kind.events(&row)
-        };
-        for event in events {
+        for event in self.call.login.kind.events(&row) {
             self.events += 1;
             if !self.event(event) {
                 return false;
@@ -466,8 +434,7 @@ impl Collector<'_> {
     /// Only a timeout or a crash counts; a stop for money or an error the CLI
     /// reported stays a failure.
     fn outcome(&mut self, exit: &process::Exit, text: &str, limit: u64) -> Result<()> {
-        let kept = self.call.choice.backend.is_none()
-            && (self.done || self.answered)
+        let kept = (self.done || self.answered)
             && !text.is_empty()
             && self.error.is_none()
             && !self.overage;

@@ -4,8 +4,6 @@ use super::*;
 use regex::Regex;
 use std::{collections::BTreeMap, sync::LazyLock};
 
-pub mod child;
-
 /// Account sign-ins that Pi documents as subscription plans, with the endpoint
 /// each belongs to. Anthropic is left out on purpose: its terms keep plan logins
 /// inside its own client. So is `openai`: a sign-in at api.openai.com can be billed
@@ -310,13 +308,6 @@ pub async fn probe(p: &Probe<'_>, s: &mut Status) {
             billing: Some(billing),
             execution_location: Some(at),
             endpoint: (billing == Billing::Local).then(|| bare(text(row, "baseUrl"))),
-            local_chat_max: row.get("maxTokens").and_then(Value::as_u64).filter(|&n| {
-                n > 0
-                    && billing == Billing::Local
-                    && at == Location::Local
-                    && text(row, "api") == "openai-completions"
-                    && !text(row, "baseUrl").contains(['@', '?', '#'])
-            }),
             ..ModelInfo::named(format!("{provider}/{}", text(row, "id")))
         });
     }

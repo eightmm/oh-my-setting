@@ -572,6 +572,18 @@ fn a_review_gets_the_diff_and_another_vendor() {
         prompt.contains("+goodbye") && prompt.contains("new.txt"),
         "{prompt}"
     );
+    // Committed, it is a change since a base.
+    rig.git(&["add", "a.txt"]);
+    let id = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+    rig.git(&[&id[..], &["commit", "-qm", "c"]].concat());
+    let ask = json!({"action": "review", "provider": "codex", "base": "HEAD~1"});
+    assert_eq!(c.finish("review it", ask)["status"], "succeeded");
+    let prompt = given(&rig, "codex");
+    assert!(
+        prompt.contains("Changes since `HEAD~1`, committed or not, under review")
+            && prompt.contains("+goodbye"),
+        "{prompt}"
+    );
 }
 
 #[test]

@@ -586,8 +586,7 @@ by `cache_read_input`, the input from runs with known reads, not all input.
 When that is less than reported input, even a write count of zero is a
 subtotal. Neither measure covers input a provider never reported.
 Legacy positive reads still count; ambiguous legacy zeroes do not. A run may
-span several attempts. Route summaries group by login and model across
-backends; inspect the individual run for its backend. These figures are not
+span several attempts. Route summaries group by login and model. These figures are not
 per-login bills, cache savings or evidence of future cache reuse.
 
 `oms_status` with `about: "recap"` tells where the work stands, to pick it up after `/resume`,
@@ -1408,8 +1407,7 @@ before Pi installs, so what an interrupted run left is still known as ours.
 
 `oms doctor` ends with one line per tool: ready, available, not installed, not
 configured, unsupported version, login required, disabled, conflict, outdated, mismatch
-or timed out. For the private subagents profile, `installed` means the files pass
-launch preflight, not that the extension ran or that a model qualifies.
+or timed out.
 It runs local probes in parallel and waits 0.7 s for each, and calls no
 model and no network: providers are shown as a Pi session last read them. `--deep` asks
 the providers' CLIs and loads Pi's extensions, and waits 20 s for each; `--json` has the

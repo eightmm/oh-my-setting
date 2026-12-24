@@ -89,8 +89,6 @@ impl Want<'_> {
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Choice {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub backend: Option<crate::types::Backend>,
     pub provider: String,
     pub model: ModelInfo,
     #[serde(skip)]
@@ -112,21 +110,6 @@ impl Choice {
         }
     }
 
-    pub(crate) fn local_config(&self, version: Option<&str>) -> Option<String> {
-        let base = self.model.local_config(version)?;
-        Some(match self.backend {
-            None => base,
-            Some(crate::types::Backend::PiSubagents) => crate::cache::name(
-                "pi-subagents",
-                &[
-                    &base,
-                    crate::provider::pi::child::VERSION,
-                    &self.model.local_chat_max.unwrap_or_default().to_string(),
-                ],
-            ),
-        })
-    }
-
     pub(crate) fn identity(&self, s: &Status) -> String {
         let m = &self.model;
         crate::cache::name(
@@ -138,7 +121,7 @@ impl Choice {
                 &m.id,
                 m.alias_version.as_deref().unwrap_or_default(),
                 &format!("{:?}", m.billing.unwrap_or(s.billing)),
-                self.local_config(s.version.as_deref())
+                m.local_config(s.version.as_deref())
                     .as_deref()
                     .unwrap_or_default(),
                 self.effort.as_deref().unwrap_or_default(),
@@ -150,7 +133,7 @@ impl Choice {
     pub(crate) fn route_key(&self, statuses: &[Status]) -> crate::usage::RouteKey {
         let local = self.model.endpoint.as_ref().and_then(|_| {
             let status = statuses.iter().find(|s| s.id == self.provider)?;
-            self.local_config(status.version.as_deref())
+            self.model.local_config(status.version.as_deref())
         });
         // The ledger names the release that served; an alias says it in its label.
         let id = &self.model.id;
@@ -188,13 +171,11 @@ impl Choice {
             || self.model.execution_location != fresh.model.execution_location
         {
             "endpoint or location"
-        } else if self.backend != fresh.backend {
-            "execution backend"
         } else if self.model.alias_version != fresh.model.alias_version
             || self.model.quota_group != fresh.model.quota_group
             || self.effort != fresh.effort
-            || self.local_config(before.version.as_deref())
-                != fresh.local_config(after.version.as_deref())
+            || self.model.local_config(before.version.as_deref())
+                != fresh.model.local_config(after.version.as_deref())
         {
             "version, limits or effort"
         } else {
@@ -1098,17 +1079,11 @@ pub(crate) fn candidate(
     if project.denies(&status.provider, &model.id) {
         return denied(&format!(" for {}", model.id));
     }
-    let effort = if req.backend.is_some() {
-        reasons.push("pi-subagents · isolated delegate · fresh context, no tools".into());
-        Some("off".into())
-    } else {
-        pick_effort(want, &model, &mut reasons)?
-    };
+    let effort = pick_effort(want, &model, &mut reasons)?;
     billing::admit(cfg, status, &model, fallback, want.agreed())?;
     reasons.extend(billing::cost(status, &model).map(Into::into));
     reasons.extend(billing::caveat(cfg, status, &model).map(Into::into));
     let choice = Choice {
-        backend: req.backend,
         provider: id.into(),
         evidence_rank: None,
         trial: false,

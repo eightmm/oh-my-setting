@@ -64,7 +64,7 @@ export const who = (run: Run, limit = 80): string => {
 	if (run.action === "job") return middle(clean(run.name ?? run.task).trim().split("\n", 1)[0] ?? "", limit);
 	if (run.action === "remote") return middle(`${run.remote?.machine ?? "elsewhere"}: ${clean(run.task).trim().split("\n", 1)[0] ?? ""}`, limit);
 	const paid = run.route.find((r) => r.endsWith("paid per use"));
-	return [run.provider ?? "unassigned", run.backend, run.model, run.effort, paid].filter(Boolean).join(" ");
+	return [run.provider ?? "unassigned", run.model, run.effort, paid].filter(Boolean).join(" ");
 };
 
 /** A time of day as `14:05`, with the day when it is not within the next 20 hours. */
@@ -150,10 +150,8 @@ export function facts(run: Run, whole = false): string {
 	// A selected model is not evidence of what the provider actually ran.
 	// Show both IDs as reported; prefixes and date aliases are not equivalence.
 	if (run.action !== "job") {
-		if (run.backend) out.push(`Backend: ${run.backend}${run.provider_session ? ` · child ${run.provider_session}` : ""}`);
 		if (run.model) out.push(`Selected model: ${run.model}`);
-		const source = run.backend ? "Backend" : "Provider";
-		if (run.served_model || (!isLive(run) && run.model)) out.push(`${source}-reported model: ${run.served_model || "not reported"}`);
+		if (run.served_model || (!isLive(run) && run.model)) out.push(`Provider-reported model: ${run.served_model || "not reported"}`);
 		if (run.served_note) {
 			out.push(run.served_mismatch ? `WARNING: ${run.served_note}. It does not count as a success of the requested model.` : `Note: ${run.served_note}.`);
 		}
