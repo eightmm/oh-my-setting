@@ -76,6 +76,42 @@ impl Manager {
         read(&self.store.patch(id)).await
     }
 
+    /// Counts an open patch as put in where all it changes is in the files after a turn
+    /// that `changed` some of them: a main often applies one with Git itself.
+    pub(crate) async fn note_present(&self, cwd: &str, changed: &[Changed]) {
+        const MOST: usize = 8;
+        let changed: BTreeSet<&str> = changed.iter().map(|f| f.path.as_str()).collect();
+        if changed.is_empty() {
+            return;
+        }
+        let Some(root) = workspace::root(Path::new(cwd)).await else {
+            return;
+        };
+        let place = root.display().to_string();
+        let waits = |run: &RunRecord| {
+            run.root.as_ref() == Some(&place)
+                && run.action != Action::Verify
+                && run.patch.is_some()
+                && !run.status.is_live()
+                && !run.decided()
+                && run
+                    .finished_at
+                    .is_some_and(|t| t > crate::now() - OPEN_SECS)
+                && paths(&run.changed_files)
+                    .iter()
+                    .any(|f| changed.contains(f.as_str()))
+        };
+        let runs = self.list(None, 50).unwrap_or_default();
+        for run in runs.iter().filter(|run| waits(run)).take(MOST) {
+            let patch = self.store.patch(&run.id).display().to_string();
+            // Only a look: it fits backwards where, and only where, all of it is there.
+            let look = ["apply", "--check", "--reverse", &patch];
+            if workspace::git(&root, &look, &[]).await.is_ok() {
+                self.note_applied(&run.id, true, usize::MAX, true);
+            }
+        }
+    }
+
     /// Open changes of others in the repository of a write run: to any file
     /// before it works, to the files it changed afterwards. Only a hint, so what
     /// cannot be read is left out.

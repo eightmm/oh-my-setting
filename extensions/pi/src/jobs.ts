@@ -112,11 +112,11 @@ export function jobs(
 			...bash,
 			promptGuidelines: [
 				...(bash.promptGuidelines ?? []),
-				"Use bash background: true for long builds or tests while other work remains; keep short commands in the foreground. Its end arrives as a message: never poll or sleep; with nothing else to do, end your turn. It stops when Pi quits: start what must outlast Pi as a detached process or cluster job.",
+				"bash background: true is for long builds or tests: go on, or end your turn; a message reports the end, so never poll or sleep. It stops when Pi quits; detach what must outlast Pi.",
 			],
 			parameters: Type.Object({
 				...bash.parameters.properties,
-				background: Type.Optional(Type.Boolean({ description: "Return at once; a message reports the end and wakes you" })),
+				background: Type.Optional(Type.Boolean({ description: "Return at once" })),
 			}),
 			async execute(id, { background, ...params }, signal, onUpdate, ctx) {
 				if (!background) return bash.execute(id, params, signal, onUpdate, ctx);

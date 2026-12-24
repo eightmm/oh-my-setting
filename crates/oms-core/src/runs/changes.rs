@@ -307,7 +307,9 @@ impl Manager {
                 "the OMS core was restarted during this turn".into()
             })
         })?;
-        self.history(&turn.cwd).await?.record(turn, &start).await
+        let done = self.history(&turn.cwd).await?.record(turn, &start).await?;
+        self.note_present(&turn.cwd, &done.files).await;
+        Ok(done)
     }
 
     /// The step behind a change, or behind what a write run produced.
@@ -377,7 +379,7 @@ impl Manager {
     /// An agent's patch put in counts as taken, whatever verdict comes later, until it
     /// is taken out again. `all`: no files were picked; some of them alone change
     /// nothing about whether the patch still waits.
-    fn note_applied(&self, of: &str, forward: bool, least: usize, all: bool) {
+    pub(crate) fn note_applied(&self, of: &str, forward: bool, least: usize, all: bool) {
         let runs = match of.starts_with('g') {
             true => self.load_group(of).map_or(Vec::new(), |group| {
                 let held = group.combined.map_or(Vec::new(), |c| c.parts);

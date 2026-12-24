@@ -29,7 +29,7 @@ const choice = <T extends string>(values: readonly T[]) => Type.Unsafe<T>({ type
 // field list visible without repeating a nested schema on every model turn.
 const requirementsSchema = Type.Optional(Type.Unsafe<RouteRequirements>({
 	type: "object",
-	description: `preference (${ROUTE_PREFERENCES.join("|")}), task_kind, tools (bool), input_tokens, output_tokens, route_id`,
+	description: `preference: ${ROUTE_PREFERENCES.join("|")}`,
 }));
 
 /** Runs that end within this time share a message, and so a model call. */
@@ -619,10 +619,10 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Coding workers for substantial tasks. Give paths and constraints; check claims. review: changes since base or uncommitted. " +
-			"background: notified, never poll. cancel also stops jobs.",
+			"Other agents. They see only task: give goal, paths, constraints; check their claims. review: changes since base or uncommitted. " +
+			"background: a message brings the result. cancel also stops jobs.",
 		promptGuidelines: [
-			"Skip trivial delegation. For parallel oms_agents work, omit provider to spread across eligible peers unless pinned. oms_team independent can pick two CLIs automatically.",
+			"Do small or sequential work yourself. In a larger task, also unasked, give parts that stand alone (exploring, another module, a second review) to oms_agents in the background and work on the rest meanwhile. Omit provider unless the user names one.",
 		],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
@@ -641,7 +641,7 @@ export default function oms(pi: ExtensionAPI): void {
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			transcript: Type.Optional(Type.Boolean()),
-			query: Type.Optional(Type.String({ description: "result: literal transcript search in this project; offset in bytes" })),
+			query: Type.Optional(Type.String({ description: "result: search its transcript" })),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
 		}),

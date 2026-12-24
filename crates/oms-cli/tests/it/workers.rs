@@ -2335,6 +2335,21 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     assert!(marked(&mut c));
     put(&mut c, &again, false);
     assert!(!marked(&mut c));
+    // Put in with Git itself, it counts from the end of that turn on; a part of it does not.
+    let patch = undone["patch"].as_str().unwrap();
+    let turn = |c: &mut Client, args: &[&str]| {
+        let since = c
+            .call("workspace.changes", json!({"cwd": rig.repo}))
+            .unwrap();
+        rig.git(args);
+        let turn = json!({"cwd": rig.repo, "since": since["tree"]});
+        c.call("history.record", turn).unwrap();
+        marked(c)
+    };
+    assert!(!turn(&mut c, &["apply", "--include=a.txt", patch]));
+    assert!(turn(&mut c, &["apply", "--exclude=a.txt", patch]));
+    put(&mut c, quick_id, false);
+    assert!(!marked(&mut c));
     c.call(
         "agent.verdict",
         json!({"id": quick_id, "verdict": "rejected"}),
