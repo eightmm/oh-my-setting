@@ -718,7 +718,8 @@ temporary repository that is removed afterwards. It prints what the model manage
 exits 1 if anything failed. That counts as experience like any other run: a passed write,
 review or verification opens that kind of work, and any one of them opens `fast` work and
 small reviews. A wrong answer is recorded as rejected, which opens nothing; the same
-holds for any result you reject. It takes models at your own servers in Pi's own login,
+holds for any result you reject. These short runs are left out of the times and adoption
+rates that routes are compared by. It takes models at your own servers in Pi's own login,
 the only one that unnamed local work uses, and counts for that model at that address.
 
 By default it ranks first for `fast` work and is otherwise the fallback after the

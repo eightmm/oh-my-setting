@@ -113,7 +113,8 @@ async fn steps(manager: &Arc<Manager>, model: &str, dir: &Path) -> Result<Vec<Va
         let req: RunRequest = serde_json::from_value(json!({
             "action": action, "task": task, "cwd": dir, "provider": "pi", "model": model,
             "mode": write.then_some(Mode::Write), "verify": write.then_some(check),
-            "timeout_secs": LIMIT, "session": "cli"
+            "timeout_secs": LIMIT, "session": "cli",
+            "requirements": {"task_kind": oms_core::usage::TRIAL}
         }))
         .map_err(|e| Failure::invalid(e.to_string()))?;
         let id = match manager.start(req).await {

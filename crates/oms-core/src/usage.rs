@@ -189,6 +189,10 @@ pub(crate) fn category(s: &str) -> bool {
         && identifier(s)
 }
 
+/// The category of `oms models --try`. Its runs show what a model can do, but tiny practice
+/// says nothing of how long or how well it does real work, so no route is measured by them.
+pub const TRIAL: &str = "model-trial";
+
 /// Spellings and close names of one kind of work, for matching only: the ledger
 /// keeps the category as the caller wrote it.
 fn family(kind: &str) -> String {
@@ -562,6 +566,7 @@ impl Recent {
                         && r.mode == self.mode
                         && !r.status.is_live()
                         && r.finished <= now
+                        && r.task_kind.as_deref() != Some(TRIAL)
                 })
                 .collect()
         })
@@ -1220,6 +1225,7 @@ mod tests {
         add(&run, "related", "review", no);
         add(&run, "broad", "bugfix", yes);
         add(&run, "broad", "bug-report", no);
+        add(&run, "broad", TRIAL, no); // practice, not work
         // Work without a quality label: unjudged, partial, superseded, trouble.
         add(&run, "unlabelled", "bugfix", None);
         let partial = Some(Verdict::PartiallyAccepted);
