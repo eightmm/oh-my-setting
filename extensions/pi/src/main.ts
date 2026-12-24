@@ -13,8 +13,8 @@ export interface Main {
 	why: string;
 }
 
-/** Pi sign-ins that draw on a plan, with the endpoint each belongs to; the core keeps the same list. */
-const PLANS: Record<string, string> = {
+/** Pi sign-ins that draw on a plan, with the endpoint each belongs to; a test holds the core's list to the same. */
+export const PLANS: Record<string, string> = {
 	"openai-codex": "chatgpt.com",
 	"google-ai-ultra": "generativelanguage.googleapis.com",
 	"github-copilot": "githubcopilot.com",

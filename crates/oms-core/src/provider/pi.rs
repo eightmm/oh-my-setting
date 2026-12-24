@@ -985,6 +985,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_plans_are_those_of_the_extension() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/protocol.json")).unwrap();
+        let plans: BTreeMap<&str, &str> = PLANS.iter().copied().collect();
+        assert_eq!(json!(plans), contract["plans"]);
+    }
+
+    #[test]
     fn efforts_follow_the_map_of_each_model() {
         let of = |map: Value| efforts(&json!({"reasoning": true, "thinkingLevelMap": map}));
         assert_eq!(of(Value::Null), ["off", "minimal", "low", "medium", "high"]);

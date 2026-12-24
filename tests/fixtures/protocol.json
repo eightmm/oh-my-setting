@@ -141,5 +141,13 @@
   "schedule_saved_warning": ["digest", "needs_approval", "note", "schedule"],
   "schedule_fire": ["at", "count", "due", "late_secs", "note", "outcome", "run", "status"],
   "schedule_states": ["active", "paused", "done", "cancelled", "expired", "failed"],
-  "schedule_outcomes": ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"]
+  "schedule_outcomes": ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"],
+  "plans": {
+    "openai-codex": "chatgpt.com",
+    "google-ai-ultra": "generativelanguage.googleapis.com",
+    "github-copilot": "githubcopilot.com",
+    "kimi-coding": "api.kimi.com",
+    "meta": "api.meta.ai",
+    "xai": "api.x.ai"
+  }
 }

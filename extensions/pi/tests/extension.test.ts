@@ -8,6 +8,7 @@ import { Notifier } from "../src/notify.ts";
 import { Consent, PATIENCE } from "../src/consent.ts";
 import { Core, findCore, kept, replaced, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
+import { PLANS } from "../src/main.ts";
 import { memory } from "../src/memory.ts";
 import { schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
@@ -51,6 +52,7 @@ test("the types agree with the shared protocol contract", () => {
 	const file = join(import.meta.dirname, "../../../tests/fixtures/protocol.json");
 	const contract = JSON.parse(readFileSync(file, "utf8"));
 	assert.equal(contract.protocol_version, PROTOCOL_VERSION);
+	assert.deepEqual(contract.plans, PLANS);
 	assert.deepEqual(contract.actions, ACTIONS);
 	assert.deepEqual(contract.run_actions, RUN_ACTIONS);
 	assert.deepEqual(contract.verdicts, VERDICTS);
