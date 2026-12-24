@@ -8,7 +8,6 @@
 use crate::{
     config::{Config, Machine, Project},
     machines::{self, State},
-    process::{self, Spec},
     scrub,
     slurm::{self, Job, Phase},
     store::{Store, write_atomic},
@@ -16,23 +15,18 @@ use crate::{
     workspace::{self, Sendable},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeSet,
-    hash::Hasher,
-    io::Write,
-    path::{Path, PathBuf},
-    sync::Mutex,
-    time::Duration,
-};
+use std::{collections::BTreeSet, hash::Hasher, path::Path, sync::Mutex, time::Duration};
 use tokio::time::Instant;
 
 mod accounting;
 pub mod facts;
+mod fetch;
 mod records;
 pub mod storage;
 mod transport;
 
 use accounting::{again, control, look, mine, submits, turn, vet};
+pub use fetch::fetch;
 pub use records::{forget, load, records, take_over};
 use records::{prune, save};
 pub(crate) use transport::Contact;
@@ -40,7 +34,6 @@ use transport::{Span, Word, settled, word};
 
 /// How long a broken connection is tried again while nothing answers.
 const PATIENCE: Duration = Duration::from_secs(600);
-const MOST_BYTES: u64 = 200 << 20;
 
 const MOST_ROWS: usize = 20;
 const MOST_TEXT: usize = 4 << 20;
@@ -669,78 +662,6 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     record.seen_at = crate::now();
     save(store, &record)?;
     Ok(record)
-}
-
-/// Brings files of a command's directory here, into a new directory of its own.
-pub async fn fetch(store: &Store, cfg: &Config, id: &str, paths: &[String]) -> Result<PathBuf> {
-    let record = load(store, id)?;
-    let link = Link::new(
-        store,
-        &record.machine,
-        machines::known(cfg, &record.machine)?,
-    );
-    let to = store.remote().join(format!("{id}-{:04x}", fresh() as u16));
-    let pack = to.with_extension("tar");
-    let mut file = std::fs::File::create_new(&pack)?;
-    let (mut heard, mut room, mut failed) = (None, MOST_BYTES * 2, None);
-    let most = MOST_BYTES.to_string();
-    let vars = [
-        ("DO", "get"),
-        ("PROJECT", &*record.place),
-        ("ID", id),
-        ("MOST", &most),
-    ];
-    let contact = link
-        .contact(
-            &vars,
-            paths,
-            &mut |line| heard = Some(word(line)),
-            &mut |bytes| {
-                room = room.saturating_sub(bytes.len() as u64);
-                failed = file.write_all(bytes).err();
-                room > 0 && failed.is_none()
-            },
-        )
-        .await;
-    let outcome = async {
-        let ended = settled(contact?, heard)?;
-        if let Some(e) = failed {
-            return Err(e.into());
-        }
-        if ended != Progress::Ended(0) {
-            return Err(Failure::new(
-                FailureKind::CommandFailed,
-                "they could not all be read",
-            ));
-        }
-        crate::store::private_dir(&to)?;
-        let args: [&std::ffi::OsStr; 6] = [
-            "-x".as_ref(),
-            "-f".as_ref(),
-            pack.as_ref(),
-            "-C".as_ref(),
-            to.as_ref(),
-            "--no-same-permissions".as_ref(),
-        ];
-        let (code, _, err) = process::capture(Spec {
-            program: "tar".into(),
-            args: args.map(Into::into).into(),
-            env: process::helper_env(&[]),
-            merged: false,
-            cwd: "/".into(),
-            stdin: Vec::new(),
-            hold_stdin: false,
-            timeout: Duration::from_secs(600),
-        })
-        .await?;
-        match code {
-            0 => Ok(to.clone()),
-            _ => Err(Failure::new(FailureKind::CommandFailed, err)),
-        }
-    }
-    .await;
-    let _ = std::fs::remove_file(&pack);
-    outcome
 }
 
 /// What only a start needs.

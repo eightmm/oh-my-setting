@@ -1242,8 +1242,8 @@ look per machine (`cache.rs`).
 apart from them the last 200 commands started elsewhere (none that still runs is dropped). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless
 rejected. `cache/` holds
-the last answers of GitHub, of clusters and of provider logins, `remote/` what a start or fetch
-there keeps meanwhile, `machines/` how the last
+the last answers of GitHub, of clusters and of provider logins, `remote/` what a start
+there keeps meanwhile and the files fetched from there, which nothing prunes, `machines/` how the last
 connection to each went, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.

@@ -180,7 +180,8 @@ enum Command {
     /// Return to a command on another machine: its output from the start, until it ends.
     Attach {
         id: String,
-        /// Bring these files of its directory here instead; patterns work.
+        /// Bring these files here instead, each once, and print the directory: it has the
+        /// paths of the copy there. Patterns work, from where it ran or from the top.
         #[arg(long, value_name = "PATH", conflicts_with = "stop")]
         get: Vec<String>,
         /// End it instead.

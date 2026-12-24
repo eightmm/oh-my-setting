@@ -349,6 +349,17 @@ pub(super) enum Word {
     Run(String, Option<i32>, Span),
     /// The machine's clock, in Unix seconds.
     Clock(i64),
+    /// Bytes of a file follow: its size and time, how many of them were here, its name.
+    File(u64, i64, u64, String),
+    /// A file that came whole before: there it is still the same, or it is not.
+    Same(String),
+    Differs(String),
+    /// A file that cannot be sent: why, and its name.
+    Bad(String, String),
+    /// What Git calls the content of a file that was sent, `-` or `changed`, and its name.
+    Sum(String, String),
+    /// Runs that used the same copy since.
+    Later(String),
     Other,
 }
 
@@ -383,6 +394,22 @@ pub(super) fn word(line: &str) -> Word {
             let (code, times) = rest.split_once(' ').unwrap_or((rest, ""));
             Word::Run(id.into(), code.trim().parse().ok(), span(times))
         }
+        "file" => {
+            let mut parts = rest.splitn(4, ' ');
+            let mut next = || parts.next().unwrap_or_default();
+            match (next().parse(), next().parse(), next().parse()) {
+                (Ok(size), Ok(time), Ok(from)) => Word::File(size, time, from, next().into()),
+                _ => Word::Other,
+            }
+        }
+        "same" => Word::Same(rest.into()),
+        "differs" => Word::Differs(rest.into()),
+        "bad" | "sum" => {
+            let (first, name) = rest.split_once(' ').unwrap_or((rest, ""));
+            let of = if what == "bad" { Word::Bad } else { Word::Sum };
+            of(first.into(), name.into())
+        }
+        "later" => Word::Later(rest.into()),
         _ => Word::Other,
     }
 }

@@ -353,6 +353,24 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
         err(&none).contains("nothing there matches nothing*"),
         "{none:?}"
     );
+    // Again, it is the same directory, and no file is sent.
+    tool(&rig, "tail", TAIL);
+    let twice = rig.cli(&["attach", id, "--get", "out/**/*.json"]);
+    assert_eq!((out(&twice), rig.read("far/tails")), (to, String::new()));
+    // Of a run from a subdirectory: from there or from the top, one and the same file.
+    fs::create_dir(rig.repo.join("sub")).unwrap();
+    let status = rig.git(&["status", "--porcelain"]);
+    let mut below = rig.command();
+    below.args(["on", "lab", "--", "mkdir out; echo 4 > out/d.json"]);
+    let below = below.current_dir(rig.repo.join("sub")).output().unwrap();
+    let below = crate::remote::id(&below);
+    let to = out(&rig.cli(&["attach", &below, "--get", "out/d.json"]));
+    let file = Path::new(to.trim()).join("sub/out/d.json");
+    assert_eq!(fs::read_to_string(file).unwrap(), "4\n");
+    assert_eq!(rig.read("far/tails").lines().count(), 1);
+    let top = rig.cli(&["attach", &below, "--get", "sub/out/d.json", "--get", "out"]);
+    assert_eq!((out(&top), rig.read("far/tails").lines().count()), (to, 1));
+    assert_eq!(rig.git(&["status", "--porcelain"]), status);
 
     let mut waits = rig.command();
     // `timeout` takes its command into a process group of its own.
@@ -414,6 +432,274 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
     ]);
     assert!(!gone.status.success());
     assert!(err(&gone).contains("left no exit code"), "{gone:?}");
+}
+
+/// Notes what is read of a file there, and with ~/hang stops in the middle of it.
+const TAIL: &str = "#!/bin/sh
+echo \"$*\" >>\"$HOME/tails\"
+[ ! -e \"$HOME/hang\" ] || { /usr/bin/tail \"$@\" | head -c 294912; exec sleep 600; }
+exec /usr/bin/tail \"$@\"
+";
+fn fetched(rig: &Rig, id: &str, paths: &[&str]) -> (Output, Value) {
+    let paths = paths.iter().flat_map(|p| ["--get", p]);
+    let words: Vec<_> = ["--json", "attach", id].into_iter().chain(paths).collect();
+    let got = rig.cli(&words);
+    let all = serde_json::from_slice(&got.stdout).unwrap_or_default();
+    (got, all)
+}
+/// What is said of one file of a fetch, by its path there.
+fn file<'a>(all: &'a Value, from: &str) -> &'a Value {
+    let mut files = all["files"].as_array().unwrap().iter();
+    let found = files.find(|f| f["from"] == from);
+    found.unwrap_or_else(|| panic!("{from}: {all:#}"))
+}
+/// The text of a file that came, by its name here.
+fn came(all: &Value, name: &str) -> String {
+    let path = Path::new(all["path"].as_str().unwrap()).join(name);
+    fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"))
+}
+
+#[test]
+fn a_fetch_goes_on_where_it_was_cut_and_checks_what_came() {
+    let rig = rig();
+    // A setting that gives lines of Windows another hash.
+    rig.put(".gitconfig", "[core]\nautocrlf = input\n");
+    let script = "seq 1 200000 > big; seq 7 200000 > other; printf 'a\\r\\n' > crlf; pwd -P > ~/at; \
+                  truncate -s 8T huge; touch empty";
+    let id = id(&rig.cli(&["on", "lab", "--", script]));
+    let there = rig.read("far/at").trim().to_string();
+    tool(&rig, "tail", TAIL);
+    let tails = || rig.read("far/tails");
+    let kept = |end: &str| {
+        rig.home
+            .join(format!(".local/state/oms/remote/files/{id}{end}"))
+    };
+
+    // More than the disk here holds: refused before anything is written.
+    let (no, _) = fetched(&rig, &id, &["huge", "crlf"]);
+    let said = err(&no) + &out(&no);
+    assert!(
+        said.contains("8388609 MB are to come") && said.contains("has room for"),
+        "{no:?}"
+    );
+    assert!(!kept("").exists() && !kept(".part").exists() && !kept(".json").exists());
+
+    // Trouble with the disk here is said as that, not as a broken connection.
+    fs::write(kept(".part"), "").unwrap();
+    let (no, _) = fetched(&rig, &id, &["crlf"]);
+    let said = err(&no) + &out(&no);
+    assert!(said.contains("cannot write what comes to"), "{no:?}");
+    fs::remove_file(kept(".part")).unwrap();
+
+    // The connection breaks inside a file, and the next one sends only the rest.
+    rig.put("far.cut", "300000");
+    let before = connections(&rig);
+    let (got, all) = fetched(&rig, &id, &["big", "crlf", "empty"]);
+    assert!(got.status.success(), "{got:?}");
+    assert!(err(&got).contains("connecting again"), "{got:?}");
+    assert_eq!(connections(&rig), before + 2);
+    let whole = fs::read_to_string(Path::new(&there).join("big")).unwrap();
+    assert!(came(&all, "big") == whole);
+    assert_eq!(
+        (came(&all, "crlf"), came(&all, "empty")),
+        ("a\r\n".into(), String::new())
+    );
+    let read = tails();
+    let starts: Vec<_> = read.lines().filter(|l| l.ends_with(" big")).collect();
+    assert!(
+        starts.len() == 2 && starts[0].contains("+1 ") && !starts[1].contains("+1 "),
+        "{read}"
+    );
+    for name in ["big", "crlf", "empty"] {
+        let row = file(&all, name);
+        assert_eq!(
+            (&row["level"], &row["provisional"]),
+            (&json!("checksum"), &json!(false)),
+            "{row}"
+        );
+    }
+    assert!(!kept(".part").exists());
+
+    // This side is killed: nothing of the file has its name, and the next call goes on.
+    rig.put("far/hang", "");
+    let mut here = rig.command();
+    here.args(["attach", &id, "--get", "other"]);
+    let mut here = here.spawn().unwrap();
+    let half = || fs::read(kept(".part/1")).map_or(0, |b| b.len());
+    // The end of a line may be the start of a word for this side, and waits.
+    eventually("some of it came", || half() == 294_911);
+    let second = rig.cli(&["attach", &id, "--get", "crlf"]);
+    assert!(
+        err(&second).contains("another fetch") && !second.status.success(),
+        "{second:?}"
+    );
+    here.kill().unwrap();
+    here.wait().unwrap();
+    assert!(!kept("/other").exists());
+    fs::remove_file(rig.home.join("far/hang")).unwrap();
+    let (got, all) = fetched(&rig, &id, &["other"]);
+    assert!(got.status.success(), "{got:?}");
+    assert!(tails().ends_with("-c +294912 -- other\n"), "{}", tails());
+    assert!(came(&all, "other") == whole[12..]);
+
+    // What came is not what Git there names: once more, and then it is no file here.
+    let git = |text: &str| {
+        let rest = "*) PATH=/usr/bin:/bin exec git \"$@\" ;; esac\n";
+        tool(
+            &rig,
+            "git",
+            &format!("#!/bin/sh\ncase \"$*\" in *hash-object*) {text} ;; {rest}"),
+        );
+    };
+    fs::remove_file(kept("/crlf")).unwrap();
+    git("echo asked >>\"$HOME/hashes\"; sed \"s/.*/$(printf %040d 0)/\"");
+    let (bad, all) = fetched(&rig, &id, &["crlf", "empty"]);
+    assert_eq!(bad.status.code(), Some(1), "{bad:?}");
+    assert_eq!(rig.read("far/hashes"), "asked\nasked\n");
+    let said = err(&bad);
+    assert!(
+        said.contains("1 of 2 files are in") && said.contains("crlf: what came has another"),
+        "{said}"
+    );
+    assert_eq!(file(&all, "crlf")["level"], "failed");
+    assert!(!kept("/crlf").exists() && kept("/empty").exists());
+    // Without Git there nobody says that it was checked.
+    git("exit 127");
+    let (got, all) = fetched(&rig, &id, &["crlf"]);
+    assert!(got.status.success(), "{got:?}");
+    let row = file(&all, "crlf");
+    assert_eq!(
+        (&row["level"], &row["checksum"]),
+        (&json!("size"), &Value::Null)
+    );
+}
+
+#[test]
+fn a_fetch_writes_only_below_its_directory_and_brings_the_rest_of_it() {
+    let rig = rig();
+    let script = "mkdir -p out; cd out; echo at > @; echo star > '*'; echo two > 'a  b'; \
+                  ln -s nowhere dangling; ln -s . loop; ln -s self self; ln -s a* link; \
+                  echo x > \"$(printf 'new\\nline')\"; cd ..; echo in > up; echo out > ../up; echo abs > ~/abs";
+    let id = id(&rig.cli(&["on", "lab", "--", script]));
+    let abs = rig.home.join("far/abs").display().to_string();
+    let (got, all) = fetched(&rig, &id, &["out", "up", "../up", &abs]);
+    assert_eq!(got.status.code(), Some(1), "{got:?}");
+    for (name, text) in [("out/@", "at\n"), ("out/*", "star\n"), ("up", "in\n")] {
+        assert_eq!(came(&all, name), text);
+    }
+    for name in ["out/a  b", "out/link"] {
+        assert_eq!(came(&all, name), "two\n");
+    }
+    assert_eq!(came(&all, abs.trim_start_matches('/')), "abs\n");
+    let to = Path::new(all["path"].as_str().unwrap());
+    let link = to.join("out/link").symlink_metadata().unwrap();
+    assert!(link.is_file());
+    assert_eq!(fs::read_dir(to.parent().unwrap()).unwrap().count(), 3);
+    let said = err(&got);
+    assert!(said.contains("6 of 10 files are in"), "{said}");
+    for (name, why) in [
+        ("../up", "it would have the same place here as up"),
+        ("out/dangling", "a link that leads nowhere"),
+        ("out/self", "it cannot be read there"),
+        ("$'out/new\\nline'", "its name cannot be used here"),
+    ] {
+        let row = file(&all, name);
+        assert_eq!(
+            (&row["level"], &row["why"]),
+            (&json!("failed"), &json!(why))
+        );
+        assert!(said.contains(&format!("{name}: {why}")), "{said}");
+    }
+
+    // A file that the user changed here is theirs, and one they removed comes again.
+    let mine = to.join("up");
+    fs::write(&mine, "mine\n").unwrap();
+    let (got, all) = fetched(&rig, &id, &["up"]);
+    assert_eq!(
+        (got.status.code(), came(&all, "up")),
+        (Some(1), "mine\n".into())
+    );
+    assert!(err(&got).contains("move it away"), "{got:?}");
+    fs::remove_file(&mine).unwrap();
+    let (got, all) = fetched(&rig, &id, &["up"]);
+    assert!(
+        got.status.success() && came(&all, "up") == "in\n",
+        "{got:?}"
+    );
+}
+
+#[test]
+fn a_fetched_result_is_never_replaced_by_that_of_another_run() {
+    let rig = rig();
+    cluster(&rig);
+    rig.put("repo/.gitignore", "out/\n");
+    let submit = || {
+        let words = ["on", "lab", "--submit", "--again", "--"];
+        let sent = rig.cli(&[&words[..], &["--time=1:00:00", "job.sh"]].concat());
+        assert!(sent.status.success(), "{sent:?}");
+        id(&sent)
+    };
+    let first = submit();
+    let there = rig.json(&["machines"])["running"][0]["directory"].clone();
+    let there = Path::new(there.as_str().unwrap()).join("out");
+    fs::create_dir(&there).unwrap();
+    let write = |name: &str, text: &str| fs::write(there.join(name), text).unwrap();
+    let get = |paths: &[&str]| {
+        let (got, all) = fetched(&rig, &first, paths);
+        assert!(got.status.success(), "{got:?}");
+        (err(&got), all)
+    };
+
+    // While it lives, what comes may change, and comes again.
+    set(&rig, "101", 1, "RUNNING");
+    write("m.json", "half");
+    let (said, all) = get(&["out"]);
+    assert!(said.contains("may still write"), "{said}");
+    assert_eq!(file(&all, "out/m.json")["provisional"], true);
+    write("m.json", "of the first");
+    assert_eq!(came(&get(&["out"]).1, "out/m.json"), "of the first");
+    set(&rig, "101", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &first]).status.success());
+    let (_, all) = get(&["out"]);
+    assert_eq!(file(&all, "out/m.json")["provisional"], false);
+
+    // The next run of that code gets the copy and writes there.
+    let second = submit();
+    write("m.json", "of the second run");
+    write("n.json", "new");
+    let (said, all) = get(&["out"]);
+    assert_eq!(came(&all, "out/m.json"), "of the first");
+    let why = format!("overwritten there by {second}; the file here stays");
+    let row = file(&all, "out/m.json");
+    assert_eq!(
+        (&row["why"], &row["level"]),
+        (&json!(why), &json!("checksum"))
+    );
+    assert_eq!(all["later_runs"], json!([second]));
+    assert!(
+        said.contains(&why) && said.contains("may be theirs"),
+        "{said}"
+    );
+
+    // Nobody knows whether the job runs again: nothing that comes now is final.
+    let squeue = "far/slurm/fail.squeue";
+    rig.put(squeue, "Unable to contact slurm controller\n");
+    write("o.json", "newer");
+    let (_, all) = get(&["out"]);
+    assert_eq!(file(&all, "out/o.json")["provisional"], true);
+    assert_eq!(file(&all, "out/m.json")["provisional"], false);
+    assert_eq!(came(&all, "out/m.json"), "of the first");
+    fs::remove_file(rig.home.join(squeue)).unwrap();
+
+    // Slurm ran it again: those are the files of another attempt.
+    let job = rig.read("far/slurm/101");
+    let submitted: i64 = job.lines().nth(7).unwrap().parse().unwrap();
+    set(&rig, "101", 8, &(submitted + 100).to_string());
+    let (_, again) = get(&["out/m.json"]);
+    assert_eq!(again["attempt"], submitted + 100);
+    assert_ne!(again["path"], all["path"]);
+    assert_eq!(came(&again, "out/m.json"), "of the second run");
+    assert_eq!(came(&all, "out/m.json"), "of the first");
 }
 
 #[test]

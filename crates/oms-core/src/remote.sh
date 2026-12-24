@@ -149,6 +149,7 @@ enter() {
 	# The job says first that it was reached: login files can end the shell before it.
 	printf '%s\n' "$me" >"$run/host" &&
 		printf '%s' "$tree" >"$run/tree" &&
+		printf '%s' "$SUB" >"$run/sub" &&
 		printf '%s' "$rev $changed" >"$run/code" &&
 		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || unused "cannot write to $run"
 	# Until here no cleanup can take the copy: its run says now that it uses it.
@@ -407,6 +408,17 @@ queue() {
 	fi
 	printf '%s\n' "$rows"
 	return 0
+}
+
+# Into `has`: the size and time of each file of `send`, by its name.
+measure() {
+	local at one
+	has=()
+	for ((at = 0; at < ${#send[@]}; at += 500)); do
+		while IFS= read -r one; do
+			[[ $one =~ ^([0-9]+)\ (-?[0-9]+)\ (.*)$ ]] && has[${BASH_REMATCH[3]}]="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+		done < <(stat -L -c '%s %Y %n' -- "${send[@]:at:500}" 2>/dev/null)
+	done
 }
 
 found() {
@@ -741,23 +753,123 @@ stop)
 	;;
 get)
 	found
-	cd "$tree" || no "$tree is gone"
-	# Patterns, with no splitting at spaces.
+	cd "$tree" 2>/dev/null || no "$tree is gone"
+	later=()
+	while IFS= read -r one; do
+		[ ! "$one" -nt "$run/tree" ] || { one=${one%/tree} && later+=("${one##*/}"); }
+	done < <(users "$tree")
+	[ ${#later[@]} = 0 ] || say later "${later[@]:0:20}"
+	sub=$(cat "$run/sub" 2>/dev/null)
+	# Patterns, with no splitting at spaces: from where it ran, then from the top.
 	IFS=
 	shopt -s nullglob globstar
-	kept=()
+	roots=()
 	for pattern in "${PATHS[@]}"; do
-		files=("$pattern")
-		[ -e "$pattern" ] || files=($pattern)
-		[ -e "${files[0]}" ] || no "nothing there matches $pattern"
-		kept+=("${files[@]}")
+		for dir in "./${sub:+$sub/}" ./; do
+			case $pattern in /*) dir= ;; esac
+			hits=("$dir$pattern")
+			[ -e "$hits" ] || [ -L "$hits" ] || hits=("$dir"$pattern)
+			[ ! -e "$hits" ] && [ ! -L "$hits" ] || break
+			hits=()
+		done
+		[ ${#hits[@]} != 0 ] || no "nothing there matches $pattern"
+		roots+=("${hits[@]}")
+		[ ${#roots[@]} -le "$FILES" ] || no "more than $FILES files there match"
 	done
 	unset IFS
-	size=$(du -cbL -- "${kept[@]}" 2>/dev/null | tail -n 1 | cut -f1)
-	[ "${size:-0}" -le "$MOST" ] || no "that is $((size >> 20)) MB, and $((MOST >> 20)) MB is the most"
-	say files
-	tar -chf - -- "${kept[@]}"
-	say end $?
+	# Names from the top, or whole ones, each once. After an empty one comes how `find`
+	# ended and what it said.
+	declare -A seen had has sent
+	send=() count=0 code= words=
+	while IFS= read -r -d '' one; do
+		[ -n "$one" ] || {
+			IFS= read -r -d '' code
+			IFS= read -r -d '' words
+			break
+		}
+		while [[ $one == ./* ]]; do one=${one#./}; done
+		while [[ $one == *//* ]]; do one=${one//\/\//\/}; done
+		[ -n "$one" ] && [ -z "${seen[$one]}" ] || continue
+		seen[$one]=1
+		if [[ $one == *[[:cntrl:]]* ]]; then
+			say bad name "$(printf %q "$one")"
+		elif [ ! -e "$one" ]; then
+			say bad dangling "$one"
+		elif [ ! -r "$one" ]; then
+			say bad unreadable "$one"
+		else
+			send+=("$one")
+		fi
+		count=$((count + 1))
+		[ $count -le "$FILES" ] || no "more than $FILES files there match"
+	done < <(
+		{ words=$(LC_ALL=C timeout 600 find -L "${roots[@]}" \( -type f -o -type l \) -print0 2>&1 >&3); } 3>&1
+		printf '\0%s\0%s\0' $? "$words"
+	)
+	case $code in
+	0 | 1) ;;
+	124) no "listing the files there took more than 10 minutes" ;;
+	*) no "\`find\` cannot list the files there (exit code $code)" ;;
+	esac
+	# What it could not enter. A link back to a directory above it hides no file.
+	while IFS= read -r one; do
+		case $one in '' | *"File system loop detected"*) continue ;; esac
+		[[ $one =~ ^find:\ \'(\./)*(.*)\':\ [^:]*$ ]] && one=${BASH_REMATCH[2]}
+		say bad unreadable "$one"
+		count=$((count + 1))
+		[ $count -le "$FILES" ] || no "more than $FILES files there match"
+	done < <(printf '%s\n' "$words")
+	[ $count != 0 ] || no "there is no file in what matches"
+	while IFS= read -r one; do
+		[[ $one =~ ^([0-9]+\ -?[0-9]+\ [0-9-]+)\ (.*)$ ]] && had[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
+	done < <(printf '%s\n' "$HAVE")
+	measure
+	listed=("${send[@]}") send=() offsets=() need=0
+	for one in "${listed[@]}"; do
+		now=${has[$one]} old=${had[$one]} offset=0
+		case $old in
+		*" -")
+			# What came whole is not sent again, whatever is there now.
+			if [ "$old" = "$now -" ]; then say same "$one"; else say differs "$one"; fi
+			continue
+			;;
+		"$now "*) offset=${old##* } ;;
+		esac
+		[ -n "$now" ] || {
+			say bad unreadable "$one"
+			continue
+		}
+		send+=("$one") offsets+=("$offset") sent[$one]=$now
+		need=$((need + ${now% *} - offset))
+	done
+	[ "$need" -le "$ROOM" ] || no "$(((need >> 20) + 1)) MB are to come, and the disk here has room for $((ROOM >> 20)) MB"
+	hash=() sums=()
+	for at in "${!send[@]}"; do
+		one=${send[at]} offset=${offsets[at]}
+		size=${sent[$one]% *}
+		say file ${sent[$one]} "$offset" "$one"
+		[ "$offset" -ge "$size" ] || tail -c "+$((offset + 1))" -- "$one" | head -c "$((size - offset))"
+		# A large file is read a second time only where two connections made it.
+		[ "$size" -gt $((200 << 20)) ] && [ "$offset" = 0 ] || hash+=("$at")
+	done
+	# From `/`, where no setting of a repository counts.
+	at=0
+	while IFS= read -r one; do
+		sums[hash[at]]=$one
+		at=$((at + 1))
+	done < <(for at in "${hash[@]}"; do
+		one=${send[at]}
+		[ "${one:0:1}" = / ] || one=$PWD/$one
+		printf '%s\n' "$one"
+	done | git -C / hash-object --no-filters --stdin-paths 2>/dev/null)
+	measure
+	for at in "${!send[@]}"; do
+		one=${send[at]}
+		id=${sums[at]:--}
+		[ "${sent[$one]}" = "${has[$one]}" ] || id=changed
+		say sum "$id" "$one"
+	done
+	say end 0
 	;;
 storage)
 	command -v git >/dev/null || no "git is not installed there"

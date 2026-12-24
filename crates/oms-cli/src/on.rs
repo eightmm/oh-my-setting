@@ -69,9 +69,21 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             record
         }
         Command::Attach { id, get, .. } if !get.is_empty() => {
-            let to = remote::fetch(&store, &cfg, &id, &get).await?;
-            say!("{}", to.display());
-            return Ok(ExitCode::SUCCESS);
+            let got = remote::fetch(&store, &cfg, &id, &get, &mut tell).await?;
+            if json {
+                let mut all = serde_json::json!(got.manifest);
+                all["path"] = serde_json::json!(got.directory);
+                say!("{all:#}");
+            } else {
+                say!("{}", got.directory.display());
+            }
+            return Ok(match got.missing {
+                None => ExitCode::SUCCESS,
+                Some(missing) => {
+                    eprintln!("[{missing}]");
+                    ExitCode::FAILURE
+                }
+            });
         }
         Command::Attach {
             id, forget: true, ..

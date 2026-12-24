@@ -77,7 +77,7 @@ oms on lab -- make test             # runs there, output and exit code come back
 oms on lab --in ~/work/x -- ls      # in a directory that is there already, sends no code
 oms on lab --submit -- --gpus=2 --time=4:00:00 train.sh     # what follows goes to sbatch
 oms attach m6b1f…                   # waits for it, also after the connection broke
-oms attach m6b1f… --get results     # fetches files into a new directory here
+oms attach m6b1f… --get results     # fetches files here, each once, and prints their directory
 oms attach m6b1f… --stop            # ends exactly this command or job
 oms attach m6b1f… --forget          # drops only the record here
 ```
