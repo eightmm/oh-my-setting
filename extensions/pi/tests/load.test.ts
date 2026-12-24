@@ -109,6 +109,11 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 		session.send({ id: "1", type: "prompt", message: "내 GPU 작업 확인해 줘" });
 		await session.until(/"type":"agent_end"/);
 		assert.match(requests[3].messages[0].content, /, oms_machines by "machines" \(/);
+		// What a machine adds is bounded, and with nothing started there nothing connects.
+		const own = JSON.stringify(requests[4].tools.find((t: { function: { name: string } }) => t.function.name === "oms_machines"));
+		assert.ok(own.length <= 900, `${own.length} characters of the oms_machines schema`);
+		assert.ok(requests[3].messages[0].content.split("\n").filter((line: string) => /oms_machines/.test(line)).join("").length <= 900);
+		assert.ok(!existsSync(join(r.home, "ssh-calls")));
 		assert.doesNotMatch(requests[3].messages[0].content, /내 GPU 작업 확인해 줘/);
 		// Its word finds oms_goal alone; "goal" would load the handoff too, whose brief has a goal.
 		assert.deepEqual(names(requests[4]).filter((name) => /^oms_/.test(name)).sort(), ["oms_agents", "oms_goal", "oms_machines", "oms_status"]);

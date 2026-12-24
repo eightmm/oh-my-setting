@@ -1307,7 +1307,10 @@ fn a_goal_takes_checked_evidence_counts_turns_and_moves_with_its_session() {
     let env = json!({"PATH": "/usr/bin:/bin", "HOME": rig.home});
     let boxed = json!({"sandbox": true, "env": env});
     let there = |c: &mut Client| {
-        let hello = c.call("initialize", json!({"protocol_version": 5}));
+        let hello = c.call(
+            "initialize",
+            json!({"protocol_version": oms_core::PROTOCOL_VERSION}),
+        );
         hello.unwrap()["goal_check_sandbox"].as_bool().unwrap()
     };
     if boundary() {

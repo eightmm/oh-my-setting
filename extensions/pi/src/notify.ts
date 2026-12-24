@@ -136,7 +136,7 @@ export class Notifier {
 		if (run.status === "cancelled") return;
 		const who = format.who(run);
 		// Away from Pi a run is its kind and its agent, never what it was asked or said.
-		const agent = run.action === "job" ? "background command" : run.action === "remote" ? "remote job" : [run.provider ?? "unassigned", run.model].filter(Boolean).join(" ");
+		const agent = run.action === "job" ? "background command" : run.action === "remote" ? `remote job on ${run.remote?.machine ?? "another computer"}` : [run.provider ?? "unassigned", run.model].filter(Boolean).join(" ");
 		if (run.error?.kind === "auth_required") {
 			const text = `${who} needs a login: ${format.clean(run.error.message)}`;
 			const pi = { text, level: "warning" as const };
@@ -152,7 +152,9 @@ export class Notifier {
 		if (secs < LONG_SECONDS) return;
 		const what = run.action === "job" || run.action === "remote" ? agent : `${run.action} by ${agent}`;
 		const took = secs < 120 ? `${secs}s` : format.rough(secs);
-		this.notify({ key: `${run.id}:end`, title: `OMS: ${what} ${run.status.replace("_", " ")}`, text: `after ${took} (run ${run.id})`, run: run.id });
+		// Gone there without an exit code.
+		const how = run.action === "remote" && run.status === "orphaned" ? "ended, result unknown" : run.status.replace("_", " ");
+		this.notify({ key: `${run.id}:end`, title: `OMS: ${what} ${how}`, text: `after ${took} (run ${run.id})`, run: run.id });
 	}
 
 	/** Sends what waits now, while the session that sends it is still there. */

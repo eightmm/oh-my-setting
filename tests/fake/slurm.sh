@@ -6,8 +6,10 @@
 # array N. With N.bare the accounting names no GPU of it. An eighth line is when it
 # was submitted. With scancel.later a cancel takes effect only later. `squeue -o`
 # names only jobs that wait or run, as Slurm does without -t, and with `-t all` also
-# those that ended, with their submit time. N.start says when it last started, for
-# `sacct -o JobID,Start,Submit,State`; N.lag holds the submit time and state that
+# those that ended, with their submit time, reason and directory. `sbatch --late` makes the
+# job and `--slow` does not, and both say that the answer took too long.
+# N.start says when it last started and
+# N.end when it ended, or what Slurm expects of both; N.lag holds the submit time and state that
 # the accounting still names, as before it has recorded a rerun.
 cd "$HOME/slurm" || exit 1
 echo "${0##*/} $*" | tr '\037\n' '~ ' | cut -c 1-300 >>calls
@@ -16,26 +18,29 @@ row() {
 	owner= submitted=
 	{ read -r state; read -r reason; read -r gpus; read -r limit; read -r code; read -r dir; read -r owner; read -r submitted; } <"$1"
 	submitted=${submitted:-1797000000}
+	started=$(cat "$1.start" 2>/dev/null || echo Unknown) ended=$(cat "$1.end" 2>/dev/null || echo Unknown)
 	tres=cpu=2,mem=1G,node=1,billing=2,gres/gpu=$gpus,gres/gpu:a100=$gpus
 }
 case ${0##*/} in
 sbatch)
-	gpus=0 limit=UNLIMITED where=
-	for a; do case $a in --gpus=*) gpus=${a#*=} ;; --time=*) limit=${a#*=} ;; --clusters=*) where=";${a#*=}" ;; --slow) echo "sbatch: error: Batch job submission failed: Socket timed out on send/recv operation" >&2; exit 1 ;; --broken) echo "sbatch: error: no such partition" >&2; exit 1 ;; esac done
+	gpus=0 limit=UNLIMITED where= late=
+	for a; do case $a in --gpus=*) gpus=${a#*=} ;; --time=*) limit=${a#*=} ;; --clusters=*) where=";${a#*=}" ;; --slow | --late) late=$a ;; --broken) echo "sbatch: error: no such partition" >&2; exit 1 ;; esac done
 	id=$(($(ls | grep -c '^[0-9]*$') + 101))
-	printf '%s\n' PENDING JobHeldUser "$gpus" "$limit" 0:0 "$OLDPWD" "" "$(date +%s)" >$id
+	[ "$late" = --slow ] || printf '%s\n' PENDING JobHeldUser "$gpus" "$limit" 0:0 "$(cd "$OLDPWD" && pwd -P)" "" "$(date +%s)" >$id
+	[ -z "$late" ] || { echo "sbatch: error: Batch job submission failed: Socket timed out on send/recv operation" >&2; exit 1; }
 	echo "a line of the login"
 	echo "$id$where"
 	;;
 squeue)
-	# `-o '%i %T %V'`: what lives, by its number, state and submit time.
+	# `-o '%i %T %V %r %Z'`: what lives, by its number, state, submit time, reason, directory.
 	case " $* " in *" -o "*)
 		for id in $(ls | grep '^[0-9_]*$'); do
 			[ ! -e "$id.gone" ] || continue
 			row "$id"
 			[ "$owner" != other ] || continue
-			case " $* " in *" -t all "*) echo "$id $state $submitted"; continue ;; esac
-			case $state in PENDING | RUNNING | SUSPENDED | COMPLETING | CONFIGURING | REQUEUED) echo "$id $state $submitted" ;; esac
+			line="$id $state $submitted ${reason:-None} $dir"
+			case " $* " in *" -t all "*) echo "$line"; continue ;; esac
+			case $state in PENDING | RUNNING | SUSPENDED | COMPLETING | CONFIGURING | REQUEUED) echo "$line" ;; esac
 		done
 		exit 0
 		;;
@@ -47,7 +52,7 @@ squeue)
 		task=${id#*_} raw=$id
 		[ "$task" != "$id" ] || task=N/A
 		[ "$task" = N/A ] || raw=${id%_*}0$task
-		printf '%s\037' "${id%_*}" "$task" "$raw" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" "$submitted" "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
+		printf '%s\037' "${id%_*}" "$task" "$raw" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" "$submitted" "$started" "$ended" "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
 		echo
 	done
 	printf 'broken\nname\n'
@@ -58,7 +63,7 @@ sacct)
 			for one in $(ls | grep -e "^$id\$" -e "^${id}_[0-9]*\$"); do
 				row "$one"
 				[ ! -e "$one.lag" ] || { read -r submitted; read -r state; } <"$one.lag"
-				echo "$one|$(cat "$one.start" 2>/dev/null || echo Unknown)|$submitted|$state"
+				echo "$one|$started|$submitted|$state"
 			done
 		done
 		exit 0
@@ -70,12 +75,19 @@ sacct)
 		row "$id"
 		case " $* " in *" -u "*) [ "$owner" != other ] || continue ;; esac
 		[ ! -e "$id.bare" ] || tres=cpu=2
-		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\037%s\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$submitted" "$code" "$dir"
+		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\037%s\037%s\037%s\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$submitted" "$started" "$ended" "$code" "$dir"
 	done
 	;;
 scancel) [ "$1" != -M ] || shift 2; [ -e scancel.later ] || sed -i 1s/.*/CANCELLED/ "$1" ;;
-scontrol) sed -i 2s/.*/Priority/ "$2" ;;
+scontrol)
+	[ "$1" = show ] || { sed -i 2s/.*/Priority/ "$2"; exit; }
+	printf 'PartitionName=%s AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL\n' gpu cpu ;;
 sinfo)
-	case " $* " in *" -o "*) printf 'partition\037gpu\037up\0371-00:00:00\0376/2/0/8\03764000\n'; exit ;; esac
-	printf 'gpu\037mixed\037gpu:a100:4\037gpu:a100:1(IDX:0)\0371-00:00:00\037\ngpu\037down*\037gpu:a100:4\037gpu:a100:0(IDX:N/A)\0371-00:00:00\037\n' ;;
+	[ ! -f slow.sinfo ] || sleep "$(cat slow.sinfo)"
+	printf '%s\037' gpu up mixed 2/2/0/4 64000 1000 gpu:a100:4 'gpu:a100:1(IDX:0)' 1-00:00:00
+	echo
+	printf '%s\037' gpu up 'down*' 0/0/4/4 64000 0 gpu:a100:4 'gpu:a100:0(IDX:N/A)' 1-00:00:00
+	echo
+	printf '%s\037' cpu up idle 0/16/0/16 128000 0 '(null)' gpu:0 7-00:00:00
+	echo ;;
 esac

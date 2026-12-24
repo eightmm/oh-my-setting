@@ -6,9 +6,8 @@
 //! next one asks for that name, so nothing ever starts twice.
 
 use crate::{
-    config::{Config, Machine, Project},
+    config::{self, Config, Machine, Project},
     machines::{self, State},
-    process::{self, Spec},
     scrub,
     slurm::{self, Job, Phase},
     store::{Store, write_atomic},
@@ -16,31 +15,26 @@ use crate::{
     workspace::{self, Sendable},
 };
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::BTreeSet,
-    hash::Hasher,
-    io::Write,
-    path::{Path, PathBuf},
-    sync::Mutex,
-    time::Duration,
-};
+use std::{collections::BTreeSet, hash::Hasher, path::Path, sync::Mutex, time::Duration};
 use tokio::time::Instant;
 
 mod accounting;
 pub mod facts;
+mod fetch;
 mod records;
 pub mod storage;
 mod transport;
 
-use accounting::{again, control, look, mine, submits, turn, vet};
+use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
+use fetch::collect;
+pub use fetch::{Collected, fetch, kept};
 pub use records::{forget, load, records, take_over};
 use records::{prune, save};
 pub(crate) use transport::Contact;
-use transport::{Word, settled, word};
+use transport::{Span, Word, settled, word};
 
 /// How long a broken connection is tried again while nothing answers.
 const PATIENCE: Duration = Duration::from_secs(600);
-const MOST_BYTES: u64 = 200 << 20;
 
 const MOST_ROWS: usize = 20;
 const MOST_TEXT: usize = 4 << 20;
@@ -69,9 +63,10 @@ pub enum Progress {
 pub struct Record {
     pub id: String,
     pub machine: String,
-    /// The repository's directory name and, with it, the place of its copies there.
+    /// The repository's directory name.
     pub project: String,
-    place: String,
+    /// The place of its copies there, which tells it from others of that name.
+    pub place: String,
     pub command: String,
     pub started_at: i64,
     /// When `progress` was last learned.
@@ -86,8 +81,69 @@ pub struct Record {
     pub changed_there: usize,
     pub directory: Option<String>,
     pub computer: Option<String>,
+    /// Its Tailscale id, where the configuration names the machine's `tailscale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     /// For a job that was submitted instead of a command that was started.
     pub slurm: Option<Submitted>,
+    /// Files and submodules that did not go along.
+    #[serde(default)]
+    pub left_out: usize,
+    /// The same job, which had not ended when the user asked for another.
+    #[serde(default)]
+    pub again_of: Option<String>,
+    /// When it began and ended there, both by that machine's clock.
+    #[serde(default)]
+    pub began_at: Option<i64>,
+    #[serde(default)]
+    pub ended_at: Option<i64>,
+    /// Why it failed, where more is known than its exit code.
+    #[serde(default)]
+    pub why: Option<String>,
+    /// The directory there that the user named with `--in`; no code was sent then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub within: Option<String>,
+    /// The directory within the code that it ran in; None without code of here.
+    #[serde(default)]
+    pub inside: Option<String>,
+    /// The background command here that started it and tells of its end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_by: Option<String>,
+    /// Git's directory of the repository here, which tells where it was once it moved.
+    #[serde(default)]
+    pub repository: Option<String>,
+    /// What it was given with `--data`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<Dataset>,
+    /// What its project named as results when it began: a later change of the settings
+    /// is not about this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub results: Vec<String>,
+    #[serde(default, skip_serializing_if = "none")]
+    pub results_max_mb: u64,
+}
+
+/// The dataset of a run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Dataset {
+    /// `SET@VERSION`.
+    pub id: String,
+    /// Its own file VERSION named this version when the run began; else nobody knows.
+    pub checked: bool,
+}
+
+impl std::fmt::Display for Dataset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let unsure = match self.checked {
+            true => "",
+            false => " (version not checked)",
+        };
+        write!(f, "{}{unsure}", self.id)
+    }
+}
+
+fn none(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -113,6 +169,9 @@ pub struct Submitted {
     /// showed is of then, and only a start since then is news.
     #[serde(default)]
     pub asked_at: Option<i64>,
+    /// The user stopped it before it was let go: from then on it is only cancelled.
+    #[serde(default)]
+    stopping: bool,
 }
 
 impl Submitted {
@@ -162,6 +221,52 @@ impl Record {
     pub fn live(&self) -> bool {
         matches!(self.progress, Progress::Running | Progress::Unknown)
     }
+    /// How long it ran, by one clock: that machine's, or, where nobody could read
+    /// that, this one's until somebody looked.
+    pub fn secs(&self) -> i64 {
+        let there = self.ended_at.zip(self.began_at);
+        let there = there.map(|(end, start)| end - start);
+        there.unwrap_or(self.seen_at - self.started_at).max(0)
+    }
+    /// An end before the start is no end.
+    fn ran(&mut self, (began, ended): Span) {
+        self.began_at = began;
+        self.ended_at = ended.filter(|end| began.is_none_or(|start| *end >= start));
+    }
+    /// Why nobody knows the number of a job whose submission had no answer, by what the
+    /// queue `shown`; none for a command. It stays unknown, so that the same job is not
+    /// submitted again, until several looks, some time after, found nothing it may be.
+    fn missing(&mut self, shown: &str) -> Option<String> {
+        let slurm = self.slurm.as_mut()?;
+        let what = match shown {
+            "none" => {
+                slurm.unsure = slurm.unsure.saturating_add(1);
+                "Slurm shows no job that may be it"
+            }
+            "many" => {
+                slurm.unsure = 0;
+                "Slurm shows jobs that may be it, but not which one is"
+            }
+            "abroad" => "it may be on another cluster",
+            "early" => "Slurm shows none yet",
+            _ => "nobody could read the queue",
+        };
+        slurm.state = "job number unknown".into();
+        let gone = slurm.unsure >= SURE;
+        self.progress = match gone {
+            true => Progress::Lost,
+            false => Progress::Unknown,
+        };
+        let next = match gone {
+            true => "see with squeue whether it is there before you submit it again".into(),
+            false => format!("`oms attach {}` looks again", self.id),
+        };
+        Some(format!("sbatch gave no job number: {what}; {next}"))
+    }
+    /// Its words were redacted where they came in.
+    fn because(&mut self, why: &str) {
+        self.why = Some(scrub::tail(why, 300).into());
+    }
     /// Whether a job that Slurm shows under this record's number is the one it
     /// submitted: numbers come round again, and a cluster set up anew starts over. It
     /// was not submitted before this record began (5 minutes for clocks that differ),
@@ -190,6 +295,10 @@ pub struct Asked<'a> {
     pub submit: bool,
     /// Also when the same job waits or runs already.
     pub again: bool,
+    /// `SET@VERSION`, registered there.
+    pub data: Option<&'a str>,
+    /// The background command here that this is part of.
+    pub started_by: Option<String>,
 }
 
 /// What happens while a command is followed.
@@ -239,6 +348,35 @@ fn fresh() -> u64 {
     RandomState::new().hash_one(std::process::id())
 }
 
+/// The first ten names, and how many more there are.
+pub(crate) fn some(names: &[String]) -> String {
+    let shown = names[..names.len().min(10)].join(", ");
+    match names.len().saturating_sub(10) {
+        0 => shown,
+        more => format!("{shown} and {more} more"),
+    }
+}
+
+/// Where a dataset is there. Another version does not stand in, and nothing is copied.
+fn located(cfg: &Config, name: &str, machine: &Machine, data: &str) -> Result<String> {
+    config::dataset(data).map_err(Failure::invalid)?;
+    machine.dataset(data).ok_or_else(|| {
+        let versions = machines::versions(machine, data);
+        let has = match versions.is_empty() {
+            true => String::new(),
+            false => format!("; it has {}", some(&versions)),
+        };
+        let holders = machines::holders(cfg, data);
+        let on = match holders.is_empty() {
+            true => "; it is registered nowhere".into(),
+            false => format!("; it is on {}", some(&holders)),
+        };
+        Failure::invalid(format!(
+            "{name}: {data} is not in [machines.{name}.datasets]{has}{on}"
+        ))
+    })
+}
+
 /// Starts a command there and follows it to its end.
 pub async fn start(
     store: &Store,
@@ -248,6 +386,10 @@ pub async fn start(
 ) -> Result<Record> {
     let barred = Project::load(asked.cwd)?.bars(asked.machine);
     let machine = machines::allowed(cfg, asked.machine, barred)?;
+    let set_path = match asked.data {
+        Some(data) => located(cfg, asked.machine, machine, data)?,
+        None => String::new(),
+    };
     machines::same_device(store, asked.machine, machine).await?;
     // Two at once would not see each other's jobs.
     let mut _turn = None;
@@ -259,7 +401,7 @@ pub async fn start(
                 asked.machine
             )));
         }
-        _turn = Some(turn(store)?);
+        _turn = Some(turn(store, asked.machine).await?);
     } else if machine.scheduler.is_some() && submits(asked.command) {
         return Err(Failure::invalid(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
@@ -277,8 +419,17 @@ pub async fn start(
                 Failure::new(e.kind, format!("{}; {hint}", e.message))
             })?;
             if !code.left_out.is_empty() {
-                let names = code.left_out[..code.left_out.len().min(10)].join(", ");
-                on(Event::Note(format!("stays here: {names}")));
+                on(Event::Note(format!("stays here: {}", some(&code.left_out))));
+            }
+            match &code.pointers {
+                Some(all) if all.is_empty() => {}
+                Some(all) => on(Event::Note(format!(
+                    "Git LFS files arrive as pointers: {}",
+                    some(all)
+                ))),
+                None => on(Event::Note(
+                    "nobody could tell which files are in Git LFS and arrive as pointers".into(),
+                )),
             }
             if !code.submodules.is_empty() {
                 let names = code.submodules.join(", ");
@@ -287,10 +438,19 @@ pub async fn start(
             Some(code)
         }
     };
-    let (project, place) = match workspace::project(asked.cwd).await {
-        Some((name, objects)) => (name.clone(), place(&name, &objects)),
+    if machine.scheduler.is_some() && !asked.submit {
+        on(Event::Note(
+            "runs on the login node; --submit is for computation".into(),
+        ));
+    }
+    let repository = workspace::project(asked.cwd).await;
+    let (project, place) = match &repository {
+        Some((name, objects)) => (name.clone(), place(name, objects)),
         None => ("-".into(), "none".into()),
     };
+    let results = cfg.results(&project);
+    let patterns = results.iter().flat_map(|r| &r.files);
+    let patterns = patterns.map(|p| p.replace("$OMS_RUN", &id)).collect();
     let mut record = Record {
         id,
         machine: asked.machine.into(),
@@ -306,24 +466,48 @@ pub async fn start(
         changed_there: 0,
         directory: None,
         computer: None,
+        device: Link::new(store, asked.machine, machine).device(),
         slurm: asked.submit.then(Submitted::default),
+        left_out: code
+            .as_ref()
+            .map_or(0, |c| c.left_out.len() + c.submodules.len()),
+        again_of: None,
+        began_at: None,
+        ended_at: None,
+        why: None,
+        within: asked.within.map(String::from),
+        inside: code.as_ref().map(|c| c.inside.display().to_string()),
+        started_by: asked.started_by.clone(),
+        repository: repository.map(|(_, objects)| objects.display().to_string()),
+        dataset: asked.data.map(|id| Dataset {
+            id: id.into(),
+            checked: false,
+        }),
+        results: patterns,
+        results_max_mb: results.map_or(0, |r| r.max_mb),
     };
-    let twin = records(store).into_iter().find(|r| {
-        let same = (&r.machine, &r.place, &r.commit, &r.command);
-        r.live()
-            && same
-                == (
-                    &record.machine,
-                    &record.place,
-                    &record.commit,
-                    &record.command,
-                )
-    });
-    if let Some(twin) = twin.filter(|_| asked.submit && !asked.again) {
-        return Err(Failure::invalid(format!(
-            "the same job was submitted as {} and has not ended; --again submits another",
-            twin.id
-        )));
+    // What was asked for: without code of here, `commit` is what was found there.
+    fn same(r: &Record) -> impl PartialEq {
+        let commit = r.commit.clone().filter(|_| r.head.is_some());
+        let data = r.dataset.as_ref().map(|d| d.id.clone());
+        let (machine, place, command) = (r.machine.clone(), r.place.clone(), r.command.clone());
+        ((machine, place, command), (commit, data))
+    }
+    // An older version did not record where: such a job may be the same.
+    let where_ = |r: &Record| r.within.clone().or(r.inside.clone());
+    let there = |r: &Record| where_(r).is_none() || where_(r) == where_(&record);
+    let twin = records(store).into_iter().filter(|r| r.live());
+    let twin = twin
+        .into_iter()
+        .find(|r| same(r) == same(&record) && there(r));
+    if let Some(twin) = twin.filter(|_| asked.submit) {
+        if !asked.again {
+            return Err(Failure::invalid(format!(
+                "the same job was submitted as {} and has not ended; --again submits another",
+                twin.id
+            )));
+        }
+        record.again_of = Some(twin.id);
     }
     let setup = machine.setup.as_deref().unwrap_or_default();
     let command = match &machine.submit {
@@ -351,6 +535,8 @@ pub async fn start(
         ("JOB", &job),
         ("DATA", machine.data.as_deref().unwrap_or_default()),
         ("SCRATCH", machine.scratch.as_deref().unwrap_or_default()),
+        ("SET", asked.data.unwrap_or_default()),
+        ("SET_PATH", &set_path),
     ];
     save(store, &record)?;
     prune(store);
@@ -362,6 +548,7 @@ pub async fn start(
             code: code.as_ref(),
             vars: &vars,
         }),
+        PATIENCE,
         on,
     )
     .await;
@@ -369,63 +556,135 @@ pub async fn start(
     done?;
     if let Some(limits) = machine.submit.as_ref().filter(|_| asked.submit) {
         vet(&link, &mut record, limits).await?;
+    } else {
+        finish(&link, &record, true, true, on).await;
     }
     Ok(record)
+}
+
+/// Its named results come first, and only then its output counts as read: until both
+/// are here, no other run gets its copy. `shown` is whether its output reached the
+/// user, `sure` whether that was of its last run.
+async fn finish(
+    link: &Link<'_>,
+    record: &Record,
+    shown: bool,
+    sure: bool,
+    on: &mut (dyn FnMut(Event) + Send),
+) {
+    if collect(link, record, sure, on).await && shown && sure {
+        seen(link.store, record);
+    }
 }
 
 /// What OMS started for a project elsewhere: all that lives, and what ended in the
 /// last day. Machines are asked only about what lives on them, seldom, and once for
 /// all sessions; one that takes long is heard the next time. Also says in how many
-/// seconds it is worth asking again.
+/// seconds it is worth asking again. The project is told by its [`place`]: another
+/// repository may have the same name. A look first settles a submission that a process
+/// left unfinished when it ended, and brings the named results of what has ended.
+/// With `one`, only that machine is asked and told of.
 pub async fn work(
     store: &Store,
     cfg: &Config,
-    project: &str,
+    cwd: &Path,
+    place: &str,
+    one: Option<&str>,
     now: bool,
 ) -> (Vec<Record>, Option<i64>) {
-    let of = |r: &Record| r.project == project;
+    let of = |r: &Record| r.place == place && one.is_none_or(|name| name == r.machine);
     let age = if now { PACE / 6 } else { PACE };
-    let live = records(store).into_iter().filter(|r| r.live() && of(r));
-    let names: std::collections::BTreeSet<_> = live.map(|r| r.machine).collect();
+    // One of another device than the machine is now stays as it was last seen.
+    let there = |r: &Record| {
+        let machine = cfg.machines.get(&r.machine);
+        machine.is_some_and(|m| Link::new(store, &r.machine, m).holds(r))
+    };
+    // Whether anything lives there, or only results are to come.
+    let mut names = std::collections::BTreeMap::new();
+    for r in records(store).into_iter().filter(|r| of(r) && there(r)) {
+        if r.live() || fetch::owed(store, &r).is_some() {
+            *names.entry(r.machine.clone()).or_insert(false) |= r.live();
+        }
+    }
     let mut looks = Vec::new();
-    for (name, machine) in names.iter().filter_map(|n| cfg.machines.get_key_value(n)) {
+    for (name, live) in names {
+        let Some(machine) = cfg.machines.get(&name) else {
+            continue;
+        };
         if machine.enabled {
-            let (store, name, machine) = (store.clone(), name.clone(), machine.clone());
+            let (store, machine) = (store.clone(), machine.clone());
+            let (place, cwd) = (place.to_string(), cwd.to_path_buf());
             looks.push(tokio::spawn(async move {
-                let reading = look(&Link::new(&store, &name, &machine), false, age).await;
-                reading.ok().and_then(|r| r.retry_secs()).unwrap_or(PACE)
+                let link = Link::new(&store, &name, &machine);
+                let mut next = None;
+                if live {
+                    resume(&store, &name, &place, &cwd, age).await;
+                    let reading = look(&link, false, age).await.ok();
+                    let pause = reading.as_ref().and_then(|r| r.retry_secs());
+                    next = Some(pause.unwrap_or(PACE));
+                    if reading.is_none_or(|r| r.error.is_some()) {
+                        return next;
+                    }
+                }
+                // Also of what another look, project or command found ended.
+                let ours = records(&store).into_iter();
+                for mut record in ours.filter(|r| r.place == place && r.machine == name) {
+                    if fetch::owed(&store, &record) == Some(0) && link.holds(&record) {
+                        // Nobody has seen its output for that.
+                        let quiet = &mut |_: Event| {};
+                        if let Ok(sure) = again(&link, &mut record, quiet).await {
+                            finish(&link, &record, false, sure, quiet).await;
+                        }
+                    }
+                    let wait = fetch::owed(&store, &record).map(|secs| secs.max(PACE / 6));
+                    next = next.into_iter().chain(wait).min();
+                }
+                next
             }));
         }
     }
     let until = Instant::now() + SOON;
     let mut again = None;
     for look in looks {
-        let pause = tokio::time::timeout_at(until, look).await;
-        let pause = pause.map_or(SOON.as_secs() as i64, |p| p.unwrap_or(PACE));
-        again = Some(again.map_or(pause, |a: i64| a.min(pause)));
+        let pause = match tokio::time::timeout_at(until, look).await {
+            Ok(pause) => pause.unwrap_or(Some(PACE)),
+            Err(_) => Some(SOON.as_secs() as i64),
+        };
+        again = again.into_iter().chain(pause).min();
     }
     let recent = crate::now() - 86_400;
     let mut all = records(store);
     all.retain(|r| of(r) && (r.live() || r.seen_at > recent));
+    // What lives, the newest first; then what ended, the last one first.
+    all.sort_by_key(|r| {
+        (
+            !r.live(),
+            std::cmp::Reverse(if r.live() { r.started_at } else { r.seen_at }),
+        )
+    });
     all.truncate(MOST_ROWS);
     (all, again)
 }
 
-/// Waits for the end of a job and gives the last part of its output.
+/// Waits for the end of a job and gives the last part of its output. False when that
+/// did not come.
 async fn outlast(
     link: &Link<'_>,
     record: &mut Record,
     every: i64,
-    // Whether what it shows is of the job's last run, so that it counts as read.
-    sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
-) -> Result<()> {
+) -> Result<bool> {
     let (mut told, mut trouble) = (String::new(), None::<Instant>);
-    let mut first = true;
+    let (mut first, mut error) = (true, None);
+    let mut said = String::new();
     loop {
-        // Somebody asked just now: that also ends the pause after a failure.
-        let reading = look(link, std::mem::take(&mut first), every).await?;
-        *record = load(link.store, &record.id)?;
+        // Nothing changes any more about one that has ended.
+        if record.live() {
+            // Somebody asked just now: that also ends the pause after a failure.
+            error = look(link, std::mem::take(&mut first), every).await?.error;
+            *record = load(link.store, &record.id)?;
+            link.held(record)?;
+        }
         let slurm = record.slurm.clone().unwrap_or_default();
         if slurm.state != told {
             let reason = slurm.rows.iter().find_map(|r| r.reason.clone());
@@ -436,9 +695,15 @@ async fn outlast(
         if !record.live() {
             break;
         }
-        match reading.error {
-            None => trouble = None,
+        match error.take() {
+            None => (trouble, said) = (None, String::new()),
+            // Another device has the name: that is no trouble that passes.
+            Some(error) if error.kind == FailureKind::InvalidRequest => return Err(error),
             Some(error) => {
+                if said != error.message {
+                    on(Event::Note(format!("{}; it is asked again", error.message)));
+                    said.clone_from(&error.message);
+                }
                 let since = *trouble.get_or_insert_with(Instant::now);
                 if since.elapsed() > PATIENCE * 36 {
                     return Err(error);
@@ -450,10 +715,9 @@ async fn outlast(
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
     let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
-        if sure {
-            seen(link.store, record);
-        }
-        return Ok(());
+        let why = "Slurm names the file of its output no more: it is in the directory of the job";
+        on(Event::Note(why.into()));
+        return Ok(true);
     };
     let vars = [
         ("DO", "tail"),
@@ -471,16 +735,22 @@ async fn outlast(
         on(Event::Output(b));
         true
     };
-    if let Ok(Contact::Said) = link.contact(&vars, &[], &mut |_| {}, &mut bytes).await
-        && sure
-    {
-        seen(link.store, record);
+    let mut why = None;
+    let mut said = |line: &str| {
+        if let Word::No(text) = word(line) {
+            why = Some(text);
+        }
+    };
+    let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
+    // On a compute node's own disk, nobody can read it later either.
+    if let Some(why) = why {
+        on(Event::Note(format!("its output cannot be shown: {why}")));
     }
-    Ok(())
+    Ok(matches!(contact, Ok(Contact::Said)))
 }
 
-/// Its output, or the end of a job's, reached the user here: what it left there
-/// may go once its files are as they came.
+/// Its output, or the end of a job's, and its named results reached the user here: what
+/// it left there may go once its files are as they came.
 /// It names where the run was, as it outlives the record.
 /// Of a job, also when Slurm had last submitted it, as a requeue submits it anew, and
 /// when Slurm was asked for what was read, by the cluster's clock (`-` for unknown).
@@ -523,22 +793,21 @@ pub async fn attach(
     let name = record.machine.clone();
     let machine = machines::known(cfg, &name)?;
     let link = Link::new(store, &name, machine);
-    let known = record.slurm.as_ref().map(|s| s.job.is_some());
-    if known != Some(true) {
-        let done = follow(&link, &mut record, None, on).await;
+    machines::same_device(store, &name, machine).await?;
+    link.held(&record)?;
+    let Some(slurm) = &record.slurm else {
+        let done = follow(&link, &mut record, None, PATIENCE, on).await;
         save(store, &record)?;
         done?;
+        finish(&link, &record, true, true, on).await;
+        return Ok(record);
+    };
+    if slurm.job.is_none() || (record.live() && slurm.held) {
+        settle(&link, &mut record, PATIENCE, None, on).await?;
     }
-    if record.live() && record.slurm.as_ref().is_some_and(|s| s.held) {
-        let limits = machine.submit.as_ref();
-        let limits = limits.ok_or_else(|| Failure::invalid("submitting is not allowed there"))?;
-        let _turn = turn(store)?;
-        vet(&link, &mut record, limits).await?;
-    }
-    if record.slurm.is_some() {
-        let sure = again(&link, &mut record, on).await?;
-        outlast(&link, &mut record, every, sure, on).await?;
-    }
+    let sure = again(&link, &mut record, on).await?;
+    let shown = outlast(&link, &mut record, every, on).await?;
+    finish(&link, &record, shown, sure, on).await;
     Ok(record)
 }
 
@@ -554,6 +823,8 @@ pub fn reopen(store: &Store, id: &str, state: &str) -> Result<()> {
     slurm.unsure = 0;
     record.progress = Progress::Running;
     record.seen_at = crate::now();
+    record.ran((None, None));
+    record.why = None;
     unread(store, id);
     save(store, &record)
 }
@@ -567,6 +838,25 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     let mut record = load(store, id)?;
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
+    machines::same_device(store, &name, link.machine).await?;
+    link.held(&record)?;
+    let slurm = record.slurm.as_mut();
+    if let Some(slurm) = slurm.filter(|s| s.job.is_none() || s.held) {
+        let numbered = slurm.job.is_some();
+        // Kept before anything is asked: whatever fails now, no later look lets it go.
+        slurm.stopping = true;
+        save(store, &record)?;
+        if !numbered {
+            let done = follow(&link, &mut record, None, Duration::ZERO, &mut |_| {}).await;
+            save(store, &record)?;
+            done.map_err(|mut e| {
+                if record.live() {
+                    e.message += "; it is cancelled as soon as its number is known";
+                }
+                e
+            })?;
+        }
+    }
     if let Some(job) = record.slurm.as_ref().and_then(|s| s.job.clone()) {
         mine(&link, &record, &job).await?;
         control(&link, &record, "scancel").await?;
@@ -582,93 +872,26 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
         }
         return Ok(record);
     }
-    let mut heard = None;
+    let (mut heard, mut span) = (None, (None, None));
     let vars = [("DO", "stop"), ("PROJECT", &*record.place), ("ID", id)];
     let contact = link
         .contact(
             &vars,
             &[],
-            &mut |line| heard = Some(word(line)),
+            &mut |line| match word(line) {
+                Word::Ran(times) => span = times,
+                other => heard = Some(other),
+            },
             &mut |_| true,
         )
         .await?;
     let progress = settled(contact, heard)?;
     record.progress = progress;
+    record.ran(span);
+    record.why = None;
     record.seen_at = crate::now();
     save(store, &record)?;
     Ok(record)
-}
-
-/// Brings files of a command's directory here, into a new directory of its own.
-pub async fn fetch(store: &Store, cfg: &Config, id: &str, paths: &[String]) -> Result<PathBuf> {
-    let record = load(store, id)?;
-    let link = Link::new(
-        store,
-        &record.machine,
-        machines::known(cfg, &record.machine)?,
-    );
-    let to = store.remote().join(format!("{id}-{:04x}", fresh() as u16));
-    let pack = to.with_extension("tar");
-    let mut file = std::fs::File::create_new(&pack)?;
-    let (mut heard, mut room, mut failed) = (None, MOST_BYTES * 2, None);
-    let most = MOST_BYTES.to_string();
-    let vars = [
-        ("DO", "get"),
-        ("PROJECT", &*record.place),
-        ("ID", id),
-        ("MOST", &most),
-    ];
-    let contact = link
-        .contact(
-            &vars,
-            paths,
-            &mut |line| heard = Some(word(line)),
-            &mut |bytes| {
-                room = room.saturating_sub(bytes.len() as u64);
-                failed = file.write_all(bytes).err();
-                room > 0 && failed.is_none()
-            },
-        )
-        .await;
-    let outcome = async {
-        let ended = settled(contact?, heard)?;
-        if let Some(e) = failed {
-            return Err(e.into());
-        }
-        if ended != Progress::Ended(0) {
-            return Err(Failure::new(
-                FailureKind::CommandFailed,
-                "they could not all be read",
-            ));
-        }
-        crate::store::private_dir(&to)?;
-        let args: [&std::ffi::OsStr; 6] = [
-            "-x".as_ref(),
-            "-f".as_ref(),
-            pack.as_ref(),
-            "-C".as_ref(),
-            to.as_ref(),
-            "--no-same-permissions".as_ref(),
-        ];
-        let (code, _, err) = process::capture(Spec {
-            program: "tar".into(),
-            args: args.map(Into::into).into(),
-            env: process::helper_env(&[]),
-            merged: false,
-            cwd: "/".into(),
-            stdin: Vec::new(),
-            hold_stdin: false,
-            timeout: Duration::from_secs(600),
-        })
-        .await?;
-        match code {
-            0 => Ok(to.clone()),
-            _ => Err(Failure::new(FailureKind::CommandFailed, err)),
-        }
-    }
-    .await;
-    let _ = std::fs::remove_file(&pack);
-    outcome
 }
 
 /// What only a start needs.
@@ -678,11 +901,13 @@ struct First<'a> {
     vars: &'a [(&'a str, &'a str)],
 }
 
-/// Looks at a command until it has ended. With `first`, starts it before.
+/// Looks at a command until it has ended. With `first`, starts it before. While nobody
+/// can tell how it stands it is asked again for as long as `patience`; without any, once.
 async fn follow(
     link: &Link<'_>,
     record: &mut Record,
     first: Option<First<'_>>,
+    patience: Duration,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<()> {
     let (id, place) = (record.id.clone(), record.place.clone());
@@ -705,11 +930,13 @@ async fn follow(
             ("PROJECT", &*place),
             ("ID", &*id),
             ("FROM", &*at),
+            // Without code of here it is in a directory of the user's.
+            ("IN", if record.head.is_none() { "?" } else { "" }),
         ];
         if let Some(First { vars: more, .. }) = first.filter(|_| start) {
             vars.extend(more);
         }
-        let (mut last, mut met) = (None, None);
+        let (mut last, mut met, mut span, mut checked) = (None, None, None, false);
         let events = Mutex::new(&mut *on);
         let contact = link
             .contact(
@@ -718,18 +945,27 @@ async fn follow(
                 &mut |line| match word(line) {
                     Word::At(commit, changed, computer, directory) => {
                         let mut known = record.clone();
-                        known.progress = Progress::Running;
+                        // A submission is one only once its number is known.
+                        if known.slurm.is_none() {
+                            known.progress = Progress::Running;
+                        }
                         known.seen_at = crate::now();
                         known.commit = (commit != "-").then_some(commit);
                         known.changed_there = changed;
                         known.computer = Some(computer);
                         known.directory = Some(directory);
+                        known.why = None;
+                        if let Some(dataset) = &mut known.dataset {
+                            dataset.checked = checked;
+                        }
                         // Saved at once: this process may not live to the end.
                         let _ = save(link.store, &known);
                         (events.lock().unwrap())(Event::About(&known));
                         met = Some(known);
                     }
                     Word::Other => {}
+                    Word::Ran(times) => span = Some(times),
+                    Word::Checked => checked = true,
                     Word::Note(text) => (events.lock().unwrap())(Event::Note(text)),
                     other => last = Some(other),
                 },
@@ -746,16 +982,22 @@ async fn follow(
             (start, quiet, tries, pause) = (false, None, 0, Duration::from_secs(2));
         }
         record.seen_at = crate::now();
+        if let Some(span) = span {
+            record.ran(span);
+        }
         let no = |why: String| Err(Failure::new(FailureKind::CommandFailed, why));
+        let answered = matches!(contact, Contact::Said);
         let why = match (contact, last) {
             (Contact::Said, Some(Word::Need(repo))) => {
                 let code = first.and_then(|f| f.code).filter(|_| start && !sent);
                 let Some(code) = code else {
                     record.progress = Progress::Never;
-                    return match unsent.take() {
-                        Some(e) => Err(e),
-                        None => no("the code was sent and is not there".into()),
-                    };
+                    let e = unsent.take().unwrap_or_else(|| {
+                        let why = "the code was sent and is not there";
+                        Failure::new(FailureKind::CommandFailed, why)
+                    });
+                    record.because(&e.message);
+                    return Err(e);
                 };
                 sent = true;
                 // Another start may have sent the same at the same time, and one of the
@@ -765,24 +1007,32 @@ async fn follow(
             }
             (Contact::Said, Some(Word::End(code))) => {
                 record.progress = Progress::Ended(code);
-                seen(link.store, record);
                 return Ok(());
             }
             (Contact::Said, Some(Word::Job(job))) => {
                 let slurm = record.slurm.get_or_insert_default();
                 slurm.job = Some(job);
                 slurm.held = true;
+                slurm.unsure = 0;
                 slurm.state = "on hold".into();
+                record.progress = Progress::Running;
                 return Ok(());
             }
-            (Contact::Said, Some(Word::Lost)) => {
-                record.progress = Progress::Lost;
-                if record.slurm.is_some() {
-                    let hint = "see with squeue whether it is there before you submit it again";
-                    return no(format!("sbatch gave no job number; {hint}"));
+            (Contact::Said, Some(Word::Lost(shown))) => {
+                if let Some(why) = record.missing(&shown) {
+                    record.because(&why);
+                    return no(why);
                 }
-                seen(link.store, record);
+                record.progress = Progress::Lost;
                 return Ok(());
+            }
+            // It has run, so whoever does not know it is not where it ran.
+            (Contact::Said, Some(Word::Never)) if record.computer.is_some() => {
+                let host = record.computer.as_deref().unwrap_or_default();
+                return no(format!(
+                    "it ran on {host}: another computer answers by this name now, or its \
+                     files are gone there"
+                ));
             }
             (Contact::Said, Some(Word::Never)) => {
                 record.progress = Progress::Never;
@@ -790,16 +1040,19 @@ async fn follow(
             }
             (Contact::Said, Some(Word::Not(why))) => {
                 record.progress = Progress::Never;
+                record.because(&why);
                 return no(why);
             }
             (Contact::Said, Some(Word::No(why))) if start => {
                 record.progress = Progress::Never;
+                record.because(&why);
                 return no(why);
             }
             (Contact::Said, Some(Word::No(why))) => why,
             (Contact::Said, _) => "no clear answer".into(),
             (Contact::Refused(_, why), _) if start => {
                 record.progress = Progress::Never;
+                record.because(&why);
                 return Err(Failure::new(FailureKind::TransportError, why));
             }
             // Of a command that is known to run, a machine that restarts is waited for.
@@ -817,9 +1070,14 @@ async fn follow(
         start = false;
         save(link.store, record)?;
         let since = *quiet.get_or_insert_with(Instant::now);
-        if since.elapsed() > PATIENCE || tries >= TRIES {
+        if since.elapsed() >= patience || tries >= TRIES {
+            // Whoever asks by itself leaves alone a machine that gave no answer.
+            let kind = match answered {
+                true => FailureKind::CommandFailed,
+                false => FailureKind::TransportError,
+            };
             return Err(Failure::new(
-                FailureKind::TransportError,
+                kind,
                 format!("nobody can tell whether it runs: {why}"),
             ));
         }

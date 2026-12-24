@@ -13,12 +13,57 @@ fn names_that_hold_secrets_are_known_also_quoted_or_in_a_key_directory() {
         ".ssh/config",
         "home/.gnupg/pubring.kbx",
         ".netrc",
+        ".kube/config",
+        "home/.docker/config.json",
+        "client_secret_1.json",
+        ".env_prod",
+        ".env.sh",
     ] {
         assert!(private(name), "{name}");
     }
-    for name in [".env.example", "src/env.rs", "ssh/config", "notes.txt"] {
+    for name in [
+        ".env.example",
+        ".env_example",
+        "src/env.rs",
+        "ssh/config",
+        "notes.txt",
+        ".docker/compose.yml",
+    ] {
         assert!(!private(name), "{name}");
     }
+}
+
+#[tokio::test]
+async fn an_edit_of_a_private_file_is_not_sent_and_still_tells_runs_apart() {
+    let tmp = std::env::temp_dir().join(format!("oms-v2-send-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    sh(
+        &repo,
+        "git init -q; git config user.name t; git config user.email t@example.invalid
+            echo one > train.env; echo one > .npmrc; echo one > credentials.py; echo one > credentials.json; git add .; git commit -qm i
+            echo two > train.env; echo two > .npmrc; echo two > credentials.json",
+    );
+    let index = tmp.join("index");
+    let two = sendable(&repo, &index).await.unwrap();
+    assert_eq!((&two.commit, two.changed, two.edited), (&two.head, 0, 3));
+    let kept = [".npmrc", "credentials.json", "train.env"];
+    let kept = kept.map(|name| format!("{name} (your change to it)"));
+    assert_eq!(two.left_out, kept);
+    sh(&repo, "echo three > train.env");
+    let three = sendable(&repo, &index).await.unwrap();
+    let id = async |name: &str| tree(&repo, name).await.unwrap();
+    assert_ne!(id(&two.here).await, id(&three.here).await);
+    // Settings of the environment are no source, whatever the ending.
+    assert!(!is_source("a/.env.sh") && is_source("secrets.sh"));
+    // Source that only has such a name goes as it is.
+    sh(&repo, "echo two > credentials.py");
+    let source = sendable(&repo, &index).await.unwrap();
+    assert_eq!((source.changed, source.edited), (1, 3));
+    let show = format!("git show {}:credentials.py {0}:train.env", source.commit);
+    assert_eq!(sh(&repo, &show), "two\none\n");
+    let _ = std::fs::remove_dir_all(&tmp);
 }
 
 /// A copy is named after its run, and one run's end stops what carries its name.

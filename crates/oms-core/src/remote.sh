@@ -66,15 +66,75 @@ busy() {
 	done < <(users "$1")
 	return 1
 }
-# The user's jobs that Slurm has, as `ID STATE SUBMIT` lines, asked once per
-# connection: also those that ended a few minutes ago (MinJobAge), with the time of
+# The user's jobs that Slurm has, as `ID STATE SUBMIT REASON DIRECTORY` lines, asked once
+# per connection: also those that ended a few minutes ago (MinJobAge), with the time of
 # their latest submit, which the accounting may name only later. Not read, every job
 # counts as one that may still run.
 slurmed() {
 	[ -z "$jobs_asked" ] || return 0
 	jobs_asked=1
-	jobs_now=$(quiet squeue --me -h -t all -o '%i %T %V') && jobs_known=1
+	jobs_now=$(quiet squeue --me -h -t all -o '%i %T %V %r %Z') && jobs_known=1
 	return 0
+}
+# After a submission whose answer never came: the job, if Slurm shows exactly one that can
+# only be it. That one is on hold, as OMS submits them, in the copy OMS made for this run,
+# not older than the submission and not the job of another run. Otherwise it says what
+# stands against it: `none` only if no job of the user, wherever it is, may be it. Ten
+# seconds and five minutes are for clocks that differ. Nothing is submitted here.
+taken() {
+	local one job state at reason dir phys since claimed=' ' mine= maybe=
+	# What was asked before the submission does not count.
+	jobs_asked= jobs_known=
+	slurmed
+	since=$(stat -c %Y "$run/trying" 2>/dev/null)
+	[ -n "$jobs_known" ] && [ -n "$since" ] || {
+		say lost
+		return
+	}
+	phys=$(cd "$tree" 2>/dev/null && pwd -P) || phys=$tree
+	for one in "$base"/*/runs/*/slurm; do
+		job=
+		{ read -r job; } 2>/dev/null <"$one"
+		claimed+="$job "
+	done
+	while read -r job state at reason dir; do
+		[ -n "$job" ] || continue
+		# A task of an array and a part of a heterogeneous job have the number of the whole.
+		job=${job%%[_+]*}
+		case $claimed in *" $job "*) continue ;; esac
+		[[ $job =~ ^[0-9]+$ && $at =~ ^[0-9]+$ ]] || {
+			maybe=1
+			continue
+		}
+		[ "$at" -ge $((since - 300)) ] || continue
+		maybe=1
+		case $dir/ in "$tree"/* | "$phys"/*) ;; *) continue ;; esac
+		[ "$state $reason" = "PENDING JobHeldUser" ] && [ "$at" -ge $((since - 10)) ] || continue
+		if [ "${mine:-$job}" = "$job" ]; then mine=$job; else mine=several; fi
+	done < <(printf '%s\n' "$jobs_now")
+	if [ -n "$mine" ] && [ "$mine" != several ] && [ -z "$IN" ]; then
+		printf '%s' "$mine" >"$run/slurm"
+		say job "$mine"
+	elif [ -n "$maybe" ]; then
+		say lost many
+	elif abroad; then
+		say lost abroad
+	elif [ $(($(date +%s) - since)) -lt 300 ]; then
+		say lost early
+	else
+		say lost none
+	fi
+}
+# Whether the job may be on another cluster, by its options, the setup or the first lines
+# of its script. This cluster cannot say then that there is none.
+abroad() {
+	local one
+	grep -qE -e "(^|[[:space:]\"'])(-M|--clu)|_CLUSTERS=" "$run/job" && return
+	set -f
+	for one in $(cat "$run/job"); do
+		[ ! -f "$tree/$SUB/$one" ] || one=$tree/$SUB/$one
+		[ ! -f "$one" ] || head -c 65536 "$one"
+	done 2>/dev/null | grep -aqE -e '^#SBATCH[[:space:]](.*[[:space:]])?(-M|--clu)'
 }
 # A full disk is said before a copy is begun, not in the middle of one.
 room() {
@@ -139,18 +199,36 @@ prepare() {
 			unmade "$repo"
 			no "cannot make a working copy in $home/trees: $(printf '%s' "$words" | tail -n 3 | tr '\n' ' ')"
 		}
+	# As Slurm names the directory of a job, which passes through no link.
+	tree=$(cd "$tree" && pwd -P) || no "cannot enter $tree"
 	rev=$COMMIT changed=0
 }
 
 # Into the directory where it runs, with all that is known about it written down.
 enter() {
+	local version='' wanted=${SET#*@}
+	if [ -n "$SET" ]; then
+		SET_PATH=$(place "$SET_PATH")
+		[ -r "$SET_PATH" ] || no "$SET is not at $SET_PATH there, or cannot be read"
+		version=$(version_of "$SET_PATH")
+		[ -n "$version" ] || [ ! -e "$SET_PATH/VERSION" ] ||
+			no "$SET_PATH/VERSION there names no version, or cannot be read"
+		[ -z "$version" ] || [ "${version#v}" = "${wanted#v}" ] ||
+			no "$SET_PATH there says it is version $version, not $SET"
+		export OMS_DATASET=$SET_PATH OMS_DATASET_ID=$SET
+	fi
 	prepare
 	claim || no "this run was given up before it started"
+	# Whoever follows it later hears that the version was compared.
+	[ -z "$version" ] || : >"$run/checked"
 	# The job says first that it was reached: login files can end the shell before it.
 	printf '%s\n' "$me" >"$run/host" &&
 		printf '%s' "$tree" >"$run/tree" &&
+		printf '%s' "$SUB" >"$run/sub" &&
 		printf '%s' "$rev $changed" >"$run/code" &&
 		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || unused "cannot write to $run"
+	# Where times are whole seconds, what it writes at once would seem to be from before.
+	case $(stat -c %y "$run/tree") in *.000000000*) sleep 1 ;; esac
 	# Until here no cleanup can take the copy: its run says now that it uses it.
 	exec 9>&-
 	mkdir -p "$tree/$SUB" && cd "$tree/$SUB" || unused "cannot enter $tree/$SUB"
@@ -216,11 +294,19 @@ lost() {
 	elif alive; then
 		return 1
 	fi
-	# Whoever ended it may not have come to say so.
-	[ ! -e "$run/stopped" ] || echo 143 >"$run/exit"
+	# Whoever ended it may not have come to say so: it ended then, not now.
+	[ ! -e "$run/stopped" ] || { echo 143 >"$run/exit" && touch -r "$run/stopped" "$run/exit"; }
 	[ ! -e "$run/exit" ]
 }
-report() { say at "$(cat "$run/code")" "$(cut -d' ' -f1 "$run/host")" "$tree"; }
+# When it began and ended, by this machine's clock; - for what left no trace.
+times() {
+	local name
+	for name in began exit; do stat -c %Y "$run/$name" 2>/dev/null || echo -; done
+}
+report() {
+	[ ! -e "$run/checked" ] || say checked
+	say at "$(cat "$run/code")" "$(cut -d' ' -f1 "$run/host")" "$tree"
+}
 
 follow() {
 	began=$SECONDS
@@ -235,6 +321,7 @@ follow() {
 			tail -c "+$((at + 1))" "$run/out" | head -c "$((size - at))"
 			at=$size
 		elif [ -n "$ended" ]; then
+			say ran $(times)
 			say end "$(cat "$run/exit")"
 			return
 		elif lost; then
@@ -272,6 +359,7 @@ quiet() {
 	case $all in
 	*$'\036'*) printf '%s' "${all#*$'\036'}" ;;
 	*)
+		[ $code != 124 ] || unreached="the login files or \`setup\` of this machine took more than a minute"
 		printf '%s' "$unreached${all:+ ($all)}"
 		code=1
 		;;
@@ -283,8 +371,19 @@ fields() {
 	for name; do all+=$name:0$'\x1f',; done
 	printf '%s' "${all%,}"
 }
+# Says how `sinfo` ended, then its rows and, after the byte 0x1d, the partitions'
+# settings. A hanging `sinfo` must not take the rest along.
 nodes() {
-	quiet sinfo --noheader -N -O "$(fields Partition StateLong Gres GresUsed Time)"
+	local rows code
+	rows=$(quiet bash -c 'timeout -k 1 8 sinfo --noheader -N -O "$1" || exit
+		printf "\035\n"
+		timeout -k 1 8 scontrol show partition -o 2>/dev/null
+		exit 0' oms "$(fields Partition Available StateLong CPUsState Memory AllocMem Gres GresUsed Time)")
+	code=$?
+	case $rows in *$'\035'*) code=0 ;; esac
+	say sinfo $code
+	say nodes
+	printf '%s\n' "$rows"
 }
 # One line of what this machine has, its words apart by \037.
 fact() {
@@ -299,38 +398,93 @@ hardware() {
 	fact cpu "${cpu:-$(sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo 2>/dev/null | head -n 1)}"
 	fact cores "$(LC_ALL=C lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l)"
 	fact threads "$(getconf _NPROCESSORS_ONLN 2>/dev/null)"
-	fact usable "$(nproc 2>/dev/null)"
+	fact usable "$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null)"
 	fact load "$(cut -d ' ' -f 1 /proc/loadavg 2>/dev/null)"
 	awk '/^MemTotal:/ { print "memory\037" $2 } /^MemAvailable:/ { print "available\037" $2 }' /proc/meminfo 2>/dev/null
+	limits 2>/dev/null
 }
-# `nvidia-smi` may be there and not work, and says why on its output.
+# What a container or this login may use of it, by its own control group and each above
+# it: CPU time in a period, and memory in bytes with what is used and what of that is cache.
+limits() {
+	local group path top most
+	while IFS=: read -r _ group path; do
+		case ,$group, in
+		,,) top=/sys/fs/cgroup ;;
+		*,memory,* | *,cpu,*) top=/sys/fs/cgroup/$group ;;
+		*) continue ;;
+		esac
+		while :; do
+			most=$top$path
+			if [ -f "$most/cpu.max" ]; then
+				fact quota $(cat "$most/cpu.max")
+			elif [ -f "$most/cpu.cfs_quota_us" ]; then
+				fact quota $(cat "$most/cpu.cfs_quota_us" "$most/cpu.cfs_period_us")
+			fi
+			if [ -f "$most/memory.max" ]; then
+				fact limit $(cat "$most/memory.max" "$most/memory.current"; sed -n 's/^inactive_file //p' "$most/memory.stat")
+			elif [ -f "$most/memory.limit_in_bytes" ]; then
+				fact limit $(cat "$most/memory.limit_in_bytes" "$most/memory.usage_in_bytes"; sed -n 's/^total_inactive_file //p' "$most/memory.stat")
+			fi
+			case $path in '' | /) break ;; esac
+			path=${path%/*}
+		done
+	done </proc/self/cgroup
+}
+# Into `rows` and `code`: what `nvidia-smi` says. A dead card holds it where no kill
+# reaches it: it is left behind, and all calls together have until `enough`.
+smi() {
+	local line left
+	rows= code=124
+	while left=$((enough - SECONDS)) && [ $left -gt 0 ] && IFS= read -r -t $left line; do
+		case $line in $'\036'*) code=${line#?} && break ;; esac
+		rows+=$line$'\n'
+	done < <(exec 2>/dev/null
+		# There in WSL, and in no PATH.
+		PATH=$PATH:/usr/lib/wsl/lib
+		nvidia-smi "$@" 2>&1
+		printf '\036%s\n' $?)
+}
+# It may be there and not work, and says why on its output.
 graphics() {
-	local rows code one kind
-	rows=$(timeout 20 nvidia-smi --format=csv,noheader,nounits \
-		--query-gpu=uuid,name,memory.total,memory.used,utilization.gpu,driver_version 2>&1)
-	code=$?
-	if [ $code = 0 ]; then
+	local rows code one kind enough=$((SECONDS + 15))
+	smi --format=csv,noheader,nounits \
+		--query-gpu=uuid,name,memory.total,memory.used,utilization.gpu,driver_version
+	case $code:$rows in
+	0:?*)
 		fact gpus works ''
-		while IFS= read -r one; do fact gpu "$one"; done < <(printf '%s\n' "$rows" | head -n 64)
-		if rows=$(timeout 20 nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader 2>/dev/null); then
+		while IFS= read -r one; do fact gpu "$one"; done < <(printf '%s' "$rows" | head -n 64)
+		smi --query-compute-apps=gpu_uuid --format=csv,noheader
+		if [ $code = 0 ]; then
 			fact programs read
-			while IFS= read -r one; do fact program "$one"; done < <(printf '%s\n' "$rows" | sort -u | head -n 64)
+			while IFS= read -r one; do fact program "$one"; done < <(printf '%s' "$rows" | sort -u | head -n 64)
 		fi
-		fact cuda "$(timeout 20 nvidia-smi 2>/dev/null | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
+		# An old driver does not know the word, so it is asked apart.
+		smi --query-gpu=uuid,mig.mode.current --format=csv,noheader
+		while IFS= read -r one; do
+			case $one in *', Enabled') fact divided "${one%%,*}" ;; esac
+		done < <(printf '%s' "$rows" | head -n 64)
+		smi
+		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
 		return
-	fi
-	if [ $code != 127 ]; then
-		fact gpus fails "$(printf '%s' "$rows" | head -n 1)"
-		return
-	fi
+		;;
+	*'No devices were found'*) fact gpus none '' && return ;;
+	124:*) fact gpus fails 'no answer in 15 s' && return ;;
+	127:*) ;;
+	*) fact gpus fails "${rows%%$'\n'*}" && return ;;
+	esac
 	for one in /sys/bus/pci/devices/*; do
 		read -r kind 2>/dev/null <"$one/vendor" && [ "$kind" = 0x10de ] || continue
 		read -r kind 2>/dev/null <"$one/class"
 		case $kind in 0x03*) fact gpus no_tool '' && return ;; esac
 	done
+	# In WSL and on small boards a GPU is on no such bus.
+	for one in /dev/dxg /dev/nvidiactl /dev/nvhost-gpu; do
+		[ ! -e $one ] || { fact gpus unknown '' && return; }
+	done
 	if [ -d /sys/bus/pci/devices ]; then fact gpus none ''; else fact gpus unknown ''; fi
 }
-# As a command there finds it, after the login files and the setup.
+# As a command there finds it, after the login files and the setup. On a cluster also
+# what the user may be charged to, on this one of all that share its accounting.
 software() {
 	quiet bash -c 'printf "tools\037read\n"
 	for tool in git flock rsync python3 uv gcc nvcc sbatch squeue sacct; do
@@ -343,15 +497,12 @@ software() {
 		*) version=$(timeout 10 "$tool" --version 2>/dev/null </dev/null | grep -o "[0-9][0-9]*\.[0-9][0-9.]*" | head -n 1) ;;
 		esac
 		printf "tool\037%s\037%s\n" "$tool" "$version"
-	done'
-	echo
-}
-# Of the cluster, and what the user may be charged to.
-partitions() {
-	quiet bash -c 'sinfo --noheader -o "partition$1%R$1%a$1%l$1%C$1%m"
-	command -v sacctmgr >/dev/null || exit 0
-	timeout 20 sacctmgr -n -P show assoc where user="$(id -un)" format=Account,Partition,QOS 2>/dev/null |
-		head -n 50 | awk -F "|" -v s="$1" "NF == 3 { print \"account\" s \$1 s \$2 s \$3 }"' oms $'\037'
+	done
+	[ -n "$2" ] && command -v sacctmgr >/dev/null || exit 0
+	cluster=$(timeout 8 scontrol show config 2>/dev/null | sed -n "s/^ClusterName *= *//p")
+	timeout 8 sacctmgr -n -P show assoc where user="$(id -un)" ${cluster:+cluster="$cluster"} \
+		format=Account,Partition,QOS 2>/dev/null | head -n 50 |
+		awk -F "|" -v s="$1" "NF == 3 { print \"account\" s \$1 s \$2 s \$3 }"' oms $'\037' "$SLURM"
 	echo
 }
 # WHAT PATH. A file system that is gone never answers, not even a kill: it is left behind.
@@ -360,17 +511,39 @@ room_of() {
 	[ -n "$2" ] || return 0
 	path=$(place "$2")
 	read -r -t 10 state < <(exec 2>/dev/null
+		[ "$1" != root ] || mkdir -p "$path"
 		if [ ! -d "$path" ]; then echo missing; elif [ -w "$path" ]; then echo writable; else echo read_only; fi) || state=no_answer
 	case $state in writable | read_only)
-		read -r -t 10 sizes < <(df -Pk "$path" 2>/dev/null | awk 'NR == 2 { print $4 "\037" $2 }')
+		read -r -t 10 sizes < <(exec 2>/dev/null
+			df -Pk "$path" | awk 'NR == 2 { print $4 "\037" $2 }')
 		;;
 	esac
 	fact room "$1" "$state" "${sizes:-$'\037'}"
 }
+# The version that a dataset names itself, in its file VERSION.
+version_of() {
+	timeout 10 head -c 200 "$1/VERSION" 2>/dev/null | sed -n '1{s/^ *//;s/ *$//;p;}' | tr -d '\000-\037'
+}
+# Each registered dataset. A file system that is gone never answers: the rest stays unsaid.
+datasets() {
+	local line name path version state
+	while IFS= read -r -t 15 line; do printf '%s\n' "$line"; done < <(exec 2>/dev/null
+		while read -r name path; do
+			[ -n "$name" ] || continue
+			path=$(place "$path")
+			if [ -r "$path" ]; then
+				version=$(version_of "$path") state=readable
+				[ -n "$version" ] || [ ! -e "$path/VERSION" ] || state=nameless
+				fact set "$name" "$state" "$version"
+			else
+				fact set "$name" missing ''
+			fi
+		done <<<"$SETS")
+}
 queue() {
 	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
 		Partition NumNodes MaxNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
-		TimeLimit SubmitTime exit_code Account Reason WorkDir StdOut Name)")
+		TimeLimit SubmitTime StartTime EndTime exit_code Account Reason WorkDir StdOut Name)")
 	code=$?
 	say queue
 	printf '%s\n' "$rows"
@@ -382,7 +555,7 @@ queue() {
 	done
 	[ -n "$gone" ] || return 0
 	if rows=$(quiet sacct -X -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
-		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,ExitCode,WorkDir,JobName); then
+		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName); then
 		say history
 	else
 		# Out of reach, it cannot say that a job is forgotten. Switched off, it never will.
@@ -393,6 +566,45 @@ queue() {
 	return 0
 }
 
+# Into `has`: the size and time of each file of `send`, by its name.
+measure() {
+	local at one
+	has=()
+	for ((at = 0; at < ${#send[@]}; at += 500)); do
+		while IFS= read -r one; do
+			[[ $one =~ ^([0-9]+)\ (-?[0-9]+)\ (.*)$ ]] && has[${BASH_REMATCH[3]}]="${BASH_REMATCH[1]} ${BASH_REMATCH[2]}"
+		done < <(stat -L -c '%s %Y %n' -- "${send[@]:at:500}" 2>/dev/null)
+	done
+}
+
+# Whether the last of the patterns that match a file lets it come. One that names a
+# directory matches all below it. What the user asked for by name always comes.
+wanted() {
+	local pattern plain out=0
+	[ -n "$MOST" ] || return 0
+	for pattern in "${PATHS[@]}"; do
+		plain=${pattern#\!}
+		plain=${plain%/}
+		while [[ $plain == ./* ]]; do plain=${plain#./}; done
+		# As it matches files: any directories, or none.
+		plain=${plain//\*\*\//?(*/)}
+		[[ $1 == $plain || $1 == $plain/* || $1 == "${sub:+$sub/}"$plain || $1 == "${sub:+$sub/}"$plain/* ]] || continue
+		out=0
+		[ "${pattern:0:1}" != '!' ] || out=1
+	done
+	return $out
+}
+
+# Whether these hold a file that is new and that no pattern leaves out.
+brings() {
+	local one
+	while IFS= read -r -d '' one; do
+		while [[ $one == ./* ]]; do one=${one#./}; done
+		while [[ $one == *//* ]]; do one=${one//\/\//\/}; done
+		! wanted "$one" || return 0
+	done < <(timeout 600 find -L "$@" \( -type f -o -type l \) "${since[@]}" -print0 2>/dev/null)
+	return 1
+}
 found() {
 	claim && : >"$run/never"
 	[ ! -e "$run/never" ] || {
@@ -583,8 +795,9 @@ case $DO in
 submit)
 	enter
 	finish
-	report
 	echo $$ >"$run/trying" && [ -s "$run/trying" ] || no "cannot write to $run"
+	report
+	[ ! -e "$run/refused" ] || no "this run was given up before it was submitted"
 	answer=$(timeout 60 bash -l "$run/job" 2>"$run/out")
 	code=$?
 	# Before that byte come the login files and `setup`, which may print numbers too.
@@ -614,7 +827,8 @@ submit)
 	'')
 		# The controller may have taken a job although its answer came too late.
 		case "$code $words" in
-		124\ * | *"timed out"*) say lost ;;
+		124\ * | 12[89]\ * | 1[3-9][0-9]\ * | *"timed out"* | *"Zero Bytes were transmitted"* | \
+			*"Message receive failure"* | *"Message send failure"* | *"Connection reset"*) taken ;;
 		*) refuse "${words# }(exit code $code)" ;;
 		esac
 		;;
@@ -631,10 +845,13 @@ submitted)
 		say job "$(cat "$run/slurm")"
 	elif [ -s "$run/refused" ]; then
 		say refused "$(cat "$run/refused")"
+	elif [ ! -s "$run/trying" ] && [ -s "$run/host" ] && { anew || [ -n "$(find "$run/host" -mmin +120)" ]; }; then
+		refuse "it was never submitted"
 	elif ! anew && { elsewhere || [ ! -s "$run/trying" ] || kill -0 "$(cat "$run/trying")" 2>/dev/null; }; then
 		no "it is only just being submitted"
 	else
-		say lost
+		SUB=$(cat "$run/sub" 2>/dev/null)
+		taken
 	fi
 	;;
 control)
@@ -649,11 +866,21 @@ control)
 state)
 	say clock "$(date +%s)"
 	for one in $RUNS; do
-		run=$base/$one
+		run=$base/$one home=$base/${one%%/*}
 		if [ -e "$run/exit" ]; then
-			say run "${one##*/}" "$(cat "$run/exit")"
-		elif [ -e "$run/pid" ] && began=$SECONDS && lost; then
-			say run "${one##*/}" "$(cat "$run/exit" 2>/dev/null || echo lost)"
+			say run "${one##*/}" "$(cat "$run/exit")" $(times)
+		elif [ -e "$run/pid" ]; then
+			began=$SECONDS
+			if lost; then
+				say run "${one##*/}" "$(cat "$run/exit" 2>/dev/null || echo lost)" $(times)
+			elif ! elsewhere && group && alive; then
+				say run "${one##*/}" alive $(times)
+			fi
+		else
+			# Nobody has heard of its start for hours: from now on it cannot begin any more.
+			# Where that cannot be written, nothing is said.
+			case " $SETTLE " in *" $one "*) (claim >/dev/null && : >"$run/never") 2>/dev/null ;; esac
+			[ ! -e "$run/never" ] || say run "${one##*/}" never
 		fi
 	done
 	[ -z "$SLURM" ] || queue
@@ -666,13 +893,12 @@ mine)
 	code=$?
 	if [ $code = 0 ]; then
 		if rows=$(quiet sacct -X -n -P --delimiter=$'\x1f' -u "$(id -un)" --starttime "now-$SINCE" --endtime now \
-			-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,ExitCode,WorkDir,JobName); then
+			-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName); then
 			say history
 			printf '%s\n' "$rows" | tail -n 3000
 		else
 			case $rows in *"storage is disabled"*) say unaccounted ;; *) say blind "$(printf '%s' "$rows" | tail -n 1)" ;; esac
 		fi
-		[ -z "$NODES" ] || say nodes
 		[ -z "$NODES" ] || nodes
 	fi
 	say end $code
@@ -697,6 +923,7 @@ follow)
 stop)
 	found
 	[ ! -e "$run/exit" ] || {
+		say ran $(times)
 		say end "$(cat "$run/exit")"
 		exit 0
 	}
@@ -720,27 +947,164 @@ stop)
 	done
 	! alive || no "some of it cannot be ended: $(members | tr '\n' ' ')"
 	[ -e "$run/exit" ] || echo 143 >"$run/exit"
+	say ran $(times)
 	say end "$(cat "$run/exit")"
 	;;
 get)
 	found
-	cd "$tree" || no "$tree is gone"
-	# Patterns, with no splitting at spaces.
+	cd "$tree" 2>/dev/null || no "$tree is gone"
+	later=() along=()
+	while IFS= read -r one; do
+		one=${one%/tree}
+		[ "$one" != "$run" ] && [ ! -e "$one/refused" ] || continue
+		if [ "$one/tree" -nt "$run/tree" ]; then
+			later+=("${one##*/}")
+		elif [ ! -e "$one/exit" ] || [ "$one/exit" -nt "$run/tree" ]; then
+			# It may not have ended when this one began. Of a copy that OMS made, `free` knew
+			# that it had; of a job there is no file that says so, and the workstation knows.
+			case $tree in "$(cd "$home" && pwd -P)"/trees/*) ;; *) along+=("${one##*/}") ;; esac
+		fi
+	done < <(users "$tree")
+	later+=("${along[@]}")
+	[ ${#later[@]} = 0 ] || say later "${later[@]:0:20}"
+	sub=$(cat "$run/sub" 2>/dev/null)
+	# Patterns, with no splitting at spaces: from where it ran, then from the top.
 	IFS=
 	shopt -s nullglob globstar
-	kept=()
+	roots=() since=()
+	# What comes by itself, MOST bytes of it, begins with the log. Of the rest only what
+	# changed since the run got its copy: the others are of the commit or an earlier run.
+	if [ -n "$MOST" ]; then
+		since=(-newercm "$run/tree")
+		[ -s "$run/slurm" ] || LOGS=$run/out
+		while read -r one; do
+			if [ -f "$one" ]; then roots+=("$one"); elif [ -n "$one" ] && [ ! -e "$one" ]; then say bad absent "$one"; fi
+		done < <(printf '%s\n' "$LOGS")
+	fi
 	for pattern in "${PATHS[@]}"; do
-		files=("$pattern")
-		[ -e "$pattern" ] || files=($pattern)
-		[ -e "${files[0]}" ] || no "nothing there matches $pattern"
-		kept+=("${files[@]}")
+		[ -z "$MOST" ] || [ "${pattern:0:1}" != '!' ] || continue
+		for dir in "./${sub:+$sub/}" ./; do
+			case $pattern in /*) dir= ;; esac
+			hits=("$dir$pattern")
+			[ -e "$hits" ] || [ -L "$hits" ] || hits=("$dir"$pattern)
+			[ ! -e "$hits" ] && [ ! -L "$hits" ] || break
+			hits=()
+		done
+		if [ ${#hits[@]} = 0 ]; then
+			[ -n "$MOST" ] || no "nothing there matches $pattern"
+			[ -z "$STRICT" ] || say bad "$STRICT" "$pattern"
+		fi
+		roots+=("${hits[@]}")
+		[ ${#roots[@]} -le "$FILES" ] || no "more than $FILES files there match"
+		[ -z "$STRICT" ] || [ ${#hits[@]} = 0 ] ||
+			brings "${hits[@]}" || say bad "$STRICT" "$pattern"
 	done
 	unset IFS
-	size=$(du -cbL -- "${kept[@]}" 2>/dev/null | tail -n 1 | cut -f1)
-	[ "${size:-0}" -le "$MOST" ] || no "that is $((size >> 20)) MB, and $((MOST >> 20)) MB is the most"
-	say files
-	tar -chf - -- "${kept[@]}"
-	say end $?
+	# `find` would take no root for all that is here.
+	[ ${#roots[@]} != 0 ] || {
+		say end 0
+		exit 0
+	}
+	# Names from the top, or whole ones, each once. After an empty one comes how `find`
+	# ended and what it said.
+	declare -A seen had has sent
+	send=() count=0 code= words=
+	while IFS= read -r -d '' one; do
+		[ -n "$one" ] || {
+			IFS= read -r -d '' code
+			IFS= read -r -d '' words
+			break
+		}
+		while [[ $one == ./* ]]; do one=${one#./}; done
+		while [[ $one == *//* ]]; do one=${one//\/\//\/}; done
+		[ -n "$one" ] && [ -z "${seen[$one]}" ] && wanted "$one" || continue
+		seen[$one]=1
+		if [[ $one == *[[:cntrl:]]* ]]; then
+			say bad name "$(printf %q "$one")"
+		elif [ ! -e "$one" ]; then
+			say bad dangling "$one"
+		elif [ ! -r "$one" ]; then
+			say bad unreadable "$one"
+		else
+			send+=("$one")
+		fi
+		count=$((count + 1))
+		[ $count -le "$FILES" ] || no "more than $FILES files there match"
+	done < <(
+		{ words=$(LC_ALL=C timeout 600 find -L "${roots[@]}" \( -type f -o -type l \) "${since[@]}" -print0 2>&1 >&3); } 3>&1
+		printf '\0%s\0%s\0' $? "$words"
+	)
+	case $code in
+	0 | 1) ;;
+	124) no "listing the files there took more than 10 minutes" ;;
+	*) no "\`find\` cannot list the files there (exit code $code)" ;;
+	esac
+	# What it could not enter. A link back to a directory above it hides no file.
+	while IFS= read -r one; do
+		case $one in '' | *"File system loop detected"*) continue ;; esac
+		[[ $one =~ ^find:\ \'(\./)*(.*)\':\ [^:]*$ ]] && one=${BASH_REMATCH[2]}
+		wanted "$one" || continue
+		say bad unreadable "$one"
+		count=$((count + 1))
+		[ $count -le "$FILES" ] || no "more than $FILES files there match"
+	done < <(printf '%s\n' "$words")
+	[ $count != 0 ] || [ -n "$MOST" ] || no "there is no file in what matches"
+	while IFS= read -r one; do
+		[[ $one =~ ^([0-9]+\ -?[0-9]+\ [0-9-]+)\ (.*)$ ]] && had[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
+	done < <(printf '%s\n' "$HAVE")
+	measure
+	listed=("${send[@]}") send=() offsets=() need=0 left=${MOST:-0}
+	for one in "${listed[@]}"; do
+		now=${has[$one]} old=${had[$one]} offset=0
+		case $old in
+		*" -")
+			# What came whole is not sent again, whatever is there now.
+			if [ "$old" = "$now -" ]; then say same "$one"; else say differs "$one"; fi
+			left=$((left - ${old%% *}))
+			continue
+			;;
+		"$now "*) offset=${old##* } ;;
+		esac
+		[ -n "$now" ] || {
+			say bad unreadable "$one"
+			continue
+		}
+		[ -z "$MOST" ] || [ "${now% *}" -le "$left" ] || {
+			say stays "$now" "$one"
+			continue
+		}
+		left=$((left - ${now% *}))
+		send+=("$one") offsets+=("$offset") sent[$one]=$now
+		need=$((need + ${now% *} - offset))
+	done
+	[ "$need" -le "$ROOM" ] || no "$(((need >> 20) + 1)) MB are to come, and the disk here has room for $((ROOM >> 20)) MB"
+	hash=() sums=()
+	for at in "${!send[@]}"; do
+		one=${send[at]} offset=${offsets[at]}
+		size=${sent[$one]% *}
+		say file ${sent[$one]} "$offset" "$one"
+		[ "$offset" -ge "$size" ] || tail -c "+$((offset + 1))" -- "$one" | head -c "$((size - offset))"
+		# A large file is read a second time only where two connections made it.
+		[ "$size" -gt $((200 << 20)) ] && [ "$offset" = 0 ] || hash+=("$at")
+	done
+	# From `/`, where no setting of a repository counts.
+	at=0
+	while IFS= read -r one; do
+		sums[hash[at]]=$one
+		at=$((at + 1))
+	done < <(for at in "${hash[@]}"; do
+		one=${send[at]}
+		[ "${one:0:1}" = / ] || one=$PWD/$one
+		printf '%s\n' "$one"
+	done | git -C / hash-object --no-filters --stdin-paths 2>/dev/null)
+	measure
+	for at in "${!send[@]}"; do
+		one=${send[at]}
+		id=${sums[at]:--}
+		[ "${sent[$one]}" = "${has[$one]}" ] || id=changed
+		say sum "$id" "$one"
+	done
+	say end 0
 	;;
 storage)
 	command -v git >/dev/null || no "git is not installed there"
@@ -783,20 +1147,16 @@ storage)
 	say end 0
 	;;
 look)
-	mkdir -p "$base" 2>/dev/null
 	say here "${me%% *}"
 	say facts
 	hardware
-	graphics
 	software
-	[ -z "$SLURM" ] || partitions
 	room_of root "$base"
 	room_of data "$DATA"
 	room_of scratch "$SCRATCH"
-	if [ -n "$SLURM" ]; then
-		say nodes
-		nodes
-	fi
+	datasets
+	graphics
+	[ -z "$SLURM" ] || nodes
 	say end 0
 	;;
 esac

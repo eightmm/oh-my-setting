@@ -53,6 +53,21 @@ oms --takeover       # detach the other terminals from it
 oms --new            # another session beside it
 ```
 
+From a laptop, an entry in its `~/.ssh/config` makes that one command. `desk` stands for the
+workstation's name in your Tailscale network, or any address it has; WSL, macOS and the
+OpenSSH of Windows read the same file, and an SSH app on the phone takes the same three values:
+
+```
+Host desk
+  HostName desk.example.ts.net
+  User me
+```
+
+```bash
+ssh -t desk 'bash -lc "oms sessions"'
+ssh -t desk 'bash -lc "oms --session NAME"'
+```
+
 Several terminals can show one session at once, also from inside another tmux. There is
 one Pi behind them, and OMS starts a second one in a directory only when you say `--new`.
 Its window has the size of the terminal you typed in last; with tmux 3.0, as in Ubuntu

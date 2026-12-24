@@ -18,7 +18,7 @@ import { installFooter } from "./footer.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
-import { type Deferred, detached, focused, nextPrompt, Notifier } from "./notify.ts";
+import { type Deferred, detached, focused, LONG_SECONDS, nextPrompt, Notifier } from "./notify.ts";
 import { schedules } from "./schedule.ts";
 import { bridge, later, status } from "./status.ts";
 
@@ -258,6 +258,29 @@ export default function oms(pi: ExtensionAPI): void {
 			approvals: () => consent.describe(),
 			goal: () => goal.line(),
 			replaced: () => replaced(),
+			ended: (work) => {
+				// A background `oms attach` of it ends with it, and is told as that command.
+				const attach = new RegExp(`\\battach\\s+(?:--every[ =]\\d+\\s+)?${work.id}\\b(?![^;&|\\n]*--(?:get|stop|forget))`);
+				const told = (run: Run) =>
+					run.action === "job" && run.status !== "cancelled" && attach.test(run.task) && format.seconds(run) >= LONG_SECONDS && (isLive(run) || (run.finished_at ?? 0) >= work.seen_at);
+				if ([...ended.values(), ...live.values()].filter(ours).some(told)) return;
+				// The same for the background `oms on` that began it and follows it.
+				const began = (run: Run) => run.id === work.started_by && (isLive(run) || (run.finished_at ?? 0) >= work.seen_at);
+				if (!work.slurm && [...ended.values(), ...live.values()].some(began)) return;
+				// By that machine's clock where both ends were read there.
+				const there = !work.slurm && work.began_at && work.ended_at;
+				notifier.ended({
+					id: work.id,
+					action: "remote",
+					status: work.phase === "succeeded" || work.phase === "failed" ? work.phase : "orphaned",
+					created_at: work.started_at,
+					started_at: there ? work.began_at : work.started_at,
+					finished_at: there ? work.ended_at : work.seen_at,
+					task: work.command,
+					remote: work,
+					changed_files: [],
+				} as unknown as Run);
+			},
 		},
 		chosen.hud ?? "auto",
 	);

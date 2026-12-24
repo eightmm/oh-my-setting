@@ -6,9 +6,9 @@ use crate::{
     cache::{self, Reading},
     config::Machine,
     scrub,
-    slurm::{self, Gpus},
+    slurm::{self, Gpus, Partition},
     store::Store,
-    types::Result,
+    types::{Failure, FailureKind, Result},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, time::Duration};
@@ -21,7 +21,7 @@ const LOAD: i64 = 60;
 /// For the whole look, less than another session waits for it.
 const PATIENCE: Duration = Duration::from_secs(45);
 /// Of a kept reading: another shape has another name.
-const SCHEMA: &str = "probe1";
+const SCHEMA: &str = "probe4";
 const SEPARATOR: char = '\u{1f}';
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,11 +42,42 @@ pub enum GpuState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
     pub name: String,
-    /// No program computes on it.
+    /// No program computes on it and at most 1 GB of its memory is in use. None when
+    /// no program is listed and that is not so: in a container the list can come back
+    /// empty.
     pub free: Option<bool>,
+    /// Split into instances (MIG): a program gets one of them and not the card.
+    pub divided: bool,
     pub memory_mb: Option<u64>,
     pub used_mb: Option<u64>,
     pub busy_percent: Option<u64>,
+}
+
+/// Whether so many kilobytes are `size` GB as memory is sold: a card of 24 GB says
+/// 24564 MiB, and a system keeps some of its own.
+pub fn holds(kb: u64, size: u64) -> bool {
+    u128::from(kb) * 1024 >= u128::from(size) * 1_000_000_000
+}
+
+/// A registered dataset as it was found there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Set {
+    /// `SET@VERSION`, as the configuration has it.
+    pub name: String,
+    pub readable: bool,
+    /// Its file VERSION is there and says nothing, or cannot be read.
+    pub nameless: bool,
+    /// The first line of its file VERSION; None without one.
+    pub version: Option<String>,
+}
+
+impl Set {
+    /// Whether it is the version it is registered as; None when it names none.
+    pub fn right(&self) -> Option<bool> {
+        let (_, wanted) = self.name.split_once('@')?;
+        let bare = |v: &str| v.strip_prefix('v').unwrap_or(v).to_string();
+        self.version.as_ref().map(|v| bare(v) == bare(wanted))
+    }
 }
 
 /// A directory of the configuration there.
@@ -58,18 +89,6 @@ pub struct Room {
     pub state: String,
     pub free_kb: Option<u64>,
     pub total_kb: Option<u64>,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Partition {
-    pub name: String,
-    pub up: bool,
-    pub limit: String,
-    /// CPUs that no job has on nodes that take jobs, and all of them.
-    pub cpus_idle: Option<u64>,
-    pub cpus: Option<u64>,
-    /// The least of a node.
-    pub memory_mb: Option<u64>,
 }
 
 /// An account that may be charged, with what Slurm lets it use.
@@ -103,10 +122,16 @@ pub struct Facts {
     pub tools: Option<BTreeMap<String, Option<String>>>,
     pub load: Option<f64>,
     pub memory_free_kb: Option<u64>,
+    /// Where a container or this login may use less than all of it.
+    pub memory_limit_kb: Option<u64>,
     pub rooms: Vec<Room>,
+    /// The registered datasets; one that nobody could tell of is not among them.
+    pub sets: Vec<Set>,
     /// Of the cluster behind it; the fields above are those of the login node.
     pub partitions: Vec<Partition>,
     pub nodes: Vec<Gpus>,
+    /// Why `sinfo` showed neither.
+    pub nodes_error: Option<String>,
     pub accounts: Vec<Account>,
     /// The connection ended before all was said.
     pub incomplete: Option<String>,
@@ -127,6 +152,7 @@ impl Facts {
         let mut ids = Vec::new();
         // Of cards with a program on them, once that was asked for with success.
         let mut busy: Option<Vec<&str>> = None;
+        let (mut divided, mut quotas, mut limits) = (Vec::new(), Vec::new(), Vec::new());
         for line in text.lines() {
             let parts: Vec<_> = line.split(SEPARATOR).collect();
             match parts[..] {
@@ -138,6 +164,13 @@ impl Facts {
                 ["usable", v] => f.usable = whole(v),
                 ["memory", v] => f.memory_kb = whole(v),
                 ["available", v] => f.memory_free_kb = whole(v),
+                // `max`, -1 or a huge number where there is none.
+                ["quota", quota, period] => quotas.extend(whole(quota).zip(whole(period))),
+                ["limit", most, used, cache] => {
+                    let taken = whole(used).zip(whole(cache));
+                    let taken = taken.map(|(used, cache)| used.saturating_sub(cache));
+                    limits.extend(whole(most).map(|most| (most >> 10, taken)));
+                }
                 ["load", v] => f.load = v.trim().parse().ok(),
                 ["gpus", state, detail] => {
                     f.gpu = match state {
@@ -157,6 +190,7 @@ impl Facts {
                         f.cards.push(Card {
                             name: some(name).unwrap_or_else(|| "unknown".into()),
                             free: None,
+                            divided: false,
                             memory_mb: whole(total),
                             used_mb: whole(used),
                             busy_percent: whole(load),
@@ -165,6 +199,7 @@ impl Facts {
                 }
                 ["programs", "read"] => busy = Some(Vec::new()),
                 ["program", id] => busy.get_or_insert_default().push(id.trim()),
+                ["divided", id] => divided.push(id.trim()),
                 ["cuda", v] => f.driver_cuda = some(v),
                 ["tools", "read"] => f.tools = Some(BTreeMap::new()),
                 ["tool", name, version] => {
@@ -177,19 +212,12 @@ impl Facts {
                     free_kb: whole(free),
                     total_kb: whole(total),
                 }),
-                ["partition", name, up, limit, cpus, memory] => {
-                    // Allocated, idle, other and total.
-                    let cpus: Vec<_> = cpus.split('/').map(whole).collect();
-                    let count = |at: usize| cpus.get(at).copied().flatten();
-                    f.partitions.extend(some(name).map(|name| Partition {
-                        name,
-                        up: up == "up",
-                        limit: some(limit).unwrap_or_else(|| "unknown".into()),
-                        cpus_idle: count(1),
-                        cpus: count(3),
-                        memory_mb: whole(memory.trim_end_matches('+')),
-                    }));
-                }
+                ["set", name, state, version] => f.sets.extend(some(name).map(|name| Set {
+                    name,
+                    readable: state != "missing",
+                    nameless: state == "nameless",
+                    version: some(version),
+                })),
                 ["account", name, partition, qos] => {
                     f.accounts.extend(some(name).map(|name| Account {
                         name,
@@ -201,7 +229,24 @@ impl Facts {
             }
         }
         for (card, id) in f.cards.iter_mut().zip(&ids) {
-            card.free = busy.as_ref().map(|b| !b.contains(&id.as_str()));
+            card.divided = divided.contains(&id.as_str());
+            let idle = card.used_mb.is_some_and(|mb| mb <= 1024) && !card.divided;
+            card.free = busy.as_ref().and_then(|b| match b.contains(&id.as_str()) {
+                // Another part of a divided one may be free.
+                true => (!card.divided).then_some(false),
+                false => idle.then_some(true),
+            });
+        }
+        let quotas = quotas.into_iter().filter(|(_, period)| *period > 0);
+        let quota = quotas.map(|(quota, period)| quota.div_ceil(period)).min();
+        f.usable = f.usable.into_iter().chain(quota).min();
+        for (most, taken) in limits {
+            if f.memory_kb.is_none_or(|all| most >= all) {
+                continue;
+            }
+            f.memory_limit_kb = f.memory_limit_kb.into_iter().chain([most]).min();
+            let left = taken.map(|taken| most.saturating_sub(taken >> 10));
+            f.memory_free_kb = left.and_then(|left| Some(f.memory_free_kb?.min(left)));
         }
         f
     }
@@ -226,8 +271,9 @@ impl Facts {
         out.extend(self.memory_kb.map(|kb| format!("{} memory", gb(kb))));
         out.extend(self.kinds());
         match self.gpu {
-            GpuState::NoTool | GpuState::Fails => out.push("a GPU that does not answer".into()),
-            GpuState::None => out.push("no GPU".into()),
+            GpuState::NoTool => out.push("an NVIDIA GPU without nvidia-smi".into()),
+            GpuState::Fails => out.push("GPU unknown (nvidia-smi fails)".into()),
+            GpuState::None => out.push("no NVIDIA GPU".into()),
             GpuState::Works | GpuState::Unknown => {}
         }
         out.join(", ")
@@ -260,8 +306,9 @@ impl Facts {
             old(LOAD),
         ));
         out.push(format!(
-            "memory {}, available {}{}",
+            "memory {}{}, available {}{}",
             self.memory_kb.map_or_else(unknown, gb),
+            (self.memory_limit_kb).map_or(String::new(), |kb| format!(", {} of it yours", gb(kb))),
             self.memory_free_kb.map_or_else(unknown, gb),
             old(LOAD),
         ));
@@ -270,6 +317,7 @@ impl Facts {
             GpuState::Works => {
                 let used = self.cards.iter().map(|c| {
                     let state = match c.free {
+                        _ if c.divided => "divided into smaller ones (MIG)",
                         Some(true) => "free",
                         Some(false) => "in use",
                         None => "use unknown",
@@ -329,19 +377,24 @@ impl Facts {
                 ),
             });
         }
-        for p in &self.partitions {
-            out.push(format!(
-                "partition {}{}: {} of {} CPUs idle{}, {} a node, limit {}",
-                p.name,
-                if p.up { "" } else { " (down)" },
-                number(p.cpus_idle),
-                number(p.cpus),
-                old(LOAD),
-                p.memory_mb.map_or_else(unknown, |mb| gb(mb << 10)),
-                p.limit,
-            ));
+        if !self.sets.is_empty() {
+            let all = self.sets.iter().map(|s| match (&s.version, s.readable) {
+                (_, false) => format!("{} cannot be read", s.name),
+                (None, _) if s.nameless => format!("{}: its VERSION names none", s.name),
+                (Some(v), _) => format!("{} says it is version {v}", s.name),
+                (None, _) => format!("{} is there, version not checked", s.name),
+            });
+            let all = all.collect::<Vec<_>>().join("; ");
+            out.push(format!("datasets{}: {all}", old(STORAGE)));
         }
-        out.extend(slurm::partitions(&self.nodes));
+        out.extend(self.partitions.iter().map(|p| p.line(old(LOAD))));
+        let gpus = self.nodes.iter().filter(|g| g.total > 0);
+        out.extend(gpus.map(|g| format!("{}{}", g.line(), old(LOAD))));
+        out.extend(
+            self.nodes_error
+                .as_ref()
+                .map(|why| format!("partitions unknown: sinfo: {why}")),
+        );
         let accounts = self.accounts.iter().take(10).map(|a| {
             let only = a.partition.as_ref().map(|p| format!(" on {p}"));
             let qos = (!a.qos.is_empty()).then(|| format!(" (QoS {})", a.qos.join(", ")));
@@ -407,10 +460,26 @@ pub fn fresh(age: i64) -> Fresh {
 fn key(name: &str, m: &Machine) -> String {
     let or = |t: &Option<String>| t.clone().unwrap_or_default();
     let (data, scratch, setup) = (or(&m.data), or(&m.scratch), or(&m.setup));
+    let (host, sets) = (m.host(name), sets(m));
     cache::name(
         SCHEMA,
-        &[name, m.host(name), &m.root, &data, &scratch, &setup],
+        &[
+            name,
+            host,
+            &or(&m.tailscale),
+            &m.root,
+            &data,
+            &scratch,
+            &setup,
+            &sets,
+        ],
     )
+}
+
+/// `SET@VERSION PATH`, one a line.
+fn sets(m: &Machine) -> String {
+    let line = |name: &String| Some(format!("{name} {}\n", m.dataset(name)?));
+    m.datasets.keys().filter_map(line).collect()
 }
 
 /// What is kept of a machine, however old. Nothing connects.
@@ -428,14 +497,28 @@ pub async fn probe(
 ) -> Result<Reading<Facts>> {
     let link = Link::new(store, name, machine);
     let usable = |f: &Facts, age| age < LOAD && f.incomplete.is_none();
-    cache::shared(store, &key(name, machine), now, usable, async |_| {
-        ask(&link).await
-    })
+    cache::shared(
+        store,
+        &key(name, machine),
+        now,
+        usable,
+        async |old: Option<Facts>| {
+            let new = ask(&link).await?;
+            match &new.incomplete {
+                // The whole answer of before says more, with its age.
+                Some(why) if old.is_some_and(|f| f.incomplete.is_none()) => {
+                    Err(Failure::new(FailureKind::TransportError, why.clone()))
+                }
+                _ => Ok(new),
+            }
+        },
+    )
     .await
 }
 
 async fn ask(link: &Link<'_>) -> Result<Facts> {
     let m = link.machine;
+    let sets = sets(m);
     let vars = [
         ("DO", "look"),
         ("PROJECT", "-"),
@@ -443,17 +526,24 @@ async fn ask(link: &Link<'_>) -> Result<Facts> {
         ("SLURM", m.scheduler.map_or("", |_| "1")),
         ("DATA", m.data.as_deref().unwrap_or_default()),
         ("SCRATCH", m.scratch.as_deref().unwrap_or_default()),
+        ("SETS", &sets),
     ];
-    let (mut computer, mut end) = (String::new(), None);
-    let mut said = |line: &str| match line.strip_prefix("here ") {
-        Some(name) => computer = name.into(),
-        None => end = Some(word(line)),
+    let (mut computer, mut end, mut sinfo) = (String::new(), None, None);
+    let mut said = |line: &str| match line.split_once(' ') {
+        Some(("here", name)) => computer = name.into(),
+        Some(("sinfo", code)) => sinfo = code.parse().ok(),
+        _ => end = Some(word(line)),
     };
     let (contact, parts) = link
         .parts(&vars, &["facts", "nodes"], PATIENCE, &mut said)
         .await?;
     let mut facts = Facts::read(parts.get("facts").map_or("", String::as_str));
-    facts.nodes = slurm::gpus(parts.get("nodes").map_or("", String::as_str));
+    let nodes = parts.get("nodes").map_or("", String::as_str);
+    match sinfo.map(|code| slurm::sinfo(code, nodes)) {
+        Some(Ok(nodes)) => (facts.nodes, facts.partitions) = (nodes.gpus, nodes.partitions),
+        Some(Err(why)) => facts.nodes_error = Some(why),
+        None => {}
+    }
     facts.computer = scrub::plain(&computer).into_owned();
     match settled(contact, end) {
         Ok(_) => Ok(facts),
@@ -474,9 +564,11 @@ mod tests {
     fn what_a_machine_does_not_say_stays_unknown() {
         let text = "arch~x86_64\ncpu~\ncores~0\nthreads~8\ngpus~works~\n\
             gpu~G1, NVIDIA A100, 40960, 1024, 7, 550.1\ngpu~G2, NVIDIA A100, 40960, 0, [N/A], 550.1\n\
-            gpu~G3, RTX 6000, [N/A], [N/A], 0, 550.1\nprograms~read\nprogram~G1\ncuda~12.4\ntool~python3~3.12.1\n\
+            gpu~G3, RTX 6000, [N/A], 0, 0, 550.1\ngpu~G4, RTX 6000, [N/A], 22528, 0, 550.1\n\
+            programs~read\nprogram~G1\ncuda~12.4\ntool~python3~3.12.1\n\
+            set~a@1~readable~v1\nset~b@2~readable~\nset~c@3~missing~\nset~d@4~nameless~\n\
             room~data~missing~~\nroom~root~writable~2097152~20971520\n\
-            partition~gpu~up~1-00:00:00~6/2/0/8~64000+\naccount~lab~~normal,long\nnew~1~2~3";
+            account~lab~~normal,long\nnew~1~2~3";
         let f = Facts::read(&text.replace('~', "\u{1f}"));
         assert_eq!(
             (f.cores, &f.cpu, f.memory_kb, f.load),
@@ -484,32 +576,52 @@ mod tests {
         );
         assert_eq!(
             f.kinds(),
-            ["2 x NVIDIA A100 (40 GB)", "1 x RTX 6000 (memory unknown)"]
+            ["2 x NVIDIA A100 (40 GB)", "2 x RTX 6000 (memory unknown)"]
         );
-        assert_eq!((f.cards[1].busy_percent, f.cards[2].used_mb), (None, None));
+        assert_eq!((f.cards[1].busy_percent, f.cards[3].free), (None, None));
+        let right: Vec<_> = f.sets.iter().map(Set::right).collect();
+        assert_eq!(right, [Some(true), None, None, None]);
+        // One instance of a divided card is in use: the others may be free.
+        let split = "gpus~works~\ngpu~G1, NVIDIA A100, 40960, 4096, 7, 550.1\ndivided~G1\n\
+            programs~read\nprogram~G1";
         assert_eq!(
-            (f.partitions[0].cpus_idle, f.partitions[0].cpus),
-            (Some(2), Some(8))
+            Facts::read(&split.replace('~', "\u{1f}")).cards[0].free,
+            None
         );
+        assert!(holds(24_564 << 10, 24) && !holds(24_564 << 10, 26));
         let now = f.lines(0, false).join("\n");
         for part in [
             "CPU unknown: unknown cores, 8 threads, load unknown",
             "memory unknown, available unknown",
-            "driver 550.1 (runs CUDA up to 12.4); in use, 1.0 GB used, 7% busy | free, 0.0 GB used | free, 0% busy",
+            "driver 550.1 (runs CUDA up to 12.4); in use, 1.0 GB used, 7% busy | free, 0.0 GB used | free, 0.0 GB used, 0% busy | use unknown, 22 GB used, 0% busy",
             "no CUDA toolkit found",
             "data is not there",
+            "datasets: a@1 says it is version v1; b@2 is there, version not checked; c@3 cannot be read; d@4: its VERSION names none",
             "root: 2.0 GB of 20 GB free",
-            "partition gpu: 2 of 8 CPUs idle, 62 GB a node, limit 1-00:00:00",
             "accounts: lab (QoS normal, long)",
         ] {
             assert!(now.contains(part), "{part}\n{now}");
         }
         let later = f.lines(3600, true).join("\n");
         assert!(
-            later.contains("2 of 8 CPUs idle then") && later.contains("login node"),
+            later.contains("load unknown then") && later.contains("login node"),
             "{later}"
         );
         assert!(later.contains("root: 2.0 GB of 20 GB free then"), "{later}");
+        let rows = "gpu~up~mixed~2/2/0/4~64000~0~gpu:a100:4~gpu:a100:1~1-00:00:00~";
+        let nodes = slurm::nodes(&rows.replace('~', "\u{1f}"));
+        let cluster = Facts {
+            nodes: nodes.gpus,
+            partitions: nodes.partitions,
+            ..Facts::default()
+        };
+        let now = cluster.lines(3600, true).join("\n");
+        for part in [
+            "partition gpu: 2 of 4 CPUs idle then, 62 GB a node, limit 1-00:00:00",
+            "gpu: 3 of 4 a100 GPUs free on 1 nodes, at most 3 on one, limit 1-00:00:00 then",
+        ] {
+            assert!(now.contains(part), "{part}\n{now}");
+        }
         let smi = Facts::read("gpus\u{1f}fails\u{1f}no driver");
         assert!(
             smi.lines(0, false)

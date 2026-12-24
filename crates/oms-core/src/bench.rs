@@ -43,6 +43,9 @@ pub struct Record {
     /// The kind of GPU Slurm gave the job, as `a100`; unknown where it named none.
     #[serde(default)]
     pub gpu_type: Option<String>,
+    /// What `oms on --data` gave the run, whatever the conditions say.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<remote::Dataset>,
     /// The commit that was checked out, and the files that differed from it.
     pub commit: Option<String>,
     pub changed: usize,
@@ -458,14 +461,15 @@ pub async fn project(cwd: &Path) -> Result<(String, String)> {
 
 /// The commit, how many files differ from it, and the tree of the files as they are.
 pub async fn identify(cwd: &Path, store: &Store) -> Result<(String, usize, String)> {
-    // As it goes to another machine, without the files that stay here, so that a run
-    // there and here on the same code have the same tree.
+    // As it goes to another machine, without the new private files, so that a run
+    // there and here on the same code have the same tree. An edit of a private file
+    // stays here but was used here: it is part of the code of a run here.
     let index = store.bench().join(format!("{}.index", std::process::id()));
     let sent = workspace::sendable(cwd, &index).await;
     let _ = std::fs::remove_file(&index);
     let sent = sent?;
-    let tree = workspace::tree(&sent.repo, &sent.commit).await?;
-    Ok((sent.head, sent.changed, tree))
+    let tree = workspace::tree(&sent.repo, &sent.here).await?;
+    Ok((sent.head, sent.changed + sent.edited, tree))
 }
 
 fn file(store: &Store, key: &str) -> std::path::PathBuf {
@@ -480,20 +484,11 @@ pub fn load(store: &Store, key: &str) -> Vec<Record> {
         .collect()
 }
 
-/// An activity hint, not a measurement. Use the same key as `project` only
-/// where the main worktree's common directory is unambiguous without Git.
+/// An activity hint, not a measurement.
 pub(crate) fn activity(store: &Store, root: &Path, since: i64, now: i64) -> Option<i64> {
     use std::io::{Read, Seek, SeekFrom};
     const TAIL: u64 = 16 * 1024;
-    if !root.is_absolute() {
-        return None;
-    }
-    let git = root.join(".git");
-    if !git.is_dir() || git.canonicalize().ok()? != git {
-        return None;
-    }
-    let key = remote::place(root.file_name()?.to_str()?, &git);
-    let path = file(store, &key);
+    let path = file(store, &crate::projects::key(root)?);
     if !path.symlink_metadata().ok()?.is_file() {
         return None;
     }
@@ -592,7 +587,15 @@ pub fn allocated(rows: &[slurm::Job]) -> (Option<u64>, Option<String>) {
     (one(rows.iter().map(|j| j.gpus)), one(kinds))
 }
 
-/// What the user gave that differs from what Slurm gave the job.
+/// The conditions that a run's dataset states; a version nobody checked is unknown.
+pub fn data_conditions(dataset: &remote::Dataset) -> BTreeMap<String, String> {
+    let (set, version) = dataset.id.split_once('@').unwrap_or((&dataset.id, ""));
+    let version = if dataset.checked { version } else { "unknown" };
+    let all = [("dataset", set), ("dataset_version", version)];
+    all.map(|(key, value)| (key.into(), value.into())).into()
+}
+
+/// What the user gave that differs from what Slurm gave the job, or from its dataset.
 pub fn disagreements(r: &Record) -> Vec<String> {
     let given = |key: &str| r.conditions.get(key);
     let mut out = Vec::new();
@@ -609,6 +612,16 @@ pub fn disagreements(r: &Record) -> Vec<String> {
         out.push(format!(
             "gpu_model {said} was given; Slurm gave the job {kind}"
         ));
+    }
+    if let Some(dataset) = &r.dataset {
+        let (set, version) = dataset.id.split_once('@').unwrap_or((&dataset.id, ""));
+        for (key, ran) in [("dataset", set), ("dataset_version", version)] {
+            let said = given(key).filter(|s| known(s) && !s.eq_ignore_ascii_case(ran));
+            out.extend(said.map(|said| format!("{key} {said} was given; the run had {dataset}")));
+        }
+        if !dataset.checked {
+            out.push(format!("the run had {dataset}: it names none there"));
+        }
     }
     out
 }
@@ -1452,6 +1465,7 @@ mod tests {
             job: None,
             gpus: None,
             gpu_type: None,
+            dataset: None,
             commit: Some(commit.into()),
             changed: 0,
             tree: None,
@@ -2291,6 +2305,13 @@ mod tests {
         );
         given.conditions.insert("gpu_model".into(), "A100".into());
         assert!(disagreements(&given).is_empty());
+        // A version that nobody checked compares as unknown.
+        let id = "casf@2016".to_string();
+        let mut dataset = remote::Dataset { id, checked: true };
+        let version = |d: &remote::Dataset| data_conditions(d)["dataset_version"].clone();
+        assert_eq!(version(&dataset), "2016");
+        dataset.checked = false;
+        assert!(!known(&version(&dataset)));
     }
 
     #[test]

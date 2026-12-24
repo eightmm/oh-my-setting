@@ -140,6 +140,40 @@ impl<'a> Link<'a> {
         }
     }
 
+    /// The device that the machine's `tailscale` means, once it was seen.
+    pub(super) fn device(&self) -> Option<String> {
+        machines::device(self.store, self.name, self.machine.tailscale.as_ref()?)
+    }
+
+    /// Whether the machine is still the device that this ran on, as far as is known.
+    pub(super) fn holds(&self, record: &super::Record) -> bool {
+        let Some((then, wanted)) = record.device.as_ref().zip(self.machine.tailscale.as_ref())
+        else {
+            return true;
+        };
+        // One that was not seen yet is known only where the configuration has its id.
+        self.device().as_ref().unwrap_or(wanted) == then
+    }
+
+    /// Refuses what is about a run on the device that had this machine's name before.
+    pub(super) fn held(&self, record: &super::Record) -> Result<()> {
+        if self.holds(record) {
+            return Ok(());
+        }
+        let (id, name) = (&record.id, self.name);
+        if self.device().is_none() {
+            return Err(Failure::invalid(format!(
+                "Tailscale cannot tell now whether {name} is still the device that {id} was \
+                 started on; try again when it answers"
+            )));
+        }
+        let then = record.device.as_deref().unwrap_or_default();
+        Err(Failure::invalid(format!(
+            "{id} was started on the device that was {name} before ({then}); \
+             `oms attach {id} --forget` drops its record"
+        )))
+    }
+
     /// Runs the script there. `said` gets its words, `bytes` what comes between.
     pub(crate) async fn contact(
         &self,
@@ -148,6 +182,8 @@ impl<'a> Link<'a> {
         said: &mut (dyn FnMut(&str) + Send),
         bytes: &mut (dyn FnMut(&[u8]) -> bool + Send),
     ) -> Result<Contact> {
+        // What another device says would be taken for this machine's.
+        machines::same_device(self.store, self.name, self.machine).await?;
         let mark = format!("oms-v2-{:016x}", fresh());
         let root = sh(&self.machine.root);
         let setup = sh(self.machine.setup.as_deref().unwrap_or_default());
@@ -156,7 +192,10 @@ impl<'a> Link<'a> {
             text += &format!("{name}={}\n", sh(value));
         }
         let paths: Vec<_> = paths.iter().map(|p| sh(p)).collect();
-        text += &format!("PATHS=({})\n{SCRIPT}", paths.join(" "));
+        text += &format!("PATHS=({})\n", paths.join(" "));
+        // Each connection sends all of it; its comments are only for whoever reads the file.
+        let code = |line: &&str| !line.trim_start_matches('\t').starts_with("# ");
+        text.extend(SCRIPT.split_inclusive('\n').filter(code));
         // Any login shell reads the one word of this. The script itself comes as input: on
         // a command line every user there could read it. It is a function so that nothing
         // of it runs before all of it has arrived, and nothing in it can read the rest.
@@ -324,14 +363,23 @@ impl<'a> Link<'a> {
     }
 }
 
+/// When something began and ended, by that machine's clock.
+pub(super) type Span = (Option<i64>, Option<i64>);
+
 /// What the script says besides the bytes it passes on.
 pub(super) enum Word {
     /// It knows the command: the commit, files that differ, the computer, the directory.
     At(String, usize, String, String),
+    /// Its dataset names the version that was asked for.
+    Checked,
     /// It lacks the commit; this is where it goes.
     Need(String),
     End(i32),
-    Lost,
+    /// When the command began and ended; its `End` follows.
+    Ran(Span),
+    /// Gone without an exit code. Of a submission nobody heard back from, what the queue
+    /// showed: `none`, `many`, `abroad`, or nothing when nobody could read it.
+    Lost(String),
     Never,
     No(String),
     /// Slurm did not take the job.
@@ -340,15 +388,36 @@ pub(super) enum Word {
     Note(String),
     /// The number Slurm gave.
     Job(String),
-    /// How a command ended that nobody follows.
-    Run(String, Option<i32>),
+    /// How a command stands that nobody follows, its exit code, `lost`, `alive` or
+    /// `never`, and when it began and ended.
+    Run(String, String, Span),
     /// The machine's clock, in Unix seconds.
     Clock(i64),
+    /// Bytes of a file follow: its size and time, how many of them were here, its name.
+    File(u64, i64, u64, String),
+    /// A file that came whole before: there it is still the same, or it is not.
+    Same(String),
+    Differs(String),
+    /// A file that cannot be sent: why, and its name.
+    Bad(String, String),
+    /// A file over what may come by itself: its size and time, and its name.
+    Stays(u64, i64, String),
+    /// What Git calls the content of a file that was sent, `-` or `changed`, and its name.
+    Sum(String, String),
+    /// Runs that used the same copy since.
+    Later(String),
     Other,
 }
 
 pub(super) fn word(line: &str) -> Word {
     let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
+    let text = || scrub::visible(&scrub::redact(rest), false);
+    // `-` for what left no trace.
+    let span = |words: &str| {
+        let mut times = words.split(' ').map(|w| w.trim().parse().ok());
+        let mut next = || times.next().flatten();
+        (next(), next())
+    };
     match what {
         "at" => {
             let mut parts = rest.splitn(4, ' ').map(String::from);
@@ -357,18 +426,45 @@ pub(super) fn word(line: &str) -> Word {
             Word::At(commit, changed.trim().parse().unwrap_or(0), next(), next())
         }
         "need" => Word::Need(rest.into()),
-        "end" => rest.trim().parse().map_or(Word::Lost, Word::End),
-        "lost" => Word::Lost,
+        "end" => (rest.trim().parse()).map_or_else(|_| Word::Lost(String::new()), Word::End),
+        "lost" => Word::Lost(rest.trim().into()),
         "never" => Word::Never,
-        "no" => Word::No(rest.into()),
-        "refused" => Word::Not(rest.into()),
-        "note" => Word::Note(rest.into()),
+        "checked" => Word::Checked,
+        "ran" => Word::Ran(span(rest)),
+        "no" => Word::No(text()),
+        "refused" => Word::Not(text()),
+        "note" => Word::Note(text()),
         "job" => Word::Job(rest.trim().into()),
         "clock" => rest.trim().parse().map_or(Word::Other, Word::Clock),
         "run" => {
-            let (id, code) = rest.split_once(' ').unwrap_or((rest, ""));
-            Word::Run(id.into(), code.trim().parse().ok())
+            let (id, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+            let (how, times) = rest.split_once(' ').unwrap_or((rest, ""));
+            Word::Run(id.into(), how.trim().into(), span(times))
         }
+        "file" => {
+            let mut parts = rest.splitn(4, ' ');
+            let mut next = || parts.next().unwrap_or_default();
+            match (next().parse(), next().parse(), next().parse()) {
+                (Ok(size), Ok(time), Ok(from)) => Word::File(size, time, from, next().into()),
+                _ => Word::Other,
+            }
+        }
+        "stays" => {
+            let mut parts = rest.splitn(3, ' ');
+            let mut next = || parts.next().unwrap_or_default();
+            match (next().parse(), next().parse()) {
+                (Ok(size), Ok(time)) => Word::Stays(size, time, next().into()),
+                _ => Word::Other,
+            }
+        }
+        "same" => Word::Same(rest.into()),
+        "differs" => Word::Differs(rest.into()),
+        "bad" | "sum" => {
+            let (first, name) = rest.split_once(' ').unwrap_or((rest, ""));
+            let of = if what == "bad" { Word::Bad } else { Word::Sum };
+            of(first.into(), name.into())
+        }
+        "later" => Word::Later(rest.into()),
         _ => Word::Other,
     }
 }
@@ -378,7 +474,7 @@ pub(super) fn settled(contact: Contact, heard: Option<Word>) -> Result<Progress>
     let trouble = |why: String| Err(Failure::new(FailureKind::TransportError, why));
     match (contact, heard) {
         (Contact::Said, Some(Word::End(code))) => Ok(Progress::Ended(code)),
-        (Contact::Said, Some(Word::Lost)) => Ok(Progress::Lost),
+        (Contact::Said, Some(Word::Lost(_))) => Ok(Progress::Lost),
         (Contact::Said, Some(Word::Never)) => Err(Failure::invalid("it never started there")),
         (Contact::Said, Some(Word::No(why))) => Err(Failure::invalid(why)),
         (Contact::Said, _) => trouble("no clear answer".into()),

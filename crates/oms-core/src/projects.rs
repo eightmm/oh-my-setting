@@ -4,6 +4,7 @@
 use crate::{
     bench,
     goal::State,
+    remote,
     runs::orphaned,
     store::Store,
     types::{Action, RunRecord, RunStatus},
@@ -76,8 +77,8 @@ pub struct Session {
 
 #[derive(Debug, Serialize)]
 pub struct Project {
-    /// The main worktree, or the directory outside Git; a remote job's project name
-    /// where not exactly one project here has that name.
+    /// The main worktree, or the directory outside Git; the [`key`] of a remote job's
+    /// project that is not seen here.
     pub root: String,
     pub name: String,
     pub current: bool,
@@ -214,38 +215,45 @@ fn clean(path: &Path) -> PathBuf {
     out
 }
 
-/// The project a run belongs to; a remote job keeps only its project's name.
-fn root_of(run: &RunRecord) -> PathBuf {
-    place(Path::new(&run.cwd)).0
+/// The project a run belongs to; a remote job's is known by its [`key`] alone.
+fn home(run: &RunRecord) -> Place {
+    match &run.remote {
+        Some(job) => (PathBuf::from(&job.place), None),
+        None => place(Path::new(&run.cwd)),
+    }
 }
 
-/// The one project here named as a remote job's project, if exactly one is.
-fn named<'a>(name: &Path, roots: impl Iterator<Item = &'a PathBuf>) -> Option<PathBuf> {
-    let mut found = roots.filter(|r| r.is_absolute() && r.file_name() == Some(name.as_os_str()));
-    let first = found.next()?;
-    found.all(|r| r == first).then(|| first.clone())
+/// What `remote::place` makes of a project, from its root and without asking Git:
+/// the key of its remote jobs and benchmark records.
+pub(crate) fn key(root: &Path) -> Option<String> {
+    if !root.is_absolute() {
+        return None;
+    }
+    let git = root.join(".git");
+    let common = match fs::metadata(&git) {
+        // A submodule's, for one, is elsewhere.
+        Ok(meta) if meta.is_file() => root.join(marker(&git, &meta)?.strip_prefix("gitdir: ")?),
+        Ok(_) => git,
+        // A bare repository.
+        Err(_) => root.to_path_buf(),
+    };
+    let common = common.canonicalize().ok()?;
+    let named = match common.file_name()?.to_str()? {
+        ".git" => common.parent()?,
+        _ => &common,
+    };
+    Some(remote::place(named.file_name()?.to_str()?, &common))
 }
 
 /// Keeps the runs of the project that holds `cwd`, its worktrees' and its remote
-/// jobs' too. A remote job is joined by the projects with runs this week, which
-/// `overview` sees too. Pass the full list, before filtering by session or limit.
-pub fn keep(store: &Store, cwd: &str, runs: &mut Vec<RunRecord>) {
+/// jobs' too.
+pub fn keep(cwd: &str, runs: &mut Vec<RunRecord>) {
     let root = place(Path::new(cwd)).0;
-    // Only a remote job with this exact name can join this project. Check for
-    // other projects of that name against the same snapshot, not a second scan.
-    let remote = root.file_name().filter(|&name| {
-        if !root.is_absolute() || !runs.iter().any(|r| Path::new(&r.cwd).as_os_str() == name) {
-            return false;
-        }
-        let since = crate::now() - WEEK;
-        let week: Vec<_> = runs
-            .iter()
-            .filter(|r| young(&store.dir(&r.id), &r.id, since))
-            .map(root_of)
-            .collect();
-        named(Path::new(name), week.iter().chain([&root])).is_some()
+    let key = key(&root).map(PathBuf::from);
+    runs.retain(|r| {
+        let home = home(r).0;
+        home == root || Some(home) == key
     });
-    runs.retain(|r| Some(Path::new(&r.cwd).as_os_str()) == remote || root_of(r) == root);
 }
 
 #[derive(Deserialize)]
@@ -268,6 +276,8 @@ struct At {
 
 #[derive(Default)]
 struct Gathered {
+    /// Of a remote job's project, whose root is not known.
+    name: Option<String>,
     counts: Counts,
     worktrees: BTreeSet<PathBuf>,
     ids: Ids,
@@ -286,8 +296,9 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
     let mut all: BTreeMap<PathBuf, Gathered> = BTreeMap::new();
     for mut run in store.recent(now - WEEK) {
         orphaned(&mut run);
-        let (root, worktree) = place(Path::new(&run.cwd));
+        let (root, worktree) = home(&run);
         let g = all.entry(root).or_default();
+        g.name = run.remote.as_ref().map(|job| job.project.clone());
         g.active_at = g.active_at.max(run.finished_at.unwrap_or(run.created_at));
         let recent = run.finished_at.is_some_and(|at| at >= now - DAY);
         count(&mut g.counts, &run, recent);
@@ -342,14 +353,17 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
         let open = open || g.goals.active + g.goals.paused > 0;
         open || !root.starts_with(&scratch) || root.exists()
     });
-    // A remote job joins the project here of its name, where only one has it.
+    // A remote job joins its project here, by the key both have and not by a name that
+    // another may have too.
     let away: Vec<PathBuf> = all.keys().filter(|k| k.is_relative()).cloned().collect();
+    let here = all.keys().filter(|_| !away.is_empty());
+    let here: Vec<_> = here.filter_map(|r| Some((key(r)?, r.clone()))).collect();
     for name in away {
-        let Some(local) = named(&name, all.keys()) else {
+        let Some((_, local)) = here.iter().find(|(key, _)| Path::new(key) == name) else {
             continue;
         };
         let away = all.remove(&name).unwrap_or_default();
-        let g = all.entry(local).or_default();
+        let g = all.entry(local.clone()).or_default();
         merge(&mut g.counts, &away.counts);
         g.ids.live.extend(away.ids.live);
         g.ids.failed.extend(away.ids.failed);
@@ -359,10 +373,10 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
     let mut projects: Vec<Project> = all
         .into_iter()
         .map(|(root, g)| {
-            let name = root.file_name().map_or_else(
-                || root.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            );
+            let name = g.name.unwrap_or_else(|| {
+                let name = root.file_name().unwrap_or(root.as_os_str());
+                name.to_string_lossy().into_owned()
+            });
             let mut ids = g.ids;
             ids.live.truncate(IDS);
             ids.failed.truncate(IDS);
@@ -687,8 +701,19 @@ mod tests {
         let mut judged = run(&repo, RunStatus::Succeeded, 90, Action::Delegate);
         judged.patch = Some("p".into());
         judged.verdict = Some(Verdict::Accepted);
-        let mut remote = run(&repo, RunStatus::Running, 30, Action::Remote);
-        remote.cwd = "repo".into();
+        // As a remote job of the `repo` whose objects are in `git`.
+        let far = |mut r: RunRecord, git: &Path| {
+            let place = remote::place("repo", git);
+            let job = serde_json::json!({"id": r.id, "machine": "lab", "project": "repo",
+                "place": place, "command": "x", "started_at": 1, "seen_at": 1,
+                "progress": {"state": "running"}, "head": null, "changed": 0, "commit": null,
+                "changed_there": 0, "directory": null, "computer": null, "slurm": null});
+            r.remote = Some(serde_json::from_value(job).unwrap());
+            r.cwd = "repo".into();
+            r
+        };
+        let remote = run(&repo, RunStatus::Running, 30, Action::Remote);
+        let remote = far(remote, &repo.join(".git"));
         let save = |r: RunRecord| {
             store.make_dir(&r.id).unwrap();
             store.save(&r).unwrap();
@@ -827,36 +852,32 @@ mod tests {
         // directory that only starts like it.
         let listed = |cwd: &str| {
             let mut runs = store.list().unwrap();
-            keep(&store, cwd, &mut runs);
+            keep(cwd, &mut runs);
             runs.len()
         };
-        assert_eq!(
-            (listed(&s(&repo)), listed(&s(&near)), listed("repo")),
-            (9, 1, 1)
-        );
+        assert_eq!((listed(&s(&repo)), listed(&s(&near))), (9, 1));
 
-        // An old namesake does not count until its record changes again.
+        // A namesake has its own remote jobs, and so has one that is not seen here. A
+        // submodule's objects are not below its own directory.
         let twin = top.join("elsewhere/repo");
         repo_at(&twin);
-        let old = run(&twin, RunStatus::Succeeded, 8 * DAY, Action::Delegate);
-        let record = store.dir(&old.id).join("run.json");
-        save(old);
-        let file = fs::File::options().write(true).open(record).unwrap();
-        file.set_modified(SystemTime::now() - Duration::from_secs(8 * DAY as u64))
-            .unwrap();
-        assert_eq!(listed(&s(&repo)), 9);
-        file.set_modified(SystemTime::now()).unwrap();
+        save(run(&twin, RunStatus::Succeeded, 40, Action::Delegate));
+        let lost = top.join("lost/repo/.git");
+        for git in [twin.join(".git"), lost.clone()] {
+            save(far(run(&twin, RunStatus::Running, 9, Action::Remote), &git));
+        }
+        let modules = repo.join(".git/modules/m");
+        fs::create_dir_all(&modules).unwrap();
+        assert_eq!(key(&module), Some(remote::place("m", &modules)));
         let all = overview(&store, &s(&plain), vec![session], now);
-        let away = all
-            .iter()
-            .find(|p| p.root == "repo")
-            .expect("a row of its own");
-        assert_eq!((away.counts.running, away.current), (1, false));
-        assert_eq!(all.iter().filter(|p| p.name == "repo").count(), 3);
-        assert_eq!(
-            (listed(&s(&repo)), listed(&s(&twin)), listed("repo")),
-            (8, 1, 1)
-        );
+        let unseen = remote::place("repo", &lost);
+        let live = |root: &str| {
+            let row = all.iter().find(|p| p.root == root).unwrap();
+            (&*row.name, row.counts.running, listed(root))
+        };
+        assert_eq!(live(&s(&repo)), ("repo", 2, 9));
+        assert_eq!(live(&s(&twin)), ("repo", 1, 2));
+        assert_eq!(live(&unseen), ("repo", 1, 1));
         // Same names, distinct histories. Malformed, old and future records
         // do not replace recent activity. Only its age reaches the summary.
         let record = |at: i64| {
@@ -882,7 +903,7 @@ mod tests {
         let row = |path: &Path| &all.iter().find(|p| p.root == s(path)).unwrap().summary;
         assert!(row(&repo).contains("bench 2h ago"));
         assert!(row(&twin).contains("bench 3d ago"));
-        assert!(!row(Path::new("repo")).contains("bench"));
+        assert!(!row(Path::new(&unseen)).contains("bench"));
         assert!(!serde_json::to_string(&all).unwrap().contains("SECRET"));
         let activity = || bench::activity(&store, &repo, now - WEEK, now);
         put(&repo, record(now - WEEK - 1));

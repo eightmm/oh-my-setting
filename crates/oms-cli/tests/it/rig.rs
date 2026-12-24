@@ -240,7 +240,10 @@ impl Rig {
     pub fn serve(&self) -> Client {
         let mut client = self.serve_raw();
         client
-            .call("initialize", json!({"protocol_version": 5}))
+            .call(
+                "initialize",
+                json!({"protocol_version": oms_core::PROTOCOL_VERSION}),
+            )
             .unwrap();
         client
     }

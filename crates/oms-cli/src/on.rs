@@ -1,15 +1,16 @@
 //! `oms on`, `attach` and `machines`: work on the user's other computers.
 use crate::Command;
 use oms_core::{
-    config::{Config, Paths},
-    machines::{self, Last, Net, State, View},
+    config::{Config, Paths, Project},
+    machines,
+    process::RUN_ENV,
     remote::{self, Asked, Event, Progress, Record, facts},
     scrub,
-    store::Store,
+    store::{Store, plain_id},
     types::{Failure, Result},
     workspace,
 };
-use std::{collections::BTreeSet, io::Write, process::ExitCode};
+use std::{collections::BTreeSet, io::Write, path::Path, process::ExitCode};
 
 pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
     let paths = Paths::from_env()?;
@@ -38,6 +39,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             within,
             submit,
             again,
+            data,
             command,
         } => {
             let line = match &command[..] {
@@ -56,6 +58,8 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 within: within.as_deref(),
                 submit,
                 again,
+                data: data.as_deref(),
+                started_by: std::env::var(RUN_ENV).ok().filter(|id| plain_id(id)),
             };
             let record = remote::start(&store, &cfg, &asked, &mut tell).await?;
             if let Some(slurm) = &record.slurm {
@@ -69,9 +73,21 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             record
         }
         Command::Attach { id, get, .. } if !get.is_empty() => {
-            let to = remote::fetch(&store, &cfg, &id, &get).await?;
-            say!("{}", to.display());
-            return Ok(ExitCode::SUCCESS);
+            let got = remote::fetch(&store, &cfg, &id, &get, &mut tell).await?;
+            if json {
+                let mut all = serde_json::json!(got.manifest);
+                all["path"] = serde_json::json!(got.directory);
+                say!("{all:#}");
+            } else {
+                say!("{}", got.directory.display());
+            }
+            return Ok(match got.missing {
+                None => ExitCode::SUCCESS,
+                Some(missing) => {
+                    eprintln!("[{missing}]");
+                    ExitCode::FAILURE
+                }
+            });
         }
         Command::Attach {
             id, forget: true, ..
@@ -87,19 +103,17 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             name: Some(name),
             refresh,
             ..
-        } => return look(&store, &cfg, &name, refresh, json).await,
+        } => return look(&store, &cfg, &cwd, &name, refresh, json).await,
         Command::Machines { discover: true, .. } => return discover(&store, &cfg, json).await,
         other => {
             if matches!(other, Command::Machines { refresh: true, .. }) {
                 refresh_all(&store, &cfg).await;
             }
-            let project = workspace::project(&cwd).await.map(|(name, _)| name);
-            list(&store, &cfg, project.as_deref(), json).await;
+            list(&store, &cfg, &cwd, json).await;
             return Ok(ExitCode::SUCCESS);
         }
     };
     let Record { id, machine, .. } = &record;
-    let after = oms_core::now() - record.started_at;
     if let Some(slurm) = &record.slurm {
         let job = slurm.job.as_deref().unwrap_or("?");
         say!("[{id}: job {job} on {machine}: {}]", slurm.state);
@@ -111,6 +125,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
     }
     match record.progress {
         Progress::Ended(code) => {
+            let after = record.secs();
             eprintln!("[{id} on {machine} ended after {after}s with exit code {code}]");
             Ok(ExitCode::from(u8::try_from(code).unwrap_or(1)))
         }
@@ -142,8 +157,17 @@ fn whereabouts(record: &Record) -> String {
             n => format!("commit {} with your {}", short(head), files(n)),
         },
     };
+    let stayed = match record.left_out {
+        0 => String::new(),
+        1 => " (1 file or submodule stayed here)".into(),
+        n => format!(" ({n} files or submodules stayed here)"),
+    };
+    let again = record.again_of.as_ref();
+    let again = again.map_or(String::new(), |id| format!(", again of {id}"));
+    let data = record.dataset.as_ref();
+    let data = data.map_or(String::new(), |d| format!(", with {d}"));
     format!(
-        "{id} on {machine} ({}): {code}, in {}",
+        "{id} on {machine} ({}): {code}{stayed}{data}{again}, in {}",
         computer.as_deref().unwrap_or("?"),
         directory.as_deref().unwrap_or("?")
     )
@@ -153,11 +177,12 @@ fn whereabouts(record: &Record) -> String {
 async fn look(
     store: &Store,
     cfg: &Config,
+    cwd: &Path,
     name: &str,
     refresh: bool,
     json: bool,
 ) -> Result<ExitCode> {
-    let machine = machines::allowed(cfg, name, false)?;
+    let machine = machines::allowed(cfg, name, Project::load(cwd)?.bars(name))?;
     // Someone waits for it: a failure a moment ago does not keep it from trying.
     let failed = facts::kept(store, name, machine).is_some_and(|k| k.error.is_some());
     let reading = facts::probe(store, name, machine, refresh || failed).await?;
@@ -275,11 +300,13 @@ async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-async fn list(store: &Store, cfg: &Config, project: Option<&str>, json: bool) {
+async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
+    let project = workspace::project(cwd).await.map(|(name, _)| name);
     let records = remote::records(store);
     let started: BTreeSet<_> = records.iter().map(|r| r.machine.clone()).collect();
-    let all = machines::list(store, cfg, project, &started).await;
-    let live: Vec<_> = records.iter().filter(|r| r.live()).collect();
+    let all = machines::list(store, cfg, project.as_deref(), &started, cwd).await;
+    let live = records.iter().filter(|r| r.live());
+    let live: Vec<_> = live.map(|r| machines::row(r, &all)).collect();
     if json {
         say!(
             "{:#}",
@@ -292,63 +319,12 @@ async fn list(store: &Store, cfg: &Config, project: Option<&str>, json: bool) {
     }
     let wide = all.iter().map(|m| m.name.len()).max().unwrap_or(0);
     for m in &all {
-        say!("{:<wide$}  {}", m.name, line(m));
+        say!("{:<wide$}  {}", m.name, m.line);
+    }
+    if let Some(here) = project.and_then(|p| machines::here(cfg, &p)) {
+        say!("{here}");
     }
     for r in live {
-        let ago = (oms_core::now() - r.seen_at) / 60;
-        let state = r.slurm.as_ref().map_or("ran", |s| &s.state);
-        say!(
-            "{} on {}: {state} {ago} min ago: {}",
-            r.id,
-            r.machine,
-            scrub::head(r.command.lines().next().unwrap_or_default(), 80)
-        );
+        say!("{}", r.line);
     }
-}
-
-fn line(m: &View) -> String {
-    let mut out = vec![match (&m.state, &m.last) {
-        (State::Available, Some(Last { at, .. })) => {
-            format!("worked {} min ago", (oms_core::now() - at) / 60)
-        }
-        (State::Registered, _) => "not tried yet".into(),
-        (State::Disabled, _) => "switched off".into(),
-        (State::Expired, _) => format!("over since {}", m.until.as_deref().unwrap_or("?")),
-        (State::Archived, _) => "no longer in the configuration".into(),
-        (State::LoginRequired, _) => "login needed".into(),
-        (State::Offline, _) => "offline".into(),
-        (State::Unreachable, _) => "not reachable".into(),
-        (State::Available | State::Unknown, _) => "unknown".into(),
-    }];
-    let trouble = !matches!(m.state, State::Available | State::Disabled | State::Expired);
-    if let Some(why) = m
-        .last
-        .as_ref()
-        .and_then(|l| l.detail.as_ref())
-        .filter(|_| trouble)
-    {
-        out[0] += &format!(" ({why})");
-    }
-    out.extend(match &m.network {
-        Net::Local => Some("this computer".into()),
-        Net::Online => Some("online in Tailscale".into()),
-        Net::Offline { since } => Some(format!("last in Tailscale {since}")),
-        Net::Replaced { id } => Some(format!(
-            "its Tailscale name belongs to another device now ({id}); set tailscale to that if you mean it"
-        )),
-        Net::Unavailable => Some("Tailscale does not answer or is not connected".into()),
-        Net::Unknown => Some("unknown to Tailscale".into()),
-        Net::NotConfigured => None,
-    });
-    if m.scheduler.is_some() {
-        out.push("Slurm".into());
-    }
-    if !m.uses.is_empty() {
-        out.push(format!("for {}", m.uses.join(", ")));
-    }
-    if let (Some(what), Some(at)) = (&m.hardware, m.looked_at) {
-        out.push(format!("{what} ({})", facts::ago(oms_core::now() - at)));
-    }
-    out.extend(m.notes.clone());
-    out.join("; ")
 }

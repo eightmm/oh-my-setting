@@ -173,6 +173,11 @@ enum Command {
         /// Submit although the same job waits or runs already.
         #[arg(long, requires = "submit")]
         again: bool,
+        /// A dataset registered for that machine: its place there is $OMS_DATASET, and the
+        /// run's record names it. Another version is refused, and nothing is copied. A job
+        /// gets it unless its own --export keeps the environment out.
+        #[arg(long, value_name = "SET@VERSION")]
+        data: Option<String>,
         /// One argument is a line for the shell there; several are a program's own.
         #[arg(last = true, required = true)]
         command: Vec<String>,
@@ -180,7 +185,8 @@ enum Command {
     /// Return to a command on another machine: its output from the start, until it ends.
     Attach {
         id: String,
-        /// Bring these files of its directory here instead; patterns work.
+        /// Bring these files here instead, each once, and print the directory: it has the
+        /// paths of the copy there. Patterns work, from where it ran or from the top.
         #[arg(long, value_name = "PATH", conflicts_with = "stop")]
         get: Vec<String>,
         /// End it instead.
@@ -212,7 +218,7 @@ enum Command {
         refresh: bool,
         /// Also list the devices of your Tailscale network that are not registered.
         /// Nothing connects to them.
-        #[arg(long, conflicts_with = "name")]
+        #[arg(long, conflicts_with_all = ["name", "refresh"])]
         discover: bool,
     },
     /// The copies of projects that runs left on your machines, and who used them.
@@ -251,7 +257,8 @@ enum Command {
     /// Your Slurm jobs on every registered cluster, also those OMS did not submit; only read.
     ///
     /// What runs and waits, from squeue, and what ended within --since, from the
-    /// accounting. With --gpus it says instead where such a job could go.
+    /// accounting. With --gpus, --cpus, --memory-gb, --hours or --data it says instead
+    /// where such work could go, also on machines without Slurm.
     Jobs(clusters::Jobs),
     /// The sessions that go on here, the last used first.
     Sessions,

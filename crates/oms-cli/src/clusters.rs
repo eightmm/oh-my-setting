@@ -19,15 +19,27 @@ pub struct Jobs {
     /// How far back ended jobs are shown, as 30m, 24h or 7d; 7d at most.
     #[arg(long, value_name = "SPAN", default_value = "24h", value_parser = span)]
     since: i64,
-    /// Instead, where a job of this many GPUs could go.
-    #[arg(long, value_name = "N", conflicts_with_all = ["machine", "failed"])]
+    /// Instead, where work with this many GPUs could go, on clusters and other machines.
+    /// So does each of the following.
+    #[arg(long, value_name = "N", conflicts_with = "failed")]
     gpus: Option<u64>,
     /// The kind of GPU, as the cluster names it, such as a100.
     #[arg(long, value_name = "KIND", requires = "gpus")]
     gpu_type: Option<String>,
+    /// The memory that each of these GPUs has.
+    #[arg(long, value_name = "N", requires = "gpus")]
+    vram_gb: Option<u64>,
+    #[arg(long, value_name = "N", conflicts_with = "failed")]
+    cpus: Option<u64>,
+    /// Main memory, beside the GPUs and CPUs on one computer.
+    #[arg(long, value_name = "N", conflicts_with = "failed")]
+    memory_gb: Option<u64>,
     /// Its time limit.
-    #[arg(long, value_name = "HOURS", requires = "gpus")]
+    #[arg(long, value_name = "HOURS", conflicts_with = "failed")]
     hours: Option<u64>,
+    /// A dataset as the machines register it; none is copied.
+    #[arg(long, value_name = "SET@VERSION", conflicts_with = "failed")]
+    data: Option<String>,
     /// Seconds to wait for each machine.
     #[arg(long, value_name = "SECONDS", default_value_t = 20, hide = true)]
     wait: u64,
@@ -65,13 +77,19 @@ pub async fn run(args: Jobs, json: bool) -> Result<ExitCode> {
         wait: Duration::from_secs(args.wait.max(1)),
         now: true,
     };
-    if let Some(gpus) = args.gpus {
+    let amounts = [args.gpus, args.cpus, args.memory_gb, args.hours];
+    if args.data.is_some() || amounts.iter().any(Option::is_some) {
         let want = Want {
-            gpus,
+            gpus: args.gpus.unwrap_or(0),
             gpu_type: args.gpu_type,
+            vram_gb: args.vram_gb,
+            cpus: args.cpus,
+            memory_gb: args.memory_gb,
             hours: args.hours,
+            data: args.data,
         };
-        let all = cluster::fit(&store, &cfg, &want, &ask).await;
+        let cwd = std::env::current_dir()?;
+        let all = cluster::fit(&store, &cfg, &cwd, &want, &ask).await?;
         match json {
             true => say!("{:#}", serde_json::json!({"machines": all})),
             false => say!("{}", cluster::verdicts(&want, &all).join("\n")),

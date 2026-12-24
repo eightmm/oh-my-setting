@@ -1,6 +1,6 @@
 // The wire contract of `oms serve`. tests/fixtures/protocol.json holds both
 // sides to it; policy such as routing and billing lives in the core only.
-export const PROTOCOL_VERSION = 5;
+export const PROTOCOL_VERSION = 6;
 
 export const RUN_STATUSES = [
 	"queued",
@@ -221,7 +221,7 @@ export interface Run {
 	/** The `seq` of the last entry of its event log; absent from a core built before the log. */
 	seq?: number;
 	/** Of a `remote` run: what was last learned there. */
-	remote?: Work;
+	remote?: Omit<Work, "phase" | "line">;
 	/** The group it belongs to. */
 	group?: string | null;
 	/** Of a verify: the run whose result it checks. */
@@ -281,7 +281,7 @@ export interface TerminalSession {
 
 /** What goes on in one project, its linked worktrees included. */
 export interface Project {
-	/** The main worktree; a remote job's project name where not one project here has it. */
+	/** The main worktree; for a remote job whose project is not seen here, the key of its copies there. */
 	root: string;
 	name: string;
 	current: boolean;
@@ -553,6 +553,12 @@ export interface Machine {
 	/** Its processors, memory and GPUs when it was last looked at. */
 	hardware?: string | null;
 	looked_at?: number | null;
+	/** Where its datasets are. */
+	data: string | null;
+	/** This project's code may not be sent there. */
+	barred: boolean;
+	/** It in the words of every reader. */
+	line: string;
 }
 
 /** A command or Slurm job of this project on another computer. */
@@ -565,6 +571,24 @@ export interface Work {
 	progress: { state: "unknown" | "running" | "lost" | "never" } | { state: "ended"; code: number };
 	head: string | null;
 	changed: number;
+	/** Files and submodules that did not go along. This and the next seven are absent from older cores. */
+	left_out?: number;
+	/** The same job, which had not ended when the user asked for another. */
+	again_of?: string | null;
+	/** Both by that machine's clock. */
+	began_at?: number | null;
+	ended_at?: number | null;
+	/** Why it failed, where more is known than its exit code. */
+	why?: string | null;
+	/** The background command here that started it, which tells of its end. */
+	started_by?: string;
+	/** The directory within the code that it ran in. */
+	inside?: string | null;
+	/** Git's directory of the repository here when it began. */
+	repository?: string | null;
+	/** How it stands; `unknown` is one sent and not heard of, or gone without an exit code. */
+	phase: "queued" | "running" | "succeeded" | "failed" | "unknown";
+	line: string;
 	slurm: {
 		job: string | null;
 		held: boolean;
@@ -572,6 +596,8 @@ export interface Work {
 		state: string;
 		rows: { reason: string | null; gpus: number | null; gpu_type?: string | null; output: string | null }[];
 	} | null;
+	/** What `--data` gave it; `checked` when the dataset itself names that version. */
+	dataset?: { id: string; checked: boolean };
 }
 
 /** `value` is the last good one when `error` says why there is no newer one. */
@@ -696,15 +722,21 @@ export interface Methods {
 	"workspace.status": [{ cwd: string }, GitState];
 	/** `reading` is null where GitHub has no part; `again_secs` tells when something is due. */
 	"github.status": [{ cwd: string; refresh?: boolean }, { reading: Reading<Hosted> | null; again_secs: number | null }];
-	/** What OMS started elsewhere for this project; empty without registered machines. */
-	"machines.status": [{ cwd: string; refresh?: boolean }, { machines: Machine[]; work: Work[]; again_secs: number | null }];
+	/**
+	 * What OMS started elsewhere for this project; empty without registered machines. `text` has a
+	 * line for each. `machine` asks about that one only, with all that a look at it finds.
+	 */
+	"machines.status": [{ cwd: string; refresh?: boolean; machine?: string }, { machines: Machine[]; work: Work[]; text: string; again_secs: number | null }];
 	/** The user's own Slurm jobs on every cluster, also those OMS did not submit; only read. */
 	"machines.jobs": [
 		{ machine?: string; failed?: boolean; since_secs?: number; refresh?: boolean },
 		{ clusters: { name: string; status: string; detail: string | null }[]; jobs: unknown[]; text: string },
 	];
-	/** Where a job of so many GPUs could go, as observations. */
-	"machines.fit": [{ gpus: number; gpu_type?: string; hours?: number; refresh?: boolean }, { machines: unknown[]; text: string }];
+	/** Where a job of `cwd` with these needs could go, as observations; `data` is SET@VERSION. */
+	"machines.fit": [
+		{ cwd: string; machine?: string; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
+		{ machines: unknown[]; text: string },
+	];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
 	"history.record": [
 		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },

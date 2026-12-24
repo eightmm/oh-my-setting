@@ -29,9 +29,16 @@ max_jobs = 4                      # at once; every task of an array counts
 partitions = ["gpu"]              # any when left out
 account = "mylab"
 
+[machines.lab.datasets]           # SET@VERSION and where it is there
+"pdbbind@2020" = "pdbbind"        # in `data`, or from / or ~/
+
 [projects.my-repo]                # by the name of the repository's directory
 train = "lab"
 benchmark = "local"
+
+[projects.my-repo.results]        # what comes back by itself once a run has ended
+files = ["out/*.json", "!out/tmp"]
+max_mb = 20                       # of one run; a larger file stays there and is named
 ```
 
 Logins are `ssh`'s business: host, user, key and jump host belong in `~/.ssh/config`. OMS asks for
@@ -52,7 +59,8 @@ and its host keys alone decide.
 driver and the newest CUDA it runs, the CUDA toolkit (`nvcc`), programs, the room in `root`, `data` and
 `scratch` and, with Slurm, the partitions, their free processors and GPUs and your accounts. Behind a login node
 its own hardware is named as that and not as the cluster's. What could not be read is
-`unknown`, never 0; a GPU counts as free when no program computes on it. The answer is kept: for a
+`unknown`, never 0; a GPU counts as free when no program computes on it and at most 1 GB of its
+memory is in use. The answer is kept: for a
 minute another call does not connect again, `--refresh` does, and `oms machines
 --refresh` asks every machine that may be used. When a machine does not answer, its last answer is shown with its
 age, and load, free memory and free GPUs as they were `then`; the command then ends with
@@ -75,10 +83,11 @@ oms machines --discover             # the devices of your Tailscale network, non
 oms on lab -- make test             # runs there, output and exit code come back
 oms on lab --in ~/work/x -- ls      # in a directory that is there already, sends no code
 oms on lab --submit -- --gpus=2 --time=4:00:00 train.sh     # what follows goes to sbatch
+oms on lab --data pdbbind@2020 -- python train.py           # its place is in $OMS_DATASET
 oms attach m6b1f…                   # waits for it, also after the connection broke
-oms attach m6b1f… --get results     # fetches files into a new directory here
+oms attach m6b1f… --get results     # fetches files here, each once, and prints their directory
 oms attach m6b1f… --stop            # ends exactly this command or job
-oms attach m6b1f… --forget          # drops only the record here
+oms attach m6b1f… --forget          # drops only the record here, and gives up results not fetched yet
 ```
 
 In Pi you just say so; the agent finds the machines, limits and commands in `oms_machines`.
@@ -87,13 +96,33 @@ In Pi you just say so; the agent finds the machines, limits and commands in `oms
 their own, which no branch sees, and sent straight to the machine with Git. It runs in a clean copy of
 that commit, so nobody's working tree there is touched and the record says which code ran.
 New files Git does not ignore go along; those that look private, such as `.env`, stay and are
-named. Data, environments and everything ignored stay where they are: use `$OMS_DATA`.
+named. So does your edit of a tracked `.env` (also `.env.sh`) or key file: its committed text goes. Data,
+environments and everything ignored stay where they are: use `$OMS_DATA`.
 Submodules arrive empty and Git LFS files as pointers. The code goes over SSH to your machine only,
 never through a hosting service.
 
+**Data stays where it is.** OMS copies none. `--data SET@VERSION` takes a dataset registered for that
+machine, looks before anything begins whether it can be read there, and puts its place into `$OMS_DATASET` and
+its name into `$OMS_DATASET_ID`. When the dataset has a file `VERSION`, its first line must be the version you
+asked for, or nothing starts; an empty or unreadable one starts nothing either. Without that file the run is recorded as `version not checked`. For a Slurm job
+the login node looks, so the path must be the same on the compute nodes. Records and
+benchmarks keep the name.
+
+**Results come here once.** `attach ID --get PATTERN` fetches files of a run into
+`~/.local/state/oms/remote/files/`, in a directory for each run (and for each time Slurm ran it), and prints that
+directory. A transfer that breaks goes on where it stopped, a file gets its name only when it is whole, and
+where Git is here its checksum must be that of the file there. A file that came is not sent again and never
+replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
+directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
+the files that match come by themselves once a run has ended: when `on` or `attach` follows it, and also when an open Pi
+or the agent looks and finds it ended. What did not come then is tried again for a day, each time after a longer pause.
+Files that were there before the run got its copy do not come. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
+nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. More than 10 GB
+of fetched files here stop this, not `--get`. OMS deletes none of them; `oms storage` says how many there are.
+
 Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
-not finished with, whose output was not read here yet, or that holds a changed file or a new one
-Git does not ignore, is never given to another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
+not finished with, whose output was not read here yet, whose named results are not
+all here, or that holds a changed file or a new one Git does not ignore, is never given to another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
 `target/` or `__pycache__`, so builds go on where they stopped; the code is sent only once, and
 Git's objects are shared by all copies of a project, the files of each copy are not. As in any
 checkout, a later run of the same commit may overwrite results that the project writes to an
@@ -110,7 +139,8 @@ oms cleanup --yes                                    # removes those, and says w
 
 A copy may go only if OMS made it, its files are exactly those of its commit, and every run that
 used it has ended and its output was read here (`on` or `attach` to its end; `attach --stop` shows
-no output, so `attach` it once more). One that holds only ignored files is kept and shown as such,
+no output, so `attach` it once more). With `[projects.NAME.results]`, its named results must be here too, or
+be too large to come by themselves; `attach ID --forget` gives up the rest and lets the copy go. One that holds only ignored files is kept and shown as such,
 with its size under `--size`, for you to decide. A job has ended when Slurm no longer lists it, so
 a requeued job keeps its copy; while the queue cannot be read, every copy with a job is kept. A job
 that Slurm started again after its output was read, as when it was requeued, counts as unread
@@ -150,8 +180,11 @@ A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its o
 over a limit is cancelled before it starts, with the reason. That, and a job that
 `--clusters` sent to another cluster, is all OMS cancels without being asked; a job that
 somebody has released meanwhile is left alone. If nobody can check it, a job stays on hold
-and `attach` checks again. The same command on the same code is not submitted twice while
-the first one waits or runs, unless you add `--again`.
+and `attach`, or the next look at that project's jobs, checks again, unless the machine may not be
+used any more. The same command on the same code is not submitted twice while
+the first one waits or runs, unless you add `--again`; nor while `sbatch` gave no answer and
+nobody can tell whether Slurm has the job. That takes three looks at a queue without it, the first
+no sooner than five minutes after the submission.
 
 For a held job on this cluster or an explicit `attach --stop`, a saved number or an
 accounting row alone does not authorize release or cancellation. OMS checks the live
@@ -164,7 +197,8 @@ These limits stop mistakes. They are no wall: whoever may run commands as you ca
 `salloc`, and Slurm's own limits for your account always count.
 
 OMS looks at its jobs with one connection and one `squeue` per cluster, at most every two minutes
-while any of them lives, once for all sessions, and not at all otherwise. A job `squeue`
+while any of them lives, once for all sessions, and not at all otherwise. A submission that got no answer
+takes a connection of its own to settle. A job `squeue`
 has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
 failed, and while the accounting is out of reach it stays open. For an array, OMS
 remembers observed task indices across restarts, even when the display retains only
@@ -188,6 +222,7 @@ their saved count and whatever task indices they still contain. A nonzero exit o
 oms jobs                            # every Slurm machine: what runs, waits, and ended in 24 h
 oms jobs --machine lab --failed --since 7d
 oms jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
+oms jobs --cpus 16 --memory-gb 64 --data pdbbind@2020   # also your machines without Slurm
 ```
 
 These are all of your own jobs (`squeue --me`, and `sacct` for no more than the last 7 days),
@@ -207,20 +242,26 @@ machine that failed alone for one to fifteen minutes. `--since` counts in whole 
 by itself: no HUD frame and no timer, only you or the agent, through `oms_machines` with `clusters`. An `until` that is over, or
 `enabled = false`, keeps a machine out of both views.
 
-`--gpus` ranks candidates, not reservations. Machines ruled out by
-`[machines.NAME.submit]` or existing OMS allocations are not contacted.
-A job must fit one permitted partition at the requested GPU type and time
-limit. OMS does not add up overlapping partitions or treat different models
-on one node as the same GPU. It lists potential fits first, then unknowns,
-then exclusions. Within a tier it prefers enough observed free GPUs, then
-more free GPUs and finally the machine name. A busy partition may still fit
-later. Check the single-node count if the job cannot span nodes.
+`--gpus` (with `--gpu-type`, `--vram-gb`), `--cpus`, `--memory-gb`, `--hours` and
+`--data SET@VERSION`, together or alone, rank candidates, not reservations: clusters and your
+other machines. Machines ruled out by the project, `[machines.NAME.submit]`, another version of the
+dataset, one registered nowhere, or existing OMS allocations are not contacted.
+A job must fit one node of a permitted partition that is up, with its GPUs, processors and
+memory together, the most that the partition gives of a node, and the time limit. Where all such nodes are
+down, drained or reserved, the answer is `unknown`. OMS does not add up nodes or overlapping partitions or treat
+different models on one node as the same GPU. On a machine without Slurm, what is in use now does
+not count, as nothing queues there, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
+then exclusions. Within a tier it prefers enough free now, then a machine
+whose data was checked, then one where it is only registered, then more free GPUs (or processors)
+and finally the machine name. A busy partition may still fit later. This computer is not listed.
+
+`--gpu-type` is the name Slurm gives it, or words of the card's name elsewhere: `a100`, `rtx3090`.
 
 A missing reading, incomplete job array, or unverified allocation on a
 configured account cannot establish eligibility. The free count is conservative
 when usage cannot be attributed to a model. A queue snapshot does not predict
-wait time or establish GPU memory, RAM, dataset or environment compatibility.
-Slurm decides when a job starts. This lookup submits and cancels nothing.
+wait time or establish GPU memory or environment compatibility.
+Slurm decides when a job starts. This lookup submits and cancels nothing, and copies no data.
 
 Where something runs decides how long it lives:
 
@@ -370,9 +411,20 @@ the k-th smallest and k-th largest differences, with the largest k satisfying
 coverage bound; above 100 the exact integer calculation is omitted, not subsampled.
 
 A run read with `--from` whose files are not the ones here now is flagged, and so is a run whose
-commit is unknown. Private files that `on` leaves here, such as `.env`, are no part of the code's
-identity. The listing marks the runs of the files here now. Keep result files ignored by Git: any
-other untracked file in the repository is part of the code's identity.
+commit is unknown. New private files that `on` leaves here, such as `.env`, are no part of the code's
+identity; your edit of a tracked one is part of it for a run here. The listing marks the runs of the
+files here now. Keep result files ignored by Git: any other untracked file in the repository is part
+of the code's identity.
+
+## Your own configuration files
+
+OMS changes no settings of a server and needs nothing on a client but `ssh`. To have the
+same shell, tmux and SSH entries everywhere, use a tool made for that, such as
+[chezmoi](https://www.chezmoi.io), with a private repository. It may hold `~/.ssh/config`,
+`~/.config/oms/config.toml` (only the workstation needs that one), and the files of your shell
+and tmux. Keep out private keys, the logins of Codex, Claude and other providers, and
+`~/.local/state/oms`, which OMS writes while it runs and which means nothing on another
+computer.
 
 ## States
 

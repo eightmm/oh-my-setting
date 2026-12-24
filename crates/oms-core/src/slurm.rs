@@ -1,6 +1,6 @@
 //! Jobs of the user on a Slurm cluster, read from the output of its own programs.
 //! Every field may be missing: what Slurm does not say is not made up here.
-use crate::config::Submit;
+use crate::{config::Submit, remote::facts::gb, scrub};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -31,6 +31,10 @@ pub struct Job {
     /// Seconds; none for no limit.
     pub limit: Option<u64>,
     pub submitted_at: Option<i64>,
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    #[serde(default)]
+    pub ended_at: Option<i64>,
     pub exit: Option<(i32, i32)>,
     pub account: Option<String>,
     pub directory: String,
@@ -70,6 +74,15 @@ impl Job {
     }
     pub fn live(&self) -> bool {
         matches!(self.phase(), Phase::Running | Phase::Waiting)
+    }
+    /// When it started and ended. Before that Slurm prints what it expects.
+    fn timed(mut self, started: &str, ended: &str) -> Self {
+        let phase = self.phase();
+        let began = !matches!(phase, Phase::Waiting | Phase::Unknown);
+        let over = began && phase != Phase::Running;
+        self.started_at = started.parse().ok().filter(|_| began);
+        self.ended_at = ended.parse().ok().filter(|_| over);
+        self
     }
     /// How many tasks one row stands for, as in `1-3,7%2`.
     pub fn tasks(&self) -> u64 {
@@ -208,6 +221,8 @@ pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
             elapsed,
             limit,
             submitted,
+            started,
+            ended,
             code,
             account,
             reason,
@@ -251,7 +266,8 @@ pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
             account: known(account),
             directory: plain(directory),
             ..Job::default()
-        };
+        }
+        .timed(started, ended);
         if job.phase() == Phase::Waiting {
             job.reason = known(reason);
         } else if !job.live() {
@@ -282,6 +298,8 @@ fn row(line: &str) -> Option<(&str, bool, &str, Job)> {
         elapsed,
         limit,
         submitted,
+        started,
+        ended,
         code,
         directory,
         name,
@@ -313,7 +331,8 @@ fn row(line: &str) -> Option<(&str, bool, &str, Job)> {
         directory: plain(directory),
         task,
         ..Job::default()
-    };
+    }
+    .timed(started, ended);
     Some((id, is_part, tres, job))
 }
 
@@ -379,28 +398,6 @@ pub fn beyond(limits: &Submit, id: &str, jobs: &[&Job]) -> Option<String> {
     }
 }
 
-/// What the nodes of each partition have, for whoever chooses where to submit.
-/// Free is what is not given to a job; whether a job starts is up to Slurm.
-pub fn partitions(gpus: &[Gpus]) -> Vec<String> {
-    gpus.iter()
-        .map(|g| {
-            let kind = if g.kind.is_empty() {
-                String::new()
-            } else {
-                format!(" {}", g.kind)
-            };
-            let cards = match g.total {
-                0 => String::new(),
-                n => format!(", {} of {n}{kind} GPUs not in use", g.free),
-            };
-            format!(
-                "{}: {} nodes{cards}, limit {}",
-                g.partition, g.nodes, g.limit
-            )
-        })
-        .collect()
-}
-
 /// A row of the user's own view: a job with the part of a heterogeneous job, where
 /// it is one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -419,7 +416,9 @@ fn gpu_type(texts: &[&str]) -> Option<String> {
                 .iter()
                 .find_map(|p| item.strip_prefix(p))?;
             let kind = rest.split(['=', ':', '(']).next()?;
-            let count = kind.bytes().all(|b| b.is_ascii_digit());
+            // A model may be only a number, as `3090`; then more follows.
+            let count = kind.bytes().all(|b| b.is_ascii_digit())
+                && !rest[kind.len()..].starts_with([':', '=']);
             (!count).then(|| plain(kind))
         })
         .next()
@@ -430,6 +429,8 @@ fn gpu_type(texts: &[&str]) -> Option<String> {
 /// of an array waits in both, and only `squeue` knows the range it belongs to.
 pub fn accounted(text: &str) -> Vec<Listed> {
     let mut all = BTreeMap::new();
+    // Where no job names one, the accounting may only not track them.
+    let tracked = text.contains("gres/gpu");
     for (_, is_part, tres, job) in text.lines().filter_map(row) {
         let ended = matches!(
             job.phase(),
@@ -443,7 +444,7 @@ pub fn accounted(text: &str) -> Vec<Listed> {
             false => (job.task.clone(), None),
         };
         // What was given to it, and no GPU among it.
-        let gpus = job.gpus.or((!tres.is_empty()).then_some(0));
+        let gpus = job.gpus.or((tracked && !tres.is_empty()).then_some(0));
         let job = Job { task, gpus, ..job };
         let key = (job.id.clone(), job.task.clone(), part.clone());
         all.insert(key, Listed { job, part });
@@ -455,6 +456,7 @@ pub fn accounted(text: &str) -> Vec<Listed> {
 /// not given to a job on a node that takes jobs; whether a job starts is up to Slurm.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Gpus {
+    /// Empty for a machine without Slurm.
     pub partition: String,
     pub kind: String,
     pub nodes: u64,
@@ -469,6 +471,8 @@ pub struct Gpus {
 fn cards(text: &str) -> Option<BTreeMap<&str, u64>> {
     let mut counts = BTreeMap::new();
     for entry in text.split(',').filter_map(|s| s.strip_prefix("gpu:")) {
+        // Cards without a type are `gpu:4` in one field and `gpu:(null):1` in the other.
+        let entry = entry.strip_prefix("(null):").unwrap_or(entry);
         let spec = entry.split('(').next()?;
         let (kind, count) = spec.rsplit_once(':').unwrap_or(("", spec));
         let n = counts.entry(kind).or_insert(0u64);
@@ -477,25 +481,208 @@ fn cards(text: &str) -> Option<BTreeMap<&str, u64>> {
     Some(counts)
 }
 
-pub fn gpus(text: &str) -> Vec<Gpus> {
+impl Gpus {
+    pub fn line(&self) -> String {
+        let kind = match self.kind.as_str() {
+            "" => String::new(),
+            kind => format!(" {kind}"),
+        };
+        if self.partition.is_empty() {
+            return format!("{} of {}{kind} GPUs free", self.free, self.total);
+        }
+        format!(
+            "{}: {} of {}{kind} GPUs free on {} nodes, at most {} on one, limit {}",
+            self.partition, self.free, self.total, self.nodes, self.most_on_one, self.limit
+        )
+    }
+}
+
+/// GPUs of one kind on one node; the kind is empty where Slurm names none.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Cards {
+    pub kind: String,
+    pub total: u64,
+    pub free: u64,
+}
+
+/// Nodes of a partition that are alike. A partition that is down, like a node that takes
+/// no jobs, has nothing free.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Node {
+    pub cpus_idle: Option<u64>,
+    pub cpus: Option<u64>,
+    pub memory_mb: Option<u64>,
+    /// Memory that no job was given.
+    pub free_mb: Option<u64>,
+    /// None when nobody can read what Slurm says of them.
+    pub gpus: Option<Vec<Cards>>,
+    /// Busy, idle or asleep: it takes jobs again by itself. One that is down, drained
+    /// or reserved does not.
+    pub serves: bool,
+    /// So many are like this.
+    pub count: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Partition {
+    pub name: String,
+    pub up: bool,
+    pub limit: String,
+    /// Of all its nodes; None when one of them does not say.
+    pub cpus_idle: Option<u64>,
+    pub cpus: Option<u64>,
+    /// The least of a node.
+    pub memory_mb: Option<u64>,
+    /// False when only some accounts, groups or QoS are admitted.
+    pub open: Option<bool>,
+    pub nodes: Vec<Node>,
+}
+
+impl Partition {
+    /// `then` marks what is of an earlier time.
+    pub fn line(&self, then: &str) -> String {
+        let number = |n: Option<u64>| n.map_or("unknown".into(), |n| n.to_string());
+        format!(
+            "partition {}{}: {} of {} CPUs idle{then}, {} a node, limit {}",
+            self.name,
+            if self.up { "" } else { " (not up)" },
+            number(self.cpus_idle),
+            number(self.cpus),
+            self.memory_mb.map_or("unknown".into(), |mb| gb(mb << 10)),
+            self.limit,
+        )
+    }
+}
+
+/// What `sinfo -N` showed of a cluster, and what `scontrol` added.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nodes {
+    pub gpus: Vec<Gpus>,
+    pub partitions: Vec<Partition>,
+}
+
+/// What one line of `scontrol show partition -o` says beyond `sinfo`.
+struct Rules {
+    /// All are admitted.
+    open: bool,
+    /// The most a job may have of one node.
+    cpus: Option<u64>,
+    memory_mb: Option<u64>,
+}
+
+fn rules(text: &str) -> BTreeMap<String, Rules> {
+    let one = |line: &str| {
+        let pairs = || line.split_whitespace().filter_map(|w| w.split_once('='));
+        let (_, name) = pairs().find(|(key, _)| *key == "PartitionName")?;
+        let limited = pairs().any(|(key, value)| match key {
+            // `sinfo` shows no partition of groups that the user is not in.
+            "AllowAccounts" | "AllowQos" => value != "ALL",
+            _ => key.starts_with("Deny") && !["", "(null)"].contains(&value),
+        });
+        let most = |of| pairs().find(|(key, _)| *key == of)?.1.parse().ok();
+        let rules = Rules {
+            open: !limited,
+            cpus: most("MaxCPUsPerNode"),
+            memory_mb: most("MaxMemPerNode"),
+        };
+        Some((plain(name), rules))
+    };
+    text.lines().filter_map(one).collect()
+}
+
+/// The answer to `sinfo`, by the code it ended with: what it shows, or why nothing.
+pub fn sinfo(code: i32, text: &str) -> Result<Nodes, String> {
+    match code {
+        0 => Ok(nodes(text)),
+        124 => Err("no answer in 8 s".into()),
+        _ => {
+            let words = scrub::redact(text.trim());
+            let words = plain(&words.split_whitespace().collect::<Vec<_>>().join(" "));
+            let words = words.strip_prefix("sinfo: ").unwrap_or(&words);
+            Err(match words {
+                "" => format!("exit code {code}"),
+                _ => words.into(),
+            })
+        }
+    }
+}
+
+pub fn nodes(text: &str) -> Nodes {
+    let (rows, settings) = text.split_once('\u{1d}').unwrap_or((text, ""));
+    let rules = rules(settings);
     let mut all: BTreeMap<(String, String), Gpus> = BTreeMap::new();
-    for line in text.lines() {
+    let mut partitions: BTreeMap<String, Partition> = BTreeMap::new();
+    for line in rows.lines() {
         let parts: Vec<_> = line.split(SEPARATOR).collect();
-        let &[name, state, gres, used, limit, ""] = &parts[..] else {
+        let &[
+            name,
+            available,
+            state,
+            cpus,
+            memory,
+            allocated,
+            gres,
+            used,
+            limit,
+            "",
+        ] = &parts[..]
+        else {
             continue;
         };
+        let states = ["idle", "mixed", "allocated", "completing"];
+        let up = available == "up";
+        let word = state.trim_end_matches(['*', '~', '#', '%', '!', '+', '-', '$', '@', '^']);
+        let sleeps = ["planned", "powered_down", "powering_down", "powering_up"];
+        let serves =
+            (states.contains(&word) || sleeps.contains(&word)) && !state.ends_with(['*', '$']);
+        let usable =
+            up && states.contains(&word) && !state.ends_with(['*', '-', '$', '@', '^', '%', '!']);
+        let name = plain(name.trim_end_matches('*'));
+        let number = |t: &str| t.parse::<u64>().ok();
+        // As `squeue` and `sacct` say it.
+        let limit = if limit == "infinite" {
+            "UNLIMITED"
+        } else {
+            limit
+        };
+        // Allocated, idle, other and total.
+        let cpus: Vec<_> = cpus.split('/').map(number).collect();
+        let count = |at: usize| cpus.get(at).copied().flatten();
+        let memory = number(memory);
+        let free_mb = memory
+            .zip(number(allocated))
+            .map(|(all, given)| all.saturating_sub(given));
+        let partition = partitions.entry(name.clone()).or_insert_with(|| Partition {
+            name: name.clone(),
+            up,
+            limit: plain(limit),
+            cpus_idle: None,
+            cpus: None,
+            memory_mb: None,
+            open: rules.get(&name).map(|r| r.open),
+            nodes: Vec::new(),
+        });
+        if partition.limit != limit {
+            partition.limit = "unknown".into();
+        }
+        partition.nodes.push(Node {
+            cpus_idle: if usable { count(1) } else { Some(0) },
+            cpus: count(3),
+            memory_mb: memory,
+            free_mb: if usable { free_mb } else { Some(0) },
+            gpus: None,
+            serves,
+            count: 1,
+        });
         let Some(mut available) = cards(gres) else {
             continue;
         };
+        let mut here = Vec::new();
         if available.is_empty() {
-            available.insert("", 0); // Keep CPU-only partitions in the machine view.
+            available.insert("", 0); // Says that the partition has none.
         }
         let used = cards(used).unwrap_or_default();
         let typed = used.keys().all(|kind| available.contains_key(kind));
-        let up = ["idle", "mixed", "allocated", "completing"];
-        let usable = up.contains(&state.trim_end_matches(['*', '~', '#', '+', '-', '$', '@']))
-            && !state.ends_with(['*', '-', '$', '@']);
-        let name = plain(name.trim_end_matches('*'));
         for (kind, total) in available {
             let place = all
                 .entry((name.clone(), plain(kind)))
@@ -522,14 +709,57 @@ pub fn gpus(text: &str) -> Vec<Gpus> {
             };
             place.nodes += 1;
             let Some(sum) = place.total.checked_add(total) else {
-                return Vec::new();
+                return Nodes::default();
             };
             place.total = sum;
             place.free += free;
             place.most_on_one = place.most_on_one.max(free);
+            if total > 0 {
+                let kind = plain(kind);
+                here.push(Cards { kind, total, free });
+            }
+        }
+        if let Some(node) = partition.nodes.last_mut() {
+            node.gpus = Some(here);
         }
     }
-    all.into_values().collect()
+    for p in partitions.values_mut() {
+        let sum = |of: fn(&Node) -> Option<u64>| {
+            p.nodes
+                .iter()
+                .try_fold(0u64, |n, node| n.checked_add(of(node)?))
+        };
+        (p.cpus_idle, p.cpus) = (sum(|n| n.cpus_idle), sum(|n| n.cpus));
+        let memory: Option<Vec<_>> = p.nodes.iter().map(|n| n.memory_mb).collect();
+        p.memory_mb = memory.and_then(|all| all.into_iter().min());
+        // A job gets no more of a node than the partition gives, however large it is.
+        if let Some(rules) = rules.get(&p.name) {
+            let cap = |has: &mut Option<u64>, most: Option<u64>| {
+                *has = has.map(|n| most.map_or(n, |most| n.min(most)));
+            };
+            for node in &mut p.nodes {
+                cap(&mut node.cpus, rules.cpus);
+                cap(&mut node.cpus_idle, rules.cpus);
+                cap(&mut node.memory_mb, rules.memory_mb);
+                cap(&mut node.free_mb, rules.memory_mb);
+            }
+        }
+        p.nodes.sort();
+        p.nodes.dedup_by(|next, kept| {
+            next.count = kept.count;
+            let same = next == kept;
+            if same {
+                kept.count += 1;
+            } else {
+                next.count = 1;
+            }
+            same
+        });
+    }
+    Nodes {
+        gpus: all.into_values().collect(),
+        partitions: partitions.into_values().collect(),
+    }
 }
 
 #[cfg(test)]
@@ -544,12 +774,12 @@ mod tests {
     #[test]
     fn rows_of_the_queue_are_read_for_what_they_say() {
         let (jobs, odd) = read(&[
-            "18~N/A~18~0~PENDING~gpu~1~0~2~cpu=2,mem=300M,node=1,billing=2,gres/gpu=2,gres/gpu:a100=2~gres/gpu:a100:2~N/A~N/A~0:00~1-02:00:00~1797000000~0:0~acct~Resources~/work~/work/logs/%x-%j.out~name with|pipe~",
-            "24~1-3,7%2~24~0~PENDING~main~1~0~1~cpu=1,mem=10M,node=1~N/A~N/A~N/A~0:00~10:00~1797000000~0:0~acct~JobArrayTaskLimit~/work~/work/%x-%A_%a.out~arr~",
+            "18~N/A~18~0~PENDING~gpu~1~0~2~cpu=2,mem=300M,node=1,billing=2,gres/gpu=2,gres/gpu:a100=2~gres/gpu:a100:2~N/A~N/A~0:00~1-02:00:00~1797000000~1797000500~1797094100~0:0~acct~Resources~/work~/work/logs/%x-%j.out~name with|pipe~",
+            "24~1-3,7%2~24~0~PENDING~main~1~0~1~cpu=1,mem=10M,node=1~N/A~N/A~N/A~0:00~10:00~1797000000~N/A~N/A~0:0~acct~JobArrayTaskLimit~/work~/work/%x-%A_%a.out~arr~",
             // A task of an array without -o: 23.11 names slurm-26.out, which does not exist.
-            "24~0~26~0~FAILED~main~1~0~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~arr~",
-            "9~N/A~9~0~RUNNING~gpu~1~0~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~0:0~acct~None~/work~/work/%N.out~x~",
-            "4~N/A~4~RUNNING~gpu~1~1~cpu=1~N/A~N/A~N/A~0:28~10:00~1797000000~0:0~acct~None~/work~/w~two",
+            "24~0~26~0~FAILED~main~1~0~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~1797000100~1797000128~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~arr~",
+            "9~N/A~9~0~RUNNING~gpu~1~0~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~1797000100~1797000700~0:0~acct~None~/work~/work/%N.out~x~",
+            "4~N/A~4~RUNNING~gpu~1~1~cpu=1~N/A~N/A~N/A~0:28~10:00~1797000000~N/A~N/A~0:0~acct~None~/work~/w~two",
             "lines~of one name~",
         ]);
         assert_eq!(odd, 2);
@@ -577,6 +807,13 @@ mod tests {
         assert_eq!((task.limit, &task.reason), (None, &None));
         // GPUs were asked for and the cluster does not count them.
         assert_eq!((silent.gpus, &silent.output), (None, &None));
+        // What Slurm only expects is no start and no end.
+        let times = [wait, silent, task].map(|j| (j.started_at, j.ended_at));
+        let start = Some(1_797_000_100);
+        assert_eq!(
+            times,
+            [(None, None), (start, None), (start, Some(1_797_000_128))]
+        );
         let failed = "x\nsqueue: error: Invalid job format specification: Foo";
         assert!(queue(failed).is_err());
 
@@ -599,9 +836,9 @@ mod tests {
     #[test]
     fn all_parts_and_all_nodes_count() {
         let (jobs, odd) = read(&[
-            "126~N/A~126~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~5:00~1797524594~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-126.out~wrap~",
-            "127~N/A~127~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~10:00:00~1797524594~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-127.out~wrap~",
-            "123~N/A~123~0~PENDING~gpu~1~4~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres/gpu:2~N/A~N/A~0:00~5:00~1797524588~0:0~acct~Priority~/home/u/t~/home/u/t/slurm-%j.out~range~",
+            "126~N/A~126~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~5:00~1797524594~N/A~N/A~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-126.out~wrap~",
+            "127~N/A~127~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~10:00:00~1797524594~N/A~N/A~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-127.out~wrap~",
+            "123~N/A~123~0~PENDING~gpu~1~4~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres/gpu:2~N/A~N/A~0:00~5:00~1797524588~N/A~N/A~0:0~acct~Priority~/home/u/t~/home/u/t/slurm-%j.out~range~",
         ]);
         assert_eq!(odd, 0);
         let [first, second, range] = &jobs[..] else {
@@ -622,7 +859,7 @@ mod tests {
     /// Each waiting task is shown once, by the queue.
     #[test]
     fn requeued_tasks_of_an_array_wait_in_the_queue_only() {
-        let queue = "147015~0-1,4-6~147015~0~PENDING~gpu~1~0~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1~gres/gpu:6000ada:1~N/A~N/A~0:00~1-00:00:00~1797000000~0:0~acct~JobArrayTaskLimit~/w~/w/slurm-%A_%a.out~sweep~";
+        let queue = "147015~0-1,4-6~147015~0~PENDING~gpu~1~0~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1~gres/gpu:6000ada:1~N/A~N/A~0:00~1-00:00:00~1797000000~N/A~N/A~0:0~acct~JobArrayTaskLimit~/w~/w/slurm-%A_%a.out~sweep~";
         let (rows, odd) = listed(&queue.replace('~', "\u{1f}")).unwrap();
         assert_eq!(odd, 0);
         let row = &rows[0].job;
@@ -635,12 +872,12 @@ mod tests {
         assert_eq!(seen, (Some("0-1,4-6"), Some(1), Some("6000ada"), 5));
         assert_eq!(row.reason.as_deref(), Some("JobArrayTaskLimit"));
         let accounts = [
-            "147015_0~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
-            "147015_1~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
-            "147015_2~RUNNING~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~02:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
-            "147015_3~COMPLETED~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~03:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
-            "147015_[4-6]~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~0:0~/w~sweep",
-            "147016~PREEMPTED~gpu~1~4~cpu=4,gres/gpu=1,gres/gpu:6000ada=1~00:10:00~1-00:00:00~1797000000~0:0~/w~other",
+            "147015_0~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~sweep",
+            "147015_1~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~sweep",
+            "147015_2~RUNNING~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~02:00:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~sweep",
+            "147015_3~COMPLETED~gpu~1~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1,gres/gpu:6000ada=1~03:00:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~sweep",
+            "147015_[4-6]~PENDING~gpu~1~4~~00:00:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~sweep",
+            "147016~PREEMPTED~gpu~1~4~cpu=4,gres/gpu=1,gres/gpu:6000ada=1~00:10:00~1-00:00:00~1797000000~N/A~N/A~0:0~/w~other",
         ];
         let ended = accounted(&accounts.join("\n").replace('~', "\u{1f}"));
         let ended: Vec<_> = ended
@@ -668,12 +905,15 @@ mod tests {
             ("cpu=2,gres/gpu:6000ada", Some("6000ada")),
             ("cpu=2,mem=1G,node=1,gres/gpu=2", None),
             ("gres/gpu:2", None),
+            ("gres/gpu:2(IDX:0-1)", None),
+            ("gres/gpu:3090:2", Some("3090")),
+            ("cpu=2,gres/gpu=1,gres/gpu:3090=1", Some("3090")),
             ("cpu=2,mem=1G", None),
         ];
         for (tres, kind) in kinds {
             assert_eq!(gpu_type(&[tres]).as_deref(), kind, "{tres}");
         }
-        let row = "7~COMPLETED~gpu~1~8~cpu=8,gres/gpu=4,gres/gpu:tesla=4~00:10:00~01:00:00~1797000000~0:0~/w~x";
+        let row = "7~COMPLETED~gpu~1~8~cpu=8,gres/gpu=4,gres/gpu:tesla=4~00:10:00~01:00:00~1797000000~N/A~N/A~0:0~/w~x";
         let job = &history(&row.replace('~', "\u{1f}"))[0];
         assert_eq!(
             (job.gpus, job.gpu_type.as_deref()),
@@ -688,9 +928,9 @@ mod tests {
     #[test]
     fn every_row_of_the_user_is_told_apart() {
         let rows = [
-            "126~N/A~126~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2,gres/gpu:a100=2~gres:gpu:a100:2~N/A~N/A~1:00~5:00~1797524594~0:0~acct~None~/home/u/t~/home/u/t/slurm-126.out~het~",
-            "127~N/A~127~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=1~gres/gpu:1~N/A~N/A~1:00~5:00~1797524594~0:0~acct~None~/home/u/t~/home/u/t/slurm-127.out~het~",
-            "300~4~304~0~PENDING~gpu~1~0~1~cpu=1,mem=1G,node=1~N/A~gres/gpu:v100:1~N/A~0:00~1:00:00~1797524594~0:0~acct~QOSMaxGRESPerUser~/w~/w/%x_%A_%a.out~sweep~",
+            "126~N/A~126~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2,gres/gpu:a100=2~gres:gpu:a100:2~N/A~N/A~1:00~5:00~1797524594~N/A~N/A~0:0~acct~None~/home/u/t~/home/u/t/slurm-126.out~het~",
+            "127~N/A~127~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=1~gres/gpu:1~N/A~N/A~1:00~5:00~1797524594~N/A~N/A~0:0~acct~None~/home/u/t~/home/u/t/slurm-127.out~het~",
+            "300~4~304~0~PENDING~gpu~1~0~1~cpu=1,mem=1G,node=1~N/A~gres/gpu:v100:1~N/A~0:00~1:00:00~1797524594~N/A~N/A~0:0~acct~QOSMaxGRESPerUser~/w~/w/%x_%A_%a.out~sweep~",
         ];
         let (all, odd) = listed(&rows.join("\n").replace('~', "\u{1f}")).unwrap();
         assert_eq!(odd, 0);
@@ -710,11 +950,11 @@ mod tests {
         assert_eq!(all[2].job.output.as_deref(), Some("/w/sweep_300_4.out"));
 
         let rows = [
-            "40+0~COMPLETED~gpu~1~2~cpu=2,gres/gpu=1,gres/gpu:a100=1~00:10:00~01:00:00~1797000000~0:0~/w~het",
-            "40+1~FAILED~cpu~1~2~cpu=2~00:10:00~01:00:00~1797000000~1:0~/w~het",
-            "41_[6-10]~PENDING~gpu~1~1~~00:00:00~01:00:00~1797000000~0:0~/w~arr",
-            "41_5~TIMEOUT~gpu~1~1~cpu=1,gres/gpu=1~01:00:12~01:00:00~1797000000~0:15~/w~arr",
-            "42~OUT_OF_MEMORY~gpu~1~1~cpu=1~00:00:30~01:00:00~1797000000~0:125~/w~big",
+            "40+0~COMPLETED~gpu~1~2~cpu=2,gres/gpu=1,gres/gpu:a100=1~00:10:00~01:00:00~1797000000~N/A~N/A~0:0~/w~het",
+            "40+1~FAILED~cpu~1~2~cpu=2~00:10:00~01:00:00~1797000000~N/A~N/A~1:0~/w~het",
+            "41_[6-10]~PENDING~gpu~1~1~~00:00:00~01:00:00~1797000000~N/A~N/A~0:0~/w~arr",
+            "41_5~TIMEOUT~gpu~1~1~cpu=1,gres/gpu=1~01:00:12~01:00:00~1797000000~N/A~N/A~0:15~/w~arr",
+            "42~OUT_OF_MEMORY~gpu~1~1~cpu=1~00:00:30~01:00:00~1797000000~N/A~N/A~0:125~/w~big",
         ];
         let all = accounted(&rows.join("\n").replace('~', "\u{1f}"));
         let seen: Vec<_> = all
@@ -740,32 +980,103 @@ mod tests {
         assert_eq!(all[0].job.gpu_type.as_deref(), Some("a100"));
         let counts: Vec<_> = all.iter().map(|l| l.job.gpus).collect();
         assert_eq!(counts, [Some(1), Some(0), Some(1), Some(0)]);
+        // An accounting that names none anywhere may only not track them.
+        let row = "7~COMPLETED~gpu~1~8~cpu=8,node=1~00:10:00~01:00:00~1797000000~N/A~N/A~0:0~/w~x";
+        assert_eq!(history(&row.replace('~', "\u{1f}"))[0].gpus, None);
 
-        // As 23.11 prints `sinfo -N`: a node drained, one without GPUs, a partition of two kinds.
-        let nodes = [
-            "gpu*~mixed~gpu:a100:4(S:0-1)~gpu:a100:1(IDX:0)~1-00:00:00~",
-            "gpu*~idle~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
-            "gpu*~drained~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
-            "gpu*~idle~gpu:v100:2~gpu:v100:0(IDX:N/A)~1-00:00:00~",
-            "cpu~idle~(null)~gpu:0~7-00:00:00~",
+        // As 23.11 prints `sinfo -N`: a node drained, one without GPUs, a partition of
+        // two kinds and one that is down.
+        let rows = [
+            "gpu*~up~mixed~2/6/0/8~64000~1000~gpu:a100:4(S:0-1)~gpu:a100:1(IDX:0)~1-00:00:00~",
+            "gpu*~up~idle~0/8/0/8~32000~0~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
+            "wake~up~idle^~0/8/0/8~64000~0~gpu:a100:4~gpu:a100:0(IDX:N/A)~1-00:00:00~",
+            "gpu*~up~drained~0/0/8/8~64000~0~gpu:a100:4(S:0-1)~gpu:a100:0(IDX:N/A)~1-00:00:00~",
+            "gpu*~up~idle~0/8/0/8~64000~0~gpu:v100:2~gpu:v100:0(IDX:N/A)~1-00:00:00~",
+            "cpu~up~idle~N/A~N/A~N/A~(null)~gpu:0~7-00:00:00~",
+            "off~down~idle~0/8/0/8~64000~0~gpu:a100:4~gpu:a100:0(IDX:N/A)~1-00:00:00~",
+            "both~up~idle~0/8/0/8~64000~0~gpu:a:2,gpu:b:4~gpu:a:0,gpu:b:0~1-00:00:00~",
         ];
-        let all = gpus(&nodes.join("\n").replace('~', "\u{1f}"));
+        let settings = "\u{1d}\nPartitionName=gpu AllowGroups=ALL AllowAccounts=ALL AllowQos=ALL MaxCPUsPerNode=4 MaxMemPerNode=UNLIMITED\n\
+                        PartitionName=cpu AllowGroups=ALL AllowAccounts=lab AllowQos=ALL\n\
+                        PartitionName=off AllowAccounts=ALL DenyQos=low";
+        let read = nodes(&(rows.join("\n").replace('~', "\u{1f}") + "\n" + settings));
+        let parts: Vec<_> = read
+            .partitions
+            .iter()
+            .map(|p| {
+                let nodes: u64 = p.nodes.iter().map(|n| n.count).sum();
+                (&*p.name, p.up, nodes, p.cpus_idle, p.cpus, p.open)
+            })
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                ("both", true, 1, Some(8), Some(8), None),
+                ("cpu", true, 1, None, None, Some(false)),
+                ("gpu", true, 4, Some(22), Some(32), Some(true)),
+                ("off", false, 1, Some(0), Some(8), Some(false)),
+                // It restarts: nothing is free there now, and it comes back by itself.
+                ("wake", true, 1, Some(0), Some(8), None),
+            ]
+        );
+        assert_eq!(read.partitions[2].memory_mb, Some(32000));
+        // Each node with its own GPUs, and nodes that are alike as one entry.
+        let card = |kind: &str, total, free| {
+            let kind = kind.into();
+            Some(vec![Cards { kind, total, free }])
+        };
+        let own = read.partitions[2].nodes.iter();
+        let own: Vec<_> = own.map(|n| (n.free_mb, n.gpus.clone())).collect();
+        assert_eq!(
+            own,
+            [
+                (Some(0), card("a100", 4, 0)),
+                (Some(32000), card("a100", 4, 4)),
+                (Some(63000), card("a100", 4, 3)),
+                (Some(64000), card("v100", 2, 2)),
+            ]
+        );
+        // No job gets more of a node than its partition gives; one that is drained does
+        // not come back by itself.
+        let own = read.partitions[2].nodes.iter();
+        let own: Vec<_> = own.map(|n| (n.cpus, n.cpus_idle, n.serves)).collect();
+        assert_eq!(
+            own,
+            [
+                (Some(4), Some(0), false),
+                (Some(4), Some(4), true),
+                (Some(4), Some(4), true),
+                (Some(4), Some(4), true),
+            ]
+        );
+        assert!(read.partitions[4].nodes[0].serves);
+        assert_eq!(read.partitions[1].nodes[0].gpus, Some(vec![]));
+        let many = vec![rows[1]; 1000].join("\n").replace('~', "\u{1f}");
+        let many = &nodes(&many).partitions[0];
+        assert_eq!((many.nodes.len(), many.nodes[0].count), (1, 1000));
+        assert_eq!(many.cpus_idle, Some(8000));
+        assert_eq!(
+            sinfo(1, "sinfo: error:\n  no controller\n"),
+            Err("error: no controller".into())
+        );
+        assert_eq!(sinfo(124, ""), Err("no answer in 8 s".into()));
         // Neither an unnamed GPU with socket metadata nor a second model
         // on the same node may supply extra GPUs of the first model.
-        let mixed = "gpu~mixed~gpu:a:2,gpu:b:4~gpu:a:1(IDX:0),gpu:b:0~01:00:00~\n\
-                     other~idle~gpu:2(S:0-1)~gpu:0~UNLIMITED~"
+        let mixed = "gpu~up~mixed~1/1/0/2~1~0~gpu:a:2,gpu:b:4~gpu:a:1(IDX:0),gpu:b:0~01:00:00~\n\
+                     other~up~idle~0/2/0/2~1~0~gpu:3(S:0-1)~gpu:(null):1(IDX:0)~infinite~"
             .replace('~', "\u{1f}");
-        let rows = gpus(&mixed);
+        let rows = nodes(&mixed).gpus;
         assert_eq!(
             rows.iter()
                 .map(|r| (r.kind.as_str(), r.total, r.free))
                 .collect::<Vec<_>>(),
-            [("a", 2, 1), ("b", 4, 4), ("", 2, 2)]
+            [("a", 2, 1), ("b", 4, 4), ("", 3, 2)]
         );
         assert_eq!(
-            partitions(&gpus(&mixed))[2],
-            "other: 1 nodes, 2 of 2 GPUs not in use, limit UNLIMITED"
+            rows[2].line(),
+            "other: 2 of 3 GPUs free on 1 nodes, at most 2 on one, limit UNLIMITED"
         );
+        let all = read.gpus;
         let seen: Vec<_> = all
             .iter()
             .map(|g| {
@@ -782,9 +1093,13 @@ mod tests {
         assert_eq!(
             seen,
             [
+                ("both", "a", 1, 2, 2, 2),
+                ("both", "b", 1, 4, 4, 4),
                 ("cpu", "", 1, 0, 0, 0),
                 ("gpu", "a100", 3, 12, 7, 4),
-                ("gpu", "v100", 1, 2, 2, 2)
+                ("gpu", "v100", 1, 2, 2, 2),
+                ("off", "a100", 1, 4, 0, 0),
+                ("wake", "a100", 1, 4, 0, 0)
             ]
         );
     }
@@ -792,14 +1107,16 @@ mod tests {
     #[test]
     fn the_accounts_give_the_last_attempt() {
         let rows = [
-            "4~NODE_FAIL~gpu~1~2~cpu=2~00:01:00~00:30:00~1797000000~0:0~/work~long",
-            "4~CANCELLED by 1000~gpu~1~2~cpu=2,gres/gpu=2~00:02:00~00:30:00~1797000000~0:15~/work~long",
-            "9_5~COMPLETED~main~1~1~cpu=1~00:00:07~00:05:00~1797000000~0:0~/work~arr",
+            "4~NODE_FAIL~gpu~1~2~cpu=2~00:01:00~00:30:00~1797000000~N/A~N/A~0:0~/work~long",
+            "4~CANCELLED by 1000~gpu~1~2~cpu=2,gres/gpu=2~00:02:00~00:30:00~1797000000~N/A~N/A~0:15~/work~long",
+            "9_5~COMPLETED~main~1~1~cpu=1~00:00:07~00:05:00~1797000000~1797000100~1797000107~0:0~/work~arr",
             "sacct: error: Slurm accounting storage is disabled",
         ];
         let jobs = history(&rows.join("\n").replace('~', "\u{1f}"));
         assert_eq!(jobs.len(), 2);
         assert_eq!((jobs[0].phase(), jobs[0].gpus), (Phase::Cancelled, Some(2)));
         assert_eq!((&*jobs[1].id, jobs[1].task.as_deref()), ("9", Some("5")));
+        let times = (jobs[1].started_at, jobs[1].ended_at);
+        assert_eq!(times, (Some(1_797_000_100), Some(1_797_000_107)));
     }
 }

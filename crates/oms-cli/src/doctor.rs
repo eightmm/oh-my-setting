@@ -723,7 +723,7 @@ async fn github() -> Tool {
 }
 
 async fn tailscale() -> Tool {
-    let missing = "needed only for reaching this machine from the phone";
+    let missing = "needed only to reach this computer from other devices and to see your machines";
     let tool = program("tailscale", "tailscale", "version", missing).await;
     if tool.state != READY {
         return tool;

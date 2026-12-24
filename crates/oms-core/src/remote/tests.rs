@@ -25,7 +25,20 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         changed_there: 0,
         directory: None,
         computer: None,
+        device: None,
         slurm: None,
+        left_out: 0,
+        again_of: None,
+        began_at: None,
+        ended_at: None,
+        why: None,
+        within: None,
+        inside: None,
+        started_by: None,
+        repository: None,
+        dataset: None,
+        results: Vec::new(),
+        results_max_mb: 0,
     }
 }
 fn moves(store: &Store, id: &str) -> Vec<RunStatus> {
@@ -52,16 +65,84 @@ fn what_a_computer_says_is_a_status_of_the_table() {
         ),
         (Progress::Never, Failed, Some(Unknown)),
     ] {
-        let (to, error) = outcome(said);
+        let mut record = job("m1", said);
+        let (to, error) = outcome(&record);
         assert_eq!((to, error.map(|e| e.kind)), (status, kind), "{said:?}");
+        // The real reason, where it is known, and only of a failure.
+        record.because("no such partition");
+        let error = outcome(&record).1.map(|e| (e.kind, e.message));
+        assert_eq!(error, kind.map(|k| (k, "no such partition".into())));
     }
+}
+
+/// It names directories on every machine: another value would lose what is there.
+#[test]
+fn the_place_of_a_project_never_changes() {
+    let at = |dir: &str| place("my repo", Path::new(dir));
+    assert_eq!(at("/home/me/my repo/.git"), "my_repo-d34cf075");
+    assert_ne!(at("/home/me/my repo/.git"), at("/srv/my repo/.git"));
+}
+
+#[test]
+fn a_run_took_as_long_as_one_clock_says() {
+    let store = store("clock");
+    let mut record = job("m1", Progress::Ended(0));
+    record.seen_at = 900;
+    let times = |record: &Record| {
+        save(&store, record).unwrap();
+        let run = store.load("m1").unwrap();
+        (run.started_at, run.finished_at, record.secs())
+    };
+    // Nobody could read when: it was seen to have ended then.
+    assert_eq!(times(&record), (Some(1), Some(900), 899));
+    // That clock is ahead of this one.
+    record.ran((Some(5000), Some(5005)));
+    assert_eq!(times(&record), (Some(895), Some(900), 5));
+    record.ran((Some(5000), Some(4000)));
+    assert_eq!(record.ended_at, None);
+}
+
+#[test]
+fn an_empty_queue_counts_after_three_looks() {
+    let mut record = job("m1", Progress::Running);
+    record.slurm = Some(Submitted::default());
+    record.started_at = crate::now();
+    let look = |record: &mut Record, shown: &str| {
+        let why = record.missing(shown).unwrap();
+        (record.progress, why.contains("before you submit it again"))
+    };
+    let (unknown, lost) = ((Progress::Unknown, false), (Progress::Lost, true));
+    // A queue that nobody could read or that cannot know does not count, nor one that
+    // was asked too early.
+    for shown in [
+        "none", "early", "none", "early", "many", "none", "", "abroad", "none", "",
+    ] {
+        assert_eq!(look(&mut record, shown), unknown, "{shown}");
+    }
+    assert_eq!(look(&mut record, "none"), lost);
+    assert_eq!(job("m2", Progress::Running).missing("none"), None);
+}
+
+#[test]
+fn a_record_read_before_the_user_stopped_the_job_does_not_undo_that() {
+    let store = store("stop");
+    let mut before = job("m1", Progress::Running);
+    before.slurm = Some(Submitted::default());
+    let mut stopped = before.clone();
+    stopped.slurm.as_mut().unwrap().stopping = true;
+    for record in [&before, &stopped, &before] {
+        save(&store, record).unwrap();
+    }
+    assert!(load(&store, "m1").unwrap().slurm.unwrap().stopping);
 }
 
 #[test]
 fn a_requeued_job_runs_again_and_its_log_says_so() {
     let store = store("requeue");
     for said in [Progress::Running, Progress::Ended(0), Progress::Running] {
-        save(&store, &job("m1", said)).unwrap();
+        let mut record = job("m1", said);
+        record.slurm = Some(Submitted::default());
+        save(&store, &record).unwrap();
     }
     let run = store.load("m1").unwrap();
     assert_eq!(
@@ -69,6 +150,16 @@ fn a_requeued_job_runs_again_and_its_log_says_so() {
         (Running, None, None)
     );
     assert_eq!(moves(&store, "m1"), [Running, Succeeded, Running]);
+}
+
+#[test]
+fn the_exit_code_of_a_command_is_final() {
+    let store = store("final");
+    for said in [Progress::Running, Progress::Ended(3), Progress::Running] {
+        save(&store, &job("m1", said)).unwrap();
+    }
+    assert_eq!(load(&store, "m1").unwrap().progress, Progress::Ended(3));
+    assert_eq!(moves(&store, "m1"), [Running, Failed]);
 }
 
 #[test]

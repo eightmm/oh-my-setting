@@ -97,9 +97,16 @@ struct Mine {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Fit {
+    cwd: String,
+    machine: Option<String>,
+    #[serde(default)]
     gpus: u64,
     gpu_type: Option<String>,
+    vram_gb: Option<u64>,
+    cpus: Option<u64>,
+    memory_gb: Option<u64>,
     hours: Option<u64>,
+    data: Option<String>,
     #[serde(default)]
     refresh: bool,
 }
@@ -134,6 +141,16 @@ struct Hosted {
     /// For a question of the user: not older than now.
     #[serde(default)]
     refresh: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Looked {
+    cwd: String,
+    #[serde(default)]
+    refresh: bool,
+    /// Only this one, with all that a look at it finds.
+    machine: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -784,17 +801,32 @@ impl Server {
                 })
             }
             "machines.status" => {
-                let p: Hosted = parse(params)?;
-                let (store, cfg) = (&manager.store, &manager.cfg);
-                let project = workspace::project(Path::new(&p.cwd)).await;
-                let project = project.map_or(String::new(), |(name, _)| name);
+                let p: Looked = parse(params)?;
+                let (store, cfg, cwd) = (&manager.store, &manager.cfg, Path::new(&p.cwd));
+                let project = workspace::project(cwd).await;
+                let project = project.map(|(name, common)| {
+                    let place = remote::place(&name, &common);
+                    (name, place)
+                });
+                let (project, place) = project.unwrap_or_default();
+                let one = p.machine.as_deref();
+                let detail = match one {
+                    Some(name) => machines::detail(store, cfg, name, cwd).await?,
+                    None => Vec::new(),
+                };
                 if cfg.machines.is_empty() {
-                    return Ok(json!({"machines": [], "work": [], "again_secs": null}));
+                    return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
                 }
-                let (work, again) = remote::work(store, cfg, &project, p.refresh).await;
+                let (work, again) = remote::work(store, cfg, cwd, &place, one, p.refresh).await;
                 let started = work.iter().map(|r| r.machine.clone()).collect();
-                let all = machines::list(store, cfg, Some(&project), &started).await;
-                json!({"machines": all, "work": work, "again_secs": again})
+                let mut all = machines::list(store, cfg, Some(&project), &started, cwd).await;
+                if let Some(name) = one {
+                    all.retain(|m| m.name == name);
+                }
+                let rows: Vec<_> = work.iter().map(|r| machines::row(r, &all)).collect();
+                let here = machines::here(cfg, &project).filter(|_| one.is_none());
+                let text = machines::text(&all, &detail, &rows, here);
+                json!({"machines": all, "work": rows, "text": text, "again_secs": again})
             }
             "machines.jobs" => {
                 let p: Mine = parse(params)?;
@@ -814,17 +846,21 @@ impl Server {
                 let want = cluster::Want {
                     gpus: p.gpus,
                     gpu_type: p.gpu_type,
+                    vram_gb: p.vram_gb,
+                    cpus: p.cpus,
+                    memory_gb: p.memory_gb,
                     hours: p.hours,
+                    data: p.data,
                 };
                 let (store, cfg) = (&manager.store, &manager.cfg);
                 let ask = cluster::Ask {
-                    machine: None,
+                    machine: p.machine.as_deref(),
                     since: cluster::DAY,
                     refresh: p.refresh,
                     wait: WAIT,
                     now: false,
                 };
-                let all = cluster::fit(store, cfg, &want, &ask).await;
+                let all = cluster::fit(store, cfg, Path::new(&p.cwd), &want, &ask).await?;
                 let text = cluster::verdicts(&want, &all).join("\n");
                 json!({"machines": all, "text": text})
             }

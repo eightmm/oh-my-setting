@@ -852,7 +852,8 @@ only where `allow-passthrough` is on. In its own server OMS turns that on for Pi
 for 200 ms around each notice, since while it is on whatever runs in the pane can reach the
 terminal too; a pane the user let through stays as it is, and so does the user's own tmux.
 Each event is told once within one Pi process, also when a run's end comes again to the
-next session; ends within 1.5 s are one notice. A paid-run or goal approval drops out
+next session; the end of work on another computer is told by every Pi open in that
+project that saw it live. Ends within 1.5 s are one notice. A paid-run or goal approval drops out
 of the batch when its dialog closes, even during a focus check. On /new or /reload
 Pi flushes pending notices except approval questions before closing the notifier.
 A notice already handed to the desktop cannot be recalled. Nothing is told about a run the Hub shows,
@@ -1119,7 +1120,8 @@ its `.git` file (up to 4 KB), when that names a `worktrees/<name>` directory who
 `gitdir` points back to this checkout, and counted under it; a submodule, a directory outside Git and a checkout whose
 worktree entry is gone are projects of their own. The answer for a directory is kept a
 minute, so a new repository or worktree shows within one. A remote job joins the project
-here of its name if exactly one has it, and is a row of its own otherwise. For each it
+here whose common Git directory it was started from, never one that only has the same name,
+and is a row of its own where that project is not seen. For each it
 gives counts (running, waiting, agents failed, commands failed and runs done within a day, patches that wait), goals
 active or paused, the sessions there, the last change, and
 up to three ids of live and of failed runs; a goal paused and untouched for two days no
@@ -1241,8 +1243,8 @@ look per machine (`cache.rs`).
 apart from them the last 200 commands started elsewhere (none that still runs is dropped). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless
 rejected. `cache/` holds
-the last answers of GitHub, of clusters and of provider logins, `remote/` what a start or fetch
-there keeps meanwhile, `machines/` how the last
+the last answers of GitHub, of clusters and of provider logins, `remote/` what a start
+there keeps meanwhile and the files fetched from there, which nothing prunes, `machines/` how the last
 connection to each went, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.
@@ -1568,7 +1570,7 @@ commands and short output.
 ## Protocol
 
 JSON-RPC 2.0, one message per line; logs go to stderr. `initialize` comes first
-and carries `protocol_version` (now 5, since runs include remote jobs and the extension asks for `verify.discover`, `goal.*` and `schedule.*`, all unknown to cores of protocol 4), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
+and carries `protocol_version` (now 6, since the extension names the project and more needs in `machines.fit`, which cores of protocol 5 refuse), which changes when an existing field changes meaning or the extension needs methods that older cores lack. A
 core of another protocol that Pi kept over `/reload` starts nothing new: it finishes its runs, and the user is told to
 type `/reload` once they have finished.
 
@@ -1596,9 +1598,9 @@ type `/reload` once they have finished.
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `github.status` | `cwd`, `refresh` | the `reading` for the commit here, in how many seconds it is worth asking again |
-| `machines.status` | `cwd`, `refresh` | `machines` (no connection; `hardware` as last read), the `work` of this project there, `again_secs` |
+| `machines.status` | `cwd`, `refresh`, `machine` | `machines` (no connection; `hardware` as last read), the `work` of this project there, the words of both in `text`, `again_secs`; with `machine` only that one, which is asked for its facts and, where work of this project lives, for that; no other machine is |
 | `machines.jobs` | `machine`, `failed`, `since_secs`, `refresh` | the user's own Slurm jobs on every cluster: `clusters` with how each answered, `jobs`, short `text`; only reads |
-| `machines.fit` | `gpus`, `gpu_type`, `hours`, `refresh` | for each Slurm machine, whether OMS may send such a job there and why not, GPUs seen free, unknowns; `text` |
+| `machines.fit` | `cwd`, `machine`, `gpus`, `gpu_type`, `vram_gb`, `cpus`, `memory_gb`, `hours`, `data`, `refresh` | for each machine, whether such work of the project may go there and why not, what was seen free, unknowns, notes; `text` |
 | `history.list` | `cwd` | `root`, `entries`, newest first |
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |

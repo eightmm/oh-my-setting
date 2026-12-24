@@ -256,7 +256,7 @@ def run(args):
                 for side in order:
                     proc = stack.enter_context(process(binaries[side], ["serve"], *fixtures[side]))
                     servers[side] = proc
-                    require(proc.call("initialize", {"protocol_version": 5}).get("protocol_version") == 5,
+                    require(proc.call("initialize", {"protocol_version": 6}).get("protocol_version") == 6,
                             "incompatible RPC protocol")
 
                 def request(side, task):

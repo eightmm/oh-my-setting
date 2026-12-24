@@ -298,14 +298,12 @@ impl Manager {
         limit: usize,
     ) -> Result<Vec<RunRecord>> {
         let mine = |r: &RunRecord| session.is_none() || r.session.as_deref() == session;
-        // Names shared by projects in other sessions still disambiguate remote jobs.
-        let include = |r: &RunRecord| cwd.is_some() || mine(r);
-        let mut runs = self.store.matching(include)?;
+        let mut runs = self.store.matching(mine)?;
         // A failed final save may leave no readable record to overlay. Only
         // the owner has these results, even if an older record reappears.
         let retained: Vec<_> = lock(&self.live)
             .values()
-            .filter(|l| *l.done.borrow() && include(&l.run))
+            .filter(|l| *l.done.borrow() && mine(&l.run))
             .map(|l| l.run.clone())
             .collect();
         if !retained.is_empty() {
@@ -314,8 +312,7 @@ impl Manager {
             store::newest_first(&mut runs);
         }
         if let Some(cwd) = cwd {
-            crate::projects::keep(&self.store, cwd, &mut runs);
-            runs.retain(mine);
+            crate::projects::keep(cwd, &mut runs);
         }
         runs.truncate(limit);
         for run in &mut runs {

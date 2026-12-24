@@ -2464,9 +2464,16 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	await r.emit("tool_execution_end", { toolCallId: "a", toolName: "bash" });
 	await until("the job", () => /○ lab job 101 pending 1 GPU \d+s/.test(text()));
 	const state = await told();
-	assert.match(state, /\nOther computers \(oms_machines: how to use them\):\n {2}lab: development; available \(seen \d+s ago\); OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once\nStarted there, newest first:\n {2}m\w+ on lab: job 101, PENDING; seen \d+s ago; commit \w{8}: --gpus=1 --time=1:00:00 job\.sh\nLeft of each plan:/);
+	assert.match(state, /\nOther computers \(oms_machines: how to use them\):\n {2}lab: worked \d+ min ago; development; Slurm, OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once\nStarted there, what lives first:\n {2}m\w+ on lab: job 101, PENDING(?: \([^)]*\))?; seen (?:now|\d+ s ago); commit \w{8}: --gpus=1 --time=1:00:00 job\.sh\nLeft of each plan:/);
 	assert.doesNotMatch(state, /oms on NAME/, "how to use them is asked for separately");
-	assert.match(body(await r.tool("oms_machines", { about: "machines" })), /^Other computers \(`oms on NAME -- COMMAND`[^]*\n {2}lab: development; [^\n]*\nStarted there, newest first:\n {2}m\w+ on lab: job 101/);
+	assert.match(body(await r.tool("oms_machines", { about: "machines" })), /^Other computers \(`oms on NAME -- COMMAND`[^]*\n {2}lab: worked [^\n]*\nStarted there, what lives first:\n {2}m\w+ on lab: job 101/);
+	// One machine by name is that computer, not its cluster's jobs; a repeat keeps the reading.
+	const one = async () => body(await r.tool("oms_machines", { about: "machines", machine: "lab" }));
+	assert.match(await one(), /\n {2}lab: [^\n]*\n {4}looked at now:\n {4}/);
+	const connections = () => readFileSync(join(r.home, "ssh-calls"), "utf8").split("\n").length;
+	const connected = connections();
+	await one();
+	assert.equal(connections(), connected);
 	const looks = () => readFileSync(join(r.home, "far/slurm/calls"), "utf8").split("squeue").length - 1;
 	const before = looks();
 	await r.emit("agent_settled", {});
@@ -2476,9 +2483,24 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	const clusters = body(await r.tool("oms_machines", { about: "clusters" }));
 	assert.match(clusters, /^lab: ok, 1 waiting \(ended: last 24 h\)\n {2}lab 101 a job PENDING \(Priority\), gpu, 1 a100 GPU, OMS m\w+, log \S+slurm-101\.out$/);
 	const fit = body(await r.tool("oms_machines", { about: "clusters", gpus: 2, gpu_type: "a100" }));
-	assert.match(fit, /^Where a job of 2 a100 GPUs could go\. [^\n]*\n {2}lab: not eligible: OMS jobs there hold 1 GPUs, and max_gpus = 2$/);
+	assert.match(fit, /^No registered machine fits a job of 2 a100 GPUs, [^\n]*\n {2}lab: not eligible: OMS jobs there hold 1 GPUs, and max_gpus = 2$/);
+	// Any need asks where; only the machine named, and by the project's own rules.
+	assert.match(body(await r.tool("oms_machines", { cpus: 8, machine: "lab" })), /^Where a job of 8 CPUs could go\. [^\n]*\n {2}lab: eligible; partition cpu: 16 of 16 CPUs idle/);
+	await assert.rejects(r.tool("oms_machines", { gpus: 1, machine: "labb" }), /no machine `labb`/);
+	writeFileSync(join(r.repo, ".oms.toml"), 'deny_machines = ["lab"]');
+	assert.match(body(await r.tool("oms_machines", { ram_gb: 8, hours: 1 })), /8 GB memory[^]*\n {2}lab: not eligible: this project's machine policy/);
 	const calls = readFileSync(join(r.home, "far/slurm/calls"), "utf8");
-	assert.doesNotMatch(calls.split("release 101")[1] ?? "", /scancel|scontrol|sbatch/);
+	assert.doesNotMatch(calls.split("release 101")[1] ?? "", /scancel|scontrol (?!show )|sbatch/);
+	// An end that the HUD sees is drawn, and adds no message and no call of a model.
+	const job = join(r.home, "far/slurm/101");
+	writeFileSync(job, readFileSync(job, "utf8").replace(/^.*/, "COMPLETED"));
+	const sent = [r.messages.length, r.calls().length];
+	const attach = `oms attach ${/(m\w+) on lab/.exec(state)?.[1]}`;
+	await r.emit("tool_execution_start", { toolCallId: "c", toolName: "bash", args: { command: attach } });
+	execFileSync(binary, attach.split(" ").slice(1), { cwd: r.repo, stdio: "pipe", timeout: 30_000 });
+	await r.emit("tool_execution_end", { toolCallId: "c", toolName: "bash" });
+	await until("the end", () => /✓ lab job 101 completed/.test(text()));
+	assert.deepEqual([r.messages.length, r.calls().length], sent);
 });
 
 run("the HUD follows the checks of the commit here, and hears of a push", async (r) => {

@@ -2,22 +2,32 @@
 //! them: Tailscale's word, and how the last connection went. Nothing here connects.
 use crate::{
     cache,
-    config::{Config, Machine, Role, Scheduler, Submit},
+    config::{Config, Machine, Project, Role, Scheduler, Submit},
     process::{self, Spec},
     quota,
-    remote::facts,
+    remote::{Progress, Record, Submitted, facts},
+    scrub, slurm,
     store::{Store, write_atomic},
     types::{Failure, FailureKind, Result},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    path::Path,
     time::Duration,
 };
 
 /// Seconds that Tailscale's answer counts.
 const FRESH: i64 = 30;
-const MOST_DEVICES: usize = 500;
+const MOST_DEVICES: usize = 10_000;
+/// Characters of a machine's or a job's line, and of the hardware in it.
+const LINE: usize = 400;
+const FACTS: usize = 160;
+/// Machines and jobs that [`text`] has lines for.
+const MACHINES: usize = 12;
+const WORKS: usize = 10;
+/// Lines of one machine's detail.
+const DETAIL: usize = 40;
 
 /// What may be expected of a machine now. `last` in [`View`] says since when.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,6 +94,12 @@ pub struct View {
     /// Its processors, memory and GPUs when it was last looked at; never looked at now.
     pub hardware: Option<String>,
     pub looked_at: Option<i64>,
+    /// Where its datasets are.
+    pub data: Option<String>,
+    /// This project's code may not be sent there.
+    pub barred: bool,
+    /// All of the above in the words every reader gets.
+    pub line: String,
 }
 
 /// `tailscale status --json`. Versions add and drop fields, so each may be missing.
@@ -197,7 +213,11 @@ pub struct Tailnet {
 
 impl Tailnet {
     fn new(answer: Answer) -> Self {
-        let me = answer.own.as_ref().and_then(|p| p.user);
+        // A computer with a tag belongs to no user, and then nobody can tell whose a
+        // device is.
+        let me = answer.own.as_ref();
+        let me = me.filter(|p| p.tags.as_ref().is_none_or(Vec::is_empty));
+        let me = me.and_then(|p| p.user);
         let own = answer.own.into_iter().map(|p| Device::new(p, me, true));
         let (theirs, peers): (Vec<_>, Vec<_>) = answer
             .peer
@@ -309,7 +329,7 @@ struct Met {
     id: String,
 }
 
-fn identity(store: &Store, name: &str, wanted: &str) -> Option<String> {
+pub(crate) fn device(store: &Store, name: &str, wanted: &str) -> Option<String> {
     let text = std::fs::read(store.machines().join(format!("{name}.device"))).ok()?;
     let met: Met = serde_json::from_slice(&text).ok()?;
     (met.wanted == wanted).then_some(met.id)
@@ -325,16 +345,22 @@ fn seen(store: &Store, name: &str, machine: &Machine, net: Option<&Tailnet>) -> 
     let Some(net) = net else {
         return Net::Unavailable;
     };
-    let known = identity(store, name, wanted);
+    let known = device(store, name, wanted);
     if known.is_none()
         && net.backend == "Running"
         && let Some(id) = net.find(wanted).and_then(|d| d.id.clone())
         && let Ok(text) = serde_json::to_vec(&Met {
             wanted: wanted.clone(),
-            id,
+            id: id.clone(),
         })
     {
-        let _ = write_atomic(&store.machines().join(format!("{name}.device")), &text);
+        let file = store.machines().join(format!("{name}.device"));
+        // How connections to another device went says nothing about this one.
+        let same = |old: Vec<u8>| serde_json::from_slice::<Met>(&old).is_ok_and(|m| m.id == id);
+        if std::fs::read(&file).is_ok_and(|old| !same(old)) {
+            let _ = std::fs::remove_file(store.machines().join(name));
+        }
+        let _ = write_atomic(&file, &text);
     }
     net.sees(wanted, known.as_deref())
 }
@@ -364,18 +390,20 @@ pub async fn discovered<'a>(store: &Store, cfg: &'a Config, net: &'a Tailnet) ->
         })
         .collect();
     for (name, machine) in &cfg.machines {
-        let (device, sure) = match &machine.tailscale {
+        let (known, sure) = match &machine.tailscale {
             Some(wanted) => {
-                let known = identity(store, name, wanted);
-                let device = known.map_or_else(|| net.find(wanted), |id| net.by_id(&id));
-                (device, true)
+                let known = device(store, name, wanted);
+                (
+                    known.map_or_else(|| net.find(wanted), |id| net.by_id(&id)),
+                    true,
+                )
             }
             None => {
                 let address = ssh_address(machine.host(name)).await;
                 (address.and_then(|a| net.find(&a)), false)
             }
         };
-        for found in all.iter_mut().filter(|f| Some(f.device) == device) {
+        for found in all.iter_mut().filter(|f| Some(f.device) == known) {
             *(if sure {
                 &mut found.machine
             } else {
@@ -404,20 +432,63 @@ async fn ssh_address(host: &str) -> Option<String> {
     (code == 0).then(|| name.trim().to_string())
 }
 
-/// Refuses a machine whose Tailscale name went to another device. When Tailscale says
-/// nothing, `ssh` and the host key decide alone, as without it.
+/// Refuses a machine whose name went to another device, in Tailscale or for `ssh`. When
+/// Tailscale says nothing, `ssh` and the host key decide alone, as without it.
 pub async fn same_device(store: &Store, name: &str, machine: &Machine) -> Result<()> {
-    if machine.tailscale.is_none() {
+    let Some(wanted) = &machine.tailscale else {
         return Ok(());
-    }
-    let net = current(store).await;
-    match seen(store, name, machine, net.as_ref()) {
-        Net::Replaced { id } => Err(Failure::invalid(format!(
-            "{name}: another device has its Tailscale name now; if you mean that one, \
+    };
+    let Some(net) = current(store).await.filter(|n| n.backend == "Running") else {
+        return Ok(());
+    };
+    let other = match seen(store, name, machine, Some(&net)) {
+        Net::Replaced { id } => Some(id),
+        _ => match device(store, name, wanted) {
+            // The device is known by its id, and `ssh` still goes by a name or address.
+            Some(known) => {
+                let address = ssh_address(machine.host(name)).await;
+                let there = address.and_then(|a| net.find(&a)?.id.clone());
+                there.filter(|id| *id != known)
+            }
+            None => None,
+        },
+    };
+    match other {
+        Some(id) => Err(Failure::invalid(format!(
+            "{name}: another device has its name in Tailscale now; if you mean that one, \
              set tailscale = \"{id}\" in the configuration"
         ))),
-        _ => Ok(()),
+        None => Ok(()),
     }
+}
+
+/// Why nothing new is started on a machine, by its own entry.
+pub fn closed(machine: &Machine) -> Option<(State, String)> {
+    if !machine.enabled {
+        let why = "switched off in the configuration (enabled = false)";
+        return Some((State::Disabled, why.into()));
+    }
+    machine.expired(crate::now()).then(|| {
+        let day = machine.until.as_deref().unwrap_or_default();
+        (State::Expired, format!("its use ended on {day}"))
+    })
+}
+
+/// Said of a machine that the project's own file denies.
+pub const BARRED: &str = "this project's machine policy keeps its code off this machine";
+
+/// The machines that a dataset is registered for.
+pub fn holders(cfg: &Config, data: &str) -> Vec<String> {
+    let all = cfg.machines.iter();
+    let all = all.filter(|(_, m)| m.datasets.contains_key(data));
+    all.map(|(name, _)| name.clone()).collect()
+}
+
+/// The versions that a machine has of the same dataset.
+pub fn versions(machine: &Machine, data: &str) -> Vec<String> {
+    let set = |name: &str| name.split_once('@').map(|(set, _)| set.to_string());
+    let all = machine.datasets.keys().filter(|n| set(n) == set(data));
+    all.cloned().collect()
 }
 
 /// Whether work may go to a machine: registered, not switched off, not over, and
@@ -425,15 +496,11 @@ pub async fn same_device(store: &Store, name: &str, machine: &Machine) -> Result
 pub fn allowed<'a>(cfg: &'a Config, name: &str, barred: bool) -> Result<&'a Machine> {
     let machine = known(cfg, name)?;
     let no = |why: &str| Err(Failure::invalid(format!("{name}: {why}")));
-    if !machine.enabled {
-        return no("switched off in the configuration (enabled = false)");
-    }
-    if machine.expired(crate::now()) {
-        let day = machine.until.as_deref().unwrap_or_default();
-        return no(&format!("its use ended on {day}"));
+    if let Some((_, why)) = closed(machine) {
+        return no(&why);
     }
     if barred {
-        return no("this project's machine policy keeps its code off this machine");
+        return no(BARRED);
     }
     Ok(machine)
 }
@@ -475,28 +542,29 @@ fn away(net: &Net, last: Option<&Last>) -> bool {
 }
 
 /// The registered machines, those of `project` first. `started` names the
-/// machines of earlier commands.
+/// machines of earlier commands; the project's own file is read from `cwd`.
 pub async fn list(
     store: &Store,
     cfg: &Config,
     project: Option<&str>,
     started: &BTreeSet<String>,
+    cwd: &Path,
 ) -> Vec<View> {
+    // A file that cannot be used lets no code leave, as `oms on` refuses then.
+    let policy = Project::load(cwd);
+    let barred = |name: &str| policy.as_ref().map_or(true, |p| p.bars(name));
     let net = match cfg.machines.values().any(|m| m.tailscale.is_some()) {
         true => current(store).await,
         false => None,
     };
-    let uses = project.and_then(|p| cfg.projects.get(p));
     let mut all: Vec<_> = cfg
         .machines
         .iter()
         .map(|(name, machine)| {
             let network = seen(store, name, machine, net.as_ref());
             let last = last(store, name);
-            let state = if !machine.enabled {
-                State::Disabled
-            } else if machine.expired(crate::now()) {
-                State::Expired
+            let state = if let Some((state, _)) = closed(machine) {
+                state
             } else if away(&network, last.as_ref()) {
                 State::Offline
             } else if matches!(network, Net::Replaced { .. }) {
@@ -505,7 +573,7 @@ pub async fn list(
                 last.as_ref().map_or(State::Registered, |l| l.state)
             };
             let kept = facts::kept(store, name, machine);
-            let here = uses.iter().flat_map(|u| u.iter());
+            let here = project.into_iter().flat_map(|p| cfg.uses(p));
             let here = here
                 .filter(|(_, m)| *m == name)
                 .map(|(what, _)| what.clone());
@@ -522,6 +590,9 @@ pub async fn list(
                 uses: here.collect(),
                 looked_at: kept.as_ref().map(|k| k.observed_at).filter(|at| *at > 0),
                 hardware: kept.and_then(|k| k.value).map(|f| f.brief()),
+                data: machine.data.clone(),
+                barred: barred(name),
+                line: String::new(),
             }
         })
         .collect();
@@ -542,10 +613,274 @@ pub async fn list(
                 uses: Vec::new(),
                 hardware: None,
                 looked_at: None,
+                data: None,
+                barred: barred(name),
+                line: String::new(),
             }),
     );
     all.sort_by_key(|v| v.uses.is_empty());
+    for view in &mut all {
+        view.line = line(view);
+    }
     all
+}
+
+/// One line of at most `most` characters, with nothing a terminal would act on.
+fn one_line(text: &str, most: usize) -> String {
+    let text = scrub::visible(text, false);
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match text.chars().nth(most) {
+        None => text,
+        Some(_) => text.chars().take(most - 1).chain(['…']).collect(),
+    }
+}
+
+fn words(state: State) -> &'static str {
+    match state {
+        State::Available => "available",
+        State::Registered => "not tried yet",
+        State::Offline => "offline",
+        State::Unreachable => "not reachable",
+        State::LoginRequired => "login needed",
+        State::Disabled => "switched off",
+        State::Expired => "over",
+        State::Archived => "no longer in the configuration",
+        State::Unknown => "unknown",
+    }
+}
+
+/// A machine as it is known here.
+fn line(m: &View) -> String {
+    let now = crate::now();
+    let mut state = match (m.state, &m.last) {
+        (State::Available, Some(Last { at, .. })) => format!("worked {} min ago", (now - at) / 60),
+        (State::Available, None) => words(State::Unknown).into(),
+        (State::Expired, _) => format!("over since {}", m.until.as_deref().unwrap_or("?")),
+        (state, _) => words(state).into(),
+    };
+    let fine = matches!(m.state, State::Available | State::Disabled | State::Expired);
+    if let Some(why) = m.last.as_ref().and_then(|l| l.detail.as_ref())
+        && !fine
+    {
+        state += &format!(" ({why})");
+    }
+    let mut out = vec![state];
+    if m.state != State::Archived {
+        let role = match m.role {
+            Role::Workstation => "workstation",
+            Role::Development => "development",
+            Role::SlurmLogin => "slurm-login",
+            Role::Compute => "compute",
+        };
+        out.push(role.into());
+    }
+    out.extend(match &m.network {
+        Net::Local => Some("this computer".into()),
+        Net::Online => Some("online in Tailscale".into()),
+        Net::Offline { since } => Some(format!("last in Tailscale {since}")),
+        Net::Replaced { id } => Some(format!(
+            "its Tailscale name belongs to another device now ({id}); set tailscale to that if you mean it"
+        )),
+        Net::Unavailable => Some("Tailscale does not answer or is not connected".into()),
+        Net::Unknown => Some("unknown to Tailscale".into()),
+        Net::NotConfigured => None,
+    });
+    // What OMS may submit, not what runs there: the user's own jobs may hold GPUs all the same.
+    out.extend(match &m.submit {
+        Some(s) => {
+            let gpus = match s.max_gpus {
+                0 => "CPU-only jobs".into(),
+                n => format!("jobs of ≤ {n} GPUs"),
+            };
+            let within = match s.partitions.is_empty() {
+                true => String::new(),
+                false => format!(", in {}", s.partitions.join(", ")),
+            };
+            let (hours, jobs) = (s.max_hours, s.max_jobs);
+            Some(format!(
+                "Slurm, OMS may submit {gpus}, ≤ {hours} h, ≤ {jobs} at once{within}"
+            ))
+        }
+        None => m.scheduler.map(|_| "Slurm, OMS may submit no jobs".into()),
+    });
+    if m.barred {
+        out.push("this project keeps its code off it".into());
+    }
+    if m.state != State::Expired {
+        out.extend(m.until.as_ref().map(|day| format!("until {day}")));
+    }
+    if !m.uses.is_empty() {
+        out.push(format!("for {}", m.uses.join(", ")));
+    }
+    if let (Some(what), Some(at)) = (&m.hardware, m.looked_at)
+        && !what.is_empty()
+    {
+        let node = m.scheduler.map_or("", |_| "login node: ");
+        let age = format!(" ({})", facts::ago(now - at));
+        let room = FACTS - age.chars().count();
+        out.push(one_line(&format!("{node}{what}"), room) + &age);
+    }
+    out.extend(m.data.as_ref().map(|dir| format!("data in {dir}")));
+    // Last: they are what may be cut.
+    out.extend(m.notes.clone());
+    one_line(&out.join("; "), LINE)
+}
+
+/// How a job or command there stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+    /// Sent and not heard of since, or gone without an exit code.
+    Unknown,
+}
+
+pub fn phase(record: &Record) -> Phase {
+    let waits = |s: &Submitted| {
+        let any = |p| s.rows.iter().any(|r| r.phase() == p);
+        s.held
+            || match s.rows.is_empty() {
+                true => s.state == "PENDING",
+                false => any(slurm::Phase::Waiting) && !any(slurm::Phase::Running),
+            }
+    };
+    match record.progress {
+        Progress::Running if record.slurm.as_ref().is_some_and(waits) => Phase::Queued,
+        Progress::Running => Phase::Running,
+        Progress::Ended(0) => Phase::Succeeded,
+        Progress::Ended(_) | Progress::Never => Phase::Failed,
+        Progress::Unknown | Progress::Lost => Phase::Unknown,
+    }
+}
+
+/// A job or command in one line. `silent` is the state of its machine when that
+/// does not answer.
+fn work_line(r: &Record, silent: Option<State>) -> String {
+    let slurm = r.slurm.as_ref();
+    let mut state = match (r.progress, slurm) {
+        (Progress::Never, _) => {
+            let why = r.why.as_ref().map(|why| format!(": {why}"));
+            format!("never started{}", why.unwrap_or_default())
+        }
+        (progress, Some(s)) => {
+            let job = s.job.as_deref().unwrap_or("?");
+            let said = match s.held {
+                true => "on hold, not checked",
+                false => &s.state,
+            };
+            let lost = match progress {
+                Progress::Lost => ", ended, result unknown",
+                _ => "",
+            };
+            format!("job {job}, {said}{lost}")
+        }
+        (Progress::Running, None) => "running".into(),
+        (Progress::Ended(_), None) => "ended".into(),
+        (Progress::Unknown, None) => "sent, not known whether it started".into(),
+        (Progress::Lost, None) => "ended, result unknown".into(),
+    };
+    if let Progress::Ended(code) = r.progress {
+        state += &format!(", exit {code}");
+    }
+    if r.live() {
+        let reason = slurm.and_then(|s| s.rows.iter().find_map(|row| row.reason.as_ref()));
+        if let Some(reason) = reason {
+            state += &format!(" ({reason})");
+        }
+        state += &format!("; seen {}", facts::ago(crate::now() - r.seen_at));
+        if let Some(quiet) = silent {
+            let quiet = words(quiet);
+            state += &format!(", the machine is {quiet} now, which says nothing about the work");
+        }
+    }
+    if let Some(head) = &r.head {
+        state += &format!("; commit {}", scrub::head(head, 8));
+        if r.changed > 0 {
+            state += &format!(" and {} uncommitted files", r.changed);
+        }
+    }
+    if let Some(data) = &r.dataset {
+        state += &format!("; with {data}");
+    }
+    let Record {
+        id,
+        machine,
+        command,
+        ..
+    } = r;
+    one_line(&format!("{id} on {machine}: {state}: {command}"), LINE)
+}
+
+/// A job as readers get it: its record, how it stands and its line.
+#[derive(Serialize)]
+pub struct Row<'a> {
+    #[serde(flatten)]
+    pub record: &'a Record,
+    pub phase: Phase,
+    pub line: String,
+}
+
+pub fn row<'a>(record: &'a Record, machines: &[View]) -> Row<'a> {
+    let state = machines
+        .iter()
+        .find(|m| m.name == record.machine)
+        .map(|m| m.state);
+    let silent = state.filter(|s| !matches!(s, State::Available | State::Registered));
+    Row {
+        record,
+        phase: phase(record),
+        line: work_line(record, silent),
+    }
+}
+
+/// What this project does on this computer, which is in no machine's line.
+pub fn here(cfg: &Config, project: &str) -> Option<String> {
+    let uses = cfg.uses(project).filter(|(_, m)| *m == "local");
+    let uses: Vec<_> = uses.map(|(what, _)| what.as_str()).collect();
+    (!uses.is_empty()).then(|| format!("this project's {}: this computer", uses.join(", ")))
+}
+
+/// All that is known of one machine, from a reading of the last minute or over one
+/// connection; nothing connects where no work may go.
+pub async fn detail(store: &Store, cfg: &Config, name: &str, cwd: &Path) -> Result<Vec<String>> {
+    let barred = Project::load(cwd)?.bars(name);
+    let machine = allowed(cfg, name, barred)?;
+    let reading = facts::probe(store, name, machine, false).await?;
+    let mut out = Vec::new();
+    if let Some(e) = &reading.error {
+        out.push(format!("{name} does not answer now: {}", e.message));
+    }
+    if let Some(facts) = &reading.value {
+        let age = (crate::now() - reading.observed_at).max(0);
+        out.push(format!("looked at {}:", facts::ago(age)));
+        out.extend(facts.lines(age, machine.scheduler.is_some()));
+    }
+    Ok(out)
+}
+
+/// The machines and what was started on them, for a reader with little room.
+/// `detail` is what [`detail`] says of the only one of them.
+pub fn text(machines: &[View], detail: &[String], work: &[Row], here: Option<String>) -> String {
+    let more = |all: usize, most| (all > most).then(|| format!("  and {} more", all - most));
+    let mut out: Vec<_> = machines
+        .iter()
+        .take(MACHINES)
+        .map(|m| format!("  {}: {}", m.name, m.line))
+        .collect();
+    out.extend(more(machines.len(), MACHINES));
+    let lines = detail.iter().take(DETAIL);
+    out.extend(lines.map(|line| format!("    {}", one_line(line, LINE))));
+    out.extend(more(detail.len(), DETAIL));
+    out.extend(here.map(|line| format!("  {line}")));
+    if !work.is_empty() {
+        out.push("Started there, what lives first:".into());
+        out.extend(work.iter().take(WORKS).map(|w| format!("  {}", w.line)));
+        out.extend(more(work.len(), WORKS));
+    }
+    out.join("\n")
 }
 
 #[cfg(test)]
@@ -583,5 +918,102 @@ mod tests {
         let out = r#"{"BackendState":"NeedsLogin","Self":{"DNSName":"","TailscaleIPs":null},"Peer":null}"#;
         let net = Tailnet::new(serde_json::from_str(out).unwrap());
         assert_eq!(net.sees("lab", None), Net::Unavailable);
+    }
+
+    fn view(extra: impl FnOnce(&mut View)) -> View {
+        let mut view = View {
+            name: "lab".into(),
+            state: State::Offline,
+            network: Net::NotConfigured,
+            role: Role::SlurmLogin,
+            scheduler: Some(Scheduler::Slurm),
+            submit: Some(Submit {
+                max_gpus: 2,
+                max_hours: 4,
+                max_jobs: 4,
+                partitions: Vec::new(),
+                account: None,
+            }),
+            last: None,
+            until: None,
+            notes: Some("shared".into()),
+            uses: vec!["train".into()],
+            hardware: None,
+            looked_at: None,
+            data: None,
+            barred: false,
+            line: String::new(),
+        };
+        extra(&mut view);
+        view.line = line(&view);
+        view
+    }
+
+    #[test]
+    fn a_machine_and_its_work_have_one_wording_and_a_bound() {
+        let lab = view(|_| {});
+        assert_eq!(
+            lab.line,
+            "offline; slurm-login; Slurm, OMS may submit jobs of ≤ 2 GPUs, ≤ 4 h, ≤ 4 at once; for train; shared"
+        );
+        let cpu = view(|v| {
+            v.submit.as_mut().unwrap().max_gpus = 0;
+            (v.barred, v.data) = (true, Some("/data".into()));
+            v.hardware = Some("x".repeat(300));
+            v.looked_at = Some(crate::now());
+            v.notes = Some("n ".repeat(400));
+        });
+        for part in [
+            "OMS may submit CPU-only jobs, ≤ 4 h",
+            "this project keeps its code off it",
+            "… (now); data in /data; n n",
+        ] {
+            assert!(cpu.line.contains(part), "{}", cpu.line);
+        }
+        assert_eq!(cpu.line.chars().count(), LINE);
+
+        let record = |progress: &str, state: &str| -> Record {
+            serde_json::from_value(serde_json::json!({
+                "id": "m1", "machine": "lab", "project": "repo", "place": "p", "command": "job.sh",
+                "started_at": 1, "seen_at": crate::now(), "progress": match progress {
+                    "ended" => serde_json::json!({"state": progress, "code": 3}),
+                    _ => serde_json::json!({"state": progress}),
+                },
+                "head": "abc1234def", "changed": 2, "changed_there": 0, "commit": null,
+                "slurm": {"job": "101", "held": false, "state": state, "rows": [], "unsure": 0},
+            }))
+            .unwrap()
+        };
+        let lab = [lab];
+        let running = record("running", "RUNNING");
+        assert_eq!(
+            row(&running, &lab).line,
+            "m1 on lab: job 101, RUNNING; seen now, the machine is offline now, which says nothing about the work; commit abc1234d and 2 uncommitted files: job.sh"
+        );
+        for (progress, state, want) in [
+            ("running", "PENDING", Phase::Queued),
+            ("running", "2 RUNNING, 1 PENDING", Phase::Running),
+            ("ended", "FAILED", Phase::Failed),
+            ("never", "", Phase::Failed),
+            ("unknown", "", Phase::Unknown),
+            ("lost", "", Phase::Unknown),
+        ] {
+            assert_eq!(phase(&record(progress, state)), want, "{progress} {state}");
+        }
+        let lost = row(&record("lost", "gone"), &lab).line;
+        assert!(
+            lost.contains("job 101, gone, ended, result unknown;"),
+            "{lost}"
+        );
+
+        let many: Vec<_> = (0..14).map(|_| view(|_| {})).collect();
+        let rows: Vec<_> = (0..11).map(|_| row(&running, &many)).collect();
+        let here = "this project's benchmark: this computer";
+        let all = text(&many, &[], &rows, Some(here.into()));
+        assert!(
+            all.contains(&format!("\n  and 2 more\n  {here}\nStarted there")),
+            "{all}"
+        );
+        assert!(all.ends_with("\n  and 1 more"), "{all}");
     }
 }

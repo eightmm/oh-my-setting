@@ -1,6 +1,6 @@
 //! Durable remote runs, adoption of older records and retention.
 
-use super::{Progress, Record, storage};
+use super::{Progress, Record, seen, storage};
 use crate::{
     runs::lock,
     store::{Store, write_atomic},
@@ -42,11 +42,27 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
             ..RunRecord::new(record.id.clone(), Action::Remote, Mode::Write, task, cwd)
         }
     });
-    let (to, error) = outcome(record.progress);
+    let before = run.remote.take();
+    let mut record = record.clone();
+    // The exit code of a command is final: whoever did not hear it does not undo it.
+    if let Some(done) = before.as_ref().filter(|b| {
+        matches!(b.progress, Progress::Ended(_)) && record.slurm.is_none() && record.live()
+    }) {
+        record.progress = done.progress;
+        (record.began_at, record.ended_at) = (done.began_at, done.ended_at);
+        record.why.clone_from(&done.why);
+    }
+    let (to, error) = outcome(&record);
     run.revise(to);
     let ended = !to.is_live();
-    run.started_at = Some(record.started_at);
-    run.finished_at = ended.then_some(run.finished_at.unwrap_or(record.seen_at));
+    // Both by that machine's clock where it was read: readers subtract them. One that
+    // is ahead of this clock is set back, or the run would have ended in the future.
+    let start = record.began_at.unwrap_or(record.started_at);
+    let known = run.finished_at.unwrap_or(record.seen_at);
+    let end = record.ended_at.unwrap_or(known).max(start);
+    let ahead = (if ended { end } else { start } - known).max(0);
+    run.started_at = Some(start - ahead);
+    run.finished_at = ended.then_some(end - ahead);
     run.exit_code = match record.progress {
         Progress::Ended(code) => Some(code),
         _ => None,
@@ -57,7 +73,12 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
         .as_ref()
         .map(|s| s.state.clone())
         .filter(|s| !ended && !s.is_empty());
-    run.remote = Some(Box::new(record.clone()));
+    // Whoever saves a record that it read before the user's stop does not undo that.
+    let before = before.and_then(|r| r.slurm);
+    if let (Some(now), Some(before)) = (&mut record.slurm, before) {
+        now.stopping |= before.stopping;
+    }
+    run.remote = Some(Box::new(record));
     run.seq = run.seq.max(logged.last().map_or(0, |e| e.seq));
     let what = (from != Some(to)).then(|| Happened::Status {
         from,
@@ -91,9 +112,10 @@ fn gone(store: &Store, id: &str) -> bool {
 }
 
 /// A remote job's status by what its computer said last.
-pub(super) fn outcome(progress: Progress) -> (RunStatus, Option<Failure>) {
-    let failed = |kind, text: String| Some(Failure::new(kind, text));
-    match progress {
+pub(super) fn outcome(record: &Record) -> (RunStatus, Option<Failure>) {
+    let why = record.why.clone();
+    let failed = |kind, text: String| Some(Failure::new(kind, why.unwrap_or(text)));
+    match record.progress {
         Progress::Unknown => (RunStatus::Starting, None),
         Progress::Running => (RunStatus::Running, None),
         Progress::Ended(0) => (RunStatus::Succeeded, None),
@@ -182,7 +204,7 @@ static ADOPTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
 pub(super) fn prune(store: &Store) {
     let old = records(store).into_iter().skip(MOST_RECORDS);
     for old in old.filter(|r| !r.live()) {
-        let _ = forget(store, &old.id);
+        let _ = discard(store, &old.id);
     }
     // What an interrupted start or fetch has left, and old records taken over that
     // no older binary wrote for a week.
@@ -206,22 +228,34 @@ pub(super) fn prune(store: &Store) {
 }
 
 /// Drops the record. What runs there goes on, and nothing there is deleted.
+/// Of a run that has ended and whose project names results, the user gives up what was
+/// not fetched, and lets its copy go.
 /// Of a job whose record is gone already and that was read before OMS kept when Slurm
 /// was asked, nobody can read it again: the user lets that read count, and its copy go.
 pub fn forget(store: &Store, id: &str) -> Result<()> {
-    if let Err(missing) = load(store, id) {
-        let file = store.remote().join(format!("{id}.read"));
-        let text = std::fs::read_to_string(&file).map_err(|_| missing)?;
-        let words: Vec<&str> = text.split(' ').map(str::trim).collect();
-        if words.get(3).is_some_and(|at| at.parse::<i64>().is_ok()) {
-            return Err(Failure::invalid(format!(
-                "{id} has no record, and its read needs no word from you"
-            )));
+    let missing = match load(store, id) {
+        Ok(record) => {
+            if !record.live() && !record.results.is_empty() {
+                seen(store, &record);
+            }
+            return discard(store, id);
         }
-        let [machine, place, submitted] = [0, 1, 2].map(|i| words.get(i).copied().unwrap_or("-"));
-        let text = format!("{machine} {place} {submitted} {}", storage::VOUCHED);
-        return write_atomic(&file, text.as_bytes());
+        Err(missing) => missing,
+    };
+    let file = store.remote().join(format!("{id}.read"));
+    let text = std::fs::read_to_string(&file).map_err(|_| missing)?;
+    let words: Vec<&str> = text.split(' ').map(str::trim).collect();
+    if words.get(3).is_some_and(|at| at.parse::<i64>().is_ok()) {
+        return Err(Failure::invalid(format!(
+            "{id} has no record, and its read needs no word from you"
+        )));
     }
+    let [machine, place, submitted] = [0, 1, 2].map(|i| words.get(i).copied().unwrap_or("-"));
+    let text = format!("{machine} {place} {submitted} {}", storage::VOUCHED);
+    write_atomic(&file, text.as_bytes())
+}
+
+fn discard(store: &Store, id: &str) -> Result<()> {
     // First the mark, so that a look under way does not write it again.
     std::fs::write(tombstone(store, id), "")?;
     let _turn = turn_of(store, id)?;

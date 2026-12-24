@@ -240,6 +240,8 @@ fn few() -> u64 {
     4
 }
 
+const MOST_DATASETS: usize = 100;
+
 /// A computer the user may run work on. How to reach it and as whom is in the
 /// user's own `ssh` configuration; nothing secret belongs here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -254,6 +256,8 @@ pub struct Machine {
     /// Named to commands as `$OMS_DATA` and `$OMS_SCRATCH`.
     pub data: Option<String>,
     pub scratch: Option<String>,
+    /// `SET@VERSION` and where it is there: from `/`, from `~/`, or in `data`.
+    pub datasets: BTreeMap<String, String>,
     /// Lets OMS submit jobs there, within these limits. Without it, it submits none.
     pub submit: Option<Submit>,
     /// Shell lines that prepare the environment of every command.
@@ -276,6 +280,7 @@ impl Default for Machine {
             root: "~".into(),
             data: None,
             scratch: None,
+            datasets: BTreeMap::new(),
             submit: None,
             setup: None,
             tailscale: None,
@@ -289,6 +294,14 @@ impl Default for Machine {
 impl Machine {
     pub fn host<'a>(&'a self, name: &'a str) -> &'a str {
         self.host.as_deref().unwrap_or(name)
+    }
+    /// Where a registered dataset is there.
+    pub fn dataset(&self, name: &str) -> Option<String> {
+        let path = self.datasets.get(name)?;
+        Some(match (&self.data, path.starts_with(['/', '~'])) {
+            (Some(data), false) => format!("{}/{path}", data.trim_end_matches('/')),
+            _ => path.clone(),
+        })
     }
     /// Over once the last day has ended everywhere on earth.
     pub fn expired(&self, now: i64) -> bool {
@@ -497,6 +510,55 @@ impl Default for Routing {
     }
 }
 
+/// What a project does on which machine or, as `results`, what comes back by itself.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(
+    untagged,
+    expecting = "expected a machine's name or, for `results`, a table with files and max_mb"
+)]
+pub enum Use {
+    On(String),
+    Results(Results),
+}
+
+/// What is fetched once a run has ended. Without it, nothing is.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Results {
+    /// Patterns from the directory the command ran in, which may name `$OMS_RUN`. One
+    /// that starts with `!` leaves files out, and the last that matches counts.
+    pub files: Vec<String>,
+    /// For all of them and the log of one run; a file beyond that stays there.
+    #[serde(default = "twenty")]
+    pub max_mb: u64,
+}
+
+fn twenty() -> u64 {
+    20
+}
+
+impl Results {
+    fn check(&self) -> std::result::Result<(), String> {
+        if !(1..=1024).contains(&self.max_mb) {
+            return Err("max_mb: 1 to 1024".into());
+        }
+        if !(1..=50).contains(&self.files.len()) {
+            return Err("files: 1 to 50 patterns".into());
+        }
+        let odd = |p: &&String| {
+            let empty = p.strip_prefix('!').unwrap_or(p).is_empty();
+            empty || p.len() > 500 || p.contains(char::is_control)
+        };
+        if let Some(odd) = self.files.iter().find(odd) {
+            return Err(format!("files: `{}` is no pattern", odd.escape_debug()));
+        }
+        match self.files.iter().all(|p| p.starts_with('!')) {
+            true => Err("files: every pattern leaves files out".into()),
+            false => Ok(()),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
@@ -526,7 +588,7 @@ pub struct Config {
     pub machines: BTreeMap<String, Machine>,
     /// For a repository's directory name, what is done on which machine, such as
     /// `benchmark = "lab"`. The word `local` stands for this computer.
-    pub projects: BTreeMap<String, BTreeMap<String, String>>,
+    pub projects: BTreeMap<String, BTreeMap<String, Use>>,
 }
 
 impl Default for Config {
@@ -644,12 +706,39 @@ impl Config {
             machine_of(id, machine).map_err(|e| format!("machines.{id}: {e}"))?;
         }
         for (project, uses) in &self.projects {
-            let known = |m: &&String| *m != "local" && !self.machines.contains_key(*m);
-            if let Some(wrong) = uses.values().find(known) {
-                return Err(format!("projects.{project}: no machine `{wrong}`"));
+            for (what, it) in uses {
+                match it {
+                    Use::On(m) if m == "local" || self.machines.contains_key(m) => {}
+                    Use::On(m) => return Err(format!("projects.{project}: no machine `{m}`")),
+                    Use::Results(all) if what == "results" => all
+                        .check()
+                        .map_err(|e| format!("projects.{project}.results: {e}"))?,
+                    Use::Results(_) => {
+                        return Err(format!(
+                            "projects.{project}.{what}: only `results` takes a table"
+                        ));
+                    }
+                }
             }
         }
         Ok(self)
+    }
+
+    /// What a project does, and on which machine.
+    pub fn uses(&self, project: &str) -> impl Iterator<Item = (&String, &String)> {
+        let all = self.projects.get(project).into_iter().flatten();
+        all.filter_map(|(what, it)| match it {
+            Use::On(machine) => Some((what, machine)),
+            Use::Results(_) => None,
+        })
+    }
+
+    /// What of a project's runs is fetched by itself.
+    pub fn results(&self, project: &str) -> Option<&Results> {
+        match self.projects.get(project)?.get("results")? {
+            Use::Results(all) => Some(all),
+            Use::On(_) => None,
+        }
     }
 
     /// Every login, the CLIs' own ones first.
@@ -748,6 +837,16 @@ impl Config {
     }
 }
 
+/// The two sides of `SET@VERSION`.
+pub fn dataset(name: &str) -> std::result::Result<(&str, &str), String> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    let sides = name.split_once('@');
+    let sides = sides.filter(|(set, version)| is_word(set, plain) && is_word(version, plain));
+    sides.ok_or_else(|| {
+        format!("`{name}`: a dataset is SET@VERSION, of letters, digits, `.`, `_` and `-`")
+    })
+}
+
 fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {
     let name = |c: char| c.is_ascii_lowercase() || c == '-' || c == '_';
     if id == "local" || id.starts_with('-') || !is_word(id, name) {
@@ -768,6 +867,19 @@ fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {
         let from = path == "~" || path.starts_with("~/") || path.starts_with('/');
         if !from || path.contains(char::is_control) {
             return Err(format!("{what} takes a path that starts with `/` or `~/`"));
+        }
+    }
+    if machine.datasets.len() > MOST_DATASETS {
+        return Err(format!("datasets takes at most {MOST_DATASETS}"));
+    }
+    for (name, path) in &machine.datasets {
+        dataset(name)?;
+        let from = path.starts_with('/') || path.starts_with("~/");
+        let inside = machine.data.is_some() && !path.is_empty() && !path.starts_with('~');
+        if !(from || inside) || path.contains(char::is_control) {
+            return Err(format!(
+                "datasets: {name} takes a path that starts with `/` or `~/`, or is in `data`"
+            ));
         }
     }
     if machine.submit.is_some() && machine.scheduler.is_none() {
@@ -969,6 +1081,33 @@ mod tests {
     }
 
     #[test]
+    fn a_dataset_has_a_version_and_a_place() {
+        let load = |text: &str| {
+            let text = format!("[machines.lab]\n{text}");
+            let cfg = toml::from_str::<Config>(&text).unwrap();
+            cfg.checked(&std::env::temp_dir())
+        };
+        for (text, said) in [
+            ("datasets = { a = \"/a\" }", "SET@VERSION"),
+            ("datasets = { \"a@1@2\" = \"/a\" }", "SET@VERSION"),
+            ("datasets = { \"a@1\" = \"in/data\" }", "or is in `data`"),
+            (
+                "data = \"/d\"\ndatasets = { \"a@1\" = \"~other/a\" }",
+                "starts with",
+            ),
+        ] {
+            let error = load(text).unwrap_err();
+            assert!(error.contains(said), "{text}: {error}");
+        }
+        let sets = "data = \"~/d/\"\ndatasets = { \"a@1\" = \"in\", \"a@2\" = \"/a\" }";
+        let cfg = load(sets).unwrap();
+        let at = |name| cfg.machines["lab"].dataset(name);
+        assert_eq!(at("a@1").as_deref(), Some("~/d/in"));
+        assert_eq!((at("a@2").as_deref(), at("a@3")), (Some("/a"), None));
+        assert!(toml::from_str::<Project>("[machines.lab.datasets]").is_err());
+    }
+
+    #[test]
     fn metered_use_needs_both_switches() {
         let cfg: Config = toml::from_str("[billing]\nallow_metered_api = true").unwrap();
         assert!(!cfg.metered_allowed());
@@ -982,6 +1121,35 @@ mod tests {
     fn a_misspelled_key_is_an_error_not_a_silent_default() {
         assert!(toml::from_str::<Config>("[billing]\nsubscripton_only = false").is_err());
         assert!(toml::from_str::<Config>("[hud]\nheigth = 9").is_err());
+    }
+
+    #[test]
+    fn results_name_a_machine_or_what_comes_back() {
+        let state = std::env::temp_dir();
+        let load = |text: &str| {
+            let text = format!("[machines.lab]\n[projects.p]\n{text}");
+            let cfg = toml::from_str::<Config>(&text).map_err(|e| e.to_string());
+            cfg.and_then(|c| c.checked(&state))
+        };
+        let cfg = load("results = \"lab\"").unwrap();
+        assert!(cfg.results("p").is_none());
+        assert_eq!(cfg.uses("p").next().unwrap().1, "lab");
+        let cfg = load("train = \"lab\"\n[projects.p.results]\nfiles = [\"out/*\"]").unwrap();
+        assert_eq!(cfg.results("p").unwrap().max_mb, 20);
+        assert_eq!(cfg.uses("p").count(), 1);
+        for (name, text, said) in [
+            ("results", "files = [\"a\"]\nmax = 1", "a table with"),
+            ("results", "files = []", "1 to 50"),
+            ("results", "files = [\"!a\"]", "leaves files out"),
+            ("results", "files = [\"a\", \"!\"]", "no pattern"),
+            ("results", "files = [\"a\\nb\"]", "no pattern"),
+            ("results", "files = [\"a\"]\nmax_mb = 0", "max_mb"),
+            ("train", "files = [\"a\"]", "only `results`"),
+        ] {
+            let error = load(&format!("[projects.p.{name}]\n{text}")).unwrap_err();
+            assert!(error.contains(said), "{error}");
+        }
+        assert!(load("train = \"lba\"").unwrap_err().contains("no machine"));
     }
 
     #[test]
