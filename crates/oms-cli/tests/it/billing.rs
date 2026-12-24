@@ -1756,22 +1756,27 @@ fn fallback_follows_provider_trouble_only() {
     assert_eq!(tried.len(), 1, "{run}");
     assert_eq!(tried[0]["error"]["kind"], "quota_exhausted");
 
-    // So does a follow-up that has changed nothing but holds what the run before it did.
+    // So does a follow-up that has changed nothing, whether it holds what the run before
+    // it did or that left nothing. The conversation is free for a core that takes over.
     fs::remove_file(rig.home.join("codex.limits")).unwrap();
     let write = json!({"provider": "codex", "action": "delegate", "mode": "write"});
-    let first = c.finish("z FAKE=edit", write);
+    let before = ["z FAKE=edit", "z FAKE=ok"].map(|task| c.finish(task, write.clone()));
     fs::remove_file(rig.home.join("open")).unwrap();
     let calls = rig.model_calls().len();
-    let id = c.run("FAKE=gatequota", json!({"continue_run": first["id"]}));
-    eventually("codex works", || rig.model_calls().len() == calls + 1);
+    let ids = before.map(|run| c.run("FAKE=gatequota", json!({"continue_run": run["id"]})));
+    eventually("both work", || rig.model_calls().len() == calls + 2);
     let later = json!({"id": 3, "result": {"rateLimits": {
         "primary": {"usedPercent": 100, "windowDurationMins": 300, "resetsAt": soon + 3600},
         "credits": {"hasCredits": false}}}});
     rig.put("codex.limits", &later.to_string());
     rig.put("open", "");
-    c.until(|n| n["params"]["id"] == *id && n["params"]["resume_at"] == soon + 3600);
-    let waits = c.call("agent.get", json!({"id": id})).unwrap();
-    assert_eq!(waits["run"]["patch"], Value::Null, "{waits}");
+    for id in ids {
+        c.until(|n| n["params"]["id"] == *id && n["params"]["resume_at"] == soon + 3600);
+        let waits = c.call("agent.get", json!({"id": id})).unwrap();
+        for free in ["patch", "provider_session"] {
+            assert_eq!(waits["run"][free], Value::Null, "{waits}");
+        }
+    }
 }
 
 #[test]
