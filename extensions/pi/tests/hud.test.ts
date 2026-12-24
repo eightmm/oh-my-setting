@@ -457,7 +457,7 @@ test("the fixed pane separates logins, binding groups and recently listed local 
 	assert.match(text(), /AGY · Gemini .*<1%.*2h\n +AGY · Claude\/GPT .*68%.*3d/);
 	assert.match(text(), /\n +local\n +qwen4 +● online · 256K\n +other +○ offline/);
 	assert.doesNotMatch(text(), /unconnected|openai-codex|80%|Pi reports/);
-	for (const at of [now - 1, now + 600]) assert.match(text(at), /qwen4 +not checked/);
+	for (const at of [now - 1, now + 1200]) assert.match(text(at), /qwen4 +not checked/);
 	view.problem = "limits: connection lost";
 	assert.match(text(), /connection lost[^]*개인.*stale[^]*학교.*spend limit reached[^]*qwen4 +not checked/);
 	assert.doesNotMatch(text(), /online|97%/);

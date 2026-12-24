@@ -54,10 +54,7 @@ impl Want<'_> {
         self.profile == Profile::Fast
             && self.action == Action::Ask
             && self.mode == Mode::ReadOnly
-            && !self.requirements.tools
             && self.task_bytes <= 4096
-            && self.requirements.input_tokens.unwrap_or_default() <= 4096
-            && self.requirements.output_tokens.unwrap_or_default() <= 1024
             && matches!(
                 self.requirements.preference,
                 Some(Preference::PreferLocal | Preference::LocalOnly)
@@ -92,7 +89,7 @@ pub struct Choice {
     pub provider: String,
     pub model: ModelInfo,
     #[serde(skip)]
-    evidence_rank: Option<(bool, u8, Option<i64>)>,
+    evidence_rank: Option<(bool, u8)>,
     #[serde(skip)]
     trial: bool,
     pub effort: Option<String>,
@@ -472,10 +469,9 @@ pub(crate) fn plan(
             && want.model.is_none()
             && !want.resume
     });
-    if let Some(recent) = history.filter(|_| {
-        want.requirements.task_kind.is_some()
-            || matches!(pref, Preference::QualityFirst | Preference::LatencyFirst)
-    }) {
+    if let Some(recent) = history
+        .filter(|_| want.requirements.task_kind.is_some() || pref == Preference::QualityFirst)
+    {
         let kind = want.requirements.task_kind.as_deref();
         let data = crate::usage::evidence(recent, kind);
         // Never score a new route as a failure, or compare per-category evidence
@@ -488,18 +484,11 @@ pub(crate) fn plan(
             }
             Some((s, s.adopted.routing_band()?))
         };
-        let mut observed = ranked.iter().filter_map(|(_, _, c)| comparable(c));
-        let compare_time =
-            pref == Preference::LatencyFirst && observed.all(|(s, _)| s.median_secs.is_some());
         for (_, _, c) in &mut ranked {
             let Some((s, band)) = comparable(c) else {
                 continue;
             };
-            c.evidence_rank = Some((
-                s.verified.of >= 8 && s.verified.band() == 2,
-                band,
-                if compare_time { s.median_secs } else { None },
-            ));
+            c.evidence_rank = Some((s.verified.of >= 8 && s.verified.band() == 2, band));
             c.reasons.push(format!(
                 "28d {}: {}/{} accepted, {} partial, {}/{} checks passed, median {}",
                 if s.scope == crate::usage::Scope::Related {
@@ -542,7 +531,7 @@ pub(crate) fn plan(
                 let Some(band) = s.routing_band() else {
                     continue;
                 };
-                c.evidence_rank = Some((false, band, None));
+                c.evidence_rank = Some((false, band));
                 c.reasons.push(format!(
                     "tie-break: {}/{} accepted for this action and mode in 28 days",
                     s.yes, s.of
@@ -839,24 +828,18 @@ fn eligible(want: &Want<'_>, model: &ModelInfo, lane: &str) -> std::result::Resu
 
 /// A sizing estimate, not a tokenizer. Reserve half the window for instructions,
 /// file reads and the answer; a named local model needs the same headroom.
-fn context_budget(want: &Want<'_>, window: u64) -> std::result::Result<u64, String> {
+fn context_budget(want: &Want<'_>, window: u64) -> std::result::Result<(), String> {
     let tokens = want
         .task_bytes
         .saturating_add(want.diff_bytes.unwrap_or(0))
         .div_ceil(4);
-    let tokens = (tokens as u64).max(want.requirements.input_tokens.unwrap_or_default());
-    let output = want.requirements.output_tokens.unwrap_or_default();
-    if tokens > window || output > window - tokens {
-        return Err(format!(
-            "input and output exceed the {window} token context; split the task"
-        ));
-    }
+    let tokens = tokens as u64;
     if window == 0 || tokens > window / 2 {
         return Err(format!(
             "the request, about {tokens} tokens, takes more than half of its {window} token context"
         ));
     }
-    Ok(tokens)
+    Ok(())
 }
 
 /// Eligible local alternatives, including other servers if the first is busy.
@@ -1050,7 +1033,7 @@ pub(crate) fn candidate(
         }
         _ => {}
     }
-    let budget = fits_task(want, &model, cost)?;
+    fits_task(want, &model, cost)?;
     if status
         .models
         .iter()
@@ -1068,14 +1051,6 @@ pub(crate) fn candidate(
     };
     let mut reasons = vec![by.into()];
     reasons.extend(why);
-    if let Some((input, window)) = budget {
-        let output = want.requirements.output_tokens.unwrap_or_default();
-        let left = window - input - output;
-        let more = (window / 2 - input).min(left);
-        reasons.push(format!(
-            "estimated input {input}, reserved output {output}: {left} of {window} tokens left before overhead; at most {more} more input"
-        ));
-    }
     if project.denies(&status.provider, &model.id) {
         return denied(&format!(" for {}", model.id));
     }
@@ -1103,26 +1078,14 @@ pub(crate) fn candidate(
     Ok(choice)
 }
 
-/// Return the admission estimate for explicitly sized requests with a known diff.
-fn fits_task(want: &Want<'_>, model: &ModelInfo, cost: Billing) -> Result<Option<(u64, u64)>> {
-    let req = &want.requirements;
-    if req.tools && !recent_observation(model.observed.tools, crate::now()) {
-        return Err(Failure::new(
-            FailureKind::PermissionDenied,
-            "no observed tool use on this model in 28 days",
-        ));
+/// A model on the user's own computers has no more room than its server gives it.
+fn fits_task(want: &Want<'_>, model: &ModelInfo, cost: Billing) -> Result<()> {
+    match model.context_window {
+        Some(window) if cost == Billing::Local => {
+            context_budget(want, window).map_err(Failure::invalid)
+        }
+        _ => Ok(()),
     }
-    let sized = req.input_tokens.is_some() || req.output_tokens.is_some();
-    if let Some(window) = model
-        .context_window
-        .filter(|_| sized || cost == Billing::Local)
-    {
-        let input = context_budget(want, window).map_err(Failure::invalid)?;
-        return Ok((sized && want.diff_bytes.is_some()).then_some((input, window)));
-    } else if sized {
-        return Err(Failure::invalid("context window unknown"));
-    }
-    Ok(None)
 }
 
 fn pick_model(
@@ -1526,57 +1489,6 @@ mod tests {
             grouped_req("claude-opus-9-10").unwrap_err().kind,
             FailureKind::QuotaExhausted
         );
-    }
-
-    #[test]
-    fn requirements_filter_profile_matches_and_never_follow_an_alias() {
-        let mut statuses = all();
-        let mut req = Want {
-            provider: Some("claude"),
-            ..want(Action::Ask)
-        };
-        req.requirements.tools = true;
-        req.model = Some("sonnet");
-        statuses[1].models[1].observed.tools = Some(crate::now() - 29 * 86_400);
-        assert!(go(&req, &statuses).is_err());
-        statuses[1].models[1].observed.tools = Some(crate::now());
-        assert!(go(&req, &statuses).is_ok());
-        req.model = Some("claude-sonnet-123");
-        assert!(go(&req, &statuses).is_err(), "unobserved full ID");
-        req.model = None;
-        let mut cfg = Config::default();
-        cfg.providers.entry("claude".into()).or_default().balanced =
-            Some(vec!["opus".into(), "sonnet".into()]);
-        let pick = |w: &Want<'_>| plan(w, &statuses, &cfg, &Project::default(), &|_| false);
-        let choice = &pick(&req).unwrap().choices[0];
-        assert_eq!(choice.model.id, "sonnet");
-        assert!(!choice.reasons.join(" ").contains("unless named: opus"));
-        req.model = Some("opus");
-        assert!(pick(&req).is_err());
-    }
-
-    #[test]
-    fn explicit_estimates_use_the_same_limits_for_admission_and_remaining_input() {
-        let mut statuses = all();
-        statuses[1].models[1].context_window = Some(100);
-        let mut req = Want {
-            provider: Some("claude"),
-            model: Some("sonnet"),
-            ..want(Action::Ask)
-        };
-        let reason = |w: &Want<'_>| go(w, &statuses).unwrap().choices[0].reasons.join(" ");
-        assert!(!reason(&req).contains("estimated input"));
-        req.requirements.input_tokens = Some(1);
-        assert!(reason(&req).contains("estimated input 25, reserved output 0: 75 of 100 tokens left before overhead; at most 25 more input"));
-        req.requirements.output_tokens = Some(75);
-        assert!(reason(&req).contains("at most 0 more input"));
-        req.requirements.output_tokens = Some(76);
-        assert!(go(&req, &statuses).is_err());
-        req.requirements.output_tokens = Some(u64::MAX);
-        assert!(context_budget(&req, u64::MAX).is_err());
-        req.requirements.output_tokens = None;
-        req.diff_bytes = None;
-        assert!(!reason(&req).contains("estimated input"));
     }
 
     #[test]
@@ -2251,8 +2163,6 @@ mod tests {
             w.requirements.preference = None;
             let balanced = go(&w, &statuses).unwrap();
             assert_eq!(ids(&balanced).last(), Some(&"pi"));
-            w.requirements.output_tokens = Some(65_537);
-            assert!(go(&w, &statuses).is_err());
         }
     }
 

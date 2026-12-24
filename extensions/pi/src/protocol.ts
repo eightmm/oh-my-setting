@@ -23,15 +23,12 @@ export const ACTIONS = ["ask", "delegate", "review", "verify"] as const;
 /** `job` is a shell command in the background, `remote` one on another computer; no agent does either. */
 export const RUN_ACTIONS = [...ACTIONS, "job", "remote"] as const;
 export const PROFILES = ["fast", "balanced", "deep"] as const;
-export const ROUTE_PREFERENCES = ["balanced", "prefer-local", "local-only", "quality-first", "latency-first", "subscription-only"] as const;
+export const ROUTE_PREFERENCES = ["balanced", "prefer-local", "local-only", "quality-first", "subscription-only"] as const;
 export type RoutePreference = (typeof ROUTE_PREFERENCES)[number];
 
 export interface RouteRequirements {
 	preference?: RoutePreference;
 	task_kind?: string;
-	tools?: boolean;
-	input_tokens?: number;
-	output_tokens?: number;
 	route_id?: string;
 }
 export const VERDICTS = ["accepted", "partially_accepted", "rejected", "superseded"] as const;
@@ -633,6 +630,8 @@ export interface UsageGroup {
 	cache_write_tokens?: number | null;
 	/** Input of the runs with a known write count; less than `input_tokens` makes that a subtotal. Absent on older cores. */
 	cache_write_input?: number;
+	/** Runs whose provider reported no tokens. Absent on older cores. */
+	unmeasured?: number;
 	runs: number;
 	succeeded: number;
 	median_secs: number | null;

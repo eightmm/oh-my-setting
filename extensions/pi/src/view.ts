@@ -206,8 +206,9 @@ function limit(p: Provider, theme: Paint, now: number, detailed: boolean, used: 
 	return { name, text: amount + tail + old + mark };
 }
 
+/** A reading stands until well after the next is due. */
 export function recentHealth(m: Provider["models"][number], now = Date.now() / 1000) {
-	return m.health && now >= m.health.checked_at && now - m.health.checked_at < 600 ? m.health : undefined;
+	return m.health && now >= m.health.checked_at && now - m.health.checked_at < 1200 ? m.health : undefined;
 }
 
 const routed = (p: Provider) => p.provider === "pi" && p.auth === "ok" && p.models.some((m) => m.billing);

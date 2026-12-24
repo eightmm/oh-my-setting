@@ -448,8 +448,8 @@ be observed:
    not `deep`
 4. at least half left in a window that resets within the hour: earlier, also not
    for `deep` work, because what is left expires
-5. only when all those rules tie (and no `task_kind`, `quality-first` or
-   `latency-first` applies, see [below](#routing-preferences-and-requirements)),
+5. only when all those rules tie (and no `task_kind` or `quality-first`
+   applies, see [below](#routing-preferences-and-requirements)),
    compare outcomes for that exact login, model,
    action and read/write mode over the last 28 days. Only candidates with eight
    distinct successful runs with a clear verdict or an otherwise unjudged patch
@@ -532,16 +532,13 @@ A worker request may carry `requirements`. All fields are optional, and they
 travel with the run through fallbacks and group parts. Unknown fields are refused.
 
 ```json
-{"requirements": {"preference": "prefer-local", "task_kind": "bug-fix",
-  "tools": true, "input_tokens": 12000, "output_tokens": 4000}}
+{"requirements": {"preference": "prefer-local", "task_kind": "bug-fix"}}
 ```
 
 | JSON field | `oms run` flag | Meaning |
 |---|---|---|
 | `preference` | `--preference` | one of the values below; unset uses `[routing] preference` |
 | `task_kind` | `--task-kind` | a category to match history: starts with a letter, at most 32 ASCII letters, digits, `_`, `-`. It is recorded, so put no task text or private data in it |
-| `tools` | `--tools` | only models with a recorded successful run that used tools in the last 28 days |
-| `input_tokens`, `output_tokens` | `--input-tokens`, `--output-tokens` | your size estimates. The context window must be known; input (or the byte estimate, if larger) may take at most half of it, and input plus output must fit. When the diff size is known, route reasons show both remaining context before overhead and how much more input would pass these checks. A zero output reservation is not a prediction of reply length. |
 | `route_id` | `--route-id` | require the previewed account, model (including the reported alias version), billing, local configuration and effort. Needs the explicit provider and model. Preview again after an upgrade or a route change |
 
 | Preference | Effect |
@@ -551,7 +548,6 @@ travel with the run through fallbacks and group parts. Unknown fields are refuse
 | `local-only` | only models at a loopback endpoint on **this computer**, not `own_hosts`; otherwise the run is refused |
 | `subscription-only` | only subscription models; no local, metered or unknown ones |
 | `quality-first` | reorder by recorded adoption, when there is enough evidence |
-| `latency-first` | the same, then shorter median time within an adoption band |
 
 Preferences and requirements never grant anything. [Billing](#billing), project
 denials, capabilities, quota and paid consent still apply, and a named provider or
@@ -572,7 +568,7 @@ cannot be combined with paid consent, never waits for a plan's reset, and is ref
 when a Pi login lists the same model ID twice. It restricts the endpoint OMS calls;
 it cannot tell whether a server or tunnel there forwards requests elsewhere.
 
-**History.** With a `task_kind`, `quality-first` or `latency-first`, automatic
+**History.** With a `task_kind` or `quality-first`, automatic
 choices are compared independently using the same minimum of 8 adoption
 outcomes per route in 28 days. A category query first looks for exact matches,
 then related labels (ignoring case, `-` and `_`, and grouping `debugging` and
@@ -582,8 +578,7 @@ not as a rejection. The estimate is `(accepted + 2) / (judged + 4)`, rounded to
 a percent, or unknown without judgments. The sample weight `judged / (judged + 4)`
 is not the probability of a correct answer. A route
 with at least 8 check results and fewer than half passing moves down; then come
-the 75% and 50% adoption bands, then, for `latency-first`, median time from request
-to successful completion including queueing, excluding failed and cancelled runs.
+the 75% and 50% adoption bands.
 Recent outages and sharing the author's vendor still lower priority before this
 comparison; `prefer-local` also preserves the local preference. **This reordering
 can override the main-model vendor, low-quota and expiring-quota rules, and the
@@ -669,10 +664,8 @@ these hold:
   model ID, Pi version, context window and effort settings. Name it once to
   start or after a change. For loopback only, a `fast` read-only `ask` that
   itself sets `prefer-local` or `local-only` (`[routing] preference` alone does
-  not count) can instead try a new model without required
-  tools (task ≤4,096 bytes, declared input ≤4,096 and output ≤1,024 tokens).
-  These are admission estimates, not generation limits. OMS stops the trial
-  after 60 seconds or the caller's shorter timeout. Discovery itself
+  not count) can instead try a new model (task ≤4,096
+  bytes). OMS stops the trial after 60 seconds or the caller's shorter timeout. Discovery itself
   never sends a test prompt. Success does not establish tool use or quality.
   Replacing weights behind identical metadata is not detectable.
 - the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless

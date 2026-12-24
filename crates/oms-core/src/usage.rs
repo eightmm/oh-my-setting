@@ -375,6 +375,8 @@ pub struct Group {
     pub patches: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Runs whose provider reported no tokens, as after a timeout: unknown, not none.
+    pub unmeasured: u32,
     /// Cache counts are part of input. None means no reports, not zero.
     pub cached_tokens: Option<u64>,
     /// Only input from runs with a reported read count belongs in its denominator.
@@ -823,6 +825,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
                 g.adopted.yes += u32::from(taken || applied);
             }
         }
+        g.unmeasured += u32::from(r.input_tokens == 0 && r.output_tokens == 0);
         g.input_tokens = g.input_tokens.saturating_add(r.input_tokens);
         g.output_tokens = g.output_tokens.saturating_add(r.output_tokens);
         let read = r.cached_tokens.filter(|n| *n <= r.input_tokens);
@@ -947,6 +950,9 @@ pub fn text(s: &Summary) -> String {
                 "{} tokens in, {} out as providers reported",
                 g.input_tokens, g.output_tokens
             ));
+            if g.unmeasured > 0 {
+                parts.push(format!("{} of {} runs reported none", g.unmeasured, g.runs));
+            }
             let covered = |n: u64| {
                 if n < g.input_tokens {
                     format!("partial: {n} of {} input covered", g.input_tokens)
@@ -1404,6 +1410,12 @@ mod tests {
             (pi.cached_tokens, pi.cache_read_input, pi.cache_write_tokens),
             (Some(0), 7, Some(5))
         );
+        // One that reported nothing is told apart from one that used nothing.
+        let mut silent = other.clone();
+        (silent.id, silent.usage) = ("r0".into(), None);
+        ran(&store, &silent, "pi");
+        let pi = &summary(&store, WEEK, By::Login).groups[1];
+        assert_eq!((pi.runs, pi.unmeasured, pi.input_tokens), (2, 1, 7));
         // Quota rows only on change.
         let mut q = crate::quota::Quota {
             windows: vec![crate::quota::Window {

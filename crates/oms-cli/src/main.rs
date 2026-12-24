@@ -342,21 +342,12 @@ struct Run {
     /// Inspect individual model routes without starting any worker.
     #[arg(long, requires = "dry_run")]
     candidates: bool,
-    /// balanced, prefer-local, local-only, subscription-only, quality-first or latency-first.
+    /// balanced, prefer-local, local-only, subscription-only or quality-first.
     #[arg(long)]
     preference: Option<String>,
     /// Short non-sensitive category for matching observed outcomes.
     #[arg(long)]
     task_kind: Option<String>,
-    /// Require previous observed tool use on this model.
-    #[arg(long)]
-    tools: bool,
-    /// Expected input, to weigh models by.
-    #[arg(long)]
-    input_tokens: Option<u64>,
-    /// Expected output, to weigh models by.
-    #[arg(long)]
-    output_tokens: Option<u64>,
     /// Require the previewed account, model, effort and configuration.
     #[arg(long, requires = "model")]
     route_id: Option<String>,
@@ -932,9 +923,6 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
                 })
                 .transpose()?,
             task_kind: args.task_kind,
-            tools: args.tools,
-            input_tokens: args.input_tokens,
-            output_tokens: args.output_tokens,
             route_id: args.route_id,
         },
         action: match args.action {

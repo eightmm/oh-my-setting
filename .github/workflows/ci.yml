@@ -32,3 +32,5 @@ jobs:
       - run: scripts/check.sh
         env:
           OMS_REQUIRE_BWRAP: "1"
+          # These tests mostly wait, so the runner's four CPUs have room for more at once.
+          RUST_TEST_THREADS: "12"

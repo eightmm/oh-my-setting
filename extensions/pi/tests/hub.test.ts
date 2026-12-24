@@ -374,7 +374,7 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 	const pi = { ...own, id: "pi", provider: "pi", plan: null, quota: null, models: [
 		{ ...model, id: "openai-codex/gpt-example", billing: "subscription" },
 		{ ...model, id: "vllm/small", billing: "local", health: { checked_at: now, up: true } },
-		{ ...model, id: "vllm/old", billing: "local", health: { checked_at: now - 1000, up: true } },
+		{ ...model, id: "vllm/old", billing: "local", health: { checked_at: now - 2000, up: true } },
 		{ ...model, id: "else/gpt-example", billing: "unknown" },
 	] };
 	const offline = { ...own, id: "missing", provider: "claude", auth: "required", models: [] };

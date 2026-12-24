@@ -68,7 +68,7 @@
   "usage_summary": ["by", "groups", "quota", "since"],
   "usage_group": [
     "adopted", "cache_read_input", "cache_write_input", "cache_write_tokens", "cached_tokens", "cancelled", "credits", "failed", "failures", "fell_back", "input_tokens", "key", "mean_secs", "mean_wait_secs", "median_secs",
-    "output_tokens", "patches", "runs", "succeeded", "verified"
+    "output_tokens", "patches", "runs", "succeeded", "unmeasured", "verified"
   ],
   "usage_trend": ["first_at", "first_used", "last_at", "last_used", "login", "readings", "resets_at", "window"],
   "group_part": ["after", "error", "label", "outside", "runs", "scope", "state", "task"],
