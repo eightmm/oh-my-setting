@@ -687,7 +687,7 @@ fix, rerun or report.
 `hud.ts` collects, `view.ts` turns the same state into the lines above the input
 or the pane. Redrawing makes no model or provider calls. The pane asks for
 limits and keyless loopback model listings in one `providers.list` snapshot at
-startup, every five minutes and when work settles. A local indicator means the
+startup, every ten minutes, when a prompt starts and when work settles. A local indicator means the
 server recently listed the exact model, not that inference succeeded. Its context
 size comes from Pi. The compact widget requests no local probe.
 Git is read after a tool, a turn or a run may have changed files

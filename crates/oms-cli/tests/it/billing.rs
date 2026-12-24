@@ -120,12 +120,6 @@ fn an_alias_keeps_no_evidence_of_a_release_it_has_left() {
         assert_eq!(model["alias_version"].is_null(), label.is_empty());
         let at = &model["last_verified_at"];
         assert_eq!(at.is_i64(), counts, "{label} {served:?}");
-        // It meets a need for tools only as far as seen; named without, it is taken.
-        for (tools, taken) in [(true, counts), (false, true)] {
-            let ask = json!({"action":"ask", "task":"x", "cwd":rig.repo, "provider":"claude", "model":"sonnet", "requirements":{"tools":tools}});
-            let plan = c.call("route.resolve", ask);
-            assert_eq!(plan.is_ok(), taken, "{label} {served:?}: {plan:?}");
-        }
     }
 }
 

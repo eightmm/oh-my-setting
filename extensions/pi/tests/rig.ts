@@ -5,6 +5,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { test } from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import oms from "../src/oms.ts";
 
@@ -276,4 +277,35 @@ export function launch(cwd: string, args: string[], { oms = true } = {}) {
 			await closed;
 		},
 	};
+}
+
+export const body = (result: { content: { text: string }[] }) => result.content[0]?.text ?? "";
+
+/** A test with a rig of its own. */
+export function run(name: string, work: (r: Rig) => Promise<void>, options?: { bin?: string }): void {
+	test(name, async () => {
+		const r = rig(options);
+		try {
+			await work(r);
+		} finally {
+			await r.close();
+		}
+	});
+}
+
+/** The user presses keys in the Agent Hub (/oms), then closes it. */
+export async function inHub(r: Rig, ...keys: string[]): Promise<void> {
+	const [mode, custom] = [r.ctx.mode, r.ctx.ui.custom];
+	r.ctx.mode = "tui";
+	r.ctx.ui.custom = (open: (...args: unknown[]) => { handleInput(key: string): void }) =>
+		new Promise<void>((done) => {
+			const theme = { fg: (_c: string, text: string) => text, bold: (text: string) => text };
+			const hub = open({ terminal: { rows: 40 }, requestRender: () => {} }, theme, {}, done);
+			for (const key of [...keys, "\u001b"]) hub.handleInput(key);
+		});
+	try {
+		await r.command("");
+	} finally {
+		[r.ctx.mode, r.ctx.ui.custom] = [mode, custom];
+	}
 }

@@ -21,7 +21,7 @@ export interface HudSettings {
 }
 
 /** How often limits are asked for; the core caches them too. */
-const LIMITS_MS = 5 * 60_000;
+const LIMITS_MS = 10 * 60_000;
 /** When a look at GitHub or other computers that the core did not answer is tried again. */
 const RETRY_SECS = 60;
 /** Edits often come in groups. */
@@ -452,6 +452,8 @@ export class Hud {
 				this.asked = Date.now() / 1000;
 			}
 			doing("thinking");
+			// From the core's cache while that is fresh; else read while the model thinks.
+			void this.limits();
 		});
 		pi.on("tool_execution_start", (event) => {
 			const args = event.args as { command?: unknown; path?: unknown; task?: unknown } | undefined;

@@ -9,7 +9,7 @@ It calls no model. Use `oms/<topic>` branches and open PRs to `main`.
 |---|---|
 | `crates/oms-core/src` | parsers, routing, billing, processes, worktrees |
 | `crates/oms-cli/tests/it` | the real binary with fake CLIs (`tests/fake/provider.sh`) |
-| `extensions/pi/tests` | the extension with the real binary, the Hub, and real Pi driven by a local model |
+| `extensions/pi/tests` | the extension (its longest file is cut in two, since files run side by side: `extension.test.ts` and `runs.test.ts`) with the real binary, the Hub, and real Pi driven by a local model |
 | `tests/install.sh` | install, reinstall, uninstall in a private HOME |
 
 A fake CLI behaves as the task says: `FAKE=crash`, or `FAKE=quota@codex` for one
