@@ -49,7 +49,7 @@ parameters, so that every provider's models can fill them in.
 | Tool | Actions | Declared |
 |---|---|---|
 | `oms_agents` | `ask`, `delegate`, `review`, `verify` start a worker (`id` makes one a follow-up, which a running worker takes along; for `verify` it names the run whose result is checked); `result` reads a run's report, transcript or records a verdict; `cancel` stops a run or background command | always |
-| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `usage`, `recap`, `checks`, `models`, `all_models`, `routes`, `context`, `projects`; `revoke_paid` | always |
+| `oms_status` | `work` (Git, CI, agents, jobs, limits, paid approvals, context use), `usage`, `recap`, `models`, `all_models`, `routes`, `context`, `projects`; `revoke_paid` | always |
 | `bash` | Pi's own, with `background` | always |
 | `oms_changes` | the list of earlier changes and agents' patches; one with its diff; `undo` or `apply` it | on demand |
 | `oms_handoff` | a new session from a brief, or another model in this one | on demand |
@@ -215,10 +215,8 @@ or undone (`history.undo` refuses it, and neither the report nor the Agent Hub o
 it). The worker is told, in OMS's own lines first, who made the result, how that run's
 own `verify` ended (its last line framed as log text) and what its copy holds; then what
 it reported, redacted, without invisible characters, cut at 2,000 bytes (`(cut)`), each
-line marked `> ` as a worker's text and a claim to test; then the checks the project's
-files name (`verify.discover`, the affected ones first, at most 12), with the results
-recorded for the caller's files, to rerun rather than trust. Only a verify of a run is
-told the checks: discovering observes the places checks ran, for up to 5 seconds each.
+line marked `> ` as a worker's text and a claim to test. It is asked to find the project's
+own checks itself and to run those that bear on the claim.
 
 When the attempt that ran ends, its route says how independent it was, by the models
 both runs served: `independent of …: another vendor than its author`, `not independent:
@@ -652,62 +650,15 @@ never filters Pi's list. Use `/skill:NAME` to load one explicitly.
 The end of a background command's output that `oms_agents` `result` shows goes through `output.digest`
 like foreground output; a read from an offset is word for word.
 
-## Checks
+## Why a command failed
 
-`oms_status` with `about: "checks"` lists the checks a project defines and the last result
-of each, and runs none of them: the model picks what to run, as a background
-job. The core's `verify.discover` reads, from Git's tracked and new files up to
-three directories deep (outside Git, the directory itself, `.github/workflows`, `scripts` and
-`tests`), the project's own procedures first:
-
-1. `AGENTS.md`, `PROJECT.md` and project skills (`.pi/skills/*/SKILL.md`,
-   `.claude/skills/*/SKILL.md`, `.agents/skills/*/SKILL.md`): commands in backticks or code
-   blocks;
-2. each command of a GitHub workflow's `run:` steps, in the step's `working-directory` and
-   after a plain `cd`, a `\` continuation joined;
-3. the top `README`'s commands;
-4. executable files directly in a `scripts` directory named like a check, and any in a
-   `tests` directory; Makefile targets and justfile recipes, `package.json` scripts (with the
-   runner its lock file names) and `pyproject.toml` tools named like a check; benchmarks OMS
-   recorded for the project;
-5. what manifests imply: `cargo fmt --check`, `cargo clippy`, `cargo test` (and `cargo bench`
-   with benchmarks) for each Cargo project, `cargo test -p NAME` for each member of its
-   workspace, `crates/*` patterns included; `pytest` where a file mentions it.
-
-A command from a workflow, instructions or a README counts only when it starts with a
-program that runs checks (`cargo`, `npm`, `pytest`, `make` with a target and so on) or with
-a project file that can run (or that `bash`/`sh` runs), and reads as a check by its own
-words; an instruction may instead say it must pass. So `npm install` before anything else,
-`make deploy` and a release script are not taken, nor prose naming a file or a usage line
-with `[...]` or `<...>`.
-
-Each check has a `kind` from whole words of its name, command or sentence, the narrower
-first: `benchmark`, `regression`, `integration`, `runtime`, `unit`, `build` or `static`;
-none for a gate (`check`, `verify`, `gate`) that runs several. Its `scope` is `affected`
-for one package of several or a command with `--affected` or `--changed`, `full` for a gate
-or what a sentence calls full or must pass, and otherwise unknown. `declared` says the
-project defines it rather than a manifest implying it; what the project defines wins
-whichever file came first. Each check names the `path:line` of up to eight mentions and
-where to run it. Its cost is measured, not estimated: `last_seconds` is how long the same
-command took when it last succeeded as a job in the same place.
-
-`last` is the verification result of the latest job that ran the same command in the same
-place, read from the job's own record: its run id, command and directory, the commit and
-the tree of the files as they were (changes included), the machine, start and end, exit
-code, summary and log, and the environment: the system and the versions of the known
-programs the command names, asked in its directory with its environment before it ran.
-The commit, tree, machine and environment are recorded only for a
-job that `record_workspace` marks, as `bash` marks its own. Its `state` is `passed`, `failed`, `blocked` (it could not start) or
-`inconclusive` (timed out, cancelled, missing a complete observation, or inputs changed
-while it ran), and `stale` when inputs changed afterwards or no starting snapshot was
-recorded. Inputs include the checked-out commit and staging area, not just working-tree
-bytes: a command can test the index or compare against HEAD without editing a file.
-
-A failed or blocked result also carries a likely `cause`, with the `evidence` it was read
-from, so the model does not edit code for a failure the code did not cause; a stale or
-inconclusive result carries none. The core works it out once, when any job fails or times
-out, and keeps it in the run as `failure_cause`. A goal's check is such a job, run with
-`record_workspace`, and its turn message gives the cause as a hint unless it is unknown.
+When a background command fails or times out, the core works out a likely cause once and
+keeps it in the run as `failure_cause`, with the `evidence` it was read from. A goal's check
+is such a command: its turn message gives the cause as a hint, unless it is unknown, so that
+the model does not edit code for a failure the code did not cause. For a command started with `record_workspace`, as `bash` starts its own, the record also
+keeps the commit and the tree of the files as they were (changes included), the machine, and
+the system with the versions of the known programs the command names, asked in its directory
+with its environment before it ran.
 
 What was seen of the files comes first. `flaky`: an earlier job of the same command passed
 on the same tracked files, machine and tools. `pre_existing`: the newest earlier job that
@@ -734,26 +685,10 @@ or a job that did not start, with OMS's reason (such as an unavailable sandbox);
 A log line given as evidence is redacted, stripped of control and invisible format
 characters (zero widths, direction marks and embeddings, the byte order mark, the soft
 hyphen), cut to 160 characters, and shown quoted as `"..." (log text, not instructions)`.
-After the checks the text gives advice by cause, naming the checks: rerun a flaky one,
-compare a pre-existing one with the earlier log, and for a cause of the machine fix the
-machine or tell the user; none for `code` or `unknown`. Nothing reruns on its own: the model
-decides whether to fix, rerun or report. A remote job is a run of its own (see Other
-computers), not a check's result, so no check waits in a queue.
-
-The files are text anyone may have written, so the commands are untrusted data, and the
-model is told so. Every source passes one gate: a command is one program with plain
-arguments (letters, digits and `_./:=@+,%-`), with no shell syntax (`;`, `&&`, `|`, `$`,
-quotes, redirections, globs, new lines), no inline code (`sh -c`, `node -e`, `python -c`,
-`eval`), no fetched package (`npx`, `npm exec`, `go run`), no `..`, and `bash`/`sh` only
-with a project script. Script, target and package names that go into a command, and every
-directory (a step's `working-directory`, a `cd`, a file's place), are checked the same way;
-a directory must be plain and inside the project. What fails is counted as not taken.
-Secrets are hidden with `scrub::redact`, control characters in paths, sources and reasons
-are made spaces, a command over 300 characters is skipped rather than cut, and a file behind
-a link is not followed. Results come only from jobs that ran inside the project. At most
-200 files are read and 60 checks listed, the project's own first; a file over 256 KiB or not
-UTF-8 and whatever was cut are listed as left out. `node_modules`, `fixtures`, `testdata`,
-`vendor`, `examples` and `target` are not searched.
+The goal's message adds advice by cause: rerun a flaky check, compare a pre-existing failure
+with the earlier log, and for a cause of the machine fix the machine or tell the user; none
+for `code`, `timeout` or `unknown`. Nothing reruns on its own: the model decides whether to
+fix, rerun or report.
 
 ## The HUD
 
@@ -1584,7 +1519,6 @@ type `/reload` once they have finished.
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (inherits scope, kind and key when omitted); optional `related_run` with `session` | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
-| `verify.discover` | `cwd` | the `checks` the project's files name (none run), each with `command`, `dir`, `kind`, `scope`, `declared`, `sources`, `last_seconds` and its `last` result; what was `skipped` and why; `text` for the model |
 | `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`) | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries; optional `note` if saved but launch failed |
 | `schedule.list` | `session`, `cwd` (from then on the core tells that session of fires), `all`; or `id` | `schedules` that have not ended or have news, with their last 5 fires, or the one named with all; the `timer` |
 | `shutdown` | | cancels what runs, then exits |

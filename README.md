@@ -132,9 +132,6 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Split the change, then test the parts together before I apply them": ask for a
   [checked batch](docs/architecture.md#groups-of-runs). A failed integration test
   leaves the individual patches available for review, not a combined patch to apply.
-- "How do I test this project?": the checks its instructions, CI, scripts and manifests
-  define, by kind, with each one's last result, whether the files changed since, and for a
-  failure its likely cause: the code, the machine, the network, a flaky test or the commit.
 - "Remember that this project uses uv", "forget that": a short note for later sessions of this
   project, this machine or every project. It asks you first for a preference or decision, for a
   note beyond this project and before deleting one; the code wins over a note.
@@ -145,7 +142,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
   checks GitHub CI or runs the commands you approved. A model's claim alone doesn't
   count as success. If you edit or stage files after a check, OMS asks for fresh
   [evidence](docs/architecture.md#a-goal). A passing CI run must cover the clean
-  commit checked out here. Pi stops at its limits (20 turns by default, 50 maximum), after
+  commit checked out here. When a check fails, Pi is also told its likely cause: the code,
+  the machine, the network, a flaky test or a failure the commit already had. Pi stops at its limits (20 turns by default, 50 maximum), after
   three turns without a tool call, or when the same failure persists. Escape pauses
   the goal. In the Agent Hub, `g` pauses or resumes it and `e` ends it. Goals survive
   `/reload` and handoffs. A new session in the same directory may suggest `/resume`

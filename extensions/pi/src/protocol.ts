@@ -767,7 +767,6 @@ export interface Methods {
 	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
 	"usage.summary": [{ since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
 	/** The checks the project's files name, none run; `text` frames them for the model. */
-	"verify.discover": [{ cwd: string }, { text: string }];
 	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
 	"schedule.set": [
 		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean },

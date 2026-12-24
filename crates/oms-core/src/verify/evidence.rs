@@ -1,12 +1,9 @@
-//! Match check results to workspace evidence and classify failures.
+//! Tell why a job failed, from its log and the jobs before it.
 
-use super::{
-    CAUSES, Cause, Evidence, FailureCause, MOST_EARLIER, Outcome, State, clean, finished_job,
-    machine, tail,
-};
+use super::{CAUSES, Cause, Evidence, FailureCause, MOST_EARLIER, clean, finished_job, tail};
 use crate::{
     store::Store,
-    types::{RunRecord, RunStatus, WorkspaceObservation, WorkspacePoint},
+    types::{RunRecord, RunStatus, WorkspaceObservation},
 };
 
 /// Whether a line is a compiler's or test runner's report of a failure of the code or
@@ -206,57 +203,4 @@ pub fn judge(
         tail,
     })?;
     Some(FailureCause { cause, evidence })
-}
-
-pub(super) fn outcome(run: &RunRecord, now: Option<&WorkspacePoint>) -> Outcome {
-    let observation = run.workspace_observation.as_ref();
-    let before = observation.and_then(|o| o.before.as_ref());
-    let after = observation.and_then(|o| o.after.as_ref());
-    let ended = match (run.status, run.exit_code) {
-        (RunStatus::Succeeded, Some(0)) => State::Passed,
-        (RunStatus::Failed, Some(_)) => State::Failed,
-        (RunStatus::Failed, None) => State::Blocked,
-        _ => State::Inconclusive,
-    };
-    // A command may inspect HEAD or the index without ever changing a file.
-    // A missing endpoint cannot establish that the command ran on stable inputs.
-    let state = match (before, after, now) {
-        (None, _, _) => State::Stale,
-        (Some(b), Some(a), Some(n))
-            if b.index.is_some()
-                && n.index.is_some()
-                && !b.changed(a)
-                && observation.and_then(|o| o.machine.as_deref()) == Some(&machine()) =>
-        {
-            if a.changed(n) || b.omitted != n.omitted {
-                State::Stale
-            } else {
-                ended
-            }
-        }
-        _ => State::Inconclusive,
-    };
-    // A cause speaks of these files only; a stale or unsettled result has none.
-    let failure = run.failure_cause.clone();
-    let failure = failure.filter(|_| matches!(state, State::Failed | State::Blocked));
-    let (cause, evidence) = failure.map(|f| (f.cause, f.evidence)).unzip();
-    Outcome {
-        state,
-        run: run.id.clone(),
-        command: run.task.clone(),
-        cwd: run.cwd.clone(),
-        commit: before.and_then(|b| b.head.clone()),
-        tree: before.map(|b| b.tree.clone()),
-        machine: observation.and_then(|o| o.machine.clone()),
-        started_at: run.started_at,
-        finished_at: run.finished_at,
-        exit_code: run.exit_code,
-        summary: run.summary.clone(),
-        log: run.log.clone(),
-        environment: observation
-            .map(|o| o.environment.clone())
-            .unwrap_or_default(),
-        cause,
-        evidence: evidence.flatten(),
-    }
 }

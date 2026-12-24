@@ -8,7 +8,7 @@ use crate::{
     schedule,
     store::{PAGE, PART},
     types::{Failure, FailureKind, JobRequest, Result, RunRecord, RunRequest, Verdict},
-    verify, workspace,
+    workspace,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -57,7 +57,6 @@ pub const METHODS: &[&str] = &[
     "memory.save",
     "memory.forget",
     "bench.recent",
-    "verify.discover",
     "schedule.set",
     "schedule.list",
     "shutdown",
@@ -872,12 +871,6 @@ impl Server {
                 };
                 let all = bench::load(&manager.store, &key);
                 json!({"text": bench::recent(&all, crate::now(), 5).join("\n")})
-            }
-            "verify.discover" => {
-                let p: Place = parse(params)?;
-                let found = verify::discover(&manager.store, Path::new(&p.cwd)).await?;
-                let text = verify::text(&found, crate::now());
-                json!({"checks": found.checks, "skipped": found.skipped, "text": text})
             }
             "memory.recall" => {
                 let p: Recall = parse(params)?;
