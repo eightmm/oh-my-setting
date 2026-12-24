@@ -83,7 +83,9 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Attach { id, every, .. } => {
             remote::attach(&store, &cfg, &id, every.max(1), &mut tell).await?
         }
-        Command::Machines { name: Some(name) } => {
+        Command::Machines {
+            name: Some(name), ..
+        } => {
             let machine = machines::allowed(&cfg, &name, false)?;
             let lines = Link::new(&store, &name, machine).describe().await?;
             if json {
@@ -96,6 +98,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             }
             return Ok(ExitCode::SUCCESS);
         }
+        Command::Machines { discover: true, .. } => return discover(&store, &cfg, json).await,
         _ => {
             let project = workspace::project(&cwd).await.map(|(name, _)| name);
             list(&store, &cfg, project.as_deref(), json).await;
@@ -151,6 +154,73 @@ fn whereabouts(record: &Record) -> String {
         computer.as_deref().unwrap_or("?"),
         directory.as_deref().unwrap_or("?")
     )
+}
+
+async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
+    let reading = machines::network(store, true).await?;
+    let net = reading.value.unwrap_or_default();
+    let devices = machines::discovered(store, cfg, &net).await;
+    if json {
+        say!(
+            "{:#}",
+            serde_json::json!({
+                "source": "tailscale status --json",
+                "observed_at": reading.observed_at,
+                "error": reading.error,
+                "backend": net.backend,
+                "devices": devices,
+                "others": net.others,
+            })
+        );
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Some(e) = &reading.error {
+        say!("Tailscale does not answer: {}", e.message);
+        if !devices.is_empty() {
+            let ago = (oms_core::now() - reading.observed_at) / 60;
+            say!("what it said {ago} min ago:");
+        }
+    } else if net.backend != "Running" {
+        say!("Tailscale is not connected: {}", net.backend);
+    }
+    let wide = devices
+        .iter()
+        .map(|d| d.name.chars().count())
+        .max()
+        .unwrap_or(0);
+    for found in &devices {
+        let d = found.device;
+        let mut out = vec![match (d.local, d.online, &d.last_seen) {
+            (true, ..) => "this computer".into(),
+            (_, Some(true), _) => "online".into(),
+            (_, Some(false), Some(since)) => format!("last seen {since}"),
+            (_, Some(false), None) => "offline".into(),
+            _ => "unknown".into(),
+        }];
+        out.push(d.os.clone().unwrap_or("system unknown".into()));
+        out.extend(d.foreign.then(|| "shared by someone else".into()));
+        out.push(match (found.machine, found.looks_like) {
+            (Some(name), _) => format!("machine {name}"),
+            (None, Some(name)) => {
+                format!("has the ssh address of machine {name}, whose tailscale is not set")
+            }
+            _ => "not registered".into(),
+        });
+        out.extend(d.id.as_ref().map(|id| format!("id {id}")));
+        say!("{:<wide$}  {}", found.name, out.join("; "));
+    }
+    if net.others > 0 {
+        say!(
+            "{} more belong to people you share a device with",
+            net.others
+        );
+    }
+    if devices.iter().any(|d| d.machine.is_none()) {
+        say!(
+            "To use one, let `ssh` reach it, then add [machines.NAME] with tailscale = \"ID\" to the configuration."
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 async fn list(store: &Store, cfg: &Config, project: Option<&str>, json: bool) {
@@ -211,6 +281,9 @@ fn line(m: &View) -> String {
         Net::Local => Some("this computer".into()),
         Net::Online => Some("online in Tailscale".into()),
         Net::Offline { since } => Some(format!("last in Tailscale {since}")),
+        Net::Replaced { id } => Some(format!(
+            "its Tailscale name belongs to another device now ({id}); set tailscale to that if you mean it"
+        )),
         Net::Unavailable => Some("Tailscale does not answer".into()),
         Net::Unknown => Some("unknown to Tailscale".into()),
         Net::NotConfigured => None,

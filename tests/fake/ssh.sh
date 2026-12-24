@@ -3,7 +3,12 @@
 # and git of this one. far.fail holds what `ssh` would say when it gets nowhere;
 # far.cut, a number of bytes after which the connection breaks, once. A host with a
 # directory far-HOST is that one instead, with far-HOST.fail, and far-HOST.slow
-# for seconds before it answers.
+# for seconds before it answers. `ssh -G HOST` connects nowhere: the host's address
+# is what far.config says, or its name.
+if [ "$1" = -G ]; then
+	printf 'user me\nhostname %s\nport 2222\n' "$(cat "$HOME/far.config" 2>/dev/null || echo "$3")"
+	exit
+fi
 printf 'ssh %s\n' "$*" | cut -c 1-400 >>"$HOME/ssh-calls"
 if [ -s "$HOME/far.fail" ]; then
 	cat "$HOME/far.fail" >&2

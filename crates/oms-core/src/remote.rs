@@ -247,6 +247,7 @@ pub async fn start(
 ) -> Result<Record> {
     let barred = Project::load(asked.cwd)?.bars(asked.machine);
     let machine = machines::allowed(cfg, asked.machine, barred)?;
+    machines::same_device(store, asked.machine, machine).await?;
     // Two at once would not see each other's jobs.
     let mut _turn = None;
     if asked.submit {

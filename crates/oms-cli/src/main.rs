@@ -206,6 +206,10 @@ enum Command {
     Machines {
         /// Connect to this one now and say what it has, also of GPUs.
         name: Option<String>,
+        /// Also list the devices of your Tailscale network that are not registered.
+        /// Nothing connects to them.
+        #[arg(long, conflicts_with = "name")]
+        discover: bool,
     },
     /// The copies of projects that runs left on your machines, and who used them.
     ///

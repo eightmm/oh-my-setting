@@ -295,6 +295,99 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
 }
 
 #[test]
+fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
+    let rig = rig();
+    let settings =
+        "[machines.lab]\nhost = \"lab.invalid\"\ntailscale = \"lab\"\n[machines.plain]\n";
+    rig.config(settings);
+    let look = || rig.json(&["machines", "--discover"]);
+    let said = || out(&rig.cli(&["machines", "--discover"]));
+    // Not there, as on a computer without it: everything else goes on.
+    let none = rig.cli(&["machines", "--discover"]);
+    assert!(none.status.success(), "{none:?}");
+    assert!(out(&none).contains("Tailscale does not answer"), "{none:?}");
+    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+
+    rig.program(
+        "bin/tailscale",
+        "echo >>$HOME/tailscale-calls; cat $HOME/net.json",
+    );
+    let net = |peers: Value| {
+        let me = json!({"ID": "nMe", "DNSName": "desk.t.example.", "OS": "linux", "Online": true, "UserID": 1});
+        let all = json!({"BackendState": "Running", "Self": me, "Peer": peers, "AuthURL": "https://secret.invalid"});
+        rig.put("net.json", &all.to_string());
+    };
+    let lab = |id: &str, name: &str| {
+        json!({"ID": id, "DNSName": format!("{name}.t.example."), "HostName": "ubuntu", "OS": "linux",
+               "Online": true, "UserID": 1, "TailscaleIPs": ["100.64.0.2"]})
+    };
+    let before = connections(&rig);
+    rig.put("far.config", "plain.t.example");
+    net(json!({
+        "a": lab("nLab", "lab"),
+        "b": {"ID": "nPhone", "DNSName": "phone.t.example.", "HostName": "ubuntu", "OS": "android",
+              "Online": false, "LastSeen": "2026-01-02T00:00:00Z", "UserID": 1},
+        "c": {"DNSName": "plain.t.example.", "NewField": {"x": [1]}, "UserID": 2},
+        "d": {"ID": "nOther", "ShareeNode": true, "UserID": 3}
+    }));
+    let all = look();
+    let device = |all: &Value, name: &str| -> Value {
+        let mut found = all["devices"].as_array().unwrap().iter();
+        found.find(|d| d["name"] == name).unwrap().clone()
+    };
+    assert_eq!(all["devices"].as_array().unwrap().len(), 4, "{all}");
+    assert_eq!((&all["others"], &all["error"]), (&json!(1), &Value::Null));
+    assert_eq!(device(&all, "desk")["local"], true);
+    assert_eq!(device(&all, "lab")["machine"], "lab");
+    assert_eq!(device(&all, "phone")["machine"], Value::Null);
+    let plain = device(&all, "plain");
+    assert_eq!(
+        (&plain["online"], &plain["os"]),
+        (&Value::Null, &Value::Null)
+    );
+    assert_eq!(
+        (&plain["foreign"], &plain["looks_like"]),
+        (&json!(true), &json!("plain"))
+    );
+    let text = said();
+    assert!(
+        text.contains("last seen 2026-01-02T00:00:00Z; android; not registered"),
+        "{text}"
+    );
+    assert!(!all.to_string().contains("secret.invalid"));
+
+    // Another name or address, the same device.
+    let state = |name: &str| -> Value {
+        let all = rig.json(&["machines"])["machines"].clone();
+        let mut found = all.as_array().unwrap().iter();
+        found.find(|m| m["name"] == name).unwrap()["network"].clone()
+    };
+    assert_eq!(state("lab"), json!({"state": "online"}));
+    assert_eq!(state("plain"), json!({"state": "not_configured"}));
+    net(json!({"a": lab("nLab", "lab-2")}));
+    assert_eq!(device(&look(), "lab-2")["machine"], "lab");
+    assert_eq!(state("lab"), json!({"state": "online"}));
+    let calls = || rig.read("tailscale-calls").lines().count();
+    let asked = calls();
+    state("lab");
+    assert_eq!((calls(), connections(&rig)), (asked, before));
+
+    // The old name on a new device: nothing goes there until the user says so.
+    net(json!({"a": lab("nLab", "lab-2"), "b": lab("nNew", "lab")}));
+    assert_eq!(device(&look(), "lab")["machine"], Value::Null);
+    assert_eq!(state("lab"), json!({"state": "replaced", "id": "nNew"}));
+    let no = rig.cli(&["on", "lab", "--", "true"]);
+    assert!(err(&no).contains("set tailscale = \"nNew\""), "{no:?}");
+    assert_eq!(connections(&rig), before);
+    rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nNew\""));
+    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    // One without `tailscale` never depends on it.
+    rig.program("bin/tailscale", "echo stopped >&2; exit 1");
+    assert!(rig.cli(&["on", "plain", "--", "true"]).status.success());
+    assert!(said().contains("what it said"), "{}", said());
+}
+
+#[test]
 fn only_machines_that_may_be_used_are_reached() {
     let rig = rig();
     rig.config(
