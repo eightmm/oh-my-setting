@@ -817,7 +817,7 @@ impl Server {
                 if cfg.machines.is_empty() {
                     return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
                 }
-                let (mut work, again) = remote::work(store, cfg, &place, p.refresh).await;
+                let (mut work, again) = remote::work(store, cfg, cwd, &place, p.refresh).await;
                 let started = work.iter().map(|r| r.machine.clone()).collect();
                 let mut all = machines::list(store, cfg, Some(&project), &started, cwd).await;
                 if let Some(name) = one {

@@ -340,7 +340,9 @@ pub(super) enum Word {
     End(i32),
     /// When the command began and ended; its `End` follows.
     Ran(Span),
-    Lost,
+    /// Gone without an exit code. Of a submission nobody heard back from, what the queue
+    /// showed: `none`, `many`, `abroad`, or nothing when nobody could read it.
+    Lost(String),
     Never,
     No(String),
     /// Slurm did not take the job.
@@ -349,8 +351,9 @@ pub(super) enum Word {
     Note(String),
     /// The number Slurm gave.
     Job(String),
-    /// How a command ended that nobody follows, and when.
-    Run(String, Option<i32>, Span),
+    /// How a command stands that nobody follows, its exit code, `lost`, `alive` or
+    /// `never`, and when it began and ended.
+    Run(String, String, Span),
     /// The machine's clock, in Unix seconds.
     Clock(i64),
     /// Bytes of a file follow: its size and time, how many of them were here, its name.
@@ -386,8 +389,8 @@ pub(super) fn word(line: &str) -> Word {
             Word::At(commit, changed.trim().parse().unwrap_or(0), next(), next())
         }
         "need" => Word::Need(rest.into()),
-        "end" => rest.trim().parse().map_or(Word::Lost, Word::End),
-        "lost" => Word::Lost,
+        "end" => (rest.trim().parse()).map_or_else(|_| Word::Lost(String::new()), Word::End),
+        "lost" => Word::Lost(rest.trim().into()),
         "never" => Word::Never,
         "checked" => Word::Checked,
         "ran" => Word::Ran(span(rest)),
@@ -398,8 +401,8 @@ pub(super) fn word(line: &str) -> Word {
         "clock" => rest.trim().parse().map_or(Word::Other, Word::Clock),
         "run" => {
             let (id, rest) = rest.split_once(' ').unwrap_or((rest, ""));
-            let (code, times) = rest.split_once(' ').unwrap_or((rest, ""));
-            Word::Run(id.into(), code.trim().parse().ok(), span(times))
+            let (how, times) = rest.split_once(' ').unwrap_or((rest, ""));
+            Word::Run(id.into(), how.trim().into(), span(times))
         }
         "file" => {
             let mut parts = rest.splitn(4, ' ');
@@ -434,7 +437,7 @@ pub(super) fn settled(contact: Contact, heard: Option<Word>) -> Result<Progress>
     let trouble = |why: String| Err(Failure::new(FailureKind::TransportError, why));
     match (contact, heard) {
         (Contact::Said, Some(Word::End(code))) => Ok(Progress::Ended(code)),
-        (Contact::Said, Some(Word::Lost)) => Ok(Progress::Lost),
+        (Contact::Said, Some(Word::Lost(_))) => Ok(Progress::Lost),
         (Contact::Said, Some(Word::Never)) => Err(Failure::invalid("it never started there")),
         (Contact::Said, Some(Word::No(why))) => Err(Failure::invalid(why)),
         (Contact::Said, _) => trouble("no clear answer".into()),

@@ -6,7 +6,9 @@
 # array N. With N.bare the accounting names no GPU of it. An eighth line is when it
 # was submitted. With scancel.later a cancel takes effect only later. `squeue -o`
 # names only jobs that wait or run, as Slurm does without -t, and with `-t all` also
-# those that ended, with their submit time. N.start says when it last started and
+# those that ended, with their submit time, reason and directory. `sbatch --late` makes the
+# job and `--slow` does not, and both say that the answer took too long.
+# N.start says when it last started and
 # N.end when it ended, or what Slurm expects of both; N.lag holds the submit time and state that
 # the accounting still names, as before it has recorded a rerun.
 cd "$HOME/slurm" || exit 1
@@ -21,22 +23,24 @@ row() {
 }
 case ${0##*/} in
 sbatch)
-	gpus=0 limit=UNLIMITED where=
-	for a; do case $a in --gpus=*) gpus=${a#*=} ;; --time=*) limit=${a#*=} ;; --clusters=*) where=";${a#*=}" ;; --slow) echo "sbatch: error: Batch job submission failed: Socket timed out on send/recv operation" >&2; exit 1 ;; --broken) echo "sbatch: error: no such partition" >&2; exit 1 ;; esac done
+	gpus=0 limit=UNLIMITED where= late=
+	for a; do case $a in --gpus=*) gpus=${a#*=} ;; --time=*) limit=${a#*=} ;; --clusters=*) where=";${a#*=}" ;; --slow | --late) late=$a ;; --broken) echo "sbatch: error: no such partition" >&2; exit 1 ;; esac done
 	id=$(($(ls | grep -c '^[0-9]*$') + 101))
-	printf '%s\n' PENDING JobHeldUser "$gpus" "$limit" 0:0 "$OLDPWD" "" "$(date +%s)" >$id
+	[ "$late" = --slow ] || printf '%s\n' PENDING JobHeldUser "$gpus" "$limit" 0:0 "$OLDPWD" "" "$(date +%s)" >$id
+	[ -z "$late" ] || { echo "sbatch: error: Batch job submission failed: Socket timed out on send/recv operation" >&2; exit 1; }
 	echo "a line of the login"
 	echo "$id$where"
 	;;
 squeue)
-	# `-o '%i %T %V'`: what lives, by its number, state and submit time.
+	# `-o '%i %T %V %r %Z'`: what lives, by its number, state, submit time, reason, directory.
 	case " $* " in *" -o "*)
 		for id in $(ls | grep '^[0-9_]*$'); do
 			[ ! -e "$id.gone" ] || continue
 			row "$id"
 			[ "$owner" != other ] || continue
-			case " $* " in *" -t all "*) echo "$id $state $submitted"; continue ;; esac
-			case $state in PENDING | RUNNING | SUSPENDED | COMPLETING | CONFIGURING | REQUEUED) echo "$id $state $submitted" ;; esac
+			line="$id $state $submitted ${reason:-None} $dir"
+			case " $* " in *" -t all "*) echo "$line"; continue ;; esac
+			case $state in PENDING | RUNNING | SUSPENDED | COMPLETING | CONFIGURING | REQUEUED) echo "$line" ;; esac
 		done
 		exit 0
 		;;

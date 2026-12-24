@@ -98,6 +98,41 @@ fn a_run_took_as_long_as_one_clock_says() {
 }
 
 #[test]
+fn an_empty_queue_counts_after_three_looks_and_five_minutes() {
+    let mut record = job("m1", Progress::Running);
+    record.slurm = Some(Submitted::default());
+    record.started_at = crate::now();
+    let look = |record: &mut Record, shown: &str| {
+        let why = record.missing(shown).unwrap();
+        (record.progress, why.contains("before you submit it again"))
+    };
+    let (unknown, lost) = ((Progress::Unknown, false), (Progress::Lost, true));
+    for shown in ["none", "none", "none", "none"] {
+        assert_eq!(look(&mut record, shown), unknown);
+    }
+    record.started_at -= LATE;
+    // A queue that nobody could read or that cannot know does not count.
+    for shown in ["many", "none", "", "abroad", "none", ""] {
+        assert_eq!(look(&mut record, shown), unknown, "{shown}");
+    }
+    assert_eq!(look(&mut record, "none"), lost);
+    assert_eq!(job("m2", Progress::Running).missing("none"), None);
+}
+
+#[test]
+fn a_record_read_before_the_user_stopped_the_job_does_not_undo_that() {
+    let store = store("stop");
+    let mut before = job("m1", Progress::Running);
+    before.slurm = Some(Submitted::default());
+    let mut stopped = before.clone();
+    stopped.slurm.as_mut().unwrap().stopping = true;
+    for record in [&before, &stopped, &before] {
+        save(&store, record).unwrap();
+    }
+    assert!(load(&store, "m1").unwrap().slurm.unwrap().stopping);
+}
+
+#[test]
 fn a_requeued_job_runs_again_and_its_log_says_so() {
     let store = store("requeue");
     for said in [Progress::Running, Progress::Ended(0), Progress::Running] {

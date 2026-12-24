@@ -154,8 +154,10 @@ A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its o
 over a limit is cancelled before it starts, with the reason. That, and a job that
 `--clusters` sent to another cluster, is all OMS cancels without being asked; a job that
 somebody has released meanwhile is left alone. If nobody can check it, a job stays on hold
-and `attach` checks again. The same command on the same code is not submitted twice while
-the first one waits or runs, unless you add `--again`.
+and `attach`, or the next look at that project's jobs, checks again, unless the machine may not be
+used any more. The same command on the same code is not submitted twice while
+the first one waits or runs, unless you add `--again`; nor while `sbatch` gave no answer and
+nobody can tell whether Slurm has the job.
 
 For a held job on this cluster or an explicit `attach --stop`, a saved number or an
 accounting row alone does not authorize release or cancellation. OMS checks the live

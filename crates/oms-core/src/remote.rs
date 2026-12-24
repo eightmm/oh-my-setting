@@ -25,7 +25,7 @@ mod records;
 pub mod storage;
 mod transport;
 
-use accounting::{again, control, look, mine, submits, turn, vet};
+use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
 use fetch::collect;
 pub use fetch::{Collected, fetch, kept};
 pub use records::{forget, load, records, take_over};
@@ -40,6 +40,8 @@ const MOST_ROWS: usize = 20;
 const MOST_TEXT: usize = 4 << 20;
 /// Logins in a row that lead nowhere. More of them can lock an address out.
 const TRIES: u32 = 3;
+/// Seconds after a submission before an empty queue counts: the controller may be late.
+const LATE: i64 = 300;
 /// Seconds between two looks at what lives on a machine.
 const PACE: i64 = 120;
 /// How long a display waits for an answer.
@@ -154,6 +156,9 @@ pub struct Submitted {
     /// showed is of then, and only a start since then is news.
     #[serde(default)]
     pub asked_at: Option<i64>,
+    /// The user stopped it before it was let go: from then on it is only cancelled.
+    #[serde(default)]
+    stopping: bool,
 }
 
 impl Submitted {
@@ -214,6 +219,35 @@ impl Record {
     fn ran(&mut self, (began, ended): Span) {
         self.began_at = began;
         self.ended_at = ended.filter(|end| began.is_none_or(|start| *end >= start));
+    }
+    /// Why nobody knows the number of a job whose submission had no answer, by what the
+    /// queue `shown`; none for a command. It stays unknown, so that the same job is not
+    /// submitted again, until several looks, some time after, found nothing it may be.
+    fn missing(&mut self, shown: &str) -> Option<String> {
+        let slurm = self.slurm.as_mut()?;
+        let what = match shown {
+            "none" => {
+                slurm.unsure = slurm.unsure.saturating_add(1);
+                "Slurm shows no job that may be it"
+            }
+            "many" => {
+                slurm.unsure = 0;
+                "Slurm shows jobs that may be it, but not which one is"
+            }
+            "abroad" => "it may be on another cluster",
+            _ => "nobody could read the queue",
+        };
+        slurm.state = "job number unknown".into();
+        let gone = slurm.unsure >= SURE && crate::now() - self.started_at >= LATE;
+        self.progress = match gone {
+            true => Progress::Lost,
+            false => Progress::Unknown,
+        };
+        let next = match gone {
+            true => "see with squeue whether it is there before you submit it again".into(),
+            false => format!("`oms attach {}` looks again", self.id),
+        };
+        Some(format!("sbatch gave no job number: {what}; {next}"))
     }
     /// Its words were redacted where they came in.
     fn because(&mut self, why: &str) {
@@ -351,7 +385,7 @@ pub async fn start(
                 asked.machine
             )));
         }
-        _turn = Some(turn(store)?);
+        _turn = Some(turn(store).await?);
     } else if machine.scheduler.is_some() && submits(asked.command) {
         return Err(Failure::invalid(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
@@ -491,6 +525,7 @@ pub async fn start(
             code: code.as_ref(),
             vars: &vars,
         }),
+        PATIENCE,
         on,
     )
     .await;
@@ -523,10 +558,12 @@ async fn finish(
 /// last day. Machines are asked only about what lives on them, seldom, and once for
 /// all sessions; one that takes long is heard the next time. Also says in how many
 /// seconds it is worth asking again. The project is told by its [`place`]: another
-/// repository may have the same name.
+/// repository may have the same name. A look first settles a submission that a process
+/// left unfinished when it ended.
 pub async fn work(
     store: &Store,
     cfg: &Config,
+    cwd: &Path,
     place: &str,
     now: bool,
 ) -> (Vec<Record>, Option<i64>) {
@@ -538,7 +575,9 @@ pub async fn work(
     for (name, machine) in names.iter().filter_map(|n| cfg.machines.get_key_value(n)) {
         if machine.enabled {
             let (store, name, machine) = (store.clone(), name.clone(), machine.clone());
+            let (place, cwd) = (place.to_string(), cwd.to_path_buf());
             looks.push(tokio::spawn(async move {
+                resume(&store, &name, &place, &cwd, age).await;
                 let reading = look(&Link::new(&store, &name, &machine), false, age).await;
                 reading.ok().and_then(|r| r.retry_secs()).unwrap_or(PACE)
             }));
@@ -567,11 +606,14 @@ async fn outlast(
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<bool> {
     let (mut told, mut trouble) = (String::new(), None::<Instant>);
-    let mut first = true;
+    let (mut first, mut error) = (true, None);
     loop {
-        // Somebody asked just now: that also ends the pause after a failure.
-        let reading = look(link, std::mem::take(&mut first), every).await?;
-        *record = load(link.store, &record.id)?;
+        // Nothing changes any more about one that has ended.
+        if record.live() {
+            // Somebody asked just now: that also ends the pause after a failure.
+            error = look(link, std::mem::take(&mut first), every).await?.error;
+            *record = load(link.store, &record.id)?;
+        }
         let slurm = record.slurm.clone().unwrap_or_default();
         if slurm.state != told {
             let reason = slurm.rows.iter().find_map(|r| r.reason.clone());
@@ -582,7 +624,7 @@ async fn outlast(
         if !record.live() {
             break;
         }
-        match reading.error {
+        match error.take() {
             None => trouble = None,
             Some(error) => {
                 let since = *trouble.get_or_insert_with(Instant::now);
@@ -662,25 +704,19 @@ pub async fn attach(
     let name = record.machine.clone();
     let machine = machines::known(cfg, &name)?;
     let link = Link::new(store, &name, machine);
-    let known = record.slurm.as_ref().map(|s| s.job.is_some());
-    if known != Some(true) {
-        let done = follow(&link, &mut record, None, on).await;
+    let Some(slurm) = &record.slurm else {
+        let done = follow(&link, &mut record, None, PATIENCE, on).await;
         save(store, &record)?;
         done?;
-    }
-    if record.live() && record.slurm.as_ref().is_some_and(|s| s.held) {
-        let limits = machine.submit.as_ref();
-        let limits = limits.ok_or_else(|| Failure::invalid("submitting is not allowed there"))?;
-        let _turn = turn(store)?;
-        vet(&link, &mut record, limits).await?;
-    }
-    if record.slurm.is_some() {
-        let sure = again(&link, &mut record, on).await?;
-        let shown = outlast(&link, &mut record, every, on).await?;
-        finish(&link, &record, shown, sure, on).await;
-    } else {
         finish(&link, &record, true, true, on).await;
+        return Ok(record);
+    };
+    if slurm.job.is_none() || (record.live() && slurm.held) {
+        settle(&link, &mut record, PATIENCE, None, on).await?;
     }
+    let sure = again(&link, &mut record, on).await?;
+    let shown = outlast(&link, &mut record, every, on).await?;
+    finish(&link, &record, shown, sure, on).await;
     Ok(record)
 }
 
@@ -711,6 +747,23 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     let mut record = load(store, id)?;
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
+    let slurm = record.slurm.as_mut();
+    if let Some(slurm) = slurm.filter(|s| s.job.is_none() || s.held) {
+        let numbered = slurm.job.is_some();
+        // Kept before anything is asked: whatever fails now, no later look lets it go.
+        slurm.stopping = true;
+        save(store, &record)?;
+        if !numbered {
+            let done = follow(&link, &mut record, None, Duration::ZERO, &mut |_| {}).await;
+            save(store, &record)?;
+            done.map_err(|mut e| {
+                if record.live() {
+                    e.message += "; it is cancelled as soon as its number is known";
+                }
+                e
+            })?;
+        }
+    }
     if let Some(job) = record.slurm.as_ref().and_then(|s| s.job.clone()) {
         mine(&link, &record, &job).await?;
         control(&link, &record, "scancel").await?;
@@ -755,11 +808,13 @@ struct First<'a> {
     vars: &'a [(&'a str, &'a str)],
 }
 
-/// Looks at a command until it has ended. With `first`, starts it before.
+/// Looks at a command until it has ended. With `first`, starts it before. While nobody
+/// can tell how it stands it is asked again for as long as `patience`; without any, once.
 async fn follow(
     link: &Link<'_>,
     record: &mut Record,
     first: Option<First<'_>>,
+    patience: Duration,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<()> {
     let (id, place) = (record.id.clone(), record.place.clone());
@@ -782,6 +837,8 @@ async fn follow(
             ("PROJECT", &*place),
             ("ID", &*id),
             ("FROM", &*at),
+            // Without code of here it is in a directory of the user's.
+            ("IN", if record.head.is_none() { "?" } else { "" }),
         ];
         if let Some(First { vars: more, .. }) = first.filter(|_| start) {
             vars.extend(more);
@@ -795,7 +852,10 @@ async fn follow(
                 &mut |line| match word(line) {
                     Word::At(commit, changed, computer, directory) => {
                         let mut known = record.clone();
-                        known.progress = Progress::Running;
+                        // A submission is one only once its number is known.
+                        if known.slurm.is_none() {
+                            known.progress = Progress::Running;
+                        }
                         known.seen_at = crate::now();
                         known.commit = (commit != "-").then_some(commit);
                         known.changed_there = changed;
@@ -859,18 +919,26 @@ async fn follow(
                 let slurm = record.slurm.get_or_insert_default();
                 slurm.job = Some(job);
                 slurm.held = true;
+                slurm.unsure = 0;
                 slurm.state = "on hold".into();
+                record.progress = Progress::Running;
                 return Ok(());
             }
-            (Contact::Said, Some(Word::Lost)) => {
-                record.progress = Progress::Lost;
-                if record.slurm.is_some() {
-                    let hint = "see with squeue whether it is there before you submit it again";
-                    let why = format!("sbatch gave no job number; {hint}");
+            (Contact::Said, Some(Word::Lost(shown))) => {
+                if let Some(why) = record.missing(&shown) {
                     record.because(&why);
                     return no(why);
                 }
+                record.progress = Progress::Lost;
                 return Ok(());
+            }
+            // It has run, so whoever does not know it is not where it ran.
+            (Contact::Said, Some(Word::Never)) if record.computer.is_some() => {
+                let host = record.computer.as_deref().unwrap_or_default();
+                return no(format!(
+                    "it ran on {host}: another computer answers by this name now, or its \
+                     files are gone there"
+                ));
             }
             (Contact::Said, Some(Word::Never)) => {
                 record.progress = Progress::Never;
@@ -908,7 +976,7 @@ async fn follow(
         start = false;
         save(link.store, record)?;
         let since = *quiet.get_or_insert_with(Instant::now);
-        if since.elapsed() > PATIENCE || tries >= TRIES {
+        if since.elapsed() >= patience || tries >= TRIES {
             return Err(Failure::new(
                 FailureKind::TransportError,
                 format!("nobody can tell whether it runs: {why}"),

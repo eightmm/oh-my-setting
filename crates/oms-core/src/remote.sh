@@ -66,15 +66,73 @@ busy() {
 	done < <(users "$1")
 	return 1
 }
-# The user's jobs that Slurm has, as `ID STATE SUBMIT` lines, asked once per
-# connection: also those that ended a few minutes ago (MinJobAge), with the time of
+# The user's jobs that Slurm has, as `ID STATE SUBMIT REASON DIRECTORY` lines, asked once
+# per connection: also those that ended a few minutes ago (MinJobAge), with the time of
 # their latest submit, which the accounting may name only later. Not read, every job
 # counts as one that may still run.
 slurmed() {
 	[ -z "$jobs_asked" ] || return 0
 	jobs_asked=1
-	jobs_now=$(quiet squeue --me -h -t all -o '%i %T %V') && jobs_known=1
+	jobs_now=$(quiet squeue --me -h -t all -o '%i %T %V %r %Z') && jobs_known=1
 	return 0
+}
+# After a submission whose answer never came: the job, if Slurm shows exactly one that can
+# only be it. That one is on hold, as OMS submits them, in the copy OMS made for this run,
+# not older than the submission and not the job of another run. Otherwise it says what
+# stands against it: `none` only if no job of the user, wherever it is, may be it. Ten
+# seconds and five minutes are for clocks that differ. Nothing is submitted here.
+taken() {
+	local one job state at reason dir phys since claimed=' ' mine= maybe=
+	# What was asked before the submission does not count.
+	jobs_asked= jobs_known=
+	slurmed
+	since=$(stat -c %Y "$run/trying" 2>/dev/null)
+	[ -n "$jobs_known" ] && [ -n "$since" ] || {
+		say lost
+		return
+	}
+	phys=$(cd "$tree" 2>/dev/null && pwd -P) || phys=$tree
+	for one in "$base"/*/runs/*/slurm; do
+		job=
+		{ read -r job; } 2>/dev/null <"$one"
+		claimed+="$job "
+	done
+	while read -r job state at reason dir; do
+		[ -n "$job" ] || continue
+		# A task of an array and a part of a heterogeneous job have the number of the whole.
+		job=${job%%[_+]*}
+		case $claimed in *" $job "*) continue ;; esac
+		[[ $job =~ ^[0-9]+$ && $at =~ ^[0-9]+$ ]] || {
+			maybe=1
+			continue
+		}
+		[ "$at" -ge $((since - 300)) ] || continue
+		maybe=1
+		case $dir/ in "$tree"/* | "$phys"/*) ;; *) continue ;; esac
+		[ "$state $reason" = "PENDING JobHeldUser" ] && [ "$at" -ge $((since - 10)) ] || continue
+		if [ "${mine:-$job}" = "$job" ]; then mine=$job; else mine=several; fi
+	done < <(printf '%s\n' "$jobs_now")
+	if [ -n "$mine" ] && [ "$mine" != several ] && [ -z "$IN" ]; then
+		printf '%s' "$mine" >"$run/slurm"
+		say job "$mine"
+	elif [ -n "$maybe" ]; then
+		say lost many
+	elif abroad; then
+		say lost abroad
+	else
+		say lost none
+	fi
+}
+# Whether the job may be on another cluster, by its options, the setup or the first lines
+# of its script. This cluster cannot say then that there is none.
+abroad() {
+	local one
+	grep -qE -e "(^|[[:space:]\"'])(-M|--clu)|_CLUSTERS=" "$run/job" && return
+	set -f
+	for one in $(cat "$run/job"); do
+		[ ! -f "$tree/$SUB/$one" ] || one=$tree/$SUB/$one
+		[ ! -f "$one" ] || head -c 65536 "$one"
+	done 2>/dev/null | grep -aqE -e '^#SBATCH[[:space:]](.*[[:space:]])?(-M|--clu)'
 }
 # A full disk is said before a copy is begun, not in the middle of one.
 room() {
@@ -745,7 +803,7 @@ submit)
 	'')
 		# The controller may have taken a job although its answer came too late.
 		case "$code $words" in
-		124\ * | *"timed out"*) say lost ;;
+		124\ * | *"timed out"*) taken ;;
 		*) refuse "${words# }(exit code $code)" ;;
 		esac
 		;;
@@ -765,7 +823,8 @@ submitted)
 	elif ! anew && { elsewhere || [ ! -s "$run/trying" ] || kill -0 "$(cat "$run/trying")" 2>/dev/null; }; then
 		no "it is only just being submitted"
 	else
-		say lost
+		SUB=$(cat "$run/sub" 2>/dev/null)
+		taken
 	fi
 	;;
 control)
@@ -780,11 +839,21 @@ control)
 state)
 	say clock "$(date +%s)"
 	for one in $RUNS; do
-		run=$base/$one
+		run=$base/$one home=$base/${one%%/*}
 		if [ -e "$run/exit" ]; then
 			say run "${one##*/}" "$(cat "$run/exit")" $(times)
-		elif [ -e "$run/pid" ] && began=$SECONDS && lost; then
-			say run "${one##*/}" "$(cat "$run/exit" 2>/dev/null || echo lost)" $(times)
+		elif [ -e "$run/pid" ]; then
+			began=$SECONDS
+			if lost; then
+				say run "${one##*/}" "$(cat "$run/exit" 2>/dev/null || echo lost)" $(times)
+			elif ! elsewhere && group && alive; then
+				say run "${one##*/}" alive $(times)
+			fi
+		else
+			# Nobody has heard of its start for hours: from now on it cannot begin any more.
+			# Where that cannot be written, nothing is said.
+			case " $SETTLE " in *" $one "*) (claim >/dev/null && : >"$run/never") 2>/dev/null ;; esac
+			[ ! -e "$run/never" ] || say run "${one##*/}" never
 		fi
 	done
 	[ -z "$SLURM" ] || queue

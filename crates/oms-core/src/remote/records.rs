@@ -63,7 +63,13 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
         .as_ref()
         .map(|s| s.state.clone())
         .filter(|s| !ended && !s.is_empty());
-    run.remote = Some(Box::new(record.clone()));
+    let mut record = record.clone();
+    // Whoever saves a record that it read before the user's stop does not undo that.
+    let before = run.remote.take().and_then(|r| r.slurm);
+    if let (Some(now), Some(before)) = (&mut record.slurm, before) {
+        now.stopping |= before.stopping;
+    }
+    run.remote = Some(Box::new(record));
     run.seq = run.seq.max(logged.last().map_or(0, |e| e.seq));
     let what = (from != Some(to)).then(|| Happened::Status {
         from,
