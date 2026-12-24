@@ -29,9 +29,16 @@ max_jobs = 4                      # at once; every task of an array counts
 partitions = ["gpu"]              # any when left out
 account = "mylab"
 
+[machines.lab.datasets]           # SET@VERSION and where it is there
+"pdbbind@2020" = "pdbbind"        # in `data`, or from / or ~/
+
 [projects.my-repo]                # by the name of the repository's directory
 train = "lab"
 benchmark = "local"
+
+[projects.my-repo.results]        # what comes back by itself once a run has ended
+files = ["out/*.json", "!out/tmp"]
+max_mb = 20                       # of one run; a larger file stays there and is named
 ```
 
 Logins are `ssh`'s business: host, user, key and jump host belong in `~/.ssh/config`. OMS asks for
@@ -76,6 +83,7 @@ oms machines --discover             # the devices of your Tailscale network, non
 oms on lab -- make test             # runs there, output and exit code come back
 oms on lab --in ~/work/x -- ls      # in a directory that is there already, sends no code
 oms on lab --submit -- --gpus=2 --time=4:00:00 train.sh     # what follows goes to sbatch
+oms on lab --data pdbbind@2020 -- python train.py           # its place is in $OMS_DATASET
 oms attach m6b1f…                   # waits for it, also after the connection broke
 oms attach m6b1f… --get results     # fetches files here, each once, and prints their directory
 oms attach m6b1f… --stop            # ends exactly this command or job
@@ -93,10 +101,27 @@ environments and everything ignored stay where they are: use `$OMS_DATA`.
 Submodules arrive empty and Git LFS files as pointers. The code goes over SSH to your machine only,
 never through a hosting service.
 
+**Data stays where it is.** OMS copies none. `--data SET@VERSION` takes a dataset registered for that
+machine, looks before anything begins whether it can be read there, and puts its place into `$OMS_DATASET` and
+its name into `$OMS_DATASET_ID`. When the dataset has a file `VERSION`, its first line must be the version you
+asked for, or nothing starts. Without that file the run is recorded as `version not checked`. For a Slurm job
+the login node looks, so the path must be the same on the compute nodes. Records and
+benchmarks keep the name.
+
+**Results come here once.** `attach ID --get PATTERN` fetches files of a run into
+`~/.local/state/oms/remote/files/`, in a directory for each run (and for each time Slurm ran it), and prints that
+directory. A transfer that breaks goes on where it stopped, a file gets its name only when it is whole, and
+where Git is here its checksum must be that of the file there. A file that came is not sent again and never
+replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
+directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
+the files that match come by themselves when `on` or `attach` follows a run to its end, unless they were there before it
+began. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
+nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. More than 10 GB
+of fetched files here stop this, not `--get`. OMS deletes none of them; `oms storage` says how many there are.
+
 Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
-not finished with, whose output was not read here yet, whose results named in the configuration were not
-all fetched, or that holds a changed file or a new one
-Git does not ignore, is never given to another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
+not finished with, whose output was not read here yet, whose named results are not
+all here, or that holds a changed file or a new one Git does not ignore, is never given to another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
 `target/` or `__pycache__`, so builds go on where they stopped; the code is sent only once, and
 Git's objects are shared by all copies of a project, the files of each copy are not. As in any
 checkout, a later run of the same commit may overwrite results that the project writes to an
@@ -194,6 +219,7 @@ their saved count and whatever task indices they still contain. A nonzero exit o
 oms jobs                            # every Slurm machine: what runs, waits, and ended in 24 h
 oms jobs --machine lab --failed --since 7d
 oms jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
+oms jobs --cpus 16 --memory-gb 64 --data pdbbind@2020   # also your machines without Slurm
 ```
 
 These are all of your own jobs (`squeue --me`, and `sacct` for no more than the last 7 days),
