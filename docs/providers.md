@@ -145,11 +145,27 @@ running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has
 agy's stream input runs a turn per message, no more than a follow-up; its ACP
 server has no steering either. For Kiro it is unknown. For these the instruction
 is `unsupported`, and Pi's extension starts it as a follow-up that waits for the
-run, or it is refused for a write run, whose copy does not outlive it. Claude
+run. Claude
 reports `command_lifecycle` `queued` for a message with a `uuid` once it has
 taken it in for a turn, even while that turn still waits for its API (seen with
 2.1.352); that is when an instruction counts as `acknowledged`, which does not
 say that the work used it. A live haiku run did use one.
+
+**Going on with a run that changed files.** A follow-up starts in a new copy with
+the changes of the run before it and returns one patch with both, against the files
+that the first one started from. Where those changes are in the user's files already, it
+starts from these. Claude and Codex go on in their conversation (tried with 2.1.352 and
+0.178.0: a killed session resumed in another folder of the repository and kept what
+it knew; `codex exec resume` starts its commands in the old folder unless `--cd` names
+the new one). agy (1.6.4) resumes too, but its shell stays in the folder that is gone,
+so there, as with Pi, with another provider, or once another run went on with the
+conversation, a new worker gets the files, what was asked so far and the last report.
+
+**Skills.** Codex and agy read `.agents/skills` in the repository and in the home
+directory by themselves, as Pi does for the main model. Claude would not, since OMS
+starts it without the user's settings, so OMS names those skills in its task and lets it
+read their folders, never write them. One skill in `~/.agents/skills` thus serves
+all four. Workers on Pi see only the repository and get none from the home directory.
 
 **Persistent workers are deferred.** Two protocols would let a run take
 instructions and stay resumable, but each loses a guard that the one-shot

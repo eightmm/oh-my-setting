@@ -1,6 +1,7 @@
 use super::*;
-use crate::quota;
+use crate::{quota, scrub};
 use serde_json::json;
+use std::io::Read;
 
 const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 
@@ -43,14 +44,85 @@ pub fn command(job: &Job<'_>) -> Command {
     if let Some(effort) = job.effort {
         args.extend(["--effort", effort].map(OsString::from));
     }
+    let skills = skills(root(job.cwd), crate::sandbox::home().as_deref());
+    // To read only, also in a run that writes; `//` begins an absolute path.
+    for (_, _, dir) in &skills {
+        args.push(format!("--allowedTools=Read(/{dir}/**)").into());
+    }
+    let mut prompt = job.prompt.to_string();
     if let Some(session) = job.resume {
         args.extend(["--resume", session].map(OsString::from));
+    } else if !skills.is_empty() {
+        prompt.push_str("\n\nSkills: if the task matches one, read its SKILL.md first.\n");
+        for (name, about, dir) in &skills {
+            prompt.push_str(&format!("- {name}: {about} ({dir}/SKILL.md)\n"));
+        }
     }
     Command {
         args,
-        stdin: message(job.prompt, None),
+        stdin: message(&prompt, None),
         env: Vec::new(),
     }
+}
+
+fn root(cwd: &Path) -> &Path {
+    let mut up = cwd.ancestors();
+    up.find(|d| d.join(".git").exists()).unwrap_or(cwd)
+}
+
+/// The name, description and folder of each skill in `.agents/skills` of the repository and
+/// of the user, the first of a name. Codex, agy and Pi find these themselves; Claude would
+/// not even with all of the user's settings.
+fn skills(repo: &Path, home: Option<&Path>) -> Vec<(String, String, String)> {
+    const MOST: usize = 24;
+    let mut found: Vec<(String, String, String)> = Vec::new();
+    let repo = repo.canonicalize().unwrap_or_default();
+    for place in [Some(repo.as_path()), home].into_iter().flatten() {
+        let dirs = std::fs::read_dir(place.join(".agents/skills"));
+        let dirs = dirs.into_iter().flatten().flatten();
+        let mut dirs: Vec<_> = dirs.filter_map(|d| d.path().canonicalize().ok()).collect();
+        // A link in a repository opens nothing outside it; the user's own may.
+        dirs.retain(|d| Some(place) == home || d.starts_with(&repo));
+        dirs.sort();
+        for dir in dirs {
+            let (mut head, file) = (String::new(), dir.join("SKILL.md"));
+            // Never a pipe, which would keep us waiting.
+            let Some(file) = Some(file).filter(|f| f.is_file()) else {
+                continue;
+            };
+            let Ok(file) = std::fs::File::open(file) else {
+                continue;
+            };
+            let _ = file.take(16 << 10).read_to_string(&mut head);
+            let Some((head, _)) = head
+                .strip_prefix("---\n")
+                .and_then(|t| t.split_once("\n---"))
+            else {
+                continue;
+            };
+            let field = |key: &str| {
+                let mut lines = head.lines();
+                let mut text = lines.find_map(|l| l.strip_prefix(key))?.trim().to_string();
+                if text.starts_with(['>', '|']) {
+                    let more = lines.take_while(|l| l.starts_with(' '));
+                    text = more.map(str::trim).collect::<Vec<_>>().join(" ");
+                }
+                let text = scrub::visible(text.trim_matches(['"', '\'']), false);
+                Some(scrub::redact(&text).chars().take(400).collect::<String>())
+            };
+            // Of a path with other characters the CLI would make other rules.
+            let plain = |c: char| c.is_alphanumeric() || "/._-".contains(c);
+            let at = dir.display().to_string();
+            if let (Some(name), Some(about)) = (field("name:"), field("description:"))
+                && at.chars().all(plain)
+                && found.len() < MOST
+                && !found.iter().any(|(n, _, _)| *n == name)
+            {
+                found.push((name, about, at));
+            }
+        }
+    }
+    found
 }
 
 /// It reads one that arrives during a turn with the next tool result, and
@@ -295,6 +367,46 @@ mod tests {
         );
         let sent: Value = serde_json::from_slice(&message("x", Some("u"))).unwrap();
         assert_eq!(sent["uuid"], "u");
+    }
+
+    #[test]
+    fn shared_skills_are_named_and_a_repository_opens_nothing_else() {
+        let at = std::env::temp_dir().join(format!("oms-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&at);
+        let (home, repo) = (at.join("home"), at.join("repo"));
+        let put = |dir: PathBuf, text: &str| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("SKILL.md"), text).unwrap();
+        };
+        put(
+            home.join(".agents/skills/papers"),
+            "---\nname: papers\ndescription: >\n  Find\n  papers.\n---\nbody\n",
+        );
+        put(home.join(".agents/skills/none"), "no head\n");
+        put(
+            home.join(".agents/skills/own"),
+            "---\nname: own\ndescription: theirs\n---\n",
+        );
+        put(
+            repo.join(".agents/skills/own"),
+            "---\nname: own\ndescription: \"ours\"\n---\n",
+        );
+        put(
+            home.join("private"),
+            "---\nname: leak\ndescription: x\n---\n",
+        );
+        std::os::unix::fs::symlink(home.join("private"), repo.join(".agents/skills/leak")).unwrap();
+        let found = skills(&repo, Some(&home));
+        let _ = std::fs::remove_dir_all(&at);
+        let shown: Vec<_> = found
+            .iter()
+            .map(|(n, d, _)| (n.as_str(), d.as_str()))
+            .collect();
+        assert_eq!(shown, [("own", "ours"), ("papers", "Find papers.")]);
+        assert!(
+            found[1].2.ends_with("/home/.agents/skills/papers"),
+            "{found:?}"
+        );
     }
 
     /// The allowed event is recorded from Claude 2.1.352; a refusal differs in

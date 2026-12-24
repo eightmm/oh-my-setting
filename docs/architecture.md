@@ -125,6 +125,12 @@ tools and their rules grows.
    transport trouble, and only if no file changed. Billing is checked again
    before each one.
 
+A follow-up (`continue_run`) names the run it goes on with in `continues`. After a run that
+changed files it writes too, from what that run left, also after a timeout, a failed check
+or a limit ([providers](providers.md)). Its patch holds the earlier changes, so when it succeeds the
+earlier patch, if nobody decided on it, is marked `superseded`. That run's record is kept while
+the follow-up works.
+
 A follow-up to a run that still works waits (`waiting`) and starts when that run
 succeeds; if it ends otherwise, so does the follow-up. A queued run that every
 account it may use refuses as used up waits, as `waiting` with the activity `waiting for reset` and
@@ -208,7 +214,8 @@ models that the config, the account's billing and the project allow checks.
 A run with a patch is checked on its own files. Verify defaults to a writable copy:
 the snapshot that run started from with its patch put on it. An explicit read-only
 request (`write: false` in Pi) is refused for a patch, both in the route preview and
-at launch. Nor does Pi send a read-only follow-up to an active writer. A patch
+at launch. Nor does Pi send a read-only follow-up to an active writer; a follow-up of
+a run that changed files is refused as read-only. A patch
 that no longer fits, or a snapshot no longer kept, fails the verify rather than check
 other files. What the verify writes is a by-product of the check: shown, never applied
 or undone (`history.undo` refuses it, and neither the report nor the Agent Hub offers
