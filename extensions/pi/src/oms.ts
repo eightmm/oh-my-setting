@@ -18,7 +18,7 @@ import { installFooter } from "./footer.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { memory } from "./memory.ts";
-import { type Deferred, detached, focused, LONG_SECONDS, nextPrompt, Notifier } from "./notify.ts";
+import { type Deferred, nextPrompt, waits } from "./notify.ts";
 import { schedules } from "./schedule.ts";
 import { bridge, later, status } from "./status.ts";
 
@@ -148,8 +148,7 @@ export default function oms(pi: ExtensionAPI): void {
 	/** The calls that wait now, for each run whose end the core was asked for. Several can wait for one run, and leave apart. */
 	const waiters = new Map<string, Set<Waiter>>();
 	let context: ExtensionContext | undefined;
-	// Retire the dialog before any shutdown hook can await a flush. The
-	// outgoing context itself still serves notifications during the flush.
+	// Retire the dialog before any shutdown hook can wait.
 	let hub: Hub | undefined;
 	let departing = false;
 	let generation = 0;
@@ -187,34 +186,10 @@ export default function oms(pi: ExtensionAPI): void {
 	let told = false;
 	// A core of another protocol, kept over /reload, only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
-	const notifier = new Notifier(
-		{
-			settings: () => core.notify(),
-			pi: (text, level) => context?.ui.notify(text, level),
-			watching: (id) => hub?.watching(id) ?? false,
-			departing: () => departing,
-			focused,
-			get write() {
-				return context?.mode === "tui" && process.stdout.isTTY ? (text: string) => void process.stdout.write(text) : undefined;
-			},
-			run: detached,
-		},
-		// Kept until Pi quits: a run's end can be told again to the next session.
-		(chosen.told ??= new Set()),
-	);
-	let asked = 0;
-	/** Checks of the goal that run now: the goal's end is told, not each check's. */
-	const checks = new Set<string>();
 	const consent = new Consent((chosen.approvals ??= new Map()), {
 		session: activeSession,
 		minutes: () => core.approval(),
 		withdraw: (session, account) => void core.call("agent.withdraw", { session, account }).catch(() => {}),
-		asking: () =>
-			notifier.asks({
-				key: `paid:${process.pid}:${++asked}`,
-				title: "OMS: a paid run waits for your answer",
-				text: "Answer in Pi; this notice answers nothing.",
-			}),
 	});
 	pi.on("input", (event) => {
 		if (event.source !== "extension") consent.heard();
@@ -258,29 +233,6 @@ export default function oms(pi: ExtensionAPI): void {
 			approvals: () => consent.describe(),
 			goal: () => goal.line(),
 			replaced: () => replaced(),
-			ended: (work) => {
-				// A background `oms attach` of it ends with it, and is told as that command.
-				const attach = new RegExp(`\\battach\\s+(?:--every[ =]\\d+\\s+)?${work.id}\\b(?![^;&|\\n]*--(?:get|stop|forget))`);
-				const told = (run: Run) =>
-					run.action === "job" && run.status !== "cancelled" && attach.test(run.task) && format.seconds(run) >= LONG_SECONDS && (isLive(run) || (run.finished_at ?? 0) >= work.seen_at);
-				if ([...ended.values(), ...live.values()].filter(ours).some(told)) return;
-				// The same for the background `oms on` that began it and follows it.
-				const began = (run: Run) => run.id === work.started_by && (isLive(run) || (run.finished_at ?? 0) >= work.seen_at);
-				if (!work.slurm && [...ended.values(), ...live.values()].some(began)) return;
-				// By that machine's clock where both ends were read there.
-				const there = !work.slurm && work.began_at && work.ended_at;
-				notifier.ended({
-					id: work.id,
-					action: "remote",
-					status: work.phase === "succeeded" || work.phase === "failed" ? work.phase : "orphaned",
-					created_at: work.started_at,
-					started_at: there ? work.began_at : work.started_at,
-					finished_at: there ? work.ended_at : work.seen_at,
-					task: work.command,
-					remote: work,
-					changed_files: [],
-				} as unknown as Run);
-			},
 		},
 		chosen.hud ?? "auto",
 	);
@@ -336,8 +288,10 @@ export default function oms(pi: ExtensionAPI): void {
 		else {
 			rememberEnd(run);
 			// The advisor's reviews are no work the user waits for.
-			const checked = checks.delete(run.id);
-			if (!checked && !away.has(run.id) && owner(run) === context?.sessionManager.getSessionId() && background.get(run.id) !== "advice") notifier.ended(run);
+			if (context && !away.has(run.id) && owner(run) === context.sessionManager.getSessionId() && background.get(run.id) !== "advice") {
+				const { ui } = context;
+				waits(run, { told: (chosen.told ??= new Set()), notify: (text, level) => ui.notify(text, level), watching: (id) => hub?.watching(id) ?? false });
+			}
 			deliver(run);
 			void hud.limits();
 			hud.touched();
@@ -925,11 +879,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const goal = goals(pi, {
 		core, sessionGuard, unconfirmed, known,
-		command: async (ctx, line, expected, timeout) => {
-			const run = await command(pi, core, ctx, line, expected, timeout);
-			checks.add(run.id);
-			return run;
-		},
+		command: (ctx, line, expected, timeout) => command(pi, core, ctx, line, expected, timeout),
 		waiting: () =>
 			ready.size > 0 || reports.length > 0 ||
 			[...background].some(([id, kind]) => {
@@ -938,8 +888,6 @@ export default function oms(pi: ExtensionAPI): void {
 			}),
 		leaving: () => passing.waiting,
 		changed: () => hud.paint(),
-		tell: (event) => notifier.notify(event),
-		asks: (event) => notifier.asks(event),
 	}, chosen.limited);
 
 	/** Uses an account for its provider until Pi quits; the provider's name goes back. */
@@ -1187,9 +1135,6 @@ export default function oms(pi: ExtensionAPI): void {
 		void goal.settled(ctx, aborted);
 	});
 	pi.on("session_shutdown", async (event) => {
-		// Who quits is at Pi; after /new or /reload a notice still due goes out now.
-		if (event.reason !== "quit") await notifier.flush();
-		notifier.close();
 		context = undefined;
 		await goal.leave();
 		hud.stop(event.reason !== "quit");

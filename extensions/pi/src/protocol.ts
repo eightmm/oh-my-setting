@@ -580,8 +580,6 @@ export interface Work {
 	ended_at?: number | null;
 	/** Why it failed, where more is known than its exit code. */
 	why?: string | null;
-	/** The background command here that started it, which tells of its end. */
-	started_by?: string;
 	/** The directory within the code that it ran in. */
 	inside?: string | null;
 	/** Git's directory of the repository here when it began. */

@@ -4,7 +4,6 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpat
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { queryObjects } from "node:v8";
-import { Notifier } from "../src/notify.ts";
 import { Consent, PATIENCE } from "../src/consent.ts";
 import { Core, findCore, kept, replaced, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
@@ -759,26 +758,17 @@ run("a paid account runs after the user's yes, whatever the model says", async (
 		await r.command("paid");
 		assert.match(r.notes.at(-1) ?? "", /No paid account is approved/);
 
-		// The old session id is still visible while shutdown flushes notifications.
-		const flushing = Promise.withResolvers<void>();
-		const leave = Promise.withResolvers<void>();
+		// The old session id is still visible while the shutdown goes on.
 		const showing = Promise.withResolvers<void>();
 		const answer = Promise.withResolvers<string>();
 		r.ctx.ui.select = () => { showing.resolve(); return answer.promise; };
 		const old = go("still departing");
 		await showing.promise;
-		const held = mock.method(Notifier.prototype, "flush", () => { flushing.resolve(); return leave.promise; });
 		const switching = r.replace("new", "session-4");
-		try {
-			await flushing.promise;
-			answer.resolve("Yes, pay for this run");
-			await assert.rejects(old, /session changed/i);
-			assert.equal(r.calls().length, 7);
-		} finally {
-			held.mock.restore();
-			leave.resolve();
-			await switching;
-		}
+		answer.resolve("Yes, pay for this run");
+		await assert.rejects(old, /session changed/i);
+		await switching;
+		assert.equal(r.calls().length, 7);
 	} finally {
 		delete process.env.HOME_KEY;
 	}
@@ -2795,18 +2785,6 @@ run("a goal the model started goes on after each turn until its check passes", a
 	r.ctx.mode = "rpc";
 	r.ctx.hasPendingMessages = () => false;
 	const said = () => r.messages.map(({ message }) => message.content as string);
-	// Away from Pi the user hears of each end and pause that is not their own doing, and of a question that waits.
-	mkdirSync(join(r.home, ".config/oms"), { recursive: true });
-	writeFileSync(join(r.home, ".config/oms/config.toml"), '[notify]\ndesktop = true\nvia = "notify-send"\n');
-	const log = join(r.home, "notices");
-	writeFileSync(join(r.home, "bin/notify-send"), `#!/bin/sh\nprintf '%s|%s\\n' "$3" "$4" >>'${log}'\n`, { mode: 0o755 });
-	/** Each notice by its title; a batch says the titles of its notices. */
-	const told = () =>
-		(existsSync(log) ? readFileSync(log, "utf8") : "").split("\n").filter(Boolean).flatMap((line) => {
-			const [title = "", text = ""] = line.split("|");
-			return /^OMS: \d+ updates$/.test(title) ? text.split("; ") : [title.replace(/^OMS: /, "")];
-		});
-	const count = (title: string) => told().filter((t) => t === title).length;
 	// The check says something new each time; the same failure is still the same. Its log
 	// names a cause, which the core recorded and the model is told as a hint.
 	const check = "echo took $$ ms; echo could not resolve host: example.invalid; grep -q done a.txt";
@@ -2816,11 +2794,7 @@ run("a goal the model started goes on after each turn until its check passes", a
 	const asked: string[] = [];
 	let yes = false;
 	r.ctx.hasUI = true;
-	r.ctx.ui.confirm = async (title: string, text: string) => {
-		// The first waits until the user is told of it; the others are answered at once.
-		if (asked.push(`${title}\n${text}`) === 1) await until("the question's notice", () => count("a goal waits for your approval") === 1);
-		return yes;
-	};
+	r.ctx.ui.confirm = async (title: string, text: string) => (asked.push(`${title}\n${text}`), yes);
 	await assert.rejects(r.tool("oms_goal", start), /The user did not approve the goal's commands/);
 	await assert.rejects(r.tool("oms_goal", { ...start, check: "true\tx" }), /tabs or control characters, which cannot be shown as they are/);
 	yes = true;
@@ -2922,10 +2896,6 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await userTurn(r, "for a few seconds", { action: "set", objective: "never", check: "sleep 30; touch late", hours: 0.001 });
 	await until("the time limit", () => said().length > seen);
 	assert.match(said().at(-1) ?? "", /^goal stopped after [^(]*\(sleep 30; touch late: timed_out\)/);
-	// Escape and the Agent Hub are the user's own: no notice for those pauses, nor for a question answered at once.
-	await until("the last notice", () => count("goal stopped") === 3);
-	assert.deepEqual([count("goal met"), count("goal paused"), count("a goal waits for your approval")], [1, 3, 1]);
-	assert.equal(told().length, 8);
 });
 
 run("a goal with criteria is met only by runs of the commands the user approved for them, and the model clears it while it runs", async (r) => {

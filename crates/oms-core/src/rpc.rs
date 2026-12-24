@@ -566,7 +566,6 @@ impl Server {
             "hud_height": manager.cfg.hud.height,
             "hud_mouse": manager.cfg.hud.mouse,
             "bash": manager.cfg.bash,
-            "notify": manager.cfg.notify,
             "goal_check_sandbox": manager.check_sandbox().await,
             "batch_verify": true,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,

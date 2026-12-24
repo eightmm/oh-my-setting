@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
 import { clock, middle, provider as describe, who } from "../src/format.ts";
-import { goesOn, Hud } from "../src/hud.ts";
+import { goesOn } from "../src/hud.ts";
 import { above } from "../src/pane.ts";
 import { elsewhere } from "../src/status.ts";
 import { activity, band, column, command, compact, goal, hosted, label, NARROW, needed, type Paint, quota, span, type View, work } from "../src/view.ts";
@@ -621,19 +621,6 @@ test("work on another computer shows its last known state, and never a guess", (
 	for (const part of ["oms machines NAME", "--refresh", "--discover", "oms jobs", "--get"]) assert.ok(how.includes(part), part);
 	assert.ok(how.length < 1100, `${how.length}`);
 	assert.deepEqual(elsewhere(""), []);
-});
-
-test("an end that the HUD saw coming is told once", async () => {
-	const ended: string[] = [];
-	const running = job("RUNNING");
-	const done = job("COMPLETED", { phase: "succeeded", progress: { state: "ended", code: 0 } });
-	// The first look shows what ended before it; only a change after it is news.
-	const looks = [[{ ...done, id: "m0" }, running], [{ ...done, id: "m0" }, done], [done]];
-	const call = async () => ({ work: looks.shift() ?? [], machines: [], text: "", again_secs: null });
-	const hud = new Hud({ core: { call } as never, runs: () => [], accounts: () => [], approvals: () => [], ended: (work) => ended.push(work.id) }, "auto");
-	Object.assign(hud, { ctx: { cwd: "/repo" } });
-	for (let look = 0; look < 3; look++) await (hud as unknown as { elsewhere(): Promise<void> }).elsewhere();
-	assert.deepEqual(ended, ["m1"]);
 });
 
 // The wide tmux layout: the columns above, every agent and job across the whole width below.

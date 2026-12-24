@@ -9,7 +9,6 @@ import { Type } from "typebox";
 import type { SessionGuard } from "./consent.ts";
 import type { Core } from "./core.ts";
 import * as format from "./format.ts";
-import type { Event } from "./notify.ts";
 import { type CheckTurn, type Goal, type GoalOp, isLive, type Methods, type Run } from "./protocol.ts";
 
 export interface GoalHost {
@@ -27,10 +26,6 @@ export interface GoalHost {
 	leaving(): boolean;
 	/** The goal or what it does changed. */
 	changed(): void;
-	/** Tells the user, also away from Pi, that the goal ended or waits for them. */
-	tell(event: Event): void;
-	/** The same of a question, while it waits: what it returns is called once it does not. */
-	asks(event: Event): () => void;
 }
 
 /** What Pi's model says when a limit that resets, not the request, is the trouble. */
@@ -133,14 +128,6 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		show(reply.goal);
 		return reply;
 	}
-	/** An end or a pause the user did not ask for: Pi shows it, but the user may not look. */
-	const tell = (g: Goal | null | undefined) => {
-		if (!g || g.state === "active") return;
-		// Away from Pi: how it stands, not what it is about or what failed.
-		const text = `after ${g.turns} turn${g.turns === 1 ? "" : "s"}${g.until ? `; it goes on at ${format.clock(g.until)}` : ""}`;
-		host.tell({ key: `goal:${session()}:${g.started_at}:${g.state}:${g.turns}:${g.reason}`, title: `OMS: goal ${g.state}`, text });
-	};
-	let questions = 0;
 	const say = (content: string, turn: boolean) =>
 		pi.sendMessage({ customType: "oms-goal", content: format.clean(content), display: true, details: { goal } }, { triggerTurn: turn });
 	const toward = (g: Goal) => {
@@ -233,7 +220,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			const left = g.deadline === null ? Number.POSITIVE_INFINITY : g.deadline - Date.now() / 1000;
 			if (!g.id) throw new Error("Cannot identify this goal. Reload OMS before running its check.");
 			if ((pi.getSettings().shellCommandPrefix || null) !== (g.prefix || null)) {
-				return tell(await pause("the approved check changed (shell prefix); restore the setting before resuming or set a new goal"));
+				return void (await pause("the approved check changed (shell prefix); restore the setting before resuming or set a new goal"));
 			}
 			const owner = session();
 			const current = host.sessionGuard(owner);
@@ -243,7 +230,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			// job.start returns the initial running snapshot for new checks.
 			// A terminal receipt belongs to an earlier client or turn.
 			if (!isLive(started)) {
-				if (goal?.id === g.id && goal.turns === g.turns && goal.state === "active") tell(await pause(`check ${started.id} belongs to an earlier turn; inspect it before resuming`));
+				if (goal?.id === g.id && goal.turns === g.turns && goal.state === "active") await pause(`check ${started.id} belongs to an earlier turn; inspect it before resuming`);
 				return;
 			}
 			job = { id: started.id, owner: { session: owner, goal_id: g.id, turn: g.turns }, failed };
@@ -283,7 +270,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		// Another turn, or a change to the goal, while it was checked.
 		if (moved()) return show(goal);
 		if (turn !== mine || !ctx.isIdle() || ctx.hasPendingMessages()) {
-			if (proof) return tell(await pause(`check ${proof} interrupted by another turn; inspect it before resuming`));
+			if (proof) return void (await pause(`check ${proof} interrupted by another turn; inspect it before resuming`));
 			return show(goal);
 		}
 		judged = mine;
@@ -293,7 +280,6 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 		if (!next) return;
 		if (next.state === "paused") return ctx.ui.notify(`Goal paused: ${next.reason}.`, "warning");
 		if (what === "none") return;
-		if (what !== "continue") tell(next);
 		const last = next.checks.at(-1)?.said;
 		if (what === "continue") {
 			const tail = checked ? `\n${format.quote(checked.summary, checked)}` : "";
@@ -414,17 +400,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 					const before = check && !ci && prefix ? [`shell prefix: ${prefix}`] : [];
 					const shown = [...before, ...commands, ...boxed].join("\n");
 					if (format.clean(shown) !== shown) throw new Error(`A command has tabs or control characters, which cannot be shown as they are: ${nobody}, or write it without them.`);
-					const answered = host.asks({
-						key: `goal:${session()}:ask:${Date.now()}:${++questions}`,
-						title: "OMS: a goal waits for your approval",
-						text: "Answer in Pi; this notice answers nothing.",
-					});
-					let yes = false;
-					try {
-						yes = await ctx.ui.confirm("Run these commands for the goal?", shown, { signal });
-					} finally {
-						answered();
-					}
+					const yes = await ctx.ui.confirm("Run these commands for the goal?", shown, { signal });
 					if (!yes) throw new Error(`The user did not approve the goal's commands: ${nobody}. Do not ask for them again on your own.`);
 					current();
 					return start(true);
@@ -460,7 +436,6 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			} else if (action === "clear") {
 				const { goal: left } = await update({ op: "clear", goal_id: target, model: true, ...(theirs ? { asked: true } : {}) });
 				halt();
-				tell(left);
 				if (left) ended = turn;
 				const text = left ? `The goal is stopped: ${left.reason}. The user ends or resumes it in the Agent Hub (/oms). Report and stop.` : "The goal is cleared.";
 				return { content: [{ type: "text", text }], details: {} };
@@ -571,10 +546,10 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				const why = failure && format.clean(failure).replace(/\s+/g, " ").slice(0, 200);
 				// What says when to try again is a limit, whatever else it names.
 				if (why && HARD.test(why) && !AGAIN.test(why)) {
-					tell((await update({ op: "stop", goal_id: goal.id, reason: why })).goal);
+					await update({ op: "stop", goal_id: goal.id, reason: why });
 					return ctx.ui.notify(`Goal stopped: ${why}.`, "warning");
 				}
-				if (why) return tell(await pause(why, LIMIT.test(why)));
+				if (why) return void (await pause(why, LIMIT.test(why)));
 				if (ctx.hasPendingMessages() || host.waiting() || host.leaving()) return;
 				await judge(ctx, mine);
 			} catch (error) {

@@ -885,10 +885,6 @@ mode = "auto"                       # or "compact", "minimal", "sidebar", "off"
 height = "auto"                     # the pane above Pi follows its content; or 2 to 60 rows
 mouse = true                        # mouse in OMS's own tmux server: drag the pane's border; false leaves tmux's setting
 
-[notify]
-desktop = false                     # also tell the desktop when long work ends or waits for you
-via = "auto"                        # notify-send with a local display, else the terminal; or "terminal", "notify-send"
-
 [billing]
 subscription_only = true
 allow_metered_api = false           # needs subscription_only = false as well
