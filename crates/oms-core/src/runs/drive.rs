@@ -25,7 +25,8 @@ impl Manager {
     pub(super) async fn drive(
         &self,
         id: &str,
-        mut req: RunRequest,
+        // With whether the caller named the model.
+        (mut req, named): (RunRequest, bool),
         mut resume: Option<String>,
         after: Option<watch::Receiver<bool>>,
         mut cancelled: watch::Receiver<bool>,
@@ -36,7 +37,6 @@ impl Manager {
                 .expect("run is live until drive returns")
         };
         let finish = |run, status, error| self.ended(run, status, error);
-        let named = req.model.is_some() && req.continue_run.is_none();
         let stop = Failure::new(FailureKind::Cancelled, "cancelled on request");
         // It takes no place while it waits: the run it waits for may need one.
         if let (Some(mut done), Some(first)) = (after, req.continue_run.clone()) {
@@ -52,8 +52,8 @@ impl Manager {
             if !ended {
                 return finish(snapshot(), RunStatus::Cancelled, Some(stop));
             }
-            match self.follow(&first, &mut req) {
-                Ok(session) => resume = Some(session),
+            match self.follow(&first, &mut req, id) {
+                Ok(session) => resume = session,
                 Err(e) if e.kind == FailureKind::Cancelled => {
                     return finish(snapshot(), RunStatus::Cancelled, Some(e));
                 }
@@ -63,6 +63,12 @@ impl Manager {
                 run.enter(RunStatus::Queued);
                 run.activity = None;
             });
+        }
+        // Another follow-up may have been sent at the same moment.
+        if let (Some(session), Some(first), Mode::Write) = (&resume, &req.continue_run, req.mode())
+            && self.went_on(first, session, Some(id))
+        {
+            resume = None;
         }
         // Once more after a wait for a used-up plan to reset.
         // What a verify is told besides its task: the result it checks. A follow-up has
@@ -78,8 +84,14 @@ impl Manager {
         };
         let context = match author.as_ref().filter(|_| resume.is_none()) {
             Some(author) => crate::verify::claim(author),
-            None => String::new(),
+            None => match (req.continue_run.as_deref(), req.mode()) {
+                (Some(first), Mode::Write) => self.unfinished(first),
+                _ => String::new(),
+            },
         };
+        let first = req.continue_run.as_deref().filter(|_| resume.is_none());
+        let story = first.map_or(String::new(), |first| self.story(first));
+        let grouped = snapshot().group.is_some();
         'admit: loop {
             let permit = tokio::select! {
                 permit = self.slots.acquire() => permit,
@@ -102,13 +114,13 @@ impl Manager {
                 .ok()
                 .map(|d| d.as_ref().map_or(0, String::len));
             // Routed again here because limits can change while a run is queued.
-            let size = size.map(|n| n.saturating_add(context.len()));
+            let size = size.map(|n| n.saturating_add(context.len() + story.len()));
             let (mut plan, statuses, _) = match self.route_over(&req, size, false).await {
                 Ok(found) => found,
                 Err(mut e) => {
                     drop(permit);
                     match self
-                        .park(id, &req, &mut e, &mut parked, &mut cancelled)
+                        .park(id, (&req, named), &mut e, &mut parked, &mut cancelled)
                         .await
                     {
                         Ok(true) => continue 'admit,
@@ -122,7 +134,8 @@ impl Manager {
                 Ok(found) => found,
                 Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
             };
-            let prompt = prompt(&req, diff.as_deref(), resume.is_some()) + &context;
+            let prompt =
+                prompt(&req, diff.as_deref(), resume.is_some(), grouped, &story) + &context;
             let total = plan.choices.len();
             let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
             for at in 0..total {
@@ -279,7 +292,7 @@ impl Manager {
                                 return finish(snapshot(), RunStatus::Failed, Some(e));
                             }
                             return match self
-                                .park(id, &req, &mut e, &mut parked, &mut cancelled)
+                                .park(id, (&req, named), &mut e, &mut parked, &mut cancelled)
                                 .await
                             {
                                 Ok(true) => continue 'admit,
@@ -351,7 +364,11 @@ impl Manager {
                 if ran.status != RunStatus::Starting
                     && let Some(author) = &author
                 {
-                    let note = crate::verify::independence(author, &ran);
+                    // A patch that others went on with is theirs too: the closest tells.
+                    let row = self.held(author);
+                    let mut notes = row.iter().map(|a| crate::verify::independence(a, &ran));
+                    let not = notes.find(|n| n.starts_with("not independent"));
+                    let note = not.unwrap_or_else(|| crate::verify::independence(author, &ran));
                     self.update(id, |run| run.route.push(note));
                 }
                 let mut mismatch = false;
@@ -405,11 +422,13 @@ impl Manager {
                 if let Some(status) = &mut *cached.lock().await {
                     status.checked_at = 0;
                 }
-                let run = snapshot();
+                let mut run = snapshot();
                 let Some(mut e) = failure else {
+                    self.replaces(&mut run);
                     return finish(run, status, None);
                 };
-                let untouched = run.changed_files.is_empty() && run.kept.is_none();
+                let unmoved = self.unmoved(&run);
+                let untouched = run.kept.is_none() && (run.changed_files.is_empty() || unmoved);
                 let spent = e.kind == FailureKind::QuotaExhausted;
                 if e.kind.allows_fallback()
                     && !(stay && spent)
@@ -429,8 +448,16 @@ impl Manager {
                     return finish(run, status, Some(e));
                 }
                 drop((_slots, permit));
+                if unmoved {
+                    // Only what the run before it left; it stays with that one.
+                    self.store.uncopied(id);
+                    self.update(id, |run| {
+                        (run.patch, run.patch_identity) = (None, None);
+                        run.changed_files.clear();
+                    });
+                }
                 match self
-                    .park(id, &req, &mut e, &mut parked, &mut cancelled)
+                    .park(id, (&req, named), &mut e, &mut parked, &mut cancelled)
                     .await
                 {
                     Ok(true) => {
@@ -556,7 +583,13 @@ impl Manager {
     }
 }
 
-fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
+fn prompt(
+    req: &RunRequest,
+    diff: Option<&str>,
+    follow_up: bool,
+    grouped: bool,
+    story: &str,
+) -> String {
     // The lead also keeps a CLI from reading a task as one of its slash commands.
     let mut out = if follow_up {
         String::from("Follow-up from the calling agent:\n\n")
@@ -569,8 +602,12 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
         };
         let role = match req.action {
             Action::Ask => "Answer independently with evidence and limits.",
-            Action::Delegate => {
+            // Nobody answers a part of a batch, and other parts build on it.
+            Action::Delegate if grouped => {
                 "Complete the task. Summarize results, checks and remaining limits."
+            }
+            Action::Delegate => {
+                "Complete the task. Summarize results, checks and remaining limits. If only the caller can decide something, do all that does not depend on it and end with that question."
             }
             Action::Review => {
                 "Review the change below; read other files only to check it. Lead with your conclusion and state limits."
@@ -581,7 +618,7 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             Action::Job | Action::Remote => unreachable!("routing refuses these"),
         };
         format!(
-            "Worker for another coding agent. {access} Work alone, ask no questions, and do not start other agents.\n\n{role}\n\n"
+            "Worker for another coding agent. {access} Work alone, wait for no answer, and do not start other agents.\n\n{role}\n\n"
         )
     };
     if follow_up && req.action == Action::Review {
@@ -593,6 +630,7 @@ fn prompt(req: &RunRequest, diff: Option<&str>, follow_up: bool) -> String {
             "Defects, one per line: `- [high|medium|low] path:line what is wrong and why`.\n\n",
         );
     }
+    out.push_str(story);
     out.push_str(&scrub::redact(req.task.trim()));
     let against = req.base.as_deref();
     match diff {
@@ -636,7 +674,8 @@ fn shown(
                 (Capability::Streaming, true),
                 (Capability::UsageReporting, run.usage.is_some()),
             ];
-            if run.mode == Mode::Write && !run.changed_files.is_empty() {
+            // The patch of a follow-up can hold only what the run before it wrote.
+            if run.mode == Mode::Write && !run.changed_files.is_empty() && run.continues.is_none() {
                 shown.push((Capability::Write, true));
             }
             if resumed {

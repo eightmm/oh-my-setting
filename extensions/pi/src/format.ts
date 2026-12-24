@@ -155,6 +155,7 @@ export function facts(run: Run, whole = false): string {
 		}
 	}
 	const checked = run.verified;
+	const replaced = run.verdict === "superseded";
 	if (checked) {
 		out.push(`Its verify command ${checkOutcome(checked)} in its copy: ${checked.command.replace(/\s+/g, " ").slice(0, 200)}`);
 		if (!checked.passed && checked.tail) out.push(quote(checked.tail, run));
@@ -167,6 +168,7 @@ export function facts(run: Run, whole = false): string {
 		);
 		if (run.of) out.push(`It wrote this checking ${run.of}: a by-product of the check, not a change to adopt.`);
 		else if (run.applied_at) out.push("oms_changes can undo that.");
+		else if (replaced) out.push("Superseded: a later run took its place.");
 		else if (checked && !checked.passed) out.push("So it is not offered for applying; the user can still apply it in the Agent Hub (/oms).");
 		else if (run.root) {
 			out.push(
@@ -174,6 +176,10 @@ export function facts(run: Run, whole = false): string {
 				"If it does not fit, nothing is changed.",
 			);
 		}
+	}
+	const undone = !replaced && (run.root || run.continues) && (run.status !== "succeeded" || (checked && !checked.passed));
+	if (run.action === "delegate" && run.mode === "write" && !isLive(run) && undone) {
+		out.push("What is left can go to this run's id: it goes on with its files and conversation, or its files with another provider.");
 	}
 	if (run.kept) {
 		out.push(`Not in a patch as written (Git exclusions, conversions or cache): ${run.left_out.join(", ")}. Kept in ${run.kept}`);
@@ -193,7 +199,7 @@ export function facts(run: Run, whole = false): string {
 	const told = run.instructions ?? [];
 	const unread = told.filter((t) => t.delivery !== "acknowledged" && t.delivery !== "in_prompt").map((t) => t.delivery);
 	if (unread.length) out.push(`Instructions given while it ran: ${told.length}; not acknowledged by its CLI: ${unread.length} (${[...new Set(unread)].join(", ")}).`);
-	for (const note of run.route.filter((r) => /^(no diff|overlap: |verify did not run|independen|not independent|incomplete recording:)/.test(r))) out.push(note);
+	for (const note of run.route.filter((r) => /^(no diff|overlap: |continues |verify did not run|independen|not independent|incomplete recording:)/.test(r))) out.push(note);
 	const counts = new Map<string, number>();
 	for (const { severity } of run.findings) counts.set(severity, (counts.get(severity) ?? 0) + 1);
 	if (counts.size) out.push(`Findings, worst first in its report: ${[...counts].map(([s, n]) => `${n} ${s}`).join(", ")}.`);

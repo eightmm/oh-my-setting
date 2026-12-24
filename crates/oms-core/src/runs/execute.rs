@@ -30,6 +30,9 @@ impl Manager {
             ));
         }
         let mode = call.req.mode();
+        let goes_on = call.req.continue_run.as_deref();
+        let goes_on = goes_on.and_then(|id| self.worked(id));
+        let mut left = "No changes were left so far";
         let checkout = match mode {
             Mode::Write => {
                 let at = self.store.worktree(call.id);
@@ -39,15 +42,33 @@ impl Manager {
                 if let Some(of) = call.req.of.as_deref().filter(|_| base.is_none()) {
                     base = self.files_of(of, &at).await?;
                 }
+                // Goes on from what an earlier run left, and returns that too.
+                let mut whole = None;
+                if let Some(first) = &goes_on {
+                    if self.in_place(&first.id).await {
+                        left = "The changes so far were put into the original, and your copy \
+                                holds its files as they are now";
+                    } else if first.patch.is_some() {
+                        base = self.files_of(&first.id, &at).await?;
+                        whole = self.store.base(&first.id);
+                        left = "The changes so far are in your copy, committed";
+                    }
+                }
                 let made = tokio::select! {
                     copy = Checkout::create(from, &at, base.as_ref()) => Some(copy?),
                     _ = stop.wait_for(|stop| *stop) => None,
                 };
-                let Some(copy) = made else {
+                let Some(mut copy) = made else {
                     Checkout::discard(from, &at).await;
                     let text = "cancelled on request";
                     return Err(Failure::new(FailureKind::Cancelled, text));
                 };
+                if let Some(base) = whole {
+                    copy.base = base.trim().into();
+                    let first = goes_on.as_ref().map_or("", |r| &r.id);
+                    let note = format!("continues {first}: this patch holds its changes too");
+                    self.update(call.id, |run| run.route.push(note));
+                }
                 self.store.copied(call.id, &copy.base)?;
                 let skipped = copy.skipped.join(", ");
                 self.update(call.id, |run| {
@@ -70,6 +91,17 @@ impl Manager {
             None => call.req.cwd.clone().into(),
         };
         let mut prompt = call.prompt.to_string();
+        if goes_on.is_some() && checkout.is_some() {
+            prompt.push_str(&format!("\n\n{left}."));
+        }
+        if call.resume.is_some() && checkout.is_some() {
+            // The conversation names the old folder, where some CLIs still start commands.
+            prompt.push_str(&format!(
+                " Your old folder is gone. Your copy is now {}: work and run every command \
+                 there. It returns a patch again: do not commit.",
+                cwd.display()
+            ));
+        }
         if let Some(Checkout {
             repo: Some(repo),
             skipped,
@@ -109,6 +141,18 @@ impl Manager {
             .await
             .as_ref()
             .and_then(|s| s.sandbox.clone());
+        let limit = call
+            .req
+            .timeout_secs
+            .unwrap_or(self.cfg.limits.timeout_secs);
+        let limit = call.choice.timeout_secs(limit);
+        if mode == Mode::Write && limit >= 120 {
+            // One that knows of no limit works into it, and leaves no report.
+            prompt.push_str(&format!(
+                "\n\nYou are stopped after {} minutes. Leave time to end with your report.",
+                limit / 60
+            ));
+        }
         let job = Job {
             prompt: &prompt,
             model: &call.choice.model,
@@ -128,11 +172,6 @@ impl Manager {
         env.push((DEPTH_ENV.into(), depth));
         env.push((process::RUN_ENV.into(), call.id.into()));
         env.extend(command.env);
-        let limit = call
-            .req
-            .timeout_secs
-            .unwrap_or(self.cfg.limits.timeout_secs);
-        let limit = call.choice.timeout_secs(limit);
         let spec = Spec {
             program: call.program.into(),
             args: command.args,

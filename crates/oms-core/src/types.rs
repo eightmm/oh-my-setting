@@ -649,6 +649,9 @@ pub struct RunRecord {
     pub candidates: Vec<crate::routing::Candidate>,
     pub attempts: Vec<Attempt>,
     pub provider_session: Option<String>,
+    /// The earlier run whose work this one goes on with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues: Option<String>,
     pub verdict: Option<Verdict>,
     /// When its patch was put in through OMS and not taken out since: a fact, not a
     /// verdict on it.
@@ -738,6 +741,7 @@ impl RunRecord {
             candidates: vec![],
             attempts: vec![],
             provider_session: None,
+            continues: None,
             verdict: None,
             applied_at: None,
             name: None,

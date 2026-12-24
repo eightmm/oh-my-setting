@@ -413,7 +413,7 @@ export default function oms(pi: ExtensionAPI): void {
 		return `[While it ran, files of its repository changed, by it or by other work: ${format.clean(named)}${more}. Its result may not reflect them.]`;
 	}
 
-	/** Hands a follow-up to its run if that still works and takes instructions; otherwise it starts as a run of its own, except after a write run. */
+	/** Hands a follow-up to its run if that still works and takes instructions; otherwise it starts as a run of its own. */
 	async function tell(
 		{ continue_run: id, task, mode, provider, model, effort, profile, requirements, base, verify, timeout_secs, session }: Partial<RunRequest>,
 		call: string,
@@ -423,9 +423,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (stale || !target || target.action === "job" || !task || (mode && mode !== target.mode) || provider || model || effort || profile || requirements !== undefined || base || verify !== undefined || timeout_secs !== undefined) return undefined;
 		// Pi's id of a call can be longer than a key may be, and two can differ in their last characters only.
 		const key = createHash("sha256").update(call).digest("hex");
-		const { run, delivery, why } = await core.call("agent.steer", { id: target.id, text: task, key, session });
-		// No follow-up waits for a write run. That refusal says to start a new run, which is wrong while this one works.
-		if (why && run.mode === "write" && isLive(run)) throw new Error(why);
+		const { run, delivery } = await core.call("agent.steer", { id: target.id, text: task, key, session });
 		return {
 			queued: `Queued for ${run.id}, which has not started: its prompt will carry it.`,
 			in_prompt: `${run.id} has it in its prompt, written when it started.`,
@@ -636,7 +634,7 @@ export default function oms(pi: ExtensionAPI): void {
 				return reply(format.report(run), run);
 			}
 			// What it says when it has to wait for the run it follows up.
-			const after = run.status === "waiting" && !run.resume_at && id ? ` It is queued: it starts on that session when ${id} has ended, and ${id}'s own result does not cover it.` : "";
+			const after = run.status === "waiting" && !run.resume_at && id ? ` It is queued: it goes on with that work once ${id} has succeeded, and does not start if ${id} fails. ${id}'s own result does not cover it.` : "";
 			if (detached) {
 				if (!duplicate || away.has(run.id)) announce(run.id, leaf);
 				const note = duplicate ? "An identical run is already working" : "Started";

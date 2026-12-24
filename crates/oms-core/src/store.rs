@@ -694,6 +694,11 @@ impl Store {
         }
     }
 
+    /// Forgets the copy of a run that did nothing in it.
+    pub fn uncopied(&self, id: &str) {
+        let _ = fs::remove_file(self.dir(id).join("base"));
+    }
+
     /// Notes that nothing more is to be taken from a run's copy.
     pub fn collected(&self, id: &str) -> Result<()> {
         self.put(id, "collected", "")
@@ -713,12 +718,20 @@ impl Store {
             return;
         }
         let mut runs = self.newest(ids.into_iter(), |_| true, |_| {});
-        // A run that a verify still at work checks stays, for that verify to read.
-        let checked: std::collections::HashSet<String> = runs
+        // A run that a verify still at work checks, or that one still at work goes on
+        // with, stays for it to read, and so do those which that one went on with.
+        let mut checked: std::collections::HashSet<String> = runs
             .iter()
             .filter(|r| r.status.is_live())
-            .filter_map(|r| r.of.clone())
+            .flat_map(|r| [r.of.clone(), r.continues.clone()])
+            .flatten()
             .collect();
+        // The newest is first, so one pass reaches the end of each row.
+        for r in runs.iter().filter(|r| r.continues.is_some()) {
+            if checked.contains(&r.id) {
+                checked.extend(r.continues.clone());
+            }
+        }
         // A local model is picked by what it has done: the newest success of each of
         // its configurations and actions stays while it is evidence.
         let since = crate::now() - 4 * crate::usage::WEEK;
@@ -1508,6 +1521,18 @@ mod tests {
         store.save(&rv).unwrap();
         store.prune(0);
         assert!(store.load("ra").is_err());
+        // One at work goes on from the whole row before it.
+        for (id, before) in [("r1", None), ("r2", Some("r1")), ("r3", Some("r2"))] {
+            let mut run = rb.clone();
+            (run.id, run.continues) = (id.into(), before.map(Into::into));
+            if id == "r3" {
+                run.status = RunStatus::Waiting;
+            }
+            store.make_dir(id).unwrap();
+            store.save(&run).unwrap();
+        }
+        store.prune(0);
+        assert!(store.load("r1").is_ok() && store.load("r2").is_ok());
 
         // What a local model earned outlasts the count: per configuration and
         // action the newest success that was not rejected, for four weeks.

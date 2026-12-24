@@ -6,8 +6,8 @@ use crate::provider::{Capabilities, Capability, Status};
 use crate::routing::Choice;
 use crate::store::Store;
 use crate::types::{
-    Action, Delivery, Failure, FailureKind, Instruction, Mode, ProcessId, Result, RunRecord,
-    RunRequest, RunStatus, Verdict,
+    Action, Delivery, Failure, FailureKind, Instruction, ProcessId, Result, RunRecord, RunRequest,
+    RunStatus, Verdict,
 };
 use crate::{history, millis, process, scrub, store, workspace};
 use regex::Regex;
@@ -358,10 +358,7 @@ impl Manager {
         }
         let digest = Instruction::digest(&text);
         let run = self.get(id)?;
-        let instead = match run.mode {
-            Mode::ReadOnly => "a follow-up with continue_run starts when it has ended",
-            Mode::Write => "cancel it, or start a new run when it has ended",
-        };
+        let instead = "a follow-up with continue_run starts when it has ended";
         let refuse = |run: RunRecord, delivery, why: &str| {
             Ok(Steered {
                 run,

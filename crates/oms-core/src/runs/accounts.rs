@@ -445,7 +445,13 @@ impl Manager {
             return Ok((req, Some(bytes)));
         }
         if let Some(id) = &req.continue_run {
-            self.resumable(id, &mut req.provider, &mut req.model, &mut req.requirements)?;
+            let id = id.clone();
+            let cwd = crate::directory(&req.cwd)?;
+            self.at_home(&self.get(&id)?, &cwd).await?;
+            if let super::admission::Resume::Files = self.resumable(&id, &mut req, None)? {
+                let bytes = self.story(&id).len() + self.unfinished(&id).len();
+                return Ok((req, Some(bytes)));
+            }
         }
         let diff = match req.action {
             Action::Review => workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await,
@@ -827,9 +833,9 @@ impl Manager {
         let mut wanted: Vec<&str> = Vec::new();
         for id in ids {
             // A follow-up stays with the account that holds its session.
-            let id = match req.continue_run {
-                Some(_) => id,
-                None => self.switched(id, &req.accounts)?,
+            let id = match (&req.continue_run, &req.provider) {
+                (Some(_), Some(_)) => id,
+                _ => self.switched(id, &req.accounts)?,
             };
             let login = self.cfg.login(id)?;
             if only
@@ -871,7 +877,8 @@ impl Manager {
                 served: r.served_model.as_deref(),
                 vendor: crate::provider::vendor_of(r),
             }),
-            resume: req.continue_run.is_some(),
+            // The files of a run that wrote can go to any worker.
+            resume: req.continue_run.is_some() && req.mode() == Mode::ReadOnly,
             paid: req.consent(),
             local,
             local_named: true,
@@ -1004,7 +1011,8 @@ impl Manager {
     pub(super) async fn park(
         &self,
         id: &str,
-        req: &RunRequest,
+        // With whether the caller named the model.
+        (req, named): (&RunRequest, bool),
         refused: &mut Failure,
         parked: &mut Option<(i64, u32)>,
         cancelled: &mut watch::Receiver<bool>,
@@ -1023,12 +1031,18 @@ impl Manager {
         // A core that ends meanwhile starts it again from this, with the waits so far.
         let unpaid = self.cfg.billing.never_pay;
         let from = lock(&self.live).get(id).and_then(|l| l.from.clone());
-        let kept = serde_json::json!({"request": req, "since": since, "parks": times,
+        let mut again = req.clone();
+        again.model = again.model.filter(|_| named);
+        let kept = serde_json::json!({"request": again, "since": since, "parks": times,
             "unpaid": unpaid, "from": from});
         let _ = self.store.put(id, "request.json", &kept.to_string());
         let parked = self.update(id, |run| {
             run.enter(RunStatus::Waiting);
             run.activity = Some("waiting for reset".into());
+            if run.mode == Mode::Write && run.continues.is_some() {
+                // The conversation is free for a core that takes this run over.
+                run.provider_session = None;
+            }
             run.resume_at = Some(at);
         });
         // Its record says when it waits for, which no event of its log carries.
@@ -1080,7 +1094,7 @@ impl Manager {
     }
 
     /// The account the user switched this provider to, or the provider itself.
-    fn switched<'a>(&self, id: &'a str, accounts: &'a [String]) -> Result<&'a str> {
+    pub(super) fn switched<'a>(&self, id: &'a str, accounts: &'a [String]) -> Result<&'a str> {
         for account in accounts {
             let login = self.cfg.login(account)?;
             if login.kind.id() != id {

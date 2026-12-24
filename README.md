@@ -199,6 +199,7 @@ oms run --action review --base origin/main "Ready to merge?"
 oms run --action review --base origin/main...FETCH_HEAD "Review the fetched PR"
 oms run --action delegate --write --provider codex "Port foo.py to Rust"
 oms run --action delegate --write --verify "cargo test" "Fix the parser"  # in the OMS sandbox
+oms run --continue ID "Also handle empty input"  # go on with that run: its files, its conversation
 oms run --dry-run --action review x              # who would run, and why
 oms run --dry-run --candidates --preference local-only x  # inspect loopback choices
 oms cli codex-work login                         # a provider's own CLI, as one of your accounts
@@ -216,7 +217,9 @@ oms bench NAME --metric M -- make bench          # records M with the code, comp
 ```
 
 A write run works in a disposable copy and returns a patch. Nothing is applied
-for you. A review is handed `git status --short` and the diff, cut after 60 kB with
+for you. `--continue` goes on with one that ran out of time or failed its check, also with
+another `--provider`. Skills in `~/.agents/skills` serve Pi and the claude, codex and agy
+workers alike. A review is handed `git status --short` and the diff, cut after 60 kB with
 every changed file still named. Files that look like secrets (`.env`, keys) are named
 but left out.
 

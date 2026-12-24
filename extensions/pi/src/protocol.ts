@@ -222,6 +222,8 @@ export interface Run {
 	remote?: Omit<Work, "phase" | "line">;
 	/** The group it belongs to. */
 	group?: string | null;
+	/** The earlier run whose work this one goes on with. */
+	continues?: string;
 	/** Of a verify: the run whose result it checks. */
 	of?: string;
 	/** The verifies that named this run with `of`. */
