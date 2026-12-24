@@ -4,14 +4,13 @@ import { createHash } from "node:crypto";
 import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { Advisor, MODES, type Mode } from "./advisor.ts";
 import { changes } from "./changes.ts";
 import { type Approval, Consent, type SessionGuard } from "./consent.ts";
 import { Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
-import { command, jobs, type Told, within } from "./jobs.ts";
+import { command, jobs, within } from "./jobs.ts";
 import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, ROUTE_PREFERENCES, type RouteRequirements, type Run, type RunRequest, undecided, VERDICTS, type Verdict } from "./protocol.ts";
 import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { installFooter } from "./footer.ts";
@@ -47,7 +46,8 @@ interface Kept {
 	/** What the core spoke when it started; a core of an older extension never says. */
 	protocol: number | undefined;
 	live: Map<string, Run>;
-	background: Map<string, Told>;
+	/** A map in an older version. */
+	background: { keys(): Iterable<string> };
 	/** Groups whose end is reported by a message. */
 	groups: Set<string>;
 	/** The sessions that took over runs of another one. */
@@ -70,14 +70,7 @@ const KEPT = Symbol.for("oms-v2.kept");
 const CHOSEN = Symbol.for("oms-v2.chosen");
 const shelf = globalThis as {
 	[KEPT]?: Kept;
-	[CHOSEN]?: { advisor: Mode; deferred?: Deferred[]; limited?: boolean; footer?: boolean; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
-};
-
-const ADVISOR: Record<Mode, string> = {
-	off: "no reviews.",
-	manual: "says when a change is worth a review; /oms advisor now asks for one.",
-	smart: "another model reviews larger code changes, on its subscription.",
-	always: "another model reviews each change on its subscription unless you decline. Use /oms advisor off to disable automatic reviews.",
+	[CHOSEN]?: { deferred?: Deferred[]; limited?: boolean; footer?: boolean; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
 };
 
 /** A call that can follow a result: the tool and its arguments. */
@@ -105,7 +98,7 @@ export default function oms(pi: ExtensionAPI): void {
 	delete shelf[KEPT];
 	const live = kept?.live ?? new Map<string, Run>();
 	/** Runs whose end is reported by a message, removed when that is sent. */
-	const background = kept?.background ?? new Map<string, Told>();
+	const background = new Set(kept?.background.keys());
 	const groups = kept?.groups ?? new Set<string>();
 	/** Ended runs that wait for others to share their message. */
 	const ready = new Map<string, Run>();
@@ -165,12 +158,10 @@ export default function oms(pi: ExtensionAPI): void {
 			if (!session || mine !== generation || session !== activeSession()) throw new Error("Session changed; the request was stopped.");
 		};
 	};
-	const chosen = (shelf[CHOSEN] ??= { advisor: "off" });
+	const chosen = (shelf[CHOSEN] ??= {});
 	/** The account to use instead of a provider's own login. */
 	const accounts = (chosen.accounts ??= {});
 	const defer = nextPrompt(pi, (chosen.deferred ??= []));
-	const advisor = new Advisor();
-	advisor.set(chosen.advisor);
 
 	/** What could not be told while no session was there. */
 	let skew: string | undefined;
@@ -204,7 +195,7 @@ export default function oms(pi: ExtensionAPI): void {
 		for (const run of ready.values()) {
 			ended.delete(run.id);
 			live.set(run.id, run);
-			background.set(run.id, "result");
+			background.add(run.id);
 			missed.push((next) => next.onNotice({ method: "agent.finished", params: { run } }));
 		}
 		ready.clear();
@@ -287,8 +278,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (isLive(run)) track(run, true);
 		else {
 			rememberEnd(run);
-			// The advisor's reviews are no work the user waits for.
-			if (context && !away.has(run.id) && owner(run) === context.sessionManager.getSessionId() && background.get(run.id) !== "advice") {
+			if (context && !away.has(run.id) && owner(run) === context.sessionManager.getSessionId()) {
 				const { ui } = context;
 				waits(run, { told: (chosen.told ??= new Set()), notify: (text, level) => ui.notify(text, level), watching: (id) => hub?.watching(id) ?? false });
 			}
@@ -409,7 +399,7 @@ export default function oms(pi: ExtensionAPI): void {
 		(run, tree, leaf) => {
 			if (tree) trees.set(run.id, tree);
 			track(run);
-			announce(run.id, "result", leaf);
+			announce(run.id, leaf);
 		},
 		() => [...live.values()].filter((run) => run.action === "job" && isLive(run)),
 	);
@@ -444,9 +434,9 @@ export default function oms(pi: ExtensionAPI): void {
 		}[delivery as string];
 	}
 
-	function announce(id: string, kind: Told, leaf: string | null): void {
+	function announce(id: string, leaf: string | null): void {
 		anchor(id, leaf);
-		background.set(id, kind);
+		background.add(id);
 		const run = ended.get(id);
 		if (run) deliver(run);
 	}
@@ -454,35 +444,22 @@ export default function oms(pi: ExtensionAPI): void {
 	function deliver(run: Run): void {
 		const tree = trees.get(run.id);
 		trees.delete(run.id);
-		const kind = background.get(run.id);
-		if (!kind || !background.delete(run.id)) return;
+		if (!background.delete(run.id)) return;
 		// Asked for in a session that is not open any more.
 		if (owner(run) !== context?.sessionManager.getSessionId()) {
 			forget(run.id);
 			context?.ui.notify(`${run.action === "job" ? "Job" : "Agent"} ${run.id} of another session ended: ${run.status}. /oms agents shows its report.`, "info");
 			return;
 		}
-		if (kind === "advice" || run.status === "cancelled") {
-			if (offBranch(run.id) || run.status === "cancelled") return;
-			if (run.status !== "succeeded") {
-				context?.ui.notify(`Advisor: no review, ${run.error?.kind ?? run.status}.`, "warning");
-				return;
-			}
-			const matters = run.findings.some((f) => f.severity !== "low");
-			// A report in another form may still hold something.
-			if (!matters && (run.findings.length || /\bno findings\b/i.test(run.summary))) return;
-			defer(context, message([run]));
-			context?.ui.notify(`Advisor: ${format.who(run)} has remarks; they go along with your next prompt.`, "info");
-		} else {
-			ready.set(run.id, run);
-			if (tree) {
-				// A slow look must not hold the result back for long.
-				const late = new Promise<void>((done) => setTimeout(done, 2000).unref());
-				const look = during(run, tree).then((note) => void (note && ready.has(run.id) && notes.set(run.id, note)), () => {});
-				looks.set(run.id, Promise.race([look, late]));
-			}
-			soon ??= setTimeout(due, TOGETHER_MS).unref();
+		if (run.status === "cancelled") return void offBranch(run.id);
+		ready.set(run.id, run);
+		if (tree) {
+			// A slow look must not hold the result back for long.
+			const late = new Promise<void>((done) => setTimeout(done, 2000).unref());
+			const look = during(run, tree).then((note) => void (note && ready.has(run.id) && notes.set(run.id, note)), () => {});
+			looks.set(run.id, Promise.race([look, late]));
 		}
+		soon ??= setTimeout(due, TOGETHER_MS).unref();
 	}
 
 	/** The regular end of a wait for company: with what the looks found, unless the session went first. */
@@ -661,7 +638,7 @@ export default function oms(pi: ExtensionAPI): void {
 			// What it says when it has to wait for the run it follows up.
 			const after = run.status === "waiting" && !run.resume_at && id ? ` It is queued: it starts on that session when ${id} has ended, and ${id}'s own result does not cover it.` : "";
 			if (detached) {
-				if (!duplicate || away.has(run.id)) announce(run.id, "result", leaf);
+				if (!duplicate || away.has(run.id)) announce(run.id, leaf);
 				const note = duplicate ? "An identical run is already working" : "Started";
 				const wait = run.activity ? `, ${run.activity}` : "";
 				return reply(`${note}: ${run.id}${wait}.${after} Go on with other work; its result will arrive as a message.`, run);
@@ -687,7 +664,7 @@ export default function oms(pi: ExtensionAPI): void {
 				const done = reset || await promise;
 				if (!done) return reply(`Stopped waiting for ${run.id} without cancelling it: an earlier call started it, and its result arrives as that call said.`, live.get(run.id) ?? run);
 				if (typeof done === "number") {
-					announce(run.id, "result", leaf);
+					announce(run.id, leaf);
 					return reply(`${run.id} waits for its plan to reset at ${format.clock(done)}; its result will arrive as a message. Go on with other work.`, live.get(run.id) ?? run);
 				}
 				// It may have joined one that an earlier call started in the background.
@@ -882,9 +859,9 @@ export default function oms(pi: ExtensionAPI): void {
 		command: (ctx, line, expected, timeout) => command(pi, core, ctx, line, expected, timeout),
 		waiting: () =>
 			ready.size > 0 || reports.length > 0 ||
-			[...background].some(([id, kind]) => {
+			[...background].some((id) => {
 				const run = live.get(id);
-				return kind !== "advice" && !away.has(id) && run !== undefined && owner(run) === context?.sessionManager.getSessionId();
+				return !away.has(id) && run !== undefined && owner(run) === context?.sessionManager.getSessionId();
 			}),
 		leaving: () => passing.waiting,
 		changed: () => hud.paint(),
@@ -973,9 +950,9 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("oms", {
-		description: "Agent Hub: agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off [account]], footer oms|pi, hud auto|compact|minimal|sidebar|off, hud height auto|N, advisor off|manual|smart|always|now",
+		description: "Agent Hub: agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off [account]], footer oms|pi, hud auto|compact|minimal|sidebar|off, hud height auto|N",
 		getArgumentCompletions: (prefix) =>
-			["agents", "projects", "quota", "models", "models all", "doctor", "cancel", "use", "paid", "paid off", "footer oms", "footer pi", "advisor now", ...HUDS.map((m) => `hud ${m}`), "hud height auto", ...MODES.map((m) => `advisor ${m}`)]
+			["agents", "projects", "quota", "models", "models all", "doctor", "cancel", "use", "paid", "paid off", "footer oms", "footer pi", ...HUDS.map((m) => `hud ${m}`), "hud height auto"]
 				.filter((value) => value.startsWith(prefix))
 				.map((value) => ({ value, label: value })),
 		async handler(args, ctx) {
@@ -1000,19 +977,13 @@ export default function oms(pi: ExtensionAPI): void {
 					ctx.ui.notify(chosen.height === "auto" ? "The pane above Pi follows its content again." : `The pane above Pi keeps ${chosen.height} rows, as far as Pi keeps 40.`, "info");
 				} else if (verb === "handoff") {
 					await passing.go(ctx);
-				} else if (verb === "advisor" && value === "now") {
-					context = ctx;
-					await advise(ctx, advisor.last);
-				} else if (verb === "advisor" && MODES.includes(value as Mode)) {
-					advisor.set((chosen.advisor = value as Mode));
-					ctx.ui.notify(`Advisor ${value}: ${ADVISOR[value as Mode]}`, "info");
 				} else {
 					const tab = verb === "quota" || verb === "doctor" ? "providers" : verb;
 					// The memory and schedules tabs are reached inside the Hub; they are no commands of their own.
 					if (TABS.includes(tab as Tab) && tab !== "memory" && tab !== "schedules") {
 						await open(ctx, tab as Tab, tab === "models" && value === "all");
 						if (verb === "doctor") foreignTools(ctx);
-					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off], footer oms|pi, hud ${HUDS.join("|")}, hud height auto|N, advisor ${MODES.join("|")}|now`, "warning");
+					} else ctx.ui.notify(`Unknown: /oms ${args}. Try agents, projects, quota, models [all], doctor, cancel <id>, use <account>, paid [off], footer oms|pi, hud ${HUDS.join("|")}, hud height auto|N`, "warning");
 				}
 			} catch (error) {
 				ctx.ui.notify((error as Error).message, "error");
@@ -1066,8 +1037,7 @@ export default function oms(pi: ExtensionAPI): void {
 		if (!handed) release();
 		refresh();
 	});
-	// Its hooks come before the advisor's below, which then shares its looks.
-	const { look, tool: changesTool } = changes(pi, core);
+	const changesTool = changes(pi, core);
 	pi.registerTool({ ...teamTool, exposure: "deferred" });
 	const { tool: memoryTool } = memory(pi, core, sessionGuard, consent);
 	const scheduling = schedules(pi, core, () => stale, goal.limited, sessionGuard, consent);
@@ -1102,33 +1072,8 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 	pi.on("resources_discover", (_event, ctx) => gate(ctx));
 
-	/** Asks for a review whose result waits for the next prompt. It starts no turn, so it cannot repeat itself. */
-	async function advise(ctx: ExtensionContext, range?: string, leaf = ctx.sessionManager.getLeafId?.() ?? null): Promise<void> {
-		const what = range ? "the changes attached below, made" : "the uncommitted changes, made";
-		const task = `Review ${what} for this request. Report only defects that matter; if there are none, answer NO FINDINGS.\n\n${advisor.prompt}`;
-		const { run, duplicate } = await start({ ...base(ctx), action: "review", task, ...(range ? { base: range } : {}) });
-		if (!duplicate) announce(run.id, "advice", leaf);
-	}
-
-	const troubled = (ctx: ExtensionContext) => (error: Error) => ctx.ui.notify(`Advisor: ${error.message}`, "warning");
-	pi.on("before_agent_start", (event, ctx) => {
-		return advisor.begin(look(ctx), event.messageType === "custom" ? undefined : event.prompt).catch(troubled(ctx));
-	});
-	pi.on("tool_result", (event) => advisor.ran(event.toolName, event.input, event.isError, event.content));
-	pi.on("agent_settled", async ({ aborted }, ctx) => {
+	pi.on("agent_settled", ({ aborted }, ctx) => {
 		working = false;
-		try {
-			const leaf = ctx.sessionManager.getLeafId?.() ?? null;
-			const found = await advisor.settle(look(ctx));
-			// Starting can take seconds of probing; Pi need not wait for it.
-			if (found?.run) {
-				const asked = advise(ctx, found.base, leaf).catch(troubled(ctx));
-				// Only a review that has started can follow into the next session.
-				if (passing.waiting) await asked;
-			} else if (found) ctx.ui.notify(`Worth a review: ${found.why}. /oms advisor now asks another model.`, "info");
-		} catch (error) {
-			troubled(ctx)(error as Error);
-		}
 		passing.settled(aborted, ctx);
 		if (!passing.waiting) rest(aborted);
 		// A check can take long; Pi need not wait for it.

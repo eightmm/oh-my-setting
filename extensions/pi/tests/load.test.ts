@@ -143,13 +143,17 @@ test("Pi's tool_search finds the tools that wait for it, and OMS's part of each 
 	}
 });
 
-test("Pi only receives deferred advice and hands off workers on the requesting branch", async () => {
+test("Pi only receives a deferred result and hands off workers on the requesting branch", async () => {
 	const r = rig();
 	let next: Call | undefined;
+	let limit = false;
 	const { requests, close } = await model(r.home, () => {
 		const call = next;
 		next = undefined;
-		return call ? [call] : "done";
+		if (call) return [call];
+		if (!limit) return "done";
+		limit = false;
+		return new Error("insufficient_quota");
 	});
 	// RPC exposes fork, but tree navigation in the same session is a command API.
 	const helper = join(r.home, "tree.ts");
@@ -166,24 +170,28 @@ test("Pi only receives deferred advice and hands off workers on the requesting b
 		session.send({ type: "prompt", message });
 		await until(message, () => session.seen.out.split('"type":"agent_settled"').length >= count + turns);
 	};
-	const review = async () => {
-		const count = session.seen.out.split("has remarks").length;
-		session.send({ type: "prompt", message: "/oms advisor now" });
-		await until("the advisor", () => session.seen.out.split("has remarks").length > count);
+	/** The result of a command that ends after the model met its limit waits for the next prompt. */
+	const held = async (message: string) => {
+		const count = session.seen.out.split("Held for the next turn").length;
+		next = ["bash", { command: "while [ ! -e ../held ]; do sleep 0.05; done", background: true }];
+		limit = true;
+		await prompt(message);
+		writeFileSync(join(r.home, "held"), "");
+		await until("the held result", () => session.seen.out.split("Held for the next turn").length > count);
+		rmSync(join(r.home, "held"));
 	};
 	try {
 		await prompt("common root");
-		await prompt("old branch");
-		await review();
+		await held("old branch");
 		session.send({ type: "prompt", message: "/back" });
 		await session.until(/back on the first turn/);
 		await prompt("new branch");
-		assert.equal(requests.length, 3);
-		assert.doesNotMatch(JSON.stringify(requests[2].messages), /old branch|wrong greeting/);
-		await review();
-		await prompt("same branch");
 		assert.equal(requests.length, 4);
-		assert.match(JSON.stringify(requests[3].messages), /wrong greeting/);
+		assert.doesNotMatch(JSON.stringify(requests[3].messages), /old branch|exit code 0/);
+		await held("another job");
+		await prompt("same branch");
+		assert.equal(requests.length, 7);
+		assert.match(JSON.stringify(requests[6].messages), /exit code 0\]/);
 
 		// A session id alone cannot authorize taking a sibling branch's worker.
 		next = ["oms_agents", { action: "ask", task: "FAKE=gate private-branch", background: true }];

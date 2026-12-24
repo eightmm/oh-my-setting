@@ -518,11 +518,10 @@ Ends that fall within 400 ms share one message. They start a turn in an idle ses
 current step (`turn_end`) and are sent there as one message with Pi's `steer`, so
 that every tool call has run, the next step reads them and what the user typed
 meanwhile comes first. Pi's `followUp` would hold them until the whole turn ends.
-After a turn the user stopped they go along with the next prompt. A cancellation starts no turn. An optional advisor's
-opinion waits for `nextTurn`. When Pi's last model reply failed on a rate or
+After a turn the user stopped they go along with the next prompt. A cancellation starts no turn. When Pi's last model reply failed on a rate or
 billing limit, even actionable results wait for the next user prompt with a UI warning.
 Pi's `nextTurn` queue follows tree navigation. OMS therefore holds up to 50
-such messages (including advice) until `before_agent_start`, then hands only
+such messages until `before_agent_start`, then hands only
 those from the current session and branch to that queue. Older or off-branch
 reports remain available by ID. Reload preserves the queue; changing sessions
 or quitting clears it. A successful Pi retry or a new user turn clears the limit guard. Reload keeps it

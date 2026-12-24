@@ -159,7 +159,7 @@ a sandbox with a command of its own, it must be loaded before OMS, or OMS's `bas
 stays in use outside the sandbox. `bash = false` in the [settings](docs/providers.md#settings)
 leaves Pi's `bash` alone ([details](docs/architecture.md#a-background-command)).
 
-The model decides when to ask for help. Automatic advisor reviews are off by default.
+The model decides when to ask for help.
 
 What you need to know stays in view: uncommitted work, the checks of your commit, what is **left** of each
 plan, running agents and whatever waits for you. With `oms` in tmux `auto` shows
@@ -182,7 +182,6 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 | `/oms footer oms`, `/oms footer pi` | two aligned rows below the editor, or restore Pi's own footer; lasts until Pi quits |
 | `/oms hud MODE` | what stays in view: `auto` (default), `compact`, `minimal`, `sidebar`, `off` |
 | `/oms hud height auto`, `/oms hud height N` | the pane above Pi follows its content again, or keeps N rows |
-| `/oms advisor smart` | another model reviews larger code changes after a turn; also `off` (default), `manual`, `always`, and `now` |
 
 Pi keeps its own footer by default. `/oms footer oms` takes the single custom footer slot. `↑` and `↓` are session input and output, `R` and `W` are cache reads and writes, and `CH` is the last assistant response's read share of its prompt, not a session average. `CTX` shows current context use. The estimated dollar amount is not a bill. Narrow terminals drop secondary fields first. Other extensions' status messages stay below these rows.
 

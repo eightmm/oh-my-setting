@@ -937,39 +937,3 @@ deny_providers = ["agy", "kiro"]    # or one login of Pi: "pi/xai"
 Files in nested directories add to it and cannot take anything back. `codex` and
 `agy` also cover the same vendor's login in Pi. An unknown name or a file that
 cannot be read refuses every run there, so a typo does not open the project.
-
-## Advisor
-
-`/oms advisor MODE` applies to the Pi session. The files before and after a turn
-are compared, so edits by a shell command, a formatter, a generator or Git count,
-and work that was already there does not.
-
-- `off`: the default.
-- `manual`: says when a change is worth a review. `/oms advisor now` asks for one.
-- `smart`: reviews code when a failed check has not passed or shown further
-  progress in the same turn, the request mentions a review, or at least 3 code
-  files or 30 lines changed. A failed rerun of the same command can defer that
-  check's hint when more tests pass and fewer fail, or a diagnostic disappears.
-  This heuristic is not a passing result. It compares counts and diagnostic
-  hashes from the last 64 Ki characters against up to 8 earlier snapshots per
-  command (32 unresolved commands). Unknown output keeps the hint. Prose, lock files and layout
-  do not count. Starting a background check is not a successful rerun, and a
-  simple search miss in `tests/` is not a failed check. The prompt match is
-  lexical, not an interpretation of intent. Use `off` to prevent automatic reviews.
-  It cannot tell that a short change is numerically delicate; use
-  `now` for that.
-- `always`: reviews every turn that changed a file.
-
-In `smart` and `always`, a plain refusal stops automatic reviews until your next
-prompt, even after a failed check or a large change: "do not review this", "no
-review needed", "skip the review", "리뷰는 하지 마", "리뷰 없이 진행해". `manual` still
-gives its hints, and `/oms advisor now` still asks.
-
-These are phrase matches, not a guarantee. “Fix it without a review” stops
-automatic reviews; “do not skip a review”, “no merge without a review” and
-“do not review the docs” do not. Unrecognized wording may still trigger a
-review. Use `/oms advisor off` to disable automatic reviews explicitly.
-
-The advisor skips duplicates of the last 256 automatic review requests.
-Advice waits for your next prompt and starts no
-turn of its own, so it cannot trigger another review.

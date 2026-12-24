@@ -19,9 +19,6 @@ import { flat, middle } from "./format.ts";
 import type { CheckTurn, Run } from "./protocol.ts";
 import { real, within as below } from "./worker.ts";
 
-/** How an end is told: a result starts a turn, the advisor's remarks wait for the next prompt. */
-export type Told = "result" | "advice";
-
 /** Commands after which GitHub has something new. */
 const PUSHES = /\bgit(\s+-[cC]\s+\S+|\s+-\S+)*\s+push\b|\bgh\s+pr\s+(create|ready)\b/;
 export const PUBLISHES = new RegExp(`${PUSHES.source}|\\bgh\\s+(pr|run|workflow)\\s`);
