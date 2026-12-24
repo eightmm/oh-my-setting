@@ -703,16 +703,8 @@ fn a_missing_automatic_check_needs_inspection_not_another_try() {
     let rig = Rig::new();
     let mut a = rig.serve();
     let command = "printf x >> ../checks";
-    let mut g = a.call("goal.update", json!({"session":"lost","op":"start","cwd":rig.repo,"objective":"once","approved":true,"check":command})).unwrap()["goal"].take();
+    let g = a.call("goal.update", json!({"session":"lost","op":"start","cwd":rig.repo,"objective":"once","approved":true,"check":command})).unwrap()["goal"].take();
     let request = json!({"session":"lost","goal_check":{"id":g["id"],"turn":0}});
-    let file = rig
-        .home
-        .join(".local/state/oms/cache")
-        .join(oms_core::cache::name("goal", &["lost"]));
-    g.as_object_mut().unwrap().remove("check_secs");
-    fs::write(&file, serde_json::to_vec(&g).unwrap()).unwrap();
-    let old = a.call("goal.get", json!({"session":"lost"})).unwrap();
-    assert!(old["goal"]["check_secs"].as_u64().unwrap() > 1);
     let run = finish(&mut a, &rig, command, request.clone());
     drop(a);
     fs::remove_file(

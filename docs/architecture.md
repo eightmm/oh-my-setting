@@ -832,7 +832,7 @@ Pi keeps its lines, until `/oms hud height auto|N` or any `/oms hud MODE`, which
 dragged pane back the height of its content, or the one `height` sets. tmux may give
 another size than asked for; the one it gave counts as OMS's. A new window size otherwise
 moves the running pane. A pane kept over /reload runs the new
-code, and a height an earlier version gave it is not taken for the user's. Closing it changes nothing for Pi.
+code. Closing it changes nothing for Pi.
 
 Pi tells the user when work of this session ends or waits for them: a run or command
 that took 30 s or more ended (a cancel and the advisor's reviews excepted), a run needs a

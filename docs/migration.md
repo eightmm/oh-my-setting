@@ -37,16 +37,14 @@ OMS does not import the old project journals.
 
 ## Existing goals and schedules
 
-When updating OMS, an active goal can keep its notes and limits, but an older
-check without a workspace snapshot tied to that goal cannot prove completion.
-Ask Pi to run those checks again. If an older CI goal has no starting commit,
-OMS pauses it instead of spending turns on an unverifiable result. Set a new
-CI goal before the next change. A goal that already ended stays in its history.
+A goal set before 2026-12-20 cannot be read any more: end it in the Agent Hub
+and set it again. An older check without a workspace snapshot tied to its goal
+cannot prove completion; ask Pi to run it again.
 
 After an upgrade, let running work finish and reload Pi in each open session.
 Older extensions can treat a stale quota timer like a manual resume. New timers
 identify the goal and turn; a core that cannot check them refuses the request.
-Check the goal in the Agent Hub before resuming. No state conversion is needed.
+Check the goal in the Agent Hub before resuming.
 
 Update the Pi adapter and core together. Automatic checks now send `goal_check`
 with `job.start`; older cores reject that field rather than running the check

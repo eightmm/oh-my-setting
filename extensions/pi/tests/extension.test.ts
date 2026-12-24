@@ -3121,16 +3121,6 @@ run("a CI goal reads the checks of the commit here and waits on them without a t
 	await goalTurn(r, 1);
 	await until("the end", () => r.messages.length === 3);
 	assert.match(r.messages[2]?.message.content, /^goal met: green CI \(CI passed\)\./);
-
-	const cache = join(r.home, ".local/state/oms/cache");
-	const name = readdirSync(cache).find((s) => s.startsWith("goal-"));
-	assert.ok(name);
-	const file = join(cache, name);
-	writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), state: "active", head: null }));
-	await r.tool("oms_goal", { action: "status" });
-	await goalTurn(r, 1);
-	await until("a legacy goal explains why it paused", () => r.notes.some((s) => s.includes("no starting commit")));
-	assert.equal(r.messages.length, 3, "no automatic turn on missing baseline");
 });
 
 /** What the core says of a commit whose checks GitHub still runs. */

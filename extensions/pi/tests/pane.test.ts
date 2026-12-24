@@ -115,7 +115,10 @@ test("on OMS's own tmux server the pane stands apart from Pi, and nothing else c
 		await mouseBack();
 		assert.equal(tmux("show-options", "-v", "-t", "s", "mouse"), "off");
 		assert.equal(tmux("show-options", "-q", "-t", "s", "@oms-mouse-was"), "");
-		// A pane kept over /reload is marked again, without colours when the theme has none.
+		// A pane kept over /reload runs the code of now, whatever made it.
+		Object.setPrototypeOf(pane, {});
+		assert.ok(Pane.adopt(pane) === pane && pane instanceof Pane);
+		// It is marked again, without colours when the theme has none.
 		pane.look = {};
 		tmux("set-option", "-wu", "-t", pane.id, "pane-border-lines");
 		await pane.mark();
@@ -288,34 +291,6 @@ test("a pane above shrinks once its content has needed fewer rows for a while, a
 		await until("looked at the new size", () => Date.now() - resized > 1500 && !Reflect.get(pane, "checking"));
 		assert.equal(pane.pinned, undefined, "a new window size is not the user's");
 		pane.close();
-	});
-});
-
-test("a pane an older version left above Pi follows its content after /reload, unless the user sized it", { skip: !hasTmux && "no tmux here" }, async () => {
-	await inside(async (tmux, main) => {
-		const reload = async (size: number) => {
-			const kept = new Pane(() => ["row"], () => {});
-			await kept.open({ at: "above", size });
-			await until("its first frame", () => tmux("capture-pane", "-p", "-t", kept.id).startsWith("row"));
-			// As a version before this one left it: other code, and no note of the height it gave.
-			const { moveTo, close } = Pane.prototype;
-			Object.setPrototypeOf(kept, { moveTo, close, paint() {} });
-			for (const field of ["placed", "window", "due", "checked", "busy"]) Reflect.deleteProperty(kept, field);
-			const pane = Pane.adopt(kept);
-			pane.need = () => 7;
-			pane.claim((await area(pane.id)) ?? { width: 0, height: 0 });
-			pane.paint();
-			return pane;
-		};
-		const height = (pane: Pane) => tmux("display", "-p", "-t", pane.id, "#{pane_height}");
-		const given = await reload(5);
-		await until("the height of its content", () => height(given) === "7");
-		given.close();
-		await until("it is gone", () => panes(tmux).length === 1 && panes(tmux)[0] === main);
-		const sized = await reload(15);
-		await new Promise((resolve) => setTimeout(resolve, 2000));
-		assert.equal(height(sized), "15", "a height no version of OMS gives is the user's");
-		sized.close();
 	});
 });
 

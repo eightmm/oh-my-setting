@@ -217,23 +217,18 @@ fn a_ci_goal_rejects_a_dirty_head_and_a_kept_green_after_a_lookup_error() {
         c.call("goal.update", settle.clone()).unwrap()["next"],
         "met"
     );
-
-    // A legacy CI goal may have no local baseline. Repeating turns cannot
-    // recover that information and a later green isn't proof of new work.
-    let file = rig
-        .home
-        .join(".local/state/oms/cache")
-        .join(oms_core::cache::name("goal", &["ci"]));
-    let mut old: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
-    old["head"] = Value::Null;
-    old["state"] = json!("active");
-    fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
-    let before = calls(&rig);
-    let legacy = c.call("goal.update", settle).unwrap();
-    assert_eq!(legacy["next"], "none");
-    assert_eq!(legacy["goal"]["state"], "paused");
-    assert_eq!(legacy["goal"]["turns"], old["turns"]);
-    assert_eq!(calls(&rig), before);
+    // Without the commit it began with, the same green shows no new work.
+    let name = oms_core::cache::name("goal", &["ci"]);
+    let file = rig.home.join(".local/state/oms/cache").join(name);
+    let mut goal: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    goal["head"] = Value::Null;
+    goal["state"] = json!("active");
+    fs::write(&file, goal.to_string()).unwrap();
+    let out = c.call("goal.update", settle).unwrap();
+    assert_eq!(
+        (&out["next"], &out["goal"]["state"]),
+        (&json!("continue"), &json!("active"))
+    );
 }
 
 #[test]

@@ -3,7 +3,7 @@
 use super::{Goal, State};
 use crate::{
     runs::Manager,
-    types::{Failure, Instruction, Result},
+    types::{Failure, Result},
 };
 use std::time::Duration;
 
@@ -30,21 +30,9 @@ pub fn get(manager: &Manager, session: &str) -> Result<Option<Goal>> {
             )));
         }
     };
-    let mut goal: Goal = serde_json::from_slice(&bytes)
-        .map_err(|e| Failure::invalid(format!("the goal of this session cannot be read: {e}")))?;
-    if goal.check_secs == 0 {
-        // Older records predate the per-goal timeout. Match Pi's default,
-        // respecting a shorter configured limit.
-        goal.check_secs = manager.cfg.limits.timeout_secs.min(1800);
-    }
-    if goal.id.is_empty() {
-        goal.id = format!(
-            "legacy-{}-{}",
-            goal.started_at,
-            Instruction::digest(session)
-        );
-    }
-    Ok(Some(goal))
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|e| Failure::invalid(format!("the goal of this session cannot be read: {e}")))
 }
 
 /// Admission needs both the limit and its owner from one read. A handoff
