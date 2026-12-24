@@ -1026,7 +1026,7 @@ or after 15 to 18 tool calls, so this shows the decision and not its worth.
 | `gpt-6.3-astra`, old, other tasks | 1 of 4 | 0 of 5 |
 | `gpt-6.3-astra`, new, other tasks, twice | 8 of 8, by call 6 | 0 of 12 |
 | `gpt-6.2-sol`, new | 4 of 4, by call 3 | 0 of 4 |
-| `gpt-6.1-terra`, new | 4 of 4, by call 1 | 0 of 3 |
+| `gpt-6.1-terra`, new | 4 of 4, by call 1 | 0 of 4 |
 
 One further task, a security audit, the model declined itself. Three phrases about other
 tools (undo, memory, schedule) were put back after these runs.

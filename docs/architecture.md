@@ -1407,7 +1407,7 @@ leave work for a later tick.
 A saved receipt proves neither that the worker started nor that it succeeded.
 The Hub shows the fire and run ID even after the schedule is done firing; stop a
 running worker by its run ID in **Agents**. `until` limits when a fire may start,
-not how long its worker may run. This does not keep a goal loop alive, auto-apply
+not how long its worker may run; a schedule that would end before its first start is refused. This does not keep a goal loop alive, auto-apply
 patches, or promise survival across logout or reboot.
 
 What the core enforces:
