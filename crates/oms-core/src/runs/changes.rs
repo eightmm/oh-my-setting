@@ -178,8 +178,8 @@ impl Manager {
     }
 
     /// The folders that Git ignores, so that `copy` lacks them, at the top of the
-    /// repository and where the command started. Not those it made itself, nor
-    /// those `sandbox_read` shows to a command that names the repository.
+    /// repository, where the command started and in folders it names. Not those it made
+    /// itself, nor those `sandbox_read` shows to a command that names the repository.
     async fn unseen(&self, copy: &Checkout, command: &str) -> Option<String> {
         const MOST: usize = 6;
         const PATIENCE: Duration = Duration::from_secs(5);
@@ -192,8 +192,14 @@ impl Manager {
         // Elsewhere that path holds the user's own files, or none: no check belongs there.
         let placed = crate::sandbox::placed(&copy.path, repo, &readable);
         let named = placed && command.contains(repo.to_str()?);
-        let mut places = vec![repo, start.as_path()];
-        places.dedup();
+        // `cd web && npm test` misses what is in `web`.
+        let words = command.split(|c: char| c.is_whitespace() || "'\";&|()=".contains(c));
+        let into = words.filter_map(|w| history::lexical(&start.join(w)));
+        let into = into.filter(|p| p.starts_with(repo) && p.is_dir()).take(8);
+        let places: std::collections::BTreeSet<_> = [repo.to_path_buf(), start.clone()]
+            .into_iter()
+            .chain(into)
+            .collect();
         let entries = places.iter().flat_map(|p| {
             std::fs::read_dir(p)
                 .into_iter()
@@ -225,15 +231,8 @@ impl Manager {
         let ignored = tokio::time::timeout(PATIENCE, ignored).await.ok()?.ok()?;
         let mut names: Vec<_> = ignored.trim_end().split_terminator('\0').collect();
         names.sort_unstable();
-        let more = names.len().saturating_sub(MOST);
-        names.truncate(MOST);
-        let more = if more > 0 {
-            format!(" and {more} more")
-        } else {
-            String::new()
-        };
-        let names = names.join(", ");
-        let mut hint = format!("Git ignores these folders, so its copy lacks them: {names}{more}.");
+        let names = crate::patches::listed(&names, MOST);
+        let mut hint = format!("Git ignores these folders, so its copy lacks them: {names}.");
         if placed {
             let at = start.display().to_string().replace('\'', r"'\''");
             hint.push_str(&format!(
@@ -270,9 +269,12 @@ impl Manager {
         since: Option<&str>,
         turn: bool,
     ) -> Result<workspace::Changes> {
+        if since.is_none() && !turn {
+            return history::tree_now(&self.store, Path::new(cwd)).await;
+        }
         let at = SystemTime::now();
         let mut seen = history::look(&self.store, Path::new(cwd), since).await?;
-        if let (None, true, Some(tree)) = (since, turn, &seen.tree) {
+        if let (None, Some(tree)) = (since, &seen.tree) {
             let mut looks = lock(&self.looks);
             let unseen = std::mem::take(&mut seen.left_out);
             looks.push_front((tree.clone(), history::Start { at, unseen }));
@@ -377,7 +379,7 @@ impl Manager {
     /// An agent's patch put in counts as taken, whatever verdict comes later, until it
     /// is taken out again. `all`: no files were picked; some of them alone change
     /// nothing about whether the patch still waits.
-    fn note_applied(&self, of: &str, forward: bool, least: usize, all: bool) {
+    pub(crate) fn note_applied(&self, of: &str, forward: bool, least: usize, all: bool) {
         let runs = match of.starts_with('g') {
             true => self.load_group(of).map_or(Vec::new(), |group| {
                 let held = group.combined.map_or(Vec::new(), |c| c.parts);

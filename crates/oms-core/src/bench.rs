@@ -20,7 +20,7 @@ const MOST_RECORDS: usize = 1000;
 /// Of the output, the end is where a command says what came out.
 const MOST_TAIL: usize = 1 << 20;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Record {
     pub name: String,
     pub metric: String,

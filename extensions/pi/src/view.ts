@@ -204,28 +204,6 @@ function limit(p: Provider, theme: Paint, now: number, detailed: boolean, used: 
 	return { name, text: amount + tail + old + mark };
 }
 
-/**
- * Pi reaches models through plan logins, other logins, API keys and endpoints of the
- * user's own: a row for each provider in it, by how it is paid. Pi reads no plan limits.
- */
-function routes(p: Provider, theme: Paint, used: boolean, now: number): Limit[] {
-	const first = new Map<string, Provider["models"][number]>();
-	for (const m of p.models) if (!first.has(m.quota_group ?? "")) first.set(m.quota_group ?? "", m);
-	return [...first].map(([group, m], at) => {
-		const row = (color: "muted" | "warning" | "success", text: string): Limit => ({
-			name: middle(flat(group || p.id), 16),
-			text: theme.fg(color, text) + (used && !at ? theme.fg("accent", " · in use") : ""),
-		});
-		const model = middle(flat(m.id.slice(group.length + 1) || m.id), 20);
-		if (m.billing === "subscription") return row("success", "available · Pi reports no limits");
-		if (m.billing === "metered") return row("warning", "paid API");
-		const fresh = recentHealth(m, now);
-		const answered = fresh ? (fresh.up ? "up" : "down") : "not checked";
-		if (m.billing === "local") return row("muted", `${m.execution_location === "remote" ? "remote" : "local"} · ${model} · ${answered}`);
-		return row("muted", "billing unknown · only by name");
-	});
-}
-
 export function recentHealth(m: Provider["models"][number], now = Date.now() / 1000) {
 	return m.health && now >= m.health.checked_at && now - m.health.checked_at < 600 ? m.health : undefined;
 }
@@ -234,8 +212,8 @@ const routed = (p: Provider) => p.provider === "pi" && p.auth === "ok" && p.mode
 
 /** One account's limits as a line of text, as `oms_status` and the tests read it. */
 export function quota(p: Provider, theme: Paint, now: number, detailed = true, used = false): string {
-	const rows = routed(p) ? routes(p, theme, used, now) : [limit(p, theme, now, detailed, used)];
-	return rows.map(({ name, text }) => `${theme.bold(name)} ${text}`).join(SEP);
+	const { name, text } = limit(p, theme, now, detailed, used);
+	return `${theme.bold(name)} ${text}`;
 }
 
 /** Rows of the limits part: one per account, names in a column, in at most `room` rows. */
@@ -605,7 +583,7 @@ export function compact(view: View, theme: Paint, width: number, now: number, mi
 		...afar.map((work) => away(work, machines, theme, now)),
 	];
 	// Without limits or a problem there is nothing to say here.
-	const telling = (view.providers ?? []).filter((p) => p.program && (p.provider !== "pi" || p.quota || p.auth === "required"));
+	const telling = (view.providers ?? []).filter((p) => p.program && (p.provider !== "pi" || p.auth === "required"));
 	const sorted = narrow ? [...telling].sort((a, b) => tightest(a) - tightest(b)) : telling;
 	let shares = sorted.map((p) => quota(p, theme, now, !narrow, view.using.includes(p.id)));
 	if (!view.providers || view.problem) shares = [theme.fg("muted", flat(view.problem ?? "limits: loading…"))];

@@ -174,19 +174,20 @@ fn become_kept(
     }
     // Another terminal may be doing the same right now; the name decides who was first.
     for _ in 0..10 {
-        let sessions = sessions();
+        let sessions = list();
         let found = match (&open.session, &here) {
-            (Some(name), _) => sessions.iter().find(|s| s.name == *name),
+            (Some(name), _) => sessions.iter().find(|s| s.info.name == *name),
             (None, Some(here)) if !open.new => here.pick(&sessions, open.existing()),
             _ => None,
         };
         if let Some(session) = found {
             let mut enter = enter(&session.id, open);
             let cwd = here.as_ref().map(|h| h.cwd.as_path());
-            if open.session.is_none() && cwd.is_some_and(|c| Path::new(&session.directory) != c) {
+            let info = &session.info;
+            if open.session.is_none() && cwd.is_some_and(|c| Path::new(&info.directory) != c) {
                 let line = format!(
                     "joined session {}, which runs in {}",
-                    session.name, session.directory
+                    info.name, info.directory
                 );
                 eprintln!("oms: {line}");
                 // Also where the terminal shows tmux, which the line above may be hidden by.
@@ -202,7 +203,7 @@ fn become_kept(
         if !on_path(program.get_program()) {
             return Ok(failed(&mut program));
         }
-        let taken = |name: &str| sessions.iter().any(|s| s.name == name);
+        let taken = |name: &str| sessions.iter().any(|s| s.info.name == name);
         let mut more = (2..).map(|n| format!("{}+{n}", here.name));
         let mut name = here.name.clone();
         while taken(&name) {
@@ -210,7 +211,7 @@ fn become_kept(
         }
         match here.create(&name, args) {
             Ok(id) => return Ok(failed(&mut enter(&id, open))),
-            Err(_) if self::sessions().iter().any(|s| s.name == name) => {}
+            Err(_) if list().iter().any(|s| s.info.name == name) => {}
             Err(e) => return Err(e),
         }
     }
@@ -332,8 +333,9 @@ impl Here {
         let numbered = |rest: &str| rest.is_empty() || rest.starts_with('+');
         let rank = |s: &Session| {
             if s.place.is_empty() {
-                let named = s.name.strip_prefix(&*self.own_name).is_some_and(numbered);
-                (named && Path::new(&s.directory) == self.cwd).then_some(2)
+                let named = s.info.name.strip_prefix(&*self.own_name);
+                let named = named.is_some_and(numbered);
+                (named && Path::new(&s.info.directory) == self.cwd).then_some(2)
             } else if s.place == self.place {
                 Some(0)
             } else {
@@ -440,22 +442,23 @@ fn name(cwd: &Path, label: &str) -> String {
     name
 }
 
-pub struct Session {
+struct Session {
     /// tmux's own, which a new name does not change.
     id: String,
     place: String,
     /// The program is gone, and only what the user opened beside it is left.
     ended: bool,
-    pub name: String,
-    pub directory: String,
-    /// Terminals that show it now.
-    pub terminals: u32,
-    /// When somebody last typed there.
-    pub used_at: i64,
+    /// What others see of it: `terminals` show it now, and somebody last typed
+    /// there at `used_at`.
+    info: oms_core::projects::Session,
 }
 
 /// All sessions of this user, the last used first.
-pub fn sessions() -> Vec<Session> {
+pub fn sessions() -> Vec<oms_core::projects::Session> {
+    list().into_iter().map(|s| s.info).collect()
+}
+
+fn list() -> Vec<Session> {
     // Free text comes last: a name may hold spaces, but no colon.
     parse(&ask(&[
         "list-sessions",
@@ -476,14 +479,16 @@ fn parse(list: &str) -> Vec<Session> {
             id: id.into(),
             place: place.into(),
             ended: !pane.is_empty() && !panes.contains(&format!("[{pane}]")),
-            name: name.into(),
-            directory: directory.into(),
-            terminals: terminals.parse().ok()?,
-            used_at: used_at.parse().ok()?,
+            info: oms_core::projects::Session {
+                name: name.into(),
+                directory: directory.into(),
+                terminals: terminals.parse().ok()?,
+                used_at: used_at.parse().ok()?,
+            },
         })
     };
     let mut all: Vec<_> = list.lines().filter_map(row).collect();
-    all.sort_by_key(|s| std::cmp::Reverse(s.used_at));
+    all.sort_by_key(|s| std::cmp::Reverse(s.info.used_at));
     all
 }
 

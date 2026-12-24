@@ -1,6 +1,7 @@
 //! Patches of write runs: what the Hub shows of one, and which open changes
 //! touch the same files. Both are for a reader; nothing here blocks a run.
 use crate::{
+    history::{File, Request},
     runs::Manager,
     types::{Action, Mode, Result, RunRecord},
     workspace::{self, Changed},
@@ -47,22 +48,23 @@ async fn read(patch: &Path) -> Result<Patch> {
 }
 
 /// The paths in `M<TAB>path` and `R100<TAB>old<TAB>new`.
-fn paths(changed: &[String]) -> BTreeSet<String> {
+pub(crate) fn paths(changed: &[String]) -> BTreeSet<String> {
     let names = changed.iter().flat_map(|row| row.split('\t').skip(1));
     names
         .map(|n| workspace::unquote(n).to_string_lossy().into_owned())
         .collect()
 }
 
-fn brief(names: &BTreeSet<String>) -> String {
-    let shown: Vec<_> = names.iter().take(8).map(String::as_str).collect();
-    let more = names.len() - shown.len();
-    let rest = if more > 0 {
-        format!(" and {more} more")
-    } else {
-        String::new()
-    };
-    shown.join(", ") + &rest
+/// The first `most` of `items`, then how many more there are.
+pub(crate) fn listed<S: AsRef<str>>(items: impl IntoIterator<Item = S>, most: usize) -> String {
+    let mut items = items.into_iter();
+    let shown: Vec<S> = items.by_ref().take(most).collect();
+    let shown: Vec<&str> = shown.iter().map(AsRef::as_ref).collect();
+    let text = shown.join(", ");
+    match items.count() {
+        0 => text,
+        more => format!("{text} and {more} more"),
+    }
 }
 
 impl Manager {
@@ -74,6 +76,47 @@ impl Manager {
             )));
         }
         read(&self.store.patch(id)).await
+    }
+
+    /// A main often puts a patch in, or takes it out, with Git itself. Once files `changed`,
+    /// notes of the undecided patches to them whether all of each is there now.
+    pub async fn note_moved(&self, cwd: &str, changed: &[File]) {
+        const MOST: usize = 8;
+        let changed: BTreeSet<&str> = changed.iter().map(|f| f.path.as_str()).collect();
+        if changed.is_empty() {
+            return;
+        }
+        let Some(root) = workspace::root(Path::new(cwd)).await else {
+            return;
+        };
+        let place = root.display().to_string();
+        let waits = |run: &RunRecord| {
+            run.root.as_ref() == Some(&place)
+                && run.action != Action::Verify
+                && run.patch.is_some()
+                && !run.status.is_live()
+                && run.verdict.is_none()
+                && run
+                    .finished_at
+                    .is_some_and(|t| t > crate::now() - OPEN_SECS)
+                && paths(&run.changed_files)
+                    .iter()
+                    .any(|f| changed.contains(f.as_str()))
+        };
+        let runs = self.list(None, 50).unwrap_or_default();
+        for run in runs.iter().filter(|run| waits(run)).take(MOST) {
+            let forward = run.applied_at.is_none();
+            let look = Request {
+                id: run.id.clone(),
+                cwd: place.clone(),
+                forward,
+                dry_run: true,
+                ..Default::default()
+            };
+            if self.revert(&look).await.is_ok_and(|seen| seen.already) {
+                self.note_applied(&run.id, forward, usize::MAX, true);
+            }
+        }
     }
 
     /// Open changes of others in the repository of a write run: to any file
@@ -132,7 +175,7 @@ impl Manager {
                 notes.push(format!(
                     "overlap: {} ({state}) {verb} {}",
                     other.id,
-                    brief(&files)
+                    listed(&files, 8)
                 ));
             }
         }
@@ -142,7 +185,7 @@ impl Manager {
         {
             let files = shared(files);
             if !files.is_empty() {
-                let names = brief(&files);
+                let names = listed(&files, 8);
                 notes.push(format!(
                     "overlap: changed in the repository while it worked: {names}"
                 ));
@@ -165,6 +208,6 @@ mod tests {
             ["a.txt", "new", "old", "한"]
         );
         let many: BTreeSet<_> = (0..10).map(|n| n.to_string()).collect();
-        assert_eq!(brief(&many), "0, 1, 2, 3, 4, 5, 6, 7 and 2 more");
+        assert_eq!(listed(&many, 8), "0, 1, 2, 3, 4, 5, 6, 7 and 2 more");
     }
 }

@@ -832,9 +832,19 @@ impl Server {
                 let p: Place = parse(params)?;
                 json!(manager.history_list(&p.cwd).await?)
             }
-            "history.record" => json!(manager.record_turn(&parse(params)?).await?),
+            "history.record" => {
+                let turn: crate::history::Turn = parse(params)?;
+                let done = manager.record_turn(&turn).await?;
+                moved(manager, turn.cwd, done.entry.as_ref());
+                json!(done)
+            }
             "history.show" => json!(manager.show_change(&parse(params)?).await?),
-            "history.undo" => json!(manager.revert(&parse(params)?).await?),
+            "history.undo" => {
+                let ask: crate::history::Request = parse(params)?;
+                let done = manager.revert(&ask).await?;
+                moved(manager, ask.cwd, done.entry.as_ref());
+                json!(done)
+            }
             "goal.get" => {
                 let p: GoalGet = parse(params)?;
                 let core = Arc::clone(manager);
@@ -1072,6 +1082,14 @@ impl Fault {
                 error(-32000, &f.message, Some(data))
             }
         }
+    }
+}
+
+/// Not waited for: a reply that takes long ends the recording of turns.
+fn moved(manager: &Arc<Manager>, cwd: String, entry: Option<&crate::history::Entry>) {
+    if let Some(entry) = entry {
+        let (manager, files) = (manager.clone(), entry.files.clone());
+        tokio::spawn(async move { manager.note_moved(&cwd, &files).await });
     }
 }
 

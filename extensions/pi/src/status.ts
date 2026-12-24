@@ -295,6 +295,20 @@ export function recentFiles({ preparation, branchEntries }: SessionBeforeCompact
 	for (const path of [...changed].slice(0, -FILES)) for (const files of [written, edited]) files.delete(path);
 }
 
+/** Characters a summary may have before it is told to shrink: every later request carries it. */
+const SUMMARY = 40_000;
+
+/** Pi asks to preserve all of the earlier summary, so in a long session it only grows. */
+function foldSummary({ preparation }: { preparation: { previousSummary?: string } }): void {
+	const size = preparation.previousSummary?.length ?? 0;
+	if (size <= SUMMARY) return;
+	preparation.previousSummary +=
+		`\n\n[Limits of this update, before the rule to preserve all: this summary has ${size} characters, each request carries it and writing it takes minutes. ` +
+		`Write at most ${SUMMARY} in all. Done: at most 40 one-line items, finished work merged by topic with its outcome and main path. ` +
+		"Leave out superseded results, earlier attempts, checksums and lists that a named file holds. " +
+		"Keep in full: goals, the user's constraints, work in progress, blockers, decisions still in force, next steps. Leave this note out.]";
+}
+
 /** Only Pi's projected summary changes, never its stored transcript. Register
  * the projection lazily: Pi otherwise clones the transcript on every request. */
 export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (session: string) => Run[] | undefined): void {
@@ -308,6 +322,7 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 	pi.on("session_tree", clear);
 	pi.on("session_shutdown", clear);
 	pi.on("session_before_compact", recentFiles);
+	pi.on("session_before_compact", foldSummary);
 	// No change on a failed or cancelled compaction.
 	pi.on("session_compact", async (_event, ctx) => {
 		clear();
@@ -483,10 +498,10 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
 export const later = (machines: boolean): string =>
 	`tool_search finds oms_changes by "undo" (earlier turns' changes, agents' patches: look there, not in Git), ` +
 	`oms_goal by "persistent" (work until checked), ` +
-	`oms_handoff by "handoff" (go on in a new session/model; propose it when context is nearly full), ` +
-	`oms_memory by "memory" (keep what the user asks to; recall before asking again), ` +
-	`oms_team by "parallel" (several agents at once, for hard cases), ` +
-	`oms_schedule by "schedule" (later, repeated, or on an event)${
+	`oms_handoff by "handoff" (new session; propose it when context is nearly full), ` +
+	`oms_memory by "memory" (keep, recall before asking again), ` +
+	`oms_team by "parallel" (several agents, one question), ` +
+	`oms_schedule by "schedule" (later, repeated, on an event)${
 		machines ? `, oms_machines by "machines" (the user's other computers and Slurm clusters)` : ""
 	}.`;
 
@@ -565,7 +580,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		description:
 			"Git, CI, PR, jobs, limits. recap after resume. checks: known tests. models: accounts. routes: worker preview. revoke_paid only on request.",
 		promptGuidelines: [
-			"For status, progress or limits call oms_status once and answer from it; add no git or gh calls and never send the user to a command.",
+			"For status, progress or limits call oms_status once and answer from it alone.",
 		],
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof abouts)[number]>({ type: "string", enum: abouts })),

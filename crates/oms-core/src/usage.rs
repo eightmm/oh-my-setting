@@ -189,6 +189,10 @@ pub(crate) fn category(s: &str) -> bool {
         && identifier(s)
 }
 
+/// The category of `oms models --try`. Its runs show what a model can do, but tiny practice
+/// says nothing of how long or how well it does real work, so no route is measured by them.
+pub const TRIAL: &str = "model-trial";
+
 /// Spellings and close names of one kind of work, for matching only: the ledger
 /// keeps the category as the caller wrote it.
 fn family(kind: &str) -> String {
@@ -425,7 +429,6 @@ struct Cost {
     elapsed: Vec<u64>,
     input: Vec<u64>,
     unsuccessful: usize,
-    accepted: Share,
 }
 
 impl Share {
@@ -515,7 +518,7 @@ impl Cost {
 /// Login, model and, for a model on a computer of the user's, its configuration.
 /// Evidence about one is none about another.
 pub(crate) type RouteKey = (String, String, Option<String>);
-type RouteCosts = HashMap<RouteKey, (String, Share)>;
+type RouteCosts = HashMap<RouteKey, String>;
 
 fn route_key(r: &Ran) -> Option<RouteKey> {
     Some((
@@ -562,6 +565,7 @@ impl Recent {
                         && r.mode == self.mode
                         && !r.status.is_live()
                         && r.finished <= now
+                        && r.task_kind.as_deref() != Some(TRIAL)
                 })
                 .collect()
         })
@@ -580,12 +584,8 @@ impl Recent {
 
 pub(crate) fn costs(recent: &Recent) -> RouteCosts {
     let mut costs = HashMap::new();
-    for (key, r, verdict, applied) in recent.routes() {
-        let accepted = adoption(r, verdict, applied);
+    for (key, r, _, _) in recent.routes() {
         let cost = costs.entry(key).or_insert_with(Cost::default);
-        if let Some(accepted) = accepted {
-            cost.accepted.count(accepted);
-        }
         cost.elapsed.push((r.finished - r.created) as u64);
         cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
         // Older rows used zero for an absent provider report.
@@ -593,13 +593,7 @@ pub(crate) fn costs(recent: &Recent) -> RouteCosts {
             cost.input.push(r.input_tokens);
         }
     }
-    costs
-        .into_iter()
-        .map(|(k, mut c)| {
-            let share = std::mem::take(&mut c.accepted);
-            (k, (c.describe(), share))
-        })
-        .collect()
+    costs.into_iter().map(|(k, c)| (k, c.describe())).collect()
 }
 
 /// A reply alone is no evidence. Only explicit decisions or actual patch
@@ -1220,6 +1214,7 @@ mod tests {
         add(&run, "related", "review", no);
         add(&run, "broad", "bugfix", yes);
         add(&run, "broad", "bug-report", no);
+        add(&run, "broad", TRIAL, no); // practice, not work
         // Work without a quality label: unjudged, partial, superseded, trouble.
         add(&run, "unlabelled", "bugfix", None);
         let partial = Some(Verdict::PartiallyAccepted);
@@ -1444,7 +1439,7 @@ mod tests {
         let costs_for = || costs(&store, Action::Delegate, Mode::Write);
         let key = ("codex-work".to_string(), "gpt-x".to_string(), None);
         assert_eq!(
-            costs_for()[&key].0,
+            costs_for()[&key],
             "28d: n=2 (small sample), 2 unsuccessful, median wall 30s, median input 10 tokens (2 reported)"
         );
         let mut sample = run.clone();
@@ -1457,7 +1452,7 @@ mod tests {
         ran(&store, &sample, "other");
         let other = ("other".to_string(), "gpt-x".to_string(), None);
         assert_eq!(
-            costs_for()[&other].0,
+            costs_for()[&other],
             "28d: n=1 (small sample), 1 unsuccessful, median wall 30s, input unknown"
         );
         assert!(costs(&store, Action::Delegate, Mode::ReadOnly).is_empty());
@@ -1481,7 +1476,6 @@ mod tests {
                 config.map(String::from),
             );
             assert_eq!(scores[&key], Share { of: 1, yes: 1 });
-            assert_eq!(costs_for()[&key].1, scores[&key]);
         }
         // No model, a model literally called default and a qualified Pi
         // model are three routes. A reversed clock cannot time one.

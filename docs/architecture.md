@@ -510,9 +510,11 @@ Pi's `bash` and its output stay as they are. A project cannot turn it on again,
 and while the settings cannot be read it is off.
 
 For each such command whose first look at the directory took less than 2 s
-the core records best-effort Git tree IDs and omitted-path counts just before
-and after the command, with the commit and whether any tracked file differed from it, using the existing history snapshot rules and disposable
-Git storage. This does not update the repository's index or keep new objects.
+the core records best-effort Git tree IDs and omitted-path counts just before and after
+the command, with the commit and whether any tracked file differed from it, using the
+existing history snapshot rules and disposable Git storage. The first look keeps the
+files' state for the report at the end and does not list what Git leaves out; the command
+waits for both. This does not update the repository's index or keep new objects.
 Missing readings are unknown; a difference means the recorded content changed.
 Matching endpoints do not prove that all inputs were seen or unchanged between
 the readings. `oms_agents` `result` compares the current
@@ -638,7 +640,8 @@ progress, open criteria and up to three checked criteria with run IDs, workspace
 and up to ten live runs of this branch (including Slurm IDs where known). It
 also names up to five pending patches. Only results on this branch nominate
 patches; the core must still list each in this session, neither judged nor applied
-(`applied_at`; undoing the patch clears it).
+(`applied_at`; undoing the patch clears it). A patch put in or taken out with
+Git itself is noted soon after the turn, once all of it is in the files or gone from them.
 When descriptions would fill the checkpoint, OMS shortens progress, the last
 check and criterion labels before clipping the end. Pending decisions and live
 run IDs come before the workspace description. Use the full recap for omissions.
@@ -653,6 +656,10 @@ session of 62 compactions they had grown to 2,000 paths, some 60,000 tokens a re
 Before Pi summarizes, OMS leaves in Pi's own two sets the 50 paths of each used last, by
 the calls of the branch, as Pi sorts the carried lists by name. No
 model is asked, Pi still writes the summary, and the calls stay in the session file.
+The summary itself grows too, since Pi asks to preserve all of the earlier one. Once that has
+over 40,000 characters, OMS adds a note to it for the model that updates it: how short to be,
+what to merge or leave out (finished work, superseded results) and what to keep in full (goals,
+constraints, open work, blockers, decisions, next steps).
 
 `about: "context"` splits what Pi sends: Pi's prompt, the project's instructions (`AGENTS.md`
 and the like) and the skills, as the sections of Pi's system message; the tool schemas; then

@@ -520,154 +520,113 @@ async fn guarded(command: Command, json: bool) -> Result<ExitCode> {
     run(command, json).await
 }
 
-async fn run(command: Command, json: bool) -> Result<ExitCode> {
-    if let Command::Serve = command {
-        rpc::serve(tokio::io::stdin(), tokio::io::stdout(), stop_signal()).await?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if let Command::Pane { socket } = &command {
-        pane::show(socket).await?;
-        return Ok(ExitCode::SUCCESS);
-    }
-    if let Command::Sandbox { dir, write } = &command {
-        let paths = Paths::from_env()?;
-        let cfg = oms_core::config::Config::load(&paths)?;
-        let bwrap = write
-            .then(|| oms_core::provider::find_program(None, "bwrap"))
-            .flatten();
-        let env = oms_core::provider::pi::worker_env(&cfg, &paths.state, dir, bwrap.as_deref());
-        say!(
-            "{}",
-            json!(
-                env.into_iter()
-                    .collect::<std::collections::BTreeMap<_, _>>()
-            )
-        );
-        return Ok(ExitCode::SUCCESS);
-    }
-    if let Command::Ci {
-        reviews,
-        now,
-        pr,
-        timeout,
-        every,
-    } = command
-    {
-        let timeout = Duration::from_secs(timeout.saturating_mul(60));
-        let cwd = std::env::current_dir()?;
-        let asked = ci::Asked {
-            every: Duration::from_secs(every.max(1)),
-            reviews,
-            timeout,
-            now,
-            pr,
-        };
-        // Dropped, it takes a `gh` that still waits with it.
-        return tokio::select! {
-            done = ci::follow(&cwd, asked) => done,
-            () = stop_signal() => Ok(ExitCode::from(130)),
-        };
-    }
-    if let Command::Bench(args) = command {
-        // Dropped, it ends the command that runs here.
-        return tokio::select! {
-            done = bench::run(args, json) => done,
-            () = stop_signal() => Ok(ExitCode::from(130)),
-        };
-    }
-    if let Command::Storage {
-        machine,
-        project,
-        size,
-    }
-    | Command::Cleanup {
-        machine,
-        project,
-        size,
-        ..
-    } = &command
-    {
-        let plan = matches!(command, Command::Cleanup { .. });
-        let asked = oms_core::remote::storage::Asked {
-            machine: machine.as_deref(),
-            project: project.as_deref(),
-            size: *size,
-            remove: matches!(command, Command::Cleanup { yes: true, .. }),
-        };
-        // Dropped, it closes the connection; a removal there finishes by itself.
-        return tokio::select! {
-            done = storage::run(asked, plan, json) => done,
-            () = stop_signal() => Ok(ExitCode::from(130)),
-        };
-    }
-    if let Command::Jobs(args) = command {
-        return tokio::select! {
-            done = clusters::run(args, json) => done,
-            () = stop_signal() => Ok(ExitCode::from(130)),
-        };
-    }
-    if let Command::Sessions = command {
-        sessions(json);
-        return Ok(ExitCode::SUCCESS);
-    }
-    if let Command::Schedule { what } = command {
-        return later(what).await;
-    }
-    if let Command::Projects = command {
-        return projects(json);
-    }
-    if let Command::Status {
-        usage: true,
-        by,
-        days,
-    } = command
-    {
-        return usage(json, by, days);
-    }
-    if let Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } = command {
-        // Dropped, it closes the connection. What runs there goes on.
-        return tokio::select! {
-            done = on::run(command, json) => done,
-            () = stop_signal() => Ok(ExitCode::from(130)),
-        };
-    }
-    if let Command::Search(args) = command {
-        return search::run(args, json);
-    }
+/// The runs of this project, recovered, and what `cancel` named as it was before that.
+async fn open_manager(
+    cancel: Option<&str>,
+) -> Result<(std::sync::Arc<Manager>, Option<RunRecord>)> {
     let manager = Manager::open(None)?;
     // First: the recovery starts one again that waited for a reset when its core died.
-    let cancelled = match &command {
-        Command::Cancel { id } => Some(manager.cancel(id)?),
-        _ => None,
-    };
+    let cancelled = cancel.map(|id| manager.cancel(id)).transpose()?;
     let (_, settled) = manager.recover()?;
     settled.await.map_err(std::io::Error::from)??;
+    Ok((manager, cancelled))
+}
+
+/// `work`, unless a signal to stop comes first.
+async fn interruptible(work: impl Future<Output = Result<ExitCode>>) -> Result<ExitCode> {
+    tokio::select! {
+        done = work => done,
+        () = stop_signal() => Ok(ExitCode::from(130)),
+    }
+}
+
+async fn run(command: Command, json: bool) -> Result<ExitCode> {
     let show = |value: serde_json::Value| say!("{value:#}");
     match command {
-        Command::Serve
-        | Command::Pane { .. }
-        | Command::Sandbox { .. }
-        | Command::Cli { .. }
-        | Command::Ci { .. }
-        | Command::Bench(_)
-        | Command::On { .. }
-        | Command::Attach { .. }
-        | Command::Machines { .. }
-        | Command::Storage { .. }
-        | Command::Cleanup { .. }
-        | Command::Jobs(_)
-        | Command::Schedule { .. }
-        | Command::Search(_)
-        | Command::Sessions
-        | Command::Projects => {
-            unreachable!("handled above")
+        Command::Serve => {
+            rpc::serve(tokio::io::stdin(), tokio::io::stdout(), stop_signal()).await?;
         }
+        Command::Pane { socket } => pane::show(&socket).await?,
+        Command::Sandbox { dir, write } => {
+            let paths = Paths::from_env()?;
+            let cfg = oms_core::config::Config::load(&paths)?;
+            let bwrap = write
+                .then(|| oms_core::provider::find_program(None, "bwrap"))
+                .flatten();
+            let env =
+                oms_core::provider::pi::worker_env(&cfg, &paths.state, &dir, bwrap.as_deref());
+            say!(
+                "{}",
+                json!(
+                    env.into_iter()
+                        .collect::<std::collections::BTreeMap<_, _>>()
+                )
+            );
+        }
+        Command::Cli { .. } => unreachable!("handled in main"),
+        Command::Ci {
+            reviews,
+            now,
+            pr,
+            timeout,
+            every,
+        } => {
+            let timeout = Duration::from_secs(timeout.saturating_mul(60));
+            let cwd = std::env::current_dir()?;
+            let asked = ci::Asked {
+                every: Duration::from_secs(every.max(1)),
+                reviews,
+                timeout,
+                now,
+                pr,
+            };
+            // Dropped, it takes a `gh` that still waits with it.
+            return interruptible(ci::follow(&cwd, asked)).await;
+        }
+        // Dropped, it ends the command that runs here.
+        Command::Bench(args) => return interruptible(bench::run(args, json)).await,
+        Command::Storage {
+            ref machine,
+            ref project,
+            size,
+        }
+        | Command::Cleanup {
+            ref machine,
+            ref project,
+            size,
+            ..
+        } => {
+            let plan = matches!(command, Command::Cleanup { .. });
+            let asked = oms_core::remote::storage::Asked {
+                machine: machine.as_deref(),
+                project: project.as_deref(),
+                size,
+                remove: matches!(command, Command::Cleanup { yes: true, .. }),
+            };
+            // Dropped, it closes the connection; a removal there finishes by itself.
+            return interruptible(storage::run(asked, plan, json)).await;
+        }
+        Command::Jobs(args) => return interruptible(clusters::run(args, json)).await,
+        Command::Sessions => sessions(json),
+        Command::Schedule { what } => return later(what).await,
+        Command::Projects => return projects(json),
+        Command::Status {
+            usage: true,
+            by,
+            days,
+        } => return usage(json, by, days),
+        // Dropped, it closes the connection. What runs there goes on.
+        Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } => {
+            return interruptible(on::run(command, json)).await;
+        }
+        Command::Search(args) => return search::run(args, json),
         Command::Status { .. } | Command::Doctor { .. } => {
             let deep = match command {
                 Command::Doctor { deep } => Some(deep),
                 _ => None,
             };
             let full = deep.is_some();
+            let (manager, _) = open_manager(None).await?;
             let paths = Paths::from_env()?;
             let (providers, tools) = tokio::join!(providers(&manager, deep), async {
                 match deep {
@@ -777,6 +736,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             attempt: Some(model),
             ..
         } => {
+            let (manager, _) = open_manager(None).await?;
             let Some(done) = attempt::run(&manager, &model).await? else {
                 return Ok(ExitCode::from(130));
             };
@@ -793,6 +753,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             return Ok(ExitCode::from(u8::from(!good)));
         }
         Command::Models { provider, all, .. } => {
+            let (manager, _) = open_manager(None).await?;
             let wanted = match &provider {
                 Some(id) => {
                     manager.cfg.login(id)?;
@@ -824,8 +785,9 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 say!("\n`oms models --all` lists each current model separately.");
             }
         }
-        Command::Run(args) => return start(&manager, args, json).await,
+        Command::Run(args) => return start(&open_manager(None).await?.0, args, json).await,
         Command::Agents { limit } => {
+            let (manager, _) = open_manager(None).await?;
             let runs = manager.list(None, limit)?;
             if json {
                 show(json!(views(&runs)));
@@ -834,13 +796,14 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 runs.iter().for_each(|r| say!("{}", fitted(r, small)));
             }
         }
-        Command::Watch { id } => watch(&manager, id).await?,
+        Command::Watch { id } => watch(&open_manager(None).await?.0, id).await?,
         Command::Result {
             id,
             transcript: true,
             offset,
             ..
         } => {
+            let (manager, _) = open_manager(None).await?;
             let run = manager.get(&id)?;
             let (text, next) = manager.store.transcript(&id, offset, PART)?;
             if json {
@@ -858,6 +821,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             }
         }
         Command::Result { id, patch, .. } => {
+            let (manager, _) = open_manager(None).await?;
             let run = manager.get(&id)?;
             let text = manager.store.result(&id)?;
             if run
@@ -890,7 +854,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 _ => report(&run, &text),
             }
         }
-        Command::Cancel { .. } => {
+        Command::Cancel { id } => {
+            let (_manager, cancelled) = open_manager(Some(&id)).await?;
             say!(
                 "{}",
                 if cancelled.is_some_and(|run| run.status.is_live()) {
@@ -907,6 +872,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 Judgement::Rejected => Verdict::Rejected,
                 Judgement::Superseded => Verdict::Superseded,
             };
+            let (manager, _) = open_manager(None).await?;
             manager.judge(&id, verdict)?;
             say!("recorded for {id}");
         }
@@ -1427,15 +1393,7 @@ fn projects(json: bool) -> Result<ExitCode> {
     let here = std::env::current_dir()
         .map(|d| d.display().to_string())
         .unwrap_or_default();
-    let sessions = session::sessions()
-        .into_iter()
-        .map(|s| oms_core::projects::Session {
-            name: s.name,
-            directory: s.directory,
-            terminals: s.terminals,
-            used_at: s.used_at,
-        });
-    let all = oms_core::projects::overview(&store, &here, sessions.collect(), oms_core::now());
+    let all = oms_core::projects::overview(&store, &here, session::sessions(), oms_core::now());
     if json {
         say!("{}", json!(all));
     } else if all.is_empty() {
@@ -1463,8 +1421,7 @@ fn projects(json: bool) -> Result<ExitCode> {
 fn sessions(json: bool) {
     let all = session::sessions();
     if json {
-        let row = |s: &session::Session| json!({"name": s.name, "directory": s.directory, "terminals": s.terminals, "used_at": s.used_at});
-        say!("{}", json!(all.iter().map(row).collect::<Vec<_>>()));
+        say!("{}", json!(all));
         return;
     }
     if all.is_empty() {

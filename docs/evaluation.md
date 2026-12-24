@@ -191,8 +191,8 @@ From `extensions/pi`, `node tests/context.ts` reports JSON UTF-16 lengths,
 append `--tokenize http://127.0.0.1:8000/tokenize MODEL`. This opt-in measurement
 sends the two synthetic Pi requests to a loopback tokenizer, not to inference.
 No prompt contents are recorded. Historical character-based figures above are
-not comparable. The regression test bounds the declarations and rules at 3,938
-characters; it does not use that as an estimate of provider usage.
+not comparable. The regression test bounds the declarations and rules (3,938
+characters then, 3,589 since 2026-12-24); it does not use that as an estimate of provider usage.
 
 With Pi 1.10.0 and a Qwen4 template, one controlled first request was 1,527
 standalone (23 user and framing, 698 system, 806 tools), 2,659 with OMS.
@@ -1009,6 +1009,68 @@ The first two comparisons ran on a build before the last review fixes. The deleg
 ran on `b88b7c9a2`, those of the real project on `b5832d09f`; between them Git at the repository's path came to read the copy, and folders that
 `sandbox_read` shows in part to be filled from it. An
 earlier runner ended a session while workers still ran; its delegated runs were discarded.
+
+### Handing work out unasked (2026-12-24)
+
+In kept sessions of two weeks the main model had never used a worker before the user first
+spoke of one, not in requests of over 60 tool calls either. The old rule began "Skip
+trivial delegation"; the new one says what to do alone and what to give away in larger work.
+Each request below went once to a real main model through the ChatGPT login, in a disposable
+clone, with fake workers. None named a worker or a model. The run ended at the first worker
+or after 15 to 18 tool calls, so this shows the decision and not its worth.
+
+| Main model, wording | Large work, a worker used | Small work, a worker used |
+|---|---|---|
+| `gpt-6.3-astra`, old, tasks the text was tuned on | 2 of 6 | 0 of 6 |
+| `gpt-6.3-astra`, new, the same tasks | 6 of 6, by call 4 | 0 of 4 |
+| `gpt-6.3-astra`, old, other tasks | 1 of 4 | 0 of 5 |
+| `gpt-6.3-astra`, new, other tasks, twice | 8 of 8, by call 6 | 0 of 12 |
+| `gpt-6.2-sol`, new | 4 of 4, by call 3 | 0 of 4 |
+| `gpt-6.1-terra`, new | 4 of 4, by call 1 | 0 of 3 |
+
+One further task, a security audit, the model declined itself. Three phrases about other
+tools (undo, memory, schedule) were put back after these runs.
+
+Then real workers were used (Claude and agy, chosen by OMS), with `gpt-6.3-astra` as the
+main model, in disposable clones. **Numbers:** ten numbers in `docs/` were changed, and it was
+to list every number that differs from the code. **Faults:** twelve faults were put into the
+41,000 lines of Rust, `docs/` and nearly all tests were taken out, and it was to list real bugs. With OMS
+it handed out four parts within 13 s each time. One run each:
+
+| | Numbers, alone | with workers | Faults, alone | with workers |
+|---|---|---|---|---|
+| Planted ones found | 10 of 10 | 10 of 10 | 9 of 12 | 8 of 12 |
+| Points listed in all | 25 | 32 | 21 | 22 |
+| Time | 337 s | 450 s | 678 s | 508 s |
+| Main model's requests | 42 | 63 | 76 | 48 |
+| Its uncached input tokens | 168,737 | 170,720 | 388,104 | 249,516 |
+| Its cached input tokens | 4,065,586 | 6,171,900 | 8,708,767 | 6,585,074 |
+| Workers' uncached input tokens | | 842,566 | | 510,681 |
+
+Workers saved time and the main model's tokens in the larger task and neither in the smaller
+one; they did not find more of what was planted, and in all more tokens were used. Which points
+beyond the planted ones are right was not counted here.
+
+When the user dropped a part of the first task while three workers ran, the main model cancelled
+the one worker it concerned 10 s later and used the reports of the other two.
+
+### Long sessions and background commands (2026-12-24)
+
+Pi asks for an earlier compaction summary to be preserved in full, so it only grew: in two
+long sessions to 94,249 and 236,627 characters, which every request carries. The median
+compaction took 50 s under 40,000 characters and over 7 minutes above. OMS now adds limits
+to a summary over 40,000. On copies of these two sessions the next compaction wrote 62,604
+and 79,043 characters, in 449 and 379 s; the model does not reach the limit at once. Every
+name in the constraints and key decisions was kept; what went was mostly finished work.
+
+A background command waited for five walks over the files; now it waits for three. Medians of
+24 starts each, old and new in turn: in a repository of 973 files it began after 93 ms, not 120,
+and the model went on after 41 ms, not 53; in a clone of this one 87, not 99, and 37, not 46.
+Where Git's index was out of date, so that each walk read the files again, it was 372 before; the
+new build was not timed there in its final form.
+
+One hour of `scripts/soak.py` with a cycle every 10 s passed: 360 cycles, no failure, 8 restarts,
+at most 18.4 MB. It ran a build from just before these changes.
 
 ## Not measured
 

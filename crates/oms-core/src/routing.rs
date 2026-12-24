@@ -2535,7 +2535,7 @@ mod tests {
         let (costs, evidence) = (usage::costs(&recent), usage::evidence(&recent, None));
         for (choice, yes) in first.choices.iter().zip([0, 8]) {
             let key = choice.route_key(&s);
-            assert_eq!((costs[&key].1.of, costs[&key].1.yes), (8, yes));
+            assert!(costs[&key].starts_with("28d: n=8"), "{}", costs[&key]);
             assert_eq!((evidence[&key].runs, evidence[&key].adopted.yes), (8, yes));
         }
         assert_eq!(ids(&over(&w, &fresh())), ["codex", "claude"]);

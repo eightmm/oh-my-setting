@@ -10,7 +10,6 @@ use oms_core::{
 };
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
     io::Write,
     os::unix::process::ExitStatusExt,
     process::{ExitCode, Stdio},
@@ -244,30 +243,17 @@ async fn here(
     let record = Record {
         name: name.into(),
         metric: metric.into(),
-        value: None,
-        unit: None,
-        failure: None,
-        experiment_id: None,
-        parent_experiment: None,
-        artifact_id: None,
         lower: args.lower,
         command: scrub::command(&line),
         machine: "local".into(),
         computer: Some(oms_core::verify::machine()).filter(|n| !n.is_empty()),
-        job: None,
-        gpus: None,
-        gpu_type: None,
         commit: Some(head),
         changed,
         tree: Some(tree),
         started_at,
         secs: i64::try_from(clock.elapsed().as_secs()).unwrap_or(i64::MAX),
         exit,
-        kind: None,
-        conditions: BTreeMap::new(),
-        repository: None,
-        workspace: None,
-        from: None,
+        ..Record::default()
     };
     Ok((record, tail.into_inner()))
 }
@@ -366,12 +352,6 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
     Record {
         name: name.into(),
         metric: metric.into(),
-        value: None,
-        unit: None,
-        failure: None,
-        experiment_id: None,
-        parent_experiment: None,
-        artifact_id: None,
         lower,
         command: scrub::command(&r.command),
         machine: r.machine.clone(),
@@ -386,10 +366,7 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         started_at: r.started_at,
         secs: secs.max(0),
         exit,
-        kind: None,
-        conditions: BTreeMap::new(),
-        repository: None,
         workspace: r.directory.clone(),
-        from: Some(r.id.clone()),
+        ..Record::default()
     }
 }

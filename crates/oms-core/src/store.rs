@@ -261,11 +261,8 @@ impl Store {
     pub fn save(&self, run: &RunRecord) -> Result<()> {
         self.put_record(run, true)
     }
-    /// For what a crash may lose, such as the latest activity.
-    pub fn save_unsynced(&self, run: &RunRecord) -> Result<()> {
-        self.put_record(run, false)
-    }
-    fn put_record(&self, run: &RunRecord, sync: bool) -> Result<()> {
+    /// `sync` is false for what a crash may lose, such as the latest activity.
+    pub(crate) fn put_record(&self, run: &RunRecord, sync: bool) -> Result<()> {
         let text = serde_json::to_vec_pretty(run)
             .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
         replace(&self.dir(&run.id).join("run.json"), &text, sync)

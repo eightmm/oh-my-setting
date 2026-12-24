@@ -528,29 +528,6 @@ impl<'a> Output<'a> {
                 pattern.is_match(line) && pattern.is_match(without_totals(line, &mut scratch))
             }
         };
-        let take_near = |at: usize,
-                         before: usize,
-                         after: usize,
-                         room: &mut usize,
-                         chosen: &mut BTreeSet<usize>| {
-            if !take(at, room, chosen) {
-                return false;
-            }
-            for near in at + 1..=at + after {
-                if lines.get(near).is_none_or(|l| l.trim().is_empty()) {
-                    break;
-                }
-                take(near, room, chosen);
-            }
-            for near in (at.saturating_sub(before)..at).rev() {
-                if lines[near].trim().is_empty() {
-                    break;
-                }
-                take(near, room, chosen);
-            }
-            true
-        };
-
         // An early assertion can have a long traceback; reserve the first and
         // last failures before spending room on any one failure's context.
         let mut errors = (0..lines.len()).filter(|&at| matches(at, &FAILED));
@@ -576,8 +553,20 @@ impl<'a> Output<'a> {
                 if !matches(at, pattern) || !seen.insert(settled(at).trim()) {
                     continue;
                 }
-                if !take_near(at, before, after, &mut room, &mut chosen) {
+                if !take(at, &mut room, &mut chosen) {
                     break;
+                }
+                for near in at + 1..=at + after {
+                    if lines.get(near).is_none_or(|l| l.trim().is_empty()) {
+                        break;
+                    }
+                    take(near, &mut room, &mut chosen);
+                }
+                for near in (at.saturating_sub(before)..at).rev() {
+                    if lines[near].trim().is_empty() {
+                        break;
+                    }
+                    take(near, &mut room, &mut chosen);
                 }
             }
         }

@@ -91,13 +91,11 @@ export class Hub implements Component {
 	private note = 0;
 	/** What the core makes of each note, by id; absent from an older core. */
 	private assessments: Record<string, NoteAssessment> = {};
-	/** The note the next key deletes or keeps. */
-	private deleting: Note | undefined;
 	/** Every schedule that has not ended, or has news for a session. */
 	private plans: Schedule[] = [];
 	private plan = 0;
-	/** The schedule the next key cancels or keeps. */
-	private dropping: Schedule | undefined;
+	/** The destructive action the next key confirms (`y`) or cancels. */
+	private confirming: { question: string; act: () => Promise<unknown> } | undefined;
 	/** What an action did, shown until the next key. */
 	private said: string | undefined;
 	private top = 0;
@@ -350,30 +348,24 @@ export class Hub implements Component {
 		this.ending = false;
 		const key = (...ids: Parameters<typeof matchesKey>[1][]) => ids.some((id) => matchesKey(data, id));
 		const note = this.notes[this.note];
-		if (this.deleting) {
-			const { id } = this.deleting;
-			this.deleting = undefined;
-			if (key("y")) this.act(this.host.core.call("memory.forget", { cwd: this.host.cwd, id, delete: true }));
-			return this.host.redraw();
-		}
-		if (this.dropping) {
-			const { id } = this.dropping;
-			this.dropping = undefined;
-			if (key("y")) this.act(this.host.core.call("schedule.set", { id, op: "cancel" }));
+		if (this.confirming) {
+			const { act } = this.confirming;
+			this.confirming = undefined;
+			if (key("y")) this.act(act());
 			return this.host.redraw();
 		}
 		const plan = this.plans[this.plan];
 		if (this.tab === "schedules" && !this.reader && key("up", "k", "down", "j", "x", "p")) {
 			const open = plan?.state === "active" || plan?.state === "paused";
 			const starting = plan?.state === "done" && plan.history.at(-1)?.outcome === "starting";
-			if (key("x") && plan && (open || starting)) this.dropping = plan;
+			if (key("x") && plan && (open || starting)) this.confirming = { question: `Cancel schedule ${plan.id}? y cancel · any other key: no`, act: () => this.host.core.call("schedule.set", { id: plan.id, op: "cancel" }) };
 			// The user's key is their yes to resume what it does.
 			else if (key("p") && plan && open) this.act(this.host.core.call("schedule.set", { id: plan.id, op: plan.state === "active" ? "pause" : "resume", approved: true }));
 			else this.plan = Math.min(Math.max(0, this.plans.length - 1), Math.max(0, this.plan + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
 			return this.host.redraw();
 		}
 		if (this.tab === "memory" && !this.reader && key("up", "k", "down", "j", "x", "o")) {
-			if (key("x") && note) this.deleting = note;
+			if (key("x") && note) this.confirming = { question: `Delete note ${note.id}? y delete · any other key: no`, act: () => this.host.core.call("memory.forget", { cwd: this.host.cwd, id: note.id, delete: true }) };
 			else if (key("o") && note?.status === "active") this.act(this.host.core.call("memory.forget", { cwd: this.host.cwd, id: note.id }));
 			else this.note = Math.min(Math.max(0, this.notes.length - 1), Math.max(0, this.note + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
 			return this.host.redraw();
@@ -529,10 +521,8 @@ export class Hub implements Component {
 		const title = this.reader ? theme.fg("accent", place + this.reader.title) : nav + (scope ? `  ${theme.fg("muted", scope)}` : "");
 		const foot = this.problem
 			? [theme.fg("error", format.clean(this.problem))]
-			: this.deleting
-				? [theme.fg("accent", `Delete note ${this.deleting.id}? y delete · any other key: no`)]
-				: this.dropping
-				? [theme.fg("accent", `Cancel schedule ${this.dropping.id}? y cancel · any other key: no`)]
+			: this.confirming
+				? [theme.fg("accent", this.confirming.question)]
 				: this.asking
 				? this.question(this.asking, width - 1).map((line) => theme.fg("accent", line))
 				: this.said

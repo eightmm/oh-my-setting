@@ -199,11 +199,7 @@ impl Manager {
             }
             // Then the record claims no entry that is not there.
             run.seq = *seq;
-            let saved = if lasting {
-                store.save(&run)
-            } else {
-                store.save_unsynced(&run)
-            };
+            let saved = store.put_record(&run, lasting);
             if let Err(e) = saved {
                 eprintln!("oms: cannot save run {id}: {e}");
                 written = written.and(Err(e));
@@ -231,11 +227,7 @@ impl Manager {
         if let Err(e) = self.store.log(&run.id, &mut run.seq, what) {
             eprintln!("oms: cannot log run {}: {e}", run.id);
         }
-        let saved = if lasting {
-            self.store.save(run)
-        } else {
-            self.store.save_unsynced(run)
-        };
+        let saved = self.store.put_record(run, lasting);
         if let Err(e) = saved {
             eprintln!("oms: cannot save run {}: {e}", run.id);
         }

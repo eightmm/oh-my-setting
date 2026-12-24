@@ -329,6 +329,7 @@ impl Manager {
                 "rev-parse",
                 "--revs-only",
                 "HEAD",
+                "HEAD^{tree}",
                 "--symbolic-full-name",
                 "HEAD",
             ],
@@ -336,6 +337,8 @@ impl Manager {
         )
         .await
         .ok()?;
+        // Only ignored files may differ: a new file is as much a change as an edit.
+        let mut clean = false;
         let (head, branch) = if refs.is_empty() {
             // No commit yet: rev-parse has no object to name.
             let name = workspace::git(cwd, &["symbolic-ref", "HEAD"], &[])
@@ -343,19 +346,14 @@ impl Manager {
                 .ok()?;
             (None, name.trim_end_matches('\n').to_owned())
         } else {
-            let (oid, name) = refs.trim_end_matches('\n').split_once('\n')?;
+            let (oid, rest) = refs.trim_end_matches('\n').split_once('\n')?;
+            let (committed, name) = rest.split_once('\n')?;
+            clean = before && !seen.incomplete && committed == tree;
             (Some(oid.to_owned()), name.to_owned())
         };
         if branch.contains(['\n', '\u{fffd}']) || !(branch == "HEAD" || branch.starts_with("refs/"))
         {
             return None;
-        }
-        // Only ignored files may differ: a new file is as much a change as an edit.
-        let mut clean = false;
-        if before && head.is_some() {
-            let status = workspace::git(cwd, &["status", "--porcelain", "-uall"], &[]);
-            let status = tokio::time::timeout(Duration::from_secs(5), status).await;
-            clean = matches!(status, Ok(Ok(s)) if s.trim().is_empty());
         }
         Some(WorkspacePoint {
             tree,
