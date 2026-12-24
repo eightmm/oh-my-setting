@@ -185,6 +185,8 @@ function limit(p: Provider, theme: Paint, now: number, detailed: boolean, used: 
 	}
 	const w = fullest(open);
 	if (!w) return { name, text: theme.fg("muted", `${label(p.quota.windows[0] as Window)} was reset`) + old + mark };
+	// The core decides when a plan is used up, which may be before 100% of it is.
+	if (p.state === "exhausted") return { name, text: theme.fg("error", "used up") + theme.fg("muted", `${SEP}${[label(w), until(w.resets_at, now).trim()].filter(Boolean).join(SEP)}`) + old + mark };
 	// Limits that each cover a group of models, as agy's: one part a group, the tightest first.
 	const groups = open.every((x) => x.group) ? [...new Set(open.map((x) => x.group as string))] : [];
 	if (groups.length > 1) {

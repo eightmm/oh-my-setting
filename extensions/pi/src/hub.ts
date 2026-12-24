@@ -95,7 +95,8 @@ export class Hub implements Component {
 	private plans: Schedule[] = [];
 	private plan = 0;
 	/** The destructive action the next key confirms (`y`) or cancels. */
-	private confirming: { question: string; act: () => Promise<unknown> } | undefined;
+	/** `yes` is what the y key then does. */
+	private confirming: { question: string; yes: string; act: () => Promise<unknown> } | undefined;
 	/** What an action did, shown until the next key. */
 	private said: string | undefined;
 	private top = 0;
@@ -301,6 +302,11 @@ export class Hub implements Component {
 		this.host.redraw();
 	}
 
+	private confirmation({ question, yes }: NonNullable<Hub["confirming"]>, width: number): string[] {
+		const full = `${question} y ${yes} · any other key: no`;
+		return visibleWidth(full) <= width ? [full] : [question, ...wrapTextWithAnsi(`y ${yes} · n no`, Math.max(1, width))];
+	}
+
 	private question({ run, apply }: NonNullable<Hub["asking"]>, width: number): string[] {
 		const failed = run.verified?.passed === false ? "Its verify command failed. " : "";
 		const target = apply ? `${failed}Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
@@ -358,14 +364,14 @@ export class Hub implements Component {
 		if (this.tab === "schedules" && !this.reader && key("up", "k", "down", "j", "x", "p")) {
 			const open = plan?.state === "active" || plan?.state === "paused";
 			const starting = plan?.state === "done" && plan.history.at(-1)?.outcome === "starting";
-			if (key("x") && plan && (open || starting)) this.confirming = { question: `Cancel schedule ${plan.id}? y cancel · any other key: no`, act: () => this.host.core.call("schedule.set", { id: plan.id, op: "cancel" }) };
+			if (key("x") && plan && (open || starting)) this.confirming = { question: `Cancel schedule ${plan.id}?`, yes: "cancel", act: () => this.host.core.call("schedule.set", { id: plan.id, op: "cancel" }) };
 			// The user's key is their yes to resume what it does.
 			else if (key("p") && plan && open) this.act(this.host.core.call("schedule.set", { id: plan.id, op: plan.state === "active" ? "pause" : "resume", approved: true }));
 			else this.plan = Math.min(Math.max(0, this.plans.length - 1), Math.max(0, this.plan + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
 			return this.host.redraw();
 		}
 		if (this.tab === "memory" && !this.reader && key("up", "k", "down", "j", "x", "o")) {
-			if (key("x") && note) this.confirming = { question: `Delete note ${note.id}? y delete · any other key: no`, act: () => this.host.core.call("memory.forget", { cwd: this.host.cwd, id: note.id, delete: true }) };
+			if (key("x") && note) this.confirming = { question: `Delete note ${note.id}?`, yes: "delete", act: () => this.host.core.call("memory.forget", { cwd: this.host.cwd, id: note.id, delete: true }) };
 			else if (key("o") && note?.status === "active") this.act(this.host.core.call("memory.forget", { cwd: this.host.cwd, id: note.id }));
 			else this.note = Math.min(Math.max(0, this.notes.length - 1), Math.max(0, this.note + (key("up", "k") ? -1 : key("down", "j") ? 1 : 0)));
 			return this.host.redraw();
@@ -508,7 +514,18 @@ export class Hub implements Component {
 							? "↑↓ · p pause/resume · x cancel · tab next · esc close"
 						: "↑↓ · enter details · a all logins · r refresh · tab next · esc close";
 		const help = wrapTextWithAnsi(keys, Math.max(1, width - 1)).slice(0, this.host.rows() < 16 ? 2 : 3);
-		this.wrapped = help.length - 1;
+		// What is longer than the Hub is wide wraps, within the rows the key help may take.
+		const wrap = (text: string) => wrapTextWithAnsi(format.clean(text), Math.max(1, width - 1)).slice(0, this.host.rows() < 16 ? 2 : 3);
+		const foot = this.problem
+			? wrap(this.problem).map((line) => theme.fg("error", line))
+			: this.confirming
+				? this.confirmation(this.confirming, width - 1).map((line) => theme.fg("accent", line))
+				: this.asking
+					? this.question(this.asking, width - 1).map((line) => theme.fg("accent", line))
+					: this.said
+						? wrap(this.said).map((line) => theme.fg("success", line))
+						: help.map((line) => theme.fg("dim", line));
+		this.wrapped = foot.length - 1;
 		const lead = aim ? [` ${theme.fg("accent", "goal")} ${format.clean(aim)}`, ""] : [];
 		const body = this.reader ? this.scroll(this.reader.text || "No output yet.", width) : [...lead, ...this.main(width)];
 		// After the body, which knows where a diff is scrolled to.
@@ -519,15 +536,6 @@ export class Hub implements Component {
 		].filter(Boolean).join("  ") : "";
 		const nav = visibleWidth(tabs) + visibleWidth(scope) + 8 <= width ? tabs : active;
 		const title = this.reader ? theme.fg("accent", place + this.reader.title) : nav + (scope ? `  ${theme.fg("muted", scope)}` : "");
-		const foot = this.problem
-			? [theme.fg("error", format.clean(this.problem))]
-			: this.confirming
-				? [theme.fg("accent", this.confirming.question)]
-				: this.asking
-				? this.question(this.asking, width - 1).map((line) => theme.fg("accent", line))
-				: this.said
-					? [theme.fg("success", format.clean(this.said))]
-					: help.map((line) => theme.fg("dim", line));
 		return [rule, ` ${theme.bold("OMS")}  ${title}`, "", ...body, "", ...foot.map((line) => ` ${line}`), rule].map((l) =>
 			truncateToWidth(l, width),
 		);

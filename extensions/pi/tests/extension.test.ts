@@ -179,6 +179,14 @@ run("a background batch arrives as one message and its parts go in together, nam
 	await r.tool("oms_status", {});
 	assert.equal(r.messages.length, 1);
 	const told = r.messages[0]?.message.content;
+	// After a compaction the parts are still named as one batch.
+	r.ctx.sessionManager.getBranch = () => [{ type: "custom_message", customType: "oms-result", details: r.messages[0]?.message.details }];
+	await r.emit("session_compact", { compactionEntry: { id: "c" } });
+	const summary = (await r.emit("context_with_system", { messages: [{ role: "compactionSummary", summary: "Pi summary" }] }))?.messages[0].summary;
+	const batch = new RegExp(`r\\w+, r\\w+ \\(batch ${id}\\)`);
+	assert.match(summary ?? "", batch);
+	assert.match(body(await r.tool("oms_status", { about: "recap" })), batch);
+	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`files \\(batch ${id}\\)`));
 	assert.equal(told.match(/^Text of another agent up to \w{8}:/gm)?.length, 3, "one marked summary per part, including the failure");
 	assert.match(told, new RegExp(`Part 1: succeeded\n[^]*Part 2: failed, tried 2 times\n[^]*Part 3: succeeded\n[^]*Parts 1, 3 of 3 \\(not 2: failed\\) fit together: inspect with oms_changes id ${id} before applying`));
 	assert.equal(existsSync(join(r.repo, "x")), false, "nothing is applied before it is asked for");
@@ -337,6 +345,20 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	const checkpoint = await compact();
 	assert.match(checkpoint, new RegExp(`Pending patches: ${result.details.run.id}\\b`));
 	assert.ok(!checkpoint.includes(result.details.run.patch) && !checkpoint.includes("FAKE=edit"));
+	// Newer patches with a decision, and many short background commands, push no pending one out.
+	const later = [pending];
+	for (let i = 0; i < 11; i++) {
+		const next = await r.tool("oms_agents", { action: "delegate", task: `FAKE=put PUT=later${i}`, write: true });
+		await r.tool("oms_agents", { action: "result", id: next.details.id, verdict: "rejected" });
+		later.push({ type: "message", message: { role: "toolResult", toolName: "oms_agents", details: next.details } });
+	}
+	const core = new Core({ onNotice() {}, onRecovered() {}, onLost() {}, onSkew() {}, command: binary });
+	for (let i = 0; i < 51; i++) await core.call("job.start", { command: "true", cwd: r.repo, env: process.env, session: "session-1" });
+	await core.close();
+	r.ctx.sessionManager.getBranch = () => later;
+	assert.match(await compact(), new RegExp(`Pending patches: ${result.details.run.id}\\b`), "eleven decided ones later");
+	assert.match(body(await r.tool("oms_status", { about: "recap" })), new RegExp(`waiting for the user's decision: ${result.details.run.id}\\b`));
+	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`Patches of agents:[^]*\\n${result.details.run.id} `));
 	// Long multibyte descriptions cannot crowd out a pending decision.
 	const dense = "검증".repeat(160);
 	const objective = `${dense.slice(0, 299)}🔎확인`;
@@ -985,8 +1007,9 @@ run("the status names what waits, other sessions and what fills the context", as
 	writeFileSync(join(r.repo, "new.txt"), "x");
 	const state = body(await r.tool("oms_status", {}));
 	assert.match(state, /; 1 untracked\n[^]*\nRunning:\n {2}r\w+ (queued|running) ask [^]*\[patch waits for a decision\]/);
+	assert.match(state, /\n {2}r\w+ (queued|running) ask [^\n]* · asked "FAKE=gate"\n/);
 	await r.replace("new", "session-2");
-	assert.match(body(await r.tool("oms_status", {})), /Nothing was started in this session\.\nRunning for other sessions in this directory:\n {2}r\w+ /);
+	assert.match(body(await r.tool("oms_status", {})), /Nothing was started in this session\.\nRunning for other sessions in this directory:\n {2}r\w+ [^\n]* · asked "FAKE=gate"\n/);
 	const models = body(await r.tool("oms_status", { about: "models" }));
 	assert.match(models, /^codex: logged in, subscription \(pro\), [^\n]*\n {2}gpt-9-astra {2}low…high {2}deep\n/);
 	assert.match(models, /\nclaude: login required, [^\n]*\n {2}login required: 3 models\n/);
@@ -1521,7 +1544,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 				lists.push(p.session);
 				return { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) };
 			}
-			if (method === "providers.list") return { providers: [] };
+			if (method === "providers.list") return { providers: [{ id: "codex", provider: "codex", program: "codex", auth: "ok", billing: "subscription", state: "exhausted", quota: { observed_at: Date.now() / 1000, windows: [{ id: "weekly", used_percent: 98.5, resets_at: null }] } }] };
 			if (method === "machines.status") return { machines: [], work: [] };
 			if (method === "goal.get") return { goal: { objective: "ship the parser", state: "active", turns: 3, max_turns: 20, checks: [{ at: 1, said: "two tests fail", passed: false }] } };
 			if (method.startsWith("workspace.") || method === "bench.recent") throw new Error("not here");
@@ -1533,6 +1556,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 	const text = (await tool?.execute("c", {}, undefined, undefined, ctx))?.content[0]?.text ?? "";
 	assert.doesNotMatch(text, /Nothing was started/);
 	assert.match(text, /Finished, newest first:\n {2}mine /);
+	assert.match(text, /\n {2}codex: 1% of weekly left, plan used up$/);
 	assert.deepEqual(lists, [undefined, "session-1"]);
 	// A short page already has every session, including the oldest entry.
 	lists.length = 0;
@@ -3285,4 +3309,46 @@ run("a look that takes long does not hold up the agent", async (r) => {
 	assert.match(r.notes.join("\n"), /^Changes are not recorded [^\n]* takes too long here\.$/);
 	const asked = readFileSync(join(r.home, "asked"), "utf8").trim().split("\n");
 	assert.equal(asked.filter((line) => !line.includes('"machines.status"')).length, 1, "asked once");
+});
+
+run("a failed look at other computers or GitHub is tried again a minute later", async (r) => {
+	// Once the session has started, so that only the command below starts the HUD.
+	await r.tool("oms_status", {});
+	Object.assign(r.ctx, { mode: "tui" });
+	Object.assign(r.ctx.ui, { setWidget: () => {} });
+	const call = Core.prototype.call;
+	const asked: string[] = [];
+	const core = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] !== "machines.status" && args[0] !== "github.status") return call.apply(this, args);
+		asked.push(args[0]);
+		return Promise.reject(new Error("the OMS core stopped"));
+	});
+	const timers = mock.method(globalThis, "setTimeout");
+	const of = (method: string) => asked.filter((name) => name === method).length;
+	try {
+		await r.command("hud compact");
+		await until("both looks", () => of("machines.status") === 1 && of("github.status") === 1);
+		await new Promise((go) => setImmediate(go));
+		const waits = timers.mock.calls.filter((c) => c.arguments[1] === 60_000);
+		assert.equal(waits.length, 2, "each sets a wait");
+		for (const wait of waits) wait.arguments[0]();
+		assert.deepEqual([of("machines.status"), of("github.status")], [2, 2]);
+	} finally {
+		core.mock.restore();
+		timers.mock.restore();
+		await r.command("hud off");
+	}
+});
+
+run("the OMS footer comes back after a reload, until Pi's own is chosen", async (r) => {
+	const set: unknown[] = [];
+	// Once the session has started, so that only what follows sets a footer.
+	await r.tool("oms_status", {});
+	Object.assign(r.ctx, { mode: "tui" });
+	Object.assign(r.ctx.ui, { setFooter: (factory: unknown) => set.push(factory), setWidget: () => {} });
+	await r.command("footer oms");
+	await r.replace("reload", "session-1");
+	await until("the footer again", () => set.length === 2);
+	await r.command("footer pi");
+	assert.deepEqual(set.map((factory) => typeof factory), ["function", "function", "undefined"]);
 });

@@ -696,6 +696,31 @@ test("a patch is applied after a second key only, and says when it does not fit"
 	late.hub.dispose();
 });
 
+test("a narrow Hub shows the whole error, and the keys that confirm a schedule's end", async (t) => {
+	const conflicts = ["extensions/pi/src/hub.ts"];
+	const none = { files: [], total: 0, left_out: [] };
+	const h = open([written], { "agent.patch": patch, "history.undo": { ...none, entry: null, conflicts, already: false } });
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	await h.press("a", "y");
+	let rows = h.hub.render(72);
+	assert.match(rows.join(" ").replace(/\s+/g, " "), /in the way in extensions\/pi\/src\/hub\.ts\./);
+	assert.ok(rows.length <= 40 && rows.every((row) => visibleWidth(row) <= 72));
+
+	const plan = { schema: 1, id: "s6635e5ad7272f859", session: "s", cwd: "/w", when: { kind: "every", minutes: 60, from: 0 }, do: { kind: "agent", action: "review", task: "check" },
+		until: null, approved: true, state: "active", why: null, created_at: 1, ended_at: null, next_due: 4000, fires: 0, history: [], pending: [] };
+	const s = open([], { "agent.list": { runs: [] }, "providers.list": { providers: [] }, "memory.recall": { entries: [], text: "" },
+		"schedule.list": { schedules: [plan], timer: { unit: "u", armed: true, note: null } } });
+	t.after(() => s.hub.dispose());
+	await s.press(TAB as string, TAB as string, TAB as string, TAB as string, TAB as string, "x");
+	for (const [width, height] of [[36, 40], [36, 12]] as const) {
+		s.resize(height);
+		rows = s.hub.render(width);
+		assert.match(rows.join("\n"), /Cancel schedule [^]*y cancel · n no/);
+		assert.ok(rows.length <= height && rows.every((row) => visibleWidth(row) <= width));
+	}
+});
+
 test("a patch whose verify command failed is marked, not offered, and applied only after a warning", async (t) => {
 	const verified = { command: "cargo test", passed: false, exit_code: 101, tail: "test a ... FAILED" };
 	const failed = { ...written, verified };

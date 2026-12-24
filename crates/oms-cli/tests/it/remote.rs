@@ -585,7 +585,7 @@ fn only_machines_that_may_be_used_are_reached() {
     let look = rig.cli(&["machines", "lab"]);
     assert!(out(&look).contains(", git "), "{look:?}");
     let before = connections(&rig);
-    let probe = rig.json(&["machines", "lab"]);
+    let probe = rig.json(&["machines", "lab", "--refresh"]);
     assert_eq!(probe["name"], "lab");
     assert!(
         probe["description"]

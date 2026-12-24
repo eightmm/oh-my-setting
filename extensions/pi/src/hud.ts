@@ -22,6 +22,8 @@ export interface HudSettings {
 
 /** How often limits are asked for; the core caches them too. */
 const LIMITS_MS = 5 * 60_000;
+/** When a look at GitHub or other computers that the core did not answer is tried again. */
+const RETRY_SECS = 60;
 /** Edits often come in groups. */
 const SETTLE_MS = 400;
 /** Work on another computer that ended well stays visible this many seconds, a failure until the next prompt. */
@@ -416,11 +418,12 @@ export class Hud {
 		// It answers for a commit that is not here any more, or a newer question is under way.
 		if (hosted.turn !== turn) return;
 		hosted.asking = false;
-		if (this.hosted !== hosted || !reply) return;
-		this.view.hosted = reply.reading?.value;
+		if (this.hosted !== hosted) return;
+		if (reply) this.view.hosted = reply.reading?.value;
 		clearTimeout(hosted.timer);
-		if (reply.again_secs) hosted.timer = setTimeout(() => void this.remote(false), reply.again_secs * 1000).unref();
-		this.paint();
+		const again = reply ? reply.again_secs : RETRY_SECS;
+		if (again) hosted.timer = setTimeout(() => void this.remote(false), again * 1000).unref();
+		if (reply) this.paint();
 	}
 
 	/** What runs on other computers. The core asks them seldom, and only while something lives there. */
@@ -430,11 +433,12 @@ export class Hud {
 		clearTimeout(this.afar.timer);
 		// A failed look keeps the last one.
 		const reply = await this.host.core.call("machines.status", { cwd: ctx.cwd }).catch(() => undefined);
-		if (!reply || this.ctx !== ctx) return;
+		if (this.ctx !== ctx) return;
 		clearTimeout(this.afar.timer);
-		this.afar = { work: reply.work, machines: reply.machines };
-		if (reply.again_secs) this.afar.timer = setTimeout(() => void this.elsewhere(), reply.again_secs * 1000).unref();
-		this.paint();
+		if (reply) this.afar = { work: reply.work, machines: reply.machines };
+		const again = reply ? reply.again_secs : RETRY_SECS;
+		if (again) this.afar.timer = setTimeout(() => void this.elsewhere(), again * 1000).unref();
+		if (reply) this.paint();
 	}
 
 	listen(pi: ExtensionAPI): void {

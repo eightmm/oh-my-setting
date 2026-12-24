@@ -380,6 +380,16 @@ export function group({ group: g, runs, comparison }: GroupReport): string {
 	return clean(out.join("\n"));
 }
 
+/** More than the core keeps by default, so that newer runs cannot hide one from a list: agents, jobs and remote runs are each kept by a count of their own. */
+export const KEPT_RUNS = 1000;
+
+/** The ids of runs, the parts of a batch named together with it. */
+export function ids(runs: Run[]): string {
+	const sets = new Map<string, Run[]>();
+	for (const run of runs) sets.set(run.group ?? run.id, [...(sets.get(run.group ?? run.id) ?? []), run]);
+	return [...sets.values()].map((set) => set.map((r) => r.id).join(", ") + (set[0]?.group ? ` (batch ${set[0].group})` : "")).join(", ");
+}
+
 /** Which parts a batch's combined patch holds and, by name and why, every one it leaves out. */
 export function holds(g: GroupReport["group"]): string {
 	const c = g.combined;
