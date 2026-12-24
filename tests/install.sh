@@ -18,6 +18,9 @@ refute scripts/install.sh --binary "$binary" >/dev/null 2>&1
 refute scripts/install.sh --uninstall >/dev/null 2>&1
 [ "$(cat "$home/.local/bin/oms")" = v1 ]
 rm "$home/.local/bin/oms"
+out=$(PATH=/usr/bin:/bin scripts/install.sh --pi --binary "$binary" 2>&1) && exit 1
+grep -q -- '--pi needs pi on PATH' <<<"$out"
+refute test -e "$home/.local/bin/oms"
 for _ in 1 2; do
     scripts/install.sh --pi --binary "$binary" >/dev/null
 done
@@ -225,7 +228,15 @@ for name in mcp web nonsense; do
 done
 refused usage: --uninstall --without mobile
 diff <(echo "$before") <(files)
-scripts/install.sh --uninstall >/dev/null
+mkdir "$home/systemd"
+ln -s "$root/tests/fake/systemd.sh" "$home/systemd/systemctl"
+ln -s "$root/tests/fake/systemd.sh" "$home/systemd/systemd-run"
+: >"$home/timer.active"
+unit=$(PATH=$home/systemd:$PATH oms schedule | sed -n 's/.*"unit": "\(oms-v2-schedule-[0-9a-f]\{8\}\)".*/\1/p' | tail -n 1)
+[ -n "$unit" ]
+PATH=$home/systemd:$PATH scripts/install.sh --uninstall >/dev/null
+refute test -e "$home/timer.active"
+grep -qx "systemctl --user stop $unit.timer" "$home/calls"
 grep -q 'npm:mine@1.0.0' "$settings"
 grep -q 'pi-unicode-charts@0.1.6' "$settings"
 refute grep -q pi-mobile "$settings"
