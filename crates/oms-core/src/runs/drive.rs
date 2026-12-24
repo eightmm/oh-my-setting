@@ -449,9 +449,12 @@ impl Manager {
                 }
                 drop((_slots, permit));
                 if unmoved {
-                    // Only what the run before it left; it stays with that one.
+                    // Only what the run before it left; it stays with that one, and so
+                    // does the conversation for a core that takes this over.
+                    self.store.uncopied(id);
                     self.update(id, |run| {
                         (run.patch, run.patch_identity) = (None, None);
+                        run.provider_session = None;
                         run.changed_files.clear();
                     });
                 }
