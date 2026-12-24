@@ -422,11 +422,7 @@ pub(super) fn apply(
                 return Err(Failure::invalid(format!("session {to} has a goal already")));
             }
             // Both paths share the goals lock and directory. Never publish a
-            // second owner before retiring the first. Materialize an old file's
-            // session-derived ID before moving it out of that session.
-            if goal.id.starts_with("legacy-") {
-                put(manager, session, Some(&goal))?;
-            }
+            // second owner before retiring the first.
             std::fs::rename(goal_file(manager, session), goal_file(manager, &to))?;
             return Ok((Some(goal), next));
         }
@@ -500,12 +496,9 @@ pub(super) fn apply(
             goal.check_run = None;
             goal.limits = 0;
             let mut said = scrub::head(&scrub::redact(&said), 300).to_string();
-            // No later turn can recover a missing baseline or the original
-            // shell prefix. Preserve the goal for the user without spending one.
+            // No later turn can recover the original shell prefix. Preserve the
+            // goal for the user without spending one.
             let pause = match (&goal.check, &found) {
-                _ if goal.ci && goal.head.is_none() => Some(
-                    "this older CI goal has no starting commit; set a new goal before the next change",
-                ),
                 (Some(check), Some(Ok(r)))
                     if r.session.as_deref() == Some(session)
                         && r.task.ends_with(&format!("\n{check}"))
@@ -563,7 +556,8 @@ pub(super) fn apply(
                 (None, _) if goal.ci => match &seen.ci {
                     Some((id, hosted)) if *id == goal.id => {
                         let commit = &hosted.commit;
-                        if goal.head.as_ref() == Some(commit) {
+                        // Without a commit to compare with, nothing shows new work either.
+                        if goal.head.as_ref().is_none_or(|head| head == commit) {
                             said.push_str("; on the commit the goal began with, so no new work");
                             Verification::Unverified
                         } else if seen.point.as_ref().is_none_or(|p| p.index.is_none()) {

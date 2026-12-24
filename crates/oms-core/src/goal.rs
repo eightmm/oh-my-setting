@@ -112,7 +112,6 @@ pub struct CheckTurn {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Goal {
     /// Survives an explicit move, but not a replacement in the same second.
-    #[serde(default)]
     pub id: String,
     pub objective: String,
     /// A command whose exit code 0 meets it.
@@ -151,7 +150,6 @@ pub struct Goal {
     pub prefix: Option<String>,
     /// How long one run of the check may take (`limits.timeout_secs`), and never past
     /// the deadline.
-    #[serde(default)]
     pub check_secs: u64,
     #[serde(default)]
     signature: String,
@@ -368,7 +366,7 @@ pub async fn update(
                     }
                 }
                 let settling = matches!(request.op, Op::Settle { .. });
-                let ci = settling && goal.ci && goal.head.is_some();
+                let ci = settling && goal.ci;
                 if ci {
                     seen.ci = current_ci(manager, &goal.cwd)
                         .await

@@ -37,7 +37,7 @@ fn a_job_is_a_run_that_reports_its_output_in_order_and_its_exit_code() {
         .push(("GONE".into(), "since the core started".into()));
     let mut c = rig.serve();
     // An exported function, and the mark of a run that Pi itself works in.
-    let env = json!({"MY_SETTING": "from the user", "BASH_FUNC_module%%": "() { echo \"loaded $1\"; }", "OMS_RUN": "outer", "OMS_V2_RUN": "outer"});
+    let env = json!({"MY_SETTING": "from the user", "BASH_FUNC_module%%": "() { echo \"loaded $1\"; }", "OMS_RUN": "outer"});
     let command = "echo one; echo two >&2; echo three; echo \"$MY_SETTING$GONE in $PWD\"; module cuda\n\
                    read -r x || echo no input; printf 'four'; exit 3";
     let run = start(&mut c, &rig, command, json!({"session": "s1", "env": env})).unwrap();
@@ -703,16 +703,8 @@ fn a_missing_automatic_check_needs_inspection_not_another_try() {
     let rig = Rig::new();
     let mut a = rig.serve();
     let command = "printf x >> ../checks";
-    let mut g = a.call("goal.update", json!({"session":"lost","op":"start","cwd":rig.repo,"objective":"once","approved":true,"check":command})).unwrap()["goal"].take();
+    let g = a.call("goal.update", json!({"session":"lost","op":"start","cwd":rig.repo,"objective":"once","approved":true,"check":command})).unwrap()["goal"].take();
     let request = json!({"session":"lost","goal_check":{"id":g["id"],"turn":0}});
-    let file = rig
-        .home
-        .join(".local/state/oms/cache")
-        .join(oms_core::cache::name("goal", &["lost"]));
-    g.as_object_mut().unwrap().remove("check_secs");
-    fs::write(&file, serde_json::to_vec(&g).unwrap()).unwrap();
-    let old = a.call("goal.get", json!({"session":"lost"})).unwrap();
-    assert!(old["goal"]["check_secs"].as_u64().unwrap() > 1);
     let run = finish(&mut a, &rig, command, request.clone());
     drop(a);
     fs::remove_file(

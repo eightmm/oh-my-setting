@@ -566,7 +566,7 @@ fn a_stop_signal_ends_the_probes_of_a_command_and_of_the_core() {
 #[test]
 fn a_cli_that_stops_answering_leaves_its_last_reading_standing_for_a_while() {
     let mut rig = Rig::new();
-    rig.env.push(("OMS_V2_PROBE_SECS".into(), "3".into()));
+    rig.env.push(("OMS_PROBE_SECS".into(), "3".into()));
     let first = rig.json(&["status"]);
     let claude = |all: &Value| {
         let rows = all["providers"].as_array().unwrap();

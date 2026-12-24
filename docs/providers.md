@@ -831,7 +831,7 @@ OMS uses `oms` under the XDG config, state and data directories (by default
 `~/.config/oms`, `~/.local/state/oms` and `~/.local/share/oms`). The former
 `oms-v2` paths remain in use on [upgrades](migration.md). Separate stores
 are an error, not a choice between histories. Use `OMS_BIN` to select a
-core in Pi; `OMS_V2_BIN` remains a fallback.
+core in Pi.
 
 `~/.config/oms/config.toml`, all optional; these are the defaults:
 

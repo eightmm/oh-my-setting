@@ -7,6 +7,7 @@ import { queryObjects } from "node:v8";
 import { Consent, PATIENCE } from "../src/consent.ts";
 import { Core, findCore, kept, replaced, stateRoot } from "../src/core.ts";
 import { clock, group, HANDED, report } from "../src/format.ts";
+import { PLANS } from "../src/main.ts";
 import { memory } from "../src/memory.ts";
 import { schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
@@ -30,11 +31,8 @@ function run(name: string, work: (r: Rig) => Promise<void>, options?: { bin?: st
 }
 
 run("Pi honors the explicit core and finds an existing installation before PATH", async (r) => {
-	process.env.OMS_V2_BIN = "/legacy";
 	assert.equal(findCore(), binary);
 	delete process.env.OMS_BIN;
-	assert.equal(findCore(), "/legacy");
-	delete process.env.OMS_V2_BIN;
 	assert.equal(findCore(), "oms");
 	const bin = join(r.home, ".local/bin");
 	mkdirSync(bin, { recursive: true });
@@ -53,6 +51,7 @@ test("the types agree with the shared protocol contract", () => {
 	const file = join(import.meta.dirname, "../../../tests/fixtures/protocol.json");
 	const contract = JSON.parse(readFileSync(file, "utf8"));
 	assert.equal(contract.protocol_version, PROTOCOL_VERSION);
+	assert.deepEqual(contract.plans, PLANS);
 	assert.deepEqual(contract.actions, ACTIONS);
 	assert.deepEqual(contract.run_actions, RUN_ACTIONS);
 	assert.deepEqual(contract.verdicts, VERDICTS);
@@ -477,7 +476,7 @@ run("commands answer without a TUI", async (r) => {
 	// Expanding the catalog must not bring back superseded releases or snapshots.
 	for (const text of [r.notes[2], r.notes[5]]) {
 		assert.match(text ?? "", /^codex: logged in, subscription \(pro\), [^\n]*\n {2}gpt-9\.2-sol {2}low…high {2}default\n {2}gpt-9-luna {3}low…high {2}fast\n/);
-		assert.doesNotMatch(text ?? "", /gpt-9\.1-sol|gpt-9-luna-2026|older hidden/);
+		assert.doesNotMatch(text ?? "", /gpt-9\.1-sol|gpt-9-luna-2026/);
 	}
 	assert.match(r.notes[4] ?? "", /Unknown: \/oms nonsense/);
 	assert.deepEqual(r.calls(), []);
@@ -1022,10 +1021,9 @@ run("a recap gathers the brief, the work, the files and the benchmarks without a
 	r.ctx.sessionManager.buildSessionProjection = () => ({ messages: [{ role: "user", content: brief, timestamp: 1 }] });
 	const providers = r.calls().length;
 	const text = body(await r.tool("oms_status", { about: "recap" }));
-	// A core with goals says first that none is set.
-	assert.match(text, /^(No goal is set\.\n)?From the last handoff brief:\n {2}Goal: port the parser\n {2}Next: the tests\nRepository: [^\n]*1 untracked\nFiles not committed: new\.txt\n/);
+	assert.match(text, /^No goal is set\.\nFrom the last handoff brief:\n {2}Goal: port the parser\n {2}Next: the tests\nRepository: [^\n]*1 untracked\nFiles not committed: new\.txt\n/);
 	assert.match(text, /Failed, newest first:\n {2}r\w+ failed ask [^]*Finished, newest first:\n {2}r\w+ succeeded delegate [^]*\[patch waits for a decision\]\nPatches waiting for the user's decision: r\w+\nBenchmarks of this project:\n {2}speed: 1 runs, last \d+s ago 4 ms \w{8}\+1 file local/);
-	assert.doesNotMatch(text, /Done: half|Goal \(/, "only what is left; an older core has no goals");
+	assert.doesNotMatch(text, /Done: half|Goal \(/, "only what is left");
 	assert.equal(r.calls().length, providers, "no agent was started");
 });
 
@@ -1444,6 +1442,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 	let tool: { execute(...args: unknown[]): Promise<{ content: { text: string }[] }> } | undefined;
 	const pi = { on() {}, registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;
 	const lists: (string | undefined)[] = [];
+	let unread = false;
 	const core = {
 		// The core filters by session, then cuts to the limit, newest first.
 		call: async (method: string, p: { session?: string; limit?: number }) => {
@@ -1453,6 +1452,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 			}
 			if (method === "providers.list") return { providers: [{ id: "codex", provider: "codex", program: "codex", auth: "ok", billing: "subscription", state: "exhausted", quota: { observed_at: Date.now() / 1000, windows: [{ id: "weekly", used_percent: 98.5, resets_at: null }] } }] };
 			if (method === "machines.status") return { machines: [], work: [] };
+			if (method === "goal.get" && unread) throw new Error("its file cannot be read");
 			if (method === "goal.get") return { goal: { objective: "ship the parser", state: "active", turns: 3, max_turns: 20, checks: [{ at: 1, said: "two tests fail", passed: false }] } };
 			if (method.startsWith("workspace.") || method === "bench.recent") throw new Error("not here");
 			return { name: null };
@@ -1473,8 +1473,11 @@ test("the status asks for this session's runs by session, so other sessions cann
 	assert.deepEqual(lists, [undefined]);
 	// The goal as the core keeps it, in one line.
 	const projection = { buildSessionProjection: () => ({ messages: [] }) };
-	const recap = (await tool?.execute("c", { about: "recap" }, undefined, undefined, { ...ctx, sessionManager: { ...ctx.sessionManager, ...projection } }))?.content[0]?.text ?? "";
+	const recapped = async () => (await tool?.execute("c", { about: "recap" }, undefined, undefined, { ...ctx, sessionManager: { ...ctx.sessionManager, ...projection } }))?.content[0]?.text ?? "";
+	const recap = await recapped();
 	assert.match(recap, /^Goal \(active, turn 3\/20\): ship the parser; last check: two tests fail\n/);
+	unread = true;
+	assert.match(await recapped(), /^Goal: unknown \(its file cannot be read\)\n/);
 });
 
 run("a handoff moves only the goal it saw when it began", async (r) => {
@@ -3001,16 +3004,6 @@ run("a CI goal reads the checks of the commit here and waits on them without a t
 	await goalTurn(r, 1);
 	await until("the end", () => r.messages.length === 3);
 	assert.match(r.messages[2]?.message.content, /^goal met: green CI \(CI passed\)\./);
-
-	const cache = join(r.home, ".local/state/oms/cache");
-	const name = readdirSync(cache).find((s) => s.startsWith("goal-"));
-	assert.ok(name);
-	const file = join(cache, name);
-	writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), state: "active", head: null }));
-	await r.tool("oms_goal", { action: "status" });
-	await goalTurn(r, 1);
-	await until("a legacy goal explains why it paused", () => r.notes.some((s) => s.includes("no starting commit")));
-	assert.equal(r.messages.length, 3, "no automatic turn on missing baseline");
 });
 
 /** What the core says of a commit whose checks GitHub still runs. */

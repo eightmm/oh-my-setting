@@ -66,27 +66,12 @@ Measure read-only enforcement with a live attempt to write before you claim it.
 **Try another Pi version:** `PI_TEST_BIN=/path/to/pi npm test` in
 `extensions/pi`. The tested version is pinned in `package.json`.
 
-**Measure the experimental Pi SDK path:** in `extensions/pi`, run
-`node tests/sdk.ts` separately from the gate. It creates a private HOME,
-uses a loopback responder and emits JSON lines, not tasks or credentials.
-Boot/import and each task's first request, round trip, RSS and cancellation
-are separate. Exclude the first task of each process for warm measurements;
-include it for a cold or whole-batch comparison. The 20 queued submissions
-share two execution slots, not 20 active sessions. Two additional sessions
-(`kind: isolated`) wait for each other on each loopback request. They reuse
-tool call IDs and virtual filenames with different contents. Exclude them
-from timing comparisons: this deliberately forces interleaving to check
-instructions, model settings and tool history. Intentionally failed,
-aborted and out-of-scope reads count as successful test cases only if they
-fail as expected. The result is a lifecycle test, not a benchmark of a
-model's answers or a production SDK routing switch.
-
 **Change the protocol:** edit `tests/fixtures/protocol.json` first; both test
 suites then fail until `rpc.rs` and `protocol.ts` agree with it. A live core can
 survive an extension reload. Keep optional data readable on both sides. If an
-old core could silently skip a required check, negotiate it in `initialize`
-(`batch_verify`), or use a request field an older core rejects (`worker` on a
-goal criterion). Exercise the refusal before allowing work to start.
+old core could silently skip a required check, raise `PROTOCOL_VERSION`, or use a
+request field an older core rejects (`worker` on a goal criterion). Exercise the
+refusal before allowing work to start.
 
 **Reproduce a recovery issue:** use the test rig's private HOME, two instances
 of the real binary and a gated fake worker. Interrupt only the child the rig
@@ -99,8 +84,8 @@ patch test set `OMS_REQUIRE_BWRAP=1` on a host with usable Linux namespaces.
 distinguishes synthetic jobs, actual Pi with a controlled model, and opt-in live
 inference. Keep live prompts, cluster reads and performance loops outside the
 automated gate. Record the exact binary revision and repeat matched workloads;
-report tails and missed targets as well as medians. See the [routing and patch
-integrity evaluation](adaptive-evaluation.md) for the control and adoption criteria.
+report tails and missed targets as well as medians. `scripts/route-bench.py` times
+two builds against each other with fake provider CLIs; its header has the command.
 
 For a longer batch check with fake providers, run
 `cargo test --locked -p oms-cli --test it -- --ignored --nocapture workers::randomized_batch_stress`.

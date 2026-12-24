@@ -34,7 +34,7 @@ for (const url of [provider.baseUrl, ...provider.models.map((m: { baseUrl?: stri
   if (!(host === "localhost" || host === "::1" || /^127(\.\d{1,3}){3}$/.test(host))) throw new Error(`${flags.model} is not on this computer (${host})`);
 }
 const root = resolve(import.meta.dirname, "../../..");
-if (!existsSync(join(root, "target/debug/oms")) && !process.env.OMS_TEST_BIN && !process.env.OMS_V2_TEST_BIN) throw new Error("build the core first: cargo build");
+if (!existsSync(join(root, "target/debug/oms")) && !process.env.OMS_TEST_BIN) throw new Error("build the core first: cargo build");
 
 interface Call {
 	id: string;

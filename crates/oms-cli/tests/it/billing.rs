@@ -3461,7 +3461,6 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
             ("LANG", "ko_KR.UTF-8"),
             ("CONDA_PREFIX", "/w/conda"),
             ("OMS_DEPTH", "1"),
-            ("OMS_V2_DEPTH", "1"),
         ],
     ];
     let mut cores = Vec::new();

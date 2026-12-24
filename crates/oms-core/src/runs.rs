@@ -35,7 +35,6 @@ use journal::{Seen, Writer, happened};
 pub(crate) use recovery::orphaned;
 
 pub const DEPTH_ENV: &str = "OMS_DEPTH";
-const OLD_DEPTH_ENV: &str = "OMS_V2_DEPTH";
 
 const MAX_TASK: usize = 256 * 1024;
 
@@ -232,13 +231,8 @@ impl Manager {
         }
         let store = Store::open(&paths.state)?;
         cfg.hide_account_keys();
-        // A legacy worker cannot reset the nesting limit with a lower alias.
-        let depth = [DEPTH_ENV, OLD_DEPTH_ENV]
-            .into_iter()
-            .filter_map(std::env::var_os)
-            .map(|d| d.to_string_lossy().parse::<u32>().unwrap_or(u32::MAX))
-            .max()
-            .unwrap_or(0);
+        let depth = std::env::var_os(DEPTH_ENV)
+            .map_or(0, |d| d.to_string_lossy().parse().unwrap_or(u32::MAX));
         Ok(Arc::new(Self {
             slots: Semaphore::new(cfg.limits.max_parallel_workers.clamp(1, 64)),
             me: process::identify(std::process::id() as i32),

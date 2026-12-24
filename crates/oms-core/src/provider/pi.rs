@@ -64,11 +64,6 @@ pub fn worker_env(
         env.push(("OMS_COPY".into(), dir.display().to_string()));
         env.push((crate::sandbox::SANDBOX_ENV.into(), json(&wrap)));
     }
-    // A still-loaded worker extension may predate the command rename.
-    for i in 0..env.len() {
-        let (name, value) = &env[i];
-        env.push((name.replacen("OMS_", "OMS_V2_", 1), value.clone()));
-    }
     env
 }
 
@@ -979,6 +974,14 @@ fn efforts(row: &Value) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_plans_are_those_of_the_extension() {
+        let contract: Value =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/protocol.json")).unwrap();
+        let plans: BTreeMap<&str, &str> = PLANS.iter().copied().collect();
+        assert_eq!(json!(plans), contract["plans"]);
+    }
 
     #[test]
     fn efforts_follow_the_map_of_each_model() {

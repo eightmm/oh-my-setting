@@ -300,7 +300,6 @@ export interface Goal {
 	objective: string;
 	check: string | null;
 	ci: boolean;
-	head?: string | null;
 	items: { text: string; command: string | null; worker?: string; done: boolean; evidence: string | null; verified: boolean; run?: string | null; verification?: Verification }[];
 	stop_when: string | null;
 	cwd: string;
@@ -367,12 +366,11 @@ export type TaskEvent = { seq: number; at: number } & (
 /** `local`: an endpoint on this computer or on one the user named, which nobody bills. */
 export type Billing = "subscription" | "metered" | "unknown" | "local";
 
-/** An account's models: `lines` the newest of each family, `all` every one; `hidden` are in `all` only. */
+/** An account's models: `lines` the newest of each family, `all` every one. */
 export interface Shelf {
 	id: string;
 	lines: string[];
 	all: string[];
-	hidden: number;
 }
 
 export interface Provider {

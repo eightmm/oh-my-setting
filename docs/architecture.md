@@ -443,8 +443,7 @@ individual changes. Without `verify`, fitting together does not mean tests passe
 Cancel reaches every member and the integration check. A group whose core ended
 while it ran is shown `interrupted`, its unfinished parts `interrupted` too. Parts
 that finished can still be combined unless a required check was interrupted:
-reading a result never reruns a command. Older cores lack `batch_verify` in
-`initialize`; Pi refuses a checked batch on those cores.
+reading a result never reruns a command.
 
 “Does this still pass after I edited the config?” A successful batch check is
 about the stack it tested. Before applying a checked batch the core compares
@@ -591,8 +590,8 @@ per-login bills, cache savings or evidence of future cache reuse.
 
 `oms_status` with `about: "recap"` tells where the work stands, to pick it up after `/resume`,
 a handoff, another model or a compaction. It is made of what is already kept and asks no
-model: the session's goal, where the core keeps one (its objective, state, turns and last
-check); the goal, what is left and the next step
+model: the session's goal (its objective, state, turns and last check), that none is set, or
+why it cannot be read; the goal, what is left and the next step
 of the last handoff brief on this branch; the repository and its uncommitted files, GitHub's last answer
 for the commit, this session's running, failed and finished agents and jobs (a few of each),
 patches and paid approvals that wait for the user, and the last record of each benchmark.
@@ -726,7 +725,7 @@ Pi keeps its lines, until `/oms hud height auto|N` or any `/oms hud MODE`, which
 dragged pane back the height of its content, or the one `height` sets. tmux may give
 another size than asked for; the one it gave counts as OMS's. A new window size otherwise
 moves the running pane. A pane kept over /reload runs the new
-code, and a height an earlier version gave it is not taken for the user's. Closing it changes nothing for Pi.
+code. Closing it changes nothing for Pi.
 
 Pi itself says when a run of this session needs a login or when its patch waits for a
 decision, since neither shows anywhere else. It says so once in one Pi process, also when
@@ -1090,13 +1089,8 @@ learned there under `remote`, and its log each change of status. Every process t
 looks writes it, and a later look can take an end back, as when Slurm requeues a job.
 No process here owns it, so no core takes it for the work of one that died; neither
 `agent.cancel`, an instruction nor a verdict reaches it, only `attach --stop` by the user,
-and `agent.wait` returns it at once as it was last seen. The
-records an older version kept in `remote/<id>.json` are taken over under the same id.
-The old file stays, so an older binary still attached to the job goes on; what it
-writes there later and newer is taken over again. A start in a later process removes
-it once its run holds it all and nothing wrote it for a week; forgetting the run removes
-it at once, and leaves a mark that keeps a look under way from writing it again. An older
-binary cannot attach to a job the new one started: it knows no file for it.
+and `agent.wait` returns it at once as it was last seen. Forgetting the run
+leaves a mark that keeps a look under way from writing it again.
 A run is a directory there, made by whoever comes first: the start, or the first look for it, which then marks it as never
 started. So a start that arrives late cannot run twice. The command has a process group of its own and writes
 output and exit code to files; `on` follows those files.
@@ -1445,7 +1439,7 @@ type `/reload` once they have finished.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines`, `all` and `hidden` |
+| `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all` |
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
 | `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run) | `run`, `duplicate`; returns at once |
 | `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |

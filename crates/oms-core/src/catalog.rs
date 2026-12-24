@@ -19,10 +19,8 @@ pub struct Shelf {
     pub id: String,
     /// Current models in columns, one line for each named-only group.
     pub lines: Vec<String>,
-    /// Every model, a row each.
+    /// Every model, a row each. Superseded ones are in neither view.
     pub all: Vec<String>,
-    /// Kept for older clients. Superseded models are absent from both views.
-    pub hidden: usize,
     /// The model and efforts of each row of `lines`, then its one-line groups:
     /// what two views are compared by, not the tags of one account.
     #[serde(skip)]
@@ -631,7 +629,6 @@ mod tests {
             ],
             "{shelf:#?}"
         );
-        assert_eq!(shelf.hidden, 0);
         assert_eq!(shelf.all.len(), 8);
         let sol = &shelf.lines[1];
         assert!(
@@ -657,7 +654,6 @@ mod tests {
         assert_eq!(ids(&view.lines), ["first-a/sol", "second/sol"]);
         assert!(view.lines[0].ends_with("+mini, tiny"));
         assert!(view.lines[1].ends_with("+max"));
-        assert_eq!(view.hidden, 0);
     }
 
     #[test]
@@ -691,7 +687,6 @@ mod tests {
         assert_eq!(ids(&shelf.lines), ["gpt-9.2-sol", "gpt-9-luna"]);
         assert!(shelf.lines[0].ends_with("default"), "{}", shelf.lines[0]);
         assert!(shelf.lines[1].ends_with("fast"), "{}", shelf.lines[1]);
-        assert_eq!(shelf.hidden, 0);
     }
 
     #[test]
@@ -722,7 +717,6 @@ mod tests {
                 "openai (billing unknown): 3 models, run only when named"
             ]
         );
-        assert_eq!(shelf.hidden, 0);
         assert!(shelf.all[0].ends_with("billing unknown, only when named"));
     }
 

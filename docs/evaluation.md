@@ -302,50 +302,6 @@ If both builds lack the core, a comparison can still pass. Record the binary and
 extension revisions separately; the reports do not identify them. A lower number is a smaller request in this
 fixture, not a saving in billed tokens, cache hits or time, for any model.
 
-### Checking the route matrix (A09)
-
-In `extensions/pi`, `tests/route-matrix.ts` ([arms and protocol](routing-evaluation.md#collaboration-protocol))
-runs the real Pi with fake worker CLIs. A script plays the main: it asks for one worker
-in every arm but A, then writes the right answer itself. So neither the files nor `calls`,
-the CLIs that started, show that a worker succeeded: a run can fail after its CLI started,
-or run on another account because the first choice was busy.
-
-`workers` in each row holds every worker the main asked for as Pi last showed it: the
-core's status as `state`, with `provider`, earlier `attempts` and `error`. Two states are
-not the core's: `error`, a call that failed without a run, such as a refused one, with its
-message; and `unknown`, when nothing says. A cell passes only if its one worker
-`succeeded` at the first attempt, and arm A only without one. The row of a cell that
-fails keeps what was seen and says why.
-
-A range, or a run that stopped at a failure, leaves only some of the 360 rows. To check
-that saved rows are the whole matrix:
-
-```bash
-node tests/route-matrix.ts /path/to/baseline-checkout 0 180 > rows-1.jsonl    # 180 360 > rows-2.jsonl
-node tests/route-matrix.ts --check rows-1.jsonl rows-2.jsonl
-```
-
-The second command only reads those files: no Pi, core or model runs. It exits 1 unless
-each cell has one row and that row passed, and prints:
-
-- `groups`: how many of the 60 groups of one task and block can be compared in all six arms;
-- `unusable`: the cells without such a row, as ranges like those of the first command, and
-  why. A failed cell that was run again stays here, since it has two rows;
-- `workers`: how many were `requested` and how they ended, by who asked: the `script`, the
-  `prompt` of arm F, or the `main` model itself. A success after failed attempts is a
-  `fallback`.
-
-Only `main` counts decisions of a model. This script never asks one, so its rows have no
-`main`. In rows of a live main (`"scripted": false`) asking for nobody, or for a worker that
-fails, is a result and passes. Reading a result, instructing or cancelling a worker asks for
-no other. An `oms_team` call is one `unknown`, since Pi's events do not say how its runs
-ended, and a background worker keeps the state it had when the main last saw it.
-
-Rows saved before they had `workers` fail the check. The [dispatches reported
-earlier](routing-evaluation.md#development-results-not-final-head-performance) come from such
-rows: they count started CLIs, not successes. Arm B needs a baseline whose `oms_agents`
-returns its run, as `020c59a0` does. The rows do not identify the two builds.
-
 ### Worker instructions
 
 The fake Codex CLI captured the task text for `Check a.txt.` before and after
@@ -355,35 +311,6 @@ one-line change 198 → 178. These are **not** chat-template or billed counts.
 Asks retain findings by location, unlike an earlier shorter draft, because
 independent answers use them. Reviews label the diff as untrusted; follow-up
 reviews repeat the findings format. No model-quality gain is inferred.
-
-### Reusable Pi SDK process (experiment only)
-
-`node tests/sdk.ts` in `extensions/pi` uses the pinned official SDK and no
-real providers. Each task has fresh in-memory settings and conversation, a
-new session ID, synthetic model configuration and either no tools or one
-read tool backed by a task-private map. The fixture checks every request's
-model, dummy authorization, tool list and conversation markers. It exercises
-cancellation, provider errors, denied reads, two-step reads, process recycle,
-a crash with a request pending (interrupted, never replayed), recovery and
-idle exit. The 1 KiB and 20 KiB inputs measure transport, not summary quality.
-
-Three runs of 100 sequential tasks, 20 queued through two slots, one interrupted
-and one settled after restart per run. Nine process boots took a median 333 ms,
-including 279 ms for import. The 297 warm sequential cases reached the first
-request in 3.66 / 6.63 ms and settled in 5.08 / 8.30 ms (median / p95).
-The 60 queued cases, including cold starts but timed from dispatch, took
-10.05 / 72.78 ms to first request. These timings exclude fixture creation.
-In a separate 16-pair read control, an in-process SDK session vs fresh Pi
-CLI reached first request in 6.27 vs 366.23 ms median, settled in 8.34 vs
-382.64 ms. These are not end-to-end inference speedups.
-
-A longer unrecycled prototype showed rising median PSS across 100-task
-blocks (145 to 169 thousand KiB). Recycling limits a process's lifetime;
-it does not prove absence of leaks. A separate process is not a filesystem
-sandbox, dummy keys do not establish real account isolation, and the
-current CLI worker owns process-wide temporary-directory settings. Keep
-production CLI isolation, billing and cancellation. No SDK process starts
-for an ordinary Pi session, and no SDK fallback is used for real requests.
 
 ### Deterministic log extraction
 

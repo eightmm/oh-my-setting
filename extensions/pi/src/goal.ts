@@ -225,7 +225,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			const owner = session();
 			const current = host.sessionGuard(owner);
 			const failed = host.unconfirmed(ctx);
-			const started = await host.command(ctx, g.check, { id: g.id, turn: g.turns }, Math.max(1, Math.ceil(Math.min(g.check_secs || 1800, left))));
+			const started = await host.command(ctx, g.check, { id: g.id, turn: g.turns }, Math.max(1, Math.ceil(Math.min(g.check_secs, left))));
 			current();
 			// job.start returns the initial running snapshot for new checks.
 			// A terminal receipt belongs to an earlier client or turn.
@@ -245,7 +245,7 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 			said = `${g.check}: ${run.exit_code === null ? run.status : `exit ${run.exit_code}`}`;
 			if (!met && run.summary) checked = run;
 			why = format.likely(run);
-		} else if (g.ci && g.head !== null) {
+		} else if (g.ci) {
 			const current = host.sessionGuard(session());
 			const { reading, again_secs } = await core.call("github.status", { cwd: ctx.cwd, refresh: true });
 			current();

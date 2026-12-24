@@ -49,10 +49,8 @@ export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" |
 			parts.push(`reported cache reads ${read}${share}`);
 		} else parts.push("cache reads unknown");
 		if (usage.cache_write_tokens != null) {
-			// A run has this count only when all of its reports did. For a group, which alone
-			// has `cache_read_input`, an older core does not say how much of the input it covers.
-			const wrote = usage.cache_write_input ?? (usage.cache_read_input == null ? input : undefined);
-			parts.push(`reported cache writes ${usage.cache_write_tokens}${wrote === undefined ? " (coverage unknown)" : partial(wrote)}`);
+			// A run has this count only when all of its reports did.
+			parts.push(`reported cache writes ${usage.cache_write_tokens}${partial(usage.cache_write_input ?? input)}`);
 		}
 	}
 	if (credits != null) parts.push(`${credits} credits`);
@@ -333,9 +331,6 @@ export function models(p: Provider, shelves?: Shelf[], all = false): string {
 
 /** The line after a view that shows fewer models than there are, with `how` to expand it. */
 export function hidden(shelves: Shelf[] | undefined, how: string): string[] {
-	const count = (shelves ?? []).reduce((sum, s) => sum + s.hidden, 0);
-	// An older core still counts superseded models here; keep its line for it.
-	if (count) return [`+${count} older hidden: ${how} lists every model; a hidden one still runs when named.`];
 	// Superseded models are gone from both views, so a shorter view only groups current ones.
 	return (shelves ?? []).some((s) => s.lines.length < s.all.length) ? [`${how} lists all current variants.`] : [];
 }
