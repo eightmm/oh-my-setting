@@ -734,7 +734,6 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     assert!(out(&none).contains("Tailscale does not answer"), "{none:?}");
     let old = rig.cli(&["on", "lab", "--", "true"]);
     assert!(old.status.success(), "{old:?}");
-    let old = id(&old);
 
     rig.program(
         "bin/tailscale",
@@ -784,6 +783,10 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     );
     assert!(!all.to_string().contains("secret.invalid"));
 
+    assert_eq!(connections(&rig), before);
+    let old = id(&rig.cli(&["on", "lab", "--", "true"]));
+    let before = connections(&rig);
+
     // Another name or address, the same device.
     let state = |name: &str| -> Value {
         let all = rig.json(&["machines"])["machines"].clone();
@@ -818,6 +821,14 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     assert_eq!(connections(&rig), before);
     rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nNew\""));
     assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    // What ran on the old one is not looked for on the new one.
+    let before = connections(&rig);
+    for words in [&["attach", &old][..], &["attach", &old, "--stop"]] {
+        let no = rig.cli(words);
+        assert!(err(&no).contains("was lab before (nLab)"), "{no:?}");
+    }
+    assert_eq!(connections(&rig), before);
+    assert!(rig.cli(&["attach", &old, "--forget"]).status.success());
     // With the id in the configuration, `ssh` still goes by the name.
     rig.put("far.config", "lab.t.example");
     net(json!({"a": lab("nNew", "lab-3"), "b": lab("nNext", "lab")}));

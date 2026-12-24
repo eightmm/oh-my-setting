@@ -25,6 +25,7 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         changed_there: 0,
         directory: None,
         computer: None,
+        device: None,
         slurm: None,
         left_out: 0,
         again_of: None,

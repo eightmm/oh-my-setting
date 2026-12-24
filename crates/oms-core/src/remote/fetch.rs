@@ -713,6 +713,7 @@ pub async fn fetch(
     let mut record = load(store, id)?;
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
+    link.held(&record)?;
     let _turn = turn(store, id)?;
     // Slurm may have started the job again: then these are files of another attempt.
     let sure = if record.live() {

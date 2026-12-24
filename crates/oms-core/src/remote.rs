@@ -83,6 +83,9 @@ pub struct Record {
     pub changed_there: usize,
     pub directory: Option<String>,
     pub computer: Option<String>,
+    /// Its Tailscale id, where the configuration names the machine's `tailscale`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
     /// For a job that was submitted instead of a command that was started.
     pub slurm: Option<Submitted>,
     /// Files and submodules that did not go along.
@@ -449,6 +452,7 @@ pub async fn start(
         changed_there: 0,
         directory: None,
         computer: None,
+        device: Link::new(store, asked.machine, machine).device(),
         slurm: asked.submit.then(Submitted::default),
         left_out: code
             .as_ref()
@@ -569,7 +573,13 @@ pub async fn work(
 ) -> (Vec<Record>, Option<i64>) {
     let of = |r: &Record| r.place == place;
     let age = if now { PACE / 6 } else { PACE };
-    let live = records(store).into_iter().filter(|r| r.live() && of(r));
+    // One of another device than the machine is now stays as it was last seen.
+    let there = |r: &Record| {
+        let machine = cfg.machines.get(&r.machine);
+        machine.is_some_and(|m| Link::new(store, &r.machine, m).holds(r))
+    };
+    let live = records(store).into_iter();
+    let live = live.filter(|r| r.live() && of(r) && there(r));
     let names: std::collections::BTreeSet<_> = live.map(|r| r.machine).collect();
     let mut looks = Vec::new();
     for (name, machine) in names.iter().filter_map(|n| cfg.machines.get_key_value(n)) {
@@ -704,6 +714,7 @@ pub async fn attach(
     let name = record.machine.clone();
     let machine = machines::known(cfg, &name)?;
     let link = Link::new(store, &name, machine);
+    link.held(&record)?;
     let Some(slurm) = &record.slurm else {
         let done = follow(&link, &mut record, None, PATIENCE, on).await;
         save(store, &record)?;
@@ -747,6 +758,7 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     let mut record = load(store, id)?;
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
+    link.held(&record)?;
     let slurm = record.slurm.as_mut();
     if let Some(slurm) = slurm.filter(|s| s.job.is_none() || s.held) {
         let numbered = slurm.job.is_some();

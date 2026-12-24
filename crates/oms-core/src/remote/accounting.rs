@@ -93,6 +93,9 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
         return;
     };
     let link = Link::new(store, name, machine);
+    if !link.holds(&record) {
+        return;
+    }
     // A machine that failed a moment ago is left alone, as by the look itself.
     let last = cache::peek::<Found>(store, &shared(&link));
     if last.and_then(|r| r.retry_secs()).is_some_and(|s| s > 1) {
@@ -316,7 +319,7 @@ async fn ask(
 pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading<Found>> {
     let live = || {
         let all = records(link.store).into_iter();
-        all.filter(|r| r.live() && r.machine == link.name)
+        all.filter(|r| r.live() && r.machine == link.name && link.holds(r))
     };
     let mut queried = std::collections::HashSet::new();
     let read = async |_| {

@@ -140,6 +140,30 @@ impl<'a> Link<'a> {
         }
     }
 
+    /// The device that the machine's `tailscale` means, once it was seen.
+    pub(super) fn device(&self) -> Option<String> {
+        machines::device(self.store, self.name, self.machine.tailscale.as_ref()?)
+    }
+
+    /// Whether the machine is still the device that this ran on, as far as is known.
+    pub(super) fn holds(&self, record: &super::Record) -> bool {
+        let known = record.device.as_ref().zip(self.device());
+        known.is_none_or(|(then, now)| *then == now)
+    }
+
+    /// Refuses what is about a run on the device that had this machine's name before.
+    pub(super) fn held(&self, record: &super::Record) -> Result<()> {
+        if self.holds(record) {
+            return Ok(());
+        }
+        let (id, name) = (&record.id, self.name);
+        let then = record.device.as_deref().unwrap_or_default();
+        Err(Failure::invalid(format!(
+            "{id} was started on the device that was {name} before ({then}); \
+             `oms attach {id} --forget` drops its record"
+        )))
+    }
+
     /// Runs the script there. `said` gets its words, `bytes` what comes between.
     pub(crate) async fn contact(
         &self,
