@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { Trial } from "./paired.ts";
+import type { Run } from "../src/protocol.ts";
 import { found, tasks } from "./blind-cases.ts";
 import { applied, grade, oracles } from "./blind-oracles.ts";
 
@@ -30,4 +32,24 @@ test("each grader accepts its reference, rejects no work, unrelated changes and 
 			assert.ok(issues.length, `${task.id}: ${name}`);
 		}
 	}
+});
+
+test("a trial separates a later discovery from an initial split and a queued request", () => {
+	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
+	const response = { type: "message_end", message: { role: "assistant", content: [], usage: { input: 8, cacheRead: 12, cacheWrite: 3, output: 4 } } };
+	const path = "packages/bytes/index.mjs";
+	const launch = (id: string) => ({ type: "tool_execution_end", toolName: "oms_agents", result: { details: { id } } });
+	const worker = (id: string, at: number | null) => trial.worker({
+		id, task: `look at ${path}`, started_at: at, action: "ask", attempts: [], usage: { input_tokens: 0, output_tokens: 0, cached_tokens: 0, credits: 7 },
+	} as unknown as Run, 0);
+	trial.observe(response, 100);
+	trial.observe({ type: "tool_execution_end", toolName: "bash", result: { content: [{ text: path }] } }, 150);
+	trial.observe(launch("r1"), 160);
+	trial.observe(response, 200);
+	trial.observe(launch("r2"), 220);
+	assert.equal(worker("r1", 1).afterDiscovery, null, "planned in the same reply");
+	assert.equal(worker("r2", null).afterDiscovery, null, "not started");
+	assert.equal(worker("r2", 1).usage, null, "credits alone do not establish a token count");
+	assert.deepEqual(worker("r2", 1).afterDiscovery, { path, reply: 1, ms: 150 });
+	assert.equal(trial.input, 46);
 });
