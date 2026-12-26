@@ -134,16 +134,25 @@ impl Job {
         self.allocated_gpu_seconds = self.gpus.and_then(|n| n.checked_mul(self.task_seconds()?));
         self
     }
-    /// One terminal task, not the elapsed clock of a live or grouped row.
-    pub(crate) fn task_seconds(&self) -> Option<u64> {
-        if matches!(
-            self.phase(),
-            Phase::Running | Phase::Waiting | Phase::Unknown
-        ) || self.tasks() != 1
-        {
+    /// Actual start minus submission on the scheduler's clock, not a
+    /// projected start. A time before the current submission is not a wait.
+    pub(crate) fn queue_seconds(&self) -> Option<i64> {
+        if !self.finished_task() {
             return None;
         }
-        seconds(&self.elapsed)
+        self.started_at?
+            .checked_sub(self.submitted_at.filter(|s| *s > 0)?)
+            .filter(|s| *s >= 0)
+    }
+    /// One terminal task, not the elapsed clock of a live or grouped row.
+    fn finished_task(&self) -> bool {
+        !matches!(
+            self.phase(),
+            Phase::Running | Phase::Waiting | Phase::Unknown
+        ) && self.tasks() == 1
+    }
+    pub(crate) fn task_seconds(&self) -> Option<u64> {
+        self.finished_task().then(|| seconds(&self.elapsed))?
     }
     /// How many tasks one row stands for, as in `1-3,7%2`.
     pub fn tasks(&self) -> u64 {

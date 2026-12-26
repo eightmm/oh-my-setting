@@ -211,32 +211,33 @@ impl Record {
     }
 
     fn reported_times(&self) -> crate::usage::request::RemoteTimes {
-        let (gpu_seconds, execution_seconds) = self.reported_seconds();
-        crate::usage::request::RemoteTimes {
-            gpu_seconds,
-            execution_seconds,
+        let mut times = crate::usage::request::RemoteTimes {
+            gpu_seconds: None,
+            queue_seconds: None,
+            execution_seconds: None,
             preparation_ms: self.preparation_ms,
             transfer_ms: self.transfer_ms,
             attempt: self.attempt(),
-        }
-    }
-
-    /// GPU allocation and elapsed task time. Never substitute time until collection.
-    fn reported_seconds(&self) -> (Option<u64>, Option<u64>) {
+        };
         let Some(slurm) = self.slurm.as_ref() else {
-            return (None, self.ran_for().and_then(|s| s.try_into().ok()));
+            times.execution_seconds = self.ran_for().and_then(|s| s.try_into().ok());
+            return times;
         };
         if !matches!(self.progress, Progress::Ended(_)) || !slurm.complete_rows() {
-            return (None, None);
+            return times;
         }
+        // Each measure needs complete coverage, but not the other measures.
         let rows = &slurm.rows;
-        let gpu = rows
+        times.gpu_seconds = rows
             .iter()
             .try_fold(0u64, |n, row| n.checked_add(row.allocated_gpu_seconds?));
-        let elapsed = rows
+        times.execution_seconds = rows
             .iter()
             .try_fold(0u64, |n, row| n.checked_add(row.task_seconds()?));
-        (gpu, elapsed)
+        times.queue_seconds = rows.iter().try_fold(0u64, |n, row| {
+            n.checked_add(row.queue_seconds()?.try_into().ok()?)
+        });
+        times
     }
 
     pub(super) fn owes_results(&self, store: &Store) -> bool {
