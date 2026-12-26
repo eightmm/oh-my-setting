@@ -91,7 +91,7 @@ then carry the ten tools and requests elsewhere carry none (measured: 2,231 more
 tokens there, none in another project). Set its servers in the same file, under
 `lsp`. For a single run anywhere, `pi --exclude-tools 'lsp_*'` leaves them out.
 
-The context report groups tools by the source Pi reports (first 24 sources,
+The context report groups npm tools by name and other sources by category (up to 24 groups,
 excluding built-ins). It shows the active count over the registered count and
 estimates the active schemas at four characters per token. This breakdown is
 already in the total. It cannot measure startup time or assign ownership to

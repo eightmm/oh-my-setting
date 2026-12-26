@@ -558,6 +558,7 @@ test("the context report tells of the skills Pi loaded, leaves Pi's list as it i
 		const [asked, told, picked] = await say(["what fills it", "/skill:by-hand go"]);
 		const answer: string = told.messages.at(-1).content;
 		assert.match(answer, /\n {2}skills: [1-9]\d*\n[^]*\nSkills: 3 loaded, 2 described in the prompt, 1 manual only [^\n]*\nLargest descriptions, same estimate:\n {2}100 long-one\n {2}5 short-one\nThe user loads any of them with \/skill:NAME; [^\n]*\.$/);
+		assert.match(answer, /cli  \d+\/\d+ tools active, ~[\d.]+k? tokens/);
 		assert.doesNotMatch(answer, /by-hand|SKILL\.md|\.pi\/|BODY of/, "no hidden name, path or content");
 		// The model is shown what Pi alone shows it, before and after the report.
 		assert.match(listed(alone) ?? "", /<name>long-one<[^]*<name>short-one</);

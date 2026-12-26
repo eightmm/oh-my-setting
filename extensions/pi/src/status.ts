@@ -433,8 +433,11 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
 	// Break down only the active tool schemas already included in Pi's total.
 	const packages = new Map<string, { count: number; active: number; chars: number }>();
 	for (const { name, description, parameters, sourceInfo } of all) {
-		const source = sourceInfo?.source;
-		if (!source || source === "builtin" || (packages.size >= 24 && !packages.has(source))) continue;
+		const raw = sourceInfo?.source;
+		if (!raw || raw === "builtin") continue;
+		// Sources may be private URLs or file paths. Pass only package names to the model.
+		const source = raw.match(/^npm:(?:@[\w.-]+\/)?[\w.-]+(?=@|$)/)?.[0] ?? (raw === "cli" ? "cli" : "other extensions");
+		if (packages.size >= 24 && !packages.has(source)) continue;
 		const row = packages.get(source) ?? { count: 0, active: 0, chars: 0 };
 		row.count++;
 		if (active.has(name)) {
@@ -507,9 +510,9 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
 		...[...parts].map(([name, tokens]) => `  ${name}: ${size(tokens)}`),
 		...(largest.length ? ["Largest items, same estimate:"] : []),
 		...largest.map(({ tokens, what }) => `  ${size(tokens)} ${oneLine(what, 80)}`),
-		...offered(pi, loaded, skills > 0),
 		...[...packages].map(([source, row]) =>
 			`  ${oneLine(source, 70)}  ${row.active}/${row.count} tools active, ~${size(row.chars / 4)} tokens`),
+		...offered(pi, loaded, skills > 0),
 	].join("\n");
 }
 
