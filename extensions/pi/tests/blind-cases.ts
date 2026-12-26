@@ -585,3 +585,21 @@ export function put(dir: string, files: Record<string, string>): void {
 		writeFileSync(join(dir, path), text);
 	}
 }
+
+// Natural prompts have their own scorecard. Keep the 60-case set unchanged.
+const shared = {
+	"src/run.mjs": 'export function ended(code) { return code >= 0 }\n',
+	"src/routes.mjs": 'export function select(items) { return items.sort((a,b) => b.load - a.load)[0] }\n',
+	"src/fixture.mjs": 'export function fresh(record, revision) { return record.passed || record.revision === revision }\n',
+	"README.md": 'Only exit 0 counts as successful. Choose the lowest load without reordering caller data. Reuse a passing test only on the same revision.\n',
+};
+export const natural: Task[] = [
+	{id:"v01",kind:"simple",prompt:"이 함수에서 잘못된 조건을 수정하고 테스트해줘.",files:{"src/run.mjs":shared["src/run.mjs"],"README.md":"Only exit 0 counts as successful.\n"}},
+	{id:"v02",kind:"parallel",prompt:"이 저장소의 실행 관리, 라우팅, 테스트 구조를 확인해서 문제를 찾고 독립적으로 수정 가능한 부분을 개선해줘.",files:shared},
+	{id:"v03",kind:"parallel",prompt:"이 프로그램이 가끔 실패하는 이유를 찾아서 고쳐줘.",files:{
+	...tasks.find(t => t.id === "t31")!.files, "README.md":"On-call reports are indexed in logs/latest. Check each failed request against the documented package contract. No generated reports in Git.\n", "logs/latest":"daily/part-01 daily/part-02 daily/part-03\n",
+	"logs/daily/part-01":"ok req-1\n422 req-3 converter packages/slug/index.mjs unicode input\n",
+	"logs/daily/part-02":"ok req-8\n422 req-12 converter packages/bytes/index.mjs zero length\n",
+	"logs/daily/part-03":"ok req-5\n422 req-42 converter packages/roman/index.mjs year boundary\n",
+	}}
+];

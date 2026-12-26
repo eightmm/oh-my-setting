@@ -1143,3 +1143,27 @@ codex (its notice is parsed from a made-up example), the Hub over SSH, an SSH
 connection lost during a turn, edits in a large repository, real work in several projects at once,
 more than two requests at once to a local model (the default of 4 is a choice), a change
 by an unasked worker that the main model then takes over, and rates over many tasks.
+
+### Natural prompts and first observations
+
+With the same opt-in pilot, `--cases v01,v02,v03` uses Korean prompts for one
+exit condition, three separate fixes and an intermittent failure with a log
+index. No prompt asks for a worker. The original set of 60 stays unchanged.
+`firstResultMs` measures the first successful tool result or completion notice.
+`observed` records when a path first appeared in output. Listing a path does
+not establish a discovery. Check the worker request and what was learned
+before crediting a subsequent delegation.
+
+`strict` includes every unexpected file. For these three cases only, `passed`
+also accepts newly added JS test or spec files at the top level or directly
+under src, test, tests or __tests__. They are recorded in `addedTests` for
+inspection. They do not count as test evidence. The separate hidden behaviour
+checks still have to pass.
+
+A single real subscription pilot on Pi 1.10.0 at 15ee71d24 and the early
+combined candidate 4a2211f97 ran all three prompts on native Pi, the baseline
+and the candidate. All nine met the behavioural checks. Two runs changed the
+README and the other seven added test files. No worker started. A separate
+simple t01 pilot used 3,985, 6,111 and 6,051 input tokens respectively
+(candidate 1553c4439). These observations do not establish a productivity gain
+or meet the ten percent overhead goal. Recheck on a larger held-out sample.
