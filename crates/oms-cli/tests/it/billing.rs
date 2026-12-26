@@ -3502,6 +3502,47 @@ fn a_broken_config_is_an_error_everywhere() {
         )
         .unwrap_err();
     assert!(error["message"].as_str().unwrap().contains("allow_metered"));
+    for (invalid, hint) in [
+        (
+            "# saved setting\n[notify]\ndesktop = true\n[billing]\nsubscription_only=true\n",
+            "- [notify]",
+        ),
+        (
+            "# inline\nnotify = { desktop = 'never_echo_value' }\n",
+            "no replacement",
+        ),
+        (
+            "[billing]\nsubscripton_only = 'never_echo_value'\n",
+            "- subscripton_only\n+ subscription_only",
+        ),
+    ] {
+        rig.config(invalid);
+        let out = rig.cli(&["status"]);
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success());
+        assert!(
+            why.contains("config.toml: TOML parse error at line 2") && why.contains(hint),
+            "{why}"
+        );
+        assert!(!why.contains("never_echo_value"));
+        assert_eq!(rig.read(".config/oms/config.toml"), invalid);
+        let mut c = rig.serve_raw();
+        let e = c
+            .call(
+                "initialize",
+                json!({"protocol_version":oms_core::PROTOCOL_VERSION}),
+            )
+            .unwrap_err();
+        assert!(e["message"].as_str().unwrap().contains(hint), "{e}");
+    }
+    rig.config("[billing]\nstrict_no_overag = true\n[notify]\ndesktop = false\n");
+    let out = rig.cli(&["status"]);
+    let why = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        why.contains("+ strict_no_overage") && !why.contains("- [notify]"),
+        "{why}"
+    );
+    assert!(rig.model_calls().is_empty());
 }
 
 #[test]

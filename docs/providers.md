@@ -1028,6 +1028,12 @@ OMS uses `oms` under the XDG config, state and data directories (by default
 are an error, not a choice between histories. Use `OMS_BIN` to select a
 core in Pi.
 
+Unknown configuration keys stop startup. For example, the obsolete top-level
+`[notify]` has no replacement: remove that table and its entries, keeping the
+next table. For a simple misspelling OMS can show a key-only `-`/`+` suggestion
+when a single expected name is one edit away. Check the value and meaning
+before you edit, especially under `[billing]`. OMS never applies the hint.
+
 `~/.config/oms/config.toml`, all optional; these are the defaults:
 
 ```toml
