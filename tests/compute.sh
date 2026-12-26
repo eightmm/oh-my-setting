@@ -20,19 +20,27 @@ says() { # WORDS COMMAND...
 probe=$here/../../../crates/oms-core/src/remote/preflight.sh
 mkdir libs
 g++ -shared -fPIC -x c++ - -o libs/libcuda.so.1 <<'CPP'
-#include <cstring>
+#include <cstdlib>
+#include <cstdio>
 extern "C" {
 int cuInit(int) { return 0; }
 int cudaGetDeviceCount(int *n) { *n = 1; return 0; }
 int cudaSetDevice(int) { return 0; }
-int cuDeviceGetName(char *name, int, int) { std::strcpy(name, "NVIDIA A1000"); return 0; }
+int cuDeviceGetName(char *name, int n, int) {
+    auto model = std::getenv("OMS_TEST_CARD");
+    std::snprintf(name, n, "%s", model ? model : "NVIDIA A1000"); return 0;
+}
 int cudaMemGetInfo(size_t *free, size_t *total) { *free = *total = 512 << 20; return 0; }
 }
 CPP
 ln -s libcuda.so.1 libs/libcudart.so.123
 check_gpu() { CUDA_VISIBLE_DEVICES=0 LD_LIBRARY_PATH="$tmp/libs" bash "$probe" '' "$@"; }
 check_gpu gpus=1 gpu=A1000 vram_mb=256
-! check_gpu gpu=A100 2>/dev/null || fail "A1000 matched A100"
+# The node must accept the same aliases as the placement comparison.
+while IFS=$'\t' read -r card kind expected; do
+    if OMS_TEST_CARD="$card" check_gpu "gpu=$kind" 2>/dev/null; then got=yes; else got=no; fi
+    [ "$got" = "$expected" ] || fail "$card as $kind: expected $expected, got $got"
+done <"$here/../gpu-kinds.tsv"
 ! check_gpu gpus=2 2>/dev/null || fail "accepted too few devices"
 ! check_gpu vram_mb=1024 2>/dev/null || fail "accepted too little memory"
 cp libs/libcuda.so.1 libs/libcudart.so.456

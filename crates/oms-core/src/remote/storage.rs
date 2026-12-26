@@ -145,7 +145,6 @@ async fn one(
         .filter(|r| r.machine == link.name)
         .map(|r| (r.id.clone(), r))
         .collect();
-    let read = |id: &str| store.remote().join(format!("{id}.read")).exists();
     let done = done(store, link.name, |place| match want {
         None => true,
         Some(w) => {
@@ -197,7 +196,7 @@ async fn one(
                         Some("unknown") => Stage::Unknown,
                         again => {
                             let news = matches!(again, Some("again" | "unsure"));
-                            stage(record, there, read(id) && !news, dropped)
+                            stage(record, there, vouched.contains(id) && !news, dropped)
                         }
                     },
                     at,
@@ -301,6 +300,9 @@ pub(super) fn done(store: &Store, machine: &str, of: impl Fn(&str) -> bool) -> S
     let mut done: Vec<String> = all
         .iter()
         .filter(|r| here(&r.machine, &r.place) && local(r, read(&r.id)) == Stage::Read)
+        // A read receipt outlives a deleted or changed local result. Keep its
+        // source available for recovery until another verified fetch or --forget.
+        .filter(|r| r.required.is_empty() || !r.owes_results(store))
         .map(|r| r.id.clone())
         .collect();
     // Read once, and its record dropped since: it was over, and that stays true. After

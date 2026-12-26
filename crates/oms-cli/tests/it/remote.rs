@@ -2158,6 +2158,51 @@ fn a_required_result_has_to_be_here_from_this_run_with_its_original_content() {
 }
 
 #[test]
+fn a_lost_required_result_holds_its_copy_from_the_next_run() {
+    let rig = rig();
+    let text = rig.read(".config/oms/config.toml");
+    rig.config(&format!(
+        "{text}\n[projects.repo.results]\nrequired = [\"out/$OMS_RUN/result.json\"]\nmax_mb = 1"
+    ));
+    // Git would otherwise keep this copy anyway, for its untracked files.
+    rig.put("repo/.gitignore", "out/\n");
+    let script = "mkdir -p out/$OMS_RUN; echo 123 > out/$OMS_RUN/result.json";
+    let first = rig.cli(&["on", "lab", "--", script]);
+    assert!(first.status.success(), "{first:?}");
+    let one = id(&first);
+    // The ignored result came by itself, whole, and its output was read here.
+    let all = manifest(&rig, &one);
+    assert_eq!(all["collected"], "complete", "{all}");
+    let path = format!("out/{one}/result.json");
+    assert_eq!(came(&all, &path), "123\n");
+    // The user loses that local copy; the receipt remains.
+    fs::remove_file(Path::new(all["path"].as_str().unwrap()).join(&path)).unwrap();
+    assert!(
+        rig.home
+            .join(format!(".local/state/oms/remote/{one}.read"))
+            .exists()
+    );
+    // The next run must leave the only remaining copy alone.
+    let second = rig.cli(&["on", "lab", "--", script]);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(manifest(&rig, &id(&second))["collected"], "complete");
+    assert_ne!(
+        place(&second),
+        place(&first),
+        "the unverified result of {one} is still on that copy: {second:?}"
+    );
+    // Attaching the first run verifies its output again, and then the copy is free.
+    let again = rig.cli(&["attach", &one]);
+    assert!(again.status.success(), "{again:?}");
+    let all = manifest(&rig, &one);
+    assert_eq!(all["collected"], "complete", "{all}");
+    assert_eq!(came(&all, &path), "123\n");
+    let third = rig.cli(&["on", "lab", "--", script]);
+    assert!(third.status.success(), "{third:?}");
+    assert_eq!(place(&third), place(&first), "{third:?}");
+}
+
+#[test]
 fn named_results_come_back_and_their_copy_waits() {
     let rig = rig();
     let run_file = rig.home.join("far/scratch/$OMS_RUN.json");
@@ -4244,6 +4289,9 @@ fn preflight_runs_on_the_compute_node_before_the_payload() {
     blocked("other", "VERSION");
     rig.put("far/other/VERSION", "1");
     blocked("other", "readable file");
+    symlink("../samples/x", rig.home.join("far/other/x")).unwrap();
+    blocked("other", "outside dataset");
+    fs::remove_file(rig.home.join("far/other/x")).unwrap();
     rig.put(
         "far/other/x",
         "version https://git-lfs.github.com/spec/v1\noid sha256:abc",
@@ -4275,6 +4323,44 @@ fn preflight_runs_on_the_compute_node_before_the_payload() {
     ]);
     fs::create_dir(rig.home.join("far/empty")).unwrap();
     blocked("samples", "submodules");
+    let before = rig.read("far/slurm/calls").matches("sbatch").count();
+    for (body, message) in [
+        ("# only comments\n".to_owned(), "no commands"),
+        ("echo x\n".repeat(150_000), "1 MiB"),
+    ] {
+        fs::write(rig.repo.join("job.sh"), format!("{header}{body}")).unwrap();
+        let rejected = rig.cli(&[
+            "on",
+            "lab",
+            "--submit",
+            "--require",
+            "program=bash",
+            "--",
+            "--time=1:00:00",
+            "job.sh",
+        ]);
+        assert!(
+            !rejected.status.success() && err(&rejected).contains(message),
+            "{rejected:?}"
+        );
+    }
+    assert_eq!(
+        rig.read("far/slurm/calls").matches("sbatch").count(),
+        before
+    );
+    let before = connections(&rig);
+    for args in [
+        vec!["--require", "dataset=x"],
+        vec!["--data", "samples@1", "--require", "dataset=/x"],
+        vec!["--data", "samples@1", "--require", "dataset=../other/x"],
+    ] {
+        let bad = rig.cli(&[&["on", "lab"][..], &args, &["--", "true"]].concat());
+        assert!(
+            !bad.status.success() && err(&bad).contains("relative to that dataset"),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(connections(&rig), before);
     let bad = rig.cli(&["on", "lab", "--require", "gpus=0", "--", "true"]);
     assert!(!bad.status.success());
     let good = rig.cli(&["on", "lab", "--require", "file=a.txt", "--", "echo ran"]);

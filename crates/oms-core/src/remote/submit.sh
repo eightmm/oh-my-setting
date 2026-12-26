@@ -24,14 +24,22 @@ ${args[i+1]}"; break ;;
 				echo 'OMS preflight requires a sh/bash script or --wrap and --option=value' >&2
 				return 2
 			}
-			[ "$(stat -Lc %s -- "$script")" -le 1048576 ] || return 2
+			local size
+			size=$(stat -Lc %s -- "$script") || return 2
+			[ "$size" -le 1048576 ] || {
+				echo 'OMS preflight accepts batch scripts up to 1 MiB' >&2
+				return 2
+			}
 			temp=$(mktemp -d) || return 2
 			trap 'rm -f -- "$temp/${script##*/}"; rmdir -- "$temp"' EXIT
 			args[i]="$temp/${script##*/}"
 			OMS_GUARD=$guard awk '
 				!inserted && !/^[[:space:]]*(#|$)/ { print ENVIRON["OMS_GUARD"]; inserted=1 }
 				{ print }
-				END { if (!inserted) exit 2 }' <"$script" >"${args[i]}" || return 2
+				END { if (!inserted) {
+					print "OMS preflight: batch script contains no commands" > "/dev/stderr"
+					exit 2
+				} }' <"$script" >"${args[i]}" || return 2
 			break ;;
 		esac
 	done

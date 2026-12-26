@@ -139,7 +139,9 @@ oms on hpc --submit --data samples@1 --require dataset=x --require results_mb=10
   --require gpus=1 --require vram_mb=8192 -- --gpus=1 --time=00:10:00 train.sh
 ```
 
-`file` and `dataset` reject missing files and LFS pointers. `dir` expects a nonempty
+`file` and `dataset` reject missing files and LFS pointers. `dataset=FILE` requires
+`--data` and a relative path that resolves inside the selected dataset. For a file
+elsewhere use `file=PATH`. `dir` expects a nonempty
 directory. `scratch_mb` checks free MiB on `$OMS_SCRATCH` (otherwise `$TMPDIR` or
 `/tmp`), `results_mb` on the current directory. Only GPU checks (`gpu=MODEL`,
 `gpus=COUNT`, `vram_mb=FREE`) need Python 3 and a loadable CUDA driver and runtime.
@@ -190,7 +192,10 @@ back with a matching checksum. Missing, changed, oversized or provisional files 
 collection partial. The manifest records the sent code tree, project, submission, remote
 timestamps and local file identity. OMS checks that identity including change time
 before trusting a previous digest, even if the file size and modification time match.
-Old manifests without that information require a fresh hash.
+Old manifests without that information require a fresh hash. If a required file
+is lost or changed locally while its run record is retained, the original remote
+copy is kept out of reuse. Move a changed file aside and use `oms attach ID` to
+fetch it again, or explicitly give up recovery with `oms attach ID --forget`.
 
 What you delete after the output was read does not come back by itself; `attach ID --get PATTERN` fetches it.
 

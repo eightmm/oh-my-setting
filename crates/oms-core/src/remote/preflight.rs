@@ -10,7 +10,7 @@ pub(super) fn guards(asked: &Asked<'_>, resume: Option<&super::related::Resume>)
     if required.len() > 32 {
         return Err(Failure::invalid("at most 32 requirements"));
     }
-    let mut args = sh(data.unwrap_or(""));
+    let mut args = sh(asked.data.unwrap_or(""));
     let mut unique = std::collections::BTreeSet::new();
     for spec in required {
         let (key, value) = spec.split_once('=').unwrap_or(("", ""));
@@ -22,7 +22,18 @@ pub(super) fn guards(asked: &Asked<'_>, resume: Option<&super::related::Resume>)
                         .is_ok_and(|n| n > 0 && n.to_string() == value)
             }
             "program" => !value.starts_with('-') && !value.contains(char::is_whitespace),
-            "file" | "dir" | "dataset" => true,
+            "file" | "dir" => true,
+            "dataset" => {
+                if asked.data.is_none()
+                    || value.starts_with('/')
+                    || value.split('/').any(|part| part == "..")
+                {
+                    return Err(Failure::invalid(
+                        "--require dataset=FILE needs --data and a path relative to that dataset",
+                    ));
+                }
+                true
+            }
             "gpu" => unique.insert(key),
             _ => false,
         };
