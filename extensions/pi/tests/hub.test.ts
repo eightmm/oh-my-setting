@@ -716,6 +716,20 @@ test("a narrow Hub shows the whole error, and the keys that confirm a schedule's
 	}
 });
 
+test("the Hub warns before applying a superseded patch", async (t) => {
+	const h = open([{ ...written, verdict: "superseded" }], { "agent.patch": patch });
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	assert.match(h.text(), /verdict: superseded/);
+	assert.doesNotMatch(h.text(), /a apply/);
+	await h.press("d");
+	assert.doesNotMatch(h.text(), /a apply/);
+	await h.press("a");
+	assert.match(h.text(), /Superseded.*Apply patch w1/);
+	await h.press("n");
+	assert.ok(!h.calls.some(([m]) => m === "history.undo"));
+});
+
 test("a patch whose verify command failed is marked, not offered, and applied only after a warning", async (t) => {
 	const verified = { command: "cargo test", passed: false, exit_code: 101, tail: "test a ... FAILED" };
 	const failed = { ...written, verified };

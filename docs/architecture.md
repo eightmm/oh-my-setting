@@ -127,9 +127,14 @@ tools and their rules grows.
 
 A follow-up (`continue_run`) names the run it goes on with in `continues`. After a run that
 changed files it writes too, from what that run left, also after a timeout, a failed check
-or a limit ([providers](providers.md)). Its patch holds the earlier changes, so when it succeeds the
-earlier patch, if nobody decided on it, is marked `superseded`. That run's record is kept while
-the follow-up works.
+or a limit ([providers](providers.md)). OMS keeps the earlier records while the follow-up
+works. Once it succeeds and any requested check passes, its combined patch supersedes
+the earlier patches that nobody applied or judged. Undoing all the earlier edits leaves
+no patch to apply. It still counts as a change, so a usage limit at that point ends the run.
+
+Pi can steer a live worker with another task for the same action and compatible access.
+A review always goes through admission so it gets a fresh diff when it starts. A writer's
+patch can be checked with `verify` after it finishes.
 
 A follow-up to a run that still works waits (`waiting`) and starts when that run
 succeeds; if it ends otherwise, so does the follow-up. A queued run that every
@@ -194,9 +199,12 @@ in the same sandbox around its repository, with `/bin/sh` and the sandbox's own
 environment, where it can be made (`job.start` with `sandbox`, which fails the job
 rather than run it outside), still only once the user approved it. Where that sandbox
 cannot be made the run returns its patch with the route note `verify did not run: …` and why, and
-`verified` stays empty. Where a `verified` record says the command
-failed, the extension leaves the patch out of what it offers the model, and the
-Agent Hub asks once more before applying it. A Claude worker can take
+`verified` stays empty. A run with a requested check and no result reports
+`verify_pending: true`. The command stays in the private record until the check
+has a result. If it was redacted, a follow-up requires a new command and recovery
+cannot automatically restart a waiting run with it. A failed or missing check keeps
+the patch available for inspection. The user can still apply it after a warning
+in the Agent Hub. A Claude worker can take
 an instruction at once, because its stdin stays open until its final event. One
 that arrives after the last answer gets a turn of its own, and the report keeps
 both answers.
@@ -229,7 +237,9 @@ own checks itself and to run those that bear on the claim.
 When the attempt that ran ends, its route says how independent it was, by the models
 both runs served: `independent of …: another vendor than its author`, `not independent:
 same vendor as the author of …`, `not independent: the same model as …`, or that a vendor
-is not known. A selector like `auto` is not a model identity, nor does an agy
+is not known. A match with any contributor rules out independence. Otherwise,
+if a contributor's vendor is unknown or an earlier record has expired, independence
+is unknown. A selector like `auto` is not a model identity, nor does an agy
 login establish that Google served the model. Kiro and agy can name one Claude
 version with a dot or a dash. OMS treats those as the same model, and flags
 different versions of the same named Claude series as the same family. Other
@@ -831,7 +841,8 @@ protection; after upgrading, reload the extension and use the matching core.
 A criterion is `{text, command, worker}`, the last two optional. For example,
 “wait for this worker and check the integrated fix” names the existing worker's
 run ID **and** a command. The worker must belong to this session and directory,
-succeed before the check and not be rejected or superseded. The command records
+succeed before the check and not be rejected or superseded. Its own `verify`
+command, if requested, must also have passed. The command records
 which required workers had succeeded **before launch**. Equal timestamps or a
 legacy record lacking that observation do not prove the order. At tick time OMS
 previews any implementation patch without applying it: the full change must

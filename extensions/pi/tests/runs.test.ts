@@ -26,6 +26,18 @@ run("a review can cover commits and says when there is nothing to see", async (r
 	await assert.rejects(r.tool("oms_agents", { action: "ask", task: "x", base: main }), /belongs to a review/);
 });
 
+run("a second review of a live review sees the new diff when it starts", async (r) => {
+	const review = { action: "review", background: true };
+	const { id } = (await r.tool("oms_agents", { ...review, task: "FAKE=gate", provider: "claude" })).details;
+	await until("the first review starts", () => existsSync(join(r.home, "task.claude")));
+	const next = await r.tool("oms_agents", { ...review, id, task: "look again" });
+	assert.deepEqual([next.details.run.status, next.details.run.continues], ["waiting", id]);
+	writeFileSync(join(r.repo, "a.txt"), "changed meanwhile\n");
+	writeFileSync(join(r.home, "open"), "");
+	await until("the second review ends", () => r.messages.some(({ message }) => message.content.includes(next.details.id)));
+	assert.match(readFileSync(join(r.home, "task.claude"), "utf8"), /Re-review the current change[^]*\+changed meanwhile/);
+});
+
 run("a follow-up reaches a working claude at once and waits for another one", async (r) => {
 	const ask = { action: "ask", background: true };
 	const start = async (task: string, provider: string) => {
@@ -91,6 +103,8 @@ run("a follow-up to a write run that still works is told to it, or refused with 
 	};
 	const claude = await start("claude", "FAKE=steer");
 	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
+	await assert.rejects(r.tool("oms_agents", { action: "review", task: "look", id: claude }), /start a verify of it/);
+	await assert.rejects(r.tool("oms_agents", { ...write, task: "look", id: claude, base: "" }), /belongs to a review/);
 	// An explicit read-only request cannot go to a worker that can still write.
 	await assert.rejects(r.tool("oms_agents", { ...write, write: false, task: "inspect only", id: claude }), /its follow-up writes too/);
 	assert.ok(!existsSync(join(r.home, "more.claude")), "the read-only instruction did not reach the writer");
@@ -107,6 +121,13 @@ run("a follow-up to a write run that still works is told to it, or refused with 
 	await until("both results", () => r.calls().length === 3);
 	assert.match(r.calls()[2] ?? "", /resume s-codex/);
 	await until("they came", () => r.messages.map(({ message }) => message.content).join().includes(next.details.run.id));
+});
+
+run("a live verifier cannot take a delegate's task as an instruction", async (r) => {
+	const { id } = (await r.tool("oms_agents", { action: "verify", task: "FAKE=steer", provider: "claude", background: true })).details;
+	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
+	await assert.rejects(r.tool("oms_agents", { action: "delegate", id, task: "implement it" }), /start a new verify/);
+	assert.ok(!existsSync(join(r.home, "more.claude")));
 });
 
 run("a follow-up arrives under any id Pi gives a call, once for each", async (r) => {
@@ -1445,6 +1466,16 @@ run("an agent's patch is listed, applied and removed again", async (r) => {
 	assert.match(body(await r.tool("oms_changes", { id, action: "apply" })), /^Applied, recorded as c/);
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "changed\n");
 	assert.match(body(await r.tool("oms_changes", { id, action: "undo" })), /^Undone/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+});
+
+run("a superseded patch stays inspectable and is marked in the list and diff", async (r) => {
+	const { id } = (await r.tool("oms_agents", { action: "delegate", write: true, provider: "codex", task: "FAKE=editquota" })).details;
+	const next = await r.tool("oms_agents", { action: "delegate", id, provider: "claude", task: "finish FAKE=look" });
+	const listed = body(await r.tool("oms_changes", {})).split("\n");
+	assert.ok(listed[1]?.startsWith(next.details.id) && !listed[1].includes("superseded"));
+	assert.ok(listed[2]?.startsWith(id) && listed[2].includes("superseded"));
+	assert.match(body(await r.tool("oms_changes", { id })), /Superseded[^]*\+changed/);
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 });
 

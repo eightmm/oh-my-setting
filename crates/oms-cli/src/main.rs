@@ -1285,6 +1285,7 @@ fn provider_short(p: &Status) -> String {
 
 fn report(run: &RunRecord, text: &str) {
     let replaced = run.verdict == Some(Verdict::Superseded);
+    let pending = run.pending_verify.is_some();
     say!("{}\n", run_line(run));
     say!("{}", if text.is_empty() { &run.summary } else { text });
     if let Some(patch) = &run.patch {
@@ -1292,27 +1293,42 @@ fn report(run: &RunRecord, text: &str) {
             "\nchanged: {}\npatch:   {patch}",
             run.changed_files.join(", ")
         );
-        match (&run.verified, &run.root) {
-            _ if replaced => {}
-            (Some(v), _) if !v.passed => say!(
-                "verify:  failed ({}): {}\n{}\n{}Not offered for applying.",
+    }
+    if let Some(v) = &run.verified {
+        if v.passed {
+            say!("verify:  passed: {}", v.command);
+        } else {
+            say!(
+                "verify:  failed ({}): {}\n{}",
                 v.exit_code
                     .map_or("no exit code".into(), |c| format!("exit {c}")),
                 v.command,
                 v.tail,
-                v.hint.as_ref().map_or(String::new(), |h| format!("{h}\n"))
-            ),
-            (verified, Some(root)) => {
-                if let Some(v) = verified {
-                    say!("verify:  passed: {}", v.command);
-                }
-                say!("apply:   git -C '{root}' apply '{patch}'");
+            );
+            if let Some(hint) = &v.hint {
+                say!("{hint}");
             }
-            _ => {}
         }
     }
     if let Some(log) = &run.log {
         say!("\nfull output: {log}");
+    }
+    if pending && !run.status.is_live() {
+        let why = run
+            .route
+            .iter()
+            .find(|r| r.starts_with("verify did not run: "));
+        say!("\n{}", why.map_or("verify did not run", String::as_str));
+    }
+    if let (Some(patch), Some(root)) = (&run.patch, &run.root)
+        && !replaced
+        && run.of.is_none()
+    {
+        if run.check_satisfied() {
+            say!("apply:   git -C '{root}' apply '{patch}'");
+        } else {
+            say!("Not offered for applying.");
+        }
     }
     for note in run.route.iter().filter(|r| r.starts_with("continues ")) {
         say!("\n{note}");
@@ -1326,7 +1342,7 @@ fn report(run: &RunRecord, text: &str) {
     } else if let Some(at) = from
         && run.mode == Mode::Write
         && run.action == Action::Delegate
-        && (run.status != RunStatus::Succeeded || run.verified.as_ref().is_some_and(|v| !v.passed))
+        && (run.status != RunStatus::Succeeded || !run.check_satisfied())
     {
         say!(
             "\ngo on:   cd '{at}' && oms run --continue {} 'what is left'",
@@ -1344,7 +1360,11 @@ fn report(run: &RunRecord, text: &str) {
         && run.status == RunStatus::Succeeded
     {
         // Small models sometimes report an edit they never made.
-        say!("\nNo file was changed, whatever the report says.");
+        if run.continues.is_some() {
+            say!("\nNo changes remain to apply.");
+        } else {
+            say!("\nNo file was changed, whatever the report says.");
+        }
     }
 }
 

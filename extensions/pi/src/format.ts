@@ -132,6 +132,13 @@ export function likely(run: Run): string {
 	return ` Likely ${found.cause.replace("_", "-")}${found.evidence ? `: ${found.evidence}` : ""}.${advice ? ` ${advice}` : ""}`;
 }
 
+export const SUPERSEDED = "Superseded by a later run.";
+
+export function checkWarning(run: Run): string | undefined {
+	if (run.verify_pending && !isLive(run)) return "did not run";
+	return run.verified?.passed === false ? "failed" : undefined;
+}
+
 /** What OMS itself knows about a finished run. `whole` says that all its command printed is read with it, so its log is not named. */
 export function facts(run: Run, whole = false): string {
 	const code = run.exit_code === null ? "" : ` · exit code ${run.exit_code}`;
@@ -155,11 +162,14 @@ export function facts(run: Run, whole = false): string {
 		}
 	}
 	const checked = run.verified;
+	const warning = checkWarning(run);
 	const replaced = run.verdict === "superseded";
 	if (checked) {
 		out.push(`Its verify command ${checkOutcome(checked)} in its copy: ${checked.command.replace(/\s+/g, " ").slice(0, 200)}`);
 		if (!checked.passed && checked.tail) out.push(quote(checked.tail, run));
 		if (checked.hint) out.push(checked.hint);
+	} else if (warning && !run.route.some((r) => r.startsWith("verify did not run: "))) {
+		out.push(`Its verify command ${warning}.`);
 	}
 	if (run.patch) {
 		out.push(
@@ -168,8 +178,8 @@ export function facts(run: Run, whole = false): string {
 		);
 		if (run.of) out.push(`It wrote this checking ${run.of}: a by-product of the check, not a change to adopt.`);
 		else if (run.applied_at) out.push("oms_changes can undo that.");
-		else if (replaced) out.push("Superseded: a later run took its place.");
-		else if (checked && !checked.passed) out.push("So it is not offered for applying; the user can still apply it in the Agent Hub (/oms).");
+		else if (replaced) out.push(SUPERSEDED);
+		else if (warning) out.push("This patch is not offered for applying. The user can still apply it in the Agent Hub (/oms).");
 		else if (run.root) {
 			out.push(
 				`Inspect with oms_changes id ${run.id} from ${run.root}. If authorized, use action apply after review.`,
@@ -177,7 +187,7 @@ export function facts(run: Run, whole = false): string {
 			);
 		}
 	}
-	const undone = !replaced && (run.root || run.continues) && (run.status !== "succeeded" || (checked && !checked.passed));
+	const undone = !replaced && (run.root || run.continues) && (run.status !== "succeeded" || warning);
 	if (run.action === "delegate" && run.mode === "write" && !isLive(run) && undone) {
 		out.push("What is left can go to this run's id: it goes on with its files and conversation, or its files with another provider.");
 	}
@@ -185,7 +195,7 @@ export function facts(run: Run, whole = false): string {
 		out.push(`Not in a patch as written (Git exclusions, conversions or cache): ${run.left_out.join(", ")}. Kept in ${run.kept}`);
 	} else if (!run.patch && run.action === "delegate" && run.mode === "write" && run.status === "succeeded") {
 		// Small models sometimes report an edit they never made.
-		out.push("No file was changed, whatever the report says.");
+		out.push(run.continues ? "No changes remain to apply." : "No file was changed, whatever the report says.");
 	}
 	if (run.action === "job") {
 		if (run.log && !run.summary) out.push("It printed nothing.");

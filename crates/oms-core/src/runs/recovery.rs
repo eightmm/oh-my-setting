@@ -377,6 +377,13 @@ impl Manager {
                 e.column()
             )
         })?;
+        if request
+            .verify
+            .as_ref()
+            .is_some_and(|cmd| cmd.contains(scrub::MARK))
+        {
+            return Err("the saved verify command was redacted, so it was not started again. Supply a new verify command".into());
+        }
         if unpaid && !self.cfg.billing.never_pay {
             return Err(
                 "a scheduled run goes on only where nothing can be paid, which this process does not promise".into(),

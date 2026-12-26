@@ -154,9 +154,12 @@ say that the work used it. A live haiku run did use one.
 **Going on with a run that changed files.** A follow-up starts in a new copy with
 the changes of the run before it and returns one patch with both, against the files
 that the first one started from. Where those changes are in the user's files already, it
-starts from these; where the run before it never got a copy, from the nearest one that did.
-A check (`verify`) that this one had runs again unless another is named, and the worker is
-told if it had failed. Claude and Codex go on in their conversation (tried with 2.1.352 and
+starts from these. If the run never got a copy, OMS uses the nearest one that did.
+If the snapshot of a completed copy is lost, OMS stops before launching another worker.
+The follow-up inherits the requested `verify` command even when the worker stopped
+before the check ran. Supply a new command with `--verify` to replace it or if OMS
+could only keep a redacted copy. The worker sees the end of a failed check's output.
+Claude and Codex go on in their conversation (tried with 2.1.352 and
 0.178.0: a killed session resumed in another folder of the repository and kept what
 it knew; `codex exec resume` starts its commands in the old folder unless `--cd` names
 the new one). agy (1.6.4) resumes too, but its shell stays in the folder that is gone.

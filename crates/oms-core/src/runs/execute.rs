@@ -30,9 +30,13 @@ impl Manager {
             ));
         }
         let mode = call.req.mode();
-        let goes_on = call.req.continue_run.as_deref();
-        let goes_on = goes_on.and_then(|id| self.worked(id));
+        let goes_on = call
+            .req
+            .continue_run
+            .as_deref()
+            .filter(|_| mode == Mode::Write);
         let mut left = "No changes were left so far";
+        let mut inherited = None;
         let checkout = match mode {
             Mode::Write => {
                 let at = self.store.worktree(call.id);
@@ -40,17 +44,22 @@ impl Manager {
                 let from = Path::new(&call.req.cwd);
                 let mut base = lock(&self.live).get(call.id).and_then(|l| l.from.clone());
                 if let Some(of) = call.req.of.as_deref().filter(|_| base.is_none()) {
-                    base = self.files_of(of, &at).await?;
+                    base = self
+                        .files_of(&self.get(of)?, &at)
+                        .await?
+                        .map(|(files, _)| files);
                 }
                 // Goes on from what an earlier run left, and returns that too.
                 let mut whole = None;
-                if let Some(first) = &goes_on {
+                if let Some(id) = goes_on {
+                    // The record or its base may have disappeared while this run waited.
+                    let first = self.worked(id)?;
                     if self.in_place(&first.id).await {
                         left = "The changes so far were put into the original, and your copy \
                                 holds its files as they are now";
-                    } else if first.patch.is_some() {
-                        base = self.files_of(&first.id, &at).await?;
-                        whole = self.store.base(&first.id);
+                    } else if let Some((files, original)) = self.files_of(&first, &at).await? {
+                        base = Some(files);
+                        whole = Some((first.id, original));
                         left = "The changes so far are in your copy, committed";
                     }
                 }
@@ -63,11 +72,9 @@ impl Manager {
                     let text = "cancelled on request";
                     return Err(Failure::new(FailureKind::Cancelled, text));
                 };
-                if let Some(base) = whole {
-                    copy.base = base.trim().into();
-                    let first = goes_on.as_ref().map_or("", |r| &r.id);
-                    let note = format!("continues {first}: this patch holds its changes too");
-                    self.update(call.id, |run| run.route.push(note));
+                if let Some((first, base)) = whole {
+                    copy.base = base;
+                    inherited = Some(first);
                 }
                 self.store.copied(call.id, &copy.base)?;
                 let skipped = copy.skipped.join(", ");
@@ -289,6 +296,11 @@ impl Manager {
             Some(copy) => self.keep_change(&mut run, copy, verify).await,
             None => Ok(()),
         };
+        if let Some(first) = inherited.filter(|_| run.patch.is_some()) {
+            run.route.push(format!(
+                "continues {first}: this patch holds its changes too"
+            ));
+        }
         run.route.retain(|note| !note.starts_with("overlap: "));
         run.route.extend(self.overlaps(&run, true).await);
         // Instructions given and entries logged meanwhile are only on the live copy.

@@ -339,6 +339,8 @@ pub fn view(run: &RunRecord) -> Value {
         map.remove("child");
         map.remove("patch_identity");
         map.remove("local_config");
+        map.remove("pending_verify");
+        map.insert("verify_pending".into(), run.pending_verify.is_some().into());
         map.insert("task".into(), crate::scrub::head(&run.task, 400).into());
     }
     row

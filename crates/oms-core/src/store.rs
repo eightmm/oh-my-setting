@@ -101,8 +101,19 @@ pub fn plain_id(id: &str) -> bool {
 
 fn read_record(id: &str, dir: PathBuf) -> Result<RunRecord> {
     let text = fs::read(dir.join("run.json"))?;
-    serde_json::from_slice(&text)
-        .map_err(|e| Failure::new(FailureKind::Unknown, format!("run {id}: {e}")))
+    let mut run: RunRecord = serde_json::from_slice(&text)
+        .map_err(|e| Failure::new(FailureKind::Unknown, format!("run {id}: {e}")))?;
+    // Older records kept the sandbox refusal but lost the command.
+    if run.verified.is_none()
+        && run.pending_verify.is_none()
+        && run
+            .route
+            .iter()
+            .any(|note| note.starts_with("verify did not run: "))
+    {
+        run.pending_verify = Some(crate::scrub::MARK.into());
+    }
+    Ok(run)
 }
 
 /// What says whether a run needs recovery, also in a record of a later version that this

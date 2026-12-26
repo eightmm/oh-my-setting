@@ -366,19 +366,21 @@ impl Manager {
                     "run {id} changed files, so its follow-up writes too, in a copy"
                 )));
             }
+            let pending = old.pending_verify.take();
             if !old.status.is_live() {
-                old = self.worked(id).ok_or_else(|| {
-                    Failure::invalid(format!("run {id} never began to work; start a new run"))
-                })?;
-                if !self.store.is_collected(&old.id) && self.store.worktree(&old.id).exists() {
+                old = self.worked(id)?;
+            }
+            if req.verify.is_none() {
+                // A check may still be due, even if the worker ran out of time.
+                let check = pending
+                    .or_else(|| old.pending_verify.take())
+                    .or_else(|| old.verified.take().map(|v| v.command));
+                if check.as_ref().is_some_and(|cmd| cmd.contains(scrub::MARK)) {
                     return Err(Failure::invalid(format!(
-                        "the changes of run {} could not be collected; see its result",
-                        old.id
+                        "the full verify command of run {id} was not kept. Please supply a new verify command"
                     )));
                 }
-                // What was checked stays checked.
-                let check = old.verified.as_ref().map(|v| v.command.clone());
-                req.verify = req.verify.take().or(check);
+                req.verify = check;
             }
             (req.action, req.mode) = (Action::Delegate, Some(Mode::Write));
             req.cwd.clone_from(&old.cwd);
@@ -440,14 +442,19 @@ impl Manager {
     /// Whether another run took over the conversation that `id` left: then it is no longer
     /// about these files. Of two that wait to, the first may.
     pub(super) fn went_on(&self, id: &str, session: &str, me: Option<&str>) -> bool {
-        let runs = self.list(None, 200).unwrap_or_default();
-        let mut others = runs
-            .iter()
-            .filter(|r| r.continues.as_deref() == Some(id) && Some(r.id.as_str()) != me);
-        others.any(|r| {
-            r.provider_session.as_deref() == Some(session)
-                || r.status.is_live() && me.is_none_or(|me| r.id.as_str() < me)
-        })
+        // Unrelated jobs must not push the run that used the session out of sight.
+        // If its history cannot be checked, use the files in a fresh conversation.
+        const LIMIT: usize = 200;
+        let Ok(others) = self.matching(None, LIMIT + 1, |r| {
+            r.continues.as_deref() == Some(id) && Some(r.id.as_str()) != me
+        }) else {
+            return true;
+        };
+        others.len() > LIMIT
+            || others.iter().any(|r| {
+                r.provider_session.as_deref() == Some(session)
+                    || r.status.is_live() && me.is_none_or(|me| r.id.as_str() < me)
+            })
     }
 
     /// The session for a follow-up that was sent while its run still worked. It
@@ -494,6 +501,7 @@ impl Manager {
             owner: self.me.clone(),
             of: req.of.clone(),
             continues: req.continue_run.clone(),
+            pending_verify: req.verify.as_deref().map(super::changes::saved_check),
             task_kind: req.requirements.task_kind.clone(),
             local_only: self.local_only(req),
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)

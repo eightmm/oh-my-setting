@@ -170,7 +170,8 @@ run("a background batch arrives as one message and its parts go in together, nam
 	const batch = new RegExp(`r\\w+, r\\w+ \\(batch ${id}\\)`);
 	assert.match(summary ?? "", batch);
 	assert.match(body(await r.tool("oms_status", { about: "recap" })), batch);
-	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`files \\(batch ${id}\\)`));
+	const patches = body(await r.tool("oms_changes", {})).split("\n");
+	assert.equal(patches.filter((line) => line.endsWith(`1 file (batch ${id})`)).length, 2);
 	assert.equal(told.match(/^Text of another agent up to \w{8}:/gm)?.length, 3, "one marked summary per part, including the failure");
 	assert.match(told, new RegExp(`Part 1: succeeded\n[^]*Part 2: failed, tried 2 times\n[^]*Part 3: succeeded\n[^]*Parts 1, 3 of 3 \\(not 2: failed\\) fit together: inspect with oms_changes id ${id} before applying`));
 	assert.equal(existsSync(join(r.repo, "x")), false, "nothing is applied before it is asked for");
@@ -370,6 +371,14 @@ run("delegate rejects a verify it cannot run instead of dropping it", async (r) 
 	await assert.rejects(delegate({ write: false, verify: "true" }), /`verify` belongs to a write run/);
 	await assert.rejects(delegate({ write: true, verify: "" }), /`verify` must be 1 to \d+ bytes/);
 	assert.deepEqual(r.calls(), []);
+});
+
+run("a writer that stops before its check keeps the patch behind a warning", async (r) => {
+	const result = await r.tool("oms_agents", { action: "delegate", task: "FAKE=editquota", provider: "codex", write: true, verify: "exit 6" });
+	assert.equal(result.details.run.verify_pending, true);
+	assert.match(body(result), /verify command did not run[^]*not offered for applying/);
+	await assert.rejects(r.tool("oms_changes", { id: result.details.id, action: "apply" }), /verify command .* did not run/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 });
 
 // A verify runs only in the OMS sandbox.

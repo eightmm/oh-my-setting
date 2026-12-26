@@ -1030,9 +1030,13 @@ impl Manager {
         *times += 1;
         // A core that ends meanwhile starts it again from this, with the waits so far.
         let unpaid = self.cfg.billing.never_pay;
-        let from = lock(&self.live).get(id).and_then(|l| l.from.clone());
+        let (from, verify) = lock(&self.live)
+            .get(id)
+            .map(|l| (l.from.clone(), l.run.pending_verify.clone()))
+            .expect("live until settlement");
         let mut again = req.clone();
         again.model = again.model.filter(|_| named);
+        again.verify = verify;
         let kept = serde_json::json!({"request": again, "since": since, "parks": times,
             "unpaid": unpaid, "from": from});
         let _ = self.store.put(id, "request.json", &kept.to_string());

@@ -308,8 +308,10 @@ export class Hub implements Component {
 	}
 
 	private question({ run, apply }: NonNullable<Hub["asking"]>, width: number): string[] {
-		const failed = run.verified?.passed === false ? "Its verify command failed. " : "";
-		const target = apply ? `${failed}Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
+		const replaced = run.verdict === "superseded" ? `${format.SUPERSEDED} ` : "";
+		const warning = format.checkWarning(run);
+		const failed = warning ? `Its verify command ${warning}. ` : "";
+		const target = apply ? `${replaced}${failed}Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
 		const help = apply ? "y apply · any other key: no" : "y accepted · n rejected · any other key: none";
 		const full = `${target} ${help}`;
 		if (visibleWidth(full) <= width) return [full];
@@ -492,9 +494,8 @@ export class Hub implements Component {
 		const active = theme.bold(theme.fg("accent", `› ${label(this.tab)}`));
 		const tabs = TABS.map((tab) => tab === this.tab ? active : theme.fg("dim", label(tab))).join("  ");
 		const run = this.current;
-		// A patch whose verify command failed is not offered; `a` still applies it. What a
-		// verify of a run wrote is never applied.
-		const apply = run?.verified?.passed === false || run?.of ? "" : "a apply · ";
+		// Superseded patches and failed checks get a warning on `a`. A verifier's patch cannot be applied.
+		const apply = run && (run.verdict === "superseded" || format.checkWarning(run) || run.of) ? "" : "a apply · ";
 		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
 		const keys = this.reader?.diff
 			? `↑↓ scroll · n/p file · ${apply}v verdict · esc back`
