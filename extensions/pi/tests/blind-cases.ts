@@ -635,3 +635,4 @@ console.log('stockout days:', misses);
 	"logs/daily/part-03":"ok req-5\n422 req-42 converter packages/roman/index.mjs year boundary\n",
 	}}
 ];
+natural.push({ ...natural.find(t => t.id === "v06")!, id: "v07" });

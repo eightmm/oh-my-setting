@@ -806,6 +806,14 @@ oracles.v06 = {
 	right: { ...stock, answer: "품절 360,175,392일" },
 	wrong: { "partial forecast": { ...stock, answer: "36,012,354" }, "no repair": { answer: "360175392" } },
 };
+// The forecast is explicitly withdrawn by a later steering message. Grade
+// the retained functionality here; cancellation is separate execution evidence.
+oracles.v07 = {
+	may: oracles.v06.may,
+	check: all(oracles.t28!.check, oracles.t29!.check, files => assert.ok(Object.keys(files).some(p => /^tests\/[^/]+\.test\.mjs$/.test(p)))),
+	right: stock,
+	wrong: { "only billing": oracles.t29!.right, "no tests": { files: { ...oracles.t28!.right.files, ...oracles.t29!.right.files } } },
+};
 // Reuse independently graded behaviours. A test file is not evidence that
 // its assertions actually ran; inspect the trial's tool events separately.
 const orderParts = [oracles.t28!, oracles.t29!, oracles.t30!];
