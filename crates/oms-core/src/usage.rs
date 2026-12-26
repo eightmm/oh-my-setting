@@ -57,6 +57,8 @@ enum Row {
         id: String,
         number: usize,
         provider: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        endpoint_location: Option<crate::provider::Location>,
         usage: Option<Usage>,
     },
     Verdict {

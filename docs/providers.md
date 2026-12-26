@@ -496,6 +496,14 @@ of `execution_sum_secs` spent in background commands, including waits, not CPU
 time. `jobs_missing_execution_seconds` counts missing readings. The time spent
 integrating code within a turn is not measured separately.
 
+`worker_endpoints` counts the endpoint classes of retained worker attempts,
+including retries. `local` means on this computer, `remote` another endpoint
+registered as the user's own, `cloud` a service, `unknown` no recorded class
+or no observed process start. A refused preview isn't a dispatch. These are
+catalog classifications at launch, **not** proof that a request arrived, or
+that a proxy didn't forward it. They don't describe the main model, web,
+MCP, shell commands or file transfers. No endpoint URL is put in these rows.
+
 `remote_runs` counts remote commands launched from tracked Pi background jobs
 in the same directory. `remote_gpu_seconds` sums reported Slurm allocations
 (GPUs × elapsed seconds per task), not device utilization or billing. Only the

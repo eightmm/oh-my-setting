@@ -3,6 +3,7 @@
 use super::{Row, append, identifier, lines, place, record};
 use crate::{
     config::RequestLimits,
+    provider::Location,
     store::Store,
     types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus, Usage},
 };
@@ -138,7 +139,13 @@ pub(crate) fn remote(
     }
 }
 
-pub(crate) fn attempt(store: &Store, root: &str, run: &RunRecord, usage: Option<&Usage>) {
+pub(crate) fn attempt(
+    store: &Store,
+    root: &str,
+    run: &RunRecord,
+    endpoint_location: Option<Location>,
+    usage: Option<&Usage>,
+) {
     record(
         store,
         &Row::Attempt {
@@ -146,6 +153,7 @@ pub(crate) fn attempt(store: &Store, root: &str, run: &RunRecord, usage: Option<
             id: run.id.clone(),
             number: run.attempts.len(),
             provider: run.provider.clone(),
+            endpoint_location,
             usage: usage.cloned(),
         },
     );
@@ -196,6 +204,15 @@ impl Tokens {
     }
 }
 
+/// Dispatch destinations, not proof of where a service ultimately computed.
+#[derive(Clone, Default, PartialEq, Debug, Serialize)]
+struct Endpoints {
+    local: usize,
+    remote: usize,
+    cloud: usize,
+    unknown: usize,
+}
+
 #[derive(Clone, Default, PartialEq, Debug, Serialize)]
 pub struct Summary {
     request_root: String,
@@ -223,6 +240,7 @@ pub struct Summary {
     remote_observed_tasks: usize,
     remote_observed_tasks_missing_gpu_seconds: usize,
     attempts: usize,
+    worker_endpoints: Endpoints,
     attempts_missing_tokens: usize,
     cancellations: usize,
     continuations: usize,
@@ -324,9 +342,10 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
                 id,
                 number,
                 usage,
+                endpoint_location,
                 ..
             }) if request_root == root => {
-                attempts.insert((id, number), usage);
+                attempts.insert((id, number), (usage, endpoint_location));
             }
             _ => {}
         }
@@ -440,7 +459,14 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     }
     summary.admitted_workers = first.len();
     summary.admitted_retries = admissions.len().saturating_sub(first.len());
-    for ((id, number), usage) in attempts {
+    for ((id, number), (usage, endpoint)) in attempts {
+        let counts = &mut summary.worker_endpoints;
+        match endpoint {
+            Some(Location::Local) => counts.local += 1,
+            Some(Location::Remote) => counts.remote += 1,
+            Some(Location::Cloud) => counts.cloud += 1,
+            None => counts.unknown += 1,
+        }
         if !runs.contains_key(&id)
             && let Some(usage) = &usage
         {
@@ -485,8 +511,17 @@ impl Summary {
                 self.remote_missing_gpu_seconds
             )
         };
+        let e = &self.worker_endpoints;
+        let endpoints = if self.attempts == 0 {
+            String::new()
+        } else {
+            format!(
+                " Worker endpoints: {} local, {} user remote, {} cloud, {} unknown (not final processing locations).",
+                e.local, e.remote, e.cloud, e.unknown
+            )
+        };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{remote}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{remote}{endpoints}",
             self.request_root,
             self.turns,
             self.workers,

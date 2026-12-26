@@ -346,7 +346,8 @@ impl Manager {
         let usage = seen.usage.clone();
         let mut run = self.update(call.id, |_| {}).expect("run is live");
         if let Some(root) = &run.request_root {
-            crate::usage::request::attempt(&self.store, root, &run, usage.as_ref());
+            let endpoint = run.child.as_ref().and(call.choice.model.execution_location);
+            crate::usage::request::attempt(&self.store, root, &run, endpoint, usage.as_ref());
         }
         if let Some(usage) = usage {
             Usage::record(&mut run.usage, usage);
