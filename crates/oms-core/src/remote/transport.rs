@@ -113,7 +113,12 @@ pub(crate) enum Contact {
 
 /// The last words before the remote shell had a say are `ssh`'s own.
 fn refused(stderr: &str) -> Option<State> {
-    let line = stderr.lines().rfind(|l| !l.trim().is_empty())?.trim();
+    let mut lines = stderr.lines().rev().map(str::trim).filter(|l| !l.is_empty());
+    let line = lines.next()?;
+    // Its jump host answers, and does not reach it.
+    if line.starts_with("Connection closed by ") && lines.next() == Some("stdio forwarding failed") {
+        return Some(State::Unreachable);
+    }
     // `user@host: Permission denied (publickey).`, with the name the server goes by.
     let after_host = line.split_once(": ").filter(|(who, _)| who.contains('@'));
     let denied = after_host.is_some_and(|(_, said)| said.starts_with("Permission denied ("));

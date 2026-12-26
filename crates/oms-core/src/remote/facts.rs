@@ -11,7 +11,10 @@ use crate::{
     types::{Failure, FailureKind, Result},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 /// Seconds that each part counts as what is there now.
 const HARDWARE: i64 = 86_400;
@@ -21,7 +24,7 @@ const LOAD: i64 = 60;
 /// For the whole look, less than another session waits for it.
 const PATIENCE: Duration = Duration::from_secs(45);
 /// Of a kept reading: another shape has another name.
-const SCHEMA: &str = "probe4";
+const SCHEMA: &str = "probe5";
 const SEPARATOR: char = '\u{1f}';
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +54,8 @@ pub struct Card {
     pub memory_mb: Option<u64>,
     pub used_mb: Option<u64>,
     pub busy_percent: Option<u64>,
+    /// Its compute capability, such as `9.0`: what kernels for it are built for.
+    pub capability: Option<String>,
 }
 
 /// Whether so many kilobytes are `size` GB as memory is sold: a card of 24 GB says
@@ -153,6 +158,7 @@ impl Facts {
         // Of cards with a program on them, once that was asked for with success.
         let mut busy: Option<Vec<&str>> = None;
         let (mut divided, mut quotas, mut limits) = (Vec::new(), Vec::new(), Vec::new());
+        let mut capable = BTreeMap::new();
         for line in text.lines() {
             let parts: Vec<_> = line.split(SEPARATOR).collect();
             match parts[..] {
@@ -194,12 +200,17 @@ impl Facts {
                             memory_mb: whole(total),
                             used_mb: whole(used),
                             busy_percent: whole(load),
+                            capability: None,
                         });
                     }
                 }
                 ["programs", "read"] => busy = Some(Vec::new()),
                 ["program", id] => busy.get_or_insert_default().push(id.trim()),
                 ["divided", id] => divided.push(id.trim()),
+                ["capability", row] => {
+                    let row = row.split_once(',');
+                    capable.extend(row.and_then(|(id, v)| Some((id.trim(), some(v)?))));
+                }
                 ["cuda", v] => f.driver_cuda = some(v),
                 ["tools", "read"] => f.tools = Some(BTreeMap::new()),
                 ["tool", name, version] => {
@@ -230,6 +241,7 @@ impl Facts {
         }
         for (card, id) in f.cards.iter_mut().zip(&ids) {
             card.divided = divided.contains(&id.as_str());
+            card.capability = capable.remove(id.as_str());
             let idle = card.used_mb.is_some_and(|mb| mb <= 1024) && !card.divided;
             card.free = busy.as_ref().and_then(|b| match b.contains(&id.as_str()) {
                 // Another part of a divided one may be free.
@@ -262,6 +274,36 @@ impl Facts {
             format!("{n} x {name} ({memory})")
         };
         all.into_iter().map(line).collect()
+    }
+
+    /// What to know before building with a toolkit that the driver there does not run:
+    /// by default kernels are built such that the driver has to compile them, and refuses.
+    fn too_new(&self, toolkit: &str) -> String {
+        let version = |text: &str| {
+            let mut parts = text.split(['.', ' ']).map(|n| n.parse::<u32>().ok());
+            Some((parts.next()??, parts.next()??))
+        };
+        let driver = self.driver_cuda.as_deref();
+        if version(toolkit)
+            .zip(driver.and_then(version))
+            .is_none_or(|(kit, runs)| kit <= runs)
+        {
+            return String::new();
+        }
+        let all: BTreeSet<_> = self
+            .cards
+            .iter()
+            .filter_map(|c| c.capability.as_deref())
+            .collect();
+        let all: Vec<_> = all.into_iter().collect();
+        let which = match all.is_empty() {
+            true => String::new(),
+            false => format!(", compute capability {}", all.join(" and ")),
+        };
+        format!(
+            ", newer than the driver runs: kernels built for no exact GPU are refused at launch, \
+             so build for the one there (`nvcc -arch`){which}"
+        )
     }
 
     /// The machine in a few words, of what seldom changes.
@@ -315,7 +357,8 @@ impl Facts {
         let detail = self.gpu_detail.as_deref().unwrap_or("no reason given");
         out.push(match self.gpu {
             GpuState::Works => {
-                let used = self.cards.iter().map(|c| {
+                let kinds = self.kinds();
+                let used = self.cards.iter().enumerate().map(|(at, c)| {
                     let state = match c.free {
                         _ if c.divided => "divided into smaller ones (MIG)",
                         Some(true) => "free",
@@ -324,15 +367,21 @@ impl Facts {
                     };
                     let memory = c.used_mb.map(|mb| format!(", {} used", gb(mb << 10)));
                     let busy = c.busy_percent.map(|p| format!(", {p}% busy"));
+                    // By its number there, and which it is where they are not all the same.
+                    let which = match (self.cards.len(), kinds.len()) {
+                        (0 | 1, _) => String::new(),
+                        (_, 1) => format!("{at}: "),
+                        _ => format!("{at} {}: ", c.name),
+                    };
                     format!(
-                        "{state}{}{}",
+                        "{which}{state}{}{}",
                         memory.unwrap_or_default(),
                         busy.unwrap_or_default()
                     )
                 });
                 format!(
                     "GPU {}, driver {} (runs CUDA up to {}); {}{}",
-                    self.kinds().join(", "),
+                    kinds.join(", "),
                     self.driver.clone().unwrap_or_else(unknown),
                     self.driver_cuda.clone().unwrap_or_else(unknown),
                     used.collect::<Vec<_>>().join(" | "),
@@ -348,7 +397,10 @@ impl Facts {
             None => out.push("its programs are unknown".into()),
             Some(tools) => {
                 out.push(match tools.get("nvcc") {
-                    Some(v) => format!("CUDA toolkit {}", v.clone().unwrap_or_else(unknown)),
+                    Some(v) => {
+                        let v = v.clone().unwrap_or_else(unknown);
+                        format!("CUDA toolkit {v}{}", self.too_new(&v))
+                    }
                     None => "no CUDA toolkit found".into(),
                 });
                 let tools = tools.iter().filter(|(name, _)| *name != "nvcc");

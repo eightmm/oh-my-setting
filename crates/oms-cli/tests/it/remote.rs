@@ -906,8 +906,9 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
     smi(
         "far",
         "case $* in\n\
-         *query-gpu*) printf 'G1, NVIDIA A100, 40960, 9000, 50, 550.1\\nG2, RTX 6000, 49152, 0, 0, 550.1\\n' ;;\n\
-         *compute*) echo G1 ;;\n*) echo '| CUDA Version: 12.4 |' ;;\nesac",
+         *compute_cap*) printf 'G1, 8.9\\nG2, 8.0\\n' ;;\n\
+         *query-gpu*) printf 'G1, RTX 6000, 49152, 9000, 50, 550.1\\nG2, NVIDIA A100, 40960, 0, 0, 550.1\\n' ;;\n\
+         *compute-apps*) echo G1 ;;\n*) echo '| CUDA Version: 12.4 |' ;;\nesac",
     );
     rig.program(
         "far/bin/nvcc",
@@ -926,7 +927,25 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
         (&facts["driver_cuda"], &facts["tools"]["nvcc"]),
         (&json!("12.4"), &json!("12.1"))
     );
-    assert_eq!(connections(&rig), 2);
+    // Which card it is, as they are not all the same.
+    let text = both["description"].to_string();
+    let cards = "0 RTX 6000: in use, 8.8 GB used, 50% busy | 1 NVIDIA A100: free, ";
+    assert!(
+        text.contains(cards) && !text.contains("newer than"),
+        "{text}"
+    );
+    // A toolkit that the driver does not run builds kernels that it refuses, by default.
+    rig.program(
+        "far/bin/nvcc",
+        "#!/bin/sh\necho 'tools, release 13.2, V13.2.1'",
+    );
+    let newer = rig.json(&["machines", "lab", "--refresh"])["description"].to_string();
+    let said = "CUDA toolkit 13.2, newer than the driver runs";
+    assert!(
+        newer.contains(said) && newer.contains("capability 8.0 and 8.9"),
+        "{newer}"
+    );
+    assert_eq!(connections(&rig), 3);
     // No tool there says so as well: it is unknown or none, and never a number.
     smi("far", "exit 127");
     let none = rig.json(&["machines", "lab", "--refresh"]);
@@ -1027,6 +1046,10 @@ fn only_machines_that_may_be_used_are_reached() {
         ("me@lab: Permission denied (publickey).", "login_required"),
         (
             "ssh: connect to host lab port 22: Connection timed out",
+            "unreachable",
+        ),
+        (
+            "stdio forwarding failed\nConnection closed by UNKNOWN port 65535",
             "unreachable",
         ),
     ] {

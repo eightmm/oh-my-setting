@@ -466,8 +466,10 @@ graphics() {
 		while IFS= read -r one; do
 			case $one in *', Enabled') fact divided "${one%%,*}" ;; esac
 		done < <(printf '%s' "$rows" | head -n 64)
+		smi --query-gpu=uuid,compute_cap --format=csv,noheader
+		[ $code != 0 ] || while IFS= read -r one; do fact capability "$one"; done < <(printf '%s' "$rows" | head -n 64)
 		smi
-		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
+		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA \(UMD \)\{0,1\}Version: *\([0-9.]*\).*/\2/p' | head -n 1)"
 		return
 		;;
 	*'No devices were found'*) fact gpus none '' && return ;;
@@ -492,11 +494,15 @@ software() {
 	quiet bash -c 'printf "tools\037read\n"
 	for tool in git flock rsync python3 uv gcc nvcc sbatch squeue sacct; do
 		path=$(command -v "$tool") || path=
-		[ -n "$path" ] || [ "$tool" != nvcc ] || [ ! -x /usr/local/cuda/bin/nvcc ] || path=/usr/local/cuda/bin/nvcc
+		aside=
+		[ -n "$path" ] || [ "$tool" != nvcc ] || [ ! -x /usr/local/cuda/bin/nvcc ] || {
+			path=/usr/local/cuda/bin/nvcc
+			aside=" in /usr/local/cuda/bin, not in PATH"
+		}
 		[ -n "$path" ] || continue
 		case $tool in
 		sbatch | squeue | sacct) version= ;;
-		nvcc) version=$(timeout 10 "$path" --version 2>/dev/null | sed -n "s/.*release \([0-9.]*\).*/\1/p") ;;
+		nvcc) version=$(timeout 10 "$path" --version 2>/dev/null | sed -n "s/.*release \([0-9.]*\).*/\1/p")$aside ;;
 		*) version=$(timeout 10 "$tool" --version 2>/dev/null </dev/null | grep -o "[0-9][0-9]*\.[0-9][0-9.]*" | head -n 1) ;;
 		esac
 		printf "tool\037%s\037%s\n" "$tool" "$version"
