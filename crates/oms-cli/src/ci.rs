@@ -25,6 +25,7 @@ const REPLACED: u8 = 130;
 
 pub struct Asked {
     pub follow: bool,
+    pub issue: Option<u64>,
     pub reviewer: bool,
     pub every: Duration,
     pub reviews: bool,
@@ -84,6 +85,12 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
         });
     }
     let me = own_job(&store)?;
+    // Claim the issue before taking over another watch. A duplicate must
+    // leave the running owner's watch intact.
+    let life = asked
+        .follow
+        .then(|| github::Following::open(&store, &here, asked.reviewer, asked.issue, me.as_deref()))
+        .transpose()?;
     let place = here.worktree.display().to_string();
     let mut taken = None;
     if let Some(me) = &me {
@@ -110,7 +117,7 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
         });
     }
     let verdict = tokio::select! {
-        verdict = wait(&store, &here, &asked, me.as_deref()) => verdict?,
+        verdict = wait(&store, &here, &asked, me.as_deref(),life) => verdict?,
         () = tokio::time::sleep(asked.timeout) => {
             Verdict::Bad(format!("gave up after {} minutes", asked.timeout.as_secs() / 60))
         }
@@ -170,7 +177,13 @@ async fn replaced(store: &Store, me: Option<&str>) {
 }
 
 /// Follows the commit that was here at the start: work goes on meanwhile.
-async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Result<Verdict> {
+async fn wait(
+    store: &Store,
+    here: &Here,
+    asked: &Asked,
+    me: Option<&str>,
+    mut life: Option<github::Following>,
+) -> Result<Verdict> {
     let (step, reviews) = (asked.every, asked.reviews);
     // For a push, and for the first check, to show up.
     let arrives = step * 5;
@@ -188,9 +201,6 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
     let short = scrub::head(&commit, 8);
     // With --reviews the end of the pull request is the end of the watch, whatever is due.
     let mut watch = github::Watch::new(store, here);
-    let mut life = asked
-        .follow
-        .then(|| github::Following::new(here, asked.reviewer));
     let mut look = async |current: &Here, refresh: bool| {
         if reviews || asked.follow {
             github::status(store, current, refresh).await
@@ -247,6 +257,13 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
             };
             match life.update(store, &seen).await? {
                 Update::Moved => looked = false,
+                Update::Paused(n) => say!("Issue #{n} closed. Owner notifications paused."),
+                Update::Reopened(n) => say!("Issue #{n} reopened. Checking the current head."),
+                Update::Reassigned(n) => {
+                    return Ok(Verdict::Closed(format!(
+                        "Issue #{n} assignment changed. Owner watch ended."
+                    )));
+                }
                 Update::Ended => {
                     return Ok(Verdict::Closed(format!(
                         "{}. Watch ended without a check verdict.",

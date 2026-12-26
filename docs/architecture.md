@@ -1131,6 +1131,15 @@ starts fixes. Both stop on closure or merge with exit code 3, so a later
 command chained with `&&` cannot mistake the end of observation for a pass.
 The default timeout is three hours, capped at seven days.
 
+An owner can opt in to `--issue 17` on the same `--follow` command.
+The issue and assignees come from the PR query. A single local claim
+covers that host, repository and issue across worktrees. It ends when
+the owner exits. The local state remembers the last observed issue ID,
+assignment, PR head, worktree and, in a background job, session and run.
+Closing the issue pauses the owner's notices. Reopening it resumes them.
+Reassignment ends the watch and releases the claim. No GitHub assignment
+is written and no worker is launched by an issue event.
+
 ## Other computers
 
 What they do for you is in [machines.md](machines.md). `remote/transport.rs` runs one script, `remote.sh`,

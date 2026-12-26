@@ -1886,3 +1886,90 @@ fn following_a_pr_rechecks_each_head_and_keeps_independent_review_separate() {
         assert!(!out.status.success(), "{out:?}");
     }
 }
+
+#[test]
+fn one_issue_owner_per_repository_survives_close_reopen_and_reassignment() {
+    let rig = rig();
+    let hash = rig.git(&["rev-parse", "HEAD"]);
+    let head = hash.trim();
+    let pr = json!({"data":{"repository":{"pullRequest":{"headRefOid":head}}}});
+    rig.put("gh-pr.json", &pr.to_string());
+    answer(
+        &rig,
+        on(&[done("lint", "SUCCESS")]),
+        &[pull(5, "OPEN", head)],
+    );
+    let base: Value = serde_json::from_str(&rig.read("gh.json")).unwrap();
+    let update = |name: &str, state: &str, person: &str| {
+        let mut data = base.clone();
+        data["data"]["repository"]["issue"] = json!({"id":"issue-id","number":3,"state":state,"assignees":{"totalCount":1,"nodes":[{"id":person}]}});
+        let filename = if name == "other" {
+            "gh-other.json"
+        } else {
+            "gh.json"
+        };
+        rig.put(
+            "gh-next",
+            &data
+                .to_string()
+                .replace("someone/thing", &format!("{name}/thing")),
+        );
+        fs::rename(rig.home.join("gh-next"), rig.home.join(filename)).unwrap();
+    };
+    let start = |name: &str, output: &str| {
+        let file = fs::File::create(rig.home.join(output)).unwrap();
+        let pr = format!("https://github.com/{name}/thing/pull/5");
+        rig.command()
+            .args([
+                "ci",
+                "--every",
+                "1",
+                "--timeout",
+                "1",
+                "--pr",
+                &pr,
+                "--follow",
+                "--issue",
+                "3",
+            ])
+            .stdout(file)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    update("someone", "OPEN", "first");
+    let mut owner = start("someone", "owner");
+    eventually("first owner", || {
+        assert!(owner.try_wait().unwrap().is_none());
+        rig.read("owner").contains("1 passed")
+    });
+    let duplicate = start("someone", "second").wait_with_output().unwrap();
+    assert!(
+        !duplicate.status.success()
+            && String::from_utf8_lossy(&duplicate.stderr).contains("already owns issue"),
+        "{duplicate:?}"
+    );
+    update("other", "OPEN", "another");
+    let mut other = start("other", "other");
+    eventually("different repository", || {
+        assert!(other.try_wait().unwrap().is_none());
+        rig.read("other").contains("1 passed")
+    });
+    update("someone", "CLOSED", "first");
+    eventually("issue closed", || rig.read("owner").contains("paused"));
+    update("someone", "OPEN", "first");
+    eventually("reopened issue", || rig.read("owner").contains("reopened"));
+    assert!(!rig.read("other").contains("paused"));
+    update("someone", "OPEN", "second");
+    assert_eq!(owner.wait().unwrap().code(), Some(3));
+    assert!(rig.read("owner").contains("assignment changed"));
+    let mut again = start("someone", "again");
+    eventually("previous assignment was saved", || {
+        rig.read("again").contains("1 passed")
+    });
+    update("someone", "OPEN", "third");
+    update("other", "OPEN", "replaced");
+    for watch in [&mut again, &mut other] {
+        assert_eq!(watch.wait().unwrap().code(), Some(3));
+    }
+}

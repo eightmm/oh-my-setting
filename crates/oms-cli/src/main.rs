@@ -141,6 +141,9 @@ enum Command {
         /// Track every head of --pr until closed or merged. No check verdict on exit.
         #[arg(long, requires = "pr", conflicts_with_all = ["now", "reviews"])]
         follow: bool,
+        /// Link the owner watch to an issue in the PR repository. Pause while closed.
+        #[arg(long, requires = "follow", conflicts_with = "reviewer",value_parser=clap::value_parser!(u64).range(1..=2147483647))]
+        issue: Option<u64>,
         /// Independently review new revisions. Leave comments and CI failures to the owner.
         #[arg(long, requires = "follow")]
         reviewer: bool,
@@ -571,6 +574,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Cli { .. } => unreachable!("handled in main"),
         Command::Ci {
             follow,
+            issue,
             reviewer,
             reviews,
             now,
@@ -582,6 +586,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             let cwd = std::env::current_dir()?;
             let asked = ci::Asked {
                 follow,
+                issue,
                 reviewer,
                 every: Duration::from_secs(every.clamp(1, 3600)),
                 reviews,

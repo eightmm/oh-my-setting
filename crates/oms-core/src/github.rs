@@ -2,6 +2,7 @@
 //! request of its branch. Asked through `gh`, which owns login, host and transport.
 //! Reading is all this does.
 mod discussion;
+mod issue;
 mod lifecycle;
 use crate::{
     cache::{self, Reading},
@@ -130,6 +131,8 @@ pub struct Hosted {
     pub pushed_at: Option<i64>,
     pub checks: Checks,
     pub pull: Option<Pull>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issue: Option<issue::Issue>,
 }
 
 impl Hosted {
@@ -181,6 +184,7 @@ pub struct Here {
     branch: String,
     /// The pull request asked about by number, whose head this commit was.
     pub number: Option<u64>,
+    issue: Option<u64>,
 }
 
 /// None without a commit, or where Git would not push to GitHub.
@@ -230,6 +234,7 @@ pub async fn here(cwd: &Path) -> Result<Option<Here>> {
         name,
         branch: branch.into(),
         number: None,
+        issue: None,
     }))
 }
 
@@ -274,6 +279,7 @@ pub async fn pull_request(cwd: &Path, asked: &str) -> Result<Here> {
             name: name.into(),
             branch: String::new(),
             number: None,
+            issue: None,
         };
         (here, number.ok_or_else(refuse)?)
     };
@@ -399,7 +405,13 @@ async fn read(
     ];
     let number = here.number.map(|n| n.to_string()).unwrap_or_default();
     let by_number = here.number.map(|_| &*number);
-    let parts: Vec<&str> = parts.iter().map(|p| p.as_str()).chain(by_number).collect();
+    let issue = here.issue.map(|n| format!("issue={n}"));
+    let parts: Vec<&str> = parts
+        .iter()
+        .map(|p| p.as_str())
+        .chain(by_number)
+        .chain(issue.as_deref())
+        .collect();
     let name = cache::name("github", &parts);
     let mut said = None;
     let ask = async |before: Option<Hosted>| {
@@ -420,6 +432,12 @@ async fn read(
                 );
             more.extend(["-F", pr]);
         }
+        if let Some(issue) = &issue {
+            query = query
+                .replacen("$pr:Int!)", "$pr:Int!,$issue:Int!)",1)
+                .replacen("{nameWithOwner pullRequest", "{nameWithOwner issue(number:$issue){id number state assignees(first:50){totalCount nodes{id}}} pullRequest",1);
+            more.extend(["-F", issue]);
+        }
         query.push_str(THREADS);
         let reply = graphql(here, &query, repo, &more).await?;
         let (mut seen, row) = parse(&reply, here, before.as_ref(), &mut Due::default())
@@ -427,6 +445,9 @@ async fn read(
                 let text = "gh answered without a repository";
                 Failure::new(FailureKind::MalformedOutput, text)
             })?;
+        if let Some(number) = here.issue {
+            seen.issue = Some(issue::parse(&reply, number)?);
+        }
         if let Some(row) = row {
             let pull = seen
                 .pull
@@ -722,6 +743,7 @@ fn parse<'a>(
             .map(|commit| checks(commit, &[&repo["ref"], &due.base]))
             .unwrap_or_default(),
         pull: None,
+        issue: None,
     };
     if let Some((mut pull, checks)) = pull {
         pull.checks = checks.state;

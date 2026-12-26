@@ -8,6 +8,9 @@ pub enum Update {
     /// Refresh at the new head before saying anything about its checks.
     Moved,
     Ended,
+    Paused(u64),
+    Reopened(u64),
+    Reassigned(u64),
     Review,
     Owner {
         checks_changed: bool,
@@ -19,18 +22,31 @@ pub enum Update {
 pub struct Following {
     here: Here,
     reviewer: bool,
+    issue: Option<super::issue::Link>,
     last: Option<(String, Checks)>,
     review: Option<(Option<String>, usize)>,
 }
 
 impl Following {
-    pub fn new(here: &Here, reviewer: bool) -> Self {
-        Self {
-            here: here.clone(),
+    pub fn open(
+        store: &Store,
+        here: &Here,
+        reviewer: bool,
+        number: Option<u64>,
+        me: Option<&str>,
+    ) -> Result<Self> {
+        let mut here = here.clone();
+        here.issue = number;
+        let issue = number
+            .map(|n| super::issue::Link::claim(store, &here, n, me))
+            .transpose()?;
+        Ok(Self {
+            here,
             reviewer,
+            issue,
             last: None,
             review: None,
-        }
+        })
     }
 
     pub fn here(&self) -> &Here {
@@ -47,6 +63,16 @@ impl Following {
         }
         if over(pull) {
             return Ok(Update::Ended);
+        }
+        if let Some(link) = &mut self.issue {
+            let issue = seen
+                .issue
+                .as_ref()
+                .ok_or_else(|| incomplete("missing linked issue"))?;
+            if let Some(event) = link.observe(store, &self.here, pull, issue)? {
+                self.last = None;
+                return Ok(event);
+            }
         }
         if !pull.here {
             if !super::sha(&pull.commit) {
