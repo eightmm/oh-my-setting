@@ -193,6 +193,9 @@ pub struct Summary {
     /// budget reserved a place before starting. No labels or task data.
     admitted_workers: usize,
     admitted_retries: usize,
+    /// Only admissions still awaiting attempt or end records. Never included in usage.
+    pending_estimated_tokens: Option<u64>,
+    pending_without_estimate: usize,
     #[serde(skip)]
     first_ms: Option<i64>,
     #[serde(skip)]
@@ -224,7 +227,7 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     let mut observed = HashMap::new();
     let mut turns = HashMap::new();
     let mut attempts = HashMap::new();
-    let mut admissions = HashSet::new();
+    let mut admissions = HashMap::new();
     let mut begin = i64::MAX;
     // Bounded by the two rotating ledger files. Keep the last observation per ID.
     lines(&place(store, "runs.jsonl"), |line| {
@@ -255,9 +258,10 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
                 id,
                 number,
                 created,
+                estimated_tokens,
             }) if request_root == root => {
                 begin = begin.min(created.saturating_mul(1000));
-                admissions.insert((id, number));
+                admissions.insert((id, number), estimated_tokens);
             }
             Some(Row::Attempt {
                 request_root,
@@ -344,8 +348,16 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         .unwrap_or_default()
         .saturating_add(reported.output.unwrap_or_default());
     let mut first = HashMap::new();
-    admissions.extend(attempts.keys().cloned());
-    for (id, number) in &admissions {
+    admissions.extend(attempts.keys().cloned().map(|key| (key, None)));
+    for (key @ (id, number), estimate) in &admissions {
+        if !runs.contains_key(id) && !attempts.contains_key(key) {
+            if let Some(n) = estimate {
+                let total = summary.pending_estimated_tokens.get_or_insert(0);
+                *total = total.saturating_add(*n);
+            } else {
+                summary.pending_without_estimate += 1;
+            }
+        }
         first
             .entry(id)
             .and_modify(|n: &mut usize| *n = (*n).min(*number))
@@ -373,7 +385,7 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             summary.retry.add(usage.as_ref());
         }
     }
-    summary.admitted = admissions.into_iter().map(|(id, _)| id).collect();
+    summary.admitted = admissions.into_keys().map(|(id, _)| id).collect();
     summary.first_ms = (begin != i64::MAX).then_some(begin);
     summary.wall_ms = (begin <= end).then(|| end.saturating_sub(begin));
     Ok(summary)
@@ -425,7 +437,10 @@ impl Summary {
             retries: limits
                 .retries
                 .map(|n| n.saturating_sub(self.admitted_retries as u64)),
-            tokens: limits.tokens.map(|n| n.saturating_sub(self.tokens)),
+            tokens: limits.tokens.map(|n| {
+                n.saturating_sub(self.tokens)
+                    .saturating_sub(self.pending_estimated_tokens.unwrap_or_default())
+            }),
             seconds: limits.seconds.map(|n| n.saturating_sub(elapsed)),
         }
     }
@@ -444,7 +459,7 @@ impl RequestLimits {
             .filter_map(|(n, label)| Some(format!("{} {label}", n?)))
             .collect::<Vec<_>>();
         format!(
-            "Remaining before new starts (reported usage): {}.",
+            "Remaining before new starts (reports and pending estimates): {}.",
             items.join(", ")
         )
     }
@@ -452,7 +467,12 @@ impl RequestLimits {
 
 /// Count and reserve in a single ledger transaction shared by all cores.
 /// A cancelled reservation is not refunded. In-flight work keeps its result.
-pub(crate) async fn reserve(store: Store, limits: RequestLimits, run: RunRecord) -> Result<()> {
+pub(crate) async fn reserve(
+    store: Store,
+    limits: RequestLimits,
+    run: RunRecord,
+    estimated_tokens: Option<u64>,
+) -> Result<()> {
     let Some(root) = run.request_root else {
         return Ok(());
     };
@@ -466,6 +486,10 @@ pub(crate) async fn reserve(store: Store, limits: RequestLimits, run: RunRecord)
         let retry = summary.admitted.contains(&run.id);
         if remaining.seconds == Some(0)
             || remaining.tokens == Some(0)
+            || remaining
+                .tokens
+                .zip(estimated_tokens)
+                .is_some_and(|(left, expected)| expected > left)
             || if retry {
                 remaining.retries == Some(0)
             } else {
@@ -474,7 +498,13 @@ pub(crate) async fn reserve(store: Store, limits: RequestLimits, run: RunRecord)
         {
             return Err(Failure::new(
                 FailureKind::LimitReached,
-                format!("request budget reached. {}", remaining.text()),
+                format!(
+                    "request budget reached. {}{}",
+                    remaining.text(),
+                    estimated_tokens.map_or_else(String::new, |n| format!(
+                        " Estimated for this start: {n} tokens."
+                    ))
+                ),
             ));
         }
         let row = Row::Admission {
@@ -482,6 +512,7 @@ pub(crate) async fn reserve(store: Store, limits: RequestLimits, run: RunRecord)
             id: run.id,
             number: run.attempts.len(),
             created: run.created_at,
+            estimated_tokens,
         };
         if !append(&place(&store, "runs.jsonl"), &row) {
             return Err(Failure::invalid("could not reserve the request budget"));

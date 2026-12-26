@@ -618,6 +618,47 @@ fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
 }
 
 #[test]
+fn token_reservations_across_cores_give_way_to_actual_reports() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\ntokens = 20\n");
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    for n in 0..8 {
+        let row = a.finish(&format!("sample {n}"), json!({"provider":"codex"}));
+        assert_eq!(row["status"], "succeeded");
+    }
+    let root = "a".repeat(32);
+    let req = json!({"request_root":root,"provider":"codex"});
+    let id = a.run("FAKE=slow", req.clone());
+    a.until(|n| n["method"] == "agent.started" && n["params"]["run"]["id"] == *id);
+    let usage = |core: &mut Client| {
+        core.call("usage.summary", json!({"request_root":root}))
+            .unwrap()["summary"]["request"]
+            .take()
+    };
+    let live = usage(&mut b);
+    assert_eq!(live["pending_estimated_tokens"], 15, "{live}");
+    assert_eq!(live["main_and_workers"]["input"], Value::Null);
+    let denied = b.finish("also start", req);
+    assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Estimated for this start: 15 tokens")
+    );
+    assert_eq!(a.wait(&id)["status"], "succeeded");
+    drop(a);
+    drop(b);
+    let final_row = usage(&mut rig.serve());
+    assert_eq!(final_row["pending_estimated_tokens"], Value::Null);
+    assert_eq!(final_row["pending_without_estimate"], 0);
+    assert_eq!(final_row["main_and_workers"]["input"], 10);
+    assert_eq!(final_row["main_and_workers"]["output"], 5);
+    assert_eq!(rig.model_calls().len(), 9);
+}
+
+#[test]
 fn only_accepted_unchanged_locations_in_this_request_reach_a_delegate() {
     let rig = Rig::new();
     let mut c = rig.serve();

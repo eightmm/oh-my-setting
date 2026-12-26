@@ -522,6 +522,17 @@ on the same run, excluding providers skipped before starting. Main and worker
 tokens include cached input. The clock starts at the earliest recorded turn
 or admission. Progress updates show the remaining allowance.
 
+With a request token limit, the core also reserves an estimate before each
+start. It uses the median reported input plus output of whole runs over the
+last 28 days for the same login, model, local configuration, action and mode.
+At least eight reports with positive input are required. A start that would
+exceed the remaining allowance is refused. With too little history the estimate
+is unknown and only existing charges and estimates constrain the start.
+`pending_estimated_tokens` and `pending_without_estimate` describe outstanding
+reservations separately from actual usage. A matching attempt or final run
+retires the estimate; a missing terminal record can keep a reservation in
+place until ledger rotation. Whole-run history may include past retries.
+
 These are thresholds on retained observations, not a spending guarantee.
 An unreported, unconfirmed or rotated record cannot be counted. In-flight
 workers may finish above a token or time threshold. OMS never stops Pi's main

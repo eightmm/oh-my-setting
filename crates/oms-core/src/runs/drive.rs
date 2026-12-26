@@ -117,7 +117,9 @@ impl Manager {
                 .map(|d| d.text.as_ref().map_or(0, String::len));
             // Routed again here because limits can change while a run is queued.
             let size = size.map(|n| n.saturating_add(context.len() + story.len()));
-            let (mut plan, statuses, _) = match self.route_over(&req, size, false).await {
+            let budget = self.cfg.limits.request;
+            let estimate = budget.tokens.is_some() && req.request_root.is_some();
+            let (mut plan, statuses, recent) = match self.route_over(&req, size, estimate).await {
                 Ok(found) => found,
                 Err(mut e) => {
                     drop(permit);
@@ -131,6 +133,9 @@ impl Manager {
                     }
                 }
             };
+            // Do not hold the history during slot waits or provider calls.
+            let estimates = estimate.then(|| recent.estimated_tokens());
+            drop(recent);
             // After routing, so that a refusal is told first, as before.
             let input = match input {
                 Ok(found) => found,
@@ -318,11 +323,17 @@ impl Manager {
                         continue;
                     }
                 }
-                let budget = self.cfg.limits.request;
                 if budget != crate::config::RequestLimits::default()
                     && req.request_root.is_some()
-                    && let Err(e) =
-                        crate::usage::request::reserve(self.store.clone(), budget, snapshot()).await
+                    && let Err(e) = crate::usage::request::reserve(
+                        self.store.clone(),
+                        budget,
+                        snapshot(),
+                        estimates.as_ref().and_then(|by_route| {
+                            by_route.get(&choice.route_key(&statuses)).copied()
+                        }),
+                    )
+                    .await
                 {
                     return finish(snapshot(), RunStatus::Failed, Some(e));
                 }
