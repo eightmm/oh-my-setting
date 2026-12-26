@@ -101,7 +101,7 @@ benchmark)
 transfer)
     "$cpu" generate "$out/numbers.bin" 7 $((${2:-64} * 250000))
     (cd "$out" && sha256sum numbers.bin | tee SHA256SUMS)
-    seq -f 'row %g,%g' 1 1000 >"$out/table.csv"
+    seq -f 'row %g' 1 1000 >"$out/table.csv"
     echo "{\"status\": \"complete\", \"metrics\": {\"mb\": ${2:-64}}}" >"$out/transfer.json"
     ;;
 *) echo "usage: run.sh self-test | dataset DIR VERSION [COUNT] | prepare [COUNT] | smoke | benchmark | transfer [MB]" >&2; exit 2 ;;

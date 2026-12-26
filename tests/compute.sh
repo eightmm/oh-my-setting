@@ -32,6 +32,10 @@ says ': reused' env OMS_DATASET="$tmp/one" ./run.sh prepare
 echo '// changed' >>cpu.cpp
 says ': made' env OMS_DATASET="$tmp/one" ./run.sh prepare
 
+says 'numbers.bin' ./run.sh transfer 1
+(cd out/t && sha256sum --quiet -c SHA256SUMS && [ "$(wc -l <table.csv)" = 1000 ] && [ -s transfer.json ]) ||
+    fail "files to fetch"
+
 # What fails or is cut off is never an entry.
 kept=$(ls "$OMS_SCRATCH/oms-compute/prepared")
 sed -i 's/raw\[i\] - low/raw[i] - low + 1/' cpu.cpp
