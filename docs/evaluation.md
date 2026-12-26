@@ -1147,6 +1147,34 @@ from the discovery fixture before a later request naming the affected file.
 are rounded to seconds. `appliedMs` requires an observed successful apply
 and a run marked applied. None establishes why the model chose the worker.
 
+### Separate prompt-cost experiment (2026-12-27)
+
+We repeated **only** the 12 simple pairs with a different candidate
+(`4253ef1ef1c9`, shorter discovery text on top of the hint experiment),
+using a new ledger, the same model, Pi, baseline and timeout. These 36 runs
+are not the blocked remote cells. All passed strict grading and none used a
+worker. In native / baseline / candidate order:
+
+| Measure | Native | Baseline | Candidate |
+| --- | ---: | ---: | ---: |
+| Total input including cache | 62,587 | 94,697 | 84,587 |
+| Cache reads | 44,293 | 73,463 | 59,302 |
+| Output | 1,935 | 2,024 | 1,898 |
+| Replies | 45 | 46 | 43 |
+| Median settlement (s) | 10.85 | 16.17 | 11.06 |
+| Median paired input / native | 1.000 | 1.499 | 1.442 |
+
+The candidate missed the 1.10 target. On `t01`, with three replies in each
+arm, the first input still grew from 1,228 to about 1,817 tokens. Shortening
+instructions did not remove the recurring tool schemas. Differences in reply
+count elsewhere also affect totals. This is not an isolated estimate of the
+cost of one prompt change, and cached input is not a second charge to add.
+
+A separate one-pass Korean check (`--cases v01,v03,v04 --repeats 1`) passed
+9/9 behavioural checks, 2/9 strict: seven added test files. The candidate
+settled in 18.69, 51.38 and 44.07 seconds respectively. No arm launched a
+worker. This did not establish independent mid-task delegation.
+
 ### Small paired pilot (2026-12-26)
 
 Linux, Pi 1.12.0, same subscription model and defaults in each arm, one
