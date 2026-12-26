@@ -438,6 +438,15 @@ anyway; workers stay on subscriptions.
 
 ## How one is chosen
 
+Pi can ask for another agent at any step. After a tool fails, agents report,
+a background job is running or the main model reads three distinct paths,
+OMS adds a short update to Pi's next step. It lists up to six live run IDs
+and actions on this branch. Each kind of update appears at most once per
+request. It uses the existing tool results and Pi's turn boundary, asks for
+no extra turn, and starts no worker itself. Choosing to continue alone,
+change instructions, cancel, or delegate newly discovered work stays with
+the main model.
+
 A provider or model you name is used or refused, never replaced. By default the
 first one in `order` that can do the job is taken, moved down or up by what can
 be observed:

@@ -574,7 +574,7 @@ export default function oms(pi: ExtensionAPI): void {
 			"Other agents. They see only task: give goal, paths, constraints; check their claims. review: changes since base or uncommitted. " +
 			"background: a message brings the result. cancel also stops jobs.",
 		promptGuidelines: [
-			"Do small or sequential work yourself. In a larger task, also unasked, give parts that stand alone (exploring, another module, a second review) to oms_agents in the background and work on the rest meanwhile. Omit provider unless the user names one.",
+			"Do small or sequential work yourself. For larger tasks, consider oms_agents for independent work as it emerges. Work in parallel with background agents. Omit provider unless named.",
 		],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
@@ -830,6 +830,43 @@ export default function oms(pi: ExtensionAPI): void {
 	function onBranch(session: string): Run[] {
 		return [...live.values()].filter((r) => owner(r) === session && !away.has(r.id));
 	}
+
+	// On an already necessary next turn, show what can be reconsidered. Never
+	// request a turn, include worker text or ask for another status poll here.
+	const opened = new Set<string>();
+	const mentioned = new Set<string>();
+	function reset() {
+		opened.clear();
+		mentioned.clear();
+	}
+	pi.on("session_tree", reset);
+	pi.on("before_agent_start", ({ messageType }) => {
+		if (messageType === "user") reset();
+	});
+	pi.on("turn_end", ({ message, toolResults, entries, outcome }, ctx) => {
+		if (outcome !== "completed" || !toolResults?.length || message.role !== "assistant" || ctx.signal?.aborted) return;
+		const successful = new Set(toolResults.filter((r) => !r.isError).map((r) => r.toolCallId));
+		for (const call of message.content) {
+			if (opened.size === 3) break;
+			if (call.type === "toolCall" && call.name === "read" && successful.has(call.id) && typeof call.arguments.path === "string")
+				opened.add(call.arguments.path.slice(0, 512));
+		}
+		const running = onBranch(ctx.sessionManager.getSessionId());
+		const reason = toolResults.some((r) => r.isError) ? "A tool failed"
+			: toolResults.some((r) => r.toolName === "oms_agents" || r.toolName === "oms_team") ? "Agent update"
+			: running.some((r) => r.action === "job" || r.action === "remote") ? "Work in progress"
+			: opened.size === 3 ? "Several files inspected" : undefined;
+		if (!reason || mentioned.has(reason)) return;
+		mentioned.add(reason);
+		const names = running.slice(0, 6).map((r) => `${r.id} ${r.action}`);
+		const active = names.length ? ` Running here: ${names.join(", ")}${running.length > names.length ? "…" : ""}.` : "";
+		return {
+			entries: [...entries, {
+				type: "custom_message", customType: "oms-progress", display: false,
+				content: `${reason}.${active} Reassess any new independent work. Continue directly or delegate it while you proceed. Redirect or cancel work if the scope changed.`,
+			}],
+		};
+	});
 
 	// At session_start Pi has not written the brief yet. Bind incoming work
 	// to that user entry once it exists, before tree navigation resumes.
