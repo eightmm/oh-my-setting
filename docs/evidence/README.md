@@ -443,6 +443,36 @@ measure --meta out/local/report.json -- ./measure.sh
 oms --json bench reproduction --baseline "$ID" --candidate "$LOCAL" --target exact=min:1
 ```
 
+## Refused work and checkout boundaries
+
+With `OMS_DEPTH=1` and the default depth limit, requesting two independent
+answers **without naming accounts** used to probe the provider CLIs before
+refusing. Ten alternating pairs on fresh `oms serve` processes
+(`1326f1c0f876` / `15ff17da9dee`) used the disposable `scripts/soak.py`
+fixture, no real logins. The total number of probes dropped from 90 to 0.
+Both made zero model calls. Median request-to-refusal time was 59.567 vs
+0.123 ms (largest of ten 89.972 vs 0.185 ms). This is not a measurement of
+real login latency or successful worker throughput. Named accounts still
+get their individual outcomes. To test the boundary without a model:
+
+```sh
+cargo test --locked --offline -p oms-cli --test it a_group_refused_for_its_request_reads_no_login
+```
+
+A separate `19bcad1faa1a` test used real Git with fake workers in a repository,
+a linked worktree and a same-named clone. Two project-specific denials ran
+no worker. After an OMS restart the three patch IDs stayed with their own
+checkouts; all six cross-checkout application previews were refused. A
+conflicting local edit survived, the other two patches applied separately,
+and cancelling one later worker did not stop its peer. This exercised an
+explicit report, not a persistent project link.
+
+On GitHub itself, two owner watches in a temporary state directory linked
+different open PRs to the same already closed issue. The first announced a
+pause; the second was refused. The first reached its one-minute timeout as
+intended. No issue, assignment or comment was changed. Reopening and
+reassignment remain fixture tests.
+
 ## Code and rollback boundaries
 
 From `1326f1c0f876` through `bab5dc0fd87b`, Rust under `crates/*/src` grew
