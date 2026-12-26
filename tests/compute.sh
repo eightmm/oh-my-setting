@@ -15,6 +15,29 @@ says() { # WORDS COMMAND...
     "${@:2}" >said 2>&1 && grep -q -- "$1" said || { cat said >&2; fail "${*:2}: no '$1'"; }
 }
 
+# A CPU-only stand-in for driver and runtime libraries. A runtime-only install
+# has no unversioned soname. Test the exact probe that is sent to the node.
+probe=$here/../../../crates/oms-core/src/remote/preflight.sh
+mkdir libs
+g++ -shared -fPIC -x c++ - -o libs/libcuda.so.1 <<'CPP'
+#include <cstring>
+extern "C" {
+int cuInit(int) { return 0; }
+int cudaGetDeviceCount(int *n) { *n = 1; return 0; }
+int cudaSetDevice(int) { return 0; }
+int cuDeviceGetName(char *name, int, int) { std::strcpy(name, "NVIDIA A1000"); return 0; }
+int cudaMemGetInfo(size_t *free, size_t *total) { *free = *total = 512 << 20; return 0; }
+}
+CPP
+ln -s libcuda.so.1 libs/libcudart.so.123
+check_gpu() { CUDA_VISIBLE_DEVICES=0 LD_LIBRARY_PATH="$tmp/libs" bash "$probe" '' "$@"; }
+check_gpu gpus=1 gpu=A1000 vram_mb=256
+! check_gpu gpu=A100 2>/dev/null || fail "A1000 matched A100"
+! check_gpu gpus=2 2>/dev/null || fail "accepted too few devices"
+! check_gpu vram_mb=1024 2>/dev/null || fail "accepted too little memory"
+cp libs/libcuda.so.1 libs/libcudart.so.456
+! check_gpu gpu=A1000 2>/dev/null || fail "selected one of several runtimes"
+
 ./run.sh self-test
 says ': made' ./run.sh prepare 100000
 sha256sum --quiet -c <<S || fail "other numbers than on other computers"

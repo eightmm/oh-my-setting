@@ -51,6 +51,7 @@ done
 python3 -I - "${gpus:-1}" "$model" "${vram:-0}" <<'PY' || fail "check CUDA allocation, Python 3, driver and runtime"
 import ctypes as c
 from ctypes.util import find_library
+import os
 import re
 import sys
 
@@ -59,8 +60,34 @@ def check(call, *args):
     if code:
         sys.exit(f"{call.__name__} returned CUDA error {code}")
 
+def cuda_runtime():
+    # Runtime-only installations can ship just a versioned shared object.
+    paths = os.environ.get("LD_LIBRARY_PATH", "").split(":", 32)
+    if len(paths) > 32:
+        sys.exit("too many library paths to select a CUDA runtime")
+    for path in paths:
+        library = os.path.join(path, "libcudart.so")
+        if os.path.isabs(path) and os.path.isfile(library):
+            return c.CDLL(library)
+    found = set()
+    for path in paths:
+        if not os.path.isabs(path):
+            continue
+        try:
+            with os.scandir(path) as entries:
+                for i, entry in enumerate(entries):
+                    if i >= 4096:
+                        sys.exit("too many library files to select a CUDA runtime")
+                    if re.fullmatch(r"libcudart\.so\.[0-9]+(?:\.[0-9]+)*", entry.name):
+                        found.add(os.path.realpath(entry.path))
+        except FileNotFoundError:
+            continue
+    if len(found) > 1:
+        sys.exit("multiple CUDA runtimes, select one in LD_LIBRARY_PATH")
+    return c.CDLL(next(iter(found), None) or find_library("cudart") or "libcudart.so")
+
 driver = c.CDLL("libcuda.so.1")
-runtime = c.CDLL(find_library("cudart") or "libcudart.so")
+runtime = cuda_runtime()
 check(driver.cuInit, 0)
 count = c.c_int()
 check(runtime.cudaGetDeviceCount, c.byref(count))
