@@ -764,6 +764,7 @@ fn only_normal_checkout_files_count_as_report_evidence() {
     fs::write(rig.repo.join("fixture.key"), "synthetic").unwrap();
     fs::create_dir(rig.repo.join(".docker")).unwrap();
     fs::write(rig.repo.join(".docker/config.json"), "{}").unwrap();
+    fs::write(rig.repo.join("alias.txt"), "example").unwrap();
     fs::write(rig.repo.join(".git/note.txt"), "synthetic").unwrap();
     fs::create_dir(rig.repo.join("../other")).unwrap();
     fs::write(rig.repo.join("../other/file.txt"), "synthetic").unwrap();
@@ -773,7 +774,7 @@ fn only_normal_checkout_files_count_as_report_evidence() {
         "FAKE=citations",
         json!({"session":"z","provider":"codex","request_root":root}),
     );
-    assert_eq!(survey["evidence"], json!(["a.txt:1"]));
+    assert_eq!(survey["evidence"], json!(["a.txt:1", "alias.txt:1"]));
     assert!(survey["summary"].as_str().unwrap().contains("./a.txt:1"));
     c.call(
         "agent.verdict",
@@ -784,15 +785,25 @@ fn only_normal_checkout_files_count_as_report_evidence() {
         "change `choose_value`",
         json!({"action":"delegate","provider":"codex","request_root":root,"session":"z"}),
     );
-    assert!(
+    let cited = |run: &Value| {
         run["route"]
             .to_string()
-            .contains("accepted locations in the worker prompt: 1"),
-        "{run}"
+            .contains("accepted locations in the worker prompt: 1")
+    };
+    // Display normalization does not promote an alias on the symbol line
+    // to a new prompt hint. The same file is cited canonically elsewhere.
+    assert!(!cited(&run), "{run}");
+    let sent = rig.read("task.codex");
+    assert!(!sent.contains("unchanged locations") && !sent.contains("linked/"));
+    let file = c.finish(
+        "change a.txt and alias.txt",
+        json!({"action":"delegate","provider":"codex","request_root":root,"session":"z"}),
     );
+    assert!(cited(&file), "{file}");
     let sent = rig.read("task.codex");
     assert!(sent.contains("unchanged locations: a.txt:1."), "{sent}");
     assert!(!sent.contains("linked/") && !sent.contains("call choose_value"));
+    assert!(!sent.contains("alias.txt:1"));
 }
 
 #[test]

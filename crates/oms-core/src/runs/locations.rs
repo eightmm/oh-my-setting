@@ -152,35 +152,41 @@ impl Manager {
         began: Option<SystemTime>,
     ) {
         let cwd = Path::new(&run.cwd);
-        run.evidence.clear();
-        let mut locations = Vec::new();
+        let mut checked = Vec::new();
         for m in super::PLACE.find_iter(text).take(128) {
-            let place = m.as_str().trim_start_matches("./");
-            if run.evidence.iter().any(|e| e == place) {
-                continue;
-            }
-            let Some(v) = version(cwd, place) else {
-                continue;
-            };
-            // Exclude files changed during the investigation from reuse.
-            if locations.len() < MAX_CITATIONS && began.is_some_and(|at| v.changed <= at) {
-                locations.push((place.to_owned(), v));
-            }
-            run.evidence.push(place.to_owned());
-            if run.evidence.len() == 20 {
-                break;
+            let raw = m.as_str();
+            let place = raw.trim_start_matches("./");
+            // Normalize the display, not the worker prompt. The citation
+            // pilot found no search savings from forwarding more aliases.
+            if let Some((_, _, canonical)) = checked.iter_mut().find(|(p, _, _)| *p == place) {
+                *canonical |= raw == place;
+            } else if let Some(v) = version(cwd, place) {
+                checked.push((place, v, raw == place));
+                if checked.len() == 20 {
+                    break;
+                }
             }
         }
-        let (Some(request), Some(session)) = (&run.request_root, &run.session) else {
+        run.evidence = checked.iter().map(|(p, _, _)| (*p).to_owned()).collect();
+        let (Some(request), Some(session), Some(began)) = (&run.request_root, &run.session, began)
+        else {
             return;
         };
-        if locations.is_empty()
-            || session.is_empty()
+        if session.is_empty()
             || session.len() > 256
             || run.cwd.len() > 4096
             || run.mode != Mode::ReadOnly
             || !matches!(run.action, Action::Ask | Action::Review)
         {
+            return;
+        }
+        let locations: Vec<_> = checked
+            .into_iter()
+            .filter(|(_, v, canonical)| *canonical && v.changed <= began)
+            .take(MAX_CITATIONS)
+            .map(|(p, v, _)| (p.to_owned(), v))
+            .collect();
+        if locations.is_empty() {
             return;
         }
         let mut index = lock(&self.locations);
@@ -264,8 +270,8 @@ impl Manager {
             if !names.is_empty() {
                 for line in run.summary.lines().filter(|line| mentions(line, &names)) {
                     for m in super::PLACE.find_iter(line) {
-                        let place = m.as_str().trim_start_matches("./");
-                        if let Some(i) = survey.locations.iter().position(|(s, _)| s == place) {
+                        if let Some(i) = survey.locations.iter().position(|(s, _)| s == m.as_str())
+                        {
                             linked[i] = true;
                         }
                     }

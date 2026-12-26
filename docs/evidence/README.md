@@ -215,7 +215,9 @@ prompt and read that path. Search output can also contain code. A reference
 is **not** evidence of less exploration. This trial supports correcting the
 evidence list and measuring what was sent, not a speed or token claim. A
 separate wording probe still produced a search and a read on both sides;
-that prompt change was dropped.
+that prompt change was dropped. The final policy keeps the checked display
+and count receipt but **does not expand prompt reuse to `./` citations**.
+The measured trial revision did; do not attribute its behavior to main.
 
 ## History and routing costs
 

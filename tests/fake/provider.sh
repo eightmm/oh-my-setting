@@ -230,7 +230,7 @@ mixedclaims)
     say "$text"; end "$text" ;;
 citations)
     begin
-    text='../outside.txt:1 fixture.key:2 indirect.txt:1 linked/file.txt:2 .git/note.txt:1 a.txt:0 .docker/./config.json:1 .docker//config.json:1\n./a.txt:1 call choose_value() here\na.txt:1 repeated'
+    text='../outside.txt:1 fixture.key:2 indirect.txt:1 linked/file.txt:2 .git/note.txt:1 a.txt:0 .docker/./config.json:1 .docker//config.json:1\n./a.txt:1 call choose_value() here\na.txt:1 repeated\n./alias.txt:1'
     say "$text"; end "$text" ;;
 symbols)
     begin
