@@ -3,7 +3,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Core } from "./core.ts";
-import type { Run } from "./protocol.ts";
+import type { Group, Run } from "./protocol.ts";
 import { within } from "./jobs.ts";
 
 export function meter(pi: ExtensionAPI, core: Core) {
@@ -17,12 +17,15 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	pi.on("session_tree", () => { current = previous = undefined; });
 	pi.on("before_agent_start", (event) => {
 		budget = undefined;
-		if (event.messageType === "user") {
+		if (event.messageType === "user" || event.message.customType === "oms-schedule") {
 			previous = current;
 			current = randomUUID().replaceAll("-", "");
 		} else if (event.message.customType === "oms-result") {
-			const { runs } = (event.message.details ?? {}) as { runs?: Run[] };
-			if (Array.isArray(runs) && runs.length) {
+			// A group can finish after a different prompt, and a retry can
+			// reuse members of another request. Never infer its owner from them.
+			const { runs, group } = (event.message.details ?? {}) as { runs?: Run[]; group?: Group };
+			if (group || !Array.isArray(runs)) current = group?.request_root;
+			else {
 				const first = runs[0]?.request_root;
 				current = runs.every((r) => r.request_root === first) ? first : undefined;
 			}

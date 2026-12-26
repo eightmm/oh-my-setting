@@ -486,8 +486,13 @@ or the current request when there was no earlier one. Its opaque ID also works
 with `oms status --usage --request ID --json`. The same rotating ledger now
 groups main turns, compactions, worker runs, provider attempts, verifications
 and background commands. The ID goes along with an accepted session handoff.
-A new prompt starts a new request. A worker continuing a previous run keeps
-the original request ID when available, even across a later prompt.
+A new user prompt or a scheduled notice that starts its own turn starts a
+new request. A worker continuing a previous run keeps the original request ID
+when available, even across a later prompt. A background group starting a
+turn on completion uses the request that launched the group, not the last
+prompt or the owners of reused parts. If an older group has no request ID,
+that turn remains unattributed. Results delivered inside an ongoing turn do
+not split that turn's usage.
 
 `main_and_workers` includes main, compaction and ended worker reports. Retry and
 verification counts are subsets. Pi cache reads and writes are already included

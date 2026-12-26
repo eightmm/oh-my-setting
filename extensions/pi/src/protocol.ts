@@ -249,6 +249,7 @@ export interface Run {
 /** Runs one request started: answers each alone (`independent`) or the parts of a change (`batch`). */
 export interface Group {
 	id: string;
+	request_root?: string;
 	kind: "independent" | "batch";
 	retry_of?: string;
 	task: string;

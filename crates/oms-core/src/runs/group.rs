@@ -121,6 +121,9 @@ pub struct Group {
     pub task: String,
     pub cwd: String,
     pub session: Option<String>,
+    /// The request that launched this group, independent of any reused parts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_root: Option<String>,
     pub status: GroupStatus,
     pub created_at: i64,
     pub finished_at: Option<i64>,
@@ -575,6 +578,7 @@ impl Manager {
             task: crate::scrub::redact(req.task.trim()).into_owned(),
             cwd: req.cwd.clone(),
             session: req.session.clone(),
+            request_root: req.request_root.clone(),
             status: GroupStatus::Running,
             created_at: crate::now(),
             finished_at: None,
@@ -593,6 +597,9 @@ impl Manager {
 
     /// Checks what every run of a group needs before any starts.
     fn admit_group(&self, req: &mut RunRequest) -> Result<()> {
+        if let Some(root) = &req.request_root {
+            crate::usage::request::validate(root)?;
+        }
         if req.continue_run.is_some() {
             return Err(Failure::invalid(
                 "a group starts new runs; follow up on one of its runs instead",

@@ -153,6 +153,33 @@ run("an account that gave no answer is not shown as an empty one, and a run that
 	assert.doesNotMatch(later, /Where they differ/, "one answer agrees with nobody");
 });
 
+run("a late group result belongs to its launch, not the most recent prompt or a reminder", async (r) => {
+	await r.tool("oms_status", {});
+	const prompt = (prompt: string) => r.emit("before_agent_start", { messageType: "user", prompt });
+	const turn = (id: string) => r.emit("turn_end", { messageEntryId: id, message: { role: "assistant", provider: "fixture", model: "stub", content: [] } });
+	await prompt("the launch");
+	await turn("a");
+	await r.tool("oms_team", { action: "independent", accounts: ["codex", "claude"], task: "FAKE=ok", background: true });
+	await until("the whole report", () => r.messages.some(m => m.message.details?.group));
+	const message = r.messages.find(m => m.message.details?.group)!.message;
+	await prompt("another question");
+	await turn("b");
+	await r.emit("before_agent_start", { messageType: "custom", message });
+	await turn("c");
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-schedule" } });
+	await turn("d");
+	// A completion from a legacy group has no safe request to charge.
+	await r.emit("before_agent_start", { messageType: "custom", message: { customType: "oms-result", details: { group: { id: "g1" } } } });
+	await turn("legacy");
+	const rows = readFileSync(join(r.home, ".local/state/oms/usage/runs.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+	const roots = rows.filter(row => row.row === "turn").map(row => row.request_root);
+	assert.equal(roots.length, 4);
+	assert.notEqual(roots[0], roots[1]);
+	assert.equal(roots[2], roots[0], "integrating the group must not use the unrelated request");
+	assert.ok(!roots.slice(0, 3).includes(roots[3]), "a reminder cannot spend an unrelated request's budget");
+	assert.deepEqual(rows.filter(row => row.row === "run").map(row => row.request_root), [roots[0], roots[0]]);
+});
+
 run("a background batch arrives as one message and its parts go in together, naming any left out", async (r) => {
 	const crash = ["codex", "claude", "agy", "kiro", "pi"].map((p) => `FAKE=crash@${p}`).join(" ");
 	const parts = [{ task: "PUT=x" }, { task: crash }, { task: "PUT=y", scope: ["y"] }];
