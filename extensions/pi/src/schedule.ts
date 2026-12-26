@@ -100,7 +100,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			"Schedule work for later, again and again, or when something happens: a reminder to this session, or an agent (ask, review, verify, " +
 			"delegate) on the user's subscriptions, never paid. For: later, tomorrow at 9, in two hours, every N minutes, each morning, daily, " +
 			"when a run, background command or remote job ends (after_run with its id, optional after_condition for a specific outcome or verified required results), when CI ends or fails (ci). Reminders can watch " +
-			"machine:NAME, gpu:NAME:KIND, quota:LOGIN or regression:BENCH:METRIC for up to 7 days. " +
+			"online:NAME, gpu:NAME:KIND, quota:LOGIN or regression:BENCH:METRIC for up to 7 days. " +
 			"add takes exactly one of at (YYYY-MM-DDTHH:MM, local time), in_minutes, every_minutes (5 or more), daily (HH:MM, days optional), " +
 			"after_run, watch or ci, and remind (its words) or task. until ends it. OMS asks the user before agents or repeats. " +
 			"For one task that must continue after Pi closes, use in_minutes:0. list, with id its fires; pause, resume and cancel take schedule id. Stop a running worker with oms_agents cancel by run id.",

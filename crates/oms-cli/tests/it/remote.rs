@@ -4268,15 +4268,10 @@ fn event_watches_share_probes_and_wait_for_confirmation() {
     rig.program("far/bin/nvidia-smi", "#!/bin/sh\ncase $* in\n*query-gpu*) echo 'G2, NVIDIA A100, 40960, 0, 0, 550.1' ;;\n*compute-apps*) : ;;\n*) echo '| CUDA UMD Version: 12.4 |' ;;\nesac");
     let mut server = rig.serve();
     let ask = |watch: &str| json!({"session":"s1","cwd":rig.repo,"watch":watch,"remind":"look"});
-    for event in ["machine:missing", "quota:no-such-login", "gpu:lab:"] {
+    for event in ["online:missing", "quota:no-such-login", "gpu:lab:"] {
         assert!(server.call("schedule.set", ask(event)).is_err());
     }
-    for event in [
-        "machine:lab",
-        "gpu:lab:A100",
-        "gpu:lab:A1000",
-        "quota:codex",
-    ] {
+    for event in ["online:lab", "gpu:lab:A100", "gpu:lab:A1000", "quota:codex"] {
         server.call("schedule.set", ask(event)).unwrap();
     }
     drop(server);
