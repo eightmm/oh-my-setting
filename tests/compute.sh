@@ -41,6 +41,9 @@ kept=$(ls "$OMS_SCRATCH/oms-compute/prepared")
 sed -i 's/raw\[i\] - low/raw[i] - low + 1/' cpu.cpp
 ! env OMS_DATASET="$tmp/one" ./run.sh prepare 2>/dev/null || fail "wrong numbers were accepted"
 cp "$here/cpu.cpp" cpu.cpp
+says ': reused' env OMS_DATASET="$tmp/one" ./run.sh prepare
+truncate -s -4 "$OMS_SCRATCH/oms-compute/prepared/$(sed -n 's/^prepared numbers \(.*\): .*/\1/p' said)/numbers.f32"
+! env OMS_DATASET="$tmp/one" ./run.sh prepare 2>/dev/null || fail "cut-off numbers were reused"
 truncate -s -4 two/raw.f32
 ! env OMS_DATASET="$tmp/two" ./run.sh prepare 2>/dev/null || fail "a cut-off dataset was accepted"
 [ "$kept" = "$(ls -A "$OMS_SCRATCH/oms-compute/prepared")" ] || fail "a failed run left an entry"
@@ -49,8 +52,9 @@ truncate -s -4 two/raw.f32
 mkdir bin
 printf '#!/bin/sh\nexit 9\n' >bin/nvidia-smi
 chmod +x bin/nvidia-smi
+touch out/t/matmul.json
 ! PATH=$tmp/bin:$PATH ./run.sh smoke >/dev/null 2>&1 || fail "it passed without a GPU"
-[ ! -e out/t/matmul.json ] || fail "a report without a GPU"
+[ ! -e out/t/matmul.json ] || fail "a report without a GPU, or an earlier one"
 if command -v nvcc >/dev/null && nvidia-smi -L >/dev/null 2>&1; then
     says 'matmul_gflops = ' ./run.sh smoke
     grep -q '"backend": "cuda"' out/t/matmul.json && grep -q '"validated": true' out/t/matmul.json || fail "no valid report"

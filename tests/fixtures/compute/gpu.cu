@@ -1,6 +1,6 @@
 // Four CUDA workloads, each compared with the processor's own answer. There is no way
 // to finish without a GPU: every call is checked, and the memory for a result holds
-// NaN until a kernel has written it.
+// NaN until a kernel that counts has written it.
 #include "data.h"
 #include <chrono>
 #include <cuda_runtime.h>
@@ -99,7 +99,7 @@ struct Times {
     }
 };
 
-static Times repeat(int warmup, int iterations, const std::function<void()> &launch) {
+static Times repeat(int iterations, const std::function<void()> &launch) {
     cudaEvent_t begin, end;
     OK(cudaEventCreate(&begin));
     OK(cudaEventCreate(&end));
@@ -115,7 +115,6 @@ static Times repeat(int warmup, int iterations, const std::function<void()> &lau
         OK(cudaEventElapsedTime(&ms, begin, end));
         return double(ms);
     };
-    for (int i = 0; i < warmup; i++) once();
     auto from = Clock::now();
     for (int i = 0; i < iterations; i++) t.kernel.push_back(once());
     t.wall = since(from);
@@ -212,16 +211,21 @@ int main(int argc, char **argv) {
         float *x = upload(a, n), *y = room(n);
         out = room(n);
         // The driver's own copy goes first, and the kernel reads what it left.
-        copy_ms = repeat(warmup, iterations, [=] {
+        const auto driver = [=] {
             OK(cudaMemcpyAsync(y, x, n * sizeof(float), cudaMemcpyDeviceToDevice, 0));
-        }).median();
+        };
+        repeat(warmup, driver);
+        copy_ms = repeat(iterations, driver).median();
         launch = [=] { copy<<<unsigned((n + 255) / 256), 256>>>(y, out, n); };
         want = [=](size_t i) { return double(a[i]); };
         // What is read and what is written, in 10^9 bytes.
         metric = "bandwidth_gb_s", unit = "GB/s", work = 2.0 * double(n) * sizeof(float) / 1e9;
     } else fail("no such workload: " + workload);
 
-    const Times times = repeat(warmup, iterations, launch);
+    repeat(warmup, launch);
+    // What is compared is of the runs that count, not of these.
+    OK(cudaMemset(out, 0xff, expected * sizeof(float)));
+    const Times times = repeat(iterations, launch);
     OK(cudaDeviceSynchronize());
     std::vector<float> got(expected, NAN);
     t = Clock::now();

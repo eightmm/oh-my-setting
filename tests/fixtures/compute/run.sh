@@ -55,6 +55,7 @@ prepare() {
     ready=$kept/prepared/$key
     from=$(ms)
     if [ -f "$ready/manifest" ]; then
+        [ "$(stat -c %s "$ready/numbers.f32")" = $((count * 4)) ] || { echo "FAILED: $ready is cut off; remove it" >&2; exit 1; }
         echo "prepared numbers $key: reused"
     else
         # Whole and checked first, and only then under its name.
@@ -73,6 +74,8 @@ gpu() {
     # As `nvidia-smi` counts them, so that both mean the same one.
     export CUDA_DEVICE_ORDER=PCI_BUS_ID
     local card=${CUDA_VISIBLE_DEVICES:-0} compute w from
+    # A report of an earlier run here is not one of this.
+    rm -f "$out"/{vector_add,reduction,bandwidth,matmul}.json
     ask() { nvidia-smi -i "${card%%,*}" --query-gpu="$1" --format=csv,noheader; }
     compute=$(ask compute_cap) || { echo "FAILED: no GPU here" >&2; exit 1; }
     DRIVER=$(ask driver_version) BUSY=$(ask utilization.gpu | tr -d ' %')
