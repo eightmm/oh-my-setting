@@ -341,6 +341,9 @@ pub fn view(run: &RunRecord) -> Value {
         map.remove("local_config");
         map.remove("pending_verify");
         map.insert("verify_pending".into(), run.pending_verify.is_some().into());
+        if let Some(note) = run.checkpoint() {
+            map.insert("handoff".into(), note.into());
+        }
         map.insert("task".into(), crate::scrub::head(&run.task, 400).into());
     }
     row

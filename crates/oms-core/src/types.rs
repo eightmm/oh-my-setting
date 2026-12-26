@@ -698,6 +698,39 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
+    /// Derived from the retained record, including when the worker could
+    /// not take instructions or left no final report.
+    pub(crate) fn checkpoint(&self) -> Option<String> {
+        if self.status != RunStatus::TimedOut || self.mode != Mode::Write {
+            return None;
+        }
+        let files = self
+            .changed_files
+            .iter()
+            .take(6)
+            .map(|name| crate::scrub::head(name, 120).replace(['\n', '\r'], " "))
+            .collect::<Vec<_>>();
+        let change = if self.patch.is_some() {
+            format!(
+                "patch kept for {} paths ({})",
+                self.changed_files.len(),
+                files.join(", ")
+            )
+        } else {
+            "no patch recorded".into()
+        };
+        let check = match &self.verified {
+            Some(v) if v.passed => "the recorded check passed",
+            Some(_) => "the recorded check failed",
+            None if self.pending_verify.is_some() => "the requested check is still due",
+            None => "no check recorded",
+        };
+        Some(format!(
+            "Time limit on {} after {} tool calls. {change}, {check}. Review partial work and verify remaining changes before applying.",
+            self.id, self.tools
+        ))
+    }
+
     /// A record that has only begun: queued, with nothing learned yet.
     pub fn new(id: String, action: Action, mode: Mode, task: String, cwd: String) -> Self {
         Self {

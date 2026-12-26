@@ -157,6 +157,14 @@ taken it in for a turn, even while that turn still waits for its API (seen with
 2.1.352); that is when an instruction counts as `acknowledged`, which does not
 say that the work used it. A live haiku run did use one.
 
+**Approaching a timeout.** For a writing worker that accepts live instructions
+on a known local or subscription route, OMS asks it once to finish with a short
+handoff, with roughly 10% of its time left (1 to 30 seconds). This uses only the
+existing input channel. A busy channel may skip it. That reminder cannot grant
+more time, add a worker or prove that the worker answered. If the deadline
+expires the core derives a handoff from the saved files and check status even
+without a final answer. The next worker receives it along with any partial report.
+
 **Going on with a run that changed files.** A follow-up starts in a new copy with
 the changes of the run before it and returns one patch with both, against the files
 that the first one started from. Where those changes are in the user's files already, it
