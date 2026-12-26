@@ -231,6 +231,7 @@ struct Independent {
 struct Batch {
     request: RunRequest,
     tasks: Vec<Task>,
+    retry_of: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -353,6 +354,7 @@ fn report(report: &Report) -> Value {
     let mut group = serde_json::to_value(&report.group).unwrap_or_default();
     if let Some(map) = group.as_object_mut() {
         map.remove("owner");
+        map.remove("retry_key");
         if let Some(combined) = map.get_mut("combined").and_then(Value::as_object_mut) {
             combined.remove("result_tree");
         }
@@ -814,7 +816,7 @@ impl Server {
             "agent.batch" => {
                 let mut p: Batch = parse(params)?;
                 p.request.receipt = receipt;
-                report(&manager.batch(p.request, p.tasks).await?)
+                report(&manager.start_batch(p.request, p.tasks, p.retry_of).await?)
             }
             "agent.group" => {
                 let p: GroupAsk = parse(params)?;

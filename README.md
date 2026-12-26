@@ -132,7 +132,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
   stay in the Agent Hub.
 - "Split the change, then test the parts together before I apply them": ask for a
   [checked batch](docs/architecture.md#groups-of-runs). A failed integration test
-  leaves the individual patches available for review, not a combined patch to apply.
+  leaves the individual patches available for review. Ask to retry the affected
+  parts and their dependents, keeping successful independent patches.
 - "Remember that this project uses uv", "forget that": a short note for later sessions of this
   project, this machine or every project. It asks you first for a preference or decision, for a
   note beyond this project and before deleting one; the code wins over a note.

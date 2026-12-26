@@ -191,6 +191,15 @@ run("a combined check is not a vote of the passing parts", async (r) => {
 	assert.doesNotMatch(body(result), /oms_changes apply/);
 	if (process.env.OMS_REQUIRE_BWRAP === "1" || body(result).includes("Integration check:")) {
 		assert.match(body(result), /Integration check: failed with exit code 6\.[^]*incompatible/);
+		const retry = { action: "batch", task: "FAKE=put", id: result.details.id, verify };
+		const checkOnly = await r.tool("oms_team", { ...retry, parts: [{ task: "PUT=one" }, { task: "PUT=two" }] });
+		assert.match(body(checkOnly), /Integration check: failed with exit code 6/);
+		assert.equal(body(checkOnly).match(/reused from g\w+/g)?.length, 2);
+		const corrected = await r.tool("oms_team", { ...retry, parts: [{ task: "PUT=other" }, { task: "PUT=two" }] });
+		assert.match(body(corrected), /Part 2: succeeded, reused from g\w+/);
+		assert.doesNotMatch(body(corrected), /Part 1: succeeded, reused/);
+		assert.match(body(corrected), /Integration check: passed/);
+		assert.deepEqual(corrected.details.next_actions[0].args, { id: corrected.details.id });
 	} else assert.match(body(result), /its check failed or did not run/);
 	assert.equal(existsSync(join(r.repo, "one")), false);
 	if (process.env.OMS_REQUIRE_BWRAP !== "1") return;

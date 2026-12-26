@@ -4728,6 +4728,101 @@ fn cancellation_and_recovery_never_publish_an_unfinished_integration() {
 }
 
 #[test]
+fn a_batch_retry_reuses_independent_parts_across_restarts_and_rebuilds_descendants() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let mut params = json!({
+        "request": {"action":"delegate", "task":"FAKE=put", "provider":"codex","cwd":rig.repo,"session":"s"},
+        "tasks": [
+            {"task":"FAKE=crash", "scope":["a"]},
+            {"task":"PUT=b", "after":[1]},
+            {"task":"PUT=c", "scope":["c"]},
+            {"task":"PUT=d", "after":[2]}
+        ]
+    });
+    let first = group(&mut c, "agent.batch", params.clone()).unwrap();
+    let prior = &first["group"];
+    assert_eq!(prior["parts"][0]["state"], "failed", "{first}");
+    assert_eq!(prior["parts"][1]["state"], "blocked");
+    assert_eq!(prior["parts"][3]["state"], "blocked");
+    assert_eq!(prior["combined"]["parts"], json!(["3"]));
+    let kept = &prior["parts"][2]["runs"];
+    params["retry_of"] = prior["id"].clone();
+    drop(c);
+    let mut c = rig.serve();
+
+    for (key, value) in [
+        ("session", "other"),
+        ("provider", "claude"),
+        ("verify", "true"),
+    ] {
+        let mut wrong = params.clone();
+        wrong["request"][key] = json!(value);
+        let error = c.call("agent.batch", wrong).unwrap_err();
+        assert!(
+            error["message"].as_str().unwrap().contains("same request"),
+            "{error}"
+        );
+    }
+    let again = group(&mut c, "agent.batch", params.clone()).unwrap();
+    assert_ne!(
+        again["group"]["parts"][0]["runs"],
+        prior["parts"][0]["runs"]
+    );
+    assert_eq!(again["group"]["parts"][2]["runs"], *kept);
+    assert_eq!(again["group"]["parts"][1]["runs"], json!([]));
+    params["retry_of"] = again["group"]["id"].clone();
+    params["tasks"][0]["task"] = json!("PUT=a");
+    let fixed = group(&mut c, "agent.batch", params.clone()).unwrap();
+    assert_eq!(
+        fixed["group"]["combined"]["parts"],
+        json!(["1", "2", "3", "4"]),
+        "{fixed}"
+    );
+    assert_eq!(fixed["group"]["parts"][2]["runs"], *kept);
+
+    params["retry_of"] = fixed["group"]["id"].clone();
+    params["tasks"][0]["task"] = json!("PUT=a updated");
+    let next = group(&mut c, "agent.batch", params.clone()).unwrap();
+    let parts = &next["group"]["parts"];
+    assert_eq!(next["group"]["retry_of"], fixed["group"]["id"]);
+    assert_eq!(parts[2]["runs"], *kept);
+    assert_eq!(parts[2]["reused_from"], prior["id"]);
+    assert_eq!(next["runs"][2]["group"], prior["id"]);
+    for at in [0, 1, 3] {
+        assert_ne!(parts[at]["runs"], fixed["group"]["parts"][at]["runs"]);
+        assert_eq!(next["runs"][at]["group"], next["group"]["id"]);
+    }
+    assert_eq!(
+        next["group"]["combined"]["parts"],
+        json!(["1", "2", "3", "4"])
+    );
+    assert!(rig.git(&["status", "--porcelain"]).is_empty());
+    fs::write(rig.repo.join("dirty"), "new").unwrap();
+    let stale = c.call("agent.batch", params.clone()).unwrap_err();
+    assert!(
+        stale["message"]
+            .as_str()
+            .unwrap()
+            .contains("snapshot changed"),
+        "{stale}"
+    );
+    fs::remove_file(rig.repo.join("dirty")).unwrap();
+    let path = next["runs"][2]["patch"].as_str().unwrap();
+    fs::write(path, "broken").unwrap();
+    let bad = c.call("agent.batch", params).unwrap_err();
+    assert!(
+        bad["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot reuse part 3"),
+        "{bad}"
+    );
+    let original = c.call("agent.group", json!({"id":prior["id"]})).unwrap();
+    assert_eq!(original["group"], *prior);
+}
+
+#[test]
 fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_two_collide() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -4749,6 +4844,19 @@ fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_tw
     .unwrap();
     let parts = done["group"]["parts"].as_array().unwrap();
     assert_eq!(parts[2]["outside"], json!(["c"]));
+    let refused = c
+        .call(
+            "agent.batch",
+            json!({"request":request,"tasks":tasks,"retry_of":done["group"]["id"]}),
+        )
+        .unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("part 3 left changes"),
+        "{refused}"
+    );
     // An independent crash is still retried; neither its dependents nor
     // the parts that would receive out-of-scope changes spend a run.
     assert_eq!(parts[3]["state"], "failed");

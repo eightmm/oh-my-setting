@@ -473,6 +473,25 @@ group's id, all or nothing as any change; with conflicts it refuses and single p
 can still be inspected by their run ids. Ask for a command with `verify` to check
 both each part and the exact combined change, in separate sandboxed copies.
 
+**Retry a batch** by supplying its `id` to `oms_team` with `action: batch`
+and repeating the request and numbered parts. Revise just the part tasks,
+paths or dependencies that need correction. The new group names its
+`retry_of`. Rust schedules failed and revised parts and all their dependents
+in dependency order. Unaffected successes keep their original run ID and
+owning group (`reused_from`). A retry never cancels those runs or charges
+their use again. To retry only a failed integration test, repeat all the
+parts unchanged. The stack and its check are built afresh without starting
+another worker if each part passed. A change to part 1 also reruns part 2
+with `after: [1]`, leaving independent part 3 as it was.
+
+A retry requires the same session, worktree, HEAD, file snapshot, check and
+request options. OMS refuses reuse if the earlier inputs were incomplete or
+the batch predates this evidence. A failed part with changes requires an
+explicit correction to its instructions or scope. Inspect its run first.
+The earlier group and its partial output stay available under their own IDs
+subject to normal retention. Each retained patch must pass the checks below
+before any new worker starts and again when used.
+
 Git can apply a patch cut between complete file diffs. A new run therefore
 records its base commit, patch byte length and resulting Git tree in
 `patch_identity`. Collection checks a replay against the staged tree. Before a
@@ -1637,7 +1656,7 @@ type `/reload` once they have finished.
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `agent.independent` | `request` (as `agent.run`, without `model`), optional `accounts` (default: two automatically chosen CLIs) | `group`, its `runs`, `comparison` once it has ended; returns at once |
-| `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after` | as `agent.independent` |
+| `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after`, optional `retry_of` group ID | as `agent.independent` |
 | `agent.group` | `id`, `wait`, `cancel` | as `agent.independent` |
 | `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, optional `goal_check` (`id`, `turn`) for an automatic check, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |

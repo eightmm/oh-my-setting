@@ -249,6 +249,7 @@ export interface Run {
 export interface Group {
 	id: string;
 	kind: "independent" | "batch";
+	retry_of?: string;
 	task: string;
 	session: string | null;
 	status: "running" | "done" | "cancelled" | "interrupted";
@@ -258,6 +259,7 @@ export interface Group {
 		scope: string[];
 		after: number[];
 		runs: string[];
+		reused_from?: string;
 		state: "waiting" | "running" | "succeeded" | "failed" | "blocked" | "cancelled" | "interrupted";
 		error: Failure | null;
 		outside: string[];
@@ -775,7 +777,7 @@ export interface Methods {
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
 	"agent.independent": [Receipt & { request: RunRequest; accounts: string[] }, GroupReport];
-	"agent.batch": [Receipt & { request: RunRequest; tasks: Part[] }, GroupReport];
+	"agent.batch": [Receipt & { request: RunRequest; tasks: Part[]; retry_of?: string }, GroupReport];
 	/** `wait` until it ends; `cancel` stops what still runs. */
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];
