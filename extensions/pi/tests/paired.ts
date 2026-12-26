@@ -122,6 +122,8 @@ export class Trial {
 		return {
 			id: run.id, action: run.action, provider: run.provider, model: run.served_model ?? run.model,
 			status: run.status, verdict: run.verdict, applied: run.applied_at != null, retries: run.attempts.length,
+			// Only the fact of each, never its text: no patch, no verify command, no output tail.
+			hasPatch: run.patch != null, partiallyApplied: !!run.partially_applied, verified: run.verified?.passed ?? null,
 			startMsRounded: began, reply: launch?.reply,
 			afterDiscovery: path && began !== null && !run.continues && !run.of ? { path, ...this.observations.get(path) } : null,
 			usage: usage && (usage.input_tokens || usage.output_tokens) ? usage : null,
@@ -260,28 +262,36 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 	}
 }
 
+/** Check the entire selection before starting a single live request. */
+export function plan(ids: string[], count: number) {
+	assert.ok(Number.isInteger(count) && count >= 1 && count <= 3);
+	assert.ok(ids.length > 0 && ids.length * count <= tasks.length && new Set(ids).size === ids.length,
+		"select distinct cases and at most 60 case-repeats");
+	const fixtures = [...tasks, ...natural];
+	return ids.flatMap((id) => {
+		const task = fixtures.find((t) => t.id === id);
+		assert.ok(task, "unknown trial case");
+		const group = Object.entries(groups).find(([, list]) => list.includes(id));
+		const family = group?.[0] ?? task.kind;
+		const heldOut = group ? id === group[1].at(-1) : null;
+		return Array.from({ length: count }, (_, repeat) => arms.map((_, i) => ({
+			task, family, heldOut, repeat, arm: arms[(i + repeat) % arms.length]!,
+		}))).flat();
+	});
+}
+
 if (import.meta.main) {
 	const { values: args } = parseArgs({ options: {
 		live: { type: "boolean" }, model: { type: "string" }, baseline: { type: "string" },
 		cases: { type: "string", default: "t01" }, repeats: { type: "string", default: "1" }, seconds: { type: "string", default: "300" },
 	} });
 	const count = Number(args.repeats), seconds = Number(args.seconds);
-	assert.ok(args.live && args.model?.includes("/") && args.baseline, "requires --live --model provider/id --baseline PATH");
-	assert.ok(Number.isInteger(count) && count >= 1 && count <= 3 && Number.isInteger(seconds) && seconds >= 10 && seconds <= 900);
-	const ids = args.cases.split(",");
-	const all = Object.values(groups).flat();
-	assert.ok(ids.length <= all.length && ids.every((id) => all.includes(id)) && new Set(ids).size === ids.length);
-	for (const id of ids) {
-		const task = [...tasks, ...natural].find((t) => t.id === id)!;
-		const [family, list] = Object.entries(groups).find(([, list]) => list.includes(id))!;
-		for (let repeat = 0; repeat < count; repeat++) {
-			for (let i = 0; i < arms.length; i++) {
-				const arm = arms[(i + repeat) % arms.length]!;
-				const root = resolve(arm === "baseline" ? args.baseline : join(import.meta.dirname, "../../.."));
-				const row = await pilot(task, arm, root, args.model!, seconds);
-				console.log(JSON.stringify({ family, heldOut: id === list.at(-1), repeat, ...row }));
-				if (row.error) process.exit(1);
-			}
-		}
+	assert.ok(args.live && args.model && args.model.includes("/") && args.baseline, "requires --live --model provider/id --baseline PATH");
+	assert.ok(Number.isInteger(seconds) && seconds >= 10 && seconds <= 900);
+	for (const { task, arm, family, heldOut, repeat } of plan(args.cases.split(","), count)) {
+		const root = resolve(arm === "baseline" ? args.baseline : join(import.meta.dirname, "../../.."));
+		const row = await pilot(task, arm, root, args.model, seconds);
+		console.log(JSON.stringify({ family, heldOut, repeat, ...row }));
+		if (row.error) process.exit(1);
 	}
 }

@@ -1053,12 +1053,22 @@ parent uses the existing hidden graders after Pi exits.
 | Sequential | t36,t38,t39 | t40 |
 | Discovery | t31,t41,t48 | t49 |
 
-Select cases by comma-separated IDs. The order rotates across `--repeats`
-(1 to 3) between native Pi, baseline and candidate. The remote workload is
-separate. This pilot alone cannot measure the full 180-trial target.
+Select cases by comma-separated IDs. The pilot groups above keep their original
+holdouts. `--cases` also accepts the other `t01` through `t60` fixtures; these
+use their fixture family and `heldOut: null`. `v01` through `v03` are separate
+natural prompts. The order rotates across `--repeats` (1 to 3) between native
+Pi, baseline and candidate. The entire selection is checked before launch.
+At most 60 case-repeats are allowed per invocation. One repeat of all 60 `t`
+fixtures schedules 180 live trials, **not** 180 fresh holdouts. The offline
+test checks the plan, not model performance. No trial uses a remote machine;
+the autonomous remote workload still needs a separate evaluation.
 
 Each JSON line contains the test result, stray changes, main read repeats,
-requests, reported tokens, workers and their outcomes. `settledMs` ends at
+requests, reported tokens, workers and their outcomes. Worker rows distinguish
+`hasPatch`, `partiallyApplied`, `applied` and the recorded `verdict`. A partial
+application alone is not a positive or negative verdict. `verified` is true or
+false for a reported check, null otherwise. Patch text, check commands and
+output are not part of the worker row. `settledMs` ends at
 Pi's last settled event. `wallMs` also includes waiting for quiet and shutdown.
 Missing usage stays null. Use paired task and repeat numbers for comparisons.
 `progress` records when Pi appended an OMS reassessment hint and how many
