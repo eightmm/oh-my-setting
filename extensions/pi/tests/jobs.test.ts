@@ -262,10 +262,10 @@ run("what was cancelled or already read is not told again", async (r) => {
 	// have displayed the completion before a busy test process reads it.
 	await r.emit("agent_start");
 	const second = await start(r, "echo no; exit 1");
-	let read = "";
-	await until("its end", () => {
-		void r.tool("oms_agents", { action: "result", id: second }).then((result) => (read = body(result)));
-		return /exit code 1\]/.test(read);
+	// Wait for each RPC before asking again, even when CI is slow.
+	await until("its end", async () => {
+		const result = await r.tool("oms_agents", { action: "result", id: second });
+		return /exit code 1\]/.test(body(result));
 	});
 	await r.emit("agent_settled", { aborted: false });
 	await quiet();
