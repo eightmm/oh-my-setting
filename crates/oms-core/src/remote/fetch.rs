@@ -84,6 +84,19 @@ pub struct Row {
     pub provisional: bool,
 }
 
+impl Row {
+    /// Whether the file in `to` is still the one that came.
+    fn intact(&self, to: &Path) -> bool {
+        let file = self.name.as_ref().map(|name| to.join(name));
+        file.and_then(|f| f.symlink_metadata().ok())
+            .is_some_and(|m| {
+                m.is_file()
+                    && Some(m.len()) == self.size
+                    && (Some(m.mtime()), m.mtime_nsec()) == (self.modified_at, 0)
+            })
+    }
+}
+
 /// What came of a run, kept beside the directory.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
@@ -251,15 +264,7 @@ impl Files {
 
     /// Whether the file here is still the one that came.
     fn intact(&self, from: &str) -> bool {
-        let row = self.rows.get(from);
-        let Some((row, name)) = row.and_then(|r| Some((r, r.name.as_ref()?))) else {
-            return false;
-        };
-        self.to.join(name).symlink_metadata().is_ok_and(|m| {
-            m.is_file()
-                && Some(m.len()) == row.size
-                && (Some(m.mtime()), m.mtime_nsec()) == (row.modified_at, 0)
-        })
+        self.rows.get(from).is_some_and(|row| row.intact(&self.to))
     }
 
     /// What need not be sent: `SIZE TIME BYTES NAME`, and `-` for a file that is whole
@@ -601,6 +606,10 @@ pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
     if state == Collected::Complete || kept(store).1 >= MOST_KEPT {
         return None;
     }
+    // They came once, and whoever removed them since did not want them back.
+    if store.remote().join(format!("{}.read", record.id)).exists() {
+        return None;
+    }
     let known = directory(store, record).0.with_extension("json");
     let tried = known.metadata().and_then(|m| m.modified()).ok();
     let tried = tried.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
@@ -672,7 +681,9 @@ pub(super) async fn collect(
     match collected(link.store, record) {
         None => return true,
         Some(Collected::Complete) => {
-            on(Event::Note(brought(link.store, record)));
+            brought(link.store, record)
+                .into_iter()
+                .for_each(|text| on(Event::Note(text)));
             return true;
         }
         _ => {}
@@ -691,18 +702,46 @@ pub(super) async fn collect(
     whole
 }
 
-/// Where all of it is that came before, as when nobody was there to be told.
-fn brought(store: &Store, record: &Record) -> String {
+/// Where the files are that came of a run, while they are there, and whether some of its
+/// named results did not, or are too large to.
+pub fn results(store: &Store, record: &Record) -> Option<(PathBuf, bool)> {
     let to = directory(store, record).0;
+    let manifest = manifest_at(&to).filter(|_| to.is_dir())?;
+    let stay = |r: &Row| r.level == Level::RemoteOnly;
+    let some = manifest.collected == Collected::Partial || manifest.files.iter().any(stay);
+    Some((to, some))
+}
+
+/// Where all of it is that came before, as when nobody was there to be told.
+pub(super) fn brought(store: &Store, record: &Record) -> Option<String> {
+    let to = directory(store, record).0;
+    let Manifest {
+        files: rows,
+        collected,
+        ..
+    } = manifest_at(&to)?;
+    if rows.is_empty() {
+        return None;
+    }
+    if !to.is_dir() && rows.iter().any(|r| r.name.is_some()) {
+        return Some(format!(
+            "results: they came to {} and are not there any more; `oms attach {} --get PATH` \
+             fetches them again",
+            to.display(),
+            record.id
+        ));
+    }
     let mut text = format!("results: in {}", to.display());
-    let rows = manifest_at(&to).map_or(Vec::new(), |m| m.files);
     let stay = rows.iter().filter(|r| r.level == Level::RemoteOnly);
     let stay: Vec<_> = stay.map(|r| r.from.clone()).collect();
     if !stay.is_empty() {
         text += &format!("; {} too large, only there", stay.len());
         text += &few(stay.into_iter());
     }
-    text
+    if collected == Collected::Partial {
+        text += "; not all of them came";
+    }
+    Some(text)
 }
 
 async fn named(
@@ -713,7 +752,7 @@ async fn named(
 ) -> Result<(bool, String)> {
     let _turn = turn(link.store, &record.id, TURN * 60).await?;
     if collected(link.store, record) == Some(Collected::Complete) {
-        return Ok((true, brought(link.store, record)));
+        return Ok((true, brought(link.store, record).unwrap_or_default()));
     }
     if kept(link.store).1 >= MOST_KEPT {
         return Err(Failure::invalid(format!(
@@ -725,9 +764,10 @@ async fn named(
     let there = record.directory.as_deref();
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     // A log in the run's directory goes by its name there.
-    let logs = rows.filter_map(|r| r.output.as_deref()).map(|log| {
+    let logs = rows.flat_map(|r| [&r.output, &r.errors]).flatten();
+    let logs = logs.map(|log| {
         let inside = there.and_then(|dir| log.strip_prefix(dir)?.strip_prefix('/'));
-        inside.map_or(log.into(), |name| format!("./{name}"))
+        inside.map_or(log.clone(), |name| format!("./{name}"))
     });
     let there = Path::new(there.unwrap_or_default());
     let logs = logs.collect::<Vec<_>>().join("\n");
@@ -783,7 +823,22 @@ pub async fn fetch(
     paths: &[String],
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Fetched> {
-    let mut record = load(store, id)?;
+    let record = load(store, id)?;
+    let here = brought(store, &record);
+    get(store, cfg, record, paths, on).await.map_err(|mut e| {
+        e.message += &here.map_or(String::new(), |text| format!("; {text}"));
+        e
+    })
+}
+
+async fn get(
+    store: &Store,
+    cfg: &Config,
+    mut record: Record,
+    paths: &[String],
+    on: &mut (dyn FnMut(Event) + Send),
+) -> Result<Fetched> {
+    let id = &*record.id.clone();
     let name = record.machine.clone();
     let link = Link::new(store, &name, machines::known(cfg, &name)?);
     machines::same_device(store, &name, link.machine).await?;
@@ -811,6 +866,59 @@ pub async fn fetch(
     })
 }
 
+/// The file of a run that `path` names as `attach --get` would, or by the path of its copy
+/// here, fetched now if it has not come; and whether only that run can have written it: other
+/// runs use the directory too, as may the user, so its path there has to name the run. None
+/// for a file of elsewhere here.
+pub async fn file(
+    store: &Store,
+    cfg: &Config,
+    id: &str,
+    path: &Path,
+    on: &mut (dyn FnMut(Event) + Send),
+) -> Result<Option<(PathBuf, bool)>> {
+    let record = load(store, id)?;
+    let to = directory(store, &record).0;
+    let whole = |path: &Path| path.canonicalize().unwrap_or(path.into());
+    let came = whole(path).strip_prefix(whole(&to)).ok().map(PathBuf::from);
+    let kept = manifest_at(&to);
+    let copy = kept.as_ref().zip(came).and_then(|(kept, name)| {
+        let is = |r: &&Row| r.name.as_deref().map(Path::new) == Some(&name);
+        Some(kept.files.iter().find(is)?.from.clone())
+    });
+    // Also one that somebody put among the results here.
+    let elsewhere = copy.is_none() && path.is_file();
+    if elsewhere && path.is_absolute() {
+        return Ok(None);
+    }
+    let named = copy.unwrap_or_else(|| path.display().to_string().replace("$OMS_RUN", id));
+    let named = named.trim_start_matches("./");
+    // From where it ran, then from the top, as there.
+    let inside = record.inside.as_deref().unwrap_or_default();
+    let below = format!("{inside}/{named}");
+    let here = |manifest: &Manifest, last: bool| {
+        let row = |name| manifest.files.iter().find(|r| r.from == name);
+        let row = row(below.trim_start_matches('/')).or_else(|| row(named))?;
+        let same = row.intact(&to) && (last || !row.provisional);
+        same.then_some((to.join(row.name.as_ref()?), row.from.contains(id)))
+    };
+    if let Some(found) = kept.and_then(|kept| here(&kept, false)) {
+        return Ok(Some(found));
+    }
+    let got = fetch(store, cfg, id, &[named.into()], on).await;
+    // One that did not come now leaves the copy of while it ran, which is not its last.
+    let came = got.as_ref().ok().filter(|got| got.missing.is_none());
+    match came.and_then(|got| here(&got.manifest, true)) {
+        None if !elsewhere => {
+            let missing = got?.missing;
+            let missing = missing.unwrap_or_else(|| "it is no single file".into());
+            let text = format!("{named} did not come: {missing}");
+            Err(Failure::invalid(text))
+        }
+        found => Ok(found),
+    }
+}
+
 /// `by_itself` is there for results that nobody asked for now: the most bytes that may
 /// come, the logs of a job, one a line, and how to call a pattern that nothing matches.
 async fn bring(
@@ -833,12 +941,12 @@ async fn bring(
         files: Vec::new(),
     };
     let mut files = Files::open(to, manifest, provisional);
-    // Both by the clock there.
+    // Both by the clock there, in whole seconds: one of the same second may have been later.
     let slurm = record.slurm.iter().flat_map(|s| &s.rows);
     let began = slurm.filter_map(|r| r.submitted_at).min();
     if let Some(began) = began.or(record.began_at) {
         let before = |r: &Record| {
-            r.machine == record.machine && !r.live() && r.ended_at.is_some_and(|at| at <= began)
+            r.machine == record.machine && !r.live() && r.ended_at.is_some_and(|at| at < began)
         };
         let before = super::records(link.store).into_iter().filter(before);
         files.over = before.map(|r| r.id).collect();

@@ -1018,7 +1018,7 @@ export default function oms(pi: ExtensionAPI): void {
 		departing = false;
 		branch(ctx);
 		arrange();
-		await gate(ctx);
+		await gate();
 		scheduling.arrive(ctx);
 		const gone = consent.arrive();
 		if (gone.length) ctx.ui.notify(`Your yes to pay for every run on ${gone.join(", ")} stayed with the earlier session; OMS asks again here.`, "warning");
@@ -1066,14 +1066,14 @@ export default function oms(pi: ExtensionAPI): void {
 		goal.declare();
 	}
 	/** Asks only a core that runs already: nothing starts one for this. */
-	async function gate(ctx: ExtensionContext): Promise<void> {
+	async function gate(): Promise<void> {
 		if (!core.started || stale) return;
-		const reply = await within(1500, core.call("machines.status", { cwd: ctx.cwd }).catch(() => undefined));
-		if (!reply || reply.machines.length > 0 === machinesHere) return;
-		machinesHere = reply.machines.length > 0;
+		const some = await within(1500, core.machines());
+		if (some === undefined || some === machinesHere) return;
+		machinesHere = some;
 		arrange();
 	}
-	pi.on("resources_discover", (_event, ctx) => gate(ctx));
+	pi.on("resources_discover", gate);
 
 	pi.on("agent_settled", ({ aborted }, ctx) => {
 		working = false;

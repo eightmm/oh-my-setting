@@ -211,7 +211,7 @@ oms ci                                           # waits for GitHub's checks of 
 oms ci --now                                     # checks, failed logs and open threads
 oms ci --pr 42 --follow                          # watch successive heads until closure
 oms ci --pr 42 --follow --reviewer               # independent review, revisions only
-oms machines                                     # registered hosts and remote work
+oms machines                                     # registered hosts, remote runs and where their results are
 oms machines --discover                          # devices of your Tailscale network
 oms on lab -- make bench                         # run on a registered host named lab
 oms storage                                      # inspect remote copies of the code

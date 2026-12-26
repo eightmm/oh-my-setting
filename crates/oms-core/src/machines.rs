@@ -1,11 +1,11 @@
 //! The computers the user registered, and what is known of them without asking
 //! them: Tailscale's word, and how the last connection went. Nothing here connects.
 use crate::{
-    cache,
+    cache, cluster,
     config::{Config, Machine, Project, Role, Scheduler, Submit},
     process::{self, Spec},
     quota,
-    remote::{Progress, Record, Submitted, facts},
+    remote::{self, Progress, Record, Submitted, facts},
     scrub, slurm,
     store::{Store, write_atomic},
     types::{Failure, FailureKind, Result},
@@ -13,7 +13,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -626,7 +626,7 @@ pub async fn list(
 }
 
 /// One line of at most `most` characters, with nothing a terminal would act on.
-fn one_line(text: &str, most: usize) -> String {
+pub(crate) fn one_line(text: &str, most: usize) -> String {
     let text = scrub::visible(text, false);
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     match text.chars().nth(most) {
@@ -653,7 +653,7 @@ fn words(state: State) -> &'static str {
 fn line(m: &View) -> String {
     let now = crate::now();
     let mut state = match (m.state, &m.last) {
-        (State::Available, Some(Last { at, .. })) => format!("worked {} min ago", (now - at) / 60),
+        (State::Available, Some(Last { at, .. })) => format!("worked {}", facts::ago(now - at)),
         (State::Available, None) => words(State::Unknown).into(),
         (State::Expired, _) => format!("over since {}", m.until.as_deref().unwrap_or("?")),
         (state, _) => words(state).into(),
@@ -758,7 +758,7 @@ pub fn phase(record: &Record) -> Phase {
 
 /// A job or command in one line. `silent` is the state of its machine when that
 /// does not answer.
-fn work_line(r: &Record, silent: Option<State>) -> String {
+fn work_line(r: &Record, silent: Option<State>, results: Option<(PathBuf, bool)>) -> String {
     let slurm = r.slurm.as_ref();
     let mut state = match (r.progress, slurm) {
         (Progress::Never, _) => {
@@ -785,12 +785,20 @@ fn work_line(r: &Record, silent: Option<State>) -> String {
     if let Progress::Ended(code) = r.progress {
         state += &format!(", exit {code}");
     }
+    if let Some(secs) = r.ran_for() {
+        state += &format!(", after {}", cluster::span(secs));
+    }
+    // By this computer's clock, which the machine's may differ from.
+    let seen = facts::ago(crate::now() - r.seen_at);
+    if !r.live() {
+        state += &format!("; seen {seen}");
+    }
     if r.live() {
         let reason = slurm.and_then(|s| s.rows.iter().find_map(|row| row.reason.as_ref()));
         if let Some(reason) = reason {
             state += &format!(" ({reason})");
         }
-        state += &format!("; seen {}", facts::ago(crate::now() - r.seen_at));
+        state += &format!("; seen {seen}");
         if let Some(quiet) = silent {
             let quiet = words(quiet);
             state += &format!(", the machine is {quiet} now, which says nothing about the work");
@@ -799,11 +807,18 @@ fn work_line(r: &Record, silent: Option<State>) -> String {
     if let Some(head) = &r.head {
         state += &format!("; commit {}", scrub::head(head, 8));
         if r.changed > 0 {
-            state += &format!(" and {} uncommitted files", r.changed);
+            // With what it ran on, as another edit of them has the same words.
+            let ran = r.commit.as_deref().unwrap_or("unknown");
+            let (n, ran) = (r.changed, scrub::head(ran, 8));
+            state += &format!(" and {n} uncommitted files, as {ran}");
         }
     }
     if let Some(data) = &r.dataset {
         state += &format!("; with {data}");
+    }
+    if let Some((dir, some)) = results {
+        let what = if some { "some results" } else { "results" };
+        state += &format!("; {what} in {}", dir.display());
     }
     let Record {
         id,
@@ -823,7 +838,7 @@ pub struct Row<'a> {
     pub line: String,
 }
 
-pub fn row<'a>(record: &'a Record, machines: &[View]) -> Row<'a> {
+pub fn row<'a>(store: &Store, record: &'a Record, machines: &[View]) -> Row<'a> {
     let state = machines
         .iter()
         .find(|m| m.name == record.machine)
@@ -832,7 +847,7 @@ pub fn row<'a>(record: &'a Record, machines: &[View]) -> Row<'a> {
     Row {
         record,
         phase: phase(record),
-        line: work_line(record, silent),
+        line: work_line(record, silent, remote::results(store, record)),
     }
 }
 
@@ -848,7 +863,9 @@ pub fn here(cfg: &Config, project: &str) -> Option<String> {
 pub async fn detail(store: &Store, cfg: &Config, name: &str, cwd: &Path) -> Result<Vec<String>> {
     let barred = Project::load(cwd)?.bars(name);
     let machine = allowed(cfg, name, barred)?;
-    let reading = facts::probe(store, name, machine, false).await?;
+    // Someone waits for it: a failure a moment ago does not keep it from trying.
+    let failed = facts::kept(store, name, machine).is_some_and(|k| k.error.is_some());
+    let reading = facts::probe(store, name, machine, failed).await?;
     let mut out = Vec::new();
     if let Some(e) = &reading.error {
         out.push(format!("{name} does not answer now: {}", e.message));
@@ -986,9 +1003,12 @@ mod tests {
         };
         let lab = [lab];
         let running = record("running", "RUNNING");
+        let root = std::env::temp_dir().join(format!("oms-v2-lines-{}", std::process::id()));
+        let store = Store::open(&root).unwrap();
+        let words = |record: &Record, on: &[View]| row(&store, record, on).line;
         assert_eq!(
-            row(&running, &lab).line,
-            "m1 on lab: job 101, RUNNING; seen now, the machine is offline now, which says nothing about the work; commit abc1234d and 2 uncommitted files: job.sh"
+            words(&running, &lab),
+            "m1 on lab: job 101, RUNNING; seen now, the machine is offline now, which says nothing about the work; commit abc1234d and 2 uncommitted files, as unknown: job.sh"
         );
         for (progress, state, want) in [
             ("running", "PENDING", Phase::Queued),
@@ -1000,14 +1020,14 @@ mod tests {
         ] {
             assert_eq!(phase(&record(progress, state)), want, "{progress} {state}");
         }
-        let lost = row(&record("lost", "gone"), &lab).line;
+        let lost = words(&record("lost", "gone"), &lab);
         assert!(
-            lost.contains("job 101, gone, ended, result unknown;"),
+            lost.contains("job 101, gone, ended, result unknown; seen now; commit"),
             "{lost}"
         );
 
         let many: Vec<_> = (0..14).map(|_| view(|_| {})).collect();
-        let rows: Vec<_> = (0..11).map(|_| row(&running, &many)).collect();
+        let rows: Vec<_> = (0..11).map(|_| row(&store, &running, &many)).collect();
         let here = "this project's benchmark: this computer";
         let all = text(&many, &[], &rows, Some(here.into()));
         assert!(

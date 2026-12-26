@@ -55,6 +55,8 @@ interface Connection {
 	bash: boolean;
 	/** Minutes a yes to every paid run on an account holds; 0 is the whole session. */
 	approval: number;
+	/** Whether other computers are registered; undefined while that is unknown. */
+	machines: boolean | undefined;
 	/** A goal's check runs in the OMS sandbox. */
 	sandbox: boolean;
 }
@@ -137,10 +139,11 @@ export class Core {
 	hud = (): Promise<HudSettings> => this.setting("hud", HUD);
 	/** Whether Pi's `bash` may be extended. Not while that is unknown. */
 	bash = (): Promise<boolean> => this.setting("bash", false);
+	machines = (): Promise<boolean | undefined> => this.setting("machines", undefined);
 	approval = (): Promise<number> => this.setting("approval", 0);
 	sandbox = (): Promise<boolean> => this.setting("sandbox", true);
 
-	private async setting<K extends "policy" | "hud" | "bash" | "approval" | "sandbox">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
+	private async setting<K extends "policy" | "hud" | "bash" | "machines" | "approval" | "sandbox">(key: K, unknown: Connection[K]): Promise<Connection[K]> {
 		// A setting is no reason to start a core again once the session closed it.
 		if (this.closed) return unknown;
 		try {
@@ -213,7 +216,7 @@ export class Core {
 		);
 		child.on("close", (code, signal) => end(`the OMS core stopped (${signal ?? `exit ${code}`})`));
 		readLines(child, (line) => this.receive(line, pending));
-		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, bash: false, approval: 0, sandbox: true };
+		const connection: Connection = { child, pending, ended, policy: STRICT, hud: HUD, bash: false, machines: undefined, approval: 0, sandbox: true };
 		const hello = this.send(connection, "initialize", {
 			protocol_version: PROTOCOL_VERSION,
 			client: "oms-pi",
@@ -226,9 +229,10 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered, hud, hud_height, hud_mouse, bash, goal_check_sandbox, protocol_version, paid_approval_minutes, revision } = reply as {
+			const { main_policy, recovered, hud, hud_height, hud_mouse, bash, machines, goal_check_sandbox, protocol_version, paid_approval_minutes, revision } = reply as {
 				main_policy?: MainPolicy;
 				goal_check_sandbox?: boolean;
+				machines?: boolean;
 				paid_approval_minutes?: number;
 				recovered?: number;
 				hud?: HudSettings["mode"];
@@ -248,6 +252,7 @@ export class Core {
 			connection.bash = bash ?? false;
 			connection.approval = paid_approval_minutes ?? 0;
 			connection.sandbox = goal_check_sandbox ?? true;
+			connection.machines = machines;
 			this.problem = undefined;
 			if (recovered) this.options.onRecovered(recovered);
 		} catch (error) {

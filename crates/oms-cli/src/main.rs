@@ -1,8 +1,9 @@
 //! `oms`: the core without Pi. `serve` is what a harness adapter starts.
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use oms_core::{
-    billing,
+    billing, cluster,
     config::Paths,
+    projects,
     provider::{Auth, Billing, State, Status},
     quota::Overage,
     rpc,
@@ -212,7 +213,7 @@ enum Command {
     /// runs compare. `bench NAME` lists the records, `bench` the benchmarks. It ends with
     /// the command's exit code, or 1 if it gave no number.
     Bench(bench::Bench),
-    /// Your other machines, and the commands that run there.
+    /// Your other machines, what runs there, and the last runs of this project with where their results are.
     Machines {
         /// Connect to this one and say what it has: processors, memory, GPUs, programs,
         /// room and, with Slurm, its partitions. What it said in the last minute will do.
@@ -706,7 +707,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                         let read = if p.checked_at == 0 {
                             "not read yet".into()
                         } else {
-                            format!("read {} min ago", ago.max(0) / 60)
+                            format!("read {} ago", cluster::span(ago.max(0)))
                         };
                         say!("         {read}; `oms status` asks it now");
                     }
@@ -1490,13 +1491,13 @@ fn sessions(json: bool) {
             1 => "on 1 terminal".into(),
             n => format!("on {n} terminals"),
         };
-        let idle = (oms_core::now() - s.used_at).max(0) / 60;
+        let idle = projects::ago(oms_core::now() - s.used_at);
         let (name, directory) = (s.name.escape_debug(), s.directory.escape_debug());
         match narrow::width() {
             Some(width) => {
                 say!(
                     "{}",
-                    narrow::cut(&format!("{name}  {shown}, {idle}m ago"), width)
+                    narrow::cut(&format!("{name}  {shown}, {idle} ago"), width)
                 );
                 let directory = directory.to_string();
                 say!(
@@ -1504,7 +1505,7 @@ fn sessions(json: bool) {
                     narrow::cut_start(&directory, width.saturating_sub(4))
                 );
             }
-            None => say!("{name}  {shown}, used {idle}m ago, {directory}"),
+            None => say!("{name}  {shown}, used {idle} ago, {directory}"),
         }
     }
 }
