@@ -15,7 +15,7 @@ const arms = ["native", "baseline", "candidate"] as const;
 const limits = "[limits]\nmax_global_workers=2\nmax_provider_workers=1\ntimeout_secs=300\n";
 const groups = {
 	simple: ["v01", "t01", "t02", "t04", "t09"],
-	parallel: ["v02", "v04", "t32", "t33", "t34", "t35"],
+	parallel: ["v02", "v04", "v06", "t32", "t33", "t34", "t35"],
 	serial: ["t36", "t38", "t39", "t40"],
 	discovery: ["v03", "v05", "t31", "t41", "t48", "t49"],
 };
@@ -80,6 +80,8 @@ export class Trial {
 	readonly progress: { reply: number; ms: number }[] = [];
 	readonly checks: {reply: number; ms: number; failed: boolean}[] = [];
 	private readonly testing = new Set<string>();
+	readonly timeline: { event: string; reply: number; ms: number }[] = [];
+	private readonly forecasts = new Set<string>();
 	constructor(task: Task) {
 		const prompt = prompts[task.id] ?? task.prompt;
 		const input = found(task);
@@ -115,6 +117,14 @@ export class Trial {
 		}
 		if (type === "tool_execution_start") {
 			assert.ok(++this.calls <= 512, "tool limit reached");
+			if (this.paths.includes("forecast.mjs")) {
+				if (toolName === "bash" && typeof args?.command === "string" && /\bnode\s+(?:\.\/)?forecast\.mjs\b/.test(args.command)) {
+					this.timeline.push({ event: args.background ? "forecast-background" : "forecast-command", reply: this.requests, ms });
+					this.forecasts.add(event.toolCallId);
+				} else if (["read", "write", "edit", "oms_agents", "oms_changes"].includes(toolName)) {
+					this.timeline.push({ event: toolName, reply: this.requests, ms });
+				}
+			}
 			if (typeof toolName === "string" && /^[a-z_]{1,48}$/.test(toolName))
 				this.tools.set(toolName, (this.tools.get(toolName) ?? 0) + 1);
 			if (typeof event.toolCallId === "string" && (toolName === "oms_agents" || toolName === "oms_team") &&
@@ -128,6 +138,7 @@ export class Trial {
 		}
 		if (type === "tool_execution_end") {
 			if (event.isError) this.toolErrors++;
+			if (this.forecasts.delete(event.toolCallId)) this.timeline.push({ event: event.isError ? "forecast-tool-error" : "forecast-tool-return", reply: this.requests, ms });
 			if (this.testing.delete(event.toolCallId)) this.checks.push({reply:this.requests, ms, failed:!!event.isError});
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
 			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
@@ -194,7 +205,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		}
 		const config = join(dir, "config");
 		mkdirSync(join(config, "oms"), { recursive: true });
-		writeFileSync(join(config, "oms/config.toml"), limits + (task.id === "v05" ? "[limits.request]\nworkers=3\nretries=1\ntokens=180000\nseconds=300\n" : ""));
+		writeFileSync(join(config, "oms/config.toml"), limits + (["v05", "v06"].includes(task.id) ? "[limits.request]\nworkers=3\nretries=1\ntokens=180000\nseconds=300\n" : ""));
 		const args = ["--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-mcp", "--no-approve",
 			"--no-skills", "--no-prompt-templates", "--no-context-files", "--model", model,
 			"-e", "builtin:tool-search", "-e", join(import.meta.dirname, "pilot-guard.ts")];
@@ -307,7 +318,11 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			settledMs, wallMs, calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
 			requests: t.requests, firstInput: t.firstInput, main, total,
 			repeatedReads: t.repeatedReads, progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
-			...(task.id === "v05" ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			...(["v05", "v06"].includes(task.id) ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			...(task.id === "v06" ? { timeline: t.timeline, jobs: records(runs).filter(r => r.action === "job").map(r => ({
+				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,
+				finishMsRounded: r.finished_at == null ? null : r.finished_at * 1000 - start, stockoutResult: /stockout days: \d+/.test(r.summary),
+			})) } : {}),
 		};
 	} finally {
 		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
