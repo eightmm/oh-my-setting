@@ -2741,12 +2741,17 @@ fn a_project_can_keep_a_provider_out_and_nothing_below_lets_it_in() {
         assert_eq!(error["data"]["kind"], "invalid_request");
     }
     let before = rig.model_calls();
-    fs::write(&nested, "deny_providers = ['sensitive-test-value'\n").unwrap();
-    let error = c.try_run("x", json!({"cwd": sub})).unwrap_err();
-    assert!(
-        !error.to_string().contains("sensitive-test-value"),
-        "{error}"
-    );
+    for invalid in [
+        "deny_providers = ['sensitive-test-value'\n",
+        "deny_providers = 'sensitive-test-value'\n",
+    ] {
+        fs::write(&nested, invalid).unwrap();
+        let error = c.try_run("x", json!({"cwd": sub})).unwrap_err();
+        assert!(
+            !error.to_string().contains("sensitive-test-value"),
+            "{error}"
+        );
+    }
     fs::write(&nested, "#".repeat(65_537)).unwrap();
     let error = c.try_run("x", json!({"cwd": sub})).unwrap_err();
     assert_eq!(error["data"]["kind"], "invalid_request");
@@ -3549,6 +3554,18 @@ fn a_broken_config_is_an_error_everywhere() {
             "[billing]\nsubscripton_only = 'never_echo_value'\n",
             "- subscripton_only\n+ subscription_only",
         ),
+        (
+            "[billing]\nsubscription_only = 'never_echo_value, expected fake'\n",
+            "expected a boolean",
+        ),
+        (
+            "# setting\nhud = 'never_echo_value'\n",
+            "expected one of `auto`",
+        ),
+        (
+            "[limits]\nmax_global_workers = -1234567\n",
+            "expected usize",
+        ),
     ] {
         rig.config(invalid);
         let out = rig.cli(&["status"]);
@@ -3558,7 +3575,10 @@ fn a_broken_config_is_an_error_everywhere() {
             why.contains("config.toml: TOML parse error at line 2") && why.contains(hint),
             "{why}"
         );
-        assert!(!why.contains("never_echo_value"));
+        assert!(
+            !why.contains("never_echo_value") && !why.contains("-1234567") && !why.contains("fake"),
+            "{why}"
+        );
         assert_eq!(rig.read(".config/oms/config.toml"), invalid);
         let mut c = rig.serve_raw();
         let e = c
@@ -3568,6 +3588,10 @@ fn a_broken_config_is_an_error_everywhere() {
             )
             .unwrap_err();
         assert!(e["message"].as_str().unwrap().contains(hint), "{e}");
+        assert!(
+            !e.to_string().contains("never_echo_value") && !e.to_string().contains("-1234567"),
+            "{e}"
+        );
     }
     rig.config("[billing]\nstrict_no_overag = true\n[notify]\ndesktop = false\n");
     let out = rig.cli(&["status"]);

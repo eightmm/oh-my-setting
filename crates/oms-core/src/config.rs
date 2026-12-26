@@ -962,8 +962,21 @@ fn settle(home: &mut PathBuf) -> std::result::Result<(), String> {
 
 // TOML's Display repeats the source line, including unrelated values.
 fn toml_error(text: &str, e: &toml::de::Error) -> String {
+    // Even without a source excerpt, serde quotes the rejected value. Its
+    // own expectation comes last; the value itself can contain ", expected ".
+    let message = e.message();
+    let why = match ["invalid type", "invalid value", "unknown variant"]
+        .into_iter()
+        .find(|kind| message.starts_with(kind))
+    {
+        Some(kind) => match message.rsplit_once(", expected ") {
+            Some((_, expected)) => format!("{kind}, expected {expected}"),
+            None => kind.to_owned(),
+        },
+        None => message.to_owned(),
+    };
     let Some(before) = e.span().and_then(|span| text.get(..span.start)) else {
-        return e.message().to_owned();
+        return why;
     };
     let line = before.bytes().filter(|c| *c == b'\n').count() + 1;
     let col = before
@@ -973,10 +986,7 @@ fn toml_error(text: &str, e: &toml::de::Error) -> String {
         .chars()
         .count()
         + 1;
-    format!(
-        "TOML parse error at line {line}, column {col}\n{}",
-        e.message()
-    )
+    format!("TOML parse error at line {line}, column {col}\n{why}")
 }
 
 /// `.oms.toml` in a repository. It comes with the code, so it may only narrow
