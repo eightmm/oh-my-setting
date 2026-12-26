@@ -2158,6 +2158,51 @@ fn a_required_result_has_to_be_here_from_this_run_with_its_original_content() {
 }
 
 #[test]
+fn a_lost_required_result_holds_its_copy_from_the_next_run() {
+    let rig = rig();
+    let text = rig.read(".config/oms/config.toml");
+    rig.config(&format!(
+        "{text}\n[projects.repo.results]\nrequired = [\"out/$OMS_RUN/result.json\"]\nmax_mb = 1"
+    ));
+    // Git would otherwise keep this copy anyway, for its untracked files.
+    rig.put("repo/.gitignore", "out/\n");
+    let script = "mkdir -p out/$OMS_RUN; echo 123 > out/$OMS_RUN/result.json";
+    let first = rig.cli(&["on", "lab", "--", script]);
+    assert!(first.status.success(), "{first:?}");
+    let one = id(&first);
+    // The ignored result came by itself, whole, and its output was read here.
+    let all = manifest(&rig, &one);
+    assert_eq!(all["collected"], "complete", "{all}");
+    let path = format!("out/{one}/result.json");
+    assert_eq!(came(&all, &path), "123\n");
+    // The user loses that local copy; the receipt remains.
+    fs::remove_file(Path::new(all["path"].as_str().unwrap()).join(&path)).unwrap();
+    assert!(
+        rig.home
+            .join(format!(".local/state/oms/remote/{one}.read"))
+            .exists()
+    );
+    // The next run must leave the only remaining copy alone.
+    let second = rig.cli(&["on", "lab", "--", script]);
+    assert!(second.status.success(), "{second:?}");
+    assert_eq!(manifest(&rig, &id(&second))["collected"], "complete");
+    assert_ne!(
+        place(&second),
+        place(&first),
+        "the unverified result of {one} is still on that copy: {second:?}"
+    );
+    // Attaching the first run verifies its output again, and then the copy is free.
+    let again = rig.cli(&["attach", &one]);
+    assert!(again.status.success(), "{again:?}");
+    let all = manifest(&rig, &one);
+    assert_eq!(all["collected"], "complete", "{all}");
+    assert_eq!(came(&all, &path), "123\n");
+    let third = rig.cli(&["on", "lab", "--", script]);
+    assert!(third.status.success(), "{third:?}");
+    assert_eq!(place(&third), place(&first), "{third:?}");
+}
+
+#[test]
 fn named_results_come_back_and_their_copy_waits() {
     let rig = rig();
     let run_file = rig.home.join("far/scratch/$OMS_RUN.json");

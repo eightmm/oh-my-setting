@@ -163,13 +163,27 @@ pub fn records(store: &Store) -> Vec<Record> {
     all
 }
 
+impl Record {
+    pub(super) fn owes_results(&self, store: &Store) -> bool {
+        collected(store, self).is_some_and(|c| c != Collected::Complete)
+    }
+}
+
 /// Ended ones make room; one that may still run is kept, whatever its age, and one whose
 /// named results are not here for five times as many others.
 pub(super) fn prune(store: &Store) {
     let old = records(store).into_iter().enumerate().skip(MOST_RECORDS);
-    let owed = |r: &Record| collected(store, r).is_some_and(|c| c != Collected::Complete);
-    let old = old.filter(|(at, r)| !r.live() && (*at >= 5 * MOST_RECORDS || !owed(r)));
-    for (_, old) in old {
+    for (at, old) in old.filter(|(_, r)| !r.live()) {
+        if old.owes_results(store) {
+            if at < 5 * MOST_RECORDS {
+                continue;
+            }
+            // Once the record goes, storage only has this receipt to go by.
+            // An automatic eviction must not amount to an explicit --forget.
+            if !old.required.is_empty() && !super::unread(store, &old.id) {
+                continue;
+            }
+        }
         let _ = discard(store, &old.id);
     }
     // What an interrupted start or fetch has left.
