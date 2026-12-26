@@ -210,6 +210,7 @@ oms agents                                       # recent runs and their IDs
 oms result ID --patch                            # inspect a worker's patch
 oms schedule                                     # list work scheduled in Pi
 oms status --usage --days 30 --by login           # group by provider, login, model or action
+oms result ID --recheck 'cargo test'             # isolated check on the current files plus the patch
 oms ci                                           # waits for GitHub's checks of this commit
 oms ci --now                                     # checks, failed logs and open threads
 oms ci --pr 42 --follow                          # watch successive heads until closure

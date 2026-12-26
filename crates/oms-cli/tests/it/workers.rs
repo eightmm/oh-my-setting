@@ -4526,6 +4526,17 @@ fn individually_green_parts_cannot_offer_a_failing_integration() {
         let original = fs::read(&file).unwrap();
         fs::write(&file, "drift\n").unwrap();
         blocked(&mut c, &apply);
+        let candidate = good["group"]["id"].as_str().unwrap();
+        let trial = rig.json(&[
+            "result",
+            candidate,
+            "--recheck",
+            "grep -q drift a.txt && test -f file1 && test -f file5",
+        ]);
+        assert_eq!(trial["verified"]["passed"], true, "{trial}");
+        assert_eq!(trial["changed_base"], json!([candidate]));
+        // A separate command does not loosen the original application check.
+        blocked(&mut c, &apply);
         assert_eq!(fs::read_to_string(&file).unwrap(), "drift\n");
         fs::write(&file, original).unwrap();
         // Verifying the original stack did not verify a replacement patch.
@@ -5755,4 +5766,148 @@ fn receipts_survive_restart_and_belong_to_one_project_session_and_branch() {
     let mut new = request;
     new["receipt"]["request_id"] = json!("new");
     assert_ne!(c.run(task, new), id);
+}
+
+#[test]
+fn later_reviews_prioritize_changes_but_never_inherit_an_old_base_or_rewrite() {
+    let rig = Rig::new();
+    let git = |args: &[&str]| rig.git(args).trim().to_owned();
+    git(&["branch", "base"]);
+    git(&["switch", "-qc", "topic"]);
+    let push = |what: &str| {
+        fs::write(rig.repo.join("parse.rs"), what).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "next"]);
+        git(&["rev-parse", "HEAD"])
+    };
+    fs::write(rig.repo.join("test_parse.rs"), "test\n").unwrap();
+    fs::write(rig.repo.join("picture"), [0u8, 1, 2]).unwrap();
+    let old = push("old\n");
+    let mut c = rig.serve();
+    let mut review = |session: &str| {
+        let run = c.finish(
+            "FAKE=look",
+            json!({"base":"base...topic","action":"review","provider":"codex","session":session}),
+        );
+        assert_eq!(run["status"], "succeeded", "{run}");
+        (
+            run["id"].as_str().unwrap().to_string(),
+            given(&rig, "codex"),
+        )
+    };
+    let (first, _) = review("primary");
+    let pages = rig.json(&["result", &first, "--files", "1"]);
+    let files = pages["text"].as_str().unwrap();
+    assert!(
+        files.contains("diff\tA\tparse.rs\t@@ -0,0 +1") && files.contains("binary\tA\tpicture"),
+        "{files}"
+    );
+    let second = push("new\n");
+    let (_, other) = review("other");
+    assert!(!other.contains("prioritize changed hunks"), "{other}");
+    let (_, again) = review("primary");
+    assert!(
+        again.contains(&format!(
+            "Since {first}, prioritize changed hunks of {old}..{second}"
+        )) && again.contains("Related by name: test_parse.rs"),
+        "{again}"
+    );
+    git(&["switch", "-qc", "replacement", "base"]);
+    push("forced\n");
+    git(&["branch", "-f", "topic", "HEAD"]);
+    let (_, replaced) = review("primary");
+    assert!(
+        replaced.contains("Review the whole range again"),
+        "{replaced}"
+    );
+    git(&["branch", "-f", "base", &old]);
+    let (_, moved) = review("primary");
+    assert!(moved.contains("Review the whole range again"), "{moved}");
+}
+
+#[test]
+fn candidate_rechecks_combine_earlier_patches_on_the_latest_base_in_a_copy() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request = || json!({"action":"delegate","provider":"codex","mode":"write"});
+    let first = c.finish("FAKE=put PUT=first", request());
+    let second = c.finish("FAKE=put PUT=second", request());
+    let a = first["id"].as_str().unwrap();
+    let b = second["id"].as_str().unwrap();
+    let git = |args: &[&str]| rig.git(args).trim().to_owned();
+    fs::write(rig.repo.join("a.txt"), "updated\n").unwrap();
+    git(&["commit", "-qam", "advance"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    fs::write(rig.repo.join("mine"), "preserve this\n").unwrap();
+    git(&["add", "mine"]);
+    let status = git(&["status", "--porcelain"]);
+    let index = git(&["write-tree"]);
+    let command = "test -f first && test -f second && test -f mine && grep -q updated a.txt && touch private-result";
+    let check = ["result", b, "--after", a, "--recheck", command];
+    if boundary() {
+        let result = rig.json(&check);
+        assert_eq!(result["head"], head);
+        assert_eq!(result["changed_base"], json!([a, b]));
+        assert_eq!(result["ids"], json!([a, b]));
+        assert_eq!(result["verified"]["passed"], true, "{result}");
+        assert_eq!(result["current"], true);
+        let named = rig.json(&[
+            "result",
+            b,
+            "--base",
+            "HEAD",
+            "--after",
+            a,
+            "--recheck",
+            "test ! -f mine && test -f first && test -f second",
+        ]);
+        assert_eq!(named["verified"]["passed"], true, "{named}");
+        assert_ne!(result["result_tree"], named["result_tree"]);
+        let failed = rig.cli(&["--json", "result", b, "--after", a, "--recheck", "exit 42"]);
+        assert!(!failed.status.success());
+        let error: Value = serde_json::from_slice(&failed.stdout).unwrap();
+        assert_eq!(error["verified"]["exit_code"], 42);
+        git(&["branch", "candidate"]);
+        let mut moving = rig
+            .command()
+            .args([
+                "--json",
+                "result",
+                b,
+                "--base",
+                "candidate",
+                "--recheck",
+                "sleep 2",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        eventually("check copy exists", || {
+            assert!(moving.try_wait().unwrap().is_none());
+            git(&["worktree", "list"]).lines().count() > 1
+        });
+        git(&["branch", "-f", "candidate", "HEAD~1"]);
+        let out = moving.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        let stale: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(stale["verified"]["passed"], true);
+        assert_eq!(stale["current"], false);
+    } else {
+        assert!(!rig.cli(&check).status.success());
+    }
+    assert_eq!(git(&["status", "--porcelain"]), status);
+    assert_eq!(git(&["write-tree"]), index);
+    assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
+    fs::write(rig.repo.join("first"), "mine\n").unwrap();
+    let conflict = rig.cli(&check);
+    assert!(
+        !conflict.status.success()
+            && String::from_utf8_lossy(&conflict.stderr).contains("patch conflict"),
+        "{conflict:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("first")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(rig.model_calls().len(), 2);
 }

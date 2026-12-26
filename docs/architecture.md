@@ -139,9 +139,13 @@ The prompt holds at most 60,000 bytes of diff and file summary together. A cut
 or excluded file makes the diff incomplete. The run records the scope in its
 route and saves `review.txt` with up to 100,000 file entries or 32 MiB. Ask for
 100 at a time with `oms result ID --files 1` or `oms_agents` action `result`
-with `id` and `files: 1`. A row marked `diff` had Git's output attached, which
-can be just metadata for binary files. `unreviewed` includes a file cut in the
-middle. `private` and `untracked` identify files excluded from the diff.
+with `id` and `files: 1`. A row marked `diff` lists the old and new line
+ranges from each supplied Git hunk. `unreviewed` includes a file cut in the
+middle. `private`, `binary` and `untracked` identify files without content
+in the diff. On another review of the same named range in this worktree
+and session, OMS puts paths changed since the last successful run first,
+alongside related names from the change. It includes no earlier findings.
+A different base, merge base or rewritten history calls for a full review.
 The inventory describes the input. Neither the worker's exit code nor the
 presence of a file in the prompt proves that the worker reviewed it.
 
@@ -481,6 +485,15 @@ not authentication of the local state directory.
 Parts whose check failed or could not run are omitted, as are their dependents. A failed
 or unavailable integration check withholds the combined patch without discarding
 individual changes. Without `verify`, fitting together does not mean tests passed.
+`oms result ID --recheck COMMAND` rebuilds a recorded worker or batch patch
+from its verified tree pair and checks it against a fresh snapshot. Add
+`--after ID` for each earlier candidate in order, up to 16 candidates in
+all. `--base REF` starts from a named local commit instead of working files.
+The check runs once, in the same offline sandbox as batch integration.
+A conflict stops before the check. A moving base leaves the result stale
+even when the command passed. This separate test keeps the original
+integration requirement intact and applies nothing.
+
 Cancel reaches every member and the integration check. A group whose core ended
 while it ran is shown `interrupted`, its unfinished parts `interrupted` too. Parts
 that finished can still be combined unless a required check was interrupted:

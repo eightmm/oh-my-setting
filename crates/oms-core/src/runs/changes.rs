@@ -552,7 +552,7 @@ impl Manager {
     }
 
     /// The step behind a change, or behind what a write run produced.
-    async fn step(&self, history: &History, id: &str) -> Result<history::Step> {
+    pub(super) async fn step(&self, history: &History, id: &str) -> Result<history::Step> {
         if id.starts_with('c') {
             return history.step(id);
         }

@@ -106,7 +106,8 @@ impl Manager {
         let mut fixed = None;
         let (size, review) = if req.action == Action::Review {
             match workspace::review_input(&cwd, req.base.as_deref()).await {
-                Ok(input) => {
+                Ok(mut input) => {
+                    input.prioritize(&self.store, req.session.as_deref()).await;
                     let text = input.text.as_deref().unwrap_or_default();
                     let key = cache::name(
                         "review",
@@ -329,10 +330,20 @@ impl Manager {
                 me.settle(ended, finished).await;
                 return;
             }
-            let run = me
+            let anchor = fixed.as_mut().and_then(|input| input.anchor.take());
+            let mut run = me
                 .drive(&id, (req, named, fixed), resume, after, cancelled, parked)
                 .await;
             drop(place);
+            if run.status == RunStatus::Succeeded
+                && let Some(anchor) = anchor
+                && let Err(error) = anchor.record(&me.store, &run)
+            {
+                run.route.push(format!(
+                    "could not save the review range: {}",
+                    error.message
+                ));
+            }
             {
                 use FailureKind::*;
                 let mut repeats = lock(&me.repeats);

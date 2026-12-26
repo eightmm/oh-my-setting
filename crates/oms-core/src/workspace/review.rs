@@ -5,8 +5,9 @@ use super::{
     unquote,
 };
 use crate::{
-    scrub,
-    types::{Failure, FailureKind, Result},
+    cache, scrub,
+    store::Store,
+    types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus},
 };
 use std::{
     collections::HashSet,
@@ -24,6 +25,153 @@ pub(crate) struct Review {
     pub target: Option<Target>,
     pub scope: String,
     pub files: String,
+    pub anchor: Option<Anchor>,
+}
+
+/// No findings or worker text here. Even an independent reviewer can
+/// prioritize a changed range without inheriting a previous conclusion.
+pub(crate) struct Anchor {
+    key: String,
+    base: String,
+    common: String,
+    target: String,
+}
+
+impl Anchor {
+    pub fn record(&self, store: &Store, run: &RunRecord) -> Result<()> {
+        let data = format!("{} {} {} {}", run.id, self.base, self.common, self.target);
+        store.remember(
+            "review-range",
+            &[&self.key, run.session.as_deref().unwrap_or_default()],
+            &data,
+        )
+    }
+}
+
+impl Review {
+    pub async fn prioritize(&mut self, store: &Store, session: Option<&str>) {
+        let (Some(anchor), Some(target)) = (&self.anchor, &self.target) else {
+            return;
+        };
+        let Some(previous) =
+            store.recall("review-range", &[&anchor.key, session.unwrap_or_default()])
+        else {
+            return;
+        };
+        let mut fields = previous.split(' ');
+        let (Some(id), Some(base), Some(common), Some(old), None) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            return;
+        };
+        if !crate::store::plain_id(id)
+            || !matches!(old.len(), 40 | 64)
+            || !old.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return;
+        }
+        let Ok(Some(prior)) = store.known(id) else {
+            return;
+        };
+        if prior.action != Action::Review
+            || prior.status != RunStatus::Succeeded
+            || prior.session.as_deref() != session
+        {
+            return;
+        }
+        let repo = &target.repo;
+        let new = anchor.target.as_str();
+        let reset = base != anchor.base
+            || common != anchor.common
+            || (old != new
+                && git(repo, &["merge-base", "--is-ancestor", old, new], &[])
+                    .await
+                    .is_err());
+        let focus = if reset {
+            format!("Review the whole range again. The base or history changed since {id}.")
+        } else if old == new {
+            return;
+        } else {
+            let args = [
+                "diff",
+                "--name-only",
+                "--no-renames",
+                "--no-ext-diff",
+                "--no-textconv",
+                old,
+                new,
+            ];
+            let Ok(delta) = git(repo, &args, &[]).await else {
+                return;
+            };
+            let changed: HashSet<_> = delta.lines().collect();
+            let visible = || {
+                self.files
+                    .lines()
+                    .filter(|l| !l.starts_with("private\t"))
+                    .map(|line| line.split_once("\t@@ ").map_or(line, |(names, _)| names))
+                    .filter_map(|l| l.rsplit_once('\t').map(|(_, name)| name))
+            };
+            let paths: Vec<_> = visible().filter(|n| changed.contains(n)).take(20).collect();
+            if paths.is_empty() {
+                return;
+            }
+            let stem = |name: &str| {
+                Path::new(name)
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            let stems: Vec<_> = paths
+                .iter()
+                .map(|name| stem(name))
+                .filter(|s| s.len() >= 3)
+                .collect();
+            let related: Vec<_> = visible()
+                .filter(|n| !changed.contains(n) && stems.iter().any(|s| n.contains(s)))
+                .take(8)
+                .collect();
+            let mut summary = format!(
+                "Since {id}, prioritize changed hunks of {old}..{new} and their callers. Candidate paths: {}",
+                paths.join(", ")
+            );
+            if !related.is_empty() {
+                summary.push_str(&format!(". Related by name: {}", related.join(", ")));
+            }
+            summary.truncate(scrub::head(&summary, 2048).len());
+            summary
+        };
+        self.scope.push_str(&format!(", {}", scrub::redact(&focus)));
+        self.text = Some(format!("{focus}\n{}", self.text.take().unwrap_or_default()));
+    }
+}
+
+/// Only coordinate pairs, never arbitrary text after a hunk header. Per
+/// file this is evidence of supplied lines, not proof the worker read them.
+fn coordinates(diff: &str) -> Vec<String> {
+    let mut files: Vec<String> = Vec::new();
+    for line in diff.lines() {
+        if line.starts_with("diff --git ") {
+            files.push(String::new());
+        } else if let Some(current) = files.last_mut() {
+            if let Some((range, _)) = line.strip_prefix("@@ ").and_then(|s| s.split_once(" @@"))
+                && range
+                    .bytes()
+                    .all(|c| c.is_ascii_digit() || b"-+, ".contains(&c))
+            {
+                current.push_str(" @@ ");
+                current.push_str(range);
+            } else if line.starts_with("Binary files ") {
+                *current = "binary".into();
+            }
+        }
+    }
+    files
 }
 
 pub(crate) struct Target {
@@ -62,14 +210,7 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
         };
     };
     let mut input = Review::default();
-    let commit = async |name: &str| {
-        let wanted = format!("{name}^{{commit}}");
-        let args = ["rev-parse", "--verify", "-q", "--end-of-options", &wanted];
-        let found = git(&root, &args, &[])
-            .await
-            .map_err(|_| Failure::invalid(format!("base `{name}` is not a commit or branch here")));
-        found.map(|c| c.trim().to_string())
-    };
+    let commit = async |name: &str| super::commit(&root, name).await;
     let parted = async |a: &str, b: &str, named_a: &str, named_b: &str| {
         let found = git(&root, &["merge-base", a, b], &[]).await;
         let none = || {
@@ -104,6 +245,14 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
                 common.as_deref().unwrap_or("unknown")
             );
             input.pinned = Some(format!("{from}{separator}{to}"));
+            if let Some(common) = &common {
+                input.anchor = Some(Anchor {
+                    key: cache::name("range", &[&root.to_string_lossy(), range]),
+                    base: from.clone(),
+                    common: common.clone(),
+                    target: to.clone(),
+                });
+            }
             input.target = Some(Target {
                 repo: root.clone(),
                 oid: to,
@@ -182,7 +331,7 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
         true => Some(crate::cache::name("diff", &[&crate::now().to_string()])),
         false => (diff.len() > MAX_DIFF).then(|| crate::cache::name("diff", &[&diff])),
     };
-    let mut attached = usize::MAX;
+    let mut ranges;
     let mut cutoff = String::new();
     if full.is_some() {
         let stat = args(&[&show[..], &["--stat=1000"]].concat());
@@ -195,11 +344,8 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
         };
         let cut = scrub::head(&diff, MAX_DIFF.saturating_sub(preview.len())).len();
         // The last started file may end after the cut. Never count it as fully attached.
-        attached = diff[..cut]
-            .lines()
-            .filter(|l| l.starts_with("diff --git "))
-            .count()
-            .saturating_sub(1);
+        ranges = coordinates(&diff[..cut]);
+        ranges.pop();
         cutoff = if huge {
             "diff too large to attach".into()
         } else {
@@ -214,6 +360,8 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
             ),
         };
         diff = format!("File summary{truncated} (`git diff --stat`):\n{preview}\n{rest}");
+    } else {
+        ranges = coordinates(&diff);
     }
     let mut text = String::new();
     if upto.is_none() {
@@ -246,16 +394,24 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
         count += 1;
         input.files.push_str(&format!("{status}\t{line}\n"));
     };
+    let mut ranges = ranges.into_iter();
     for line in names.lines() {
-        let status = if line.split('\t').skip(1).any(|name| seen.contains(name)) {
-            "private"
-        } else if shown < attached {
-            shown += 1;
-            "diff"
+        if line.split('\t').skip(1).any(|name| seen.contains(name)) {
+            record("private", line);
+        } else if let Some(hunks) = ranges.next() {
+            if hunks == "binary" {
+                record("binary", line);
+            } else {
+                shown += 1;
+                if hunks.is_empty() {
+                    record("diff", line);
+                } else {
+                    record("diff", &format!("{line}\t{}", hunks.trim_start()));
+                }
+            }
         } else {
-            "unreviewed"
-        };
-        record(status, line);
+            record("unreviewed", line);
+        }
     }
     for name in untracked.lines() {
         record(
