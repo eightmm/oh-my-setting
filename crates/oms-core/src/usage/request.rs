@@ -72,6 +72,20 @@ pub(crate) fn turn(
     Ok(response)
 }
 
+/// A requeue can invalidate a previous measurement. Keep the latest, even when unknown.
+pub(crate) fn remote(store: &Store, root: &str, id: &str, gpu_seconds: Option<u64>) {
+    if validate(root).is_ok() && identifier(id) {
+        record(
+            store,
+            &Row::Remote {
+                request_root: root.into(),
+                id: id.into(),
+                gpu_seconds,
+            },
+        );
+    }
+}
+
 pub(crate) fn attempt(store: &Store, root: &str, run: &RunRecord, usage: Option<&Usage>) {
     record(
         store,
@@ -132,6 +146,9 @@ pub struct Summary {
     compactions: usize,
     workers: usize,
     jobs: usize,
+    remote_runs: usize,
+    remote_missing_gpu_seconds: usize,
+    remote_gpu_seconds: Option<u64>,
     attempts: usize,
     attempts_missing_tokens: usize,
     cancellations: usize,
@@ -162,6 +179,7 @@ pub struct Summary {
 pub fn read(store: &Store, root: &str) -> Result<Summary> {
     validate(root)?;
     let mut runs = HashMap::new();
+    let mut remote = HashMap::new();
     let mut turns = HashMap::new();
     let mut attempts = HashMap::new();
     let mut admissions = HashSet::new();
@@ -174,6 +192,13 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         match Row::parse(line) {
             Some(Row::Run(r)) if r.request_root.as_deref() == Some(root) => {
                 runs.insert(r.id.clone(), r);
+            }
+            Some(Row::Remote {
+                request_root,
+                id,
+                gpu_seconds,
+            }) if request_root == root => {
+                remote.insert(id, gpu_seconds);
             }
             Some(Row::Turn(t)) if t.request_root == root => {
                 turns.insert(t.id.clone(), t);
@@ -199,8 +224,17 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             _ => {}
         }
     });
+    let measured = remote.values().flatten();
+    let missing = remote.len() - measured.clone().count();
     let mut summary = Summary {
         request_root: root.into(),
+        remote_runs: remote.len(),
+        remote_missing_gpu_seconds: missing,
+        remote_gpu_seconds: if missing == remote.len() {
+            None
+        } else {
+            measured.copied().try_fold(0u64, u64::checked_add)
+        },
         attempts: attempts.len(),
         ..Summary::default()
     };
@@ -296,8 +330,18 @@ impl Summary {
         let duration = self
             .wall_ms
             .map_or_else(|| "unknown".to_string(), |ms| format!("{ms} ms"));
+        let remote = if self.remote_runs == 0 {
+            String::new()
+        } else {
+            format!(
+                " {} remote runs, reported allocated GPU-seconds {} ({} unmeasured).",
+                self.remote_runs,
+                count(self.remote_gpu_seconds),
+                self.remote_missing_gpu_seconds
+            )
+        };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{remote}",
             self.request_root,
             self.turns,
             self.workers,

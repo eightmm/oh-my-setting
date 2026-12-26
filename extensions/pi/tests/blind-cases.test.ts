@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Trial } from "./paired.ts";
+import { plan, Trial } from "./paired.ts";
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
 import { applied, grade, oracles } from "./blind-oracles.ts";
@@ -16,6 +16,21 @@ test("blind fixtures keep the public inputs separate from the expected outcomes"
 		simple: 10, exploration: 10, implementation: 10, parallel: 5, serial: 5,
 		recovery: 5, log: 5, comparison: 5, policy: 5,
 	});
+});
+
+test("all 60 fixtures have three distinct arms without inventing holdouts or launching a model", () => {
+	const ids = tasks.map(t => t.id);
+	const rows = plan(ids, 1);
+	assert.equal(rows.length, 180);
+	assert.equal(new Set(rows.map(r => r.task.id + ":" + r.arm)).size, 180);
+	assert.deepEqual(rows.filter(r => r.heldOut && r.arm === "native").map(r => r.task.id), ["t09", "t35", "t40", "t49"]);
+	assert.equal(rows.find(r => r.task.id === "t60")!.heldOut, null);
+	const natural = plan(["v03"], 3);
+	assert.equal(natural[0]!.family, "discovery");
+	assert.deepEqual(natural.filter((_, i) => i % 3 === 0).map(r => r.arm), ["native", "baseline", "candidate"]);
+	for (const bad of [[], ["t01", "t01"], ["t01", "t61"]]) assert.throws(() => plan(bad, 1));
+	assert.throws(() => plan(ids, 2));
+	assert.throws(() => plan(["t01"], 4));
 });
 
 // Only trusted, checked-in controls. Never run a live worker's patch in this test process.
@@ -54,4 +69,34 @@ test("a trial separates a later discovery from an initial split and a queued req
 	assert.equal(worker("r2", 1).usage, null, "credits alone do not establish a token count");
 	assert.deepEqual(worker("r2", 1).afterDiscovery, { path, reply: 1, ms: 150 });
 	assert.equal(trial.input, 46);
+});
+
+test("a worker row reports patch presence, partial application and verification as plain facts, never their texts", () => {
+	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
+	const worker = (more: Partial<Run>) => trial.worker({
+		id: "r1", task: "look at packages/bytes/index.mjs", started_at: null, action: "ask", verdict: null,
+		attempts: [], usage: null, ...more,
+	} as unknown as Run, 0);
+	const bare = worker({});
+	assert.equal(bare.hasPatch, false, "no patch");
+	assert.equal(bare.partiallyApplied, false, "an absent field stays false");
+	assert.equal(bare.verified, null, "nothing was verified");
+	assert.equal(bare.applied, false, "applied keeps its meaning");
+	assert.equal(bare.verdict, null, "verdict keeps its meaning");
+	const drafted = worker({ patch: "diff --git a/packages/slug/index.mjs b/packages/slug/index.mjs", verdict: "partially_accepted", partially_applied: false });
+	assert.equal(drafted.hasPatch, true, "a patch is present");
+	assert.equal(drafted.partiallyApplied, false, "a verdict never infers partial application");
+	assert.equal(drafted.applied, false, "a patch alone is not adoption");
+	const partial = worker({ patch: "diff", partially_applied: true });
+	assert.equal(partial.partiallyApplied, true);
+	assert.equal(partial.applied, false);
+	assert.equal(partial.verdict, null);
+	assert.equal(drafted.verdict, "partially_accepted");
+	assert.equal(worker({ applied_at: 5 }).applied, true);
+	const failed = worker({ verified: { command: "SECRET-CHECK", passed: false, exit_code: 3, tail: "SECRET-OUTPUT" } });
+	assert.equal(failed.verified, false, "a failed check");
+	assert.equal(worker({ verified: { command: "c", passed: true, exit_code: 0, tail: "" } }).verified, true, "a passed check");
+	const said = JSON.stringify([bare, drafted, partial, failed]);
+	for (const secret of ["SECRET-CHECK", "SECRET-OUTPUT", "packages/slug/index.mjs"])
+		assert.ok(!said.includes(secret), `the row leaked ${secret}`);
 });

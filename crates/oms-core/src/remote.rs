@@ -643,14 +643,22 @@ pub async fn start(
         .map(expand)
         .chain(required.iter().cloned())
         .collect();
-    let launcher = std::env::var(crate::process::RUN_ENV).ok().filter(|id| {
-        store.load(id).is_ok_and(|r| {
+    let parent = std::env::var(crate::process::RUN_ENV)
+        .ok()
+        .and_then(|id| store.load(&id).ok().filter(|r| r.id == id))
+        .filter(|r| {
             r.action == crate::types::Action::Job
                 && r.status.is_live()
-                && r.workspace_observation.is_some_and(|w| w.goal_id.is_some())
                 && std::fs::canonicalize(asked.cwd).is_ok_and(|cwd| cwd == Path::new(&r.cwd))
+        });
+    let request_root = parent.as_ref().and_then(|r| r.request_root.clone());
+    let launcher = parent
+        .filter(|r| {
+            r.workspace_observation
+                .as_ref()
+                .is_some_and(|w| w.goal_id.is_some())
         })
-    });
+        .map(|r| r.id);
     let tree = match &code {
         Some(c) if results.is_some() || launcher.is_some() => {
             Some(workspace::tree(&c.repo, &c.commit).await?)
@@ -770,7 +778,7 @@ pub async fn start(
         ("SET", asked.data.unwrap_or_default()),
         ("SET_PATH", &set_path),
     ];
-    save(store, &record)?;
+    records::save_with_request(store, &record, request_root)?;
     drop(claim);
     prune(store);
     let link = Link::new(store, asked.machine, machine);
