@@ -1690,6 +1690,9 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     );
     assert_eq!(shown["again_secs"], 120);
     // One machine, with what a look at it finds; asked again, the reading is kept.
+    // Whoever follows the job connects each second: not while connections are counted.
+    first.kill().unwrap();
+    first.wait().unwrap();
     let one = json!({"cwd": rig.repo, "machine": "lab"});
     let looked = server.call("machines.status", one.clone()).unwrap();
     let text = looked["text"].as_str().unwrap();
@@ -1712,6 +1715,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     );
     fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
     assert_eq!(connections(&rig), before);
+    let mut first = wait();
     // Another repository of the same name has nothing to do with it.
     let twin = rig.home.join("other/repo");
     rig.git(&["init", "-q", twin.to_str().unwrap()]);
