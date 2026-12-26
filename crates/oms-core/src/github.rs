@@ -1,6 +1,9 @@
 //! What GitHub says about the commit that is checked out: its checks, and the pull
 //! request of its branch. Asked through `gh`, which owns login, host and transport.
 //! Reading is all this does.
+mod discussion;
+mod issue;
+mod lifecycle;
 use crate::{
     cache::{self, Reading},
     process::{self, Spec},
@@ -9,6 +12,8 @@ use crate::{
     types::{Failure, FailureKind, Result},
     workspace::git,
 };
+pub use discussion::{Discussion, begin_watch, changed, feedback};
+pub use lifecycle::{Following, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -35,10 +40,10 @@ object(oid:$oid){...on Commit{...checks associatedPullRequests(first:5){nodes{..
 fragment required on Ref{branchProtectionRule{requiresStatusChecks requiredStatusChecks{context app{slug}}}}
 fragment pull on PullRequest{
 baseRef{...required}
-number title url state isDraft baseRefName headRefOid reviewDecision mergeStateStatus
+number title url state isDraft baseRefName baseRefOid headRefOid reviewDecision mergeStateStatus
 repository{nameWithOwner} mergeCommit{oid} commits(last:1){nodes{commit{oid ...checks}}}
 ...threads
-reviews(last:20){nodes{submittedAt author{login}}} comments(last:20){nodes{createdAt author{__typename login}}}}
+updatedAt reviews(last:100){totalCount nodes{id submittedAt updatedAt author{login}}} comments(last:100){totalCount nodes{id createdAt updatedAt author{__typename login}}}}
 fragment checks on Commit{
 checkSuites(first:50){totalCount nodes{status conclusion createdAt workflowRun{event url workflow{name}}}}
 statusCheckRollup{state contexts(first:100){totalCount nodes{__typename
@@ -92,6 +97,8 @@ pub struct Pull {
     /// `open`, `draft`, `closed` or `merged`.
     pub state: String,
     pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
     /// The commit it is about, and whether that is the one checked out here.
     pub commit: String,
     pub here: bool,
@@ -105,6 +112,8 @@ pub struct Pull {
     /// IDs for the CLI to read the same threads, never their text in the cache.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) open_threads: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) stamp: String,
     /// When somebody else last reviewed, or a person commented.
     pub remarked_at: Option<String>,
     /// GitHub's word for it, such as `clean`, `blocked`, `behind` or `dirty`.
@@ -122,6 +131,8 @@ pub struct Hosted {
     pub pushed_at: Option<i64>,
     pub checks: Checks,
     pub pull: Option<Pull>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    issue: Option<issue::Issue>,
 }
 
 impl Hosted {
@@ -173,6 +184,7 @@ pub struct Here {
     branch: String,
     /// The pull request asked about by number, whose head this commit was.
     pub number: Option<u64>,
+    issue: Option<u64>,
 }
 
 /// None without a commit, or where Git would not push to GitHub.
@@ -222,7 +234,12 @@ pub async fn here(cwd: &Path) -> Result<Option<Here>> {
         name,
         branch: branch.into(),
         number: None,
+        issue: None,
     }))
+}
+
+fn sha(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// A pull request by its number in the repository of `cwd`, or by its address on
@@ -262,6 +279,7 @@ pub async fn pull_request(cwd: &Path, asked: &str) -> Result<Here> {
             name: name.into(),
             branch: String::new(),
             number: None,
+            issue: None,
         };
         (here, number.ok_or_else(refuse)?)
     };
@@ -270,7 +288,7 @@ pub async fn pull_request(cwd: &Path, asked: &str) -> Result<Here> {
     let repo = [&*here.owner, &*here.name];
     let reply = graphql(&here, query, repo, &["-F", &pr]).await?;
     let found = words(&reply, "/data/repository/pullRequest/headRefOid");
-    let found = found.filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()));
+    let found = found.filter(|c| sha(c));
     here.commit = found
         .ok_or_else(|| {
             Failure::invalid(format!(
@@ -387,7 +405,13 @@ async fn read(
     ];
     let number = here.number.map(|n| n.to_string()).unwrap_or_default();
     let by_number = here.number.map(|_| &*number);
-    let parts: Vec<&str> = parts.iter().map(|p| p.as_str()).chain(by_number).collect();
+    let issue = here.issue.map(|n| format!("issue={n}"));
+    let parts: Vec<&str> = parts
+        .iter()
+        .map(|p| p.as_str())
+        .chain(by_number)
+        .chain(issue.as_deref())
+        .collect();
     let name = cache::name("github", &parts);
     let mut said = None;
     let ask = async |before: Option<Hosted>| {
@@ -408,6 +432,12 @@ async fn read(
                 );
             more.extend(["-F", pr]);
         }
+        if let Some(issue) = &issue {
+            query = query
+                .replacen("$pr:Int!)", "$pr:Int!,$issue:Int!)",1)
+                .replacen("{nameWithOwner pullRequest", "{nameWithOwner issue(number:$issue){id number state assignees(first:50){totalCount nodes{id}}} pullRequest",1);
+            more.extend(["-F", issue]);
+        }
         query.push_str(THREADS);
         let reply = graphql(here, &query, repo, &more).await?;
         let (mut seen, row) = parse(&reply, here, before.as_ref(), &mut Due::default())
@@ -415,6 +445,9 @@ async fn read(
                 let text = "gh answered without a repository";
                 Failure::new(FailureKind::MalformedOutput, text)
             })?;
+        if let Some(number) = here.issue {
+            seen.issue = Some(issue::parse(&reply, number)?);
+        }
         if let Some(row) = row {
             let pull = seen
                 .pull
@@ -445,7 +478,7 @@ async fn read(
 
 const THREADS: &str = "
 fragment threads on PullRequest {
- reviewThreads(first:100,after:$cursor){totalCount pageInfo{hasNextPage endCursor} nodes{id isResolved}}
+ reviewThreads(first:100,after:$cursor){totalCount pageInfo{hasNextPage endCursor} nodes{id isResolved comments(last:1){nodes{id updatedAt}}}}
 }";
 const PAGES: usize = 10;
 const EXCERPTS: usize = 100;
@@ -498,6 +531,9 @@ async fn threads(here: &Here, pull: &mut Pull, row: &Value) -> Result<()> {
                 }
             }
         }
+        if !pull.stamp.is_empty() {
+            pull.stamp = cache::name("threads", &[&pull.stamp, &page.to_string()]);
+        }
         let info = &page["pageInfo"];
         if !info["hasNextPage"].as_bool().ok_or_else(malformed)? {
             return if ids.len() == pull.threads {
@@ -529,7 +565,7 @@ async fn threads(here: &Here, pull: &mut Pull, row: &Value) -> Result<()> {
 }
 
 /// Fetch text only on demand, by IDs from the same count the HUD saw.
-pub async fn remarks(here: &Here, pull: &Pull) -> Result<Value> {
+async fn remarks(here: &Here, pull: &Pull) -> Result<Value> {
     let number = format!("pr={}", pull.number);
     let (owner, name) = pull.repo.split_once('/').unwrap_or_default();
     let ids: Vec<_> = pull
@@ -543,7 +579,7 @@ pub async fn remarks(here: &Here, pull: &Pull) -> Result<Value> {
     } else {
         args.extend(ids.iter().flat_map(|id| ["-f", id.as_str()]));
         (",$ids:[ID!]!", "nodes(ids:$ids){...on PullRequestReviewThread{
-          id isResolved path line first:comments(first:1){nodes{...said}} last:comments(last:1){nodes{...said}}
+          id isResolved path line last:comments(last:5){pageInfo{hasPreviousPage startCursor} nodes{...said}}
         }}")
     };
     let query = [
@@ -551,11 +587,11 @@ pub async fn remarks(here: &Here, pull: &Pull) -> Result<Value> {
         var,
         "){
         viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$pr){
-        headRefOid reviews(last:20){nodes{state submittedAt ...said}}
-        comments(last:20){nodes{createdAt ...said}}}}",
+        headRefOid reviews(first:25){pageInfo{hasNextPage endCursor} nodes{state submittedAt ...said}}
+        comments(first:25){pageInfo{hasNextPage endCursor} nodes{createdAt ...said}}}}",
         nodes,
-        "}
-        fragment said on Comment{body authorAssociation author{__typename login}}",
+        "}",
+        discussion::SAID,
     ]
     .concat();
     let reply = graphql(here, &query, [owner, name], &args).await?;
@@ -707,6 +743,7 @@ fn parse<'a>(
             .map(|commit| checks(commit, &[&repo["ref"], &due.base]))
             .unwrap_or_default(),
         pull: None,
+        issue: None,
     };
     if let Some((mut pull, checks)) = pull {
         pull.checks = checks.state;
@@ -746,6 +783,7 @@ fn pull(row: &Value, here: &Here, me: Option<&str>) -> Option<Pull> {
             _ => lower("/state")?,
         },
         base: words(row, "/baseRefName").unwrap_or_default().into(),
+        base_commit: words(row, "/baseRefOid").unwrap_or_default().into(),
         commit: commit.into(),
         here: commit == here.commit,
         checks: CheckState::Unknown,
@@ -755,6 +793,22 @@ fn pull(row: &Value, here: &Here, me: Option<&str>) -> Option<Pull> {
         threads: 0,
         unresolved: 0,
         open_threads: Vec::new(),
+        stamp: if ["comments", "reviews"]
+            .iter()
+            .any(|k| row[*k]["totalCount"].as_u64().unwrap_or_default() > 100)
+        {
+            String::new()
+        } else {
+            cache::name(
+                "review",
+                &[
+                    &row["comments"].to_string(),
+                    &row["reviews"].to_string(),
+                    &row["reviewDecision"].to_string(),
+                    words(row, "/updatedAt").unwrap_or_default(),
+                ],
+            )
+        },
         merge: lower("/mergeStateStatus").filter(|m| m != "unknown"),
         merged_as: words(row, "/mergeCommit/oid").map(Into::into),
     })

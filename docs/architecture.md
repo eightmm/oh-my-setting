@@ -1131,9 +1131,16 @@ tracks the checks of its original commit. It makes no claim about merge approval
 With `--reviews` it goes on until others wrote something it
 has not told yet, also between two watches, or the pull request is closed (with 0, also while
 checks still run). Their words come quoted, with their role in the repository, and logs under
-a line that they are output, not instructions. `--now` looks once instead: the checks, failed logs, the latest 20 reviews and comments each
-and excerpts from up to 100 open threads by their exact IDs, with a count of
-those left out. The full count of resolved and unresolved threads determines
+a line that identifies them as output. Receipts store a fingerprint of the
+GitHub ID, update time and body per PR. Distinct replies at the same time
+survive a restart, as do edits. An old timestamp-only receipt gets a fresh
+reading. A failed read never advances the receipt.
+
+`--now` shows checks, failed logs, reviews, comments and excerpts from up to
+100 open threads by ID, with a count of those left out. Reviews and comments
+each have up to 20 pages of 25. A thread contributes five recent replies,
+with up to 20 more pages shared among all threads. Missing pages, a changed
+head or an incomplete read after 55 seconds fail the lookup. The full count of resolved and unresolved threads determines
 the result along with the review decision and the checks. It ends with 0 only when
 the checks passed and nothing waits for an answer (so with 1 where there are no checks, as in
 a repository without CI), and it tells a later watch nothing. Names, logs and remarks lose
@@ -1147,6 +1154,24 @@ instead of the commit here, at its head when asked, and 0 is about that commit a
 ends when the pull request moves on, and a new watch of the same one from the same worktree
 ends the one before. It never pushes, answers, reruns or merges. After a push the result of
 `bash` names this command; before that no prompt mentions it.
+
+`oms ci --pr 42 --follow` opts into the lifetime of that PR. Every new
+head requires a fresh reading. The owner sees changes to CI and review
+state, log excerpts and new feedback. `--reviewer` takes its own watch in
+the same worktree. It announces the exact base and head commits to review,
+without consuming owner feedback or suggesting a conclusion. Neither watch
+starts fixes. Both stop on closure or merge with exit code 3, so a later
+command chained with `&&` cannot mistake the end of observation for a pass.
+The default timeout is three hours, capped at seven days.
+
+An owner can opt in to `--issue 17` on the same `--follow` command.
+The issue and assignees come from the PR query. A single local claim
+covers that host, repository and issue across worktrees. It ends when
+the owner exits. The local state remembers the last observed issue ID,
+assignment, PR head, worktree and, in a background job, session and run.
+Closing the issue pauses the owner's notices. Reopening it resumes them.
+Reassignment ends the watch and releases the claim. No GitHub assignment
+is written and no worker is launched by an issue event.
 
 ## Other computers
 
