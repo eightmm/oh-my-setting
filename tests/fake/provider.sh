@@ -190,6 +190,8 @@ huge)
     say "$long"; end "$long" ;;
 clean) begin; sleep 1; say "NO FINDINGS"; end "NO FINDINGS" ;;
 secret) begin; say "found $(cat "$HOME/secret")"; end "found $(cat "$HOME/secret")" ;;
+firstline) begin; sed -i '1s/.*/first/' a.txt; say "edited"; end "edited" ;;
+lastline) begin; sed -i '$s/.*/last/' a.txt; say "edited"; end "edited" ;;
 edit) begin; echo "by $me" >"made-by-$me"; echo changed >a.txt; say "edited"; end "edited" ;;
 look) begin; text="a.txt: $(cat a.txt) made: $(ls made-by-* 2>/dev/null | tr '\n' ' ')"; say "$text"; end "$text" ;;
 ignored) begin; mkdir -p config; echo made >config/settings

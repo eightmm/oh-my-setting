@@ -175,7 +175,7 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 
 | Pi command or shortcut | What it does |
 |---|---|
-| `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, diffs; apply, judge or cancel |
+| `/oms`, `alt+a` | Agent Hub with reports and transcripts. In a diff, `n/p` selects a file, `f` previews applying it and `r` requests a revision |
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models (current releases; `/oms models all` expands variants), login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |

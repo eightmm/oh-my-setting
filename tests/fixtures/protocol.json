@@ -13,7 +13,7 @@
     "agent.result": ["run", "text"],
     "agent.output": ["next", "text"],
     "agent.events": ["events", "seq"],
-    "agent.patch": ["cut", "files", "text"],
+    "agent.patch": ["cut", "files", "text", "tree"],
     "agent.steer": ["delivery", "duplicate", "run", "why"],
     "agent.cancel": ["run"],
     "agent.withdraw": ["runs"],

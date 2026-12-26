@@ -336,8 +336,11 @@ same `key` puts it on disk and answers as above.
 A run that has a `session` takes instructions only from that session.
 
 When a write run starts and ends, its route names files that another write run of
-the last day, neither judged nor applied yet, or the user changed as well (`overlap: …`). That is
-a hint; nothing is locked.
+the last day, neither judged nor applied yet, or the user changed as well (`overlap: …`).
+For completed patches on the same starting commit, OMS compares changed line
+ranges without context for up to four shared files within two seconds.
+Different snapshots need a fresh check. Binary or unreadable diffs retain
+the file-level warning. Overlap is advisory and never locks the files.
 
 OMS cores lock the common Git directory while registering or removing a worker
 worktree. Registration waits at most 130 seconds for the lock and fails if the
@@ -513,6 +516,20 @@ and the full patch against the checked commit before selecting files. It does
 not require the pre-apply workspace or HEAD. If that proof is unavailable, undo
 the recorded application entry instead. Ignored build products are not
 inputs; this does not lock out external editors or check external dependencies.
+
+In a worker diff, `n` and `p` select the next or previous file. `f` asks the
+core to preview applying just that file. Confirm with `y`. The preview and
+the write both check the tree that was displayed. A new history entry undoes
+exactly this selection. A worker with `partially_applied` still has an open
+patch. Its original verification covers the full change only. Undo of the
+selection checks for remaining edits before clearing this state.
+
+Use `r` from a file header or scroll to a hunk to ask for a revision.
+The Hub returns to Pi's input box. After submission the core checks
+the recorded tree, file and session again. Conflicting edits, a superseded
+patch or an abandoned input start no worker. The existing continuation
+and paid approval paths handle the follow-up. Its report distinguishes
+a recorded check from a patch awaiting verification.
 
 ## A background command
 
@@ -1614,7 +1631,7 @@ type `/reload` once they have finished.
 | `agent.result` | `id`, optional `files` page starting at 1 | `run`, full `text` or the review file page with optional `next_page`, `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
-| `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
+| `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it, recorded result `tree` |
 | `delivery.pending` | `session`, `cwd`, branch `leaves` | outstanding run and group IDs |
 | `delivery.ack` | same and up to 128 `ids` recorded in Pi | newly acknowledged IDs |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
@@ -1633,7 +1650,7 @@ type `/reload` once they have finished.
 | `history.list` | `cwd` | `root`, `entries`, newest first |
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
-| `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
+| `history.undo` | as `history.show`, `forward`, `dry_run`, `session`, optional `expected_tree` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
 | `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `route`, `action`) | `summary` of ended agent runs and plan readings, and `text` for a reader |
 | `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear` with `model` and `asked` when the user began the turn, `move`, `settle` with the check's `run`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |

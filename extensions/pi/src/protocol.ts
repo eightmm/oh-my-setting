@@ -201,6 +201,7 @@ export interface Run {
 	verdict: (typeof VERDICTS)[number] | null;
 	/** When its patch was put in through OMS and not taken out since. */
 	applied_at?: number;
+	partially_applied?: boolean;
 	/** Of a job. `log` is the file with its output once it has ended. */
 	name: string | null;
 	exit_code: number | null;
@@ -468,6 +469,7 @@ export interface Changes {
 
 /** The patch of a write run to look at; `cut` bytes at its end are not in `text`. */
 export interface Patch {
+	tree?: string | null;
 	files: Changes["files"];
 	text: string;
 	cut: number;
@@ -756,7 +758,7 @@ export interface Methods {
 	];
 	"history.show": [{ cwd: string; id: string; files?: string[] }, Pick<Change, "files" | "total" | "left_out"> & { text: string }];
 	"history.undo": [
-		{ cwd: string; id: string; files?: string[]; forward?: boolean; dry_run?: boolean; session?: string },
+		{ cwd: string; id: string; files?: string[]; expected_tree?: string; forward?: boolean; dry_run?: boolean; session?: string },
 		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; review?: string; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];

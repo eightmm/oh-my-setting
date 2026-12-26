@@ -4,10 +4,15 @@ use crate::{
     history::{Entry, Kind, Request},
     runs::Manager,
     types::{Action, Mode, Result, RunRecord},
-    workspace::{self, Changed},
+    workspace::{self, Changed, PatchIdentity},
 };
 use serde::Serialize;
-use std::{collections::BTreeSet, io::Read, path::Path};
+use std::{
+    collections::{BTreeSet, HashMap},
+    io::Read,
+    path::Path,
+    time::Duration,
+};
 
 /// Enough to read; the file itself is not cut.
 const MAX_TEXT: u64 = 512 * 1024;
@@ -23,6 +28,8 @@ pub struct Patch {
     pub text: String,
     /// Bytes at the end that are not in `text`.
     pub cut: u64,
+    /// Binds a selection in the Hub to the original worker output.
+    pub tree: Option<String>,
 }
 
 async fn read(patch: &Path) -> Result<Patch> {
@@ -44,6 +51,7 @@ async fn read(patch: &Path) -> Result<Patch> {
         files,
         text: String::from_utf8_lossy(&bytes).into_owned(),
         cut,
+        tree: None,
     })
 }
 
@@ -67,6 +75,43 @@ pub(crate) fn listed<S: AsRef<str>>(items: impl IntoIterator<Item = S>, most: us
     }
 }
 
+/// Changed rows of the common input, with insertions between rows. Never
+/// include the context Git puts on both sides of a hunk. A binary file, mode
+/// change, or unreadable/large diff keeps the ordinary file-level warning.
+async fn ranges(root: &Path, patch: &PatchIdentity, path: &str) -> Option<Vec<(u64, u64)>> {
+    let file = format!(":(top,literal){path}");
+    let args = [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-renames",
+        "-U0",
+        "--inter-hunk-context=0",
+        &patch.base,
+        &patch.tree,
+        "--",
+        &file,
+    ];
+    let diff = workspace::git(root, &args, &[]).await.ok()?;
+    let mut changed = Vec::new();
+    for start in diff.lines().filter_map(|l| l.strip_prefix("@@ -")) {
+        let span = start.split_once(' ')?.0;
+        let (at, n) = span.split_once(',').unwrap_or((span, "1"));
+        let at = 2 * u64::from(at.parse::<u32>().ok()?);
+        let n = u64::from(n.parse::<u32>().ok()?);
+        changed.push(if n == 0 {
+            (at + 1, at + 1)
+        } else {
+            (at, at + 2 * (n - 1))
+        });
+        if changed.len() > 256 {
+            return None;
+        }
+    }
+    (!changed.is_empty()).then_some(changed)
+}
+
 impl Manager {
     pub async fn patch(&self, id: &str) -> Result<Patch> {
         let run = self.get(id)?;
@@ -75,7 +120,9 @@ impl Manager {
                 "run {id} has no patch"
             )));
         }
-        read(&self.store.patch(id)).await
+        let mut patch = read(&self.store.patch(id)).await?;
+        patch.tree = run.patch_identity.map(|identity| identity.tree);
+        Ok(patch)
     }
 
     /// A main often puts a patch in with Git itself. After a turn, notes which of the
@@ -119,7 +166,8 @@ impl Manager {
                 ..Default::default()
             };
             if self.revert(&look).await.is_ok_and(|seen| seen.already) {
-                self.note_applied(&run.id, forward, usize::MAX, true);
+                self.note_applied(&run.id, forward, usize::MAX, true, None)
+                    .await;
             }
         }
     }
@@ -150,6 +198,11 @@ impl Manager {
         // What it goes on with is its own work.
         let own = run.continues.as_deref().map(|id| self.before(id));
         let own = own.unwrap_or_default();
+        // Bound the extra probes, and only pay for a shared file on two
+        // completed patches. The caller's checkout never supplies the hunks.
+        let mut inspected = 0;
+        let mut known = HashMap::new();
+        let until = tokio::time::Instant::now() + Duration::from_secs(2);
         for other in self.list(None, 50).unwrap_or_default() {
             let open = !other.decided()
                 && other
@@ -181,8 +234,45 @@ impl Manager {
                 } else {
                     (state.to_string(), "has changed")
                 };
+                let mut detail = String::new();
+                if ended
+                    && !other.status.is_live()
+                    && let (Some(ours), Some(theirs)) = (&run.patch_identity, &other.patch_identity)
+                {
+                    if ours.base != theirs.base {
+                        detail.push_str(" (different snapshots, recheck before applying)");
+                    } else {
+                        let root = Path::new(root);
+                        for file in files.iter().take(4 - inspected) {
+                            inspected += 1;
+                            let classify = async {
+                                if !known.contains_key(file) {
+                                    known.insert(file.clone(), ranges(root, ours, file).await);
+                                }
+                                let ours = known.get(file)?.as_ref()?;
+                                let theirs = ranges(root, theirs, file).await?;
+                                Some(
+                                    ours.iter()
+                                        .any(|(a, b)| theirs.iter().any(|(c, d)| a <= d && c <= b)),
+                                )
+                            };
+                            if let Ok(Some(same)) = tokio::time::timeout_at(until, classify).await {
+                                let where_at = if same {
+                                    "overlapping edits"
+                                } else {
+                                    "separate edit ranges"
+                                };
+                                if files.len() == 1 {
+                                    detail.push_str(&format!(" ({where_at})"));
+                                } else {
+                                    detail.push_str(&format!(" ({file}: {where_at})"));
+                                }
+                            }
+                        }
+                    }
+                }
                 notes.push(format!(
-                    "overlap: {} ({state}) {verb} {}",
+                    "overlap: {} ({state}) {verb} {}{detail}",
                     other.id,
                     listed(&files, 8)
                 ));

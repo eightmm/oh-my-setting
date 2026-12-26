@@ -144,6 +144,8 @@ pub struct Request {
     pub id: String,
     /// All when empty; a directory stands for what is below it.
     pub files: Vec<String>,
+    /// The worker result tree that the user reviewed in the Hub.
+    pub expected_tree: Option<String>,
     /// Put the change in instead of taking it back.
     pub forward: bool,
     pub dry_run: bool,
@@ -892,6 +894,15 @@ impl History {
     /// they are now. What was done later in other places stays.
     pub async fn revert(&self, mut step: Step, request: &Request) -> Result<Outcome> {
         let _lock = self.lock().await?;
+        if request
+            .expected_tree
+            .as_ref()
+            .is_some_and(|expected| *expected != step.after)
+        {
+            return Err(Failure::invalid(
+                "the patch changed, reopen its diff before selecting files",
+            ));
+        }
         // Check the entire batch before selecting an explicit subset to undo.
         if !request.forward && !self.still_checked(&step, false).await {
             return Err(Failure::invalid(

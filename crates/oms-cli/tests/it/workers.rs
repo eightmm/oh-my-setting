@@ -3139,8 +3139,9 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
 
     fs::write(rig.repo.join("a.txt"), "mine\n").unwrap();
     c.call("agent.cancel", json!({"id": slow})).unwrap();
-    let open =
-        format!("overlap: {quick_id} (not judged yet when this run ended) also changed a.txt");
+    let open = format!(
+        "overlap: {quick_id} (not judged yet when this run ended) also changed a.txt (overlapping edits)"
+    );
     let moved = "overlap: changed in the repository while it worked: a.txt";
     assert_eq!(notes(&c.wait(&slow)), [open.as_str(), moved]);
     // What was decided is not open any more: by a verdict, or by putting it in, until
@@ -3155,9 +3156,20 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     };
     // Some of its files alone leave the rest to decide on.
     let some = json!({"cwd": rig.repo, "id": quick_id, "forward": true, "files": ["a.txt"]});
+    let mut stale = some.clone();
+    stale["expected_tree"] = json!("different");
+    assert!(c.call("history.undo", stale).is_err());
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
+        "hello\n"
+    );
+    let mut some = some;
+    assert!(reply["tree"].is_string());
+    some["expected_tree"] = reply["tree"].clone();
     let some = c.call("history.undo", some).unwrap()["entry"]["id"].take();
     let part = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(part["applied_at"].is_null(), "{part}");
+    assert_eq!(part["partially_applied"], true, "{part}");
     let adopted = |c: &mut Client| {
         let reply = c.call("usage.summary", json!({"by": "provider"})).unwrap();
         let groups = reply["summary"]["groups"].as_array().unwrap().clone();
@@ -3166,6 +3178,8 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     };
     assert_eq!(adopted(&mut c), json!({"of": 0, "yes": 0}));
     put(&mut c, some.as_str().unwrap(), false);
+    let back = c.call("agent.get", json!({"id":quick_id})).unwrap();
+    assert!(back["run"]["partially_applied"].is_null(), "{back}");
     let entry = put(&mut c, quick_id, true);
     let applied = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(applied["applied_at"].is_i64() && applied["verdict"].is_null());
@@ -5910,4 +5924,39 @@ fn candidate_rechecks_combine_earlier_patches_on_the_latest_base_in_a_copy() {
         "mine\n"
     );
     assert_eq!(rig.model_calls().len(), 2);
+}
+
+#[test]
+fn shared_paths_distinguish_separate_edits_collisions_and_stale_inputs() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    fs::write(rig.repo.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    let mut run = |task: &str| {
+        c.finish(
+            task,
+            json!({"action":"delegate","provider":"codex","mode":"write"}),
+        )
+    };
+    let first = run("FAKE=firstline");
+    assert!(first["patch"].is_string());
+    let last = run("FAKE=lastline");
+    assert!(
+        last["route"].to_string().contains("separate edit ranges"),
+        "{last}"
+    );
+    let same = run("FAKE=firstline again");
+    assert!(
+        same["route"].to_string().contains("overlapping edits"),
+        "{same}"
+    );
+    fs::write(rig.repo.join("a.txt"), "some new work\n").unwrap();
+    let stale = run("FAKE=lastline next");
+    assert!(
+        stale["route"].to_string().contains("different snapshots"),
+        "{stale}"
+    );
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
+        "some new work\n"
+    );
 }

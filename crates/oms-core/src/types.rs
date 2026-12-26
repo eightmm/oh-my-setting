@@ -664,6 +664,10 @@ pub struct RunRecord {
     /// verdict on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_at: Option<i64>,
+    /// A selection was put in, or only part of the patch remains after undo.
+    /// The original verification is evidence for the whole patch only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partially_applied: bool,
     /// For a job: its name, its exit code and, once it ended, the file with its
     /// output.
     #[serde(default)]
@@ -755,6 +759,7 @@ impl RunRecord {
             continues: None,
             verdict: None,
             applied_at: None,
+            partially_applied: false,
             name: None,
             exit_code: None,
             workspace_observation: None,
