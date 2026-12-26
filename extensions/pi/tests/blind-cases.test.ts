@@ -196,6 +196,20 @@ test("listing a path is not observing the incident; a later application is not t
 	assert.equal(worker("r2", 2).finishMsRounded, 3000);
 });
 
+test("a forecast command returning and a cancellation request are not job outcomes", () => {
+	const trial = new Trial(natural.find(t => t.id === "v07")!);
+	const start = { type: "tool_execution_start", toolName: "bash", toolCallId: "one", args: { command: "node ./forecast.mjs", background: true } };
+	trial.observe(start, 200);
+	trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: "one", result: { content: [{ text: "private job name" }] } }, 245);
+	trial.observe({ ...start, toolName: "oms_agents", toolCallId: "two", args: { action: "cancel", id: "r1" } }, 320);
+	assert.deepEqual(trial.timeline, [
+		{ event: "forecast-background", reply: 0, ms: 200 },
+		{ event: "forecast-tool-return", reply: 0, ms: 245 },
+		{ event: "cancel-request", reply: 0, ms: 320 },
+	]);
+	assert.ok(!b8Plan().some(c => ["v06", "v07"].includes(c.task)));
+});
+
 test("order incidents and shell test completions keep their own times without retaining output", () => {
 	const task = natural.find(t => t.id === "v05")!;
 	assert.ok(!b8Plan().some(c => c.task === task.id));

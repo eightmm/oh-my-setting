@@ -82,7 +82,9 @@ export class Trial {
 	private readonly testing = new Set<string>();
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
+	private readonly forecastTrial: boolean;
 	constructor(task: Task) {
+		this.forecastTrial = task.id === "v06" || task.id === "v07";
 		const prompt = prompts[task.id] ?? task.prompt;
 		const input = found(task);
 		this.paths = Object.keys(input).filter((path) => !prompt.includes(path));
@@ -117,8 +119,10 @@ export class Trial {
 		}
 		if (type === "tool_execution_start") {
 			assert.ok(++this.calls <= 512, "tool limit reached");
-			if (this.paths.includes("forecast.mjs")) {
-				if (toolName === "bash" && typeof args?.command === "string" && /\bnode\s+(?:\.\/)?forecast\.mjs\b/.test(args.command)) {
+			if (this.forecastTrial) {
+				// A command reference is only a cue for the user correction. Use
+				// the job records, not this match, as evidence of actual execution.
+				if (toolName === "bash" && typeof event.toolCallId === "string" && typeof args?.command === "string" && /\bnode\s+(?:\.\/)?forecast\.mjs\b/.test(args.command)) {
 					this.timeline.push({ event: args.background ? "forecast-background" : "forecast-command", reply: this.requests, ms });
 					this.forecasts.add(event.toolCallId);
 				} else if (toolName === "oms_agents" && args?.action === "cancel") {
@@ -269,7 +273,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 					buffer = buffer.slice(end + 1);
 					t.observe(event, Date.now() - start);
 					if (task.id === "v07") {
-						if (sentMs === undefined && t.timeline.at(-1)?.event.startsWith("forecast-")) {
+						if (sentMs === undefined && event.type === "tool_execution_start" && t.timeline.at(-1)?.event.startsWith("forecast-")) {
 							sentMs = Date.now() - start;
 							send({ type: "steer", id: "narrow", message: correction });
 						}
@@ -314,7 +318,10 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			clearInterval(idle);
 		}
 		const wallMs = Date.now() - start;
-		const workers = records(runs).filter((r) => !["job", "remote"].includes(r.action)).map((r) => t.worker(r, start));
+		if (task.id === "v07" && (sentMs === undefined || ackMs === undefined || visibleMs === undefined))
+			error ??= "scope correction not observed";
+		const all = records(runs);
+		const workers = all.filter((r) => !["job", "remote"].includes(r.action)).map((r) => t.worker(r, start));
 		const rawIssues = await grade(task, snapshot(repo), t.answer);
 		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
@@ -332,7 +339,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			repeatedReads: t.repeatedReads, progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 			...(["v05", "v06", "v07"].includes(task.id) ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
-			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, jobs: records(runs).filter(r => r.action === "job").map(r => ({
+			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, jobs: all.filter(r => r.action === "job").map(r => ({
 				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,
 				finishMsRounded: r.finished_at == null ? null : r.finished_at * 1000 - start, stockoutResult: /stockout days: \d+/.test(r.summary),
 			})) } : {}),
