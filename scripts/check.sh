@@ -20,6 +20,7 @@ sh -n tests/fake/gh.sh
 sh -n tests/fake/ssh.sh
 sh -n tests/fake/slurm.sh
 bash -n crates/oms-core/src/remote.sh
+bash -n crates/oms-core/src/remote/hardware.sh
 bash -n crates/oms-core/src/remote/preflight.sh
 bash -n crates/oms-core/src/remote/submit.sh
 sh -n tests/fake/npm.sh

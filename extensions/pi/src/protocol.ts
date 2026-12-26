@@ -74,7 +74,8 @@ export type When =
 	| { kind: "every"; minutes: number; from: number }
 	| { kind: "daily"; at: string; days: (typeof DAYS)[number][] }
 	| { kind: "after_run"; run: string }
-    | { kind: "after_outcome"; run: string; on: (typeof RUN_CONDITIONS)[number] }
+	| { kind: "watch"; event: string }
+	| { kind: "after_outcome"; run: string; on: (typeof RUN_CONDITIONS)[number] }
 	| { kind: "ci"; on: "done" | "failed"; commit: string };
 
 export interface Fire {
@@ -104,6 +105,7 @@ export interface Schedule {
 	created_at: number;
 	ended_at: number | null;
 	next_due: number | null;
+	sample?: { checked: number; positive: number | null };
 	fires: number;
 	history: Fire[];
 	/** Fires the session has not been told of yet, by due time. */
@@ -121,6 +123,7 @@ export interface ScheduleRequest {
 	days?: (typeof DAYS)[number][];
 	after_run?: string;
 	after_condition?: (typeof RUN_CONDITIONS)[number];
+	watch?: string;
 	ci?: "done" | "failed";
 	until?: string | number;
 	remind?: string;
@@ -742,7 +745,7 @@ export interface Methods {
 	];
 	/** Where a job of `cwd` with these needs could go, as observations; `data` is SET@VERSION. */
 	"machines.fit": [
-		{ cwd: string; machine?: string; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
+		{ cwd: string; machine?: string; local?: boolean; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
 		{ machines: { name: string; eligible: boolean | null; why: string[]; unknown: string[]; observed_at: number | null }[]; text: string },
 	];
 	"history.keep": [{ cwd: string; id: string; release: boolean }, { kept_until: number | null }];

@@ -245,6 +245,42 @@ the first one waits or runs, unless you add `--again`; nor while `sbatch` gave n
 nobody can tell whether Slurm has the job. That takes three looks at a queue without it, the first
 no sooner than five minutes after the submission.
 
+Use OMS run IDs to bind an explicitly submitted successor to a predecessor.
+
+```bash
+oms on hpc --submit --after afterok:"$prepare" -- --time=00:10:00 train.sh
+oms on hpc --submit --after aftercorr:"$train" -- --array=0-7 --time=00:02:00 evaluate.sh
+oms on hpc --submit --retry-failed "$train" -- --time=00:10:00 train.sh
+oms on second --submit --after verified:"$train" -- --time=00:02:00 summarize.sh
+```
+
+On one cluster `afterok`, `afternotok` and `aftercorr` use native Slurm dependencies.
+These follow Slurm's batch exit rules. To require successful step accounting and
+verified results, use `verified` once the required files have arrived. This check also
+works between machines. It does not transfer data to the successor.
+`--retry-failed` requires the same project, code and dataset and a completed failed
+array with full task records (at most 20 retained rows). Omit the array option.
+OMS supplies just the failed indices, skipping cancellations and successes.
+Requeued, uncertain or already retried attempts require inspection first.
+All new submissions still pass through the same hold and resource checks.
+
+**Resume an interrupted calculation.** A single-job program that explicitly
+supports resume can include one `out/$OMS_RUN/checkpoint.json` in the project's
+`required` results. Alongside its application state the file (up to 64 KiB)
+must contain `resume: true`, a `checkpoint_id`, an integer `step`, and short
+string fields `input_fingerprint` and `settings_fingerprint`. The program must
+validate those fingerprints against its inputs and read the state when
+`OMS_RESUME_CHECKPOINT` names a file.
+
+After `attach` confirms TIMEOUT or PREEMPTED, repeat the same submission with
+`--resume-from ID`. OMS confirms the attempt again, checks the code, dataset and
+command, and refuses unknown or requeued jobs. The batch node verifies the original
+checkpoint's content before starting. If cleanup removed it or another run
+changed it, the payload will not start. Two explicit resumptions at most are
+allowed, each requiring forward progress. Their time limits must fit the
+machine's `max_hours` after deducting prior measured execution. OMS never
+automatically resubmits on OOM, a command failure or a connection failure.
+
 For a held job on this cluster or an explicit `attach --stop`, a saved number or an
 accounting row alone does not authorize release or cancellation. OMS checks the live
 queue for the job, a submit time and a working directory within the recorded remote
@@ -291,6 +327,8 @@ required step failed. It never excuses a failed batch script.
 oms jobs                            # every Slurm machine: what runs, waits, and ended in 24 h
 oms jobs --machine lab --failed --since 7d
 oms jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
+oms jobs --local --cpus 2           # compare the workstation too
+oms jobs --gpus 2 --gpu-type "RTX 2080 Ti,A100"   # in order of preference
 oms jobs --cpus 16 --memory-gb 64 --data pdbbind@2020   # also your machines without Slurm
 ```
 
@@ -321,13 +359,21 @@ down, drained or reserved, the answer is `unknown`. OMS does not add up nodes or
 different models on one node as the same GPU. On a machine without Slurm, what is in use now does
 not count, as nothing queues there, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
 then exclusions. Within a tier it prefers enough free now, then a machine
-whose data was checked, then one where it is only registered, then more free GPUs (or processors)
-and finally the machine name. A busy partition may still fit later. This computer is not listed, which the
-answer says. The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
+whose data was checked, then one where it is only registered, then GPU preference,
+free GPUs (or processors) and finally machine name. A busy partition may still fit later.
+With `--local` (Pi `local: true`), the workstation joins the comparison using the same
+CPU and GPU probe. A CPU-only local comparison skips GPU inspection. Local dataset
+availability stays unknown. JSON includes `timing` with zero transfer, queue and collection
+for local execution. Remote execution and queue times are historical examples identified by run
+ID. Unmeasured phases remain null. The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
 of this project there with how long it took; without Slurm also the room in `root` and `scratch` and the commands of
 OMS that run there now, whose GPU use may only begin. OMS estimates no waiting or running time.
 
-`--gpu-type` is the name Slurm gives it, or words of the card's name elsewhere: `a100`, `rtx3090`.
+`--gpu-type` accepts a single kind or up to eight comma-separated alternatives in
+preference order. OMS tests each kind independently on the same reading. It never
+adds together the available cards of two alternatives to satisfy the requested count.
+On idle workstation cards, `--vram-gb` compares the requested size against free
+memory after subtracting current use such as the display server.
 
 A missing reading, incomplete job array, or unverified allocation on a
 configured account cannot establish eligibility. The free count is conservative

@@ -647,7 +647,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		label: "OMS machines",
 		description:
 			"Read only. machines: other computers, project runs and how to submit or benchmark. " +
-			"clusters: user's Slurm jobs (machine, failed, since_hours) or fit by GPU, CPU, RAM, hours, data (SET@VERSION).",
+			"clusters: user's Slurm jobs (machine, failed, since_hours) or fit (local includes this computer) by GPU, CPU, RAM, hours, data (SET@VERSION).",
 		outputSchema: Type.Object({
 			text: Type.String(),
 			machines: Type.Array(Type.Unknown()),
@@ -659,6 +659,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 			failed: Type.Optional(Type.Boolean()),
 			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
 			gpus: Type.Optional(Type.Integer({ minimum: 0 })),
+			local: Type.Optional(Type.Boolean()),
 			gpu_type: Type.Optional(Type.String()),
 			vram_gb: Type.Optional(Type.Integer({ minimum: 1 })),
 			cpus: Type.Optional(Type.Integer({ minimum: 1 })),

@@ -71,6 +71,9 @@ pub enum When {
         run: String,
         on: RunOn,
     },
+    Watch {
+        event: String,
+    },
     /// When GitHub's checks of this commit end, the one checked out when it was set.
     Ci {
         on: CiOn,
@@ -88,7 +91,10 @@ impl When {
     pub(super) fn event(&self) -> bool {
         matches!(
             self,
-            Self::AfterRun { .. } | Self::AfterOutcome { .. } | Self::Ci { .. }
+            Self::AfterRun { .. }
+                | Self::AfterOutcome { .. }
+                | Self::Watch { .. }
+                | Self::Ci { .. }
         )
     }
     /// The first due time after `t` of what follows a clock; none for an event or
@@ -105,7 +111,10 @@ impl When {
                 })
             }
             Self::Daily { at, days } => Some(daily(at, days, t, offset)?),
-            Self::AfterRun { .. } | Self::AfterOutcome { .. } | Self::Ci { .. } => None,
+            Self::AfterRun { .. }
+            | Self::AfterOutcome { .. }
+            | Self::Watch { .. }
+            | Self::Ci { .. } => None,
         })
     }
 }

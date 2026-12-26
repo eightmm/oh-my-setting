@@ -1204,6 +1204,12 @@ run("a late memory offer belongs to the requesting session and is offered at mos
 	assert.ok(bytes <= 4000 && bytes + Buffer.byteLength(`\n${lines.at(-1)}`) > 4000, `${bytes} bytes in ${lines.length} notes`);
 });
 
+run("a watched event can only remind and forwards the named login", async (r) => {
+	const plan = (params: object) => r.tool("oms_schedule", { action: "add", watch: "quota:codex", ...params });
+	await assert.rejects(plan({ task: "run tests" }), /reminder only/);
+	assert.match(body(await plan({ remind: "check the limits" })), /active · when quota:codex · until/);
+});
+
 run("work for later is set from the user's words, agents and repeats only with their yes, and its fires reach the session", async (r) => {
 	const plan = (params: object) => r.tool("oms_schedule", params);
 	assert.match(body(await plan({ action: "survival" })), /tmux attach[^]*linger[^]*oms attach ID[^]*User startup: not installed/);

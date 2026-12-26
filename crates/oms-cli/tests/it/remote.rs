@@ -3380,7 +3380,10 @@ fn work_goes_where_its_data_and_room_are() {
     smi("far-a", &gpus(&used, &idle, "G1"));
     smi("far-b", "echo 'cannot talk to the driver'; exit 9");
     let rtx = "NVIDIA GeForce RTX 4090, 24564, 0";
-    smi("far-c", &gpus(rtx, rtx, "''"));
+    smi(
+        "far-c",
+        &gpus(rtx, "NVIDIA GeForce RTX 4090, 24564, 1000", "''"),
+    );
     let ask = |words: &[&str]| out(&rig.cli(&[&["jobs"], words].concat()));
     let line = |text: &str, name: &str| {
         let start = format!("  {name}: ");
@@ -3466,6 +3469,11 @@ fn work_goes_where_its_data_and_room_are() {
     ] {
         assert!(line(&rtx, name).starts_with(part), "{part}\n{rtx}");
     }
+    let tight = ask(&["--machine", "c", "--gpus", "2", "--vram-gb", "25"]);
+    assert!(
+        line(&tight, "c").contains("not eligible: 1 of its 2 GPUs have 25 GB"),
+        "{tight}"
+    );
     let large = ask(&["--gpus", "1", "--vram-gb", "30", "--hours", "2"]);
     for (name, part) in [
         ("a", "eligible; 1 of 2 NVIDIA A100-PCIE-40GB GPUs free"),
@@ -3482,6 +3490,22 @@ fn work_goes_where_its_data_and_room_are() {
         two.contains("1 of 2 GPUs are in use now (in use, "),
         "{two}"
     );
+
+    // Alternatives are compared against a single reading. An unavailable
+    // preferred model can be replaced only by one explicitly listed.
+    let before = calls("a");
+    let alternatives = ask(&["--gpus", "1", "--gpu-type", "RTX4090,A100"]);
+    assert!(
+        line(&alternatives, "a").contains("GPU choice 2: A100"),
+        "{alternatives}"
+    );
+    assert!(
+        line(&alternatives, "c").contains("GPU choice 1: RTX4090"),
+        "{alternatives}"
+    );
+    assert_eq!(calls("a"), before + 1);
+    let order = alternatives.find("  c:").unwrap() < alternatives.find("  a:").unwrap();
+    assert!(order, "{alternatives}");
 
     // Processors and memory: the partition that has them on one node.
     let cpus = ask(&["--cpus", "8", "--memory-gb", "100", "--machine", "hpc"]);
@@ -4203,4 +4227,192 @@ fn required_reports_come_first_and_another_clone_has_its_own_budget() {
     assert_eq!(usage(&manifest1)["remaining"], 0);
     assert!(usage(&manifest2)["remaining"].as_u64().unwrap() > 0);
     assert_eq!(usage(&manifest1)["largest"], json!(root));
+}
+
+#[test]
+fn the_workstation_is_an_optional_execution_candidate_without_ssh() {
+    let rig = rig();
+    rig.config("");
+    rig.program("bin/nvidia-smi", r#"touch "$HOME/gpu-asked""#);
+    let local = rig.json(&["jobs", "--cpus", "1", "--local"]);
+    let local = &local["machines"][0];
+    assert_eq!(local["name"], "(local)", "{local}");
+    assert_eq!(local["timing"]["transfer_secs"], 0);
+    assert_eq!(local["timing"]["queue_secs"], 0);
+    assert!(local["timing"]["execution_secs"].is_null());
+    assert!(!rig.home.join("ssh-calls").exists());
+    assert!(!rig.home.join("gpu-asked").exists());
+}
+
+#[test]
+fn retry_only_the_two_failed_indices_and_bind_dependencies_to_the_cluster() {
+    let rig = rig();
+    cluster(&rig);
+    rig.config(
+        &rig.read(".config/oms/config.toml")
+            .replace("max_hours = 4", "max_hours = 4\nmax_jobs = 8"),
+    );
+    let launch = |extra: &[&str], args: &[&str]| {
+        rig.cli(
+            &[
+                &["on", "lab", "--submit"],
+                extra,
+                &["--", "--time=1:00:00"],
+                args,
+            ]
+            .concat(),
+        )
+    };
+    let sent = launch(&[], &["--array=0-7", "job.sh"]);
+    assert!(sent.status.success(), "{sent:?}");
+    let parent = id(&sent);
+    let row = rig.read("far/slurm/101");
+    fs::remove_file(rig.home.join("far/slurm/101")).unwrap();
+    // Another unrelated job keeps the fake cluster's next number distinct.
+    rig.put("far/slurm/90", &row.replace("PENDING", "COMPLETED"));
+    for index in 0..8 {
+        let status = if [1, 6].contains(&index) {
+            "FAILED"
+        } else {
+            "COMPLETED"
+        };
+        rig.put(
+            &format!("far/slurm/101_{index}"),
+            &row.replace("PENDING", status),
+        );
+    }
+    let failed = rig.cli(&["attach", &parent]);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let retry = || launch(&["--retry-failed", &parent], &["job.sh"]);
+    fs::write(rig.repo.join("other"), "new code").unwrap();
+    let changed = retry();
+    assert!(err(&changed).contains("same code"), "{changed:?}");
+    fs::remove_file(rig.repo.join("other")).unwrap();
+    let old = row.lines().nth(7).unwrap().parse::<i64>().unwrap();
+    set(&rig, "101_6", 8, &(old + 1).to_string());
+    let changed = retry();
+    assert!(
+        err(&changed).contains("confirm the current Slurm attempt"),
+        "{changed:?}"
+    );
+    set(&rig, "101_6", 8, &old.to_string());
+    let retried = retry();
+    assert!(retried.status.success(), "{retried:?}");
+    let next = id(&retried);
+    assert_eq!(run(&rig, &next)["remote"]["slurm"]["parent"]["run"], parent);
+    let twice = retry();
+    assert!(err(&twice).contains("already been retried"), "{twice:?}");
+    let after =
+        |how: &str, id: &str| launch(&["--after", &format!("{how}:{id}")], &["evaluate.sh"]);
+    let rejected = after("afterok", &parent);
+    assert!(err(&rejected).contains("did not meet"), "{rejected:?}");
+    let dependent = after("afterok", &next);
+    assert!(dependent.status.success(), "{dependent:?}");
+    let calls = rig.read("far/slurm/calls");
+    assert_eq!(calls.matches("sbatch ").count(), 3, "{calls}");
+    assert_eq!(calls.matches("--array=1,6 ").count(), 1, "{calls}");
+    assert!(calls.contains("--dependency=afterok:102 "), "{calls}");
+}
+
+#[test]
+fn resume_after_timeout_rechecks_the_checkpoint_at_execution_and_limits_total_time() {
+    let rig = rig();
+    cluster(&rig);
+    let original = rig.read(".config/oms/config.toml");
+    let config = |hours| {
+        rig.config(&format!(
+            "{}\n[projects.repo.results]\nrequired = ['out/$OMS_RUN/checkpoint.json']",
+            original.replace("max_hours = 4", &format!("max_hours = {hours}"))
+        ))
+    };
+    config(4);
+    rig.put("far/slurm/capture", "");
+    let submit = |extra: &[&str]| {
+        rig.cli(
+            &[
+                &["on", "lab", "--submit"],
+                extra,
+                &[
+                    "--",
+                    "--time=1:00:00",
+                    "--wrap=cat \"$OMS_RESUME_CHECKPOINT\"",
+                ],
+            ]
+            .concat(),
+        )
+    };
+    let first = submit(&[]);
+    let run_id = id(&first);
+    let path = Path::new(&place(&first)).join(format!("out/{run_id}/checkpoint.json"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let checkpoint = json!({"resume":true, "step":8, "checkpoint_id":"ck8",
+        "input_fingerprint":"a02", "settings_fingerprint":"f00"});
+    fs::write(&path, checkpoint.to_string()).unwrap();
+    let resume = || submit(&["--resume-from", &run_id]);
+    assert!(!resume().status.success());
+    set(&rig, "101", 1, "TIMEOUT");
+    let ended = rig.cli(&["attach", &run_id]);
+    assert!(!ended.status.success());
+    config(1);
+    let over = resume();
+    assert!(
+        err(&over).contains("remaining resume budget"),
+        "{over:?} {ended:?}"
+    );
+    assert!(rig.read("far/slurm/102").starts_with("CANCELLED"));
+    config(4);
+    let next = resume();
+    assert!(next.status.success(), "{next:?}");
+    assert!(!resume().status.success());
+    let saved = run(&rig, &id(&next));
+    let progress = &saved["remote"]["slurm"]["parent"]["resume"];
+    assert_eq!(progress["checkpoint"]["step"], 8);
+    assert_eq!(progress["count"], 1);
+    let compute = || {
+        std::process::Command::new("sh")
+            .current_dir(rig.home.join("far"))
+            .arg("slurm/payload")
+            .output()
+            .unwrap()
+    };
+    let completed = compute();
+    assert_eq!(out(&completed), checkpoint.to_string(), "{completed:?}");
+    fs::write(&path, "{}").unwrap();
+    let stopped = compute();
+    assert_eq!(stopped.status.code(), Some(78), "{stopped:?}");
+}
+
+#[test]
+fn event_watches_share_probes_and_wait_for_confirmation() {
+    let rig = rig();
+    rig.program("far/bin/nvidia-smi", "#!/bin/sh\ncase $* in\n*query-gpu*) echo 'G2, NVIDIA A100, 40960, 0, 0, 550.1' ;;\n*compute-apps*) : ;;\n*) echo '| CUDA UMD Version: 12.4 |' ;;\nesac");
+    let mut server = rig.serve();
+    let ask = |watch: &str| json!({"session":"s1","cwd":rig.repo,"watch":watch,"remind":"look"});
+    for event in ["machine:missing", "quota:no-such-login", "gpu:lab:"] {
+        assert!(server.call("schedule.set", ask(event)).is_err());
+    }
+    for event in [
+        "machine:lab",
+        "gpu:lab:A100",
+        "gpu:lab:A1000",
+        "quota:codex",
+    ] {
+        server.call("schedule.set", ask(event)).unwrap();
+    }
+    drop(server);
+    for _ in 0..2 {
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+    }
+    let rows = rig.schedules();
+    assert_eq!(rows.len(), 4);
+    for (row, seen) in rows.iter().zip([true, true, false, true]) {
+        assert_eq!(row["fires"], 0);
+        assert_eq!(
+            keys(&row["sample"]),
+            names(&contract()["schedule_watch_sample"])
+        );
+        assert_eq!(row["sample"]["positive"].is_number(), seen, "{row}");
+    }
+    assert_eq!(connections(&rig), 1);
+    assert!(rig.model_calls().is_empty());
 }

@@ -516,6 +516,47 @@ pub fn kept(store: &Store, name: &str, machine: &Machine) -> Option<Reading<Fact
     cache::peek(store, &key(name, machine))
 }
 
+pub(super) const HARDWARE_PROBE: &str = include_str!("hardware.sh");
+
+/// Use the same cgroup and GPU evidence as an SSH machine, without a
+/// connection, shell startup files or a GPU probe for CPU-only requests.
+pub(crate) async fn local(store: &Store, gpu: bool, now: bool) -> Result<Reading<Facts>> {
+    use crate::process::{self, Spec};
+    let key = if gpu { "local-gpu" } else { "local-cpu" };
+    cache::shared(
+        store,
+        key,
+        now,
+        |_, age| age < LOAD,
+        async |_| {
+            let probe = if gpu {
+                "hardware\ngraphics"
+            } else {
+                "hardware"
+            };
+            let (code, out, _) = process::capture(Spec {
+                program: "bash".into(),
+                args: vec!["--noprofile".into(), "--norc".into()],
+                env: process::helper_env(&[]),
+                merged: false,
+                cwd: "/".into(),
+                stdin: format!("{HARDWARE_PROBE}\n{probe}\n").into_bytes(),
+                hold_stdin: false,
+                timeout: Duration::from_secs(18),
+            })
+            .await?;
+            if code != 0 {
+                return Err(Failure::new(
+                    FailureKind::CommandFailed,
+                    "local hardware check failed",
+                ));
+            }
+            Ok(Facts::read(&out))
+        },
+    )
+    .await
+}
+
 /// What a machine has, from a connection of the last minute or a new one. `now` asks
 /// anew. Sessions that ask at once share one connection.
 pub async fn probe(

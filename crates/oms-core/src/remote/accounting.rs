@@ -372,8 +372,17 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
         .jobs
         .iter()
         .filter(|j| j.live() && ours.contains(&&j.id));
+    let over = record
+        .slurm
+        .as_ref()
+        .and_then(|s| s.resume())
+        .is_some_and(|resume| {
+            rows.iter()
+                .any(|row| row.limit.is_none_or(|limit| limit > resume.remaining))
+        });
     let why = match stopping {
         true => Some("you stopped it".into()),
+        false if over => Some("time limit exceeds remaining resume budget".into()),
         false => slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>()),
     };
     if let Some(why) = why {
@@ -537,6 +546,42 @@ async fn ask(
     Ok(found)
 }
 
+/// Refresh a predecessor under the submission lock before reusing either
+/// its number or the list of failed tasks. A new attempt needs a new decision.
+pub(super) async fn predecessor(link: &Link<'_>, record: &mut Record) -> Result<()> {
+    link.held(record)?;
+    let Some(slurm) = &record.slurm else {
+        return Ok(());
+    };
+    let stale = || {
+        Failure::invalid(format!(
+            "cannot confirm the current Slurm attempt of {}; attach first",
+            record.id
+        ))
+    };
+    let job = slurm.job.as_deref().ok_or_else(stale)?;
+    let found = ask(link, "", "", job, "1").await?;
+    let mut jobs = found.jobs.iter().filter(|j| j.id == job).peekable();
+    if found.blind
+        || jobs.peek().is_none()
+        || jobs.any(|j| !record.owns(j) || j.submitted_at.is_none() || j.directory.is_empty())
+    {
+        return Err(stale());
+    }
+    let attempt = record.attempt().ok_or_else(stale)?;
+    let mut now = record.clone();
+    if !learn(&mut now, &found)
+        || now.attempt() != Some(attempt)
+        || now.progress != record.progress
+        || now.cancelled != record.cancelled
+        || (record.live() && !found.confirms(record, job))
+    {
+        return Err(stale());
+    }
+    *record = now;
+    Ok(())
+}
+
 /// One connection for all that lives on a machine, shared by every session. A
 /// reading younger than `age` seconds will do.
 pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading<Found>> {
@@ -669,36 +714,19 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         let mut step_code = None;
         if worst == Phase::Done {
             for row in &rows {
-                let Some(derived) = row.derived_exit.filter(|_| row.exit.is_some()) else {
-                    slurm.state.push_str("; step accounting unknown");
-                    worst = Phase::Unknown;
-                    break;
-                };
-                let required = row.failed_steps.iter().find(|(step, _, _)| {
-                    !step
-                        .parse::<u32>()
-                        .is_ok_and(|id| slurm.optional_steps.contains(&id))
-                });
-                if let Some((step, state, (code, signal))) = required {
-                    slurm
-                        .state
-                        .push_str(&format!("; step {step} {state} ({code}:{signal})"));
-                    step_code = Some(*code);
-                    worst = Phase::Failed;
-                    break;
+                match row.step_failure(&slurm.optional_steps) {
+                    Ok(None) => continue,
+                    Ok(Some((code, why))) => {
+                        slurm.state.push_str(&format!("; {why}"));
+                        step_code = Some(code);
+                        worst = Phase::Failed;
+                    }
+                    Err(why) => {
+                        slurm.state.push_str(&format!("; {why}"));
+                        worst = Phase::Unknown;
+                    }
                 }
-                // A nonzero aggregate without matching optional step evidence
-                // cannot be excused by a successful batch script.
-                if derived != (0, 0)
-                    && !row.failed_steps.iter().any(|(_, _, code)| *code == derived)
-                {
-                    slurm
-                        .state
-                        .push_str(&format!("; DerivedExitCode {}:{}", derived.0, derived.1));
-                    step_code = Some(derived.0);
-                    worst = Phase::Failed;
-                    break;
-                }
+                break;
             }
         }
         // The accounting may lag behind, and Slurm may start a job again. While the queue

@@ -613,6 +613,7 @@ impl Overview {
 /// What a job would need, all of it on one computer.
 #[derive(Clone, Debug, Default)]
 pub struct Want {
+    pub local: bool,
     pub gpus: u64,
     pub gpu_type: Option<String>,
     /// Of each GPU.
@@ -654,7 +655,7 @@ impl Want {
 
     fn takes(&self, kind: &str) -> bool {
         let wanted = self.gpu_type.as_ref();
-        wanted.is_none_or(|w| w.eq_ignore_ascii_case(kind))
+        wanted.is_none_or(|w| is_kind(kind, w))
     }
 }
 
@@ -674,6 +675,10 @@ pub struct Fit {
     pub notes: Vec<String>,
     /// When what is said of it was read there.
     pub observed_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<Timing>,
+    #[serde(skip)]
+    preference: usize,
     /// For the order: 0 when the data was found there, 1 when it is only registered.
     #[serde(skip)]
     data: u8,
@@ -683,6 +688,43 @@ pub struct Fit {
     /// GPUs that are free, or processors when none is wanted.
     #[serde(skip)]
     room: u64,
+}
+
+/// Phase evidence for a placement comparison. Observations of one command
+/// are historical samples, never a claim about a future queue start.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct Timing {
+    pub preparation_secs: Option<i64>,
+    pub transfer_secs: Option<i64>,
+    pub queue_secs: Option<i64>,
+    pub execution_secs: Option<i64>,
+    pub collection_secs: Option<i64>,
+    pub example: Option<String>,
+}
+
+impl Timing {
+    fn remote(slurm: bool, last: Option<&remote::Record>) -> Self {
+        let mut timing = Self {
+            queue_secs: (!slurm).then_some(0),
+            ..Self::default()
+        };
+        if let Some(r) = last.filter(|r| r.progress == Progress::Ended(0)) {
+            timing.example = Some(r.id.clone());
+            timing.execution_secs = r.ran_for();
+            if let Some(job) = &r.slurm {
+                timing.queue_secs = job
+                    .rows
+                    .iter()
+                    .filter_map(|j| {
+                        j.started_at?
+                            .checked_sub(j.submitted_at?)
+                            .filter(|s| *s >= 0)
+                    })
+                    .max();
+            }
+        }
+        timing
+    }
 }
 
 /// What is known without asking the machine.
@@ -802,6 +844,9 @@ fn earlier(fit: &mut Fit, place: &str, records: &[remote::Record]) {
         Progress::Ended(code) => Some((r, code)),
         _ => None,
     });
+    if let Some(timing) = &mut fit.timing {
+        *timing = Timing::remote(timing.queue_secs.is_none(), ended.map(|(r, _)| r));
+    }
     let Some((r, code)) = ended else { return };
     let took = match r.ran_for() {
         Some(secs) => span(secs),
@@ -865,6 +910,83 @@ fn limits(fit: &mut Fit, machine: &Machine, records: &[remote::Record], want: &W
     }
 }
 
+/// Evaluate each requested model against the same reading. Never combine
+/// two GPUs of different alternatives into one homogeneous allocation.
+fn preferred(fit: &mut Fit, choices: &[Want], mut test: impl FnMut(&mut Fit, &Want)) {
+    if let [one] = choices {
+        test(fit, one);
+        return;
+    }
+    let mut best = None;
+    for (index, one) in choices.iter().enumerate() {
+        let mut candidate = fit.clone();
+        test(&mut candidate, one);
+        candidate.preference = index;
+        let score = (
+            !candidate.why.is_empty(),
+            !candidate.unknown.is_empty(),
+            !candidate.enough,
+            index,
+        );
+        if best.as_ref().is_none_or(|(kept, _)| score < *kept) {
+            best = Some((score, candidate));
+        }
+    }
+    if let Some((_, mut chosen)) = best {
+        if chosen.why.is_empty() {
+            let kind = choices[chosen.preference]
+                .gpu_type
+                .as_deref()
+                .unwrap_or_default();
+            chosen
+                .notes
+                .push(format!("GPU choice {}: {kind}", chosen.preference + 1));
+        } else {
+            chosen
+                .why
+                .push("no requested alternative is known to fit".into());
+        }
+        *fit = chosen;
+    }
+}
+
+async fn local(store: &Store, choices: &[Want], ask: &Ask<'_>) -> Option<Fit> {
+    let want = choices.first().filter(|w| w.local)?;
+    let mut fit = Fit {
+        name: "(local)".into(),
+        ..Fit::default()
+    };
+    let reading = facts::local(store, want.gpus > 0, ask.now);
+    match tokio::time::timeout(ask.wait, reading).await {
+        Ok(Ok(Reading {
+            value: Some(f),
+            observed_at,
+            error: None,
+            ..
+        })) => {
+            fit.observed_at = Some(observed_at);
+            preferred(&mut fit, choices, |fit, request| {
+                measure(fit, &f, crate::now() - observed_at, request)
+            });
+        }
+        _ => fit.unknown.push("workstation did not answer".into()),
+    }
+    if let Some(data) = &want.data {
+        fit.unknown.push(format!("local access to {data}"));
+        fit.data = 2;
+    }
+    fit.eligible = fit.verdict();
+    fit.timing = Some(Timing {
+        transfer_secs: Some(0),
+        queue_secs: Some(0),
+        collection_secs: Some(0),
+        ..Timing::default()
+    });
+    fit.notes
+        .push("no code transfer, scheduler queue or collection; check local dependencies".into());
+    Some(fit)
+}
+
 /// Where a job of the project in `cwd` could go, as observations for whoever decides: no
 /// scheduling and no promise of a start. Machines that the user or the project rules out
 /// are not asked.
@@ -879,6 +1001,27 @@ pub async fn fit(
         let why = "a kind of GPU, or its memory, needs a number of GPUs";
         return Err(Failure::invalid(why));
     }
+    let choices = match &want.gpu_type {
+        None => vec![want.clone()],
+        Some(gpu) => {
+            if gpu.len() > 512
+                || gpu.split(',').count() > 8
+                || gpu
+                    .split(',')
+                    .any(|s| !s.chars().any(char::is_alphanumeric))
+            {
+                return Err(Failure::invalid(
+                    "give up to 8 GPU kinds separated by commas",
+                ));
+            }
+            gpu.split(',')
+                .map(|kind| Want {
+                    gpu_type: Some(kind.trim().to_owned()),
+                    ..want.clone()
+                })
+                .collect()
+        }
+    };
     if let Some(data) = &want.data {
         config::dataset(data).map_err(Failure::invalid)?;
     }
@@ -897,9 +1040,10 @@ pub async fn fit(
     let open = cfg.machines.iter().filter(|(name, _)| open(name));
     let (slurm, plain): (Vec<_>, Vec<_>) = open.partition(|(_, m)| m.scheduler.is_some());
     // The same reading as the list of jobs, so that one look serves both.
-    let (slurm, plain) = tokio::join!(
+    let (slurm, plain, local) = tokio::join!(
         gather(store, slurm.into_iter(), DAY, ask, true),
-        computers(store, plain, ask)
+        computers(store, plain, ask),
+        local(store, &choices, ask)
     );
     for (cluster, seen) in slurm {
         let fit = all.iter_mut().find(|f| f.name == cluster.name);
@@ -907,7 +1051,9 @@ pub async fn fit(
         match (cluster.status, seen) {
             (Status::Ok, Some(seen)) => {
                 fit.observed_at = cluster.observed_at;
-                judge(fit, &cfg.machines[&cluster.name], &seen, want);
+                preferred(fit, &choices, |fit, choice| {
+                    judge(fit, &cfg.machines[&cluster.name], &seen, choice)
+                });
             }
             (status, _) => silent(fit, status, cluster.detail),
         }
@@ -938,19 +1084,23 @@ pub async fn fit(
         }
         if let Some((facts, at)) = &kept {
             fit.observed_at = Some(*at);
-            measure(fit, facts, crate::now() - at, want);
+            preferred(fit, &choices, |fit, choice| {
+                measure(fit, facts, crate::now() - at, choice)
+            });
         }
         if let Some(data) = &want.data {
             let kept = kept.as_ref().map(|(f, at)| (f, *at));
             found(fit, &cfg.machines[&name], data, kept);
         }
-        fit.eligible = match (fit.why.is_empty(), fit.unknown.is_empty()) {
-            (false, _) => Some(false),
-            (_, true) => Some(true),
-            _ => None,
-        };
+        fit.eligible = fit.verdict();
     }
     for fit in all.iter_mut().filter(|f| f.why.is_empty()) {
+        if want.local {
+            fit.timing = Some(Timing::remote(
+                cfg.machines[&fit.name].scheduler.is_some(),
+                None,
+            ));
+        }
         if let Some((project, objects)) = &here {
             earlier(fit, &remote::place(project, objects), &records);
             let uses = cfg.uses(project).filter(|(_, m)| *m == &fit.name);
@@ -964,6 +1114,7 @@ pub async fn fit(
         fit.notes
             .extend(notes.map(|text| machines::one_line(text, 160)));
     }
+    all.extend(local);
     rank(&mut all);
     Ok(all)
 }
@@ -1113,13 +1264,20 @@ pub(crate) fn is_kind(card: &str, kind: &str) -> bool {
 fn graphics(fit: &mut Fit, f: &Facts, now: bool, want: &Want) {
     let kind = want.gpu_type.as_deref().unwrap_or_default();
     let named: Vec<_> = f.cards.iter().filter(|c| is_kind(&c.name, kind)).collect();
-    // True, or None when its memory is not told.
-    let large = |c: &Card| match (want.vram_gb, c.memory_mb) {
-        (Some(size), mb) => mb.map(|mb| facts::holds(mb << 10, size)),
-        (None, _) => Some(true),
+    let free = |c: &Card| c.free.filter(|_| now);
+    // Display work can use some memory even on a card free of compute jobs.
+    // For a busy card report its capacity but never count it as available.
+    let large = |c: &Card| {
+        let Some(size) = want.vram_gb else {
+            return Some(true);
+        };
+        let mut mb = c.memory_mb?;
+        if free(c) == Some(true) {
+            mb = mb.checked_sub(c.used_mb?)?;
+        }
+        Some(facts::holds(mb.checked_mul(1024)?, size))
     };
     let big: Vec<_> = named.iter().filter(|c| large(c) != Some(false)).collect();
-    let free = |c: &Card| c.free.filter(|_| now);
     let used = big.iter().filter(|c| free(c) == Some(false)).count();
     let sure = |c: &&&&Card| free(c) == Some(true) && large(c) == Some(true);
     let sure = big.iter().filter(sure).count();
@@ -1171,7 +1329,14 @@ fn rank(all: &mut [Fit]) {
             Some(false) => 2,
         };
         let more = std::cmp::Reverse(fit.room);
-        (status, !fit.enough, fit.data, more, fit.name.clone())
+        (
+            status,
+            !fit.enough,
+            fit.data,
+            fit.preference,
+            more,
+            fit.name.clone(),
+        )
     });
 }
 
@@ -1363,6 +1528,18 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
 }
 
 impl Fit {
+    pub(crate) fn ready(&self) -> bool {
+        self.eligible == Some(true) && self.why.is_empty() && self.unknown.is_empty() && self.enough
+    }
+
+    fn verdict(&self) -> Option<bool> {
+        match (self.why.is_empty(), self.unknown.is_empty()) {
+            (false, _) => Some(false),
+            (_, true) => Some(true),
+            _ => None,
+        }
+    }
+
     pub fn line(&self) -> String {
         // Those with the most room, where there are many.
         const MOST: usize = 10;
@@ -1410,6 +1587,11 @@ pub fn verdicts(want: &Want, all: &[Fit]) -> Vec<String> {
             "Where {job} could go. Eligibility is potential capacity within OMS limits. What is free now does not guarantee an allocation or a start, and nothing is reserved. This computer was not looked at:"
         ),
     }];
+    if want.local {
+        out[0] = format!(
+            "Where {job} could go, including this workstation. No resources reserved. Historical timings do not predict a queue start."
+        );
+    }
     if all.is_empty() {
         out.push("  no machine is registered".into());
     }
