@@ -107,6 +107,9 @@ enum Command {
     /// Print a finished run's full report.
     Result {
         id: String,
+        /// Print this page of a review's file list, starting at 1.
+        #[arg(long,conflicts_with_all=["patch","transcript"])]
+        files: Option<usize>,
         /// Print the patch of a write run instead.
         #[arg(long)]
         patch: bool,
@@ -815,6 +818,23 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 );
             }
         }
+        Command::Result {
+            id,
+            files: Some(page),
+            ..
+        } => {
+            let (manager, _) = open_manager(None).await?;
+            let run = manager.get(&id)?;
+            let (text, next) = manager.store.review_files(&id, page)?;
+            if json {
+                show(json!({"run":rpc::view(&run),"text":text,"next_page":next}));
+            } else {
+                say!("{text}");
+                if let Some(next) = next {
+                    say!("next page: oms result {id} --files {next}");
+                }
+            }
+        }
         Command::Result { id, patch, .. } => {
             let (manager, _) = open_manager(None).await?;
             let run = manager.get(&id)?;
@@ -1278,6 +1298,13 @@ fn provider_short(p: &Status) -> String {
 fn report(run: &RunRecord, text: &str) {
     let replaced = run.verdict == Some(Verdict::Superseded);
     say!("{}\n", run_line(run));
+    for scope in run
+        .route
+        .iter()
+        .filter(|note| note.starts_with("review scope: "))
+    {
+        say!("{scope}\nFile list: oms result {} --files 1", run.id);
+    }
     say!("{}", if text.is_empty() { &run.summary } else { text });
     if let Some(patch) = &run.patch {
         say!(

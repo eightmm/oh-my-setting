@@ -99,7 +99,8 @@ tools and their rules grows.
    timeout and, for reviews, the Git diff
    at admission (including text past the prompt cutoff). This is not a workspace
    snapshot: untracked contents, for example, are not part of that diff. A
-   queued review reads the current changes again when it starts. No completed
+   queued working-tree review reads the current changes again when it starts. A
+   fixed range keeps the exact endpoints and the diff computed at admission. No completed
    answer is reused on this basis. In Pi, callers waiting on the same run share
    one `agent.wait`. Aborting a caller that joined only stops its wait. Aborting
    the foreground caller that started the run requests cancellation for everyone,
@@ -124,6 +125,25 @@ tools and their rules grows.
 5. **Fallback.** Only for an unnamed provider, only on login, limit, model or
    transport trouble, and only if no file changed. Billing is checked again
    before each one.
+
+An explicit review range resolves both refs before the run waits. For `A...B`,
+Git compares their merge base to B. For `A..B` it compares A to B directly,
+including tree IDs from checkpoints. Each such review uses a detached worktree
+of B and keeps its provider's own read-only restrictions. When B is just a tree,
+the worktree uses a temporary commit with that tree. The original working files,
+index and branch stay untouched. Without a range, the diff snapshot records the
+local HEAD and a fingerprint of the review input. Untracked files are named
+only and the working files can change during the review.
+
+The prompt holds at most 60,000 bytes of diff and file summary together. A cut
+or excluded file makes the diff incomplete. The run records the scope in its
+route and saves `review.txt` with up to 100,000 file entries or 32 MiB. Ask for
+100 at a time with `oms result ID --files 1` or `oms_agents` action `result`
+with `id` and `files: 1`. A row marked `diff` had Git's output attached, which
+can be just metadata for binary files. `unreviewed` includes a file cut in the
+middle. `private` and `untracked` identify files excluded from the diff.
+The inventory describes the input. Neither the worker's exit code nor the
+presence of a file in the prompt proves that the worker reviewed it.
 
 A follow-up (`continue_run`) names the run it goes on with in `continues`. After a run that
 changed files it writes too, from what that run left, also after a timeout, a failed check
@@ -1463,7 +1483,7 @@ type `/reload` once they have finished.
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
 | `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit` | `runs`, newest first |
 | `projects.overview` | `cwd`, `sessions` (as `oms sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
-| `agent.result` | `id` | `run`, full `text`; `checked_by`, the verifies that named it with `of` and how independent each was |
+| `agent.result` | `id`, optional `files` page starting at 1 | `run`, full `text` or the review file page with optional `next_page`, `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |

@@ -131,7 +131,10 @@ impl Manager {
             }
             let copy = self.store.worktree(&run.id);
             if copy.exists() {
-                if self.store.is_collected(&run.id) {
+                if run.mode == crate::types::Mode::ReadOnly && run.action == Action::Review {
+                    facts.push("its read-only review copy was discarded".into());
+                    Checkout::discard(Path::new(&run.cwd), &copy).await;
+                } else if self.store.is_collected(&run.id) {
                     facts.push("its already collected copy was discarded".into());
                     Checkout::discard(Path::new(&run.cwd), &copy).await;
                 } else {

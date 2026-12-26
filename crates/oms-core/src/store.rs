@@ -289,6 +289,39 @@ impl Store {
         }
     }
 
+    /// Review inventory as it was at run start. Read at most 100 complete
+    /// lines, even if the original worktree or branch no longer exists.
+    pub fn review_files(&self, id: &str, page: usize) -> Result<(String, Option<usize>)> {
+        use std::io::{BufRead, BufReader};
+        const PER_PAGE: usize = 100;
+        if !(1..=1000).contains(&page) {
+            return Err(Failure::invalid(
+                "give a review files page between 1 and 1000",
+            ));
+        }
+        let file = self.checked(id)?.join("review.txt");
+        let file = fs::File::open(file)
+            .map_err(|e| Failure::invalid(format!("no review files for {id}: {e}")))?;
+        let start = (page - 1) * PER_PAGE;
+        let mut text = String::new();
+        let mut line = String::new();
+        let mut input = BufReader::new(file.take(32 << 20));
+        for n in 0..start + PER_PAGE {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                if n <= start && page > 1 {
+                    return Err(Failure::invalid("no such page of review files"));
+                }
+                break;
+            }
+            if n >= start {
+                text.push_str(&line);
+            }
+        }
+        let next = (!input.fill_buf()?.is_empty()).then_some(page + 1);
+        Ok((text, next))
+    }
+
     fn run_ids(&self) -> Result<impl Iterator<Item = String>> {
         Ok(fs::read_dir(self.root.join("runs"))?
             .filter_map(|e| e.ok()?.file_name().into_string().ok()))

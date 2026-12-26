@@ -592,6 +592,7 @@ export default function oms(pi: ExtensionAPI): void {
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
+			files: Type.Optional(Type.Integer({ minimum: 1, description: "result: review file page" })),
 			transcript: Type.Optional(Type.Boolean()),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
@@ -602,6 +603,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const { action, task, id, provider, model, effort, profile, requirements, base: since } = params;
 			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
+			if (params.files !== undefined && (action !== "result" || params.transcript || params.offset !== undefined || params.verdict)) throw new Error("Give files with a review result id alone.");
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
 				if (action === "cancel") return cancel(id);
@@ -790,7 +792,11 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh });
 
-	async function result(id: string, { transcript, offset, verdict }: { transcript?: boolean; offset?: number; verdict?: Verdict }) {
+	async function result(id: string, { files, transcript, offset, verdict }: { files?: number; transcript?: boolean; offset?: number; verdict?: Verdict }) {
+		if (files !== undefined) {
+			const { run, text: page, next_page: more } = await core.call("agent.result", { id, files });
+			return reply(`${format.line(run)}\n${format.quote(page, run)}`, run, more === undefined ? [] : [{ tool: "oms_agents", args: { action: "result", id, files: more }, why: "next file page" }]);
+		}
 		if (verdict) await core.call("agent.verdict", { id, verdict });
 		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, check_workspace: !transcript });
 		known(run);

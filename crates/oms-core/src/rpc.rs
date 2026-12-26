@@ -222,6 +222,7 @@ struct Withdraw {
 #[serde(deny_unknown_fields)]
 struct ResultRequest {
     id: String,
+    files: Option<usize>,
     #[serde(default)]
     check_workspace: bool,
 }
@@ -627,9 +628,15 @@ impl Server {
             }
             "agent.result" => {
                 let p: ResultRequest = parse(params)?;
-                let text = manager.store.result(&p.id)?;
                 let run = manager.get(&p.id)?;
+                let (text, next) = match p.files {
+                    Some(page) => manager.store.review_files(&p.id, page)?,
+                    None => (manager.store.result(&p.id)?, None),
+                };
                 let mut result = json!({"run": view(&run), "text": text});
+                if let Some(page) = next {
+                    result["next_page"] = json!(page);
+                }
                 // What the verifies that checked it found out of their records.
                 let checks: Vec<Value> = run
                     .checked_by

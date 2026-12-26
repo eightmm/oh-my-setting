@@ -327,13 +327,25 @@ async fn a_turn_is_compared_with_the_files_before_it() {
     // A second tracked file can change entirely beyond the truncated prompt.
     std::fs::write(repo.join("new"), "x".repeat(MAX_DIFF + 100)).unwrap();
     std::fs::write(repo.join("staged"), "first\n").unwrap();
-    let (prompt, key) = review_input(&repo, None).await.unwrap();
+    let Review {
+        text: prompt,
+        full: key,
+        ..
+    } = review_input(&repo, None).await.unwrap();
     std::fs::write(repo.join("staged"), "other\n").unwrap();
-    let (again, changed) = review_input(&repo, None).await.unwrap();
+    let Review {
+        text: again,
+        full: changed,
+        ..
+    } = review_input(&repo, None).await.unwrap();
     assert!(prompt == again && key.is_some() && key != changed);
     // A line that OMS cannot hold does not leave a diff that looks whole.
     std::fs::write(repo.join("new"), "x".repeat(5 << 20)).unwrap();
-    let (prompt, key) = review_input(&repo, None).await.unwrap();
+    let Review {
+        text: prompt,
+        full: key,
+        ..
+    } = review_input(&repo, None).await.unwrap();
     let prompt = prompt.unwrap();
     assert!(key.is_some() && prompt.contains("too large to attach"));
     assert!(

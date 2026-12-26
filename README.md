@@ -220,8 +220,10 @@ A write run works in a disposable copy and returns a patch. Nothing is applied
 for you. `--continue` goes on with one that ran out of time or failed its check, also with
 another `--provider`. Skills in `~/.agents/skills` serve Pi and the claude, codex and agy
 workers alike. A review is handed `git status --short` and the diff, cut after 60 kB with
-every changed file still named. Files that look like secrets (`.env`, keys) are named
-but left out.
+a warning about anything omitted. Files that look like secrets (`.env`, keys) are named
+but left out. For a fixed range like `origin/main...FETCH_HEAD`, the reviewer reads
+a detached copy of the target. `oms result ID --files 1` lists the first 100 files
+and how much of the change the reviewer was given.
 
 ## Costs
 

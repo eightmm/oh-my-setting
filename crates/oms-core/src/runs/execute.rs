@@ -29,16 +29,37 @@ impl Manager {
                 "local-only: refused a non-local worker",
             ));
         }
+        let log = self.store.open_transcript(call.id)?;
+        // The caller's subdirectory may be a symlink or absent at the target.
+        let pinned = match call.review {
+            Some(target) => Some((target.repo.as_path(), target.base().await?)),
+            None => None,
+        };
+        let at = self.store.worktree(call.id);
+        let prepare = async |from: &Path, base: Option<&workspace::Base>| {
+            let mut stop = cancelled.clone();
+            let made = tokio::select! {
+                copy = Checkout::create(from, &at, base) => Some(copy?),
+                _ = stop.wait_for(|stop| *stop) => None,
+            };
+            if made.is_none() {
+                Checkout::discard(from, &at).await;
+            }
+            Ok::<_, Failure>(made)
+        };
         let mode = call.req.mode();
         let goes_on = call.req.continue_run.as_deref();
         let goes_on = goes_on.and_then(|id| self.worked(id));
         let mut left = "No changes were left so far";
         let checkout = match mode {
             Mode::Write => {
-                let at = self.store.worktree(call.id);
-                let mut stop = cancelled.clone();
-                let from = Path::new(&call.req.cwd);
-                let mut base = lock(&self.live).get(call.id).and_then(|l| l.from.clone());
+                let (from, mut base) = match pinned {
+                    Some((repo, base)) => (repo, Some(base)),
+                    None => (
+                        Path::new(&call.req.cwd),
+                        lock(&self.live).get(call.id).and_then(|l| l.from.clone()),
+                    ),
+                };
                 if let Some(of) = call.req.of.as_deref().filter(|_| base.is_none()) {
                     base = self.files_of(of, &at).await?;
                 }
@@ -54,12 +75,7 @@ impl Manager {
                         left = "The changes so far are in your copy, committed";
                     }
                 }
-                let made = tokio::select! {
-                    copy = Checkout::create(from, &at, base.as_ref()) => Some(copy?),
-                    _ = stop.wait_for(|stop| *stop) => None,
-                };
-                let Some(mut copy) = made else {
-                    Checkout::discard(from, &at).await;
+                let Some(mut copy) = prepare(from, base.as_ref()).await? else {
                     let text = "cancelled on request";
                     return Err(Failure::new(FailureKind::Cancelled, text));
                 };
@@ -84,17 +100,24 @@ impl Manager {
                 }
                 Some(copy)
             }
-            Mode::ReadOnly => None,
+            Mode::ReadOnly => match pinned {
+                Some((repo, base)) => {
+                    Some(prepare(repo, Some(&base)).await?.ok_or_else(|| {
+                        Failure::new(FailureKind::Cancelled, "cancelled on request")
+                    })?)
+                }
+                None => None,
+            },
         };
         let cwd = match &checkout {
             Some(copy) => copy.cwd.clone(),
             None => call.req.cwd.clone().into(),
         };
         let mut prompt = call.prompt.to_string();
-        if goes_on.is_some() && checkout.is_some() {
+        if mode == Mode::Write && goes_on.is_some() {
             prompt.push_str(&format!("\n\n{left}."));
         }
-        if call.resume.is_some() && checkout.is_some() {
+        if mode == Mode::Write && call.resume.is_some() {
             // The conversation names the old folder, where some CLIs still start commands.
             prompt.push_str(&format!(
                 " Your old folder is gone. Your copy is now {}: work and run every command \
@@ -107,6 +130,7 @@ impl Manager {
             skipped,
             ..
         }) = &checkout
+            && call.review.is_none()
         {
             prompt.push_str(
                 "\n\nFiles that Git ignores, such as installed dependencies and build output, are \
@@ -129,7 +153,7 @@ impl Manager {
         if call.login.kind == Kind::Agy && mode == Mode::ReadOnly {
             // Not every model of agy has a tool that lists files, and the shell
             // is refused. One then reported that a file did not exist.
-            let files = workspace::files(Path::new(&call.req.cwd)).await;
+            let files = workspace::files(&cwd).await;
             prompt.push_str(
                 "\n\nShell commands are refused in this run. Open files with your file tools",
             );
@@ -165,7 +189,6 @@ impl Manager {
             copy: checkout.as_ref().map(|copy| copy.path.as_path()),
             sandbox: sandbox.as_deref(),
         };
-        let log = self.store.open_transcript(call.id)?;
         let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
         let command = call.login.kind.command(&job);
         let depth = self.depth.saturating_add(1).to_string();
@@ -286,6 +309,10 @@ impl Manager {
             _ => None,
         };
         let kept = match checkout {
+            Some(copy) if mode == Mode::ReadOnly => {
+                copy.remove().await;
+                Ok(())
+            }
             Some(copy) => self.keep_change(&mut run, copy, verify).await,
             None => Ok(()),
         };

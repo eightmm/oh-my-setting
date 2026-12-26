@@ -96,12 +96,24 @@ impl Manager {
         if req.base.is_some() && req.action != Action::Review {
             return Err(Failure::invalid("`base` belongs to a review"));
         }
+        let mut fixed = None;
         let (size, review) = if req.action == Action::Review {
             match workspace::review_input(&cwd, req.base.as_deref()).await {
-                Ok((text, full)) => {
-                    let text = text.unwrap_or_default();
-                    let key = cache::name("review", &[&text, full.as_deref().unwrap_or_default()]);
-                    (Some(text.len()), Some(key))
+                Ok(input) => {
+                    let text = input.text.as_deref().unwrap_or_default();
+                    let key = cache::name(
+                        "review",
+                        &[
+                            text,
+                            &input.scope,
+                            input.full.as_deref().unwrap_or_default(),
+                        ],
+                    );
+                    let size = text.len();
+                    if input.pinned.is_some() {
+                        fixed = Some(input);
+                    }
+                    (Some(size), Some(key))
                 }
                 Err(e) if req.base.is_some() => return Err(e),
                 Err(_) => (None, None),
@@ -265,7 +277,11 @@ impl Manager {
         }
         let (me, id) = (self.clone(), run.id.clone());
         // The run it waits for can still end on another provider.
-        let req = if after.is_some() { asked } else { req };
+        let mut req = if after.is_some() { asked } else { req };
+        if let Some(input) = &fixed {
+            // Keep the exact endpoints also through a quota wait or restart.
+            req.base.clone_from(&input.pinned);
+        }
         tokio::spawn(async move {
             if let Some(linked) = linked
                 && linked.await.is_err()
@@ -281,7 +297,7 @@ impl Manager {
                 return;
             }
             let run = me
-                .drive(&id, (req, named), resume, after, cancelled, parked)
+                .drive(&id, (req, named, fixed), resume, after, cancelled, parked)
                 .await;
             drop(place);
             {

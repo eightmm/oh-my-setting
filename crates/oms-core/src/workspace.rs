@@ -15,11 +15,14 @@ use std::{
 
 mod checkout;
 mod inspection;
+mod review;
 pub use checkout::{Base, Change, Checkout, PatchIdentity};
 pub use inspection::{Changed, Changes, Overview, changes, counts, overview};
 pub(crate) use inspection::{differ, observe};
+pub use review::diff;
+pub(crate) use review::{Review, Target, review_input};
 
-/// Most of a change a reviewer is shown; the list of files comes in full.
+/// Most of a change a reviewer is shown. File names are available by page.
 const MAX_DIFF: usize = 60_000;
 /// How a file in Git LFS looks to whoever lacks its content.
 pub(crate) const LFS: &[u8] = b"version https://git-lfs";
@@ -259,150 +262,6 @@ fn secret_note(names: &[&str]) -> String {
     let names: Vec<String> = names.iter().map(|n| readable(n)).collect();
     let names = crate::scrub::head(&names.join(", "), 4 * 1024).to_string();
     format!("\nLeft out because they may hold secrets; do not read them: {names}\n")
-}
-
-/// The change under review, for a reviewer that has no shell: what is not
-/// committed, everything since a commit or branch, `A..B`, or `A...B`: B since it
-/// parted from A, as a pull request is seen.
-pub async fn diff(cwd: &Path, base: Option<&str>) -> Result<Option<String>> {
-    review_input(cwd, base).await.map(|(text, _)| text)
-}
-
-pub(crate) async fn review_input(
-    cwd: &Path,
-    base: Option<&str>,
-) -> Result<(Option<String>, Option<String>)> {
-    let Some(root) = root(cwd).await else {
-        return match base {
-            Some(_) => Err(Failure::invalid("`base` needs a git repository")),
-            None => Ok((None, None)),
-        };
-    };
-    let mut upto = None;
-    let commit = async |name: &str| {
-        let wanted = format!("{name}^{{commit}}");
-        let args = ["rev-parse", "--verify", "-q", "--end-of-options", &wanted];
-        let found = git(&root, &args, &[])
-            .await
-            .map_err(|_| Failure::invalid(format!("base `{name}` is not a commit or branch here")));
-        found.map(|c| c.trim().to_string())
-    };
-    let parted = async |a: &str, b: &str, named_a: &str, named_b: &str| {
-        let found = git(&root, &["merge-base", a, b], &[]).await;
-        let none = || {
-            Failure::invalid(format!(
-                "`{named_a}` and `{named_b}` have no history in common"
-            ))
-        };
-        found.map(|c| c.trim().to_string()).map_err(|_| none())
-    };
-    let from = match base {
-        Some(range) if range.contains("...") => {
-            let (a, b) = range.split_once("...").unwrap_or_default();
-            let (from, to) = (commit(a).await?, commit(b).await?);
-            upto = Some(tree(&root, &to).await?);
-            parted(&from, &to, a, b).await?
-        }
-        // Two fixed states, such as before and after a turn.
-        Some(range) if range.contains("..") => {
-            let (a, b) = range.split_once("..").unwrap_or_default();
-            upto = Some(tree(&root, b).await?);
-            tree(&root, a).await?
-        }
-        Some(base) => {
-            // Where the branches parted, so that others' later work stays out.
-            parted(&commit(base).await?, "HEAD", base, "HEAD").await?
-        }
-        None => {
-            let args = ["rev-parse", "--verify", "-q", "HEAD"];
-            let head = git(&root, &args, &[]).await;
-            if head.is_ok() { "HEAD" } else { "--cached" }.to_string()
-        }
-    };
-    let range: Vec<&str> = [from.as_str()].into_iter().chain(upto.as_deref()).collect();
-    // Names as Git quotes them, which keeps any name exact, renames with their source.
-    let names = [&["diff", "--name-status", "--find-renames"][..], &range].concat();
-    let names = git(&root, &names, &[]).await?;
-    let new = match upto {
-        Some(_) => String::new(),
-        None => {
-            let args = ["ls-files", "--others", "--exclude-standard"];
-            git(&root, &args, &[]).await?
-        }
-    };
-    let mut private: Vec<&str> = Vec::new();
-    for line in names.lines() {
-        // A renamed or copied secret is one under the new name too.
-        let pair: Vec<&str> = line.split('\t').skip(1).collect();
-        if pair.iter().any(|name| self::private(name)) {
-            private.extend(pair);
-        }
-    }
-    let (secret_new, new): (Vec<&str>, Vec<&str>) = new.lines().partition(|n| self::private(n));
-    private.extend(secret_new);
-    let mut skip: Vec<OsString> = vec!["--".into()];
-    for name in &private {
-        let mut spec = OsString::from(":(top,literal,exclude)");
-        spec.push(unquote(name));
-        skip.push(spec);
-    }
-    let range: Vec<OsString> = range.iter().map(OsString::from).collect();
-    let args = |what: &[&str]| -> Vec<OsString> {
-        let mut all: Vec<OsString> = plain(what).into_iter().map(Into::into).collect();
-        // A submodule's own changes would show its files, secrets and all.
-        all.push("--submodule=short".into());
-        all.extend(range.iter().cloned());
-        all.extend(skip.iter().cloned());
-        all
-    };
-    let show = ["diff", "--no-ext-diff", "--no-textconv", "--no-color"];
-    let shown = git_full(&root, &args(&show), &[], Vec::new()).await;
-    let huge = matches!(&shown, Err(e) if e.kind == FailureKind::MalformedOutput);
-    let mut diff = if huge { String::new() } else { shown?.0 };
-    // Keep edits beyond the prompt cutoff distinct for live review admission; one
-    // that cannot be read counts as new each time.
-    let full = match huge {
-        true => Some(crate::cache::name("diff", &[&crate::now().to_string()])),
-        false => (diff.len() > MAX_DIFF).then(|| crate::cache::name("diff", &[&diff])),
-    };
-    if full.is_some() {
-        let stat = args(&["diff", "--stat=1000"]);
-        let stat = git_full(&root, &stat, &[], Vec::new()).await?.0;
-        let stat = crate::scrub::head(&stat, 16 * 1024);
-        let cut = crate::scrub::head(&diff, MAX_DIFF.saturating_sub(stat.len())).len();
-        let rest = match huge {
-            true => "The diff is too large to attach; read the files.\n".into(),
-            false => format!(
-                "The diff is cut after {cut} of {} bytes; read the files for the rest.\n\n{}",
-                diff.len(),
-                &diff[..cut]
-            ),
-        };
-        diff = format!("Every changed file (`git diff --stat`):\n{stat}\n{rest}");
-    }
-    let mut text = String::new();
-    if upto.is_none() {
-        let status = git(
-            &root,
-            &plain(&["--no-optional-locks", "status", "--short"]),
-            &[],
-        )
-        .await?;
-        if !status.trim().is_empty() {
-            let status = crate::scrub::head(&status, 8 * 1024);
-            text.push_str(&format!("`git status --short`:\n{status}\n"));
-        }
-    }
-    text.push_str(&diff);
-    if !new.is_empty() {
-        let new: Vec<String> = new.iter().map(|n| readable(n)).collect();
-        text.push_str("\nUntracked files (read them directly):\n");
-        text.push_str(crate::scrub::head(&(new.join("\n") + "\n"), 8 * 1024));
-    }
-    let mut seen = std::collections::HashSet::new();
-    private.retain(|name| seen.insert(*name));
-    text.push_str(&secret_note(&private));
-    Ok(((!text.trim().is_empty()).then_some(text), full))
 }
 
 pub(crate) async fn tree(root: &Path, name: &str) -> Result<String> {
@@ -774,15 +633,11 @@ async fn commit_tree(repo: &Path, tree: &str, parent: &str, date: &str) -> Resul
     })
     .collect();
     let env: Vec<_> = env.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-    let args = [
-        "-c",
-        "commit.gpgSign=false",
-        "commit-tree",
-        tree,
-        "-p",
-        parent,
-    ];
-    let args = [&args[..], &["-m", "oms-v2 snapshot"]].concat();
+    let mut args = vec!["-c", "commit.gpgSign=false", "commit-tree", tree];
+    if !parent.is_empty() {
+        args.extend(["-p", parent]);
+    }
+    args.extend(["-m", "oms-v2 snapshot"]);
     let made = git(repo, &args, &env).await?;
     Ok(made.trim().into())
 }
