@@ -1669,6 +1669,32 @@ fn waiting_for_a_remote_change_neither_cancels_nor_duplicates_the_job() {
 }
 
 #[test]
+#[ignore = "real 15-second first wait against fake Slurm"]
+fn a_short_job_is_seen_before_the_next_minute_without_bypassing_the_shared_cache() {
+    let rig = rig();
+    cluster(&rig);
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    let run_id = id(&sent);
+    set(&rig, "101", 1, "RUNNING");
+    let start = std::time::Instant::now();
+    let mut wait = rig.command();
+    wait.args(["attach", &run_id]);
+    wait.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    let mut wait = wait.spawn().unwrap();
+    eventually("first look", || {
+        rig.json(&["machines"])["running"][0]["slurm"]["state"] == "RUNNING"
+    });
+    set(&rig, "101", 1, "COMPLETED");
+    eventually("the first follow-up finds the result", || {
+        wait.try_wait().unwrap().is_some()
+    });
+    let result = wait.wait_with_output().unwrap();
+    assert!(result.status.success(), "{result:?}");
+    assert!((15..45).contains(&start.elapsed().as_secs()));
+}
+
+#[test]
 fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let rig = rig();
     cluster(&rig);
@@ -1689,6 +1715,12 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         .split('`')
         .next()
         .unwrap();
+    for invalid in ["0", "3601"] {
+        assert_eq!(
+            rig.cli(&["attach", id, "--every", invalid]).status.code(),
+            Some(2)
+        );
+    }
     let job = || rig.json(&["machines"])["running"][0]["slurm"].clone();
     let attach = || {
         let mut wait = rig.command();

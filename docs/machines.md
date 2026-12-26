@@ -106,6 +106,11 @@ held job is released. No retry submits a second job.
 
 For scripts, `oms --json on hpc --submit -- --time=00:05:00 job.sh` returns a
 receipt with `id` (OMS), `machine`, `job` (Slurm), `state`, `commit` and `tree`.
+For a Slurm run started less than a minute ago, `oms attach ID` checks again after
+15 seconds if the first read succeeded and the job is still live. After that, for
+older jobs or on trouble, it waits a minute between looks. `--every SECONDS`
+sets a fixed interval (1–3600) instead. Sessions share a machine's reading.
+
 A successful submission is **not** a successful calculation. Run `oms attach ID`
 to wait for the outcome before `oms --json attach ID --get PATH`. Fetching
 while the job can still write yields provisional files or no match yet.

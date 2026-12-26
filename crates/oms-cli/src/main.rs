@@ -241,9 +241,10 @@ enum Command {
         /// whose record is gone, let a read from before OMS kept when Slurm was asked count.
         #[arg(long, conflicts_with_all = ["get", "stop"])]
         forget: bool,
-        /// Seconds between two looks at a job.
-        #[arg(long, value_name = "SECONDS", default_value_t = 60, hide = true)]
-        every: i64,
+        /// Fixed seconds between Slurm checks (1–3600). Otherwise once a minute,
+        /// with one earlier check after 15 seconds for a new job.
+        #[arg(long, value_name = "SECONDS", value_parser = clap::value_parser!(i64).range(1..=3600), conflicts_with_all = ["stop", "get", "forget"])]
+        every: Option<i64>,
     },
     /// Tie a measured number to the code that gave it, and compare it with earlier ones.
     ///
