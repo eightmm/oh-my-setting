@@ -4,7 +4,7 @@
 // the tools in them. Their names are not Pi's own, so a Pi that failed to load
 // this file has no tool at all.
 import { execFile, spawn } from "node:child_process";
-import { constants, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
+import { constants, createReadStream, mkdtempSync, readdirSync, realpathSync, rmSync, statSync } from "node:fs";
 import { access, glob, readdir, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
@@ -157,14 +157,21 @@ export default function worker(pi: ExtensionAPI): void {
 		() => true,
 		() => false,
 	);
+	const readFileTool = createReadToolDefinition(cwd, {
+		operations: {
+			readFile: (path) => readFile(seen(path)),
+			createReadStream: (path, options) => createReadStream(seen(path), options),
+			access: (path) => access(seen(path), constants.R_OK),
+			detectImageMimeType: (path) => detectSupportedImageMimeTypeFromFile(seen(path)),
+		},
+	});
+	// Pi still handles explicit ranges, images, byte limits and the continuation offset.
+	const page = 200;
+	const readRange = readFileTool.execute;
+	readFileTool.description = `Read text (${page} lines by default) or an image. Use grep_files to locate matches, offset/limit to read ranges.`;
+	readFileTool.execute = (id, params, ...rest) => readRange(id, { ...params, limit: params.limit ?? page }, ...rest);
 	const tools: ToolDefinition<any, any, any>[] = [
-		createReadToolDefinition(cwd, {
-			operations: {
-				readFile: (path) => readFile(seen(path)),
-				access: (path) => access(seen(path), constants.R_OK),
-				detectImageMimeType: (path) => detectSupportedImageMimeTypeFromFile(seen(path)),
-			},
-		}),
+		readFileTool,
 		createLsToolDefinition(cwd, { operations: { exists, stat: (path) => stat(seen(path)), readdir: (path) => readdir(seen(path)) } }),
 		unGit(
 			createGrepToolDefinition(cwd, {
