@@ -483,7 +483,7 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     let root = "a".repeat(32);
     let mut c = rig.serve();
     let turn = json!({"request_root":root,"id":"b".repeat(32),"started_ms":100,"finished_ms":400,"model":"pi/test",
-        "usage":{"input":7,"output":5,"cacheRead":11,"cacheWrite":3,"cost":{"total":1.0},"secret":"do not save this"}});
+        "usage":{"input":7,"output":5,"cacheRead":11,"cacheWrite":3,"totalTokens":29,"cost":{"total":1.0},"secret":"do not save this"}});
     for _ in 0..2 {
         let got = c.call("usage.turn", turn.clone()).unwrap();
         assert_eq!(got["recorded"], true);
@@ -497,6 +497,12 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     assert_eq!(alone["main_and_workers"]["input"], 21);
     assert_eq!(alone["main"]["uncached"], 10);
     assert_eq!(alone["main"]["cache_write"], 3);
+    assert_eq!(alone["main"]["input_excluding_cache"], 7);
+    assert_eq!(
+        alone["pi_total_tokens"], 29,
+        "Pi's own total, not a recalculation"
+    );
+    assert_eq!(alone["pi_missing_totals"], 0);
     assert!(alone["worker"]["input"].is_null());
     assert!(
         c.call("usage.summary", json!({"request_root":"user input"}))
@@ -537,6 +543,7 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     let mut compact = turn;
     compact["id"] = json!("d".repeat(32));
     compact["compaction"] = json!(true);
+    compact["usage"]["totalTokens"] = json!(0);
     c.call("usage.turn", compact).unwrap();
     drop(c);
     let mut c = rig.serve();
@@ -549,6 +556,8 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     assert_eq!(all["worker"]["missing"], 1);
     assert_eq!(all["verification"]["input"], 10);
     assert_eq!(all["compaction"]["input"], 21);
+    assert_eq!(all["pi_total_tokens"], 29);
+    assert_eq!(all["pi_missing_totals"], 1);
     assert_eq!(all["main_and_workers"]["input"], 72);
     assert_eq!(all["main_and_workers"]["output"], 25);
     assert_eq!(all["main_and_workers"]["credits"], 0.5);

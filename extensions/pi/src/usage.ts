@@ -29,14 +29,14 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		}
 	});
 	async function send(ctx: ExtensionContext, entry: string, from: number | undefined, compaction: boolean,
-		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number }) {
+		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number }) {
 		const request_root = root();
 		if (!request_root || !entry) return;
 		const id = createHash("sha256").update(ctx.sessionManager.getSessionId()).update(":").update(entry).digest("hex").slice(0, 32);
 		const finished_ms = Date.now();
 		const saved = await within(750, core.call("usage.turn", {
 			request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms,
-			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite },
+			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens },
 		}));
 		if (root() === request_root) budget = saved?.budget;
 		if (!saved?.recorded && !warned) {

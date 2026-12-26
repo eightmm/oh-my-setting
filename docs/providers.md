@@ -481,7 +481,12 @@ the original request ID when available, even across a later prompt.
 
 `main_and_workers` includes main, compaction and ended worker reports. Retry and
 verification counts are subsets. Pi cache reads and writes are already included
-in the input figure. Credits and missing reports have their own fields.
+in the input figure. `uncached` excludes cache reads; `input_excluding_cache`
+excludes both reads and writes and is unknown without both counts.
+`pi_total_tokens` preserves the positive `totalTokens` values supplied by Pi
+for main turns and compactions. `pi_missing_totals` counts the others. Pi may
+normalize this figure itself. It is not a separate charge, a worker total or
+a substitute for an invoice. Credits and missing reports have their own fields.
 A null count is unknown. Reported sums can be partial when a provider omitted
 usage, a write failed, results are still pending or older rows rotated out.
 Even a failed attempt can have missing tokens. Pi's price estimate is excluded.

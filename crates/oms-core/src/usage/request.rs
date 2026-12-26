@@ -40,6 +40,8 @@ pub(super) struct Turn {
     finished_ms: i64,
     compaction: bool,
     usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pi_total: Option<u64>,
 }
 
 pub(crate) fn turn(
@@ -61,6 +63,11 @@ pub(crate) fn turn(
         compaction: input.compaction,
         // Same normalization as a Pi worker. Its price table is an estimate.
         usage: input.usage.as_ref().map(crate::provider::pi::tokens),
+        pi_total: input
+            .usage
+            .as_ref()
+            .and_then(|u| u.get("totalTokens")?.as_u64())
+            .filter(|n| *n > 0),
     };
     let root = row.request_root.clone();
     let recorded = record(store, &Row::Turn(row));
@@ -124,6 +131,7 @@ struct Tokens {
     output: Option<u64>,
     cached: Option<u64>,
     uncached: Option<u64>,
+    input_excluding_cache: Option<u64>,
     cache_write: Option<u64>,
     credits: Option<f64>,
 }
@@ -152,6 +160,10 @@ impl Tokens {
         self.cached = sum(self.cached, u.cached_read_tokens());
         self.uncached = self.input.zip(self.cached).map(|(n, c)| n - c);
         self.cache_write = sum(self.cache_write, u.cache_write_tokens);
+        self.input_excluding_cache = self
+            .uncached
+            .zip(self.cache_write)
+            .and_then(|(n, w)| n.checked_sub(w));
         self.reports += 1;
     }
 }
@@ -161,6 +173,8 @@ pub struct Summary {
     request_root: String,
     turns: usize,
     compactions: usize,
+    pi_total_tokens: Option<u64>,
+    pi_missing_totals: usize,
     workers: usize,
     jobs: usize,
     job_execution_seconds: Option<u64>,
@@ -283,8 +297,11 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     let jobs = runs.values().filter(|r| r.action == Action::Job);
     let (job_execution_seconds, jobs_missing_execution_seconds) =
         measured(jobs.map(|r| r.finished.checked_sub(r.started?)?.try_into().ok()));
+    let (pi_total_tokens, pi_missing_totals) = measured(turns.values().map(|t| t.pi_total));
     let mut summary = Summary {
         request_root: root.into(),
+        pi_total_tokens,
+        pi_missing_totals,
         remote_runs: remote.len(),
         remote_observed_gpu_seconds,
         remote_observed_tasks: observed.len(),
