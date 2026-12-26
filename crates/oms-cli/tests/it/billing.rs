@@ -1857,6 +1857,61 @@ fn fallback_follows_provider_trouble_only() {
 }
 
 #[test]
+fn a_pinned_preview_is_not_approval_to_start_after_conditions_change() {
+    // Resolve while the original login and model still work. Both a cold
+    // execution-time check and a refreshed catalog must refuse the old choice.
+    for (file, contents, reason) in [
+        (
+            "codex.account",
+            r#"{"id":2,"result":{"account":null}}"#,
+            "auth_required",
+        ),
+        (
+            "codex.limits",
+            r#"{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":100,"windowDurationMins":10080,"resetsAt":4102444800}}}}"#,
+            "quota_exhausted",
+        ),
+        (
+            "codex.models",
+            r#"{"models":[{"slug":"gpt-9.1-sol","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#,
+            "unsupported_model",
+        ),
+        (
+            "repo/.oms.toml",
+            "deny_providers = [\"codex\"]\n",
+            "permission_denied",
+        ),
+    ] {
+        let rig = Rig::new();
+        let mut c = rig.serve();
+        let mut request = json!({"action":"ask", "cwd":rig.repo, "task":"inspect", "details":true,
+            "provider":"codex", "model":"gpt-9-sol"});
+        let plan = c.call("route.resolve", request.clone()).unwrap();
+        let token = plan["routes"][0]["route_id"].as_str().unwrap();
+        request.as_object_mut().unwrap().remove("details");
+        request["requirements"] = json!({"route_id":token});
+        rig.put(file, contents);
+        for refresh in [false, true] {
+            if refresh {
+                c.call("providers.list", json!({"refresh":true})).unwrap();
+            }
+            let failure = match c.call("agent.run", request.clone()) {
+                Ok(start) => c.wait(start["run"]["id"].as_str().unwrap())["error"].take(),
+                Err(error) => error["data"].clone(),
+            };
+            assert_eq!(
+                failure["kind"], reason,
+                "{file} refresh={refresh}: {failure}"
+            );
+            assert!(
+                rig.model_calls().is_empty(),
+                "{file}: no fallback or paid call"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_new_project_denial_stops_the_fallback_chain() {
     let rig = Rig::new();
     let mut c = rig.serve();
