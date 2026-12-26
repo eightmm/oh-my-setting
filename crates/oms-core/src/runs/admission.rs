@@ -22,6 +22,12 @@ pub(super) enum Resume {
     Files,
 }
 
+pub(super) struct Restart {
+    pub previous: String,
+    pub parked: (i64, u32),
+    pub instructions: Vec<crate::types::Instruction>,
+}
+
 impl Manager {
     pub async fn start(self: &Arc<Self>, req: RunRequest) -> Result<Started> {
         self.launch(req, None, None, None).await
@@ -47,12 +53,12 @@ impl Manager {
         Ok(started.run)
     }
 
-    /// `parked`: since when, and how often, it waited for a reset before a restart.
+    /// Recovery carries both the waiting budget and the constraints on this run.
     pub(super) async fn launch(
         self: &Arc<Self>,
         mut req: RunRequest,
         member: Option<Member>,
-        parked: Option<(i64, u32)>,
+        restart: Option<Restart>,
         linked: Option<oneshot::Receiver<()>>,
     ) -> Result<Started> {
         if self.depth >= self.cfg.limits.max_nested_depth {
@@ -66,6 +72,7 @@ impl Manager {
                 "task must be 1 to {MAX_TASK} bytes"
             )));
         }
+        let parked = restart.as_ref().map(|r| r.parked);
         let cwd = crate::directory(&req.cwd)?;
         req.cwd = cwd.display().to_string();
         self.author_of(&mut req).await?;
@@ -119,7 +126,7 @@ impl Manager {
                 )));
             }
         }
-        let key = serde_json::json!([
+        let mut key = serde_json::json!([
             asked.session,
             asked.main_provider,
             asked.profile,
@@ -139,6 +146,12 @@ impl Manager {
             member.as_ref().map(|m| (&m.group, &m.salt))
         ])
         .to_string();
+        // Never join a worker which did not receive the recovered constraints.
+        if let Some(previous) = &restart
+            && !previous.instructions.is_empty()
+        {
+            key.push_str(&previous.previous);
+        }
         // Changing the diff or timeout must not reset the retry budget.
         let timeout_and_diff = (asked.timeout_secs, review);
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
@@ -231,6 +244,14 @@ impl Manager {
             };
             let mut run = self.record(&live, &req)?;
             run.group = member.as_ref().map(|m| m.group.clone());
+            if let Some(r) = &restart {
+                run.instructions.clone_from(&r.instructions);
+            }
+            let added = run
+                .instructions
+                .iter()
+                .map(|i| super::instruction(&i.text))
+                .collect();
             if let (Some(id), Some(_)) = (&req.continue_run, &after) {
                 run.enter(RunStatus::Waiting);
                 run.activity = Some(format!("waiting for {id}"));
@@ -245,7 +266,7 @@ impl Manager {
                     cancel,
                     done,
                     input: None,
-                    added: Vec::new(),
+                    added,
                     standing: req.standing.and(req.paid.clone()),
                     withdrawn: None,
                     from: member.and_then(|m| m.from),
@@ -256,8 +277,20 @@ impl Manager {
             (run, place)
         };
         let mut run = run;
-        if let Err(e) = self.open_log(&mut run) {
-            lock(&self.live).remove(&run.id);
+        if let Err(e) = self.open_log(&mut run).and_then(|()| {
+            if let Some(previous) = &restart {
+                if let Some(group) = &run.group {
+                    self.relink(group, &previous.previous, &run.id)?;
+                } else {
+                    crate::delivery::replace(&self.store, &previous.previous, &run.id)?;
+                }
+            }
+            if let Some(receipt) = req.receipt.take() {
+                receipt.bind(&self.store, &run.id)?;
+            }
+            Ok(())
+        }) {
+            self.unstarted(&mut run, &e);
             return Err(e);
         }
         if let Some(of) = &run.of {

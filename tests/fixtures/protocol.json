@@ -5,6 +5,8 @@
     "providers.list": ["models", "providers"],
     "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],
+    "delivery.pending": ["events"],
+    "delivery.ack": ["acknowledged"],
     "agent.wait": ["run"],
     "agent.list": ["runs"],
     "agent.get": ["run"],

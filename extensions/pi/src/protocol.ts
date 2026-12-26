@@ -670,12 +670,17 @@ export interface RouteRow {
 	evidence_28d?: RouteEvidence | null;
 }
 
+type Receipt = { receipt?: { request_id: string; leaf: string; notify: boolean } };
+type Branch = { session: string; cwd: string; leaves: string[] };
+
 export interface Methods {
+	"delivery.pending": [Branch, { events: string[] }];
+	"delivery.ack": [Branch & { ids: string[] }, { acknowledged: string[] }];
 	/** `models`: each account's models as the core shows them; absent from a core built before it. */
 	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[] }];
 	/** A dry run: who would run, and why, with no model asked. */
 	"route.resolve": [RunRequest & { details?: boolean }, { candidates: Candidate[]; parallel_peers?: string[]; routes?: RouteRow[]; refusal?: string; total?: number }];
-	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
+	"agent.run": [RunRequest & Receipt, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string }, { run: Run }];
 	"agent.get": [{ id: string }, { run: Run }];
 	/** `cwd`: only runs of the project that holds it, with its worktrees. */
@@ -704,7 +709,7 @@ export interface Methods {
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"agent.withdraw": [{ session: string; account?: string }, { runs: Run[] }];
 	"job.start": [
-		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean; goal_check?: CheckTurn },
+		Receipt & { command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean; goal_check?: CheckTurn },
 		{ run: Run },
 	];
 	/** `job`: a look before a background command, which starts no turn. */
@@ -738,8 +743,8 @@ export interface Methods {
 		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; review?: string; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
-	"agent.independent": [{ request: RunRequest; accounts: string[] }, GroupReport];
-	"agent.batch": [{ request: RunRequest; tasks: Part[] }, GroupReport];
+	"agent.independent": [Receipt & { request: RunRequest; accounts: string[] }, GroupReport];
+	"agent.batch": [Receipt & { request: RunRequest; tasks: Part[] }, GroupReport];
 	/** `wait` until it ends; `cancel` stops what still runs. */
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];

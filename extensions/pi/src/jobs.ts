@@ -1,6 +1,7 @@
 // Shell commands in the background, as one more parameter of Pi's own `bash`.
 // Whatever watches or blocks the call of `bash` therefore sees these commands
 // too, but not their output.
+import { ticket } from "./notify.ts";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import {
@@ -89,6 +90,7 @@ export function jobs(
 					signal?.throwIfAborted();
 					if (ctx.sessionManager.getSessionId() !== session) throw new Error("Session changed; no job started.");
 					const { run } = await core.call("job.start", {
+						...await ticket(core, ctx, id, leaf, true),
 						command,
 						cwd,
 						env,

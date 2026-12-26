@@ -612,14 +612,20 @@ fn a_waiting_run_that_was_given_instructions_is_not_started_again_without_them()
     rig.put("open", "");
     let long = c.run("change what you like", codex.clone());
     let lost = c.run("change the rest", codex.clone());
+    let sensitive = c.run("look but do not repeat", codex.clone());
     let plain = c.run("look later", codex);
-    for id in [&begun, &long, &lost, &plain] {
+    for id in [&begun, &long, &lost, &sensitive, &plain] {
         c.until(|n| n["params"]["id"] == **id && n["params"]["resume_at"] == hour);
     }
-    // What narrows it comes after the part of it that the record keeps.
+    // What narrows it comes after the short preview on the wire.
     let limit = "Never touch b.txt.";
     let text = format!("{}{limit}", "Keep to the plan. ".repeat(40));
-    for (id, text) in [(&long, text.as_str()), (&lost, "only a.txt")] {
+    for (id, text) in [
+        (&long, text.as_str()),
+        (&long, "only a.txt"),
+        (&lost, "only a.txt"),
+        (&sensitive, "password=example3"),
+    ] {
         let told = c.call("agent.steer", json!({"id": id, "text": text}));
         assert_eq!(told.unwrap()["delivery"], "queued");
     }
@@ -647,7 +653,7 @@ fn a_waiting_run_that_was_given_instructions_is_not_started_again_without_them()
         );
         run
     };
-    for id in [&begun, &long, &lost] {
+    for id in [&begun, &sensitive, &lost] {
         let run = settled(id);
         assert!(!run["route"].to_string().contains("waits on"), "{run}");
         let why = run["error"]["message"].as_str().unwrap();
@@ -659,26 +665,53 @@ fn a_waiting_run_that_was_given_instructions_is_not_started_again_without_them()
         );
         // What it was asked, and what is left of what it was told, stay with it.
         assert!(runs.join(id).join("request.json").is_file());
-        if id == &long {
-            let told = run["instructions"][0]["text"].as_str().unwrap();
-            assert!(text.starts_with(told) && !told.contains(limit), "{told}");
-        }
     }
-    // One that was told nothing still waits on, as the only new run.
+    let resumed = settled(&long);
+    let preview = resumed["instructions"][0]["text"].as_str().unwrap();
+    assert!(!preview.contains(limit) && preview.len() <= 200);
+    let route = resumed["route"].to_string();
+    let again = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+    let record: Value =
+        serde_json::from_slice(&fs::read(runs.join(&again).join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["instructions"][0]["text"], text);
+    assert_eq!(record["instructions"][1]["text"], "only a.txt");
+    assert!(
+        !fs::read_to_string(runs.join(sensitive).join("run.json"))
+            .unwrap()
+            .contains("example3")
+    );
+    // An untouched request also waits on.
     let route = settled(&plain)["route"].to_string();
     let next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
     c.until(|n| n["params"]["id"] == *next && n["params"]["resume_at"] == hour);
     let all = c.call("agent.list", json!({})).unwrap()["runs"].take();
     let all = all.as_array().unwrap();
-    assert_eq!(all.len(), 5, "{all:?}");
+    assert_eq!(all.len(), 7, "{all:?}");
     let live: Vec<_> = all
         .iter()
         .filter(|r| r["status"] != "interrupted")
         .map(|r| (&r["id"], &r["task"], &r["status"]))
         .collect();
     let waits = (&json!(next), &json!("look later"), &json!("waiting"));
-    assert_eq!(live, [waits], "{all:?}");
+    assert_eq!(live.len(), 2);
+    assert!(live.contains(&waits), "{all:?}");
+    assert!(live.iter().any(|r| r.0 == &again));
     assert_eq!(rig.model_calls().len(), 1, "{:?}", rig.model_calls());
+    let owner: oms_core::types::ProcessId =
+        serde_json::from_value(record["owner"].clone()).unwrap();
+    assert_eq!(owner.pid as u32, c.child.id());
+    assert!(oms_core::process::is_alive(&owner));
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+    let mut c = rig.serve();
+    let previous = c.call("agent.get", json!({"id":again})).unwrap();
+    let route = previous["run"]["route"].to_string();
+    let last = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+    let done = c.wait(&last);
+    assert_eq!(done["instructions"][0]["delivery"], "in_prompt", "{done}");
+    assert_eq!(done["instructions"][1]["delivery"], "in_prompt", "{done}");
 }
 
 /// A run that waits an hour for the one plan it may use, and its directory.

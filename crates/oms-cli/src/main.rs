@@ -914,6 +914,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         args.task
     };
     let mut req = RunRequest {
+        receipt: None,
         requirements: oms_core::types::Requirements {
             preference: args
                 .preference

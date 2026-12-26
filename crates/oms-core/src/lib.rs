@@ -7,6 +7,7 @@ pub mod cache;
 pub mod catalog;
 pub mod cluster;
 pub mod config;
+mod delivery;
 pub mod digest;
 pub mod github;
 pub mod goal;

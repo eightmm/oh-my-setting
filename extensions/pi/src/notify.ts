@@ -1,8 +1,12 @@
 // What Pi tells the user besides what it shows by itself: results held for the next
 // prompt, and a run that needs a login or whose patch waits.
+import { createHash } from "node:crypto";
+import { type Core, stateRoot } from "./core.ts";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as format from "./format.ts";
-import { type Run, undecided } from "./protocol.ts";
+import { isLive, type Run, undecided } from "./protocol.ts";
 
 export interface Deferred {
 	session: string;
@@ -59,4 +63,71 @@ export function waits(run: Run, host: { told: Set<string>; notify(text: string, 
 	if (login) return host.notify(`${who} needs a login: ${format.clean(login.message)}`, "warning");
 	const files = `${run.changed_files.length} file${run.changed_files.length === 1 ? "" : "s"}`;
 	host.notify(`${who} changed ${files}; its patch waits for your decision in /oms agents.`, "info");
+}
+
+/** The caller supplies the key. A model cannot select another call's receipt. */
+export async function ticket(core: Core, ctx: ExtensionContext, call: string, leaf: string | null, notify: boolean) {
+	if (!leaf || !call || !ctx.sessionManager.getSessionFile?.()) return {};
+	if (!core.receipts) await core.policy();
+	if (!core.receipts) return {};
+	return { receipt: { request_id: createHash("sha256").update(call).digest("hex"), leaf, notify } };
+}
+
+/** Pi's persisted message is the acknowledgement, as for scheduled fires.
+ * A resumed session reads results without starting a model turn. */
+export function deliveries(pi: ExtensionAPI, core: Core, busy: (id: string) => boolean) {
+	let generation = 0;
+	const offered = new Set<string>();
+	pi.on("session_shutdown", () => {
+		generation++;
+		offered.clear();
+	});
+	function branch(ctx: ExtensionContext) {
+		const entries = ctx.sessionManager.getBranch().slice(-4096);
+		const seen = new Set<string>();
+		for (const entry of entries) {
+			if (entry.type !== "custom_message" || entry.customType !== "oms-result") continue;
+			const details = entry.details as { runs?: Run[]; group?: { id: string } } | undefined;
+			if (details?.group?.id) seen.add(details.group.id);
+			if (Array.isArray(details?.runs)) for (const run of details.runs.slice(0, 128)) if (run?.id) seen.add(run.id);
+		}
+		return { seen, params: { session: ctx.sessionManager.getSessionId(), cwd: ctx.cwd, leaves: entries.map((e) => e.id) } };
+	}
+	async function reconcile(ctx: ExtensionContext, resume: boolean) {
+		if (!ctx.sessionManager.getSessionFile?.() || !ctx.sessionManager.getLeafId?.() || !existsSync(join(stateRoot(), "requests.json"))) return;
+		if (!core.receipts) await core.policy();
+		const stamp = generation;
+		const { seen, params } = branch(ctx);
+		if (!params.leaves.length || !core.receipts) return;
+		const current = () => stamp === generation && ctx.sessionManager.getSessionId() === params.session &&
+			ctx.sessionManager.getBranch().some((entry) => entry.id === params.leaves.at(-1));
+		const { events } = await core.call("delivery.pending", params);
+		if (!current() || !events.length) return;
+		const ids = events.filter((id) => seen.has(id));
+		for (let i = 0; i < ids.length; i += 128) {
+			if (!current()) return;
+			await core.call("delivery.ack", { ...params, ids: ids.slice(i, i + 128) });
+		}
+		if (!resume) return;
+		for (const id of events.filter((id) => !seen.has(id) && !offered.has(id) && !busy(id)).slice(0, 32)) {
+			if (!current()) return;
+			const group = id.startsWith("g") ? (await core.call("agent.group", { id })).group : undefined;
+			const run = group ? undefined : (await core.call("agent.get", { id })).run;
+			if (!current() || busy(id) || offered.has(id)) continue;
+			if (run ? isLive(run) || run.session !== params.session : group?.status === "running" || group?.session !== params.session) continue;
+			// Use short links even for a large number of old completions.
+			const content = run ? format.line(run) : `Group ${id} ${group?.status}. Ask oms_team for its result.`;
+			pi.sendMessage({ customType: "oms-result", display: true, content, details: run ? { runs: [run] } : { group } }, { triggerTurn: false });
+			if (offered.size >= 2048) offered.delete(offered.values().next().value!);
+			offered.add(id);
+		}
+	}
+	function check(ctx: ExtensionContext, resume: boolean) {
+		const stamp = generation;
+		void reconcile(ctx, resume).catch((error: Error) => {
+			if (stamp === generation) ctx.ui.notify(`Could not confirm delivery of OMS results. ${format.flat(error.message).slice(0, 240)}`, "warning");
+		});
+	}
+	pi.on("agent_settled", (_event, ctx) => check(ctx, false));
+	return (ctx: ExtensionContext) => check(ctx, true);
 }
