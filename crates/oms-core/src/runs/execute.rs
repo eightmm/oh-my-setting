@@ -696,7 +696,7 @@ impl RunRecord {
 static FINDING: LazyLock<Regex> = LazyLock::new(|| {
     // Brackets or a list marker; plain prose may start with "High" too.
     Regex::new(
-        r"(?mi)^\s*(?:(?:[-*]|\d+[.)])\s+[*`]*\[?|[*`]*\[)(critical|high|medium|low)\]?[*`]*[:\s]+(.+)$",
+        r"(?i)^\s*(?:(?:[-*]|\d+[.)])\s+[*`]*\[?|[*`]*\[)(critical|high|medium|low)\]?[*`]*[:\s]+([^:\s].*)$",
     )
         .expect("static pattern")
 });
@@ -748,17 +748,31 @@ fn describe(run: &mut RunRecord, text: &str) {
         let cut = text.len() - head.len() - tail.len();
         format!("{head}\n[… {cut} bytes omitted; read the full result …]\n{tail}")
     };
-    run.findings = FINDING
-        .captures_iter(text)
-        .map(|c| Finding {
-            severity: c[1].to_lowercase(),
-            text: c[2].trim().into(),
+    // Never let a dangling severity consume a separate check or limitation.
+    // Keep only borrowed candidates until the worst 50 are known, stable on ties.
+    const MOST: usize = 50;
+    let mut by_rank = SEVERITIES.map(|_| Vec::new());
+    for c in text.lines().filter_map(|line| FINDING.captures(line)) {
+        if let Some(rank) = SEVERITIES
+            .iter()
+            .position(|s| s.eq_ignore_ascii_case(&c[1]))
+            && by_rank[rank].len() < MOST
+            && let Some(claim) = c.get(2)
+        {
+            by_rank[rank].push(claim.as_str().trim());
+        }
+    }
+    run.findings = SEVERITIES
+        .into_iter()
+        .zip(by_rank)
+        .flat_map(|(severity, claims)| {
+            claims.into_iter().map(move |text| Finding {
+                severity: severity.into(),
+                text: text.into(),
+            })
         })
+        .take(MOST)
         .collect();
-    // The worst first, otherwise as the report has them.
-    run.findings
-        .sort_by_key(|f| SEVERITIES.iter().position(|r| *r == f.severity));
-    run.findings.truncate(50);
     let cwd = Path::new(&run.cwd);
     run.evidence.clear();
     for place in PLACE.find_iter(text).map(|m| m.as_str()) {

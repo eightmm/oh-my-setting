@@ -1365,6 +1365,26 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
 }
 
 #[test]
+fn empty_severity_cannot_promote_the_next_claim_to_a_finding() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    for provider in ["codex", "claude", "agy"] {
+        let run = c.finish("FAKE=mixedclaims", json!({"provider":provider}));
+        assert_eq!(run["status"], "succeeded", "{run}");
+        let findings = run["findings"].as_array().unwrap();
+        assert_eq!(findings.len(), 50);
+        assert_eq!(
+            findings[0],
+            json!({"severity":"high", "text":"last finding"})
+        );
+        assert_eq!(findings[49]["text"], "note 48");
+        assert_eq!(run["notes"]["reported_checks"], json!(["passed"]));
+        assert!(run["verified"].is_null());
+        assert!(run["summary"].as_str().unwrap().contains("note 59"));
+    }
+}
+
+#[test]
 fn a_question_takes_one_answer_and_keeps_claims_separate_from_evidence() {
     let rig = Rig::new();
     let mut c = rig.serve();
