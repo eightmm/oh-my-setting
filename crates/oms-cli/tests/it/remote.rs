@@ -2004,6 +2004,43 @@ fn named_results_come_back_and_their_copy_waits() {
     fs::write(rig.repo.join("edited"), "since\n").unwrap();
     assert!(!current());
     fs::remove_file(rig.repo.join("edited")).unwrap();
+    fs::write(rig.repo.join(".env"), "private\n").unwrap();
+    assert!(current(), "a new private file is not sent");
+    fs::remove_file(rig.repo.join(".env")).unwrap();
+    let name = rig.repo.join("a.txt");
+    let original = fs::read(&name).unwrap();
+    fs::write(&name, "edited\n").unwrap();
+    assert!(!current());
+    rig.git(&["add", "a.txt"]);
+    assert!(!current());
+    fs::write(&name, &original).unwrap();
+    let index = rig.git(&["write-tree"]);
+    assert!(current(), "an edit undid the staged change");
+    assert_eq!(rig.git(&["write-tree"]), index);
+    rig.git(&["add", "a.txt"]);
+    let linked = rig.home.join("linked");
+    rig.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        linked.to_str().unwrap(),
+        "HEAD",
+    ]);
+    fs::copy(rig.repo.join(".gitignore"), linked.join(".gitignore")).unwrap();
+    let sees = || {
+        out(&rig
+            .command()
+            .current_dir(&linked)
+            .arg("machines")
+            .output()
+            .unwrap())
+        .contains("(the files here now)")
+    };
+    assert!(sees());
+    fs::write(linked.join("a.txt"), "linked edit\n").unwrap();
+    assert!(!sees());
+    assert!(current());
     let other = rig.home.join("other");
     rig.git(&["init", "-q", other.to_str().unwrap()]);
     let list = rig.command().arg("machines").current_dir(&other).output();

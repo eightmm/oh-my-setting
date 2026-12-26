@@ -457,6 +457,94 @@ pub async fn trees(cwd: &Path, commits: &[&str]) -> Vec<Option<String>> {
     commits.iter().map(|_| said.next().flatten()).collect()
 }
 
+/// Marks earlier results for display. A clean tree needs no private index, LFS
+/// search or snapshot commit. This is never used to admit work or apply a patch.
+pub async fn matching<'a>(
+    cwd: &Path,
+    store: &Store,
+    commits: &[&'a str],
+) -> std::collections::BTreeSet<&'a str> {
+    let mut matches = std::collections::BTreeSet::new();
+    if commits.is_empty() {
+        return matches;
+    }
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--no-renames",
+        "--branch",
+        "--no-ahead-behind",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    let Ok(status) = workspace::git(cwd, &args, &[]).await else {
+        return matches;
+    };
+    let Some(head) = status
+        .lines()
+        .find_map(|s| s.strip_prefix("# branch.oid "))
+        .filter(|id| *id != "(initial)")
+    else {
+        return matches;
+    };
+    let changed = || status.lines().filter(|s| !s.starts_with("# "));
+    if changed().next().is_none() {
+        let mut revisions = Vec::with_capacity(commits.len() + 1);
+        revisions.push(head);
+        revisions.extend_from_slice(commits);
+        let trees = trees(cwd, &revisions).await;
+        if let Some(now) = trees[0].as_ref() {
+            // Check HEAD again after looking up objects, including in linked worktrees.
+            let seen = workspace::git(cwd, &["rev-parse", "--verify", "HEAD"], &[]).await;
+            if seen.as_ref().is_ok_and(|s| s.trim() == head) {
+                matches.extend(
+                    commits
+                        .iter()
+                        .copied()
+                        .zip(&trees[1..])
+                        .filter_map(|(c, t)| (t.as_ref() == Some(now)).then_some(c)),
+                );
+            }
+        }
+        return matches;
+    }
+    // With only this HEAD to compare, one changed tracked file is conclusive
+    // unless the working tree can have undone a staged change. A new private
+    // file, unlike an edit to a tracked one, stays out of the shared tree.
+    if commits.iter().all(|c| *c == head)
+        && changed().any(|s| {
+            s.starts_with("1 .M N... ")
+                || s.starts_with("1 M. N... ")
+                || s.starts_with("1 .D N... ")
+        })
+    {
+        return matches;
+    }
+    // An ordinary new file also rules out HEAD. Check paths relative to the
+    // repository root and defer private files and large skipped inputs to identify.
+    if commits.iter().all(|c| *c == head)
+        && changed().any(|s| s.starts_with("? "))
+        && let Some(root) = workspace::root(cwd).await
+        && changed().filter_map(|s| s.strip_prefix("? ")).any(|name| {
+            !workspace::private(name)
+                && workspace::found(&root, &workspace::unquote(name))
+                    .is_some_and(|m| m.is_file() && m.len() <= workspace::MAX_FILE)
+        })
+    {
+        return matches;
+    }
+    if let Ok((.., now)) = identify(cwd, store).await {
+        matches.extend(
+            commits
+                .iter()
+                .copied()
+                .zip(trees(cwd, commits).await)
+                .filter_map(|(c, t)| (t.as_ref() == Some(&now)).then_some(c)),
+        );
+    }
+    matches
+}
+
 /// The project's name and the key of its file, the same as for its copies elsewhere.
 pub async fn project(cwd: &Path) -> Result<(String, String)> {
     let found = workspace::project(cwd).await;

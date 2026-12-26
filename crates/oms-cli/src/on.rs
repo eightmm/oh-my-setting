@@ -317,24 +317,15 @@ async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
     let clean = |r: &&Record| own(r) && r.changed_there == 0;
     let commits = rows.iter().map(|r| r.record).filter(clean);
     let commits: Vec<_> = commits.filter_map(|r| r.commit.as_deref()).collect();
-    if !commits.is_empty()
-        && let Ok((.., now)) = bench::identify(cwd, store).await
-    {
-        let trees = bench::trees(cwd, &commits).await.into_iter();
-        let same = commits
-            .iter()
-            .zip(trees)
-            .filter(|(_, tree)| *tree == Some(now.clone()));
-        let same: BTreeSet<_> = same.map(|(commit, _)| *commit).collect();
-        for row in rows.iter_mut().filter(|r| clean(&r.record)) {
-            if row
-                .record
-                .commit
-                .as_deref()
-                .is_some_and(|c| same.contains(c))
-            {
-                row.line += "  (the files here now)";
-            }
+    let same = bench::matching(cwd, store, &commits).await;
+    for row in rows.iter_mut().filter(|r| clean(&r.record)) {
+        if row
+            .record
+            .commit
+            .as_deref()
+            .is_some_and(|c| same.contains(c))
+        {
+            row.line += "  (the files here now)";
         }
     }
     let (live, ended) = rows.split_at(running);
