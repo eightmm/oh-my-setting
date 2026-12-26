@@ -442,7 +442,9 @@ pub struct Summary {
 }
 
 fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdict>, bool)> {
-    let mut runs: HashMap<String, Ran> = HashMap::new();
+    // Keep large records out of the hash buckets. During growth both old and
+    // new tables coexist, even though each ID needs only one current record.
+    let mut runs: HashMap<String, Box<Ran>> = HashMap::new();
     let mut verdicts: HashMap<String, Verdict> = HashMap::new();
     let mut applied: HashSet<String> = HashSet::new();
     lines(&place(store, "runs.jsonl"), |text| {
@@ -456,7 +458,7 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdi
             Some(Row::Run(mut r))
                 if r.finished >= since && r.action != Action::Job && !r.login.is_empty() =>
             {
-                runs.insert(std::mem::take(&mut r.id), r);
+                runs.insert(std::mem::take(&mut r.id), Box::new(r));
             }
             Some(Row::Run(_) | Row::Turn(_) | Row::Admission { .. } | Row::Attempt { .. })
             | None => {}
@@ -475,7 +477,7 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdi
         let judged = verdicts.get(&id).copied();
         let used = applied.contains(&id);
         r.id = id;
-        (r, judged, used)
+        (*r, judged, used)
     })
 }
 
