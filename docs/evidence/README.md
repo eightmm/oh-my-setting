@@ -63,6 +63,28 @@ exit is not proof of coverage. The grader separately checks all three
 behaviours and requires a test file. No request, start, worker review, adoption
 or rejection can be inferred from the timing improvement in one sample.
 
+## What delegation looked like on the integration itself
+
+This is a **different** observation from the trials above. The controller was
+already working on a broad integration with instructions to use independent
+help. It did not name providers for these calls. OMS chose the accounts. These
+are read-only opinions, not applied worker patches. Times are controller records
+in KST on December 27, at second resolution.
+
+| Scope | Requested → started → returned | Checks and disposition | Reported input (cache included) / output |
+| --- | --- | --- | ---: |
+| Remote benchmark imports, AGY | 00:24:56 → 00:24:59 → 00:27:38 | Pruned commit and conflicting report both reproduced at 00:30:54. After separating the conditions-only case, final targeted checks passed at 00:43:50. Accepted, #1161. | 275,617 / 22,566 |
+| Linked checkout attribution, AGY | 00:44:03 → 00:44:06 → 00:46:01 | At 00:48:18 a symlink lost the current row and a linked remote failure appeared on main. Targeted checks passed at 00:51:40. Partly accepted: used a separate checkout key, not just path normalization. | 470,475 / 14,107 |
+| Follow-up review of the changed scope, Claude | 01:08:03 → 01:08:04 → 01:09:55 | The new path rule could hide a patch after its subdirectory disappeared. Reproduced 01:10:24, fixed and tested 01:11:04. Accepted, #1163. | 698,976 / 11,918 |
+
+The last review followed new implementation evidence and found a regression
+that the initial check missed. It was not a fresh Korean blind task. The main
+agent wrote the fixes, tested them and recorded the dispositions after review.
+The three reported input counts included 168,039, 356,769 and 565,741 cached
+tokens respectively. They are large even for brief findings. There is no
+matched single-agent run, so no estimate of productivity gain or attribution
+of these costs to the separate 144-cell evaluation.
+
 ## History and routing costs
 
 [v06-git.csv](v06-git.csv) and [v06-route.csv](v06-route.csv) compare release
