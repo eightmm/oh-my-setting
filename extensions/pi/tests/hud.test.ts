@@ -595,8 +595,8 @@ const job = (state: string, extra: Partial<Work> = {}, row: Partial<NonNullable<
 test("work on another computer shows its last known state, and never a guess", () => {
 	const cases: [Work, Machine, string][] = [
 		[job("RUNNING"), machine(), "● lab job 101 running 2 GPU 10m"],
-		// The time in the queue is no part of it, once it runs.
-		[job("RUNNING", { began_at: now - 60 }), machine(), "● lab job 101 running 2 GPU 1m"],
+		// The time in the queue is no part of it, once it runs; the clock there may be another.
+		[job("RUNNING", { began_at: now + 5000, slurm: { job: "101", held: false, state: "RUNNING", asked_at: now + 5060, rows: [] } }), machine(), "● lab job 101 running 2m"],
 		[job("COMPLETED", { phase: "succeeded", progress: { state: "ended", code: 0 }, began_at: now - 300, ended_at: now - 180 }), machine(), "✓ lab job 101 completed 2 GPU 2m"],
 		[job("PENDING", { phase: "queued" }, { reason: "Resources" }), machine(), "○ lab job 101 pending (Resources) 2 GPU 10m"],
 		[job("2 RUNNING, 1 PENDING"), machine(), "● lab job 101 2 running, 1 pending 2 GPU 10m"],

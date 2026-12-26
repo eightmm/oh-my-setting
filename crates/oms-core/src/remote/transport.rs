@@ -122,8 +122,8 @@ fn refused(stderr: &str) -> Option<State> {
         Some(State::LoginRequired)
     } else if line.starts_with("ssh: connect to host ")
         || line.starts_with("ssh: Could not resolve hostname ")
-        // Its jump host answers, and does not reach it.
-        || line == "stdio forwarding failed"
+        // Its jump host answers, and does not reach it. Older clients say more after it.
+        || stderr.lines().any(|l| l.trim() == "stdio forwarding failed")
     {
         Some(State::Unreachable)
     } else if line == EATEN {

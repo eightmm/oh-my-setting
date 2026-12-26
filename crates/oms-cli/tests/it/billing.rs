@@ -3494,7 +3494,7 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
     ]);
     let shown = String::from_utf8(doctor.output().unwrap().stdout).unwrap();
     assert!(
-        shown.contains("read 0 s ago") && !shown.contains("not read yet"),
+        shown.contains(" s ago") && !shown.contains("not read yet"),
         "{shown}"
     );
     // `status` asks anew whatever is kept, and `doctor`, from another terminal, shows

@@ -25,6 +25,7 @@ mod records;
 pub mod storage;
 mod transport;
 
+pub(crate) use accounting::glance;
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
 use fetch::collect;
 pub use fetch::{Collected, fetch, file, kept, results};
@@ -41,9 +42,9 @@ const MOST_TEXT: usize = 4 << 20;
 /// Logins in a row that lead nowhere. More of them can lock an address out.
 const TRIES: u32 = 3;
 /// Seconds between two looks at what lives on a machine.
-pub(crate) const PACE: i64 = 120;
+const PACE: i64 = 120;
 /// How long a display waits for an answer.
-const SOON: Duration = Duration::from_secs(8);
+pub(crate) const SOON: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "code")]
@@ -225,14 +226,17 @@ impl Record {
         self.ran_for().unwrap_or(least)
     }
 
-    /// The same where it is known, by Slurm or the clock there: a job's time in the queue
-    /// is no part of it.
+    /// The same where it is known, by the clock there or Slurm's: a job's time in the queue
+    /// is no part of it. None before its end, and of one that nobody saw end.
     pub fn ran_for(&self) -> Option<i64> {
-        let rows = self.slurm.iter().flat_map(|s| &s.rows);
-        let slurm = rows.filter_map(|j| slurm::seconds(&j.elapsed)).max();
+        if !matches!(self.progress, Progress::Ended(_)) {
+            return None;
+        }
         let there = self.ended_at.zip(self.began_at);
         let there = there.map(|(end, start)| (end - start).max(0));
-        slurm.and_then(|s| s.try_into().ok()).or(there)
+        let rows = self.slurm.iter().flat_map(|s| &s.rows);
+        let slurm = rows.filter_map(|j| slurm::seconds(&j.elapsed)).max();
+        there.or(slurm.and_then(|s| s.try_into().ok()))
     }
 
     /// An end before the start is no end.
@@ -734,15 +738,15 @@ async fn outlast(
     }
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
-    let Some(file) = bad.clone().chain(rows).find_map(|r| r.output.clone()) else {
+    // Why it failed may be in a file of its own.
+    let errors = bad.clone().find_map(|r| r.errors.clone());
+    let files = [bad.chain(rows).find_map(|r| r.output.clone()), errors];
+    if files[0].is_none() {
         let why = "Slurm names the file of its output no more: it is in the directory of the job";
         on(Event::Note(why.into()));
-        return Ok(true);
-    };
+    }
     let mut all = true;
-    // Why it failed may be in a file of its own.
-    for file in [Some(file), bad.clone().find_map(|r| r.errors.clone())] {
-        let Some(file) = file else { continue };
+    for file in files.into_iter().flatten() {
         let vars = [
             ("DO", "tail"),
             ("PROJECT", &*record.place),
@@ -793,13 +797,12 @@ fn seen(store: &Store, record: &Record) {
     );
 }
 
-/// The record as it stands: if it may still run by one look, or one of at most `age`
-/// seconds ago.
-pub async fn now(store: &Store, cfg: &Config, id: &str, age: i64) -> Result<Record> {
+/// The record as it stands now: one look if it may still run.
+pub async fn now(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     let record = load(store, id)?;
     if record.live() {
         let machine = machines::known(cfg, &record.machine)?;
-        let reading = look(&Link::new(store, &record.machine, machine), age == 0, age).await?;
+        let reading = look(&Link::new(store, &record.machine, machine), true, 0).await?;
         if let Some(error) = reading.error {
             return Err(error);
         }

@@ -116,7 +116,7 @@ code, so what a project prepares beside its code from one is not taken for the o
 outlives the copy of the code, such as `$OMS_SCRATCH`:
 
 ```bash
-key=$({ cat "$OMS_DATASET/VERSION" prepare.py; echo "$SETTINGS"; } | sha256sum | cut -c1-16)
+key=$({ echo "$OMS_DATASET_ID $SETTINGS"; cat prepare.py; } | sha256sum | cut -c1-16)
 kept=${OMS_SCRATCH:?}/my-repo/$key
 [ -d "$kept" ] || {             # whole or not there: a run that breaks leaves only its own .part
     part=$kept.part.$OMS_RUN; mkdir -p "$part"
@@ -126,7 +126,7 @@ kept=${OMS_SCRATCH:?}/my-repo/$key
 python train.py "$kept"
 ```
 
-The key holds all that changes the result: the dataset's version, the program and its settings. A tried
+The key holds all that changes the result: the dataset and its version, the program and its settings. A tried
 example is [`tests/fixtures/compute`](../tests/fixtures/compute/README.md).
 
 **Results come here once.** `attach ID --get PATTERN` fetches files of a run into
@@ -278,9 +278,9 @@ not count, as nothing queues there, and a `scratch` or `data` that is missing is
 then exclusions. Within a tier it prefers enough free now, then a machine
 whose data was checked, then one where it is only registered, then more free GPUs (or processors)
 and finally the machine name. A busy partition may still fit later. This computer is not listed, which the
-answer says. Each line also has what you and OMS know of the machine: your `notes`, the project's use of it, room
-in `root` and `scratch`, the commands of OMS that run there now, whose GPU use may only begin, and the last run
-of this project there with how long it took. OMS estimates no waiting or running time.
+answer says. The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
+of this project there with how long it took; without Slurm also the room in `root` and `scratch` and the commands of
+OMS that run there now, whose GPU use may only begin. OMS estimates no waiting or running time.
 
 `--gpu-type` is the name Slurm gives it, or words of the card's name elsewhere: `a100`, `rtx3090`.
 
@@ -331,8 +331,10 @@ since a metric at the top may share a condition's name: `dataset.name`, `dataset
 other field. Values are compared as text, with case ignored. A file that is empty or cut off, has
 `NaN` in the metric or a condition, or that the run did not write (its time, size and inode are
 as before), gives no value, no conditions and exit code 1. With `--from ID`, FILE is what came
-of that run, by itself or with `attach ID --get FILE`, named as it is there. Its number counts when no other
-run can have written it, as in `out/$OMS_RUN/`; otherwise only its conditions do, and OMS says so.
+of that run, by itself or with `attach ID --get FILE`, named as it is there, or by its path here. Its
+number counts when the path there names the run, as in `out/$OMS_RUN/`: another run, or you, may have
+written any other file. Otherwise only its conditions count, and OMS says so. A file that changed here
+since it came is not read.
 Reading the same run again replaces its record.
 
 ```bash
@@ -353,8 +355,8 @@ memory. A local JSON report may include top-level `experiment_id`,
 conditions: the JSON history keeps them without changing the comparison.
 Use public labels of 1–64 ASCII letters, digits, dots, underscores or hyphens,
 starting with a letter or digit. Keep paths, URLs and credentials out. Unusable
-labels are dropped. A local report supplied with `--from` cannot establish
-remote lineage. OMS neither fetches artifacts nor verifies that two producers
+labels are dropped. With `--from` they count where the number of the
+report does. OMS neither fetches artifacts nor verifies that two producers
 assigned unique IDs. The same pattern
 works for any project with a JSON export. OMS does not import a tracker database,
 interpret arbitrary CSV/Parquet or infer completion from a metric alone. Mark

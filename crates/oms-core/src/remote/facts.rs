@@ -289,6 +289,9 @@ impl Facts {
         };
         let runs = self.driver_cuda.as_deref().and_then(version);
         match version(toolkit).zip(runs) {
+            Some((kit, runs)) if kit.0 > runs.0 => {
+                ", for a newer driver than this one: what it builds does not run on these GPUs"
+            }
             Some((kit, runs)) if kit > runs => {
                 ", newer than this driver runs: build on that GPU with `nvcc -arch=native`, as PTX is refused"
             }
@@ -348,12 +351,13 @@ impl Facts {
         out.push(match self.gpu {
             GpuState::Works => {
                 let kinds = self.kinds();
+                // Its name where another kind begins.
+                let mut last = self.cards.first().filter(|_| kinds.len() < 2);
                 let used = self.cards.iter().map(|c| {
-                    let which = match kinds.len() {
-                        0 | 1 => String::new(),
-                        _ => format!("{}: ", c.name),
-                    };
-                    which + &c.usage()
+                    let same = last.replace(c).is_some_and(|l| l.name == c.name);
+                    let name = if same { "" } else { &c.name };
+                    let colon = if same { "" } else { ": " };
+                    format!("{name}{colon}{}", c.usage())
                 });
                 format!(
                     "GPU {}, driver {} (runs CUDA up to {}); {}{}",
@@ -618,7 +622,7 @@ mod tests {
         for part in [
             "CPU unknown: unknown cores, 8 threads, load unknown",
             "memory unknown, available unknown",
-            "driver 550.1 (runs CUDA up to 12.4); in use, 1.0 GB used, 7% busy | free, 0.0 GB used | free, 0.0 GB used, 0% busy | use unknown, 22 GB used, 0% busy",
+            "driver 550.1 (runs CUDA up to 12.4); NVIDIA A100: in use, 1.0 GB used, 7% busy | free, 0.0 GB used | RTX 6000: free, 0.0 GB used, 0% busy | use unknown, 22 GB used, 0% busy",
             "no CUDA toolkit found",
             "data is not there",
             "datasets: a@1 says it is version v1; b@2 is there, version not checked; c@3 cannot be read; d@4: its VERSION names none",

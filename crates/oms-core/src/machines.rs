@@ -13,7 +13,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -758,7 +758,7 @@ pub fn phase(record: &Record) -> Phase {
 
 /// A job or command in one line. `silent` is the state of its machine when that
 /// does not answer.
-fn work_line(r: &Record, silent: Option<State>, results: Option<&Path>) -> String {
+fn work_line(r: &Record, silent: Option<State>, results: Option<(PathBuf, bool)>) -> String {
     let slurm = r.slurm.as_ref();
     let mut state = match (r.progress, slurm) {
         (Progress::Never, _) => {
@@ -785,20 +785,20 @@ fn work_line(r: &Record, silent: Option<State>, results: Option<&Path>) -> Strin
     if let Progress::Ended(code) = r.progress {
         state += &format!(", exit {code}");
     }
+    if let Some(secs) = r.ran_for() {
+        state += &format!(", after {}", cluster::span(secs));
+    }
+    // By this computer's clock, which the machine's may differ from.
+    let seen = facts::ago(crate::now() - r.seen_at);
     if !r.live() {
-        let ago = facts::ago(crate::now() - r.ended_at.unwrap_or(r.seen_at));
-        state += &format!(", {ago}");
-        let took = r
-            .ran_for()
-            .map(|secs| format!(" after {}", cluster::span(secs)));
-        state += &took.unwrap_or_default();
+        state += &format!("; seen {seen}");
     }
     if r.live() {
         let reason = slurm.and_then(|s| s.rows.iter().find_map(|row| row.reason.as_ref()));
         if let Some(reason) = reason {
             state += &format!(" ({reason})");
         }
-        state += &format!("; seen {}", facts::ago(crate::now() - r.seen_at));
+        state += &format!("; seen {seen}");
         if let Some(quiet) = silent {
             let quiet = words(quiet);
             state += &format!(", the machine is {quiet} now, which says nothing about the work");
@@ -816,8 +816,9 @@ fn work_line(r: &Record, silent: Option<State>, results: Option<&Path>) -> Strin
     if let Some(data) = &r.dataset {
         state += &format!("; with {data}");
     }
-    if let Some(results) = results {
-        state += &format!("; results in {}", results.display());
+    if let Some((dir, some)) = results {
+        let what = if some { "some results" } else { "results" };
+        state += &format!("; {what} in {}", dir.display());
     }
     let Record {
         id,
@@ -846,7 +847,7 @@ pub fn row<'a>(store: &Store, record: &'a Record, machines: &[View]) -> Row<'a> 
     Row {
         record,
         phase: phase(record),
-        line: work_line(record, silent, remote::results(store, record).as_deref()),
+        line: work_line(record, silent, remote::results(store, record)),
     }
 }
 
@@ -1021,7 +1022,7 @@ mod tests {
         }
         let lost = words(&record("lost", "gone"), &lab);
         assert!(
-            lost.contains("job 101, gone, ended, result unknown;"),
+            lost.contains("job 101, gone, ended, result unknown; seen now; commit"),
             "{lost}"
         );
 

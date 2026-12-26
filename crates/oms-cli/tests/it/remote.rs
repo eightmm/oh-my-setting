@@ -949,15 +949,16 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
         text.contains(cards) && !text.contains("newer than"),
         "{text}"
     );
-    // A toolkit that the driver does not run builds kernels that it refuses, by default.
-    rig.program(
-        "far/bin/nvcc",
-        "#!/bin/sh\necho 'tools, release 13.2, V13.2.1'",
-    );
-    let newer = rig.json(&["machines", "lab", "--refresh"])["description"].to_string();
-    let said = "CUDA toolkit 13.2, newer than this driver runs: ";
-    assert!(newer.contains(said), "{newer}");
-    assert_eq!(connections(&rig), 3);
+    // A toolkit that the driver does not run builds kernels that it refuses, by default or
+    // however they are built.
+    for (kit, said) in [("12.9", "newer than this"), ("13.2", "for a newer driver")] {
+        let nvcc = format!("#!/bin/sh\necho 'tools, release {kit}, V{kit}.1'");
+        rig.program("far/bin/nvcc", &nvcc);
+        let text = rig.json(&["machines", "lab", "--refresh"])["description"].to_string();
+        let said = format!("CUDA toolkit {kit}, {said}");
+        assert!(text.contains(&said), "{text}");
+    }
+    assert_eq!(connections(&rig), 4);
     // No tool there says so as well: it is unknown or none, and never a number.
     smi("far", "exit 127");
     let none = rig.json(&["machines", "lab", "--refresh"]);
@@ -1062,6 +1063,11 @@ fn only_machines_that_may_be_used_are_reached() {
         ),
         (
             "channel 0: open failed: connect failed: No route to host\nstdio forwarding failed",
+            "unreachable",
+        ),
+        // Older clients say one more thing.
+        (
+            "stdio forwarding failed\nkex_exchange_identification: Connection closed by remote host",
             "unreachable",
         ),
     ] {
@@ -1752,6 +1758,17 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let more = rig.cli(&["attach", id]);
     assert!(out(&more).contains("out of memory\n"), "{more:?}");
     assert_eq!(connections(&rig), before + 3);
+    // Also where nobody can tell the file of its output.
+    let mut unnamed = kept.clone();
+    unnamed["remote"]["slurm"]["rows"][0]["output"] = Value::Null;
+    let record = format!(".local/state/oms/runs/{id}/run.json");
+    rig.put(&record, &unnamed.to_string());
+    let more = rig.cli(&["attach", id]);
+    let note = "Slurm names the file of its output no more";
+    assert!(
+        out(&more).contains("out of memory\n") && err(&more).contains(note),
+        "{more:?}"
+    );
 
     // A number from a job that went well, with the code it ran on. The queue's login
     // node and waiting time are no part of it.
@@ -2093,6 +2110,8 @@ fn a_job_brings_its_log_and_results_for_each_time_it_ran() {
     let (state, read, all) = attach(submitted);
     assert_eq!((state, read), (json!("partial"), false));
     assert_eq!(came(&all, "slurm-101.out"), "the log\n");
+    let line = || out(&rig.cli(&["machines"]));
+    assert!(line().contains("; some results in "), "{}", line());
 
     // Nobody knows whether it runs again: what comes may change, and comes again.
     let squeue = "far/slurm/fail.squeue";
@@ -2106,6 +2125,7 @@ fn a_job_brings_its_log_and_results_for_each_time_it_ran() {
     let (state, read, all) = attach(submitted);
     assert_eq!((state, read), (json!("complete"), true));
     assert_eq!(came(&all, "out/r.json"), "one");
+    assert!(line().contains("; results in "), "{}", line());
 
     // Slurm ran it again: that is another attempt, with results of its own.
     set(&rig, "101", 8, &(submitted + 100).to_string());
@@ -2180,6 +2200,29 @@ fn a_look_brings_the_results_of_a_job_that_nobody_followed() {
     assert!(rig.cli(&["schedule", "tick"]).status.success());
     assert_eq!(connections(&rig), before + 1);
     assert_eq!(run(&rig, &id(&next))["status"], "succeeded");
+    // A machine that hangs does not hold what waits for something else.
+    fs::write(rig.repo.join("a.txt"), "more\n").unwrap();
+    let more = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    for kept in fs::read_dir(rig.home.join(".local/state/oms/cache")).unwrap() {
+        fs::remove_file(kept.unwrap().path()).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    rig.put("far.slow", "45");
+    let before = connections(&rig);
+    let asked = std::time::Instant::now();
+    for wait in [json!({"after_run": id(&more)}), json!({"in_minutes": 1})] {
+        let mut ask = json!({"session": "s1", "cwd": rig.repo, "remind": "now"});
+        (ask.as_object_mut().unwrap()).extend(wait.as_object().unwrap().clone());
+        server.call("schedule.set", ask).unwrap();
+    }
+    rig.due(1);
+    let here = json!({"session": "s1", "cwd": rig.repo});
+    server.call("schedule.list", here).unwrap();
+    server.until(|n| {
+        n["method"] == "schedule.fired" && n["params"]["schedule"]["when"]["run"].is_null()
+    });
+    assert!(asked.elapsed().as_secs() < 30, "{:?}", asked.elapsed());
+    assert_eq!(connections(&rig), before + 1, "it was asked");
 }
 
 #[test]

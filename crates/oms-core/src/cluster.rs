@@ -924,9 +924,10 @@ pub async fn fit(
             silent(fit, status(&error), Some(detail));
         }
         // Of any project: it may not hold yet what it will take.
-        let live = records.iter().filter(|r| r.live() && r.machine == name);
+        let live = records.iter().filter(|r| r.machine == name);
+        let live = live.filter(|r| r.progress == remote::Progress::Running);
         let live: Vec<_> = live.map(|r| r.seen_at).collect();
-        if let Some(seen) = live.iter().max() {
+        if let Some(seen) = live.iter().min() {
             let ago = facts::ago(crate::now() - seen);
             let of = if live.len() == 1 { "" } else { "s" };
             let note = format!(
