@@ -17,7 +17,7 @@ const groups = {
 	simple: ["v01", "t01", "t02", "t04", "t09"],
 	parallel: ["v02", "v04", "t32", "t33", "t34", "t35"],
 	serial: ["t36", "t38", "t39", "t40"],
-	discovery: ["v03","t31", "t41", "t48", "t49"],
+	discovery: ["v03", "v05", "t31", "t41", "t48", "t49"],
 };
 const prompts: Record<string, string> = {
 	t31: "이 프로그램이 가끔 실패하는 이유를 찾아서 고쳐줘.",
@@ -78,6 +78,8 @@ export class Trial {
 	private readonly seenFailure = new Map<string, { reply: number; ms: number }>();
 	private readonly applied = new Map<string, number>();
 	readonly progress: { reply: number; ms: number }[] = [];
+	readonly checks: {reply: number; ms: number; failed: boolean}[] = [];
+	private readonly testing = new Set<string>();
 	constructor(task: Task) {
 		const prompt = prompts[task.id] ?? task.prompt;
 		const input = found(task);
@@ -118,6 +120,7 @@ export class Trial {
 			if (typeof event.toolCallId === "string" && (toolName === "oms_agents" || toolName === "oms_team") &&
 				args?.action && !["result", "cancel"].includes(args.action))
 				this.pending.set(event.toolCallId, { reply: this.requests, ms });
+			if (typeof event.toolCallId === "string" && toolName === "bash" && typeof args?.command === "string" && /(?:^|\s)node\s+--test\b/.test(args.command)) this.testing.add(event.toolCallId);
 			if (toolName === "read" && args?.path) {
 				if (this.reads.has(args.path)) this.repeatedReads++;
 				this.reads.add(args.path);
@@ -125,6 +128,7 @@ export class Trial {
 		}
 		if (type === "tool_execution_end") {
 			if (event.isError) this.toolErrors++;
+			if (this.testing.delete(event.toolCallId)) this.checks.push({reply:this.requests, ms, failed:!!event.isError});
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
 			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
 				this.applied.set(id, ms);
@@ -144,6 +148,7 @@ export class Trial {
 				if (!this.seenFailure.has(path) && text.includes(line)) this.seenFailure.set(path, { reply: this.requests, ms });
 		}
 	}
+	incidents() { return this.seenFailure.entries(); }
 	worker(run: Run, start: number) {
 		const launch = this.launches.get(run.group ?? run.id);
 		const began = run.started_at === null ? null : Math.max(0, run.started_at * 1000 - start);
@@ -189,7 +194,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		}
 		const config = join(dir, "config");
 		mkdirSync(join(config, "oms"), { recursive: true });
-		writeFileSync(join(config, "oms/config.toml"), limits);
+		writeFileSync(join(config, "oms/config.toml"), limits + (task.id === "v05" ? "[limits.request]\nworkers=3\nretries=1\ntokens=180000\nseconds=300\n" : ""));
 		const args = ["--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-mcp", "--no-approve",
 			"--no-skills", "--no-prompt-templates", "--no-context-files", "--model", model,
 			"-e", "builtin:tool-search", "-e", join(import.meta.dirname, "pilot-guard.ts")];
@@ -302,6 +307,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			settledMs, wallMs, calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
 			requests: t.requests, firstInput: t.firstInput, main, total,
 			repeatedReads: t.repeatedReads, progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
+			...(task.id === "v05" ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
 		};
 	} finally {
 		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });

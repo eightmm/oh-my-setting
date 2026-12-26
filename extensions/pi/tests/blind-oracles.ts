@@ -792,3 +792,20 @@ oracles.v02 = {
 };
 oracles.v03 = oracles.t31!;
 oracles.v04 = oracles.v02;
+// Reuse independently graded behaviours. A test file is not evidence that
+// its assertions actually ran; inspect the trial's tool events separately.
+const orderParts = [oracles.t28!, oracles.t29!, oracles.t30!];
+oracles.v05 = {
+	may: /^(src\/(cart|shop|billing|comments)\.mjs|tests\/[^/]+\.test\.mjs)$/,
+	check: all(...orderParts.map(o => o.check), files => assert.ok(Object.keys(files).some(p => /^tests\/[^/]+\.test\.mjs$/.test(p)))),
+	right: { files: { ...orderParts[0]!.right.files, ...orderParts[1]!.right.files, ...orderParts[2]!.right.files,
+		"tests/orders.test.mjs": `import assert from "node:assert/strict";
+import { buy } from "../src/shop.mjs";
+import { nextCharge } from "../src/billing.mjs";
+import { list } from "../src/comments.mjs";
+buy("a", "one"); assert.deepEqual(buy("b", "two"), [{sku:"two",qty:1}]);
+assert.equal(nextCharge("2028-01-31"),"2028-02-29");
+assert.ok(!list([{author:"<a>",text:"<t>"}]).includes("<a>"));
+` } },
+	wrong: { "only the cart": orderParts[0]!.right, "no tests": {files: Object.assign({}, ...orderParts.map(o => o.right.files))} },
+};
