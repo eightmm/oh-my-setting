@@ -137,6 +137,22 @@ pub struct Fetched {
 }
 
 impl Manifest {
+    /// Legacy manifests had no project ID, tree or required results. They
+    /// can accompany a legacy run but never satisfy new required outputs.
+    fn belongs_to(&self, record: &Record) -> bool {
+        let project = match self.schema {
+            1 => self.project.is_empty() && self.required.is_empty() && self.tree.is_none(),
+            2 => self.project == record.place,
+            _ => false,
+        };
+        project
+            && self.run == record.id
+            && self.machine == record.machine
+            && self.attempt == record.attempt()
+            && self.tree == record.tree
+            && self.required == record.required
+    }
+
     /// Earlier versions recorded no local stamp. A crash can also land between
     /// the final rename and saving that stamp. Check those files in one Git call.
     async fn restore(&mut self, to: &Path) -> Result<()> {
@@ -273,15 +289,29 @@ async fn hashes(files: &[&Path]) -> Result<Vec<String>> {
 }
 
 impl Files {
-    async fn open(to: PathBuf, mut manifest: Manifest, provisional: bool) -> Result<Self> {
+    async fn open(store: &Store, record: &Record, provisional: bool) -> Result<Self> {
+        let (to, attempt) = directory(store, record);
+        let mut manifest = Manifest {
+            schema: 2,
+            run: record.id.clone(),
+            tree: record.tree.clone(),
+            project: record.place.clone(),
+            required: record.required.clone(),
+            attempt,
+            machine: record.machine.clone(),
+            directory: record.directory.clone(),
+            later_runs: Vec::new(),
+            collected: Collected::None,
+            files: Vec::new(),
+        };
         let aside = to.with_extension("part");
-        let mut old = manifest_at(&to).filter(|m| {
-            m.run == manifest.run
-                && m.machine == manifest.machine
-                && m.attempt == manifest.attempt
-                && m.tree == manifest.tree
-        });
+        let mut old = manifest_at(&to);
         if let Some(old) = &mut old {
+            if !old.belongs_to(record) {
+                return Err(Failure::invalid(
+                    "result manifest belongs to another run, attempt or project",
+                ));
+            }
             old.restore(&to).await?;
         }
         manifest.collected = old.as_ref().map_or(Collected::None, |m| m.collected);
@@ -726,13 +756,7 @@ pub(super) fn checkpoint(store: &Store, record: &Record) -> Option<(String, Stri
     let (to, attempt) = directory(store, record);
     let submitted = attempt?;
     let m = manifest_at(&to)?;
-    if m.run != record.id
-        || m.project != record.place
-        || m.machine != record.machine
-        || m.attempt != attempt
-        || m.tree.is_none()
-        || m.tree != record.tree
-    {
+    if !m.belongs_to(record) || m.tree.is_none() {
         return None;
     }
     let mut checkpoints = record
@@ -781,14 +805,9 @@ fn required_ok(record: &Record, to: &Path, m: &Manifest) -> bool {
 /// project named none as it began, or when it never ran.
 pub(super) fn collected(store: &Store, record: &Record) -> Option<Collected> {
     let state = || {
-        let (to, attempt) = directory(store, record);
+        let to = directory(store, record).0;
         let m = manifest_at(&to)?;
-        if m.run != record.id
-            || m.attempt != attempt
-            || m.tree != record.tree
-            || m.machine != record.machine
-            || !required_ok(record, &to, &m)
-        {
+        if !m.belongs_to(record) || !required_ok(record, &to, &m) {
             return Some(Collected::Partial);
         }
         Some(m.collected)
@@ -839,7 +858,7 @@ pub(super) async fn collect(
 /// named results did not, or are too large to.
 pub fn results(store: &Store, record: &Record) -> Option<(PathBuf, bool)> {
     let to = directory(store, record).0;
-    let manifest = manifest_at(&to).filter(|_| to.is_dir())?;
+    let manifest = manifest_at(&to).filter(|m| to.is_dir() && m.belongs_to(record))?;
     let stay = |r: &Row| r.level == Level::RemoteOnly;
     let some = manifest.collected == Collected::Partial
         || manifest.files.iter().any(stay)
@@ -854,7 +873,7 @@ pub(super) fn brought(store: &Store, record: &Record) -> Option<String> {
         files: rows,
         collected,
         ..
-    } = manifest_at(&to)?;
+    } = manifest_at(&to).filter(|m| m.belongs_to(record))?;
     if rows.is_empty() {
         return None;
     }
@@ -1021,6 +1040,9 @@ pub async fn file(
     let came = whole(path).strip_prefix(whole(&to)).ok().map(PathBuf::from);
     let mut kept = manifest_at(&to);
     if let Some(m) = &mut kept {
+        if !m.belongs_to(&record) {
+            return Err(Failure::invalid("result manifest does not match this run"));
+        }
         m.restore(&to).await?;
     }
     let copy = kept.as_ref().zip(came).and_then(|(kept, name)| {
@@ -1047,10 +1069,8 @@ pub async fn file(
                     .is_some_and(|at| row.modified_at >= Some(at)))
             && !row.provisional
             && row.level == Level::Checksum
-            && manifest.run == record.id
-            && manifest.tree == record.tree
-            && manifest.machine == record.machine
-            && manifest.attempt == directory(store, &record).1;
+            && row.checksum.is_some()
+            && manifest.belongs_to(&record);
         same.then_some((to.join(row.name.as_ref()?), row.from.contains(id)))
     };
     if let Some(found) = kept.and_then(|kept| here(&kept)) {
@@ -1080,21 +1100,7 @@ async fn bring(
     by_itself: Option<[&str; 3]>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Files> {
-    let (to, attempt) = directory(link.store, record);
-    let manifest = Manifest {
-        schema: 2,
-        run: record.id.clone(),
-        tree: record.tree.clone(),
-        project: record.place.clone(),
-        required: record.required.clone(),
-        attempt,
-        machine: record.machine.clone(),
-        directory: record.directory.clone(),
-        later_runs: Vec::new(),
-        collected: Collected::None,
-        files: Vec::new(),
-    };
-    let mut files = Files::open(to, manifest, provisional).await?;
+    let mut files = Files::open(link.store, record, provisional).await?;
     // Both by the clock there, in whole seconds: one of the same second may have been later.
     let slurm = record.slurm.iter().flat_map(|s| &s.rows);
     let began = slurm.filter_map(|r| r.submitted_at).min();
