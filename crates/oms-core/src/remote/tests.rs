@@ -38,6 +38,12 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         dataset: None,
         results: Vec::new(),
         results_max_mb: 0,
+        cancelled: false,
+        requirements: vec![],
+        required: Vec::new(),
+        tree: None,
+        launcher: None,
+        intent: None,
     }
 }
 fn moves(store: &Store, id: &str) -> Vec<RunStatus> {

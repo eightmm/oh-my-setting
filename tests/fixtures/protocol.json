@@ -2,16 +2,18 @@
   "protocol_version": 6,
   "methods": {
     "initialize": ["bash", "batch_verify", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "machines", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
-    "providers.list": ["models", "providers"],
+    "providers.list": ["models", "providers", "scope"],
     "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],
+    "delivery.pending": ["events"],
+    "delivery.ack": ["acknowledged"],
     "agent.wait": ["run"],
     "agent.list": ["runs"],
     "agent.get": ["run"],
     "agent.result": ["run", "text"],
     "agent.output": ["next", "text"],
     "agent.events": ["events", "seq"],
-    "agent.patch": ["cut", "files", "text"],
+    "agent.patch": ["cut", "files", "text", "tree"],
     "agent.steer": ["delivery", "duplicate", "run", "why"],
     "agent.cancel": ["run"],
     "agent.withdraw": ["runs"],
@@ -20,6 +22,7 @@
     "agent.batch": ["comparison", "group", "runs"],
     "agent.group": ["comparison", "group", "runs"],
     "projects.overview": ["projects"],
+    "usage.turn": ["recorded"],
     "usage.summary": ["summary", "text"],
     "job.start": ["run"],
     "workspace.changes": ["files", "tree"],
@@ -30,6 +33,7 @@
     "machines.status": ["again_secs", "machines", "text", "work"],
     "machines.jobs": ["clusters", "jobs", "text"],
     "machines.fit": ["machines", "text"],
+    "history.keep": ["kept_until"],
     "history.list": ["entries", "root"],
     "history.record": ["entry", "files", "tree"],
     "history.show": ["files", "left_out", "text", "total"],
@@ -55,14 +59,14 @@
     "action", "activity", "attempts", "candidates", "changed_files", "created_at", "cwd", "effort", "error",
     "evidence", "exit_code", "findings", "finished_at", "group", "id", "instructions", "kept", "left_out", "log", "mode", "model", "name", "patch", "provider",
     "provider_session", "root", "route", "served_mismatch", "served_model", "served_note", "seq", "session", "started_at", "status", "summary",
-    "task", "tools", "usage", "verdict"
+    "task", "tools", "usage", "verdict", "verify_pending"
   ],
   "group": [
     "base", "check_required", "combined", "created_at", "cwd", "finished_at", "id", "kind", "main_provider", "notes", "parts", "root",
     "session", "status", "task"
   ],
   "project": [
-    "changed_at", "changes", "counts", "current", "goals", "ids", "name", "needs_you", "root", "sessions", "summary"
+    "actions", "changed_at", "changes", "counts", "current", "goals", "ids", "name", "needs_you", "root", "sessions", "summary"
   ],
   "project_counts": ["commands_failed", "done", "failed", "patches", "running", "waiting"],
   "usage_summary": ["by", "groups", "quota", "since"],
@@ -87,14 +91,14 @@
   "checks": ["bad", "cancelled", "failed", "passed", "pending", "skipped", "state", "unseen"],
   "pull": [
     "base", "checks", "commit", "here", "merge", "merged_as", "number", "remarked_at", "repo", "review", "state", "title",
-    "unresolved", "url"
+    "threads", "unresolved", "url"
   ],
   "machine": [
     "barred", "data", "hardware", "last", "line", "looked_at", "name", "network", "notes", "role", "scheduler", "state", "submit",
     "until", "uses"
   ],
   "work": [
-    "again_of", "began_at", "changed", "changed_there", "command", "commit", "computer", "directory", "ended_at", "head", "id",
+    "again_of", "began_at", "cancelled", "changed", "changed_there", "command", "commit", "computer", "directory", "ended_at", "head", "id",
     "inside", "left_out", "machine", "place", "progress", "project", "repository", "seen_at", "slurm", "started_at", "why"
   ],
   "work_row": ["line", "phase"],
@@ -130,6 +134,8 @@
     "approved", "created_at", "cwd", "do", "ended_at", "fires", "history", "id", "next_due",
     "pending", "schema", "session", "state", "until", "when", "why"
   ],
+  "goal_remote_proof": ["run", "attempt", "head", "tree", "value", "checksum"],
+  "schedule_watch_sample": ["checked", "positive"],
   "schedule_saved_warning": ["digest", "needs_approval", "note", "schedule"],
   "schedule_fire": ["at", "count", "due", "late_secs", "note", "outcome", "run", "status"],
   "schedule_states": ["active", "paused", "done", "cancelled", "expired", "failed"],

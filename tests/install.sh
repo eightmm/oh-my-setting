@@ -21,6 +21,10 @@ rm "$home/.local/bin/oms"
 out=$(PATH=/usr/bin:/bin scripts/install.sh --pi --binary "$binary" 2>&1) && exit 1
 grep -q -- '--pi needs pi on PATH' <<<"$out"
 refute test -e "$home/.local/bin/oms"
+out=$(scripts/install.sh --dry-run --pi --binary "$binary")
+grep -Fq "Create $home/.local/bin/oms" <<<"$out"
+refute test -e "$home/.local/bin/oms"
+refute test -e "$home/.pi/agent/settings.json"
 for _ in 1 2; do
     scripts/install.sh --pi --binary "$binary" >/dev/null
 done
@@ -44,6 +48,17 @@ echo 'tmux = false' >"$home/.config/oms/config.toml"
 PATH=$home/stub:$PATH script -qec oms /dev/null </dev/null | grep -q "opened -e $home/.local/share/oms/pi"
 refute env PATH="$home/stub:$PATH" oms </dev/null >/dev/null 2>&1
 
+# A failed upgrade restores the old extension, command and alias.
+mkdir "$home/refuse"
+printf '#!/bin/sh\nexit 6\n' >"$home/refuse/pi"
+chmod +x "$home/refuse/pi"
+echo old >"$home/.local/share/oms/pi/marker"
+printf 'old\0' >>"$home/.local/bin/oms"
+refute env PATH="$home/refuse:$PATH" scripts/install.sh --pi --binary "$binary" >/dev/null 2>&1
+test -f "$home/.local/share/oms/pi/marker"
+test "$(stat -Lc %s "$home/.local/bin/oms-v2")" -eq "$(( $(stat -c %s "$binary") + 4 ))"
+scripts/install.sh --binary "$binary" >/dev/null
+refute test -e "$home/.local/share/oms/pi/marker"
 # Packages, with a stand-in npm: the user's own stay untouched, ours are recorded.
 ln -s "$root/tests/fake/npm.sh" "$home/.local/bin/npm"
 settings=$home/.pi/agent/settings.json owned=$home/.local/state/oms/packages
@@ -53,6 +68,9 @@ installs() { grep -c '^npm install' "$home/calls" || true; }
 pi install npm:mine@1.0.0 >/dev/null
 pi install npm:pi-mobile@0.3.0 >/dev/null
 node -e 'const f=process.argv[1],j=require(f);j.keep="me";require("fs").writeFileSync(f,JSON.stringify(j))' "$settings"
+out=$(scripts/install.sh --dry-run --with lsp --with mobile)
+grep -q 'absent -> npm:@ian-pascoe/pi-lsp' <<<"$out"
+refute test -e "$owned"
 out=$(scripts/install.sh --with lsp --with mobile)
 grep -q '^lsp: installed npm:@ian-pascoe/pi-lsp@0.15.6$' <<<"$out"
 grep -q '^mobile: npm:pi-mobile@0.3.0 is yours; left alone$' <<<"$out"

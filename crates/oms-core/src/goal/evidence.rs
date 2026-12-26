@@ -1,7 +1,7 @@
 //! Bind checks to a goal and turn, then validate run and workspace evidence.
 
 use super::storage::{get, put};
-use super::{CheckTurn, Goal, Item, State, Verification, text};
+use super::{CheckTurn, Goal, Item, Seen, State, Verification, text};
 use crate::{
     runs::Manager,
     scrub,
@@ -123,8 +123,12 @@ pub(crate) async fn refresh(manager: &Manager, goal: &mut Goal) {
     if matches!(goal.state, State::Active | State::Paused)
         && goal.items.iter().any(Item::recheckable)
     {
-        let now = manager.observe_workspace(goal.cwd.as_ref(), false).await;
-        recheck(manager, goal, now.as_ref());
+        let seen = Seen {
+            point: manager.observe_workspace(goal.cwd.as_ref(), false).await,
+            remote: super::remote::read(manager, goal, None, true).await,
+            ..Default::default()
+        };
+        recheck(manager, goal, Some(&seen));
     }
 }
 
@@ -182,14 +186,15 @@ pub(super) fn finished_before(worker: &RunRecord, job: &RunRecord) -> bool {
 fn worker_ready(worker: &RunRecord) -> bool {
     worker.status == RunStatus::Succeeded
         && worker.finished_at.is_some()
-        && worker.verified.as_ref().is_none_or(|check| check.passed)
+        && worker.check_satisfied()
         && !matches!(
             worker.verdict,
             Some(crate::types::Verdict::Rejected | crate::types::Verdict::Superseded)
         )
 }
 
-pub(super) fn recheck(manager: &Manager, goal: &mut Goal, point: Option<&WorkspacePoint>) {
+pub(super) fn recheck(manager: &Manager, goal: &mut Goal, seen: Option<&Seen>) {
+    let point = seen.and_then(|s| s.point.as_ref());
     // Only an explicit move can carry an already accepted tick across sessions.
     for item in goal.items.iter_mut().filter(|i| i.recheckable()) {
         item.verification = item
@@ -207,6 +212,18 @@ pub(super) fn recheck(manager: &Manager, goal: &mut Goal, point: Option<&Workspa
                     })
             })
             .map_or(Verification::Unverified, |r| validity(&goal.id, &r, point));
+        if item.verification == Verification::Valid
+            && let Some(remote) = &item.remote
+        {
+            item.verification = match (seen, item.run.as_deref(), item.proof.as_ref()) {
+                (Some(seen), Some(id), Some(proof)) => match remote.check(manager, seen, id) {
+                    Ok(fresh) if &fresh == proof => Verification::Valid,
+                    Ok(_) => Verification::Stale,
+                    Err(state) => state,
+                },
+                _ => Verification::Inconclusive,
+            };
+        }
         item.verified = item.verification == Verification::Valid;
     }
 }
@@ -243,7 +260,7 @@ pub(super) fn tick(
     item: usize,
     evidence: Option<String>,
     run: Option<String>,
-    point: Option<&WorkspacePoint>,
+    seen: &Seen,
 ) -> Result<()> {
     let count = goal.items.len();
     let Some(at) = item.checked_sub(1).filter(|at| *at < count) else {
@@ -266,7 +283,7 @@ pub(super) fn tick(
                  begun after the goal was set, that exited 0; nothing was ticked"
             )));
         }
-        let state = validity(&goal.id, &record, point);
+        let state = validity(&goal.id, &record, seen.point.as_ref());
         if state != Verification::Valid {
             return Err(Failure::invalid(format!(
                 "run {id}: {state:?} evidence; repeat the check on the current workspace"
@@ -275,6 +292,16 @@ pub(super) fn tick(
         evidence = format!("{evidence} (run {id})");
     }
     let entry = &mut goal.items[at];
+    if let Some(remote) = &entry.remote {
+        let id = run.as_deref().ok_or_else(|| {
+            Failure::invalid("remote evidence needs the background command run ID")
+        })?;
+        let proof = remote.check(manager,seen,id).map_err(|state| Failure::invalid(format!(
+            "{state:?} remote evidence for {id}; check its child run, attempt, results and thresholds"
+        )))?;
+        evidence.push_str(&format!(" (remote {})", proof.run));
+        entry.proof = Some(proof);
+    }
     (entry.done, entry.evidence, entry.verified) = (true, Some(evidence), run.is_some());
     entry.verification = if entry.verified {
         Verification::Valid

@@ -2,7 +2,7 @@
 
 use super::{Call, DEPTH_ENV, Manager, Notice, PLACE, UNREAD, lock, wire_id};
 use crate::process::{End, Spec};
-use crate::provider::{Event, Job, Kind, classify};
+use crate::provider::{Billing, Event, Job, Kind, classify};
 use crate::store::Transcript;
 use crate::types::{
     Delivery, Failure, FailureKind, Finding, Mode, Result, RunRecord, RunStatus, Usage,
@@ -18,6 +18,32 @@ use tokio::sync::{mpsc, watch};
 const MAX_SUMMARY: usize = 6000;
 
 impl Manager {
+    fn request_checkpoint(&self, call: &Call<'_>) {
+        let text = "Time is nearly up. Finish now with a brief handoff: changes, checks, blockers and next step. Do not start more work.";
+        let Some(message) = call
+            .login
+            .kind
+            .message(text, &wire_id(call.id, "\0deadline"))
+        else {
+            return;
+        };
+        // This is a deadline for this attempt, never a user instruction to
+        // replay on a continuation. A full channel leaves user messages first.
+        let sent = lock(&self.live).get(call.id).is_some_and(|live| {
+            live.run.status == RunStatus::Running
+                && live
+                    .input
+                    .as_ref()
+                    .is_some_and(|tx| tx.try_send(message).is_ok())
+        });
+        if sent {
+            self.update(call.id, |r| {
+                r.route
+                    .push("handoff requested before timeout, receipt unknown".into())
+            });
+        }
+    }
+
     pub(super) async fn execute(
         &self,
         call: Call<'_>,
@@ -29,45 +55,69 @@ impl Manager {
                 "local-only: refused a non-local worker",
             ));
         }
+        let began = std::time::SystemTime::now();
+        let log = self.store.open_transcript(call.id)?;
+        // The caller's subdirectory may be a symlink or absent at the target.
+        let pinned = match call.review {
+            Some(target) => Some((target.repo.as_path(), target.base().await?)),
+            None => None,
+        };
+        let at = self.store.worktree(call.id);
+        let prepare = async |from: &Path, base: Option<&workspace::Base>| {
+            let mut stop = cancelled.clone();
+            let made = tokio::select! {
+                copy = Checkout::create(from, &at, base) => Some(copy?),
+                _ = stop.wait_for(|stop| *stop) => None,
+            };
+            if made.is_none() {
+                Checkout::discard(from, &at).await;
+            }
+            Ok::<_, Failure>(made)
+        };
         let mode = call.req.mode();
-        let goes_on = call.req.continue_run.as_deref();
-        let goes_on = goes_on.and_then(|id| self.worked(id));
+        let goes_on = call
+            .req
+            .continue_run
+            .as_deref()
+            .filter(|_| mode == Mode::Write);
         let mut left = "No changes were left so far";
+        let mut inherited = None;
         let checkout = match mode {
             Mode::Write => {
-                let at = self.store.worktree(call.id);
-                let mut stop = cancelled.clone();
-                let from = Path::new(&call.req.cwd);
-                let mut base = lock(&self.live).get(call.id).and_then(|l| l.from.clone());
+                let (from, mut base) = match pinned {
+                    Some((repo, base)) => (repo, Some(base)),
+                    None => (
+                        Path::new(&call.req.cwd),
+                        lock(&self.live).get(call.id).and_then(|l| l.from.clone()),
+                    ),
+                };
                 if let Some(of) = call.req.of.as_deref().filter(|_| base.is_none()) {
-                    base = self.files_of(of, &at).await?;
+                    base = self
+                        .files_of(&self.get(of)?, &at)
+                        .await?
+                        .map(|(files, _)| files);
                 }
                 // Goes on from what an earlier run left, and returns that too.
                 let mut whole = None;
-                if let Some(first) = &goes_on {
+                if let Some(id) = goes_on {
+                    // The record or its base may have disappeared while this run waited.
+                    let first = self.worked(id)?;
                     if self.in_place(&first.id).await {
                         left = "The changes so far were put into the original, and your copy \
                                 holds its files as they are now";
-                    } else if first.patch.is_some() {
-                        base = self.files_of(&first.id, &at).await?;
-                        whole = self.store.base(&first.id);
+                    } else if let Some((files, original)) = self.files_of(&first, &at).await? {
+                        base = Some(files);
+                        whole = Some((first.id, original));
                         left = "The changes so far are in your copy, committed";
                     }
                 }
-                let made = tokio::select! {
-                    copy = Checkout::create(from, &at, base.as_ref()) => Some(copy?),
-                    _ = stop.wait_for(|stop| *stop) => None,
-                };
-                let Some(mut copy) = made else {
-                    Checkout::discard(from, &at).await;
+                let Some(mut copy) = prepare(from, base.as_ref()).await? else {
                     let text = "cancelled on request";
                     return Err(Failure::new(FailureKind::Cancelled, text));
                 };
-                if let Some(base) = whole {
-                    copy.base = base.trim().into();
-                    let first = goes_on.as_ref().map_or("", |r| &r.id);
-                    let note = format!("continues {first}: this patch holds its changes too");
-                    self.update(call.id, |run| run.route.push(note));
+                if let Some((first, base)) = whole {
+                    copy.base = base;
+                    inherited = Some(first);
                 }
                 self.store.copied(call.id, &copy.base)?;
                 let skipped = copy.skipped.join(", ");
@@ -84,17 +134,27 @@ impl Manager {
                 }
                 Some(copy)
             }
-            Mode::ReadOnly => None,
+            Mode::ReadOnly => match pinned {
+                Some((repo, base)) => {
+                    Some(prepare(repo, Some(&base)).await?.ok_or_else(|| {
+                        Failure::new(FailureKind::Cancelled, "cancelled on request")
+                    })?)
+                }
+                None => None,
+            },
         };
         let cwd = match &checkout {
             Some(copy) => copy.cwd.clone(),
             None => call.req.cwd.clone().into(),
         };
         let mut prompt = call.prompt.to_string();
-        if goes_on.is_some() && checkout.is_some() {
+        if let Some(locations) = self.relevant_locations(&call) {
+            prompt.push_str(&locations);
+        }
+        if mode == Mode::Write && goes_on.is_some() {
             prompt.push_str(&format!("\n\n{left}."));
         }
-        if call.resume.is_some() && checkout.is_some() {
+        if mode == Mode::Write && call.resume.is_some() {
             // The conversation names the old folder, where some CLIs still start commands.
             prompt.push_str(&format!(
                 " Your old folder is gone. Your copy is now {}: work and run every command \
@@ -107,6 +167,7 @@ impl Manager {
             skipped,
             ..
         }) = &checkout
+            && call.review.is_none()
         {
             prompt.push_str(
                 "\n\nFiles that Git ignores, such as installed dependencies and build output, are \
@@ -129,18 +190,22 @@ impl Manager {
         if call.login.kind == Kind::Agy && mode == Mode::ReadOnly {
             // Not every model of agy has a tool that lists files, and the shell
             // is refused. One then reported that a file did not exist.
-            let files = workspace::files(Path::new(&call.req.cwd)).await;
+            let files = workspace::files(&cwd).await;
             prompt.push_str(
                 "\n\nShell commands are refused in this run. Open files with your file tools",
             );
             prompt.push_str(&files.map_or(".".into(), |list| format!("; these exist:\n{list}")));
         }
-        let sandbox = call
-            .cached
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|s| s.sandbox.clone());
+        let (sandbox, billing) = {
+            let status = call.cached.lock().await;
+            (
+                status.as_ref().and_then(|s| s.sandbox.clone()),
+                call.choice
+                    .model
+                    .billing
+                    .or_else(|| status.as_ref().map(|s| s.billing)),
+            )
+        };
         let limit = call
             .req
             .timeout_secs
@@ -165,7 +230,6 @@ impl Manager {
             copy: checkout.as_ref().map(|copy| copy.path.as_path()),
             sandbox: sandbox.as_deref(),
         };
-        let log = self.store.open_transcript(call.id)?;
         let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
         let command = call.login.kind.command(&job);
         let depth = self.depth.saturating_add(1).to_string();
@@ -209,6 +273,17 @@ impl Manager {
             self.feed(call.id, Some(input));
             more
         });
+        // A last instruction is useful only in the existing turn. Never start
+        // a follow-up, use a metered account or extend the deadline for it.
+        let mut warn = mode == Mode::Write
+            && call.req.paid.is_none()
+            && !call.login.account.metered
+            && matches!(billing, Some(Billing::Subscription | Billing::Local))
+            && limit >= 2
+            && more.is_some();
+        let lead = Duration::from_secs((limit / 10).clamp(1, 30));
+        let checkpoint = tokio::time::sleep(spec.timeout.saturating_sub(lead));
+        tokio::pin!(checkpoint);
         let run = process::run_fed(
             spec,
             more,
@@ -242,6 +317,12 @@ impl Manager {
             loop {
                 tokio::select! {
                     exit = &mut run => break exit,
+                    () = &mut checkpoint, if warn && !halting => {
+                        warn = false;
+                        if !self.stopping(call.id) {
+                            self.request_checkpoint(&call);
+                        }
+                    }
                     // A dropped sender means the owner is gone.
                     _ = cancelled.wait_for(|c| *c), if !halting => {
                         halting = true;
@@ -264,11 +345,17 @@ impl Manager {
         };
         let usage = seen.usage.clone();
         let mut run = self.update(call.id, |_| {}).expect("run is live");
+        if let Some(root) = &run.request_root {
+            crate::usage::request::attempt(&self.store, root, &run, usage.as_ref());
+        }
         if let Some(usage) = usage {
             Usage::record(&mut run.usage, usage);
         }
         run.child = None;
         describe(&mut run, &text);
+        if outcome.is_ok() && call.req.base.is_none() {
+            self.remember_locations(&run, began);
+        }
         // Worker-written code runs only inside the OMS sandbox, in the copy.
         let verify = match (&call.req.verify, &checkout) {
             (Some(command), Some(copy)) if outcome.is_ok() => {
@@ -286,9 +373,18 @@ impl Manager {
             _ => None,
         };
         let kept = match checkout {
+            Some(copy) if mode == Mode::ReadOnly => {
+                copy.remove().await;
+                Ok(())
+            }
             Some(copy) => self.keep_change(&mut run, copy, verify).await,
             None => Ok(()),
         };
+        if let Some(first) = inherited.filter(|_| run.patch.is_some()) {
+            run.route.push(format!(
+                "continues {first}: this patch holds its changes too"
+            ));
+        }
         run.route.retain(|note| !note.starts_with("overlap: "));
         run.route.extend(self.overlaps(&run, true).await);
         // Instructions given and entries logged meanwhile are only on the live copy.
@@ -361,6 +457,7 @@ impl Collector<'_> {
             self.earlier.push_str(std::mem::take(&mut self.text).trim());
             self.earlier.push_str("\n\n");
         }
+        let declined = matches!(event, Event::Declined(_));
         match event {
             Event::Session(session) if !session.is_empty() => {
                 manager.update(id, |run| run.provider_session = Some(session));
@@ -370,12 +467,16 @@ impl Collector<'_> {
                 manager.update(id, |run| run.served_model = Some(model));
             }
             Event::Session(_) | Event::Served(_) => {}
-            Event::Received(wire) => {
+            Event::Received(wire) | Event::Declined(wire) => {
                 manager.update(id, |run| {
                     let told = run.instructions.iter_mut();
                     let mut told = told.filter(|t| wire_id(id, &t.key) == wire);
                     if let Some(told) = told.next().filter(|t| t.delivery == Delivery::Sent) {
-                        told.delivery = Delivery::Acknowledged;
+                        told.delivery = if declined {
+                            Delivery::Rejected
+                        } else {
+                            Delivery::Acknowledged
+                        };
                     }
                 });
             }
@@ -542,6 +643,56 @@ impl Collector<'_> {
     }
 }
 
+const SEVERITIES: [&str; 4] = ["critical", "high", "medium", "low"];
+
+impl RunRecord {
+    /// The initial model-facing view only. Keep all prose and the most severe
+    /// occurrence of each distinct claim, with at most three lower-priority
+    /// details. Machine checks, status and required failures are independent
+    /// fields. Never shorten a partial report or a failed run further.
+    pub(crate) fn focused_report(&self) -> Option<(String, usize)> {
+        use crate::types::Action;
+        if !matches!(self.action, Action::Ask | Action::Review)
+            || self.status != RunStatus::Succeeded
+            || self.findings.len() < 4
+            || self.summary.contains("bytes omitted; read the full result")
+        {
+            return None;
+        }
+        let lines: Vec<_> = self.summary.lines().collect();
+        let mut claims = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if let Some(c) = FINDING.captures(line) {
+                let rank = SEVERITIES
+                    .iter()
+                    .position(|s| s.eq_ignore_ascii_case(&c[1]))?;
+                claims.push((rank, index, c.get(2)?.as_str().trim()));
+            }
+        }
+        claims.sort_unstable_by_key(|&(rank, index, _)| (rank, index));
+        let mut seen = std::collections::HashSet::new();
+        let mut detail = 0;
+        let mut hidden = std::collections::HashSet::new();
+        for (rank, index, claim) in claims {
+            if !seen.insert(claim) || (rank >= 2 && detail >= 3) {
+                hidden.insert(index);
+            } else if rank >= 2 {
+                detail += 1;
+            }
+        }
+        if hidden.is_empty() {
+            return None;
+        }
+        let compact = lines
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, line)| (!hidden.contains(&i)).then_some(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (self.summary.len() > compact.len() + 72).then_some((compact, hidden.len()))
+    }
+}
+
 static FINDING: LazyLock<Regex> = LazyLock::new(|| {
     // Brackets or a list marker; plain prose may start with "High" too.
     Regex::new(
@@ -550,8 +701,45 @@ static FINDING: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static pattern")
 });
 
+/// Optional labels work across plain-text and streamed CLI replies. Keep
+/// each list bounded independently. Only the final line can open a question.
+fn notes(id: &str, text: &str) -> Option<crate::types::WorkerNotes> {
+    use crate::types::{WorkerNotes, WorkerQuestion};
+    let mut notes = WorkerNotes::default();
+    for line in text.lines().map(str::trim) {
+        let Some((label, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let items = match label {
+            "Check" => &mut notes.reported_checks,
+            "Unresolved" => &mut notes.unresolved,
+            "Limit" => &mut notes.limitations,
+            "Next" => &mut notes.suggested_next_steps,
+            _ => continue,
+        };
+        if items.len() < 4 {
+            items.push(scrub::head(value, 256).to_owned());
+        }
+    }
+    let last = text.trim().lines().next_back().unwrap_or_default().trim();
+    if let Some((kind, question)) = last.split_once(": ")
+        && matches!(kind, "Question (technical)" | "Question (user)")
+        && (1..=512).contains(&question.trim().len())
+    {
+        notes.question = Some(WorkerQuestion {
+            id: format!("{id}-q1"),
+            text: question.trim().into(),
+            needs_user: kind == "Question (user)",
+            answered_by: None,
+            answer_key: None,
+        });
+    }
+    (notes != WorkerNotes::default()).then_some(notes)
+}
+
 /// Derives the short fields from the report. The full text stays available.
 fn describe(run: &mut RunRecord, text: &str) {
+    run.notes = notes(&run.id, text);
     run.summary = if text.len() <= MAX_SUMMARY {
         text.into()
     } else {
@@ -568,9 +756,8 @@ fn describe(run: &mut RunRecord, text: &str) {
         })
         .collect();
     // The worst first, otherwise as the report has them.
-    let rank = ["critical", "high", "medium", "low"];
     run.findings
-        .sort_by_key(|f| rank.iter().position(|r| *r == f.severity));
+        .sort_by_key(|f| SEVERITIES.iter().position(|r| *r == f.severity));
     run.findings.truncate(50);
     let cwd = Path::new(&run.cwd);
     run.evidence.clear();

@@ -180,7 +180,7 @@ async function once(s: Scenario): Promise<Record<string, unknown>> {
 			for (const name of ["codex", "claude", "agy", "kiro-cli", "pi"]) {
 				rmSync(join(r.home, "bin", name));
 				symlinkSync(join(root, "tests/fake/provider.sh"), join(r.home, "fake", name));
-				const wrapper = `#!/bin/sh\nme=\${0##*/}\ncase "$me $*" in "codex exec"*|"claude -p"*|"agy --input"*|"pi --mode json"*) sleep 6 ;; esac\nexec "$HOME/fake/$me" "$@"\n`;
+				const wrapper = `#!/bin/sh\nme=\${0##*/}\ncase "$me $*" in "codex exec"*|"claude -p"*|"agy --input"*|"pi --mode rpc --no-approve --no-session"*) sleep 6 ;; esac\nexec "$HOME/fake/$me" "$@"\n`;
 				writeFileSync(join(r.home, "bin", name), wrapper);
 				chmodSync(join(r.home, "bin", name), 0o755);
 			}

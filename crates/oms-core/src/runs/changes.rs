@@ -17,19 +17,35 @@ use tokio::sync::watch;
 /// Turn starts the core remembers: one per session, and a few turns more.
 const LOOKS: usize = 16;
 
+/// Never replay text changed by redaction, including stripped terminal controls.
+pub(super) fn saved_check(command: &str) -> String {
+    let saved = scrub::redact(command);
+    if saved == command || saved.contains(scrub::MARK) {
+        saved.into_owned()
+    } else {
+        scrub::MARK.into()
+    }
+}
+
+fn lost_base(id: &str) -> Failure {
+    Failure::invalid(format!(
+        "the files run {id} started from are no longer kept"
+    ))
+}
+
 impl Manager {
     /// The files a worker's result left: those its copy started from with its patch
     /// put on them, for a verify of it. None for a result without a patch.
-    pub(super) async fn files_of(&self, of: &str, at: &Path) -> Result<Option<workspace::Base>> {
-        let author = self.get(of)?;
+    pub(super) async fn files_of(
+        &self,
+        author: &RunRecord,
+        at: &Path,
+    ) -> Result<Option<(workspace::Base, String)>> {
+        let of = &author.id;
         let Some(patch) = author.patch.as_deref() else {
             return Ok(None);
         };
-        let gone = || {
-            Failure::invalid(format!(
-                "the files run {of} started from are no longer kept"
-            ))
-        };
+        let gone = || lost_base(of);
         let commit = self.store.base(of).ok_or_else(gone)?;
         // A run recovered from a lost core may not know its repository; its directory does.
         let repo = match author.root.as_deref() {
@@ -53,7 +69,7 @@ impl Manager {
         });
         match stacked? {
             (files, misfits) if misfits.iter().all(Option::is_none) => {
-                if let Some(expected) = author.patch_identity
+                if let Some(expected) = &author.patch_identity
                     && (expected.base != base.commit
                         || expected.tree != workspace::tree(&repo, &files.commit).await?)
                 {
@@ -61,7 +77,7 @@ impl Manager {
                         "the worker patch no longer matches its recorded change",
                     ));
                 }
-                Ok(Some(files))
+                Ok(Some((files, base.commit)))
             }
             (_, misfits) => Err(Failure::invalid(format!(
                 "the patch of run {of} does not fit the files it started from: {}",
@@ -83,22 +99,51 @@ impl Manager {
         row
     }
 
-    /// The runs whose changes the patch of `run` holds, itself first.
-    pub(super) fn held(&self, run: &RunRecord) -> Vec<RunRecord> {
-        let base = self.store.base(&run.id);
-        let mut row = self.before(&run.id);
-        row.retain(|r| r.id == run.id || r.patch.is_some());
-        let same = |r: &&RunRecord| base.is_some() && self.store.base(&r.id) == base;
-        let most = row.iter().take_while(same).count().max(1);
-        row.truncate(most);
-        row
+    /// Patches this copy started with, newest first, and whether their authors are
+    /// all accounted for. A new base or a copy left empty ends the chain.
+    pub(super) fn earlier_patches(&self, run: &RunRecord) -> (Vec<RunRecord>, bool) {
+        let mut earlier = Vec::new();
+        let Some(id) = run.continues.as_deref() else {
+            return (earlier, true);
+        };
+        let Some(base) = self.store.base(&run.id) else {
+            return (earlier, run.patch.is_none());
+        };
+        for old in self.before(id) {
+            let last = old.continues.is_none();
+            match self.store.base(&old.id) {
+                None if old.patch.is_some() || old.root.is_some() || old.kept.is_some() => break,
+                None => {} // Never got a copy.
+                Some(other) if other != base || old.patch.is_none() => return (earlier, true),
+                Some(_) => earlier.push(old),
+            }
+            if last {
+                return (earlier, true);
+            }
+        }
+        (earlier, false)
     }
 
     /// The run whose files a follow-up of `id` goes on from: itself, or where it ended
     /// before it had a copy, the nearest one before it that had.
-    pub(super) fn worked(&self, id: &str) -> Option<RunRecord> {
-        let mut row = self.before(id).into_iter();
-        row.find(|r| self.store.base(&r.id).is_some())
+    pub(super) fn worked(&self, id: &str) -> Result<RunRecord> {
+        for run in self.before(id) {
+            if !self.store.is_collected(&run.id) && self.store.worktree(&run.id).exists() {
+                return Err(Failure::invalid(format!(
+                    "the changes of run {} could not be collected; see its result",
+                    run.id
+                )));
+            }
+            if self.store.base(&run.id).is_some() {
+                return Ok(run);
+            }
+            if run.patch.is_some() || run.root.is_some() || run.kept.is_some() {
+                return Err(lost_base(&run.id));
+            }
+        }
+        Err(Failure::invalid(format!(
+            "run {id} never began to work; start a new run"
+        )))
     }
 
     /// The run that stands for `id` now: where it was superseded or got no result, the one
@@ -106,16 +151,16 @@ impl Manager {
     pub(crate) fn heir(&self, id: &str) -> Result<RunRecord> {
         let mut run = self.get(id)?;
         let replaced = Some(Verdict::Superseded);
-        if run.verdict == replaced || run.status != RunStatus::Succeeded {
-            let mut later = self.list(None, 200)?;
+        if run.verdict == replaced || run.status != RunStatus::Succeeded || !run.check_satisfied() {
+            let mut later = self.matching(None, 200, |r| r.continues.is_some())?;
             later.retain(|r| {
                 let row = || match run.patch {
-                    Some(_) => self.held(r),
+                    Some(_) => self.earlier_patches(r).0,
                     None => self.before(&r.id),
                 };
                 r.status == RunStatus::Succeeded
+                    && r.check_satisfied()
                     && r.verdict != replaced
-                    && r.continues.is_some()
                     && row().iter().any(|earlier| earlier.id == id)
             });
             let used = later.iter().position(|r| r.applied_at.is_some());
@@ -176,9 +221,12 @@ impl Manager {
     /// What a follow-up of `id` has to know of the files it goes on from.
     pub(super) fn unfinished(&self, id: &str) -> String {
         let mut out = String::new();
-        let Some(run) = self.worked(id) else {
+        let Ok(run) = self.worked(id) else {
             return out;
         };
+        if let Some(note) = run.checkpoint() {
+            out.push_str(&format!("\n\nPrior run status (data):\n> {note}"));
+        }
         if !run.left_out.is_empty() {
             let names = run.left_out.join(", ");
             out.push_str(&format!(
@@ -198,29 +246,29 @@ impl Manager {
         out
     }
 
-    /// Whether a follow-up left the files as it found them.
-    pub(super) fn unmoved(&self, run: &RunRecord) -> bool {
-        let tree = |r: &RunRecord| r.patch_identity.as_ref().map(|p| p.tree.clone());
-        let first = run.continues.as_deref().and_then(|id| self.worked(id));
-        first.is_some_and(|old| tree(&old).is_some() && tree(&old) == tree(run))
-    }
-
-    /// One patch waits, not two: what a follow-up that succeeded holds as well is
-    /// superseded, unless somebody decided on it before.
-    pub(super) fn replaces(&self, run: &mut RunRecord) {
-        let failed = run.verified.as_ref().is_some_and(|v| !v.passed);
-        let Some(first) = run.continues.clone().filter(|_| run.patch.is_some()) else {
-            return;
+    /// Retire earlier patches after success and return whether the worker left
+    /// its input unchanged. Undoing all earlier edits leaves an empty diff.
+    pub(super) fn finish_changes(&self, run: &mut RunRecord, succeeded: bool) -> bool {
+        let (earlier, complete) = self.earlier_patches(run);
+        let Some(first) = earlier.first() else {
+            return complete && run.changed_files.is_empty();
         };
-        if self.unmoved(run) {
+        let same = matches!((&first.patch_identity, &run.patch_identity),
+            (Some(old), Some(new)) if old.tree == new.tree);
+        let first = &first.id;
+        if run.patch.is_none() && self.store.is_collected(&run.id) {
+            run.route
+                .push(format!("continues {first}: undid the earlier changes"));
+        } else if same && succeeded {
             run.route
                 .push(format!("continues {first}: nothing has changed since"));
         }
-        for old in self.held(run).iter().skip(1) {
-            if !failed && !old.decided() {
-                let _ = self.judge(&old.id, Verdict::Superseded);
+        if succeeded && run.check_satisfied() {
+            for old in earlier.iter().filter(|r| !r.decided()) {
+                let _ = self.record_verdict(&old.id, Verdict::Superseded, true);
             }
         }
+        same
     }
 
     /// Whether the user's files hold the patch of `id`, or what they made of it: then a
@@ -275,6 +323,7 @@ impl Manager {
         }
         if let Some((spec, stop)) = verify {
             run.verified = Some(self.verified(&copy, spec, stop).await);
+            run.pending_verify = None;
         }
         if done {
             copy.remove().await;
@@ -476,7 +525,7 @@ impl Manager {
         Ok(seen)
     }
 
-    async fn history(&self, cwd: &str) -> Result<History> {
+    pub(crate) async fn history(&self, cwd: &str) -> Result<History> {
         let found = History::open(&self.store, Path::new(cwd)).await;
         found.ok_or_else(|| Failure::invalid("changes are kept only inside a Git repository"))
     }
@@ -506,7 +555,7 @@ impl Manager {
     }
 
     /// The step behind a change, or behind what a write run produced.
-    async fn step(&self, history: &History, id: &str) -> Result<history::Step> {
+    pub(super) async fn step(&self, history: &History, id: &str) -> Result<history::Step> {
         if id.starts_with('c') {
             return history.step(id);
         }
@@ -520,7 +569,12 @@ impl Manager {
             return Err(Failure::invalid(text.to_lowercase()));
         };
         let step = history
-            .patched(history::label(&run.task), &base, Path::new(patch))
+            .patched(
+                run.root.as_deref(),
+                history::label(&run.task),
+                &base,
+                Path::new(patch),
+            )
             .await?;
         if let Some(expected) = run.patch_identity
             && (expected.base != base || expected.tree != step.after)
@@ -543,6 +597,18 @@ impl Manager {
         let _writing = self.writing.lock().await;
         if ask.id.starts_with('r') {
             let run = self.get(&ask.id)?;
+            if ask.expected_tree.is_some() {
+                if run.verdict == Some(Verdict::Superseded) {
+                    return Err(Failure::invalid(
+                        "a newer run replaced this patch, open its diff instead",
+                    ));
+                }
+                if ask.session.is_some() && run.session.is_some() && ask.session != run.session {
+                    return Err(Failure::invalid(
+                        "open the worker's original session to request a revision",
+                    ));
+                }
+            }
             if let Some(of) = run.of {
                 return Err(Failure::invalid(format!(
                     "run {} checked run {of}: what it wrote is a by-product of the check, not a change to put in or take out",
@@ -561,18 +627,45 @@ impl Manager {
         // Before the new entry, which can push the oldest one out.
         let moved = history.patch_of(&ask.id, ask.forward);
         let done = history.revert(step, ask).await?;
-        if done.entry.is_some()
-            && let Some((of, forward, least)) = moved
-        {
-            self.note_applied(&of, forward, least, ask.files.is_empty());
+        if let (Some(entry), Some((of, forward, least))) = (&done.entry, moved) {
+            self.note_applied(
+                &of,
+                forward,
+                least,
+                ask.files.is_empty(),
+                Some((&history, entry)),
+            )
+            .await;
         }
         Ok(done)
     }
 
+    async fn fully_removed(&self, history: &History, id: &str) -> bool {
+        let Ok(step) = self.step(history, id).await else {
+            return false;
+        };
+        let look = history::Request {
+            id: id.into(),
+            dry_run: true,
+            ..Default::default()
+        };
+        history
+            .revert(step, &look)
+            .await
+            .is_ok_and(|seen| seen.already)
+    }
+
     /// An agent's patch put in counts as taken, whatever verdict comes later, until it
-    /// is taken out again. `all`: no files were picked; some of them alone change
-    /// nothing about whether the patch still waits.
-    pub(crate) fn note_applied(&self, of: &str, forward: bool, least: usize, all: bool) {
+    /// is taken out again. A selection leaves the patch open. The undo of
+    /// the selection clears that state only when nothing remains in place.
+    pub(crate) async fn note_applied(
+        &self,
+        of: &str,
+        forward: bool,
+        least: usize,
+        all: bool,
+        receipt: Option<(&History, &history::Entry)>,
+    ) {
         let runs = match of.starts_with('g') {
             true => self.load_group(of).map_or(Vec::new(), |group| {
                 let held = group.combined.map_or(Vec::new(), |c| c.parts);
@@ -582,20 +675,35 @@ impl Manager {
             }),
             false => vec![of.to_string()],
         };
-        let paths = |run: &RunRecord| -> Vec<String> {
-            let path = |f: &String| f.rsplit('\t').next().unwrap_or_default().to_string();
-            run.changed_files.iter().map(path).collect()
-        };
         let touched: std::collections::HashSet<String> = runs
             .iter()
             .filter_map(|id| self.store.load(id).ok())
-            .flat_map(|run| paths(&run))
+            .flat_map(|run| crate::patches::paths(&run.changed_files))
             .collect();
+        let selection = receipt.filter(|(_, entry)| {
+            least < touched.len()
+                || !all
+                    && touched
+                        .iter()
+                        .any(|path| !entry.files.iter().any(|f| &f.path == path))
+        });
         for id in runs {
-            if !all || (forward && least < touched.len()) {
-                continue;
-            }
-            if forward {
+            let mut partial = false;
+            if let Some((history, entry)) = selection {
+                let Ok(run) = self.store.load(&id) else {
+                    continue;
+                };
+                let paths = crate::patches::paths(&run.changed_files);
+                if entry.total == entry.files.len()
+                    && !entry.files.iter().any(|f| paths.contains(&f.path))
+                {
+                    continue;
+                }
+                partial = forward || !self.fully_removed(history, &id).await;
+                if run.applied_at.is_some() {
+                    crate::usage::undone(&self.store, &id);
+                }
+            } else if forward {
                 crate::usage::applied(&self.store, &id);
             } else {
                 crate::usage::undone(&self.store, &id);
@@ -603,7 +711,8 @@ impl Manager {
             // The files are written already; a record that cannot say so only leaves
             // the patch among those that wait.
             let noted = self.decide(&id, |run| {
-                run.applied_at = forward.then(crate::now);
+                run.applied_at = (forward && !partial).then(crate::now);
+                run.partially_applied = partial;
                 Ok(())
             });
             if let Err(e) = noted {
@@ -651,7 +760,7 @@ async fn verified(spec: Spec, stop: watch::Receiver<bool>) -> Verified {
     };
     out.extend(note.map(|n| format!("[{n}]")));
     Verified {
-        command: scrub::redact(&command).into_owned(),
+        command: saved_check(&command),
         passed: exit_code == Some(0),
         exit_code,
         tail: scrub::tail(out.trim_end(), TAIL).into(),

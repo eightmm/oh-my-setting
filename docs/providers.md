@@ -13,7 +13,7 @@ the run while its shell tool was working and looked for survivors.
 | Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only, kept to an allowlist |
 | Apps, plugins, MCP, hooks closed by | feature switches | tool list, empty settings | deny rule | untrusted workspace, denied approvals | start options |
 | Write run | yes | yes | yes | no | where bwrap works |
-| Instruction during a run | no | yes | no | no | no |
+| Instruction during a run | no | yes | no | no | yes (RPC) |
 | Models from | `debug models` | control stream | `models` | `--list-models` | RPC `get_available_models` |
 | Limits from | app server | control stream, no prompt; else the last run | `usage` | `/usage` | nowhere |
 | Live: read-only | yes | yes | yes | yes | yes |
@@ -139,9 +139,15 @@ for the worker.
   already, is deleted. A `.git` at the top leads nowhere, so Git there stops
   instead. If a move or either step fails, the copy stays and is named instead.
 
-**Instructions during a run.** Only Claude's headless input takes one that the
-running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has
-`steer`, but OMS starts `codex exec` and `pi --mode json`, which read one task.
+**Instructions during a run.** Claude takes headless input. Pi workers now use
+[`--mode rpc`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md)
+with steering. OMS keeps the same isolated tool list, disabled MCP and resource
+loading, explicitly loaded worker extension and `--no-session`. It closes stdin
+at `agent_settled`. A successful `steer` with disposition `queued` confirms Pi
+accepted the instruction. It cannot establish that the worker used it. A
+controlled test with Pi 1.10.0 delivered it to the next turn of the same
+read-only run on a loopback stand-in. The live table above predates RPC.
+Codex still runs through `codex exec`, which reads one task.
 agy's stream input runs a turn per message, no more than a follow-up; its ACP
 server has no steering either. For Kiro it is unknown. For these the instruction
 is `unsupported`, and Pi's extension starts it as a follow-up that waits for the
@@ -151,12 +157,36 @@ taken it in for a turn, even while that turn still waits for its API (seen with
 2.1.352); that is when an instruction counts as `acknowledged`, which does not
 say that the work used it. A live haiku run did use one.
 
+**Worker questions.** A delegate can finish independent work and leave a
+final line such as `Question (technical): which parser?` or
+`Question (user): may I drop support for this format?`. OMS keeps the
+question with the report. The main model can reply through `oms_agents`
+using the run ID, `reply_to` and the answer as its task. Pi asks the user
+to confirm a proposed answer to a user question. This opens a follow-up
+under the usual access and cost checks. Replaying the same answer in the
+same session returns that run even after restart. Changing the answer for
+that question is refused. Ordinary follow-ups still work. Optional
+`Check:`, `Unresolved:`, `Limit:` and `Next:` lines feed bounded lists
+under `notes`. A reported check is a worker claim. Only the core can
+record a command result under `verified`.
+
+**Approaching a timeout.** For a writing worker that accepts live instructions
+on a known local or subscription route, OMS asks it once to finish with a short
+handoff, with roughly 10% of its time left (1 to 30 seconds). This uses only the
+existing input channel. A busy channel may skip it. That reminder cannot grant
+more time, add a worker or prove that the worker answered. If the deadline
+expires the core derives a handoff from the saved files and check status even
+without a final answer. The next worker receives it along with any partial report.
+
 **Going on with a run that changed files.** A follow-up starts in a new copy with
 the changes of the run before it and returns one patch with both, against the files
 that the first one started from. Where those changes are in the user's files already, it
-starts from these; where the run before it never got a copy, from the nearest one that did.
-A check (`verify`) that this one had runs again unless another is named, and the worker is
-told if it had failed. Claude and Codex go on in their conversation (tried with 2.1.352 and
+starts from these. If the run never got a copy, OMS uses the nearest one that did.
+If the snapshot of a completed copy is lost, OMS stops before launching another worker.
+The follow-up inherits the requested `verify` command even when the worker stopped
+before the check ran. Supply a new command with `--verify` to replace it or if OMS
+could only keep a redacted copy. The worker sees the end of a failed check's output.
+Claude and Codex go on in their conversation (tried with 2.1.352 and
 0.178.0: a killed session resumed in another folder of the repository and kept what
 it knew; `codex exec resume` starts its commands in the old folder unless `--cd` names
 the new one). agy (1.6.4) resumes too, but its shell stays in the folder that is gone.
@@ -189,8 +219,11 @@ adapters keep, so OMS does not use them yet:
   user's own settings. It becomes usable once ACP takes settings, or at least a
   credits switch and permission rules per session.
 
-Until then live steering is Claude's only, and codex, agy and kiro take a
-follow-up that waits for the run (`queued_followup`).
+Installed CLI help rechecked on 2026-12-26 for Codex 0.178.0, agy 1.6.4,
+Claude 2.1.358 and Pi 1.10.0. The [Codex App Server](https://developers.openai.com/codex/app-server/)
+and agy ACP still lack the isolation switches described above. Codex, agy and
+Kiro take a follow-up that waits for the run (`queued_followup`). Neither
+persistent worker sessions nor pause and fork are enabled for Pi.
 
 ## Billing
 
@@ -436,7 +469,78 @@ without this extension, calls other extensions make on their own, and credits a
 plan may spend by itself. Name a provider in `allow_main_providers` to use it
 anyway; workers stay on subscriptions.
 
+## Usage of one request
+
+Ask Pi for usage. The summary includes the previous request in this session,
+or the current request when there was no earlier one. Its opaque ID also works
+with `oms status --usage --request ID --json`. The same rotating ledger now
+groups main turns, compactions, worker runs, provider attempts, verifications
+and background commands. The ID goes along with an accepted session handoff.
+A new prompt starts a new request. A worker continuing a previous run keeps
+the original request ID when available, even across a later prompt.
+
+`main_and_workers` includes main, compaction and ended worker reports. Retry and
+verification counts are subsets. Pi cache reads and writes are already included
+in the input figure. Credits and missing reports have their own fields.
+A null count is unknown. Reported sums can be partial when a provider omitted
+usage, a write failed, results are still pending or older rows rotated out.
+Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
+The wall time spans the retained events. Queue and execution times sum across
+parallel runs with one-second resolution. Commands started outside Pi, remote
+GPU time and the portion of a turn spent integrating code are not measured here.
+
+Optional `[limits.request]` thresholds apply before starting another worker or
+provider attempt in the same request. Every core reserves under the same ledger
+lock. A cancellation keeps the place spent and any usage reported. A worker
+limit counts distinct admitted runs. A retry limit counts additional attempts
+on the same run, excluding providers skipped before starting. Main and worker
+tokens include cached input. The clock starts at the earliest recorded turn
+or admission. Progress updates show the remaining allowance.
+
+These are thresholds on retained observations, not a spending guarantee.
+An unreported, unconfirmed or rotated record cannot be counted. In-flight
+workers may finish above a token or time threshold. OMS never stops Pi's main
+model or cancels other work to honor these thresholds. They do not apply to
+commands or calls outside a tracked request. All existing provider and billing
+limits apply even when request thresholds are unset.
+
+When delegating implementation, name the relevant files in the task. In the
+same core, request, session and directory, OMS can point the new agent to up
+to six locations in those files from earlier accepted read-only reports.
+For an explicit symbol like `parse_value()` or a backtick-quoted identifier,
+it can also use citations on lines that mention that exact symbol. OMS
+keeps a short list of citations in memory and checks file identity and change
+time again. Links and private files are excluded. Only locations are shared.
+An independent question, review, verification, group or continuation gets no
+such hints. A citation is a starting point and does not certify a finding.
+
+In a multi-file review, OMS can point to up to six changed files where the
+diff adds a line mentioning a requested symbol. This can expose callers,
+interfaces or tests alongside a definition. The hint uses only the already
+filtered prompt diff, without indexing the tree or running Git again.
+A partial diff gives a partial view. A matching name alone does not prove
+that a call resolves to the definition under review.
+
+Long reviews and independent answers retain all prose, distinct high and
+critical findings and up to three other findings in the first message.
+OMS groups exact repetitions of the same claim under its highest severity.
+It shows how many details were folded. Read the full answer in Agent Hub
+or with `oms_agents` result and its run ID. Short, failed and truncated
+reports keep their normal presentation. This does not change severity in
+the original, command results, verification requirements or readiness to apply.
+
 ## How one is chosen
+
+Pi can ask for another agent at any step. The background command receipt
+suggests using the wait for independent work. After a command or agent call
+fails, agents report or the main model sees three distinct paths through
+reads or searches (including file and line matches from shell commands),
+OMS adds a short update to Pi's next step. It lists up to six live run IDs
+and actions on this branch. Each kind of update appears at most once per
+request. It uses the existing tool results and Pi's turn boundary, asks for
+no extra turn, and starts no worker itself. Choosing to continue alone,
+change instructions, cancel, or delegate newly discovered work stays with
+the main model.
 
 A provider or model you name is used or refused, never replaced. By default the
 first one in `order` that can do the job is taken, moved down or up by what can
@@ -602,6 +706,16 @@ cannot be picked automatically even when naming it is allowed. For example, a
 successful question does not establish that the model has produced a patch
 that passed a check. `excluded` instead describes a refusal for the named route.
 
+In a detailed preview, `shadow_rank` compares subscription peers that already
+tied for first place. It never changes dispatch. It uses the same action, mode
+and exact task kind, with at least eight adoption judgments per scored route.
+Writes also need eight decided patches. First come adoption and, for writes,
+the share of decided patches both checked and applied. Lower smoothed rates
+of partial or superseded decisions and shorter median wall times break ties.
+An unscored route keeps its position. At least two peers must qualify, and
+`history = false` disables this comparison. A superseded result need not have
+required a fix. A check on a worker copy cannot establish a successful merge.
+
 `state` distinguishes discovery, reachability, prior successful execution and
 recorded adoption decisions. `quality-observed` can include rejected results:
 read the counts before inferring quality. `unavailable` means the endpoint
@@ -669,8 +783,8 @@ these hold:
   never sends a test prompt. Success does not establish tool use or quality.
   Replacing weights behind identical metadata is not detectable.
 - the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless
-  it asks for `deep`, or a subtask or write run of the `fast` profile. Other work
-  (`deep`, verification, larger reviews, non-fast delegates or writes) can also
+  it asks for `deep`, or a read-only subtask of the `fast` profile. Other work
+  (`deep`, verification, larger reviews, non-fast delegates or any writes) can also
   go unnamed to a local model under `balanced`, but only with tool use on it
   in the last 28 days. A write run also needs a patch
   with a passing check, a review an earlier review with tools, and a verification
@@ -691,11 +805,33 @@ model's billing and local configuration before dispatch.
 write with a check, a review of a planted bug and a verification, each run by name in a
 temporary repository that is removed afterwards. It prints what the model managed and
 exits 1 if anything failed. That counts as experience like any other run: a passed write,
-review or verification opens that kind of work, and any one of them opens `fast` work and
-small reviews. A wrong answer is recorded as rejected, which opens nothing; the same
+review or verification opens that kind of work, and any one of them opens
+`fast` read-only work and small reviews. Fast writes still need a recent checked patch
+and tool use. A wrong answer is recorded as rejected, which opens nothing; the same
 holds for any result you reject. These short runs are left out of the times and adoption
 rates that routes are compared by. It takes models at your own servers in Pi's own login,
 the only one that unnamed local work uses, and counts for that model at that address.
+
+Add `--skills` to this same trial for up to six more calls on the named local model.
+OMS scores Korean instruction following, log counting, file search with at least
+two tool calls, strict JSON, a marker in a 26 KiB prompt, and a checked follow-up
+on the first patch. The follow-up needs a passing write. It carries files forward
+even when the CLI cannot resume a conversation. For repeat trials save `--json`
+output, including elapsed seconds, tool count, input tokens when available and the
+local configuration fingerprint. These exercises sample specific behavior. A tool
+call count alone cannot establish which files were read or the model's context limit.
+
+For a load trial use `oms --json models --try MODEL --load` instead. It submits
+1, 2, 4 and 8 read-only questions on a loopback model, stopping after a failed
+round. The global, server and shared worker limits still apply. Each trial uses
+a disposable repository and a checked answer. Reported wall time includes
+waiting. The `before` and `after` readings show the server's cumulative queue
+and first token means in ms and generated token count. When available,
+`server_interval` uses differences in the [vLLM counters](https://docs.vllm.ai/en/latest/usage/metrics/)
+during a round. These include *all* clients on this server. Missing, ambiguous,
+or decreasing counters cannot establish throughput. Compare against a separate
+measurement with CUDA activity on a known shared GPU. OMS cannot infer shared
+hardware from a model name.
 
 By default it ranks first for `fast` work and is otherwise the fallback after the
 plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands
@@ -716,8 +852,10 @@ the unnamed choice off.
 Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
 on loopback only, a worker about to start also checks `/metrics` without a key
 (200 ms limit). A nonempty vLLM waiting queue, running requests at or
-above `[local] workers`, or KV cache at least 95% full sends an automatic
-choice to the next eligible route. Like `workers`, requests are counted for the
+above `[local] workers`, or KV cache at least 95% full can send an automatic
+choice to the next eligible route. Before switching for queue or KV pressure,
+OMS waits 150 ms and looks once more. The worker cap still applies immediately.
+If the second look fails the positive first reading stands. Like `workers`, requests are counted for the
 whole server: all its engines and models together, told apart by vLLM's `engine`
 and `model_name` labels alone. A repeated sample, or one that differs only in
 another label such as an exporter's `pid` or a `replica`, may be the same
@@ -881,6 +1019,12 @@ timeout_secs = 1800                 # an agent run, a verify command, a goal's c
 keep_runs = 200                     # of agent runs, and as many of local commands
 job_head_mib = 16                  # local command log prefix (3–1024), plus up to 1 MiB tail
 
+[limits.request]                    # optional, all unset by default
+# workers = 8
+# retries = 2
+# tokens = 200000
+# seconds = 1800
+
 [goal]
 check_sandbox = true                # a goal's check: no network, an empty home
 
@@ -910,3 +1054,9 @@ deny_providers = ["agy", "kiro"]    # or one login of Pi: "pi/xai"
 Files in nested directories add to it and cannot take anything back. `codex` and
 `agy` also cover the same vendor's login in Pi. An unknown name or a file that
 cannot be read refuses every run there, so a typo does not open the project.
+
+`oms doctor` and the Pi status report describe the configured worker preference.
+`local-only` concerns worker routing. Check Pi's main provider separately.
+MCP servers, web tools, extensions, remote commands and file transfers can
+each have their own destination. A program update retains the version of the
+last successful run separately from the installed version.

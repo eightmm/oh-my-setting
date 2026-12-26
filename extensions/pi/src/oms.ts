@@ -5,10 +5,10 @@ import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionCont
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { changes } from "./changes.ts";
-import { type Approval, Consent, type SessionGuard } from "./consent.ts";
+import { type Approval, Consent, denied, type SessionGuard } from "./consent.ts";
 import { Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
 import * as format from "./format.ts";
-import { Hub, TABS, type Tab, terminals } from "./hub.ts";
+import { Hub, TABS, type Revision, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
 import { command, jobs, within } from "./jobs.ts";
 import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, ROUTE_PREFERENCES, type RouteRequirements, type Run, type RunRequest, undecided, VERDICTS, type Verdict } from "./protocol.ts";
@@ -16,8 +16,9 @@ import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { installFooter } from "./footer.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
+import { meter } from "./usage.ts";
 import { memory } from "./memory.ts";
-import { type Deferred, nextPrompt, waits } from "./notify.ts";
+import { type Deferred, deliveries, nextPrompt, ticket, waits } from "./notify.ts";
 import { schedules } from "./schedule.ts";
 import { bridge, later, status } from "./status.ts";
 
@@ -174,6 +175,8 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`${count} agent run(s) of an earlier session were interrupted; /oms agents lists them.`, "warning"),
 	};
 	const core = kept?.core ?? new Core(listener);
+	const usage = meter(pi, core);
+	const inbox = deliveries(pi, core, (id) => background.has(id) || groups.has(id) || ready.has(id) || reports.some((r) => r.details.group.id === id));
 	let told = false;
 	// A core of another protocol, kept over /reload, only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
@@ -402,6 +405,7 @@ export default function oms(pi: ExtensionAPI): void {
 			announce(run.id, leaf);
 		},
 		() => [...live.values()].filter((run) => run.action === "job" && isLive(run)),
+		usage.root,
 	);
 
 	/** Files of a job's repository that changed while it ran, by it or by other work. */
@@ -415,12 +419,13 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** Hands a follow-up to its run if that still works and takes instructions; otherwise it starts as a run of its own. */
 	async function tell(
-		{ continue_run: id, task, mode, provider, model, effort, profile, requirements, base, verify, timeout_secs, session }: Partial<RunRequest>,
+		{ continue_run: id, action, task, mode, provider, model, effort, profile, requirements, base, verify, timeout_secs, session }: RunRequest,
 		call: string,
 	): Promise<string | undefined> {
 		const target = live.get(id ?? "");
-		// A core of an older protocol does not know these fields; the run starts as a follow-up, or is refused.
-		if (stale || !target || target.action === "job" || !task || (mode && mode !== target.mode) || provider || model || effort || profile || requirements !== undefined || base || verify !== undefined || timeout_secs !== undefined) return undefined;
+		// Steering carries text only. A review needs a fresh diff, even when the first run was a review too.
+		if (stale || !target || action !== target.action || action === "review" || (mode && mode !== target.mode)) return undefined;
+		if ([provider, model, effort, profile, requirements, base, verify, timeout_secs].some((value) => value !== undefined)) return undefined;
 		// Pi's id of a call can be longer than a key may be, and two can differ in their last characters only.
 		const key = createHash("sha256").update(call).digest("hex");
 		const { run, delivery } = await core.call("agent.steer", { id: target.id, text: task, key, session });
@@ -551,6 +556,7 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	const base = (ctx: ExtensionContext) => ({
+		request_root: usage.root(),
 		cwd: ctx.cwd,
 		session: ctx.sessionManager.getSessionId(),
 		accounts: Object.values(accounts),
@@ -571,27 +577,29 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Other agents. They see only task: give goal, paths, constraints; check their claims. review: changes since base or uncommitted. " +
-			"background: a message brings the result. cancel also stops jobs.",
+			"Agents see only task: give paths and constraints, check claims. review: since base or uncommitted. " +
+			"background reports back. cancel stops jobs. Remote result: timeout_minutes waits for change.",
 		promptGuidelines: [
-			"Do small or sequential work yourself. In a larger task, also unasked, give parts that stand alone (exploring, another module, a second review) to oms_agents in the background and work on the rest meanwhile. Omit provider unless the user names one.",
+			"Do small or sequential work yourself. For larger tasks, consider oms_agents for independent work as it emerges. Work in parallel with background agents. Omit provider unless named.",
 		],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
-			id: Type.Optional(Type.String({ description: "An earlier run" })),
+			id: Type.Optional(Type.String({ description: "Run ID" })),
+			reply_to: Type.Optional(Type.String()),
 			provider: Type.Optional(
-				Type.String({ description: "Account or omit for auto. Paid only on request" }),
+				Type.String({ description: "Auto if omitted. Paid on request" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
 			requirements: requirementsSchema,
-			write: Type.Optional(Type.Boolean({ description: "To change files, as a patch" })),
-			verify: Type.Optional(Type.String({ description: "write: offline test command for its copy" })),
+			write: Type.Optional(Type.Boolean({ description: "Return a patch" })),
+			verify: Type.Optional(Type.String({ description: "Offline check of the patch" })),
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
+			files: Type.Optional(Type.Integer()),
 			transcript: Type.Optional(Type.Boolean()),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
@@ -602,9 +610,24 @@ export default function oms(pi: ExtensionAPI): void {
 			const { action, task, id, provider, model, effort, profile, requirements, base: since } = params;
 			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
+			if (params.files !== undefined && (action !== "result" || params.transcript || params.offset !== undefined || params.verdict)) throw new Error("Give files with a review result id alone.");
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
 				if (action === "cancel") return cancel(id);
+				if (id.startsWith("m") && timeout_minutes !== undefined) {
+					const waiting = core.call("agent.wait", { id, until: "change", timeout_secs: Math.round(timeout_minutes * 60) });
+					// Stopping this tool never asks the remote device to stop work.
+					const { promise, reject } = Promise.withResolvers<never>();
+					const stop = () => reject(signal?.reason);
+					signal?.addEventListener("abort", stop, { once: true });
+					try {
+						const { run, wait } = await Promise.race([waiting, promise]);
+						if (!wait) throw new Error("Update OMS for remote waits.");
+						if (wait !== "ended") return reply(`Remote wait ${wait}. ${format.line(run)}`, run);
+					} finally {
+						signal?.removeEventListener("abort", stop);
+					}
+				}
 				return result(id, params);
 			}
 			if (!task) throw new Error(`${action} needs task: the goal, paths, constraints and what to report.`);
@@ -625,9 +648,25 @@ export default function oms(pi: ExtensionAPI): void {
 			};
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;
 			const failed = unconfirmed(ctx, leaf);
-			const told = await tell(request, call);
+			if (params.reply_to !== undefined) {
+				if (!id || !request.continue_run) throw new Error("An answer needs the worker's run id.");
+				const current = sessionGuard(ctx.sessionManager.getSessionId(), signal);
+				const { run } = await core.call("agent.get", { id });
+				const q = run.notes?.question;
+				if (!q || q.id !== params.reply_to) throw new Error("No such question from this worker.");
+				request.reply_to = q.id;
+				if (q.needs_user && !q.answered_by) {
+					const message = `${format.quote(q.text, run)}\nProposed answer\n${format.clean(task)}`;
+					const said = await consent.confirmed(ctx, current, `Send this answer to worker ${run.id}?`, message, signal);
+					if (said !== "yes") throw new Error(denied(said, "the answer was not sent"));
+					request.answer_confirmed = true;
+				}
+				current();
+			}
+			const told = request.reply_to ? undefined : await tell(request, call);
 			if (told) return reply(told, live.get(id as string));
-			const { run: started, duplicate } = await consent.start(ctx, request, start, signal);
+			const receipt = await ticket(core, ctx, call, leaf, !!detached);
+			const { run: started, duplicate } = await consent.start(ctx, request, (req) => start({ ...req, ...receipt }), signal);
 			const run = ended.get(started.id) ?? live.get(started.id) ?? started;
 			if (!isLive(run) && (!detached || duplicate)) {
 				known(run);
@@ -721,12 +760,12 @@ export default function oms(pi: ExtensionAPI): void {
 			requirements: requirementsSchema,
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
-			id: Type.Optional(Type.String({ description: "result, cancel: the group" })),
+			id: Type.Optional(Type.String({ description: "Group. batch: retry it with the same request and parts, revising only corrections. Reuses unaffected successes." })),
 		}),
 		executionMode: "parallel",
 		async execute(_call, params, signal, _onUpdate, ctx) {
 			const { action, id } = params;
-			if (action === "independent" || action === "batch") return together(ctx, { ...params, action }, signal);
+			if (action === "independent" || action === "batch") return together(ctx, _call, { ...params, action }, signal);
 			if (!id?.startsWith("g")) throw new Error(`${action} needs id, a group's g… id; single runs go through oms_agents.`);
 			return gathered(id, action === "cancel" ? { cancel: true } : {});
 		},
@@ -735,7 +774,8 @@ export default function oms(pi: ExtensionAPI): void {
 	/** Several runs from one call: independent answers, or the parts of a batch. */
 	async function together(
 		ctx: ExtensionContext,
-		{ action, task, accounts: named, review, parts, provider, verify, profile, effort, requirements, base: since, timeout_minutes, background: detached }: { action: "independent" | "batch"; verify?: string; task?: string; accounts?: string[]; review?: boolean; parts?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; profile?: RunRequest["profile"]; effort?: string; requirements?: RouteRequirements; base?: string; timeout_minutes?: number; background?: boolean },
+		call: string,
+		{ action, id: retry_of, task, accounts: named, review, parts, provider, verify, profile, effort, requirements, base: since, timeout_minutes, background: detached }: { action: "independent" | "batch"; id?: string; verify?: string; task?: string; accounts?: string[]; review?: boolean; parts?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; profile?: RunRequest["profile"]; effort?: string; requirements?: RouteRequirements; base?: string; timeout_minutes?: number; background?: boolean },
 		signal?: AbortSignal,
 	) {
 		fresh();
@@ -748,8 +788,8 @@ export default function oms(pi: ExtensionAPI): void {
 			...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 		};
 		if (action === "independent" && !task && !review) throw new Error("independent needs task: the question each account answers.");
-		const given = { accounts: named, review, base: since, parts, provider, verify };
-		const other = action === "independent" ? ["parts", "provider", "verify"] : ["accounts", "review", "base"];
+		const given = { id: retry_of, accounts: named, review, base: since, parts, provider, verify };
+		const other = action === "independent" ? ["parts", "provider", "verify", "id"] : ["accounts", "review", "base"];
 		const stray = other.filter((key) => {
 			const value = given[key as keyof typeof given];
 			return value !== undefined && value !== false && !(Array.isArray(value) && !value.length);
@@ -757,18 +797,19 @@ export default function oms(pi: ExtensionAPI): void {
 		if (stray.length) throw new Error(`${action} takes no ${stray.join(", ")}.`);
 		const leaf = ctx.sessionManager.getLeafId?.() ?? null;
 		const failed = unconfirmed(ctx, leaf);
+		const receipt = await ticket(core, ctx, call, leaf, !!detached);
 		const started =
 			action === "independent"
-				? await core.call("agent.independent", { request: { ...request, action: review ? "review" : "ask", base: since }, accounts: named ?? [] })
-				: await core.call("agent.batch", { request: { ...request, action: "delegate", mode: "write", provider, verify }, tasks: parts ?? [] });
+				? await core.call("agent.independent", { ...receipt, request: { ...request, action: review ? "review" : "ask", base: since }, accounts: named ?? [] })
+				: await core.call("agent.batch", { ...receipt, request: { ...request, action: "delegate", mode: "write", provider, verify }, tasks: parts ?? [], ...(retry_of !== undefined ? { retry_of } : {}) });
 		const { id } = started.group;
-		for (const run of started.runs) track(run);
+		for (const run of started.runs) if (run.group === id) track(run);
 		if (detached) {
 			anchor(id, leaf);
 			groups.add(id);
 			// All of it may have been refused at once, before its end could be heard.
 			if (started.group.status !== "running") gone(await core.call("agent.group", { id }));
-			return text(`Started ${id} with ${started.group.parts.length} runs. Go on with other work; all their results arrive as one message.`);
+			return text(`Started ${id} with ${started.group.parts.length} ${retry_of ? "parts including retained results" : "runs"}. Go on with other work; all their results arrive as one message.`);
 		}
 		const stop = () => void core.call("agent.group", { id, cancel: true }).catch((error: Error) => failed(id, error));
 		signal?.addEventListener("abort", stop, { once: true });
@@ -788,9 +829,13 @@ export default function oms(pi: ExtensionAPI): void {
 		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
 	}
 
-	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh });
+	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh, recent: usage.recent });
 
-	async function result(id: string, { transcript, offset, verdict }: { transcript?: boolean; offset?: number; verdict?: Verdict }) {
+	async function result(id: string, { files, transcript, offset, verdict }: { files?: number; transcript?: boolean; offset?: number; verdict?: Verdict }) {
+		if (files !== undefined) {
+			const { run, text: page, next_page: more } = await core.call("agent.result", { id, files });
+			return reply(`${format.line(run)}\n${format.quote(page, run)}`, run, more === undefined ? [] : [{ tool: "oms_agents", args: { action: "result", id, files: more }, why: "next file page" }]);
+		}
 		if (verdict) await core.call("agent.verdict", { id, verdict });
 		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, check_workspace: !transcript });
 		known(run);
@@ -831,6 +876,58 @@ export default function oms(pi: ExtensionAPI): void {
 		return [...live.values()].filter((r) => owner(r) === session && !away.has(r.id));
 	}
 
+	// On an already necessary next turn, show what can be reconsidered. Never
+	// request a turn, include worker text or ask for another status poll here.
+	const opened = new Set<string>();
+	let searchHits = false;
+	const mentioned = new Set<string>();
+	function reset() {
+		opened.clear();
+		searchHits = false;
+		mentioned.clear();
+	}
+	pi.on("session_tree", reset);
+	pi.on("before_agent_start", ({ messageType }) => {
+		if (messageType === "user") reset();
+	});
+	pi.on("turn_end", ({ message, toolResults, entries, outcome }, ctx) => {
+		if (outcome !== "completed" || !toolResults?.length || message.role !== "assistant" || ctx.signal?.aborted) return;
+		const successful = new Set(toolResults.filter((r) => !r.isError).map((r) => r.toolCallId));
+		for (const call of message.content) {
+			if (opened.size === 3) break;
+			if (call.type === "toolCall" && call.name === "read" && successful.has(call.id) && typeof call.arguments.path === "string")
+				opened.add(call.arguments.path.slice(0, 512));
+		}
+		// Native search and shell output often identify the affected files in
+		// one call. Count distinct paths only; never interpolate tool output.
+		for (const result of toolResults) {
+			if (opened.size === 3) break;
+			if (result.isError || !["grep", "find", "bash"].includes(result.toolName)) continue;
+			const part = result.content[0];
+			if (part?.type !== "text") continue;
+			for (const [, path] of part.text.slice(0, 8192).matchAll(/^(?:\.\/)?([\w./+-]{1,384}\.\w{1,16})(?::\d+:|$)/gm)) {
+				if (!path) continue;
+				searchHits = true;
+				opened.add(path);
+				if (opened.size === 3) break;
+			}
+		}
+		const running = onBranch(ctx.sessionManager.getSessionId());
+		const reason = toolResults.some((r) => r.isError && ["bash", "oms_agents", "oms_team"].includes(r.toolName)) ? "A command or agent call failed"
+			: toolResults.some((r) => r.toolName === "oms_agents" || r.toolName === "oms_team") ? "Agent update"
+			: opened.size === 3 ? (searchHits ? "Several paths surfaced" : "Several files inspected") : undefined;
+		if (!reason || mentioned.has(reason)) return;
+		mentioned.add(reason);
+		const names = running.slice(0, 6).map((r) => `${r.id} ${r.action}`);
+		const active = names.length ? ` Running here: ${names.join(", ")}${running.length > names.length ? "…" : ""}.` : "";
+		return {
+			entries: [...entries, {
+				type: "custom_message", customType: "oms-progress", display: false,
+				content: `${reason}.${active}${usage.budget() ? " " + usage.budget() : ""} Reassess any new independent work. Continue directly or delegate it while you proceed. Redirect or cancel work if the scope changed.`,
+			}],
+		};
+	});
+
 	// At session_start Pi has not written the brief yet. Bind incoming work
 	// to that user entry once it exists, before tree navigation resumes.
 	const incoming: string[] = [];
@@ -842,7 +939,7 @@ export default function oms(pi: ExtensionAPI): void {
 		}
 	});
 	const passing = handoff(pi, {
-		core, sessionGuard, onBranch, background, hold, release,
+		core, sessionGuard, onBranch, background, hold, release, usage,
 		give: (run, to) => {
 			anchors.delete(run);
 			away.delete(run);
@@ -853,7 +950,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const goal = goals(pi, {
 		core, sessionGuard, unconfirmed, known,
-		command: (ctx, line, expected, timeout) => command(pi, core, ctx, line, expected, timeout),
+		command: (ctx, line, expected, timeout) => command(pi, core, ctx, line, expected, timeout, usage.root()),
 		waiting: () =>
 			ready.size > 0 || reports.length > 0 ||
 			[...background].some((id) => {
@@ -910,7 +1007,9 @@ export default function oms(pi: ExtensionAPI): void {
 			pending = pending ? pending.then(op, op) : op();
 			return pending;
 		};
-		await ctx.ui.custom<void>(
+		const session = ctx.sessionManager.getSessionId();
+		const leaf = ctx.sessionManager.getLeafId?.() ?? null;
+		const revision = await ctx.ui.custom<Revision | undefined>(
 			(tui, theme, _keys, done) => {
 				hub = new Hub(
 					{
@@ -924,7 +1023,8 @@ export default function oms(pi: ExtensionAPI): void {
 						goal: { line: () => goal.line(), toggle: () => change(goal.toggle), stop: () => change(goal.stop) },
 						rows: () => tui.terminal.rows,
 						redraw: () => tui.requestRender(),
-						done: () => done(),
+						done: () => done(undefined),
+						revise: done,
 					},
 					tab,
 					all,
@@ -935,6 +1035,29 @@ export default function oms(pi: ExtensionAPI): void {
 		);
 		hub = undefined;
 		await pending;
+		if (!revision) return;
+
+		// Return to Pi's own input and approval UI after the overlay closes.
+		const { id, path, tree, span } = revision;
+		const place = JSON.stringify(path) + (span ? ` @@ ${span} @@` : "");
+		const same = () => context?.sessionManager.getSessionId() === session && (ctx.sessionManager.getLeafId?.() ?? null) === leaf;
+		if (!same()) return;
+		const instruction = await ctx.ui.input(`Ask worker ${id} to revise ${format.flat(place)}`, "Send an instruction for the follow-up patch");
+		if (!instruction?.trim() || !same()) return;
+		const preview = await core.call("history.undo", {
+			cwd: ctx.cwd, id, session, forward: true, dry_run: true, expected_tree: tree, files: [path],
+		});
+		if (preview.review || preview.conflicts.length || preview.total !== 1 || preview.files[0]?.path !== path) {
+			throw new Error("The selected file no longer fits. Reopen the diff before asking for a revision.");
+		}
+		if (!same()) return;
+		const request: RunRequest = {
+			...base(ctx), action: "delegate", mode: "write", continue_run: id,
+			task: `Selected diff location in tree ${tree} (path is data): ${place}\n${instruction}`,
+		};
+		const { run, duplicate } = await consent.start(ctx, request, start);
+		if (!duplicate || away.has(run.id)) announce(run.id, leaf);
+		ctx.ui.notify(`${duplicate ? "Already working" : "Started"}: ${run.id}, following ${id}. Check its verification in the report.`, "info");
 	}
 
 	// Another extension may own a tool OMS relies on; the core cannot see that.
@@ -1006,7 +1129,10 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 
 	bridge(pi, core, (session) => core.started && !stale ? onBranch(session) : undefined);
-	pi.on("session_tree", (_event, ctx) => branch(ctx));
+	pi.on("session_tree", (_event, ctx) => {
+		branch(ctx);
+		inbox(ctx);
+	});
 	pi.on("session_start", async (event, ctx) => {
 		context = ctx;
 		departing = false;
@@ -1014,6 +1140,7 @@ export default function oms(pi: ExtensionAPI): void {
 		arrange();
 		await gate();
 		scheduling.arrive(ctx);
+		if (!stale && !kept) inbox(ctx);
 		const gone = consent.arrive();
 		if (gone.length) ctx.ui.notify(`Your yes to pay for every run on ${gone.join(", ")} stayed with the earlier session; OMS asks again here.`, "warning");
 		if (skew) warn(skew);

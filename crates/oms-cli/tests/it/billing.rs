@@ -612,14 +612,20 @@ fn a_waiting_run_that_was_given_instructions_is_not_started_again_without_them()
     rig.put("open", "");
     let long = c.run("change what you like", codex.clone());
     let lost = c.run("change the rest", codex.clone());
+    let sensitive = c.run("look but do not repeat", codex.clone());
     let plain = c.run("look later", codex);
-    for id in [&begun, &long, &lost, &plain] {
+    for id in [&begun, &long, &lost, &sensitive, &plain] {
         c.until(|n| n["params"]["id"] == **id && n["params"]["resume_at"] == hour);
     }
-    // What narrows it comes after the part of it that the record keeps.
+    // What narrows it comes after the short preview on the wire.
     let limit = "Never touch b.txt.";
     let text = format!("{}{limit}", "Keep to the plan. ".repeat(40));
-    for (id, text) in [(&long, text.as_str()), (&lost, "only a.txt")] {
+    for (id, text) in [
+        (&long, text.as_str()),
+        (&long, "only a.txt"),
+        (&lost, "only a.txt"),
+        (&sensitive, "password=example3"),
+    ] {
         let told = c.call("agent.steer", json!({"id": id, "text": text}));
         assert_eq!(told.unwrap()["delivery"], "queued");
     }
@@ -647,7 +653,7 @@ fn a_waiting_run_that_was_given_instructions_is_not_started_again_without_them()
         );
         run
     };
-    for id in [&begun, &long, &lost] {
+    for id in [&begun, &sensitive, &lost] {
         let run = settled(id);
         assert!(!run["route"].to_string().contains("waits on"), "{run}");
         let why = run["error"]["message"].as_str().unwrap();
@@ -659,26 +665,53 @@ fn a_waiting_run_that_was_given_instructions_is_not_started_again_without_them()
         );
         // What it was asked, and what is left of what it was told, stay with it.
         assert!(runs.join(id).join("request.json").is_file());
-        if id == &long {
-            let told = run["instructions"][0]["text"].as_str().unwrap();
-            assert!(text.starts_with(told) && !told.contains(limit), "{told}");
-        }
     }
-    // One that was told nothing still waits on, as the only new run.
+    let resumed = settled(&long);
+    let preview = resumed["instructions"][0]["text"].as_str().unwrap();
+    assert!(!preview.contains(limit) && preview.len() <= 200);
+    let route = resumed["route"].to_string();
+    let again = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+    let record: Value =
+        serde_json::from_slice(&fs::read(runs.join(&again).join("run.json")).unwrap()).unwrap();
+    assert_eq!(record["instructions"][0]["text"], text);
+    assert_eq!(record["instructions"][1]["text"], "only a.txt");
+    assert!(
+        !fs::read_to_string(runs.join(sensitive).join("run.json"))
+            .unwrap()
+            .contains("example3")
+    );
+    // An untouched request also waits on.
     let route = settled(&plain)["route"].to_string();
     let next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
     c.until(|n| n["params"]["id"] == *next && n["params"]["resume_at"] == hour);
     let all = c.call("agent.list", json!({})).unwrap()["runs"].take();
     let all = all.as_array().unwrap();
-    assert_eq!(all.len(), 5, "{all:?}");
+    assert_eq!(all.len(), 7, "{all:?}");
     let live: Vec<_> = all
         .iter()
         .filter(|r| r["status"] != "interrupted")
         .map(|r| (&r["id"], &r["task"], &r["status"]))
         .collect();
     let waits = (&json!(next), &json!("look later"), &json!("waiting"));
-    assert_eq!(live, [waits], "{all:?}");
+    assert_eq!(live.len(), 2);
+    assert!(live.contains(&waits), "{all:?}");
+    assert!(live.iter().any(|r| r.0 == &again));
     assert_eq!(rig.model_calls().len(), 1, "{:?}", rig.model_calls());
+    let owner: oms_core::types::ProcessId =
+        serde_json::from_value(record["owner"].clone()).unwrap();
+    assert_eq!(owner.pid as u32, c.child.id());
+    assert!(oms_core::process::is_alive(&owner));
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    fs::remove_file(rig.home.join("codex.limits")).unwrap();
+    rig.age("codex", 901);
+    let mut c = rig.serve();
+    let previous = c.call("agent.get", json!({"id":again})).unwrap();
+    let route = previous["run"]["route"].to_string();
+    let last = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
+    let done = c.wait(&last);
+    assert_eq!(done["instructions"][0]["delivery"], "in_prompt", "{done}");
+    assert_eq!(done["instructions"][1]["delivery"], "in_prompt", "{done}");
 }
 
 /// A run that waits an hour for the one plan it may use, and its directory.
@@ -1062,10 +1095,20 @@ fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_
     let late = waits("look at three", &rig.repo);
     let invalid = waits("bad reset time", &rig.repo);
     let barred = waits("look at four", &sub);
+    let private = c.run(
+        "write later",
+        json!({
+            "provider":"codex", "mode":"write", "verify":format!("test api_key={secret}")
+        }),
+    );
+    c.until(|n| n["params"]["id"] == *private && !n["params"]["resume_at"].is_null());
     killed(c);
 
     let read = |id: &str, name: &str| fs::read_to_string(runs.join(id).join(name)).unwrap();
     let load = |id: &str, name: &str| -> Value { serde_json::from_str(&read(id, name)).unwrap() };
+    for file in ["request.json", "run.json"] {
+        assert!(!read(&private, file).contains(&secret));
+    }
     fs::remove_file(runs.join(&gone).join("request.json")).unwrap();
     // The parser's own words would quote the task, which this file keeps as it was given.
     let mut kept = load(&broken, "request.json");
@@ -1107,6 +1150,7 @@ fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_
         ),
         (&invalid, "the saved reset time is invalid"),
         (&barred, "it could not be started again: invalid_request: "),
+        (&private, "the saved verify command was redacted"),
     ];
     let mut next = String::new();
     // The core that recovers them, and one that finds them settled.
@@ -1146,12 +1190,12 @@ fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_
         let route = run["route"].to_string();
         next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
         assert_eq!(c.wait(&next)["status"], "succeeded");
-        assert_eq!((listed(&mut c).len(), rig.model_calls().len()), (7, 1));
+        assert_eq!((listed(&mut c).len(), rig.model_calls().len()), (8, 1));
         killed(c);
     }
     // The command that lists them gives each its line.
     let out = String::from_utf8(rig.cli(&["agents"]).stdout).unwrap();
-    assert_eq!(out.lines().count(), 7, "{out}");
+    assert_eq!(out.lines().count(), 8, "{out}");
     let row = |id: &str| out.lines().find(|l| l.starts_with(id)).unwrap();
     for (id, cause) in causes {
         assert!(row(id).contains(cause), "{out}");
@@ -1392,13 +1436,13 @@ fn a_waiting_run_never_calls_an_instruction_queued_that_no_file_could_keep() {
         assert_eq!(run["status"], "interrupted", "{run}");
         (run["route"].to_string(), run["error"].to_string())
     };
-    for id in [&mended, &logged, &saved] {
+    for id in [&logged, &saved] {
         let (route, error) = route(id);
         assert!(!route.contains("waits on"), "{route}");
         assert!(error.contains("not started again without them"), "{error}");
     }
-    // No instruction text survived, but the hold alone prevents restarting without it.
-    for id in [&lost, &full] {
+    // A storage hold prevents a restart even after the instruction files are repaired.
+    for id in [&lost, &full, &mended] {
         let (route, error) = route(id);
         assert!(!route.contains("waits on"), "{route}");
         assert!(error.contains("automatic restart was blocked"), "{error}");
@@ -1624,6 +1668,39 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     })).unwrap()
         };
     assert_eq!(preview("other")["choices"][0]["provider"], "codex");
+    // Exact, equally accepted work. Simulate fewer seconds for the second
+    // route. The advisory ranking must not change the real first choice.
+    let mut tied = String::new();
+    for line in category.lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        if row["verdict"] == "rejected" {
+            row["verdict"] = json!("accepted");
+        }
+        if row["row"] == "run" && row["provider"] == "codex" {
+            row["created"] = json!(now - 15);
+        }
+        tied.push_str(&format!("{row}\n"));
+    }
+    rig.put(ledger, &tied);
+    let shadow = |kind: &str| {
+        rig.serve().call("route.resolve",json!({
+        "action":"ask","task":"compare","cwd":rig.repo,"requirements":{"task_kind":kind},"details":true
+    })).unwrap()
+    };
+    let tied = shadow("analysis");
+    assert_eq!(tied["choices"][0]["provider"], "codex", "{tied}");
+    let first = |p: &Value| {
+        p["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rank"] == 1)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(first(&tied)["shadow_rank"], 2, "{tied}");
+    assert!(first(&shadow("other"))["shadow_rank"].is_null());
+    rig.put(ledger, &category);
     let matched = preview("analysis");
     assert_eq!(matched["choices"][0]["provider"], "claude", "{matched}");
     // A third, unjudged login must neither erase the comparison nor be scored as a failure.
@@ -3876,14 +3953,15 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
     );
     rig.put("tmp/.keep", "");
     let head = rig.git(&["rev-parse", "HEAD"]);
-    let attempt = || {
+    let attempt = |skills: bool| {
         let mut c = rig.command();
         c.env("GIT_DIR", rig.repo.join(".git"))
             .env("TMPDIR", rig.home.join("tmp"));
-        let out = c
-            .args(["--json", "models", "--try", "loop/m"])
-            .output()
-            .unwrap();
+        c.args(["--json", "models", "--try", "loop/m"]);
+        if skills {
+            c.arg("--skills");
+        }
+        let out = c.output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         let steps: Value = serde_json::from_slice(&out.stdout).unwrap();
         let ok: Vec<_> = (0..3).map(|i| steps[i]["ok"] == true).collect();
@@ -3891,7 +3969,7 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
     };
     let fast = json!({"action":"ask","profile":"fast","task":"x","cwd":rig.repo});
     reply("`s += $1` became `s = $1`, which is correct.\nRight, prints 31");
-    let (ok, steps) = attempt();
+    let (ok, steps) = attempt(false);
     assert_eq!(ok, [false; 3], "{steps}");
     let refused = rig.serve().call("route.resolve", fast.clone()).unwrap_err();
     assert!(
@@ -3900,7 +3978,7 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
             .contains("every result of it was rejected")
     );
     reply("Prints Ada Ada. The change keeps the last number only.\nWrong, prints 31");
-    let (ok, steps) = attempt();
+    let (ok, steps) = attempt(false);
     assert_eq!(ok, [false, true, true], "{steps}");
     assert_eq!(steps[0]["why"], "its patch did not pass the check");
     assert_eq!(rig.git(&["rev-parse", "HEAD"]), head);
@@ -3943,4 +4021,53 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
     .unwrap();
     let refused = route(&mut c, "review", None).unwrap_err().to_string();
     assert!(refused.contains("no recent review with tools"), "{refused}");
+    // A short success never opens even a fast write. A structured response
+    // can pass one exercise and leave the rest failed or blocked.
+    let ask =
+        json!({"action":"delegate","mode":"write","profile":"fast","task":"x","cwd":rig.repo});
+    let refused = c.call("route.resolve", ask).unwrap_err().to_string();
+    assert!(
+        refused.contains("no recent patch with a passing check"),
+        "{refused}"
+    );
+    reply(r#"{"errors":4, "ok":2}"#);
+    let (_, skills) = attempt(true);
+    let rows = skills.as_array().unwrap();
+    assert_eq!(rows.len(), 9);
+    let passed: Vec<_> = rows
+        .iter()
+        .filter(|r| r["ok"] == true)
+        .map(|r| &r["kind"])
+        .collect();
+    assert_eq!(passed, [&json!("json")], "{skills}");
+    assert_eq!(rows[5]["why"], "fewer than two tool calls");
+    assert_eq!(rows[6]["tools"], 1);
+    assert!(rows[6]["config"].is_string());
+    assert!(rows[6]["input_tokens"].is_null());
+    assert_eq!(rows[8]["why"], "no checked change to continue");
+    let prompt = rig.read("task.pi");
+    assert!(prompt.contains("Use the requested output format exactly"));
+    assert!(!prompt.contains("Defects, one per line"));
+    assert!(!prompt.contains("with evidence and limits"));
+
+    let load = || rig.json(&["models", "--try", "loop/m", "--load"]);
+    let before = rig.model_calls().len();
+    reply("BUSY 3");
+    let rounds = load();
+    assert_eq!(rig.model_calls().len(), before + 15);
+    for (i, n) in [1, 2, 4, 8].iter().enumerate() {
+        assert_eq!(rounds[i]["requests"], *n);
+        assert_eq!(rounds[i]["passed"], *n);
+        assert_eq!(rounds[i]["results"].as_array().unwrap().len(), *n as usize);
+        assert!(rounds[i]["server_interval"].is_null());
+    }
+    reply("WRONG");
+    let failed = rig.cli(&["models", "--try", "loop/m", "--load"]);
+    assert!(!failed.status.success());
+    assert_eq!(
+        rig.model_calls().len(),
+        before + 16,
+        "stop after a failed round"
+    );
+    assert_eq!(rig.git(&["status", "--porcelain"]), "");
 }

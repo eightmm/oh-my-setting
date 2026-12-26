@@ -65,6 +65,7 @@ export type NoteAssessment = { confidence: "user_backed" | "inferred" | "recheck
 
 export const SCHEDULE_STATES = ["active", "paused", "done", "cancelled", "expired", "failed"] as const;
 export const SCHEDULE_OUTCOMES = ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"] as const;
+export const RUN_CONDITIONS = ["completed","succeeded","failed","cancelled","artifacts_verified"] as const;
 export const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 
 /** When a schedule fires; times are seconds since the epoch, `daily` the local clock's `HH:MM`. */
@@ -73,6 +74,8 @@ export type When =
 	| { kind: "every"; minutes: number; from: number }
 	| { kind: "daily"; at: string; days: (typeof DAYS)[number][] }
 	| { kind: "after_run"; run: string }
+	| { kind: "watch"; event: string }
+	| { kind: "after_outcome"; run: string; on: (typeof RUN_CONDITIONS)[number] }
 	| { kind: "ci"; on: "done" | "failed"; commit: string };
 
 export interface Fire {
@@ -102,6 +105,7 @@ export interface Schedule {
 	created_at: number;
 	ended_at: number | null;
 	next_due: number | null;
+	sample?: { checked: number; positive: number | null };
 	fires: number;
 	history: Fire[];
 	/** Fires the session has not been told of yet, by due time. */
@@ -118,6 +122,8 @@ export interface ScheduleRequest {
 	daily?: string;
 	days?: (typeof DAYS)[number][];
 	after_run?: string;
+	after_condition?: (typeof RUN_CONDITIONS)[number];
+	watch?: string;
 	ci?: "done" | "failed";
 	until?: string | number;
 	remind?: string;
@@ -156,6 +162,7 @@ interface WorkspacePoint {
 }
 
 export interface Run {
+	request_root?: string;
 	id: string;
 	action: (typeof RUN_ACTIONS)[number];
 	mode: "read_only" | "write";
@@ -176,6 +183,7 @@ export interface Run {
 	finished_at: number | null;
 	activity: string | null;
 	summary: string;
+	focus?: { text: string; folded: number };
 	findings: { severity: string; text: string }[];
 	evidence: string[];
 	tools: number;
@@ -194,6 +202,7 @@ export interface Run {
 	verdict: (typeof VERDICTS)[number] | null;
 	/** When its patch was put in through OMS and not taken out since. */
 	applied_at?: number;
+	partially_applied?: boolean;
 	/** Of a job. `log` is the file with its output once it has ended. */
 	name: string | null;
 	exit_code: number | null;
@@ -211,6 +220,16 @@ export interface Run {
 	resume_at?: number | null;
 	/** How the `verify` command of a write run ended in its copy. */
 	verified?: { command: string; passed: boolean; exit_code: number | null; tail: string; hint?: string };
+	/** The requested check has no result. Older cores omit this. */
+	verify_pending?: boolean;
+	handoff?: string;
+	notes?: {
+		reported_checks: string[];
+		unresolved: string[];
+		limitations: string[];
+		suggested_next_steps: string[];
+		question: { id: string; text: string; needs_user: boolean; answered_by: string | null } | null;
+	};
 	/** What the caller added while it was queued or at work, and how far each got; absent from a core built before they were added, which Pi can keep over /reload. */
 	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
 	/** The `seq` of the last entry of its event log; absent from a core built before the log. */
@@ -231,6 +250,7 @@ export interface Run {
 export interface Group {
 	id: string;
 	kind: "independent" | "batch";
+	retry_of?: string;
 	task: string;
 	session: string | null;
 	status: "running" | "done" | "cancelled" | "interrupted";
@@ -240,6 +260,7 @@ export interface Group {
 		scope: string[];
 		after: number[];
 		runs: string[];
+		reused_from?: string;
 		state: "waiting" | "running" | "succeeded" | "failed" | "blocked" | "cancelled" | "interrupted";
 		error: Failure | null;
 		outside: string[];
@@ -278,6 +299,7 @@ export interface TerminalSession {
 
 /** What goes on in one project, its linked worktrees included. */
 export interface Project {
+	actions?: { id: string; at: number; priority: number; next: string; line: string }[];
 	/** The main worktree; for a remote job whose project is not seen here, the key of its copies there. */
 	root: string;
 	name: string;
@@ -293,13 +315,18 @@ type Verification = "unverified" | "valid" | "stale" | "inconclusive" | "failed"
 
 export interface CheckTurn { id: string; turn: number }
 
+export interface RemoteCheck {
+	artifacts_verified?: boolean;
+	benchmark?: { report: string; metric: string; min?: number | null; max?: number | null };
+}
+
 export interface Goal {
 	id?: string;
 	check_run?: string;
 	objective: string;
 	check: string | null;
 	ci: boolean;
-	items: { text: string; command: string | null; worker?: string; done: boolean; evidence: string | null; verified: boolean; run?: string | null; verification?: Verification }[];
+	items: { text: string; command: string | null; worker?: string; remote?: RemoteCheck; proof?: { run: string; attempt: number | null; head: string; tree: string; value: number | null; checksum: string | null }; done: boolean; evidence: string | null; verified: boolean; run?: string | null; verification?: Verification }[];
 	stop_when: string | null;
 	cwd: string;
 	state: "active" | "paused" | "met" | "stopped";
@@ -329,7 +356,7 @@ export type GoalOp =
 			check?: string;
 			ci?: boolean;
 			/** A criterion with a command is verified by a run of it; without one it can only be claimed. */
-			criteria?: { text: string; command?: string; worker?: string }[];
+			criteria?: { text: string; command?: string; worker?: string; remote?: RemoteCheck }[];
 			stop_when?: string;
 			turns?: number;
 			tokens?: number;
@@ -424,6 +451,7 @@ export interface Provider {
 export type Support = "supported" | "unsupported" | "experimental" | "unknown" | "unavailable" | "verified";
 
 export interface RunRequest {
+	request_root?: string;
 	action: (typeof ACTIONS)[number];
 	task: string;
 	cwd: string;
@@ -435,6 +463,9 @@ export interface RunRequest {
 	mode?: Run["mode"];
 	timeout_secs?: number;
 	continue_run?: string;
+	reply_to?: string;
+	/** Set by a user dialog, never a tool argument. */
+	answer_confirmed?: boolean;
 	base?: string;
 	/** For a write run: a command run in its copy afterwards. */
 	verify?: string;
@@ -458,6 +489,7 @@ export interface Changes {
 
 /** The patch of a write run to look at; `cut` bytes at its end are not in `text`. */
 export interface Patch {
+	tree?: string | null;
 	files: Changes["files"];
 	text: string;
 	cut: number;
@@ -478,6 +510,7 @@ export interface Change {
 	total: number;
 	left_out: string[];
 	gone: boolean;
+	kept_until?: number;
 }
 
 /** What a status line shows of a repository; `name` is null outside one. */
@@ -525,6 +558,7 @@ export interface Hosted {
 		/** Of that commit. */
 		checks: CheckState;
 		review: "approved" | "changes_requested" | "review_required" | null;
+		threads?: number;
 		unresolved: number;
 		/** When somebody else last reviewed, or a person commented. */
 		remarked_at: string | null;
@@ -559,6 +593,9 @@ export interface Machine {
 /** A command or Slurm job of this project on another computer. */
 export interface Work {
 	id: string;
+	/** The approved background command that launched this run, for goal evidence. */
+	launcher?: string;
+	intent?: string;
 	machine: string;
 	command: string;
 	started_at: number;
@@ -568,6 +605,7 @@ export interface Work {
 	changed: number;
 	/** Files and submodules that did not go along. This and the next seven are absent from older cores. */
 	left_out?: number;
+	cancelled?: boolean;
 	/** The same job, which had not ended when the user asked for another. */
 	again_of?: string | null;
 	/** Both by that machine's clock. */
@@ -672,23 +710,29 @@ export interface RouteRow {
 	evidence_28d?: RouteEvidence | null;
 }
 
+type Receipt = { receipt?: { request_id: string; leaf: string; notify: boolean } };
+type Branch = { session: string; cwd: string; leaves: string[] };
+
 export interface Methods {
+	"delivery.pending": [Branch, { events: string[] }];
+	"delivery.ack": [Branch & { ids: string[] }, { acknowledged: string[] }];
 	/** `models`: each account's models as the core shows them; absent from a core built before it. */
-	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[] }];
+	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[]; scope?: string }];
 	/** A dry run: who would run, and why, with no model asked. */
 	"route.resolve": [RunRequest & { details?: boolean }, { candidates: Candidate[]; parallel_peers?: string[]; routes?: RouteRow[]; refusal?: string; total?: number }];
-	"agent.run": [RunRequest, { run: Run; duplicate: boolean }];
-	"agent.wait": [{ id: string }, { run: Run }];
+	"agent.run": [RunRequest & Receipt, { run: Run; duplicate: boolean }];
+	"agent.wait": [{ id: string; timeout_secs?: number; until?: "end" | "change" }, { run: Run; wait?: "changed" | "ended" | "timeout" }];
 	"agent.get": [{ id: string }, { run: Run }];
 	/** `cwd`: only runs of the project that holds it, with its worktrees. */
 	"agent.list": [{ session?: string; cwd?: string; limit?: number }, { runs: Run[] }];
 	/** Each project with something in the last week: counts, states and run ids, never a task. */
-	"projects.overview": [{ cwd: string; sessions?: TerminalSession[] }, { projects: Project[] }];
+	"projects.overview": [{ cwd: string; with?: string[]; sessions?: TerminalSession[] }, { projects: Project[] }];
 	"agent.result": [
-		{ id: string; check_workspace?: boolean },
+		{ id: string; check_workspace?: boolean; files?: number },
 		{
 			run: Run;
 			text: string;
+			next_page?: number;
 			workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded";
 			/** The verifies that named it with `of`. */
 			checked_by?: { id: string; provider: string | null; model: string | null; status: RunStatus; independence: string | null }[];
@@ -706,7 +750,7 @@ export interface Methods {
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"agent.withdraw": [{ session: string; account?: string }, { runs: Run[] }];
 	"job.start": [
-		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean; goal_check?: CheckTurn },
+		Receipt & { request_root?: string; command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean; goal_check?: CheckTurn },
 		{ run: Run },
 	];
 	/** `job`: a look before a background command, which starts no turn. */
@@ -726,9 +770,10 @@ export interface Methods {
 	];
 	/** Where a job of `cwd` with these needs could go, as observations; `data` is SET@VERSION. */
 	"machines.fit": [
-		{ cwd: string; machine?: string; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
-		{ machines: unknown[]; text: string },
+		{ cwd: string; machine?: string; local?: boolean; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
+		{ machines: { name: string; eligible: boolean | null; why: string[]; unknown: string[]; observed_at: number | null }[]; text: string },
 	];
+	"history.keep": [{ cwd: string; id: string; release: boolean }, { kept_until: number | null }];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
 	"history.record": [
 		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },
@@ -736,12 +781,12 @@ export interface Methods {
 	];
 	"history.show": [{ cwd: string; id: string; files?: string[] }, Pick<Change, "files" | "total" | "left_out"> & { text: string }];
 	"history.undo": [
-		{ cwd: string; id: string; files?: string[]; forward?: boolean; dry_run?: boolean; session?: string },
+		{ cwd: string; id: string; files?: string[]; expected_tree?: string; forward?: boolean; dry_run?: boolean; session?: string },
 		Pick<Change, "files" | "total" | "left_out"> & { entry: Change | null; conflicts: string[]; already: boolean; review?: string; new_modes: string[] },
 	];
 	"agent.verdict": [{ id: string; verdict: (typeof VERDICTS)[number] }, { run: Run }];
-	"agent.independent": [{ request: RunRequest; accounts: string[] }, GroupReport];
-	"agent.batch": [{ request: RunRequest; tasks: Part[] }, GroupReport];
+	"agent.independent": [Receipt & { request: RunRequest; accounts: string[] }, GroupReport];
+	"agent.batch": [Receipt & { request: RunRequest; tasks: Part[]; retry_of?: string }, GroupReport];
 	/** `wait` until it ends; `cancel` stops what still runs. */
 	"agent.group": [{ id: string; wait?: boolean; cancel?: boolean }, GroupReport];
 	"goal.get": [{ session: string; cwd?: string }, { goal: Goal | null; elsewhere: boolean }];
@@ -760,7 +805,12 @@ export interface Methods {
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
 	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
-	"usage.summary": [{ since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
+	"usage.turn": [
+		{ request_root: string; id: string; started_ms: number; finished_ms: number; model: string; compaction: boolean;
+			usage?: { input: number; output: number; cacheRead: number; cacheWrite: number } },
+		{ recorded: boolean; budget?: string },
+	];
+	"usage.summary": [{ request_root?: string; since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
 	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
 	"schedule.set": [
 		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean },
@@ -769,7 +819,7 @@ export interface Methods {
 	/** With `session` and `cwd`, the core tells that session of fires from now on; with `id`, that one with all its fires. */
 	"schedule.list": [
 		{ session?: string; cwd?: string; all?: boolean; id?: string },
-		{ schedules: Schedule[]; timer: { unit: string; armed: boolean; note: string | null } },
+		{ schedules: Schedule[]; timer: { unit: string; armed: boolean; note: string | null; survival?: string; startup?: boolean } },
 	];
 }
 

@@ -8,7 +8,7 @@ import { Catalog } from "./catalog.ts";
 import { type Core, findCore, panelSnapshot } from "./core.ts";
 import * as format from "./format.ts";
 import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession, type UsageGroup } from "./protocol.ts";
-import { Diff, detail, heading } from "./review.ts";
+import { Diff, detail, heading, visible } from "./review.ts";
 import { fireLine, line, work } from "./schedule.ts";
 import { ICONS } from "./view.ts";
 
@@ -16,6 +16,8 @@ export const TABS = ["agents", "projects", "providers", "models", "memory", "sch
 /** The projects tab reads files only, so it may look again this often. */
 const PROJECTS_MS = 5000;
 export type Tab = (typeof TABS)[number];
+type Selection = { files: [string]; expected_tree: string };
+export type Revision = { id: string } & NonNullable<ReturnType<Diff["selection"]>>;
 
 export interface HubHost {
 	core: Pick<Core, "call">;
@@ -32,6 +34,7 @@ export interface HubHost {
 	rows(): number;
 	redraw(): void;
 	done(): void;
+	revise?(revision: Revision): void;
 }
 
 /** OMS's terminal sessions here, as `oms sessions` lists them; none where it cannot say. */
@@ -81,7 +84,7 @@ export class Hub implements Component {
 	/** The run to compare the selected one with. */
 	private marked: string | undefined;
 	/** The run the next key decides about. */
-	private asking: { run: Run; apply: boolean } | undefined;
+	private asking: { run: Run; apply: boolean; selection?: Selection } | undefined;
 	private projects: Project[] = [];
 	private project = 0;
 	/** The project whose runs the agents tab lists, chosen in the projects tab. */
@@ -100,6 +103,8 @@ export class Hub implements Component {
 	/** What an action did, shown until the next key. */
 	private said: string | undefined;
 	private top = 0;
+	/** A slow preview cannot solicit confirmation for an earlier key. */
+	private input = 0;
 	private follow = true;
 	private timer: NodeJS.Timeout | undefined;
 	private busy = false;
@@ -307,9 +312,11 @@ export class Hub implements Component {
 		return visibleWidth(full) <= width ? [full] : [question, ...wrapTextWithAnsi(`y ${yes} · n no`, Math.max(1, width))];
 	}
 
-	private question({ run, apply }: NonNullable<Hub["asking"]>, width: number): string[] {
-		const failed = run.verified?.passed === false ? "Its verify command failed. " : "";
-		const target = apply ? `${failed}Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
+	private question({ run, apply, selection }: NonNullable<Hub["asking"]>, width: number): string[] {
+		const replaced = run.verdict === "superseded" ? `${format.SUPERSEDED} ` : "";
+		const warning = format.checkWarning(run);
+		const failed = warning ? `Its verify command ${warning}. ` : "";
+		const target = selection ? `${replaced}${failed}Apply only ${visible(selection.files[0])} from ${run.id}? Recheck separately.` : apply ? `${replaced}${failed}Apply patch ${run.id} to ${format.clean(run.cwd)}?` : `Verdict on ${run.id}:`;
 		const help = apply ? "y apply · any other key: no" : "y accepted · n rejected · any other key: none";
 		const full = `${target} ${help}`;
 		if (visibleWidth(full) <= width) return [full];
@@ -318,9 +325,23 @@ export class Hub implements Component {
 		return [target, ...wrapTextWithAnsi(short, Math.max(1, width))];
 	}
 
-	/** All of the patch or nothing; the history records it, so it can be undone. */
-	private async adopt({ id, cwd }: Run): Promise<void> {
-		const done = await this.host.core.call("history.undo", { cwd, id, forward: true });
+	private async selectFile(run: Run, diff: Diff): Promise<void> {
+		const issued = this.input;
+		const position = diff.selection(this.top);
+		if (!position) throw new Error("Open a complete file from a patch with a recorded tree first.");
+		const selection: Selection = { files: [position.path], expected_tree: position.tree };
+		const preview = await this.host.core.call("history.undo", { cwd: run.cwd, id: run.id, forward: true, dry_run: true, ...selection });
+		if (this.closed || issued !== this.input || this.reader?.diff !== diff || diff.selection(this.top)?.path !== position.path) return;
+		if (preview.review) throw new Error(preview.review);
+		if (preview.conflicts.length) throw new Error(`Later edits conflict in ${preview.conflicts.join(", ")}.`);
+		if (preview.already) throw new Error("The file already has this change.");
+		if (preview.total !== 1 || preview.files[0]?.path !== position.path) throw new Error("The selection changed. Open the diff again.");
+		this.asking = { run, apply: true, selection };
+	}
+
+	/** The history checks again at application time and records exactly what changed. */
+	private async adopt({ id, cwd }: Run, selection?: Selection): Promise<void> {
+		const done = await this.host.core.call("history.undo", { cwd, id, forward: true, ...selection });
 		if (done.entry) this.said = `Applied as ${done.entry.id}. To take it back, say so in the chat.`;
 		else if (done.already) this.said = "The files already have this change.";
 		else throw new Error(`Nothing was changed: later edits are in the way in ${done.conflicts.join(", ")}.`);
@@ -349,6 +370,7 @@ export class Hub implements Component {
 
 	handleInput(data: string): void {
 		if (this.closed) return;
+		this.input++;
 		this.problem = this.said = undefined;
 		const ending = this.ending;
 		this.ending = false;
@@ -390,11 +412,11 @@ export class Hub implements Component {
 			return this.host.redraw();
 		}
 		if (this.asking) {
-			const { run, apply } = this.asking;
+			const { run, apply, selection } = this.asking;
 			const { id } = run;
 			this.asking = undefined;
 			const verdict = key("y") ? "accepted" : key("n") ? "rejected" : undefined;
-			if (apply && key("y")) this.act(this.adopt(run));
+			if (apply && key("y")) this.act(this.adopt(run, selection));
 			else if (!apply && verdict) this.act(this.host.core.call("agent.verdict", { id, verdict }));
 			return this.host.redraw();
 		}
@@ -459,6 +481,14 @@ export class Hub implements Component {
 		} else if (key("x") && this.tab === "agents") {
 			const id = this.reader?.run ?? this.current?.id;
 			if (id) this.act(this.cancel(id));
+		} else if (this.reader?.diff && this.host.revise && key("r")) {
+			const run = this.runs.find((r) => r.id === this.reader?.run);
+			const position = this.reader.diff.selection(this.top);
+			if (!position) this.problem = "Open a complete file from a patch with a recorded tree first.";
+			else if (run?.patch && !run.of && !isLive(run)) this.host.revise({ id: run.id, ...position });
+		} else if (this.reader?.diff && key("f")) {
+			const run = this.runs.find((r) => r.id === this.reader?.run);
+			if (run?.patch && !run.of && !isLive(run)) this.act(this.selectFile(run, this.reader.diff));
 		} else if (this.reader?.diff && key("n", "p")) {
 			this.top = this.reader.diff.jump(this.top, key("n") ? 1 : -1);
 		} else if (this.tab === "agents" && key("d", "m", "v", "a")) {
@@ -492,12 +522,11 @@ export class Hub implements Component {
 		const active = theme.bold(theme.fg("accent", `› ${label(this.tab)}`));
 		const tabs = TABS.map((tab) => tab === this.tab ? active : theme.fg("dim", label(tab))).join("  ");
 		const run = this.current;
-		// A patch whose verify command failed is not offered; `a` still applies it. What a
-		// verify of a run wrote is never applied.
-		const apply = run?.verified?.passed === false || run?.of ? "" : "a apply · ";
+		// Superseded patches and failed checks get a warning on `a`. A verifier's patch cannot be applied.
+		const apply = run && (run.verdict === "superseded" || format.checkWarning(run) || run.of) ? "" : "a apply · ";
 		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
 		const keys = this.reader?.diff
-			? `↑↓ scroll · n/p file · ${apply}v verdict · esc back`
+			? `↑↓ scroll · n/p file · ${this.host.revise && !run?.of ? "r revise · " : ""}${apply ? "f apply file · " : ""}${apply}v verdict · esc back`
 			: this.reader
 				? this.reader.run ? "↑↓ scroll · end follow · x cancel · esc back" : "↑↓ scroll · esc back"
 				: width < 70 && (this.tab === "models" || this.tab === "providers")
@@ -577,11 +606,12 @@ export class Hub implements Component {
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}
 
-	/** Two lines a project: what waits and goes on, then where and who is there. Counts and states only. */
+	/** Only the selected project expands. Never include task or worker text. */
 	private overview(width: number): string[] {
 		const { theme } = this.host;
 		if (!this.projects.length) return [` ${theme.fg("dim", this.message)}`];
-		const size = Math.max(1, Math.floor(this.page / 2));
+		const next = (this.projects[this.project]?.actions ?? []).slice(0, Math.max(0, Math.min(3, this.page - 2)));
+		const size = Math.max(1, Math.floor((this.page - next.length) / 2));
 		const start = Math.min(Math.max(0, this.project - size + 1), Math.max(0, this.projects.length - size));
 		return this.projects.slice(start, start + size).flatMap((p, i) => {
 			const mark = start + i === this.project ? theme.fg("accent", "›") : " ";
@@ -590,7 +620,8 @@ export class Hub implements Component {
 			const sessions = p.sessions.map((s) => `${format.clean(s.name)}${s.terminals ? "" : " (not shown)"}`).join(", ");
 			const below = [format.clean(p.root), sessions ? `sessions: ${sessions}` : ""].filter(Boolean).join(" · ");
 			const summary = p.needs_you ? theme.fg("warning", p.summary) : theme.fg("muted", p.summary);
-			return [` ${mark} ${flag} ${name}  ${summary}`, truncateToWidth(`     ${theme.fg("dim", below)}`, width)];
+			return [` ${mark} ${flag} ${name}  ${summary}`, truncateToWidth(`     ${theme.fg("dim", below)}`, width),
+				...(start + i === this.project ? next.map((a) => truncateToWidth(`     ${format.clean(a.line)}`, width)) : [])];
 		});
 	}
 
@@ -638,7 +669,7 @@ export class Hub implements Component {
 		const size = Math.max(10, width - 2);
 		const lines = diff ? diff.render(size) : text.trimEnd().split("\n").flatMap((l) => wrapTextWithAnsi(l, size));
 		// A short last file can still be brought to the top.
-		const last = Math.max(0, lines.length - this.page, diff?.files.at(-1) ?? 0);
+		const last = Math.max(0, lines.length - this.page, diff?.files.at(-1) ?? 0, diff?.lastHunk ?? 0);
 		this.top = this.follow ? last : Math.min(last, Math.max(0, this.top));
 		if (this.reader?.offset !== undefined && this.top === last) this.follow = true;
 		return lines.slice(this.top, this.top + this.page).map((l) => ` ${l}`);

@@ -59,6 +59,7 @@ case "$me $*" in
     echo '{"status":"not_ready"}'
     exit 1 ;;
 "pi auth check"*) answer "pi.auth.$4" '{"status":"not_ready"}'; [ -f "$HOME/pi.auth.$4" ] || exit 1; exit ;;
+"pi --mode rpc --no-approve --no-session"*) ;;
 "pi --mode rpc"*" -e "*)
     # Lists the command of the worker extension, unless it is missing or broken.
     read -r _
@@ -78,8 +79,8 @@ case "$me $*" in
 esac
 
 env >"$HOME/env.$me"
-# claude reads messages until its input ends; the others read one task.
-if [ "$me" = claude ]; then IFS= read -r task; else task=$(cat); fi
+# claude and pi read one message per line; the others read one task.
+if [ "$me" = claude ] || [ "$me" = pi ]; then IFS= read -r task; else task=$(cat); fi
 printf '%s\n' "$task" >"$HOME/task.$me"
 
 # SERVED=model in the task: what agy says it served.
@@ -190,7 +191,12 @@ huge)
     say "$long"; end "$long" ;;
 clean) begin; sleep 1; say "NO FINDINGS"; end "NO FINDINGS" ;;
 secret) begin; say "found $(cat "$HOME/secret")"; end "found $(cat "$HOME/secret")" ;;
+firstline) begin; sed -i '1s/.*/first/' a.txt; say "edited"; end "edited" ;;
+lastline) begin; sed -i '$s/.*/last/' a.txt; say "edited"; end "edited" ;;
 edit) begin; echo "by $me" >"made-by-$me"; echo changed >a.txt; say "edited"; end "edited" ;;
+question|userquestion) begin; audience=technical; [ "$mode" != userquestion ] || audience=user
+    text="Need a decision.\nCheck: claimed passed\nUnresolved: runtime\nLimit: no input\nNext: retry\nQuestion ($audience): use A or B?"
+    say "$text"; end "$text" ;;
 look) begin; text="a.txt: $(cat a.txt) made: $(ls made-by-* 2>/dev/null | tr '\n' ' ')"; say "$text"; end "$text" ;;
 ignored) begin; mkdir -p config; echo made >config/settings
     # A repository whose settings run a program when Git looks at it.
@@ -201,7 +207,11 @@ ignored) begin; mkdir -p config; echo made >config/settings
     mkdir -p taken/.git.left-out/full && echo x >taken/.git.left-out/full/x
     say "made it"; end "made it" ;;
 # Each PUT=path in the task gets a line of its own; flaky crashes the first time.
-put|flaky)
+put|flaky|gateput)
+    if [ "$mode" = gateput ]; then
+        n=1200
+        while [ ! -e "$HOME/open" ]; do n=$((n-1)); [ "$n" -gt 0 ] || exit 1; sleep 0.05; done
+    fi
     if [ "$mode" = flaky ] && [ ! -e "$HOME/crashed" ]; then : >"$HOME/crashed"; kill -SEGV $$; fi
     begin
     for at in $(printf '%s\n' "$task" | grep -o 'PUT=[A-Za-z0-9./_-]*'); do
@@ -209,6 +219,14 @@ put|flaky)
         printf '%s\n' "$task" | cksum | cut -d' ' -f1 >"$at"
     done
     say "put"; end "put" ;;
+findings)
+    begin
+    text='Review done.\n- [low] cache.rs:2 duplicate claim\n- [low] a.txt:1 harmless detail\n- [low] b.txt:4 repeated wording in the documentation should use the conventional spelling\n- [low] c.txt:2 last detail in the documentation could use a shorter description\n- [medium] z.txt:3 odd input\n- [medium] z.txt:3 another issue\n- [critical] cache.rs:2 duplicate claim\n- [high] check.rs:5 must fix\nLimit: no GPU'
+    say "$text"; end "$text" ;;
+symbols)
+    begin
+    text='- [low] a.txt:1 call choose_value() here\n- [high] b.txt:1 not_choose_value()'
+    say "$text"; end "$text" ;;
 other)
     begin
     text='Risky.\n- [low] a.txt:1 wrong greeting\n- [high] b.txt:3 race'

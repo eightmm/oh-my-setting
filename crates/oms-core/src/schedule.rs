@@ -27,13 +27,15 @@ use tokio::sync::{Notify, mpsc};
 mod clock;
 mod dispatch;
 mod timer;
+mod watch;
+pub(crate) use watch::validate as validate_watch;
 
 use clock::clock;
-pub use clock::{CiOn, Day, Offset, When, local_offset, moment};
+pub use clock::{CiOn, Day, Offset, RunOn, When, local_offset, moment};
 pub use dispatch::{Going, Seen, Start, claim, quiet, tick};
 use dispatch::{next_look, pass};
 pub(crate) use timer::hand_over;
-pub use timer::{Timer, arm, armed, rearm, settled, timer};
+pub use timer::{Timer, arm, armed, rearm, restore, settled, startup, timer};
 
 const SCHEMA: u32 = 1;
 /// Schedules that have not ended, at most.
@@ -155,6 +157,8 @@ pub struct Schedule {
     pub created_at: i64,
     pub ended_at: Option<i64>,
     pub next_due: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sample: Option<watch::Sample>,
     pub fires: u32,
     pub history: Vec<Fire>,
     /// Fires its session has not been told of, by due time.
@@ -307,6 +311,10 @@ pub struct Add {
     #[serde(default)]
     pub days: Vec<Day>,
     pub after_run: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_condition: Option<RunOn>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub watch: Option<String>,
     pub ci: Option<CiOn>,
     #[serde(skip_serializing)]
     pub until: Option<Moment>,
@@ -371,6 +379,9 @@ fn new_id() -> String {
 /// The schedule a request would store; nothing is stored.
 pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule> {
     let cwd = crate::directory(&add.cwd)?;
+    if add.after_condition.is_some() && add.after_run.is_none() {
+        return Err(Failure::invalid("after_condition needs after_run"));
+    }
     let given = [
         add.at.is_some(),
         add.in_minutes.is_some(),
@@ -378,10 +389,11 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
         add.daily.is_some(),
         add.after_run.is_some(),
         add.ci.is_some(),
+        add.watch.is_some(),
     ];
     if given.iter().filter(|g| **g).count() != 1 {
         return Err(Failure::invalid(
-            "say when with exactly one of at, in_minutes, every_minutes, daily, after_run or ci",
+            "say when with exactly one of at, in_minutes, every_minutes, daily, after_run, watch or ci",
         ));
     }
     if !add.days.is_empty() && add.daily.is_none() {
@@ -426,8 +438,21 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
             at: format!("{h:02}:{m:02}"),
             days,
         }
+    } else if let Some(event) = &add.watch {
+        if add.remind.is_none() {
+            return Err(Failure::invalid("watch takes a reminder only"));
+        }
+        let event = words("watch", event, 200)?;
+        watch::parse(&event)?;
+        When::Watch { event }
     } else if let Some(run) = &add.after_run {
-        When::AfterRun { run: run.clone() }
+        match add.after_condition.unwrap_or_default() {
+            RunOn::Completed => When::AfterRun { run: run.clone() },
+            on => When::AfterOutcome {
+                run: run.clone(),
+                on,
+            },
+        }
     } else {
         let on = add.ci.unwrap_or(CiOn::Done);
         let commit = facts
@@ -472,6 +497,9 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
     if until.is_some_and(|u| u <= now) {
         return Err(Failure::invalid("`until` has passed"));
     }
+    if add.watch.is_some() && until.is_some_and(|u| u > now + DEFAULT_END) {
+        return Err(Failure::invalid("watch can last up to seven days"));
+    }
     let agent = matches!(action, Do::Agent { .. });
     // Nothing spends or polls for ever by default.
     let until =
@@ -501,6 +529,7 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
         created_at: now,
         ended_at: None,
         next_due,
+        sample: None,
         fires: 0,
         history: Vec::new(),
         pending: Vec::new(),
@@ -616,6 +645,7 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
                         "resuming it needs the user's yes in a dialog",
                     ));
                 }
+                s.sample = None;
                 s.state = State::Active;
                 // A time that passed while it was paused fires once; a repeat goes on from now.
                 if s.when.recurring() && s.next_due.is_some_and(|d| d < now) {

@@ -46,6 +46,7 @@ Set `tmux = false` in [settings](docs/providers.md#settings) to disable this beh
 oms                  # in the project: the session that is open there, or a new one
 oms sessions         # all that are open, the last used first
 oms projects         # what runs, waits or failed in each project, and what waits for you
+oms projects --with ../api  # show only these checkouts, including local Git changes
 oms status --usage --by model  # ended runs and plan readings over the last week
 oms --session NAME   # one of them, from any directory
 oms --view           # only look; also with --session
@@ -116,6 +117,9 @@ Ask in plain words; the agent finds and uses the right tool itself:
   keep the whole conversation running or guarantee survival across a reboot.
 - "Remind me when CI finishes" or "Check CI every morning": Pi asks for approval
   before [scheduling](docs/architecture.md#schedules) recurring reminders or agent work.
+  On Linux, `oms schedule startup` opts into restoring pending agent schedules
+  when your systemd user manager next starts. Remove with `oms schedule startup --remove`.
+  Ask Pi what survives a disconnect or reboot to see the current timer and reconnect options.
 - "How is everything going?": repository, checks and pull request, agents, limits and context use.
 - "Push this and fix it if CI fails", "handle the review remarks when they come": it waits in
   the background and goes on when there is something to do. Needs [`gh`](https://cli.github.com), logged in.
@@ -128,7 +132,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
   stay in the Agent Hub.
 - "Split the change, then test the parts together before I apply them": ask for a
   [checked batch](docs/architecture.md#groups-of-runs). A failed integration test
-  leaves the individual patches available for review, not a combined patch to apply.
+  leaves the individual patches available for review. Ask to retry the affected
+  parts and their dependents, keeping successful independent patches.
 - "Remember that this project uses uv", "forget that": a short note for later sessions of this
   project, this machine or every project. It asks you first for a preference or decision, for a
   note beyond this project and before deleting one; the code wins over a note.
@@ -172,7 +177,7 @@ tmux's setting alone); with mouse mode most terminals select text with Shift hel
 
 | Pi command or shortcut | What it does |
 |---|---|
-| `/oms`, `alt+a` | Agent Hub: every recent run, reports, live transcripts, diffs; apply, judge or cancel |
+| `/oms`, `alt+a` | Agent Hub with reports and transcripts. In a diff, `n/p` selects a file, `f` previews applying it and `r` requests a revision |
 | `/oms quota`, `/oms models`, `/oms doctor` | limits, models (current releases; `/oms models all` expands variants), login and probe details |
 | `/oms use codex-work` | use another of your accounts for that provider; `/oms use codex` goes back |
 | `/oms paid`, `/oms paid off` | which paid accounts you agreed to for this session; withdraw that |
@@ -207,8 +212,11 @@ oms agents                                       # recent runs and their IDs
 oms result ID --patch                            # inspect a worker's patch
 oms schedule                                     # list work scheduled in Pi
 oms status --usage --days 30 --by login           # group by provider, login, model or action
+oms result ID --recheck 'cargo test'             # isolated check on the current files plus the patch
 oms ci                                           # waits for GitHub's checks of this commit
 oms ci --now                                     # checks, failed logs and open threads
+oms ci --pr 42 --follow                          # watch successive heads until closure
+oms ci --pr 42 --follow --reviewer               # independent review, revisions only
 oms machines                                     # registered hosts, remote runs and where their results are
 oms machines --discover                          # devices of your Tailscale network
 oms on lab -- make bench                         # run on a registered host named lab
@@ -218,10 +226,14 @@ oms bench NAME --metric M -- make bench          # records M with the code, comp
 
 A write run works in a disposable copy and returns a patch. Nothing is applied
 for you. `--continue` goes on with one that ran out of time or failed its check, also with
-another `--provider`. Skills in `~/.agents/skills` serve Pi and the claude, codex and agy
+another `--provider`. It keeps the original check even if the worker stopped before
+running it. Use `--verify` to replace the check or supply one that was redacted.
+Skills in `~/.agents/skills` serve Pi and the claude, codex and agy
 workers alike. A review is handed `git status --short` and the diff, cut after 60 kB with
-every changed file still named. Files that look like secrets (`.env`, keys) are named
-but left out.
+a warning about anything omitted. Files that look like secrets (`.env`, keys) are named
+but left out. For a fixed range like `origin/main...FETCH_HEAD`, the reviewer reads
+a detached copy of the target. `oms result ID --files 1` lists the first 100 files
+and how much of the change the reviewer was given.
 
 ## Costs
 

@@ -716,6 +716,20 @@ test("a narrow Hub shows the whole error, and the keys that confirm a schedule's
 	}
 });
 
+test("the Hub warns before applying a superseded patch", async (t) => {
+	const h = open([{ ...written, verdict: "superseded" }], { "agent.patch": patch });
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	assert.match(h.text(), /verdict: superseded/);
+	assert.doesNotMatch(h.text(), /a apply/);
+	await h.press("d");
+	assert.doesNotMatch(h.text(), /a apply/);
+	await h.press("a");
+	assert.match(h.text(), /Superseded.*Apply patch w1/);
+	await h.press("n");
+	assert.ok(!h.calls.some(([m]) => m === "history.undo"));
+});
+
 test("a patch whose verify command failed is marked, not offered, and applied only after a warning", async (t) => {
 	const verified = { command: "cargo test", passed: false, exit_code: 101, tail: "test a ... FAILED" };
 	const failed = { ...written, verified };
@@ -984,4 +998,24 @@ test("an unreadable transcript preserves captured text and does not stop Hub ref
 	replies["agent.output"] = { text: "available again\n", next: 16 };
 	await h.press("t");
 	assert.match(h.text(), /available again/);
+});
+
+test("a file selected in the diff gets a preview and a separate confirmation bound to its tree", async (t) => {
+	const tree = "f".repeat(40);
+	const preview = { files: [{ path: "z.ts" }], total: 1, conflicts: [], entry: { id: "c71" } };
+	const h = open([written], { "agent.patch": { ...patch, tree }, "history.undo": preview });
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	await h.press("d");
+	h.text();
+	await h.press("n", "n", "n", "f");
+	assert.match(h.text(), /Apply only z.ts from w1/);
+	const selection = { cwd: "/w", id: "w1", forward: true, expected_tree: tree, files: ["z.ts"] };
+	const calls = () => h.calls.filter(([method]) => method === "history.undo").map(([, params]) => params);
+	assert.deepEqual(calls(), [{ ...selection, dry_run: true }]);
+	await h.press("n");
+	assert.equal(calls().length, 1);
+	await h.press("f", "y");
+	assert.deepEqual(calls().at(-1), selection);
+	assert.match(h.text(), /Applied as c71/);
 });

@@ -610,3 +610,51 @@ fn a_pane_without_a_socket_fails_at_once() {
         assert!(!said.trim().is_empty(), "an error is told, not swallowed");
     }
 }
+
+#[test]
+fn project_actions_stay_with_their_checkout_when_linked() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let result = c.finish(
+        "FAKE=edit",
+        serde_json::json!({"action":"delegate","mode":"write","provider":"codex"}),
+    );
+    assert_eq!(result["status"], "succeeded", "{result}");
+    let sibling = rig.home.join("other/repo");
+    let tree = rig.home.join("tree");
+    let s = sibling.to_str().unwrap();
+    let t = tree.to_str().unwrap();
+    rig.git(&["clone", "-q", ".", s]);
+    rig.git(&["worktree", "add", "-q", "--detach", t, "HEAD"]);
+    fs::write(tree.join("new"), "local").unwrap();
+    let rows = rig.json(&[
+        "projects", "--with", s, "--with", t, "--with", "absent", "--with", s,
+    ]);
+    let all = rows.as_array().unwrap();
+    assert_eq!(all.len(), 4, "{rows}");
+    let current = all.iter().find(|r| r["current"] == true).unwrap();
+    assert_eq!(current["actions"][0]["id"], result["id"]);
+    assert_eq!(current["actions"][0]["next"], "review patch");
+    assert_eq!(
+        all.iter()
+            .filter(|r| r["checkout_error"].is_string())
+            .count(),
+        1
+    );
+    assert_eq!(
+        all.iter().find(|r| r["root"] == t).unwrap()["checkout"]["untracked"],
+        1
+    );
+    assert!(
+        all.iter()
+            .filter(|r| r["current"] != true)
+            .all(|r| r["actions"].as_array().is_none_or(Vec::is_empty))
+    );
+    let scope = c.call("providers.list", serde_json::json!({})).unwrap();
+    assert!(
+        scope["scope"]
+            .as_str()
+            .unwrap()
+            .contains("covers workers only")
+    );
+}

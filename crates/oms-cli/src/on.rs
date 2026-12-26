@@ -36,8 +36,14 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
     let record = match command {
         Command::On {
             machine,
+            request_id,
             within,
             submit,
+            optional_step,
+            after,
+            retry_failed,
+            resume_from,
+            require,
             again,
             data,
             command,
@@ -48,22 +54,42 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 words => remote::line(words),
             };
             let asked = Asked {
+                request_id: request_id.as_deref(),
                 cwd: &cwd,
                 machine: &machine,
                 command: &line,
                 within: within.as_deref(),
                 submit,
+                optional_steps: &optional_step,
+                after: after.as_deref(),
+                retry_failed: retry_failed.as_deref(),
+                resume_from: resume_from.as_deref(),
+                requirements: &require,
                 again,
                 data: data.as_deref(),
             };
             let record = remote::start(&store, &cfg, &asked, &mut tell).await?;
-            if let Some(slurm) = &record.slurm {
-                let job = slurm.job.as_deref().unwrap_or("?");
-                say!(
-                    "submitted to {machine} as job {job}; `oms attach {}` waits for its end",
-                    record.id
-                );
+            if let Some(slurm) = &record.slurm
+                && record.progress == Progress::Running
+                && !slurm.held
+            {
+                let job = slurm
+                    .job
+                    .as_deref()
+                    .ok_or_else(|| Failure::invalid("submission not confirmed"))?;
+                let status = if request_id.is_some() {
+                    format!("job {job} on {machine}")
+                } else {
+                    format!("submitted to {machine} as job {job}")
+                };
+                say!("{status}; `oms attach {}` waits for its end", record.id);
                 return Ok(ExitCode::SUCCESS);
+            }
+            if record.live() {
+                return Err(Failure::invalid(format!(
+                    "{} has no confirmed outcome yet; use oms attach {}",
+                    record.id, record.id
+                )));
             }
             record
         }
@@ -317,24 +343,15 @@ async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
     let clean = |r: &&Record| own(r) && r.changed_there == 0;
     let commits = rows.iter().map(|r| r.record).filter(clean);
     let commits: Vec<_> = commits.filter_map(|r| r.commit.as_deref()).collect();
-    if !commits.is_empty()
-        && let Ok((.., now)) = bench::identify(cwd, store).await
-    {
-        let trees = bench::trees(cwd, &commits).await.into_iter();
-        let same = commits
-            .iter()
-            .zip(trees)
-            .filter(|(_, tree)| *tree == Some(now.clone()));
-        let same: BTreeSet<_> = same.map(|(commit, _)| *commit).collect();
-        for row in rows.iter_mut().filter(|r| clean(&r.record)) {
-            if row
-                .record
-                .commit
-                .as_deref()
-                .is_some_and(|c| same.contains(c))
-            {
-                row.line += "  (the files here now)";
-            }
+    let same = bench::matching(cwd, store, &commits).await;
+    for row in rows.iter_mut().filter(|r| clean(&r.record)) {
+        if row
+            .record
+            .commit
+            .as_deref()
+            .is_some_and(|c| same.contains(c))
+        {
+            row.line += "  (the files here now)";
         }
     }
     let (live, ended) = rows.split_at(running);

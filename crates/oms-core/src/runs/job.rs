@@ -146,6 +146,7 @@ impl Manager {
             let mut run = self.record(
                 &live,
                 &RunRequest {
+                    request_root: job.request_root.clone(),
                     action: Action::Job,
                     task: job.command.clone(),
                     cwd: cwd.display().to_string(),
@@ -191,8 +192,13 @@ impl Manager {
             run
         };
         let mut run = run;
-        if let Err(e) = self.open_log(&mut run) {
-            lock(&self.live).remove(&run.id);
+        if let Err(e) = self.open_log(&mut run).and_then(|()| {
+            if let Some(receipt) = job.receipt.take() {
+                receipt.bind(&self.store, &run.id)?;
+            }
+            Ok(())
+        }) {
+            self.unstarted(&mut run, &e);
             return Err(e);
         }
         drop(automatic);

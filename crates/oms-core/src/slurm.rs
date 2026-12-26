@@ -36,6 +36,11 @@ pub struct Job {
     #[serde(default)]
     pub ended_at: Option<i64>,
     pub exit: Option<(i32, i32)>,
+    /// Slurm reports the batch and the highest step status separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_exit: Option<(i32, i32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failed_steps: Vec<(String, String, (i32, i32))>,
     pub account: Option<String>,
     pub directory: String,
     pub output: Option<String>,
@@ -71,6 +76,40 @@ pub fn phase(state: &str) -> Phase {
 }
 
 impl Job {
+    /// A successful batch may still contain a failed srun step. A nonzero
+    /// aggregate can only be excused by evidence of the optional step.
+    pub(crate) fn step_failure(
+        &self,
+        optional: &[u32],
+    ) -> Result<Option<(i32, String)>, &'static str> {
+        let derived = self
+            .derived_exit
+            .filter(|_| self.exit.is_some())
+            .ok_or("step accounting unknown")?;
+        let required = self
+            .failed_steps
+            .iter()
+            .find(|(step, _, _)| !step.parse::<u32>().is_ok_and(|id| optional.contains(&id)));
+        if let Some((step, state, (code, signal))) = required {
+            return Ok(Some((
+                *code,
+                format!("step {step} {state} ({code}:{signal})"),
+            )));
+        }
+        if derived != (0, 0)
+            && !self
+                .failed_steps
+                .iter()
+                .any(|(_, _, code)| *code == derived)
+        {
+            return Ok(Some((
+                derived.0,
+                format!("DerivedExitCode {}:{}", derived.0, derived.1),
+            )));
+        }
+        Ok(None)
+    }
+
     pub fn phase(&self) -> Phase {
         phase(&self.state)
     }
@@ -312,10 +351,14 @@ fn row(line: &str) -> Option<(&str, bool, &str, Job)> {
         code,
         directory,
         name,
+        ref rest @ ..,
     ] = &parts[..]
     else {
         return None;
     };
+    if rest.len() > 1 {
+        return None;
+    }
     // `7+1` is a part of a heterogeneous job, `7_1` a task of an array.
     let is_part = id.contains('+');
     let (id, task) = match id.split_once(['_', '+']) {
@@ -337,6 +380,7 @@ fn row(line: &str) -> Option<(&str, bool, &str, Job)> {
         limit: seconds(limit),
         submitted_at: submitted.parse().ok(),
         exit: exit(code),
+        derived_exit: rest.first().and_then(|s| exit(s)),
         directory: plain(directory),
         task,
         ..Job::default()
@@ -348,10 +392,37 @@ fn row(line: &str) -> Option<(&str, bool, &str, Job)> {
 /// The rows of `sacct`, the last attempt of each job. Empty where a cluster keeps
 /// no accounts.
 pub fn history(text: &str) -> Vec<Job> {
-    let rows = text.lines().filter_map(row);
-    let last: BTreeMap<_, _> = rows
-        .map(|(id, _, _, job)| ((id, job.task.clone()), job))
-        .collect();
+    let mut last = BTreeMap::new();
+    // With -D each allocation is followed by its own steps. Replacing a
+    // requeued allocation also drops all evidence of its previous steps.
+    for line in text.lines() {
+        let Some((raw, _)) = line.split_once(SEPARATOR) else {
+            continue;
+        };
+        let Some((_, _, _, job)) = row(line) else {
+            continue;
+        };
+        let Some((parent, step)) = raw.split_once('.') else {
+            last.insert(raw, job);
+            continue;
+        };
+        let Some(batch) = last.get_mut(parent) else {
+            continue;
+        };
+        if step == "extern" {
+            continue;
+        }
+        match (job.phase(), job.exit) {
+            (Phase::Done, Some((0, 0))) => {}
+            (Phase::Running | Phase::Waiting | Phase::Unknown, _) | (_, None) => {
+                batch.derived_exit = None
+            }
+            (_, Some(code)) if batch.failed_steps.len() < 64 => {
+                batch.failed_steps.push((plain(step), job.state, code));
+            }
+            _ => batch.derived_exit = None,
+        }
+    }
     last.into_values().collect()
 }
 

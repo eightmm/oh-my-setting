@@ -1022,6 +1022,53 @@ at most 18.4 MB. It ran a build from just before these changes. Within a core's 
 memory grew by 0.7 to 1.8 MB after the first ten cycles, less towards the end; that is too short to
 rule out a slow leak.
 
+### Measuring later decisions
+
+This opt-in Linux pilot **calls real models** through the user's Pi login and
+the official worker CLIs. Build each checkout separately with `cargo build
+--locked` and install its extension dependencies. Check each binary's revision.
+Start with one small pilot and check the actual plan usage before expanding it.
+From the candidate's `extensions/pi` directory run
+
+```sh
+node tests/paired.ts --live --baseline "$BASELINE" --model "$PI_MODEL" --cases t01
+```
+
+`PI_MODEL` is a full provider/model ID in the installed Pi catalog. The same
+guard in all arms requires a local endpoint or a verified plan and refuses a
+different model. It disables compaction, limits a trial to 64 main requests,
+eight requested agent slots and five minutes by default, restricts file tools
+to the fixture, and runs main shell commands under bubblewrap. The trial uses
+isolated OMS config and state, with subscription defaults, no paid approvals,
+two concurrent workers and no existing routing history or registered machines.
+Run only on a quiet host since the temporary state has its own slot locks.
+As in normal use, external providers themselves enforce worker access.
+Each arm receives only the public fixture in a fresh Git repository. The
+parent uses the existing hidden graders after Pi exits.
+
+| Family | Fixed cases | Held out |
+|---|---|---|
+| Small | t01,t02,t04 | t09 |
+| Independent | t32,t33,t34 | t35 |
+| Sequential | t36,t38,t39 | t40 |
+| Discovery | t31,t41,t48 | t49 |
+
+Select cases by comma-separated IDs. The order rotates across `--repeats`
+(1 to 3) between native Pi, baseline and candidate. The remote workload is
+separate. This pilot alone cannot measure the full 180-trial target.
+
+Each JSON line contains the test result, stray changes, main read repeats,
+requests, reported tokens, workers and their outcomes. `settledMs` ends at
+Pi's last settled event. `wallMs` also includes waiting for quiet and shutdown.
+Missing usage stays null. Use paired task and repeat numbers for comparisons.
+`progress` records when Pi appended an OMS reassessment hint and how many
+replies preceded it. This separates an opportunity to reconsider from a
+subsequent reply or the actual launch of a worker.
+`afterDiscovery` names a path absent from the prompt, found in an earlier
+tool result and named in a later worker task with a recorded start. It rules
+out calls issued together and unstarted requests. Confirm the actual reason
+and usefulness separately. A second agent by itself earns no credit. The
+CI test covers this distinction with synthetic events only.
 ## Work on other computers (2026-12-26)
 
 What ran is `tests/fixtures/compute`: numbers prepared and checked by several CPU threads, then
@@ -1091,6 +1138,27 @@ files; it is 47 ms in this repository and 84 ms with 20,000 files. The list in w
 returns grew from 1,008 to 1,395 characters for ten runs, and from 1,022 to 1,409 for a hundred, as
 ten are named and the rest counted; the how-to before it grew from 867 to 1,189.
 
+## Comparing earlier copies without preparing a transfer
+
+For one previous run of the same commit, `oms machines` used 13 Git processes
+on a clean tree and 15 with one new file at ac2bc6894. At 53b306d54 the same
+queries use four and three respectively. There were no SSH connections during
+lookup. These are release binaries, a local Git wrapper counting calls, one
+fake SSH run per repository and six warm samples after a first invocation on
+one Linux workstation. Values are medians in ms under variable background load.
+
+| Files | Clean before | After | One new file before | After |
+| --- | ---: | ---: | ---: | ---: |
+| OMS | 20.55 | 7.83 | 24.02 | 6.22 |
+| 300 | 20.17 | 8.77 | 24.85 | 6.73 |
+| 2,000 | 26.77 | 15.73 | 37.86 | 12.66 |
+| 20,000 | 45.86 | 18.00 | 56.34 | 17.14 |
+| 100,000 | 122.35 | 48.03 | 159.59 | 46.19 |
+
+Worktree status, object IDs and a second HEAD read protect the clean comparison.
+Ambiguous edits still pay for a snapshot. A later guard also uses that fallback
+when a staged deletion appears alongside an untracked file of the same name.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),
@@ -1099,3 +1167,27 @@ codex (its notice is parsed from a made-up example), the Hub over SSH, an SSH
 connection lost during a turn, edits in a large repository, real work in several projects at once,
 more than two requests at once to a local model (the default of 4 is a choice), a change
 by an unasked worker that the main model then takes over, and rates over many tasks.
+
+### Natural prompts and first observations
+
+With the same opt-in pilot, `--cases v01,v02,v03` uses Korean prompts for one
+exit condition, three separate fixes and an intermittent failure with a log
+index. No prompt asks for a worker. The original set of 60 stays unchanged.
+`firstResultMs` measures the first successful tool result or completion notice.
+`observed` records when a path first appeared in output. Listing a path does
+not establish a discovery. Check the worker request and what was learned
+before crediting a subsequent delegation.
+
+`strict` includes every unexpected file. For these three cases only, `passed`
+also accepts newly added JS test or spec files at the top level or directly
+under src, test, tests or __tests__. They are recorded in `addedTests` for
+inspection. They do not count as test evidence. The separate hidden behaviour
+checks still have to pass.
+
+A single real subscription pilot on Pi 1.10.0 at 15ee71d24 and the early
+combined candidate 4a2211f97 ran all three prompts on native Pi, the baseline
+and the candidate. All nine met the behavioural checks. Two runs changed the
+README and the other seven added test files. No worker started. A separate
+simple t01 pilot used 3,985, 6,111 and 6,051 input tokens respectively
+(candidate 1553c4439). These observations do not establish a productivity gain
+or meet the ten percent overhead goal. Recheck on a larger held-out sample.

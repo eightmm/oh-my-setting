@@ -274,6 +274,8 @@ int main(int argc, char **argv) {
                  "\"gpu_busy_before_percent\": %s, \"compute_capability\": \"%d.%d\", \"cpu_model\": %s},\n",
                  text(gpu.name).c_str(), visible, number("BUSY").c_str(), gpu.major, gpu.minor,
                  processor().c_str());
+    std::fprintf(f, "  \"l2_cache_bytes\": %d, \"input_bytes\": %zu,\n",
+                 gpu.l2CacheSize, numbers.size() * sizeof(float));
     std::fprintf(f, "  \"runtime\": {\"cuda\": \"%d.%d\", \"driver_runs\": \"%d.%d\", \"driver\": %s, "
                  "\"precision\": \"float32\"},\n", CUDART_VERSION / 1000, CUDART_VERSION / 10 % 100,
                  runs / 1000, runs / 10 % 100, env("DRIVER").c_str());

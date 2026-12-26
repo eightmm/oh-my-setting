@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, FileTimes},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     sync::Mutex,
@@ -31,7 +31,7 @@ const MOST_FILES: usize = 5000;
 const MOST_LINKS: u32 = 500;
 /// Bytes that the disk here keeps free.
 const SPARE: u64 = 64 << 20;
-/// Fetched files here, of all runs, beyond which nothing more comes by itself. They are
+/// Fetched files here, per project, beyond which nothing more comes by itself. They are
 /// the user's, so none is ever deleted for it.
 const MOST_KEPT: u64 = 10 << 30;
 /// How long a fetch that somebody asked for waits for another one of the same run. What
@@ -82,6 +82,13 @@ pub struct Row {
     pub collected_at: Option<i64>,
     /// The run may have written it again after that.
     pub provisional: bool,
+    /// Invalidates an earlier digest even if the writer restored size and mtime.
+    #[serde(default)]
+    local_stamp: Option<(u64, u64, i64, i64)>,
+}
+
+fn stamp(m: &fs::Metadata) -> (u64, u64, i64, i64) {
+    (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
 }
 
 impl Row {
@@ -91,6 +98,7 @@ impl Row {
         file.and_then(|f| f.symlink_metadata().ok())
             .is_some_and(|m| {
                 m.is_file()
+                    && self.local_stamp == Some(stamp(&m))
                     && Some(m.len()) == self.size
                     && (Some(m.mtime()), m.mtime_nsec()) == (self.modified_at, 0)
             })
@@ -102,6 +110,12 @@ impl Row {
 pub struct Manifest {
     pub schema: u32,
     pub run: String,
+    #[serde(default)]
+    pub tree: Option<String>,
+    #[serde(default)]
+    pub project: String,
+    #[serde(default)]
+    pub required: Vec<String>,
     /// When Slurm had last submitted the job.
     pub attempt: Option<i64>,
     pub machine: String,
@@ -120,6 +134,56 @@ pub struct Fetched {
     pub manifest: Manifest,
     /// Which files are not here, and why.
     pub missing: Option<String>,
+}
+
+impl Manifest {
+    /// Legacy manifests had no project ID, tree or required results. They
+    /// can accompany a legacy run but never satisfy new required outputs.
+    fn belongs_to(&self, record: &Record) -> bool {
+        let project = match self.schema {
+            1 => self.project.is_empty() && self.required.is_empty() && self.tree.is_none(),
+            2 => self.project == record.place,
+            _ => false,
+        };
+        project
+            && self.run == record.id
+            && self.machine == record.machine
+            && self.attempt == record.attempt()
+            && self.tree == record.tree
+            && self.required == record.required
+    }
+
+    /// Earlier versions recorded no local stamp. A crash can also land between
+    /// the final rename and saving that stamp. Check those files in one Git call.
+    async fn restore(&mut self, to: &Path) -> Result<()> {
+        let candidates = self
+            .files
+            .iter_mut()
+            .filter_map(|row| {
+                if row.local_stamp.is_some() || row.checksum.is_none() {
+                    return None;
+                }
+                let path = to.join(row.name.as_ref()?);
+                let meta = path.symlink_metadata().ok()?;
+                (meta.is_file() && Some(meta.len()) == row.size).then_some((
+                    row,
+                    path,
+                    stamp(&meta),
+                ))
+            })
+            .collect::<Vec<_>>();
+        let paths = candidates
+            .iter()
+            .map(|(_, p, _)| p.as_path())
+            .collect::<Vec<_>>();
+        let sums = hashes(&paths).await?;
+        for ((row, _, mark), sum) in candidates.into_iter().zip(sums) {
+            if row.checksum.as_ref() == Some(&sum) {
+                row.local_stamp = Some(mark);
+            }
+        }
+        Ok(())
+    }
 }
 
 /// What has come of a file that is not whole yet.
@@ -225,9 +289,31 @@ async fn hashes(files: &[&Path]) -> Result<Vec<String>> {
 }
 
 impl Files {
-    fn open(to: PathBuf, mut manifest: Manifest, provisional: bool) -> Self {
+    async fn open(store: &Store, record: &Record, provisional: bool) -> Result<Self> {
+        let (to, attempt) = directory(store, record);
+        let mut manifest = Manifest {
+            schema: 2,
+            run: record.id.clone(),
+            tree: record.tree.clone(),
+            project: record.place.clone(),
+            required: record.required.clone(),
+            attempt,
+            machine: record.machine.clone(),
+            directory: record.directory.clone(),
+            later_runs: Vec::new(),
+            collected: Collected::None,
+            files: Vec::new(),
+        };
         let aside = to.with_extension("part");
-        let old = manifest_at(&to);
+        let mut old = manifest_at(&to);
+        if let Some(old) = &mut old {
+            if !old.belongs_to(record) {
+                return Err(Failure::invalid(
+                    "result manifest belongs to another run, attempt or project",
+                ));
+            }
+            old.restore(&to).await?;
+        }
         manifest.collected = old.as_ref().map_or(Collected::None, |m| m.collected);
         let rows = old.into_iter().flat_map(|m| m.files);
         let rows: BTreeMap<_, _> = rows.map(|r| (r.from.clone(), r)).collect();
@@ -247,7 +333,7 @@ impl Files {
         let half = half.filter_map(|f| Some((local(&manifest.run, f)?, f.clone())));
         let whole = rows.values();
         let whole = whole.filter_map(|r| Some((r.name.clone()?, r.from.clone())));
-        Self {
+        Ok(Self {
             names: half.chain(whole).collect(),
             to,
             aside,
@@ -259,7 +345,7 @@ impl Files {
             over: BTreeSet::new(),
             got: BTreeSet::new(),
             heard: Heard::default(),
-        }
+        })
     }
 
     /// Whether the file here is still the one that came.
@@ -299,6 +385,7 @@ impl Files {
             why: None,
             collected_at: None,
             provisional: false,
+            local_stamp: None,
         });
         if !intact {
             row.level = Level::Failed;
@@ -326,6 +413,7 @@ impl Files {
             why: Some(why),
             collected_at: None,
             provisional: self.provisional,
+            local_stamp: None,
         };
         self.rows.insert(from, row);
     }
@@ -522,6 +610,7 @@ impl Files {
                 why: None,
                 collected_at: Some(crate::now()),
                 provisional: self.provisional,
+                local_stamp: None,
             };
             good.push((from.clone(), part, row.name.clone().unwrap_or_default()));
             self.rows.insert(from, row);
@@ -530,8 +619,14 @@ impl Files {
         // a row would be taken for the user's.
         self.save()?;
         for (from, part, name) in good {
-            match put(&part.file, &self.to.join(name), part.time) {
-                Ok(()) => drop(self.got.insert(from)),
+            match put(&part.file, &self.to.join(&name), part.time) {
+                Ok(()) => {
+                    let meta = self.to.join(name).symlink_metadata()?;
+                    if let Some(row) = self.rows.get_mut(&from) {
+                        row.local_stamp = Some(stamp(&meta));
+                    }
+                    self.got.insert(from);
+                }
                 Err(e) => self.miss(from, &format!("it cannot be put in its place: {e}")),
             }
         }
@@ -582,8 +677,7 @@ fn home(store: &Store) -> PathBuf {
 
 /// Where the files of a run's last attempt are kept here, and which attempt that is.
 fn directory(store: &Store, record: &Record) -> (PathBuf, Option<i64>) {
-    let rows = record.slurm.iter().flat_map(|s| &s.rows);
-    let attempt = rows.filter_map(|r| r.submitted_at).max();
+    let attempt = record.attempt();
     let id = &record.id;
     let name = attempt.map_or(id.clone(), |at| format!("{id}-{at}"));
     (home(store).join(name), attempt)
@@ -603,7 +697,7 @@ pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
         return None;
     }
     let state = collected(store, record)?;
-    if state == Collected::Complete || kept(store).1 >= MOST_KEPT {
+    if state == Collected::Complete || remaining(store, record) == 0 {
         return None;
     }
     // They came once, and whoever removed them since did not want them back.
@@ -639,27 +733,165 @@ async fn turn(store: &Store, id: &str, wait: Duration) -> Result<File> {
     }
 }
 
-/// How many fetched files are here, and their bytes.
-pub fn kept(store: &Store) -> (usize, u64) {
-    let home = home(store);
-    let (mut files, mut size, mut dirs) = (0, 0, vec![home.clone()]);
-    while let Some(dir) = dirs.pop() {
-        for one in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            match one.metadata() {
-                Ok(m) if m.is_dir() => dirs.push(one.path()),
-                // Beside the directories are only locks and what is known of the files.
-                Ok(m) if m.is_file() && dir != home => (files, size) = (files + 1, size + m.len()),
-                _ => {}
+/// Usage is keyed by the same repository identity as runs. A missing or old
+/// manifest cannot charge an unrelated project. No cleanup follows this scan.
+#[derive(Default, Serialize)]
+pub struct Inventory {
+    pub files: usize,
+    pub bytes: u64,
+    pub projects: BTreeMap<String, Usage>,
+}
+
+#[derive(Default, Serialize)]
+pub struct Usage {
+    pub files: usize,
+    pub bytes: u64,
+    pub remaining: u64,
+    pub largest: PathBuf,
+    pub largest_bytes: u64,
+}
+
+pub fn kept(store: &Store) -> Inventory {
+    inventory(store, None)
+}
+
+/// Count completed and partial directories once. For a retry, exclude its own
+/// directory because the sender already deducts that attempt's existing bytes.
+fn inventory(store: &Store, retry: Option<&Record>) -> Inventory {
+    let mut all = Inventory::default();
+    let current = retry.map(|r| directory(store, r).0);
+    for entry in fs::read_dir(home(store)).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let root = entry.path();
+        let to = root.with_extension("");
+        if current.as_ref() == Some(&to) {
+            continue;
+        }
+        let project = manifest_at(&to)
+            .map(|m| m.project)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let id = to.file_name()?.to_str()?.split('-').next()?;
+                plain_id(id)
+                    .then(|| load(store, id).ok().map(|r| r.place))
+                    .flatten()
+            })
+            .unwrap_or_else(|| "unknown".into());
+        if retry.is_some_and(|r| project != r.place) {
+            continue;
+        }
+        let usage = all.projects.entry(project).or_default();
+        let mut dirs = vec![root.clone()];
+        let mut size = 0u64;
+        while let Some(dir) = dirs.pop() {
+            for one in fs::read_dir(dir).into_iter().flatten().flatten() {
+                match one.metadata() {
+                    Ok(m) if m.is_dir() => dirs.push(one.path()),
+                    Ok(m) if m.is_file() => {
+                        size = size.saturating_add(m.len());
+                        usage.files += 1;
+                        all.files += 1;
+                    }
+                    _ => {}
+                }
             }
         }
+        if size > usage.largest_bytes {
+            usage.largest_bytes = size;
+            usage.largest = root;
+        }
+        usage.bytes = usage.bytes.saturating_add(size);
+        usage.remaining = MOST_KEPT.saturating_sub(usage.bytes);
+        all.bytes = all.bytes.saturating_add(size);
     }
-    (files, size)
+    all
+}
+
+fn remaining(store: &Store, record: &Record) -> u64 {
+    MOST_KEPT.saturating_sub(inventory(store, Some(record)).bytes)
+}
+
+/// Find the exact, verified checkpoint of the last Slurm attempt. The
+/// execution node verifies the remote bytes again before handing them over.
+pub(super) fn checkpoint(store: &Store, record: &Record) -> Option<(String, String, String)> {
+    record.attempt()?;
+    let mut checkpoints = record
+        .required
+        .iter()
+        .filter(|p| p.ends_with("/checkpoint.json"));
+    let path = checkpoints.next()?;
+    if checkpoints.next().is_some() {
+        return None;
+    }
+    required_text(store, record, path, 65536)
+}
+
+/// Read only a declared, verified output. Keep the read bounded even if
+/// another process replaces the file after we checked its metadata.
+pub(crate) fn required_text(
+    store: &Store,
+    record: &Record,
+    path: &str,
+    limit: u64,
+) -> Option<(String, String, String)> {
+    let (to, attempt) = directory(store, record);
+    let m = manifest_at(&to)?;
+    if !m.belongs_to(record) || m.tree.is_none() || !record.required.iter().any(|p| p == path) {
+        return None;
+    }
+    let name = Path::new(record.inside.as_deref().unwrap_or_default()).join(path);
+    let row = m.files.iter().find(|r| Path::new(&r.from) == name)?;
+    if row.level != Level::Checksum
+        || row.provisional
+        || row.size? > limit
+        || record.slurm.is_some() && row.modified_at? < attempt?
+        || !row.intact(&to)
+    {
+        return None;
+    }
+    let mut text = String::new();
+    let file = File::open(to.join(row.name.as_ref()?)).ok()?;
+    file.take(limit + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 != row.size? {
+        return None;
+    }
+    let path = Path::new(record.directory.as_deref()?).join(name);
+    if !row.intact(&to) {
+        return None;
+    }
+    Some((path.to_str()?.to_owned(), row.checksum.clone()?, text))
+}
+
+/// A pattern is best effort. Every explicitly required path needs a final,
+/// locally checked copy from this exact submission.
+fn required_ok(record: &Record, to: &Path, m: &Manifest) -> bool {
+    record.required.iter().all(|path| {
+        let inside = record.inside.as_deref().unwrap_or_default();
+        let name = Path::new(inside).join(path);
+        m.files.iter().any(|r| {
+            Path::new(&r.from) == name
+                && r.level == Level::Checksum
+                && r.checksum.is_some()
+                && !r.provisional
+                && r.intact(to)
+                && (record.slurm.is_none() || m.attempt.is_some_and(|t| r.modified_at >= Some(t)))
+        })
+    })
 }
 
 /// How much of the named results of a run's last attempt has come; none when its
 /// project named none as it began, or when it never ran.
 pub(super) fn collected(store: &Store, record: &Record) -> Option<Collected> {
-    let state = || manifest_at(&directory(store, record).0).map(|m| m.collected);
+    let state = || {
+        let to = directory(store, record).0;
+        let m = manifest_at(&to)?;
+        if !m.belongs_to(record) || !required_ok(record, &to, &m) {
+            return Some(Collected::Partial);
+        }
+        Some(m.collected)
+    };
     let named = !record.results.is_empty() && record.progress != Progress::Never;
     named.then(|| state().unwrap_or_default())
 }
@@ -706,9 +938,11 @@ pub(super) async fn collect(
 /// named results did not, or are too large to.
 pub fn results(store: &Store, record: &Record) -> Option<(PathBuf, bool)> {
     let to = directory(store, record).0;
-    let manifest = manifest_at(&to).filter(|_| to.is_dir())?;
+    let manifest = manifest_at(&to).filter(|m| to.is_dir() && m.belongs_to(record))?;
     let stay = |r: &Row| r.level == Level::RemoteOnly;
-    let some = manifest.collected == Collected::Partial || manifest.files.iter().any(stay);
+    let some = manifest.collected == Collected::Partial
+        || manifest.files.iter().any(stay)
+        || !required_ok(record, &to, &manifest);
     Some((to, some))
 }
 
@@ -719,7 +953,7 @@ pub(super) fn brought(store: &Store, record: &Record) -> Option<String> {
         files: rows,
         collected,
         ..
-    } = manifest_at(&to)?;
+    } = manifest_at(&to).filter(|m| m.belongs_to(record))?;
     if rows.is_empty() {
         return None;
     }
@@ -754,10 +988,13 @@ async fn named(
     if collected(link.store, record) == Some(Collected::Complete) {
         return Ok((true, brought(link.store, record).unwrap_or_default()));
     }
-    if kept(link.store).1 >= MOST_KEPT {
+    let key = crate::cache::name("project", &[&record.place]);
+    let _project = turn(link.store, &key, TURN).await?;
+    let room = remaining(link.store, record);
+    if room == 0 {
         return Err(Failure::invalid(format!(
-            "{} holds {} GB, and no more comes by itself; make room there",
-            home(link.store).display(),
+            "{} holds {} GiB of fetched files; inspect this project with `oms storage`",
+            record.place,
             MOST_KEPT >> 30
         )));
     }
@@ -771,7 +1008,7 @@ async fn named(
     });
     let there = Path::new(there.unwrap_or_default());
     let logs = logs.collect::<Vec<_>>().join("\n");
-    let most = (record.results_max_mb << 20).to_string();
+    let most = room.min(record.results_max_mb << 20).to_string();
     // One that failed may have written none of them. Not every command writes some, but
     // those of a job may only be late: another computer wrote them.
     let strict = match (&record.progress, &record.slurm) {
@@ -811,6 +1048,9 @@ async fn named(
         text += "; they may be of another run of the job";
     }
     let whole = files.manifest.collected == Collected::Complete;
+    if !required_ok(record, &files.to, &files.manifest) {
+        text += "; required results missing or unverified";
+    }
     Ok((whole, text))
 }
 
@@ -881,7 +1121,13 @@ pub async fn file(
     let to = directory(store, &record).0;
     let whole = |path: &Path| path.canonicalize().unwrap_or(path.into());
     let came = whole(path).strip_prefix(whole(&to)).ok().map(PathBuf::from);
-    let kept = manifest_at(&to);
+    let mut kept = manifest_at(&to);
+    if let Some(m) = &mut kept {
+        if !m.belongs_to(&record) {
+            return Err(Failure::invalid("result manifest does not match this run"));
+        }
+        m.restore(&to).await?;
+    }
     let copy = kept.as_ref().zip(came).and_then(|(kept, name)| {
         let is = |r: &&Row| r.name.as_deref().map(Path::new) == Some(&name);
         Some(kept.files.iter().find(is)?.from.clone())
@@ -896,19 +1142,27 @@ pub async fn file(
     // From where it ran, then from the top, as there.
     let inside = record.inside.as_deref().unwrap_or_default();
     let below = format!("{inside}/{named}");
-    let here = |manifest: &Manifest, last: bool| {
+    let here = |manifest: &Manifest| {
         let row = |name| manifest.files.iter().find(|r| r.from == name);
         let row = row(below.trim_start_matches('/')).or_else(|| row(named))?;
-        let same = row.intact(&to) && (last || !row.provisional);
+        let same = row.intact(&to)
+            && (record.slurm.is_none()
+                || manifest
+                    .attempt
+                    .is_some_and(|at| row.modified_at >= Some(at)))
+            && !row.provisional
+            && row.level == Level::Checksum
+            && row.checksum.is_some()
+            && manifest.belongs_to(&record);
         same.then_some((to.join(row.name.as_ref()?), row.from.contains(id)))
     };
-    if let Some(found) = kept.and_then(|kept| here(&kept, false)) {
+    if let Some(found) = kept.and_then(|kept| here(&kept)) {
         return Ok(Some(found));
     }
     let got = fetch(store, cfg, id, &[named.into()], on).await;
     // One that did not come now leaves the copy of while it ran, which is not its last.
     let came = got.as_ref().ok().filter(|got| got.missing.is_none());
-    match came.and_then(|got| here(&got.manifest, true)) {
+    match came.and_then(|got| here(&got.manifest)) {
         None if !elsewhere => {
             let missing = got?.missing;
             let missing = missing.unwrap_or_else(|| "it is no single file".into());
@@ -929,18 +1183,7 @@ async fn bring(
     by_itself: Option<[&str; 3]>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Files> {
-    let (to, attempt) = directory(link.store, record);
-    let manifest = Manifest {
-        schema: 1,
-        run: record.id.clone(),
-        attempt,
-        machine: record.machine.clone(),
-        directory: record.directory.clone(),
-        later_runs: Vec::new(),
-        collected: Collected::None,
-        files: Vec::new(),
-    };
-    let mut files = Files::open(to, manifest, provisional);
+    let mut files = Files::open(link.store, record, provisional).await?;
     // Both by the clock there, in whole seconds: one of the same second may have been later.
     let slurm = record.slurm.iter().flat_map(|s| &s.rows);
     let began = slurm.filter_map(|r| r.submitted_at).min();
@@ -957,6 +1200,7 @@ async fn bring(
     }
     let home = home(link.store);
     let [bytes, logs, strict] = by_itself.unwrap_or_default();
+    let required = record.required.join("\n");
     let (mut tries, mut links, mut pause) = (0, 0, Duration::from_secs(2));
     let (mut met, mut last) = (false, false);
     loop {
@@ -975,6 +1219,7 @@ async fn bring(
             ("FILES", &most),
             ("MOST", bytes),
             ("LOGS", logs),
+            ("REQUIRED", &required),
             ("STRICT", strict),
         ];
         let mut ended = None;
@@ -1034,6 +1279,12 @@ async fn bring(
             .retain(|from, row| row.name.is_some() || named.contains(from));
         if files.heard.missed.is_empty() && !provisional {
             files.manifest.collected = Collected::Complete;
+        }
+    }
+    if !record.required.is_empty() {
+        files.manifest.files = files.rows.values().cloned().collect();
+        if !required_ok(record, &files.to, &files.manifest) {
+            files.manifest.collected = Collected::Partial;
         }
     }
     files.save()?;

@@ -76,7 +76,7 @@ const TABLE: [(Capability, [Support; 5]); 16] = [
     (SessionResume, [S, S, S, S, N]),
     (SessionFork, [N, N, N, N, N]),
     // The others read one task; see docs/providers.md.
-    (LiveSteering, [N, S, N, N, N]),
+    (LiveSteering, [N, S, N, N, S]),
     (QueuedFollowup, [S, S, S, S, N]),
     (Interrupt, [N, N, N, N, N]),
     (Cancellation, [S, S, S, S, S]),

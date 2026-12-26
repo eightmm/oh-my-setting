@@ -69,6 +69,8 @@ for 6 hours, room for 5 minutes, the rest for a minute. `oms machines` alone nev
 
 `oms machines` also lists the last ten runs of the project you are in: machine, how it ended, age,
 the code (`the files here now` when nothing changed since) and where its results are here.
+This comparison reads local Git metadata, falling back to a fresh snapshot for
+ambiguous changes. It does not contact the machine or certify its current files.
 `oms --json machines` has them as `ended`, beside registrations and `running`; `oms --json machines lab`
 returns `facts` with one field for each thing above, and `description` with the lines of the text.
 
@@ -94,6 +96,21 @@ oms attach m6b1f… --forget          # drops only the record here, and gives up
 
 In Pi you just say so; the agent finds the machines, limits and commands in `oms_machines`.
 
+**Retry a request after losing its reply.** Add `--request-id ID` to the
+original `oms on` command before `--`, including for `--submit`. Use a fresh
+non-secret token of 1 to 128 ASCII letters, digits, dots, underscores or hyphens.
+Repeat the same invocation in the same directory. OMS returns the retained
+run ID and outcome. Use `oms attach ID` with that run ID to recover output.
+An uncertain Slurm submission is checked under the existing limits before any
+held job is released. No retry submits a second job.
+
+The key identifies one execution across projects in this OMS state directory.
+A different command or destination with that key is refused. When sending
+local code, the branch and snapshot must match as well.
+The receipt lasts as long as the run record. Forgotten and pruned run IDs stay
+blocked for seven more days. For an intentional new run use a new key. Existing
+`--again` rules for simultaneous Slurm submissions still apply.
+
 **The code is the code here, as it is now.** Uncommitted changes are put into a commit of
 their own, which no branch sees, and sent straight to the machine with Git. It runs in a clean copy of
 that commit, so nobody's working tree there is touched and the record says which code ran.
@@ -108,9 +125,32 @@ anew, it begins without earlier runs and with a new copy there.
 machine, looks before anything begins whether it can be read there, and puts its place into `$OMS_DATASET` and
 its name into `$OMS_DATASET_ID`. When the dataset has a file `VERSION`, its first line must be the version you
 asked for, or nothing starts; an empty or unreadable one starts nothing either. Without that file the run is recorded as `version not checked`. For a Slurm job
-the login node looks, so the path must be the same on the compute nodes. Records and
+the login node checks first and the batch node checks again before running the payload.
+The same path and the OMS dataset variables must reach the batch node. Records and
 benchmarks keep the name. Runs of the same commit with another dataset or version get another copy of the
 code, so what a project prepares beside its code from one is not taken for the other.
+
+**Check the execution environment.** Repeat `--require KEY=VALUE` to check the
+command host or the allocated Slurm batch node before the work starts.
+
+```bash
+oms on lab --require program=g++ --require file=config.toml --require dir=vendor/pkg -- make
+oms on hpc --submit --data samples@1 --require dataset=x --require results_mb=100 \
+  --require gpus=1 --require vram_mb=8192 -- --gpus=1 --time=00:10:00 train.sh
+```
+
+`file` and `dataset` reject missing files and LFS pointers. `dir` expects a nonempty
+directory. `scratch_mb` checks free MiB on `$OMS_SCRATCH` (otherwise `$TMPDIR` or
+`/tmp`), `results_mb` on the current directory. Only GPU checks (`gpu=MODEL`,
+`gpus=COUNT`, `vram_mb=FREE`) need Python 3 and a loadable CUDA driver and runtime.
+They check the first COUNT visible devices (one by default) through the runtime.
+A failed check exits 78 before the payload starts. The checks share a 30 second limit.
+
+For Slurm these checks, including `--data`, run before the first command of a
+sh/bash script (up to 1 MiB), or before a final `--wrap` command. Use `--option=value`
+for batch options and load required modules in the machine setup so they reach the
+batch environment. Script arguments and leading `#SBATCH` directives are preserved.
+A multi-node job must still check the other nodes in its own steps.
 
 **What a run prepares** can serve the next one. OMS keeps no such cache; a project does, in a directory that
 outlives the copy of the code, such as `$OMS_SCRATCH`:
@@ -132,15 +172,26 @@ example is [`tests/fixtures/compute`](../tests/fixtures/compute/README.md).
 **Results come here once.** `attach ID --get PATTERN` fetches files of a run into
 `~/.local/state/oms/remote/files/`, in a directory for each run (and for each time Slurm ran it), and prints that
 directory. `oms machines`, `attach ID` and the agent say where they are, also without the machine. A transfer that breaks goes on where it stopped, a file gets its name only when it is whole, and
-where Git is here its checksum must be that of the file there (of one above 200 MB that came over one connection
-the size, as `level` in the manifest says). A file that came is not sent again and never
+where Git is available at both ends its checksum must be that of the file there, including
+files larger than 200 MiB. A size-only transfer stays labelled as such. A file that came is not sent again and never
 replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
 directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
 the files that match come by themselves once a run has ended: when `on` or `attach` follows it, and also when an open Pi
 or the agent looks and finds it ended. What did not come then is tried again for a day, each time after a longer pause.
 Files that were there before the run got its copy do not come. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
-nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. More than 10 GB
-of fetched files here stop this, not `--get`. OMS deletes none of them; `oms storage` says how many there are.
+nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. Each repository has a 10 GiB automatic collection allowance. Explicit
+`--get` still works when it is used up. Required files come first, followed by JSON, CSV and
+error reports up to 1 MiB. `oms storage` shows each project's usage, remaining allowance
+and largest directory for manual review. OMS deletes none of these files. All projects
+still share the physical disk and its free space reserve.
+Use `required = ["out/$OMS_RUN/metrics.json"]` alongside or in place of `files` for
+exact paths relative to the command. Each must include the run ID variable and come
+back with a matching checksum. Missing, changed, oversized or provisional files leave
+collection partial. The manifest records the sent code tree, project, submission, remote
+timestamps and local file identity. OMS checks that identity including change time
+before trusting a previous digest, even if the file size and modification time match.
+Old manifests without that information require a fresh hash.
+
 What you delete after the output was read does not come back by itself; `attach ID --get PATTERN` fetches it.
 
 Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
@@ -209,6 +260,42 @@ the first one waits or runs, unless you add `--again`; nor while `sbatch` gave n
 nobody can tell whether Slurm has the job. That takes three looks at a queue without it, the first
 no sooner than five minutes after the submission.
 
+Use OMS run IDs to bind an explicitly submitted successor to a predecessor.
+
+```bash
+oms on hpc --submit --after afterok:"$prepare" -- --time=00:10:00 train.sh
+oms on hpc --submit --after aftercorr:"$train" -- --array=0-7 --time=00:02:00 evaluate.sh
+oms on hpc --submit --retry-failed "$train" -- --time=00:10:00 train.sh
+oms on second --submit --after verified:"$train" -- --time=00:02:00 summarize.sh
+```
+
+On one cluster `afterok`, `afternotok` and `aftercorr` use native Slurm dependencies.
+These follow Slurm's batch exit rules. To require successful step accounting and
+verified results, use `verified` once the required files have arrived. This check also
+works between machines. It does not transfer data to the successor.
+`--retry-failed` requires the same project, code and dataset and a completed failed
+array with full task records (at most 20 retained rows). Omit the array option.
+OMS supplies just the failed indices, skipping cancellations and successes.
+Requeued, uncertain or already retried attempts require inspection first.
+All new submissions still pass through the same hold and resource checks.
+
+**Resume an interrupted calculation.** A single-job program that explicitly
+supports resume can include one `out/$OMS_RUN/checkpoint.json` in the project's
+`required` results. Alongside its application state the file (up to 64 KiB)
+must contain `resume: true`, a `checkpoint_id`, an integer `step`, and short
+string fields `input_fingerprint` and `settings_fingerprint`. The program must
+validate those fingerprints against its inputs and read the state when
+`OMS_RESUME_CHECKPOINT` names a file.
+
+After `attach` confirms TIMEOUT or PREEMPTED, repeat the same submission with
+`--resume-from ID`. OMS confirms the attempt again, checks the code, dataset and
+command, and refuses unknown or requeued jobs. The batch node verifies the original
+checkpoint's content before starting. If cleanup removed it or another run
+changed it, the payload will not start. Two explicit resumptions at most are
+allowed, each requiring forward progress. Their time limits must fit the
+machine's `max_hours` after deducting prior measured execution. OMS never
+automatically resubmits on OOM, a command failure or a connection failure.
+
 For a held job on this cluster or an explicit `attach --stop`, a saved number or an
 accounting row alone does not authorize release or cancellation. OMS checks the live
 queue for the job, a submit time and a working directory within the recorded remote
@@ -240,12 +327,23 @@ It cannot identify tasks the scheduler never showed. Older records contribute on
 their saved count and whatever task indices they still contain. A nonzero exit or signal contradicts
 `COMPLETED` and counts as failure. OMS shows why a job is waiting, not a start-time guess.
 
+A successful batch script alone cannot establish success. For a completed job
+OMS asks `sacct` for the batch exit, `DerivedExitCode` and the steps in one query
+for all relevant job IDs. It matches the task, submission and working directory.
+Missing step accounting leaves the outcome uncertain. A failed step fails the job,
+even when a script ends with a successful command. If a particular `srun` step may
+fail, specify its numeric index with `oms on lab --submit --optional-step 2 -- job.sh`.
+The exception applies only when the accounting identifies the failed step and no
+required step failed. It never excuses a failed batch script.
+
 ### All your jobs
 
 ```bash
 oms jobs                            # every Slurm machine: what runs, waits, and ended in 24 h
 oms jobs --machine lab --failed --since 7d
 oms jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
+oms jobs --local --cpus 2           # compare the workstation too
+oms jobs --gpus 2 --gpu-type "RTX 2080 Ti,A100"   # in order of preference
 oms jobs --cpus 16 --memory-gb 64 --data pdbbind@2020   # also your machines without Slurm
 ```
 
@@ -276,13 +374,21 @@ down, drained or reserved, the answer is `unknown`. OMS does not add up nodes or
 different models on one node as the same GPU. On a machine without Slurm, what is in use now does
 not count, as nothing queues there, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
 then exclusions. Within a tier it prefers enough free now, then a machine
-whose data was checked, then one where it is only registered, then more free GPUs (or processors)
-and finally the machine name. A busy partition may still fit later. This computer is not listed, which the
-answer says. The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
+whose data was checked, then one where it is only registered, then GPU preference,
+free GPUs (or processors) and finally machine name. A busy partition may still fit later.
+With `--local` (Pi `local: true`), the workstation joins the comparison using the same
+CPU and GPU probe. A CPU-only local comparison skips GPU inspection. Local dataset
+availability stays unknown. JSON includes `timing` with zero transfer, queue and collection
+for local execution. Remote execution and queue times are historical examples identified by run
+ID. Unmeasured phases remain null. The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
 of this project there with how long it took; without Slurm also the room in `root` and `scratch` and the commands of
 OMS that run there now, whose GPU use may only begin. OMS estimates no waiting or running time.
 
-`--gpu-type` is the name Slurm gives it, or words of the card's name elsewhere: `a100`, `rtx3090`.
+`--gpu-type` accepts a single kind or up to eight comma-separated alternatives in
+preference order. OMS tests each kind independently on the same reading. It never
+adds together the available cards of two alternatives to satisfy the requested count.
+On idle workstation cards, `--vram-gb` compares the requested size against free
+memory after subtracting current use such as the display server.
 
 A missing reading, incomplete job array, or unverified allocation on a
 configured account cannot establish eligibility. The free count is conservative
@@ -326,7 +432,8 @@ file the command writes once it has ended. That file can hold the metric, at the
 `metrics`; its number is used before the output's. OMS reads these conditions at these paths only,
 since a metric at the top may share a condition's name: `dataset.name`, `dataset.version`,
 `dataset.split`, `dataset.fingerprint`, `hardware.gpu_model`, `hardware.gpu_count`,
-`hardware.cpu_model`, `runtime.cuda`, `runtime.driver`, `runtime.precision`, `configuration.seed`,
+`hardware.cpu_model`, `hardware.cpu_count`, `runtime.cuda`, `runtime.driver`, `runtime.precision`,
+`runtime.compiler`, `runtime.dependencies` (a version or fingerprint), `configuration.seed`,
 `configuration.batch_size` and `configuration.evaluation_budget`. `--pick KEY=a.b.c` takes any
 other field. Values are compared as text, with case ignored. A file that is empty or cut off, has
 `NaN` in the metric or a condition, or that the run did not write (its time, size and inode are
@@ -335,7 +442,47 @@ of that run, by itself or with `attach ID --get FILE`, named as it is there, or 
 number counts when the path there names the run, as in `out/$OMS_RUN/`: another run, or you, may have
 written any other file. Otherwise only its conditions count, and OMS says so. A file that changed here
 since it came is not read.
-Reading the same run again replaces its record.
+Reading the same run, attempt and metric again replaces its record. Requeued
+attempts retain separate measurements.
+
+Repeat `--metric` to read several values from one JSON report (at most 32 metrics
+and 16 MiB). Each takes `NAME[:lower|higher[:UNIT[:speed|quality]]]`. For example,
+
+```bash
+oms bench training --metric execution_ms:lower:ms:speed --metric accuracy:higher::quality \
+  --meta out/report.json -- make bench
+```
+
+When recording with `--json`, stdout contains an array of the measurements
+just attempted, including partial rows. Both command streams and diagnostics
+go to stderr. Check the exit code before accepting a measurement.
+
+All rows share a local measurement ID or a remote run and attempt. OMS reads the
+report once and saves the batch atomically. A missing value marks the batch
+`partial` and exits unsuccessfully. Printed output cannot fill a missing batch value.
+The optional `mlflow_run_id` is a reference only and makes no network request.
+
+```bash
+oms bench training --where experiment=trial-2 --where seed=7 --json
+oms bench --where machine=lab --where metric=execution_ms --csv >runs.csv
+oms bench training --baseline "$before" --candidate "$after" \
+  --target execution_ms=gain:10 --target accuracy=min:0.9 --target accuracy=tolerance:0.001
+```
+
+The current repository limits every search. Linked worktrees share its history and
+`source` identifies the directory that requested a measurement or import. Separate
+clones have independent histories. Use repeated `--where KEY=VALUE` for `project`,
+`source`, `run`, `attempt`, `experiment`, `commit` or `tree` prefix, `machine`,
+`dataset`, `dataset_version`, `seed`, UTC `date` (YYYY-MM-DD) or `metric`. JSON
+includes the local result manifest path when available. CSV writes matching
+measurements to stdout.
+
+For an explicit comparison use the run identifiers printed by `oms bench NAME`.
+Append `@ATTEMPT` for a requeued job. Every metric must be present, comparable
+and measured under matching seeds. A gain is a percentage in the metric's preferred
+direction. Floors (`min`), ceilings (`max`) and tolerances use the metric's units.
+The default permits no loss on any metric. A failed target, a different seed or
+an incomplete batch gives an unsuccessful exit status.
 
 ```bash
 oms bench docking --metric auc --kind quality --meta out/results.json -- python eval.py  # out/ is ignored by Git

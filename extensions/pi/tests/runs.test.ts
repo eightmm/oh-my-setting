@@ -6,8 +6,23 @@ import { mock, test } from "node:test";
 import { queryObjects } from "node:v8";
 import { Core } from "../src/core.ts";
 import { clock } from "../src/format.ts";
+import type { Hub, Revision } from "../src/hub.ts";
 import type { Methods } from "../src/protocol.ts";
 import { binary, body, inHub, onCluster, onGitHub, type Rig, rig, run, until } from "./rig.ts";
+
+run("a review folds repeated and minor details only in the first report", async (r) => {
+	const first = await r.tool("oms_agents", { action: "review", task: "FAKE=findings", provider: "codex" });
+	const { id, findings, summary, focus } = first.details.run;
+	assert.equal(findings.length, 8);
+	assert.equal(focus.folded, 3);
+	assert.equal(body(first).match(/duplicate claim/g)?.length, 1);
+	assert.match(body(first), /odd input[^]*another issue[^]*critical[^]*must fix[^]*Limit: no GPU[^]*3 details folded/);
+	assert.doesNotMatch(body(first), /last detail/);
+	assert.match(summary, /last detail/);
+	const full = await r.tool("oms_agents", { action: "result", id });
+	assert.match(body(full), /last detail/);
+	assert.equal(body(full).match(/duplicate claim/g)?.length, 2);
+});
 
 run("a review can cover commits and says when there is nothing to see", async (r) => {
 	const git = (...args: string[]) =>
@@ -22,8 +37,44 @@ run("a review can cover commits and says when there is nothing to see", async (r
 	assert.match(seen(), /No diff is attached: there are no uncommitted changes/);
 	await r.tool("oms_agents", { action: "review", task: "look", provider: "claude", base: main });
 	assert.match(seen(), /committed or not, under review, as Git showed them[^]*\+committed change/);
+	writeFileSync(join(r.repo, "a.txt"), "after the commit\n");
+	const checked = await r.tool("oms_agents", { action: "review", task: "FAKE=look", provider: "codex", base: "HEAD~1...HEAD" });
+	assert.match(body(checked), /review scope: base [a-f0-9]+, target [a-f0-9]+, merge-base [a-f0-9]+/);
+	assert.match(body(checked), /a.txt: committed change/);
+	const id = checked.details.id;
+	assert.match(body(await r.tool("oms_agents", { action: "result", id, files: 1 })), /diff\s+M\s+a.txt/);
+	await assert.rejects(r.tool("oms_agents", { action: "result", id, files: 2 }), /no such page/);
 	await assert.rejects(r.tool("oms_agents", { action: "review", task: "x", base: "--output=/tmp/x" }), /not a commit or branch/);
 	await assert.rejects(r.tool("oms_agents", { action: "ask", task: "x", base: main }), /belongs to a review/);
+});
+
+run("a user decision is confirmed in Pi before a worker gets an answer", async (r) => {
+	const result = await r.tool("oms_agents", { action: "delegate", write: true, provider: "codex", task: "FAKE=userquestion" });
+	const { id, notes } = result.details.run;
+	assert.ok(body(result).includes(`reply_to ${notes.question.id}`));
+	let asks = 0;
+	r.ctx.ui.confirm = async (_title: string, message: string) => {
+		assert.match(message, /use A or B\?[^]*choose A/);
+		return ++asks === 2;
+	};
+	const answer = () => r.tool("oms_agents", { action: "delegate", id, task: "choose A", reply_to: notes.question.id, answer_confirmed: true });
+	await assert.rejects(answer(), /answer was not sent/);
+	const accepted = await answer();
+	assert.equal(accepted.details.run.continues, id);
+	assert.equal((await answer()).details.id, accepted.details.id);
+	assert.equal(asks, 2);
+});
+
+run("a second review of a live review sees the new diff when it starts", async (r) => {
+	const review = { action: "review", background: true };
+	const { id } = (await r.tool("oms_agents", { ...review, task: "FAKE=gate", provider: "claude" })).details;
+	await until("the first review starts", () => existsSync(join(r.home, "task.claude")));
+	const next = await r.tool("oms_agents", { ...review, id, task: "look again" });
+	assert.deepEqual([next.details.run.status, next.details.run.continues], ["waiting", id]);
+	writeFileSync(join(r.repo, "a.txt"), "changed meanwhile\n");
+	writeFileSync(join(r.home, "open"), "");
+	await until("the second review ends", () => r.messages.some(({ message }) => message.content.includes(next.details.id)));
+	assert.match(readFileSync(join(r.home, "task.claude"), "utf8"), /Re-review the current change[^]*\+changed meanwhile/);
 });
 
 run("a follow-up reaches a working claude at once and waits for another one", async (r) => {
@@ -91,6 +142,8 @@ run("a follow-up to a write run that still works is told to it, or refused with 
 	};
 	const claude = await start("claude", "FAKE=steer");
 	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
+	await assert.rejects(r.tool("oms_agents", { action: "review", task: "look", id: claude }), /start a verify of it/);
+	await assert.rejects(r.tool("oms_agents", { ...write, task: "look", id: claude, base: "" }), /belongs to a review/);
 	// An explicit read-only request cannot go to a worker that can still write.
 	await assert.rejects(r.tool("oms_agents", { ...write, write: false, task: "inspect only", id: claude }), /its follow-up writes too/);
 	assert.ok(!existsSync(join(r.home, "more.claude")), "the read-only instruction did not reach the writer");
@@ -107,6 +160,13 @@ run("a follow-up to a write run that still works is told to it, or refused with 
 	await until("both results", () => r.calls().length === 3);
 	assert.match(r.calls()[2] ?? "", /resume s-codex/);
 	await until("they came", () => r.messages.map(({ message }) => message.content).join().includes(next.details.run.id));
+});
+
+run("a live verifier cannot take a delegate's task as an instruction", async (r) => {
+	const { id } = (await r.tool("oms_agents", { action: "verify", task: "FAKE=steer", provider: "claude", background: true })).details;
+	await until("it reads", () => r.status.some((s) => s?.includes("at work")));
+	await assert.rejects(r.tool("oms_agents", { action: "delegate", id, task: "implement it" }), /start a new verify/);
+	assert.ok(!existsSync(join(r.home, "more.claude")));
 });
 
 run("a follow-up arrives under any id Pi gives a call, once for each", async (r) => {
@@ -709,6 +769,10 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	execFileSync(binary, attach.split(" ").slice(1), { cwd: r.repo, stdio: "pipe", timeout: 30_000 });
 	await r.emit("tool_execution_end", { toolCallId: "c", toolName: "bash" });
 	await until("the end", () => /✓ lab job 101 completed/.test(text()));
+	const id = attach.split(" ")[2];
+	const finished = await r.tool("oms_agents", { action: "result", id, timeout_minutes: 1 });
+	assert.match(body(finished), /succeeded|COMPLETED/);
+	await assert.rejects(r.tool("oms_agents", { action: "result", id, timeout_minutes: 6 }), /300 seconds/);
 	assert.deepEqual([r.messages.length, r.calls().length], sent);
 });
 
@@ -813,7 +877,7 @@ run("only a successful Pi compaction bridges local goal state, once per projecte
 	const projected = async () => (await r.emit("context_with_system", { messages: structuredClone(messages) }))?.messages ?? messages;
 	await r.emit("session_compact_failed", { aborted: true });
 	assert.deepEqual(await projected(), messages);
-	for (let i = 0; i < 3; i++) {
+	for (let i = 0; i < 10; i++) {
 		await r.emit("session_compact", { compactionEntry: { id: `c${i}` } });
 		const next = await projected();
 		assert.deepEqual(next[0], messages[0]);
@@ -1116,6 +1180,20 @@ run("a goal the model started goes on after each turn until its check passes", a
 	await userTurn(r, "for a few seconds", { action: "set", objective: "never", check: "sleep 30; touch late", hours: 0.001 });
 	await until("the time limit", () => said().length > seen);
 	assert.match(said().at(-1) ?? "", /^goal stopped after [^(]*\(sleep 30; touch late: timed_out\)/);
+});
+
+run("remote criteria need an approved launcher and show the threshold to the user", async (r) => {
+	r.ctx.mode = "rpc";
+	await r.emit("resources_discover", {});
+	const remote = { benchmark: { report: "out/$OMS_RUN/result.json", metric: "time_ms", max: 10 } };
+	const set = (command?: string) => r.tool("oms_goal", { action: "set", objective: "timing", criteria: [{ text: "measure", remote, command }] });
+	await assert.rejects(set(), /remote evidence needs an approved command/);
+	r.ctx.hasUI = true;
+	const asked: string[] = [];
+	r.ctx.ui.confirm = async (_title: string, text: string) => (asked.push(text), true);
+	await set("oms on lab -- make");
+	assert.match(asked[0] ?? "", /remote evidence .*time_ms.*"max":10.*oms on lab -- make/);
+	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 1, evidence: "done" }), /remote evidence needs the background command run ID/);
 });
 
 run("a goal with criteria is met only by runs of the commands the user approved for them, and the model clears it while it runs", async (r) => {
@@ -1448,6 +1526,16 @@ run("an agent's patch is listed, applied and removed again", async (r) => {
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 });
 
+run("a superseded patch stays inspectable and is marked in the list and diff", async (r) => {
+	const { id } = (await r.tool("oms_agents", { action: "delegate", write: true, provider: "codex", task: "FAKE=editquota" })).details;
+	const next = await r.tool("oms_agents", { action: "delegate", id, provider: "claude", task: "finish FAKE=look" });
+	const listed = body(await r.tool("oms_changes", {})).split("\n");
+	assert.ok(listed[1]?.startsWith(next.details.id) && !listed[1].includes("superseded"));
+	assert.ok(listed[2]?.startsWith(id) && listed[2].includes("superseded"));
+	assert.match(body(await r.tool("oms_changes", { id })), /Superseded[^]*\+changed/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+});
+
 run("a missing core is said once and stops no tool", async (r) => {
 	r.ctx.mode = "rpc";
 	await turn(r, "a", [["bash", {}, () => {}], ["bash", {}, () => {}]]);
@@ -1486,6 +1574,7 @@ run("a look that takes long does not hold up the agent", async (r) => {
 	assert.match(r.notes.join("\n"), /^Changes are not recorded [^\n]* takes too long here\.$/);
 	const asked = readFileSync(join(r.home, "asked"), "utf8").trim().split("\n");
 	assert.equal(asked.filter((line) => !line.includes('"machines.status"')).length, 1, "asked once");
+	assert.match(body(await r.tool("oms_changes", { action: "resume" })), /next edit/);
 });
 
 run("a failed look at other computers or GitHub is tried again a minute later", async (r) => {
@@ -1528,4 +1617,86 @@ run("the OMS footer comes back after a reload, until Pi's own is chosen", async 
 	await until("the footer again", () => set.length === 2);
 	await r.command("footer pi");
 	assert.deepEqual(set.map((factory) => typeof factory), ["function", "function", "undefined"]);
+});
+
+run("resuming a saved branch delivers a missed completion once and never starts a worker", async (r) => {
+	const saved = (path: string[], shown?: unknown) => Object.assign(r.ctx.sessionManager, {
+		getSessionFile: () => join(r.home, "saved.jsonl"),
+		getLeafId: () => path.at(-1),
+		getBranch: () => [...path.map((id) => ({ id })), ...(shown ? [{ id: "result", type: "custom_message", customType: "oms-result", details: shown }] : [])],
+	});
+	saved(["root", "asked"]);
+	const ask = { action: "ask", task: "FAKE=ok", background: true };
+	const started = await r.tool("oms_agents", ask);
+	const id = started.details.run.id;
+	await until("the first message", () => r.messages.some(({ message }) => message.customType === "oms-result"));
+	const index = join(r.home, ".local/state/oms/requests.json");
+	const pending = () => JSON.parse(readFileSync(index, "utf8"))[0].pending;
+	assert.ok(pending());
+	r.messages.length = 0; // Pi stopped before it appended the message.
+	await r.replace("resume", "session-1");
+	saved(["root", "sibling"]);
+	await r.emit("session_tree");
+	await r.emit("agent_settled");
+	assert.ok(pending());
+	saved(["root", "asked"]);
+	await r.emit("session_tree");
+	await until("the saved result", () => r.messages.length === 1);
+	const { message, options } = r.messages[0]!;
+	assert.equal(message.details.runs[0].id, id);
+	assert.equal(options.triggerTurn, false);
+	// The session file was appended, but the process died before the ACK.
+	await r.replace("resume", "session-1");
+	saved(["root", "asked"], message.details);
+	await r.emit("session_tree");
+	await until("the receipt", () => !pending());
+	assert.equal(r.messages.length, 1);
+	assert.equal(r.calls().length, 1);
+});
+
+run("a Hub revision rechecks the selected hunk and starts a continuation only after input", async (r) => {
+	const first = await r.tool("oms_agents", { action: "delegate", provider: "codex", write: true, task: "FAKE=edit" });
+	const id = first.details.id;
+	r.ctx.mode = "tui";
+	r.ctx.ui.custom = async (open: (...args: unknown[]) => Hub) => {
+		let selected: Revision | undefined;
+		const theme = { fg: (_c: string, text: string) => text, bold: (text: string) => text };
+		const hub = open({ terminal: { rows: 40 }, requestRender: () => {} }, theme, {}, (value: Revision) => { selected = value; });
+		try {
+			const render = () => hub.render(120).join("\n");
+			await until("the patch is listed", () => render().includes("a.txt"));
+			hub.handleInput("d");
+			await until("the diff is open", () => render().includes("file 1/2"));
+			hub.handleInput("\u001b[B");
+			assert.match(render(), /file 1\/2 · -1 \+1/);
+			hub.handleInput("r");
+			assert.equal(selected?.id, id);
+			return selected;
+		} finally {
+			hub.dispose();
+		}
+	};
+	r.ctx.ui.input = async () => undefined;
+	await r.command("");
+	assert.equal(r.calls().length, 1);
+	r.ctx.ui.input = async () => {
+		writeFileSync(join(r.repo, "a.txt"), "changed while deciding\n");
+		return "do not run with stale lines";
+	};
+	await r.command("");
+	assert.equal(r.calls().length, 1);
+	assert.match(r.notes.join(" "), /selected file no longer fits/);
+	writeFileSync(join(r.repo, "a.txt"), "hello\n");
+	r.ctx.ui.input = async (title: string) => {
+		assert.match(title, /a\.txt.*@@ -1 \+1 @@/);
+		return "FAKE=put PUT=extra";
+	};
+	await r.command("");
+	await until("follow-up result", () => r.messages.some(({ message }) => message.content.includes("extra")));
+	assert.equal(r.calls().length, 2);
+	const task = readFileSync(join(r.home, "task.codex"), "utf8");
+	assert.match(task, /Selected diff location in tree [a-f0-9]+.*a\.txt.*@@ -1 \+1 @@/);
+	assert.match(r.messages.map(({ message }) => message.content).join(" "), /Follow-up patch has no recorded verification/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+	assert.ok(!existsSync(join(r.repo, "extra")));
 });

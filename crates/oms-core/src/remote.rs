@@ -21,13 +21,16 @@ use tokio::time::Instant;
 mod accounting;
 pub mod facts;
 mod fetch;
+mod preflight;
 mod records;
+mod related;
 pub mod storage;
 mod transport;
 
-pub(crate) use accounting::glance;
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
+pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
+pub(crate) use fetch::required_text;
 pub use fetch::{Collected, fetch, file, kept, results};
 pub use records::{forget, load, records};
 use records::{prune, save};
@@ -117,8 +120,24 @@ pub struct Record {
     /// is not about this run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
+    /// Actual tree sent, which may differ from both HEAD and the private working tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     #[serde(default, skip_serializing_if = "none")]
     pub results_max_mb: u64,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
+    /// A goal's background shell that launched this exact remote command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
+    /// Digest of the requested execution. The run ID is derived from the
+    /// caller's retry key, which never goes on disk or to the other machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
 }
 
 /// The dataset of a run.
@@ -148,6 +167,10 @@ fn none(n: &u64) -> bool {
 pub struct Submitted {
     /// Slurm's number on that cluster; another cluster may have the same.
     pub job: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    optional_steps: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<related::Parent>,
     /// Not released yet: nobody has compared it with the user's limits.
     pub held: bool,
     /// Slurm's words, such as `RUNNING` or, for an array, `2 RUNNING, 1 PENDING`.
@@ -216,6 +239,21 @@ impl Submitted {
 }
 
 impl Record {
+    pub fn attempt(&self) -> Option<i64> {
+        self.slurm
+            .as_ref()?
+            .rows
+            .iter()
+            .filter_map(|r| r.submitted_at)
+            .max()
+    }
+
+    pub(crate) fn artifacts_verified(&self, store: &Store) -> bool {
+        !self.required.is_empty()
+            && self.progress == Progress::Ended(0)
+            && fetch::collected(store, self) == Some(Collected::Complete)
+    }
+
     pub fn live(&self) -> bool {
         matches!(self.progress, Progress::Running | Progress::Unknown)
     }
@@ -296,7 +334,9 @@ impl Record {
     }
 }
 
+#[derive(Serialize)]
 pub struct Asked<'a> {
+    pub request_id: Option<&'a str>,
     pub cwd: &'a Path,
     pub machine: &'a str,
     pub command: &'a str,
@@ -304,6 +344,11 @@ pub struct Asked<'a> {
     pub within: Option<&'a str>,
     /// The command is what `sbatch` gets.
     pub submit: bool,
+    pub optional_steps: &'a [u32],
+    pub after: Option<&'a str>,
+    pub retry_failed: Option<&'a str>,
+    pub resume_from: Option<&'a str>,
+    pub requirements: &'a [String],
     /// Also when the same job waits or runs already.
     pub again: bool,
     /// `SET@VERSION`, registered there.
@@ -360,7 +405,7 @@ pub struct Link<'a> {
 }
 
 /// A number nobody else has: it is in names that must not meet.
-fn fresh() -> u64 {
+pub(crate) fn fresh() -> u64 {
     use std::hash::{BuildHasher, RandomState};
     RandomState::new().hash_one(std::process::id())
 }
@@ -394,6 +439,54 @@ fn located(cfg: &Config, name: &str, machine: &Machine, data: &str) -> Result<St
     })
 }
 
+/// Reuse the existing run record as the receipt. Its stable name lets
+/// callers find even an unreadable record rather than launching again.
+/// Neither the raw retry key nor additional command text is written.
+async fn fingerprint(
+    key: &str,
+    asked: &Asked<'_>,
+    machine: &Machine,
+    set_path: &str,
+    results: Option<&config::Results>,
+    place: &str,
+    code: Option<&Sendable>,
+) -> Result<(String, String)> {
+    use crate::types::Instruction;
+    if !(1..=128).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        || scrub::redact(key) != key
+    {
+        return Err(Failure::invalid(
+            "request ID needs 1 to 128 non-secret letters, digits, dots, underscores or hyphens",
+        ));
+    }
+    let id = format!("m{}", Instruction::digest(&format!("remote/request/{key}")));
+    let snapshot = match code {
+        Some(c) => {
+            let branch =
+                workspace::git(&c.repo, &["rev-parse", "--symbolic-full-name", "HEAD"], &[])
+                    .await?;
+            Some((&c.head, &c.commit, branch))
+        }
+        None => None,
+    };
+    let config = (
+        machine.host(asked.machine),
+        &machine.root,
+        &machine.tailscale,
+        &machine.data,
+        &machine.scratch,
+        &machine.setup,
+        &set_path,
+        machine.submit.as_ref().and_then(|s| s.account.as_ref()),
+    );
+    let spec = serde_json::to_string(&(asked, &place, snapshot, config, results))
+        .map_err(|_| Failure::invalid("cannot identify the requested execution"))?;
+    Ok((id, Instruction::digest(&spec)))
+}
+
 /// Starts a command there and follows it to its end.
 pub async fn start(
     store: &Store,
@@ -401,6 +494,11 @@ pub async fn start(
     asked: &Asked<'_>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
+    if asked.optional_steps.len() > 32 || (!asked.optional_steps.is_empty() && !asked.submit) {
+        return Err(Failure::invalid(
+            "at most 32 optional step indices, only for Slurm",
+        ));
+    }
     let barred = Project::load(asked.cwd)?.bars(asked.machine);
     let machine = machines::allowed(cfg, asked.machine, barred)?;
     let set_path = match asked.data {
@@ -424,7 +522,8 @@ pub async fn start(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
         ));
     }
-    let id = format!("m{:x}{:04x}", crate::now(), fresh() as u16);
+    // Each caller needs its own temporary index, even when they share a key.
+    let mut id = format!("m{:x}{:04x}", crate::now(), fresh() as u16);
     let code = match asked.within {
         Some(_) => None,
         None => {
@@ -466,9 +565,92 @@ pub async fn start(
         None => ("-".into(), "none".into()),
     };
     let results = cfg.results(&project);
-    let patterns = results.iter().flat_map(|r| &r.files);
-    let patterns = patterns.map(|p| p.replace("$OMS_RUN", &id)).collect();
+    let mut claim = None;
+    let mut intent = None;
+    if let Some(key) = asked.request_id {
+        let request = fingerprint(
+            key,
+            asked,
+            machine,
+            &set_path,
+            results,
+            &place,
+            code.as_ref(),
+        )
+        .await?;
+        (id, intent) = (request.0, Some(request.1));
+        claim = Some(store.claim_request(&format!("remote/{id}"))?);
+        let known = store.known(&id).map_err(|_| {
+            Failure::invalid(format!(
+                "cannot read request {id}; inspect it before retrying"
+            ))
+        })?;
+        // A concurrent forget writes the marker before dropping the record.
+        // Check it last, so the two operations cannot look like a fresh key.
+        if records::retired(store, &id)? {
+            return Err(Failure::invalid(format!(
+                "request {id} was retired; inspect the earlier execution before using a new ID"
+            )));
+        }
+        if let Some(old) = known {
+            let mut prior = old
+                .remote
+                .filter(|r| {
+                    old.action == crate::types::Action::Remote
+                        && old.id == id
+                        && r.id == id
+                        && r.intent == intent
+                        && r.machine == asked.machine
+                        && r.place == place
+                })
+                .ok_or_else(|| {
+                    Failure::invalid(format!("request ID already used for different work ({id})"))
+                })?;
+            let link = Link::new(store, asked.machine, machine);
+            link.held(&prior)?;
+            on(Event::About(&prior));
+            on(Event::Note(format!(
+                "request already recorded as {id}; use oms attach {id} for output"
+            )));
+            if prior.live() && prior.slurm.is_some() {
+                // A lost submission response is resolved from the original
+                // run's files. The original hold and limits still apply.
+                settle(&link, &mut prior, SOON, _turn.take(), on).await?;
+            } else if prior.slurm.is_some() && matches!(prior.progress, Progress::Ended(_)) {
+                accounting::predecessor(&link, &mut prior).await?;
+            }
+            return Ok(*prior);
+        }
+    }
+    let expand = |p: &String| p.replace("$OMS_RUN", &id);
+    let required: Vec<_> = results
+        .iter()
+        .flat_map(|r| &r.required)
+        .map(expand)
+        .collect();
+    let patterns = results
+        .iter()
+        .flat_map(|r| &r.files)
+        .map(expand)
+        .chain(required.iter().cloned())
+        .collect();
+    let launcher = std::env::var(crate::process::RUN_ENV).ok().filter(|id| {
+        store.load(id).is_ok_and(|r| {
+            r.action == crate::types::Action::Job
+                && r.status.is_live()
+                && r.workspace_observation.is_some_and(|w| w.goal_id.is_some())
+                && std::fs::canonicalize(asked.cwd).is_ok_and(|cwd| cwd == Path::new(&r.cwd))
+        })
+    });
+    let tree = match &code {
+        Some(c) if results.is_some() || launcher.is_some() => {
+            Some(workspace::tree(&c.repo, &c.commit).await?)
+        }
+        _ => None,
+    };
     let mut record = Record {
+        intent,
+        launcher,
         id,
         machine: asked.machine.into(),
         project,
@@ -484,7 +666,10 @@ pub async fn start(
         directory: None,
         computer: None,
         device: Link::new(store, asked.machine, machine).device(),
-        slurm: asked.submit.then(Submitted::default),
+        slurm: asked.submit.then(|| Submitted {
+            optional_steps: asked.optional_steps.to_vec(),
+            ..Submitted::default()
+        }),
         left_out: code
             .as_ref()
             .map_or(0, |c| c.left_out.len() + c.submodules.len()),
@@ -500,8 +685,21 @@ pub async fn start(
             checked: false,
         }),
         results: patterns,
+        required,
+        tree,
         results_max_mb: results.map_or(0, |r| r.max_mb),
+        cancelled: false,
+        requirements: asked
+            .requirements
+            .iter()
+            .map(|r| scrub::redact(r).into_owned())
+            .collect(),
     };
+    let extra = related::options(store, cfg, asked, &mut record).await?;
+    let guard = preflight::guards(asked, record.slurm.as_ref().and_then(Submitted::resume))?;
+    if !extra.is_empty() {
+        record.command = scrub::command(&format!("{extra}{}", asked.command));
+    }
     // What was asked for: without code of here, `commit` is what was found there.
     fn same(r: &Record) -> impl PartialEq {
         let commit = r.commit.clone().filter(|_| r.head.is_some());
@@ -540,11 +738,12 @@ pub async fn start(
             let account = account.map(|a| format!("--account={} ", sh(a)));
             let account = account.unwrap_or_default();
             format!(
-                "printf '\\036'; sbatch --parsable --hold {account}{}",
+                "printf '\\036'; {}--parsable --hold {account}{extra}{}",
+                if guard.is_empty() { "sbatch " } else { &guard },
                 asked.command
             )
         }
-        _ => asked.command.into(),
+        _ => format!("{guard}{}", asked.command),
     };
     let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());
@@ -563,6 +762,7 @@ pub async fn start(
         ("SET_PATH", &set_path),
     ];
     save(store, &record)?;
+    drop(claim);
     prune(store);
     let link = Link::new(store, asked.machine, machine);
     let done = follow(
@@ -922,6 +1122,7 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
             &[],
             &mut |line| match word(line) {
                 Word::Ran(times) => span = times,
+                Word::Other if line == "stopped" => record.cancelled = true,
                 other => heard = Some(other),
             },
             &mut |_| true,
@@ -1005,6 +1206,7 @@ async fn follow(
                         (events.lock().unwrap())(Event::About(&known));
                         met = Some(known);
                     }
+                    Word::Other if line == "stopped" => record.cancelled = true,
                     Word::Other => {}
                     Word::Ran(times) => span = Some(times),
                     Word::Checked => checked = true,

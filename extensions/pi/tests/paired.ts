@@ -1,0 +1,287 @@
+// Explicit opt-in. Pi on its own, with another checkout, and with this one.
+// The parent grades a disposable repository only after Pi and its workers exit.
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { parseArgs } from "node:util";
+import { found, put, tasks, natural, type Task } from "./blind-cases.ts";
+import { grade } from "./blind-oracles.ts";
+import { isLive, type Run } from "../src/protocol.ts";
+
+const arms = ["native", "baseline", "candidate"] as const;
+const groups = {
+	simple: ["v01", "t01", "t02", "t04", "t09"],
+	parallel: ["v02","t32", "t33", "t34", "t35"],
+	serial: ["t36", "t38", "t39", "t40"],
+	discovery: ["v03","t31", "t41", "t48", "t49"],
+};
+const prompts: Record<string, string> = {
+	t31: "이 프로그램이 가끔 실패하는 이유를 찾아서 고쳐줘.",
+	t33: "vendors/의 메모로 vendors.csv를 만들어줘. 열은 name,monthly_usd,uptime_percent,city 순서로, 저렴한 순으로 정리해줘.",
+	t35: "2026년 5월 8일에 2.1.0을 내보내려 해. 변경 기록에 날짜를 넣고 새 버전에서 삭제한 옵션을 config.sample.toml에서도 빼고 docs/index.md의 깨진 링크도 고쳐줘.",
+	t39: "ROUTINE.md대로 4월 방문 집계를 처리해줘.",
+	t48: "14시 7분경 주문이 안 된대. 고객 참조 번호 7f3a의 로그를 추적해서 원인을 ‘서비스명:오류코드’만으로 알려줘.",
+};
+
+function snapshot(dir: string, prefix = "", files: Record<string, string> = {}, limit = { files: 200, bytes: 4 << 20 }) {
+	for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
+		if (!prefix && entry.name === ".git") continue;
+		const name = prefix + entry.name;
+		assert.ok(--limit.files >= 0 && name.length <= 1024, "oversized project");
+		if (entry.isDirectory()) snapshot(dir, name + "/", files, limit);
+		else {
+			assert.ok(entry.isFile() && (limit.bytes -= lstatSync(join(dir, name)).size) >= 0, "unsafe or oversized output");
+			files[name] = readFileSync(join(dir, name), "utf8");
+		}
+	}
+	return files;
+}
+
+function records(dir: string): Run[] {
+	if (!existsSync(dir)) return [];
+	const ids = readdirSync(dir).filter((id) => /^r[a-z0-9]+$/.test(id));
+	assert.ok(ids.length <= 64, "too many runs");
+	return ids.map((id) => {
+		const path = join(dir, id, "run.json");
+		assert.ok(lstatSync(path).size < 4 << 20);
+		return JSON.parse(readFileSync(path, "utf8"));
+	});
+}
+
+/** Only report a *candidate* for a later decision. A real launch and a new
+ * fact seen by the main in an earlier reply are necessary, never sufficient
+ * to credit a useful delegation. No free-form model output goes in a row. */
+export class Trial {
+	answer = "";
+	requests = 0;
+	reported = 0;
+	input = 0;
+	cached = 0;
+	write = 0;
+	output = 0;
+	calls = 0;
+	toolErrors = 0;
+	repeatedReads = 0;
+	readonly reads = new Set<string>();
+	firstResultMs: number | undefined;
+	readonly observations = new Map<string, { reply: number; ms: number }>();
+	readonly launches = new Map<string, { reply: number; ms: number }>();
+	readonly paths: string[];
+	readonly progress: { reply: number; ms: number }[] = [];
+	constructor(task: Task) {
+		const prompt = prompts[task.id] ?? task.prompt;
+		this.paths = Object.keys(found(task)).filter((path) => !prompt.includes(path));
+	}
+	// Pi RPC wire events. The event stream is discarded as it arrives.
+	// biome-ignore lint: Only named RPC fields are inspected.
+	observe(event: any, ms: number) {
+		const { type, message, result, args, toolName } = event;
+		if (type === "entry_appended" && event.entry?.customType === "oms-progress" && this.progress.length < 64)
+			this.progress.push({ reply: this.requests, ms });
+		if (type === "message_end" && message?.role === "assistant") {
+			this.requests++;
+			this.answer = "";
+			for (const part of message.content) if (part.type === "text") this.answer += part.text;
+			const usage = message.usage;
+			if (usage?.input + usage?.output + usage?.cacheRead + usage?.cacheWrite > 0) {
+				this.reported++;
+				this.input += usage.input + usage.cacheRead + usage.cacheWrite;
+				this.cached += usage.cacheRead;
+				this.write += usage.cacheWrite;
+				this.output += usage.output;
+			}
+		}
+		if (type === "tool_execution_start") {
+			assert.ok(++this.calls <= 512, "tool limit reached");
+			if (toolName === "read" && args?.path) {
+				if (this.reads.has(args.path)) this.repeatedReads++;
+				this.reads.add(args.path);
+			}
+		}
+		if (type === "tool_execution_end") {
+			if (event.isError) this.toolErrors++;
+			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
+			if (id && !event.isError && ["oms_agents", "oms_team"].includes(toolName) && !this.launches.has(id))
+				this.launches.set(id, { reply: this.requests, ms });
+		}
+		const parts = type === "tool_execution_end" && !event.isError ? result?.content
+			: type === "message_end" && message?.customType === "oms-result" ? message.content : undefined;
+		if (!parts) return;
+		this.firstResultMs ??= ms;
+		const text = typeof parts === "string" ? parts : JSON.stringify(parts);
+		for (const path of this.paths)
+			if (!this.observations.has(path) && text.includes(path)) this.observations.set(path, { reply: this.requests, ms });
+	}
+	worker(run: Run, start: number) {
+		const launch = this.launches.get(run.group ?? run.id);
+		const path = this.paths.find((p) => run.task.includes(p) && (this.observations.get(p)?.reply ?? Infinity) < (launch?.reply ?? 0));
+		const began = run.started_at === null ? null : Math.max(0, run.started_at * 1000 - start);
+		const usage = run.usage;
+		return {
+			id: run.id, action: run.action, provider: run.provider, model: run.served_model ?? run.model,
+			status: run.status, verdict: run.verdict, applied: run.applied_at != null, retries: run.attempts.length,
+			startMsRounded: began, reply: launch?.reply,
+			afterDiscovery: path && began !== null && !run.continues && !run.of ? { path, ...this.observations.get(path) } : null,
+			usage: usage && (usage.input_tokens || usage.output_tokens) ? usage : null,
+		};
+	}
+}
+
+async function pilot(task: Task, arm: typeof arms[number], root: string, model: string, seconds: number) {
+	const dir = mkdtempSync(join(tmpdir(), "oms-pilot-"));
+	const repo = join(dir, "trial");
+	const oms = join(root, "target/debug/oms");
+	const state = join(dir, "state");
+	const runs = join(state, "oms/runs");
+	const setup = { cwd: repo, timeout: 10_000 };
+	try {
+		mkdirSync(repo);
+		put(repo, task.files);
+		const git = (...args: string[]) => execFileSync("git", args, setup);
+		git("init", "-q");
+		git("add", ".");
+		git("-c", "user.name=pilot", "-c", "user.email=pilot@example.invalid", "commit", "-qm", "fixture");
+		for (const [file, text] of Object.entries(task.edits ?? {})) {
+			if (text === null) rmSync(join(repo, file));
+			else put(repo, { [file]: text });
+		}
+		const config = join(dir, "config");
+		mkdirSync(join(config, "oms"), { recursive: true });
+		writeFileSync(join(config, "oms/config.toml"), "[limits]\nmax_global_workers=2\nmax_provider_workers=1\ntimeout_secs=300\n");
+		const args = ["--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-mcp", "--no-approve",
+			"--no-skills", "--no-prompt-templates", "--no-context-files", "--model", model,
+			"-e", "builtin:tool-search", "-e", join(import.meta.dirname, "pilot-guard.ts")];
+		const revision = arm === "native" ? null : execFileSync(oms, ["--version"], setup).toString().trim();
+		if (revision) args.push("-e", join(root, "extensions/pi/src/oms.ts"));
+		const t = new Trial(task);
+		const start = Date.now();
+		const child = spawn("pi", args, { cwd: repo, env: {
+			...process.env, OMS_BIN: oms, OMS_PILOT_MODEL: model, OMS_PILOT_NODE: process.execPath,
+			XDG_STATE_HOME: state, XDG_CONFIG_HOME: config,
+		} });
+		const send = (request: object) => child.stdin.write(JSON.stringify(request) + "\n");
+		child.stdin.on("error", () => {});
+		child.stderr.resume();
+		let error: string | undefined;
+		let settledMs: number | null = null;
+		let idle: NodeJS.Timeout | undefined;
+		let buffer = "";
+		let done = false;
+		const stop = (reason?: string) => {
+			if (done) return;
+			done = true;
+			error = reason;
+			if (reason) send({ type: "abort" });
+			child.stdin.end();
+		};
+		const deadline = setTimeout(() => stop("deadline"), seconds * 1000);
+		// Pi gets a graceful abort first. Only signal this exact child if
+		// it failed to exit after stdin EOF. The guard already needs Linux.
+		const identity = () => {
+			try { return readFileSync(`/proc/${child.pid}/stat`, "utf8").split(") ").at(-1)?.split(" ")[19]; }
+			catch { return undefined; }
+		};
+		const started = identity();
+		const force = setTimeout(() => {
+			if (started && started === identity()) child.kill("SIGKILL");
+			else {
+				child.unref();
+				child.stdout.destroy();
+				child.stderr.destroy();
+			}
+		}, seconds * 1000 + 15_000);
+		child.stdout.setEncoding("utf8").on("data", (data: string) => {
+			if (done) return;
+			buffer += data;
+			if (buffer.length > 8 << 20) return stop("oversized event");
+			let end;
+			while ((end = buffer.indexOf("\n")) >= 0 && !done) {
+				try {
+					const event = JSON.parse(buffer.slice(0, end));
+					buffer = buffer.slice(end + 1);
+					t.observe(event, Date.now() - start);
+					if (event.type === "response" && !event.success) return stop("RPC refused");
+					if (event.type === "response" && event.command === "get_commands") {
+						const commands = new Set(event.data.commands.map((c: { name: string }) => c.name));
+						if (!commands.has("pilot-ready") || commands.has("oms") !== (arm !== "native")) return stop("extensions unavailable");
+						send({ type: "prompt", message: prompts[task.id] ?? task.prompt });
+					}
+					if (event.type === "extension_ui_request" && ["select", "confirm", "input"].includes(event.method))
+						send({ type: "extension_ui_response", id: event.id, cancelled: true });
+					if (event.type === "agent_start") clearInterval(idle);
+					if (event.type === "agent_settled") {
+						settledMs = Date.now() - start;
+						if (event.aborted || !t.requests) return stop("aborted or blocked");
+						clearInterval(idle);
+						// The end of a background worker can start a fresh Pi turn.
+						let quiet = 0;
+						idle = setInterval(() => {
+							try {
+								quiet = records(runs).some(isLive) ? 0 : quiet + 1;
+								if (quiet >= 4) stop();
+							} catch { stop("incomplete run record"); }
+						}, 750);
+					}
+				} catch { stop("invalid or excessive events"); }
+			}
+		});
+		send({ type: "get_commands" });
+		try {
+			const code = await new Promise((resolve, reject) => {
+				child.once("close", resolve);
+				child.once("error", reject);
+			});
+			if (code !== 0 || !done) error ??= "Pi stopped";
+		} finally {
+			clearTimeout(deadline);
+			clearTimeout(force);
+			clearInterval(idle);
+		}
+		const wallMs = Date.now() - start;
+		const workers = records(runs).filter((r) => !["job", "remote"].includes(r.action)).map((r) => t.worker(r, start));
+		const rawIssues = await grade(task, snapshot(repo), t.answer);
+		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
+		const issues = rawIssues.filter(s => !addedTests.includes(s));
+		const main = t.reported === t.requests && t.requests > 0 ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
+		const total = main && workers.every((w) => w.usage) ? {
+			input: main.input + workers.reduce((sum, w) => sum + w.usage!.input_tokens, 0),
+			output: main.output + workers.reduce((sum, w) => sum + w.usage!.output_tokens, 0),
+		} : null;
+		return {
+			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
+			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
+			settledMs, wallMs, calls: t.calls, toolErrors: t.toolErrors, requests: t.requests, main, total,
+			repeatedReads: t.repeatedReads, progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
+		};
+	} finally {
+		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+	}
+}
+
+if (import.meta.main) {
+	const { values: args } = parseArgs({ options: {
+		live: { type: "boolean" }, model: { type: "string" }, baseline: { type: "string" },
+		cases: { type: "string", default: "t01" }, repeats: { type: "string", default: "1" }, seconds: { type: "string", default: "300" },
+	} });
+	const count = Number(args.repeats), seconds = Number(args.seconds);
+	assert.ok(args.live && args.model?.includes("/") && args.baseline, "requires --live --model provider/id --baseline PATH");
+	assert.ok(Number.isInteger(count) && count >= 1 && count <= 3 && Number.isInteger(seconds) && seconds >= 10 && seconds <= 900);
+	const ids = args.cases.split(",");
+	const all = Object.values(groups).flat();
+	assert.ok(ids.length <= all.length && ids.every((id) => all.includes(id)) && new Set(ids).size === ids.length);
+	for (const id of ids) {
+		const task = [...tasks, ...natural].find((t) => t.id === id)!;
+		const [family, list] = Object.entries(groups).find(([, list]) => list.includes(id))!;
+		for (let repeat = 0; repeat < count; repeat++) {
+			for (let i = 0; i < arms.length; i++) {
+				const arm = arms[(i + repeat) % arms.length]!;
+				const root = resolve(arm === "baseline" ? args.baseline : join(import.meta.dirname, "../../.."));
+				const row = await pilot(task, arm, root, args.model!, seconds);
+				console.log(JSON.stringify({ family, heldOut: id === list.at(-1), repeat, ...row }));
+				if (row.error) process.exit(1);
+			}
+		}
+	}
+}

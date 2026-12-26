@@ -49,31 +49,48 @@ pub fn claim(run: &RunRecord) -> String {
     out
 }
 
-/// Whether a verify was made by another than the result's author, by the models
-/// both served: the same model or vendor, or one that is not known, is said so.
-pub(crate) fn independence(author: &RunRecord, checker: &RunRecord) -> String {
-    let of = &author.id;
-    if let (Some(a), Some(c)) = (
-        crate::served::identity(author),
-        crate::served::identity(checker),
-    ) {
-        if a == c {
-            return format!("not independent: the same model as the author of {of}");
+/// Compare with every author of the patch, nearest first. A known match rules out
+/// independence even if another vendor is unknown. Only known differences prove it.
+pub(crate) fn independence(
+    author: &RunRecord,
+    earlier: &[RunRecord],
+    complete: bool,
+    checker: &RunRecord,
+) -> String {
+    let model = crate::served::identity(checker);
+    let vendor = crate::provider::vendor_of(checker);
+    let mut unknown = None;
+    for writer in std::iter::once(author).chain(earlier) {
+        let of = &writer.id;
+        if let (Some(a), Some(c)) = (crate::served::identity(writer), model.as_deref()) {
+            if a == c {
+                return format!("not independent: the same model as the author of {of}");
+            }
+            if crate::served::same_family(&a, c) {
+                return format!(
+                    "not independent: same vendor and same model family as the author of {of}"
+                );
+            }
         }
-        if crate::served::same_family(&a, &c) {
-            return format!(
-                "not independent: same vendor and same model family as the author of {of}"
-            );
+        match (crate::provider::vendor_of(writer), vendor) {
+            (Some(a), Some(c)) if a == c => {
+                return format!("not independent: same vendor as the author of {of}");
+            }
+            (Some(_), Some(_)) => {}
+            _ => {
+                unknown.get_or_insert(of);
+            }
         }
     }
-    match (
-        crate::provider::vendor_of(author),
-        crate::provider::vendor_of(checker),
-    ) {
-        (Some(a), Some(c)) if a == c => {
-            format!("not independent: same vendor as the author of {of}")
-        }
-        (Some(_), Some(_)) => format!("independent of {of}: another vendor than its author"),
-        _ => format!("independence from {of} unknown: a vendor is not known"),
+    match unknown {
+        Some(of) => format!("independence from {of} unknown: a vendor is not known"),
+        None if !complete => format!(
+            "independence from {} unknown: an earlier author is no longer known",
+            author.id
+        ),
+        None => format!(
+            "independent of {}: another vendor than its author",
+            author.id
+        ),
     }
 }

@@ -173,7 +173,7 @@ pub struct Health {
 
 impl ModelInfo {
     /// Ownership is not locality: `own_hosts` may be across a network.
-    pub(crate) fn on_this_host(&self) -> bool {
+    pub fn on_this_host(&self) -> bool {
         self.billing == Some(Billing::Local)
             && self.execution_location == Some(Location::Local)
             && self.endpoint.is_some()
@@ -363,6 +363,8 @@ pub enum Event {
     Overage,
     /// The worker received the instruction with this id.
     Received(String),
+    /// The worker could not queue this instruction. Other work may still finish.
+    Declined(String),
     /// The account's usage limit refused a request; it resets at these Unix seconds.
     Resets(i64),
     /// The provider's own end marker, with the final text when it carries one.
@@ -438,6 +440,7 @@ impl Kind {
     pub fn message(self, text: &str, id: &str) -> Option<Vec<u8>> {
         match self {
             Self::Claude => Some(claude::message(text, Some(id))),
+            Self::Pi => Some(pi::message("steer", text, id)),
             _ => None,
         }
     }

@@ -9,11 +9,11 @@ import { type Consent, denied, type SessionGuard } from "./consent.ts";
 import { type Core, stateRoot } from "./core.ts";
 import * as format from "./format.ts";
 import { inspect } from "./main.ts";
-import { ACTIONS, DAYS, type Fire, type Schedule, type ScheduleRequest } from "./protocol.ts";
+import { ACTIONS, DAYS, RUN_CONDITIONS, type Fire, type Schedule, type ScheduleRequest } from "./protocol.ts";
 
-const WHAT = ["add", "list", "pause", "resume", "cancel"] as const;
+const WHAT = ["survival", "add", "list", "pause", "resume", "cancel"] as const;
 /** What the model may say of a new schedule; where and whose come from Pi alone. */
-const ASKED = ["at", "in_minutes", "every_minutes", "daily", "days", "after_run", "ci", "until", "remind", "task", "provider", "model"] as const;
+const ASKED = ["at", "in_minutes", "every_minutes", "daily", "days", "after_run", "after_condition", "watch", "ci", "until", "remind", "task", "provider", "model"] as const;
 const SHOWN = "oms-schedule";
 const one = <T extends string>(values: readonly T[]) => Type.Optional(Type.Unsafe<T>({ type: "string", enum: values }));
 
@@ -38,8 +38,12 @@ export function when(s: Schedule): string {
 			return `every ${w.minutes} min`;
 		case "daily":
 			return `daily ${w.at}${w.days.length ? ` on ${w.days.join(", ")}` : ""}`;
+		case "after_outcome":
+			return `when ${w.run} has status ${w.on.replaceAll("_", " ")}`;
 		case "after_run":
 			return `when ${w.run} ends`;
+		case "watch":
+			return `when ${w.event}`;
 		case "ci":
 			return `when CI of ${w.commit.slice(0, 8)} ${w.on === "failed" ? "fails" : "ends"}`;
 	}
@@ -95,11 +99,11 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 		description:
 			"Schedule work for later, again and again, or when something happens: a reminder to this session, or an agent (ask, review, verify, " +
 			"delegate) on the user's subscriptions, never paid. For: later, tomorrow at 9, in two hours, every N minutes, each morning, daily, " +
-			"when a run, background command or remote job ends (after_run with its id), when CI ends or fails (ci). For when a usage limit resets, " +
-			"use at with the reset time oms_status shows, which is its last reading. " +
+			"when a run, background command or remote job ends (after_run with its id, optional after_condition for a specific outcome or verified required results), when CI ends or fails (ci). Reminders can watch " +
+			"online:NAME, gpu:NAME:KIND, quota:LOGIN or regression:BENCH:METRIC for up to 7 days. " +
 			"add takes exactly one of at (YYYY-MM-DDTHH:MM, local time), in_minutes, every_minutes (5 or more), daily (HH:MM, days optional), " +
-			"after_run or ci, and remind (its words) or task. until ends it. OMS asks the user before agents or repeats. " +
-			"For one task that must continue after Pi closes, use in_minutes:0. list, with id its fires; pause, resume and cancel take schedule id. Stop a running worker with oms_agents cancel by run id.",
+			"after_run, watch or ci, and remind (its words) or task. until ends it. OMS asks the user before agents or repeats. " +
+			"survival explains shutdown and reconnect. To outlive Pi, use in_minutes:0. list with id shows fires; pause, resume and cancel take schedule id. Stop a running worker with oms_agents cancel by run id.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof WHAT)[number]>({ type: "string", enum: WHAT }),
 			id: Type.Optional(Type.String()),
@@ -109,6 +113,8 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			daily: Type.Optional(Type.String()),
 			days: Type.Optional(Type.Array(Type.Unsafe<(typeof DAYS)[number]>({ type: "string", enum: DAYS }))),
 			after_run: Type.Optional(Type.String()),
+			after_condition: one(RUN_CONDITIONS),
+			watch: Type.Optional(Type.String()),
 			ci: one(["done", "failed"] as const),
 			until: Type.Optional(Type.String()),
 			remind: Type.Optional(Type.String()),
@@ -128,6 +134,11 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 				if (!ctx.hasUI) throw new Error("This needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was scheduled. A one-time reminder needs none.");
 				return consent.confirmed(ctx, current, title, message, signal);
 			};
+			if (action === "survival") {
+				const { timer } = await core.call("schedule.list", { session, cwd });
+				if (!timer.survival) return text("Update OMS for execution lifetimes.");
+				return text(`${timer.survival}\nUser startup: ${timer.startup ? "installed" : "not installed"}. Timer: ${timer.armed ? "active" : "inactive"}.`);
+			}
 			if (action === "list" && id) {
 				const [s] = (await core.call("schedule.list", { id })).schedules;
 				return text(s?.history.length ? s.history.map(fireLine).join("\n") : "It has not fired yet.");

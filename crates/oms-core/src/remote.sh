@@ -218,6 +218,8 @@ enter() {
 		[ -z "$version" ] || [ "${version#v}" = "${wanted#v}" ] ||
 			no "$SET_PATH there says it is version $version, not $SET"
 		export OMS_DATASET=$SET_PATH OMS_DATASET_ID=$SET
+		export OMS_DATASET_CHECK=unchecked
+		[ -z "$version" ] || export OMS_DATASET_CHECK=checked
 	fi
 	prepare
 	claim || no "this run was given up before it started"
@@ -311,6 +313,12 @@ report() {
 	say at "$(cat "$run/code")" "$(cut -d' ' -f1 "$run/host")" "$tree"
 }
 
+report_end() {
+	[ ! -e "$run/stopped" ] || say stopped
+	say ran $(times)
+	say end "$(cat "$run/exit")"
+}
+
 follow() {
 	began=$SECONDS
 	at=$FROM
@@ -324,8 +332,7 @@ follow() {
 			tail -c "+$((at + 1))" "$run/out" | head -c "$((size - at))"
 			at=$size
 		elif [ -n "$ended" ]; then
-			say ran $(times)
-			say end "$(cat "$run/exit")"
+			report_end
 			return
 		elif lost; then
 			say lost
@@ -353,11 +360,11 @@ refuse() {
 quiet() {
 	local all code
 	# Every user can read a command line there, and only its owner the environment.
-	all=$(OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
+	all=$(set -o pipefail; OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
 		unset SETUP SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
 		export SLURM_TIME_FORMAT=%s
 		printf "\036"
-		exec "$@"' oms "$@" 2>&1)
+		exec "$@"' oms "$@" 2>&1 | head -c 4194305)
 	code=$?
 	case $all in
 	*$'\036'*) printf '%s' "${all#*$'\036'}" ;;
@@ -387,104 +394,6 @@ nodes() {
 	say sinfo $code
 	say nodes
 	printf '%s\n' "$rows"
-}
-# One line of what this machine has, its words apart by \037.
-fact() {
-	local IFS=$'\037'
-	printf '%s\n' "$*"
-}
-hardware() {
-	local cpu
-	cpu=$(LC_ALL=C lscpu 2>/dev/null | sed -n 's/^Model name: *//p' | head -n 1)
-	fact system "$(. /etc/os-release 2>/dev/null && printf '%s' "$PRETTY_NAME")"
-	fact arch "$(uname -m)"
-	fact cpu "${cpu:-$(sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo 2>/dev/null | head -n 1)}"
-	fact cores "$(LC_ALL=C lscpu -p=CORE,SOCKET 2>/dev/null | grep -v '^#' | sort -u | wc -l)"
-	fact threads "$(getconf _NPROCESSORS_ONLN 2>/dev/null)"
-	fact usable "$(env -u OMP_NUM_THREADS -u OMP_THREAD_LIMIT nproc 2>/dev/null)"
-	fact load "$(cut -d ' ' -f 1 /proc/loadavg 2>/dev/null)"
-	awk '/^MemTotal:/ { print "memory\037" $2 } /^MemAvailable:/ { print "available\037" $2 }' /proc/meminfo 2>/dev/null
-	limits 2>/dev/null
-}
-# What a container or this login may use of it, by its own control group and each above
-# it: CPU time in a period, and memory in bytes with what is used and what of that is cache.
-limits() {
-	local group path top most
-	while IFS=: read -r _ group path; do
-		case ,$group, in
-		,,) top=/sys/fs/cgroup ;;
-		*,memory,* | *,cpu,*) top=/sys/fs/cgroup/$group ;;
-		*) continue ;;
-		esac
-		while :; do
-			most=$top$path
-			if [ -f "$most/cpu.max" ]; then
-				fact quota $(cat "$most/cpu.max")
-			elif [ -f "$most/cpu.cfs_quota_us" ]; then
-				fact quota $(cat "$most/cpu.cfs_quota_us" "$most/cpu.cfs_period_us")
-			fi
-			if [ -f "$most/memory.max" ]; then
-				fact limit $(cat "$most/memory.max" "$most/memory.current"; sed -n 's/^inactive_file //p' "$most/memory.stat")
-			elif [ -f "$most/memory.limit_in_bytes" ]; then
-				fact limit $(cat "$most/memory.limit_in_bytes" "$most/memory.usage_in_bytes"; sed -n 's/^total_inactive_file //p' "$most/memory.stat")
-			fi
-			case $path in '' | /) break ;; esac
-			path=${path%/*}
-		done
-	done </proc/self/cgroup
-}
-# Into `rows` and `code`: what `nvidia-smi` says. A dead card holds it where no kill
-# reaches it: it is left behind, and all calls together have until `enough`.
-smi() {
-	local line left
-	rows= code=124
-	while left=$((enough - SECONDS)) && [ $left -gt 0 ] && IFS= read -r -t $left line; do
-		case $line in $'\036'*) code=${line#?} && break ;; esac
-		rows+=$line$'\n'
-	done < <(exec 2>/dev/null
-		# There in WSL, and in no PATH.
-		PATH=$PATH:/usr/lib/wsl/lib
-		nvidia-smi "$@" 2>&1
-		printf '\036%s\n' $?)
-}
-# It may be there and not work, and says why on its output.
-graphics() {
-	local rows code one kind enough=$((SECONDS + 15))
-	smi --format=csv,noheader,nounits \
-		--query-gpu=uuid,name,memory.total,memory.used,utilization.gpu,driver_version
-	case $code:$rows in
-	0:?*)
-		fact gpus works ''
-		while IFS= read -r one; do fact gpu "$one"; done < <(printf '%s' "$rows" | head -n 64)
-		smi --query-compute-apps=gpu_uuid --format=csv,noheader
-		if [ $code = 0 ]; then
-			fact programs read
-			while IFS= read -r one; do fact program "$one"; done < <(printf '%s' "$rows" | sort -u | head -n 64)
-		fi
-		# An old driver does not know the word, so it is asked apart.
-		smi --query-gpu=uuid,mig.mode.current --format=csv,noheader
-		while IFS= read -r one; do
-			case $one in *', Enabled') fact divided "${one%%,*}" ;; esac
-		done < <(printf '%s' "$rows" | head -n 64)
-		smi
-		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA [UMD ]*Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
-		return
-		;;
-	*'No devices were found'*) fact gpus none '' && return ;;
-	124:*) fact gpus fails 'no answer in 15 s' && return ;;
-	127:*) ;;
-	*) fact gpus fails "${rows%%$'\n'*}" && return ;;
-	esac
-	for one in /sys/bus/pci/devices/*; do
-		read -r kind 2>/dev/null <"$one/vendor" && [ "$kind" = 0x10de ] || continue
-		read -r kind 2>/dev/null <"$one/class"
-		case $kind in 0x03*) fact gpus no_tool '' && return ;; esac
-	done
-	# In WSL and on small boards a GPU is on no such bus.
-	for one in /dev/dxg /dev/nvidiactl /dev/nvhost-gpu; do
-		[ ! -e $one ] || { fact gpus unknown '' && return; }
-	done
-	if [ -d /sys/bus/pci/devices ]; then fact gpus none ''; else fact gpus unknown ''; fi
 }
 # As a command there finds it, after the login files and the setup. On a cluster also
 # what the user may be charged to, on this one of all that share its accounting.
@@ -555,14 +464,19 @@ queue() {
 	say queue
 	printf '%s\n' "$rows"
 	[ $code = 0 ] || return $code
-	# What the queue has forgotten is asked of the accounting, once and by name.
-	gone=
-	for id in $JOBS; do
-		case $'\n'$rows in *$'\n'"$id"$'\x1f'*) ;; *) gone=$gone,$id ;; esac
-	done
+	# Completed allocations need their step results, even while they remain in
+	# the queue. One bounded query for those and the jobs it has forgotten.
+	[ -n "$JOBS" ] || return 0
+	gone=$(awk -F '\037' -v ids="$JOBS" '
+		$1 ~ /^[0-9]+$/ {
+			listed[$1] = 1
+			if ($5 == "COMPLETED") done[$1] = 1
+			else if ($5 !~ /^(FAILED|TIMEOUT|OUT_OF_MEMORY|DEADLINE|REVOKED|NODE_FAIL|PREEMPTED|BOOT_FAIL|CANCELLED)$/) busy[$1] = 1
+		}
+		END { n=split(ids, a, " "); for (i=1;i<=n;i++) if (!listed[a[i]] || (done[a[i]] && !busy[a[i]])) printf ",%s",a[i] }' <<<"$rows")
 	[ -n "$gone" ] || return 0
-	if rows=$(quiet sacct -X -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
-		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName); then
+	if rows=$(quiet sacct -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
+		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName,DerivedExitCode); then
 		say history
 	else
 		# Out of reach, it cannot say that a job is forgotten. Switched off, it never will.
@@ -875,6 +789,7 @@ state)
 	for one in $RUNS; do
 		run=$base/$one home=$base/${one%%/*}
 		if [ -e "$run/exit" ]; then
+			[ ! -e "$run/stopped" ] || say run "${one##*/}" stopped
 			say run "${one##*/}" "$(cat "$run/exit")" $(times)
 		elif [ -e "$run/pid" ]; then
 			began=$SECONDS
@@ -930,8 +845,7 @@ follow)
 stop)
 	found
 	[ ! -e "$run/exit" ] || {
-		say ran $(times)
-		say end "$(cat "$run/exit")"
+		report_end
 		exit 0
 	}
 	began=$SECONDS
@@ -954,8 +868,7 @@ stop)
 	done
 	! alive || no "some of it cannot be ended: $(members | tr '\n' ' ')"
 	[ -e "$run/exit" ] || echo 143 >"$run/exit"
-	say ran $(times)
-	say end "$(cat "$run/exit")"
+	report_end
 	;;
 get)
 	found
@@ -1060,7 +973,22 @@ get)
 		[[ $one =~ ^([0-9]+\ -?[0-9]+\ [0-9-]+)\ (.*)$ ]] && had[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
 	done < <(printf '%s\n' "$HAVE")
 	measure
-	listed=("${send[@]}") send=() offsets=() need=0 left=${MOST:-0}
+	# Small evidence must not be crowded out by a log or checkpoint.
+	declare -A necessary
+	while IFS= read -r one; do
+		[ -z "$one" ] || necessary[${sub:+$sub/}$one]=1
+	done < <(printf '%s\n' "$REQUIRED")
+	first=() reports=() other=()
+	for one in "${send[@]}"; do
+		if [ -n "$MOST" ] && [ -n "${necessary[$one]}" ]; then
+			first+=("$one")
+		elif [ -n "$MOST" ] && [[ $one == *.json || $one == *.err || $one == *.csv ]] && [ "${has[$one]%% *}" -le 1048576 ]; then
+			reports+=("$one")
+		else
+			other+=("$one")
+		fi
+	done
+	listed=("${first[@]}" "${reports[@]}" "${other[@]}") send=() offsets=() need=0 left=${MOST:-0}
 	for one in "${listed[@]}"; do
 		now=${has[$one]} old=${had[$one]} offset=0
 		case $old in
@@ -1085,22 +1013,19 @@ get)
 		need=$((need + ${now% *} - offset))
 	done
 	[ "$need" -le "$ROOM" ] || no "$(((need >> 20) + 1)) MB are to come, and the disk here has room for $((ROOM >> 20)) MB"
-	hash=() sums=()
+	sums=()
 	for at in "${!send[@]}"; do
 		one=${send[at]} offset=${offsets[at]}
 		size=${sent[$one]% *}
 		say file ${sent[$one]} "$offset" "$one"
 		[ "$offset" -ge "$size" ] || tail -c "+$((offset + 1))" -- "$one" | head -c "$((size - offset))"
-		# A large file is read a second time only where two connections made it.
-		[ "$size" -gt $((200 << 20)) ] && [ "$offset" = 0 ] || hash+=("$at")
 	done
 	# From `/`, where no setting of a repository counts.
 	at=0
 	while IFS= read -r one; do
-		sums[hash[at]]=$one
+		sums[at]=$one
 		at=$((at + 1))
-	done < <(for at in "${hash[@]}"; do
-		one=${send[at]}
+	done < <(for one in "${send[@]}"; do
 		[ "${one:0:1}" = / ] || one=$PWD/$one
 		printf '%s\n' "$one"
 	done | git -C / hash-object --no-filters --stdin-paths 2>/dev/null)

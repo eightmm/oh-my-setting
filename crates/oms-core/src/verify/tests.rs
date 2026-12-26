@@ -314,21 +314,32 @@ fn a_verifier_is_told_the_claim_and_its_independence_is_said() {
             "independence from ra unknown: a vendor is not known",
         ),
     ] {
-        assert_eq!(independence(&author, &checker), said);
+        assert_eq!(independence(&author, &[], true, &checker), said);
     }
     let agy = worker("rg", "agy", Some("claude-sonnet-5-5-medium"));
     let kiro = |m| worker("rk", "kiro", Some(m));
     assert_eq!(
-        independence(&agy, &kiro("claude-sonnet-5.5")),
+        independence(&agy, &[], true, &kiro("claude-sonnet-5.5")),
         "not independent: the same model as the author of rg"
     );
-    assert!(independence(&agy, &kiro("claude-sonnet-6.0")).contains("same model family"));
+    assert!(
+        independence(&agy, &[], true, &kiro("claude-sonnet-6.0")).contains("same model family")
+    );
     assert_eq!(
-        independence(&agy, &kiro("claude-opus-5.5")),
+        independence(&agy, &[], true, &kiro("claude-opus-5.5")),
         "not independent: same vendor as the author of rg"
     );
-    assert!(independence(&worker("rx", "agy", Some("auto")), &kiro("auto")).contains("unknown"));
-    assert!(independence(&worker("rx", "agy", None), &author).contains("unknown"));
+    assert!(
+        independence(&worker("rx", "agy", Some("auto")), &[], true, &kiro("auto"))
+            .contains("unknown")
+    );
+    assert!(independence(&worker("rx", "agy", None), &[], true, &author).contains("unknown"));
+    // A known match with an older contributor settles even an unknown vendor.
+    let opaque = worker("rx", "agy", Some("auto"));
+    assert_eq!(
+        independence(&opaque, &[agy], true, &kiro("claude-sonnet-5.5")),
+        "not independent: the same model as the author of rg"
+    );
     // OMS's own lines come first; every line the author wrote is marked as its own,
     // so none can pass for OMS's, and its tail is log text.
     let mut author = author;

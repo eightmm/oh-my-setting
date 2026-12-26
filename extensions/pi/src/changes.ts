@@ -6,7 +6,7 @@ import { stripTerminalSequences } from "@earendil-works/pi-tui";
 import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { Core } from "./core.ts";
-import { clean, holds, KEPT_RUNS, rough, who } from "./format.ts";
+import { checkWarning, clean, holds, KEPT_RUNS, rough, SUPERSEDED, who } from "./format.ts";
 import { within } from "./jobs.ts";
 import { type Change, type Methods, type Run, undecided } from "./protocol.ts";
 
@@ -31,13 +31,13 @@ export function changes(pi: ExtensionAPI, core: Core) {
 	let before: string | null | undefined;
 	let settling: Promise<void> | undefined;
 	let label = "";
-	let off = false;
+	let retryAt = 0;
 	/** The request of a later turn than any in the list, when looking failed. */
 	let missed: string | undefined;
 	let told = false;
 	const edited = new Set<string>();
 
-	const applies = (ctx: ExtensionContext) => !off && (ctx.mode === "tui" || ctx.mode === "rpc");
+	const applies = (ctx: ExtensionContext) => !retryAt && (ctx.mode === "tui" || ctx.mode === "rpc");
 
 	/** One failed look costs one turn; the next one tries again. */
 	function skip(ctx: ExtensionContext, why: string): void {
@@ -47,10 +47,10 @@ export function changes(pi: ExtensionAPI, core: Core) {
 	}
 
 	function stop(ctx: ExtensionContext): void {
-		if (off) return;
-		off = true;
+		if (retryAt) return;
+		retryAt = Date.now() + 60_000;
 		before = undefined;
-		ctx.ui.notify("Changes are not recorded for undo in this session: looking at the files takes too long here.", "warning");
+		ctx.ui.notify("Changes are not recorded for undo. Will retry in a minute. Looking at the files takes too long here.", "warning");
 	}
 
 	/** Gives up after a moment; `late` then says so. Never throws: that would block the tool. */
@@ -84,6 +84,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 	pi.on("before_agent_start", async (event, ctx) => {
 		// Nothing is left here unless a turn ended without saying so.
 		await settle(ctx);
+		if (Date.now() >= retryAt) retryAt = 0;
 		before = undefined;
 		edited.clear();
 		// A message of an extension, such as a worker's result, continues the request before it.
@@ -106,14 +107,13 @@ export function changes(pi: ExtensionAPI, core: Core) {
 	// A turn that quitting cut short has changed files too.
 	pi.on("session_shutdown", (_event, ctx) => settle(ctx));
 
-	const actions = ["undo", "apply"] as const;
+	const actions = ["undo", "apply", "keep", "release", "resume"] as const;
 	const tool = defineTool({
 		name: "oms_changes",
 		label: "OMS changes",
 		description:
-			"What earlier turns changed in files, and agents' patches; find them here, not in Git. No id: the list, newest first. id: its diff and whether undo fits. " +
-			"undo takes one change out and keeps later work (undo again redoes); apply puts a change or an agent's patch (r… id, g… for a batch) in. All or nothing; commits and index stay. " +
-			"Undo or apply only when the user asked; if the change meant is unclear or files may hold the user's own edits, show the diff and ask first.",
+			"Earlier changes and agent patches. No id lists them, id shows diff and conflicts. undo reverses, apply restores or takes a patch. " +
+			"keep pins a change in Git for 30 days, release unpins, resume retries recording. Only act when asked. If unclear or edits may be the user's, show the diff and ask.",
 		parameters: Type.Object({
 			id: Type.Optional(Type.String({ description: "From the list" })),
 			files: Type.Optional(Type.Array(Type.String(), { description: "Only these files or directories" })),
@@ -124,12 +124,22 @@ export function changes(pi: ExtensionAPI, core: Core) {
 			// What this turn did so far is a change of its own, not part of an undo.
 			await record(ctx);
 			const { cwd } = ctx;
+			if (action === "resume") {
+				retryAt = 0;
+				return text("Will try to record the next edit. Earlier missed changes cannot be recovered.", "resumed");
+			}
 			if (!id) return text(`${action ? "Nothing was changed: choose an id first.\n" : ""}${await list(ctx)}`, "listed");
+			if (action === "keep" || action === "release") {
+				if (files?.length) throw new Error("Only a whole change can be kept.");
+				const { kept_until } = await core.call("history.keep", { cwd, id, release: action === "release" });
+				return text(kept_until ? `Kept ${id} until ${new Date(kept_until * 1000).toISOString()}.` : `Released ${id}.`, action, id);
+			}
 			const which = { cwd, id, ...(files?.length ? { files } : {}) };
 			const run = id.startsWith("r") ? (await core.call("agent.get", { id })).run : undefined;
 			if (action && run?.of) throw new Error(`Nothing was changed: ${id} wrote this checking ${run.of}, a by-product of the check, not a change.`);
-			if (action === "apply" && run?.verified?.passed === false) {
-				throw new Error(`Nothing was changed: the verify command of ${id} failed, so it is not offered. The user can still apply it in the Agent Hub (/oms).`);
+			const warning = run && checkWarning(run);
+			if (action === "apply" && warning) {
+				throw new Error(`The verify command of ${id} ${warning}. Nothing was changed. The user can still apply it in the Agent Hub (/oms).`);
 			}
 			if (action) {
 				const session = ctx.sessionManager.getSessionId();
@@ -140,7 +150,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 			const forward = /^[rg]/.test(id);
 			const shown = await core.call("history.show", which);
 			const trial = shown.total && !run?.of ? await core.call("history.undo", { ...which, forward, dry_run: true }) : undefined;
-			const note = await partial(id);
+			const note = run?.verdict === "superseded" ? SUPERSEDED : await partial(id);
 			return text([...(note ? [note] : []), ...about(shown, id), ...(trial ? [verdict(trial, forward)] : []), "", plain(shown.text)].join("\n"), "shown", id);
 		},
 	});
@@ -154,7 +164,7 @@ export function changes(pi: ExtensionAPI, core: Core) {
 		const patches = runs.filter((run) => run.patch && !run.of && run.root === root).sort((a, b) => Number(undecided(b)) - Number(undecided(a))).slice(0, 10);
 		const here = ctx.sessionManager.getSessionId();
 		const lines = entries.map((entry) => line(entry, here));
-		if (off) lines.unshift("Changes of this session are not recorded.");
+		if (retryAt) lines.unshift("Recording paused after a timeout. Use resume or wait a minute.");
 		else if (missed !== undefined) lines.unshift(clean(`Not recorded, and later than these: "${missed.slice(0, 80)}"`));
 		if (patches.length) lines.push("Patches of agents:", ...patches.map(patch));
 		return lines.join("\n") || "No changes are recorded yet.";
@@ -189,14 +199,18 @@ function line(entry: Change, session: string): string {
 		entry.session === session ? "" : "another session",
 		others.length ? `changed by a command, or by the user meanwhile: ${names(others, others.length, FEW)}` : "",
 		entry.left_out.length ? `cannot be undone, or not in full: ${entry.left_out.slice(0, FEW).join(", ")}` : "",
-		entry.gone ? "too old to undo" : "",
+		entry.gone ? "too old to undo" : entry.kept_until ? `kept until ${new Date(entry.kept_until * 1000).toISOString()}` : "",
 	].filter(Boolean);
 	const files = entry.total ? names(entry.files, entry.total, FEW) : "no tracked file";
 	return clean(`${entry.id} ${ago} ago ${what}"${entry.label}": ${files}${notes.length ? ` [${notes.join("; ")}]` : ""}`);
 }
 
-const patch = (run: Run) =>
-	clean(`${run.id} ${who(run)} "${run.task.replace(/\s+/g, " ").slice(0, 100)}": ${run.changed_files.length} files${run.group ? ` (batch ${run.group})` : ""}`);
+function patch(run: Run): string {
+	const files = run.changed_files.length;
+	const batch = run.group ? ` (batch ${run.group})` : "";
+	const replaced = run.verdict === "superseded" ? " (superseded)" : "";
+	return clean(`${run.id} ${who(run)} "${run.task.replace(/\s+/g, " ").slice(0, 100)}": ${files} file${files === 1 ? "" : "s"}${batch}${replaced}`);
+}
 
 function about(of: Pick<Methods["history.show"][1], "files" | "total" | "left_out">, id: string): string[] {
 	const others = /^[rg]/.test(id) ? [] : of.files.filter((file) => !file.by_tool);

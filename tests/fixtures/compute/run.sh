@@ -6,7 +6,13 @@ cd "${SLURM_SUBMIT_DIR:-$(dirname "$0")}"
 PATH=$PATH:/usr/local/cuda/bin
 out=out/${OMS_RUN:-here}
 kept=${OMS_SCRATCH:-$PWD/cache}/oms-compute
-mkdir -p "$out" build "$kept/prepared"
+mkdir -p "$out"
+# Even compilation or dataset setup may fail before gpu() runs.
+case ${1:-} in
+smoke | benchmark) rm -f "$out"/{vector_add,reduction,bandwidth,matmul}.json ;;
+transfer) rm -f "$out/transfer.json" ;;
+esac
+mkdir -p build "$kept/prepared"
 part=
 
 ms() { echo $(($(date +%s%N) / 1000000)); }
@@ -14,7 +20,7 @@ ms() { echo $(($(date +%s%N) / 1000000)); }
 # build SOURCE COMPILER WORD...: sets `program`, whose name tells all it was made from
 build() {
     local key
-    key=$({ cat data.h "$1"; echo "$@"; "$2" --version; } | sha256sum | cut -c1-16)
+    key=$({ cat data.h "$1"; echo "$@"; "$2" --version; } | sha256sum | cut -d' ' -f1)
     program=build/${1%.*}-$key
     [ -x "$program" ] || { "${@:2}" "$1" -o "$program.$$" && mv "$program.$$" "$program"; }
 }
@@ -39,33 +45,57 @@ dataset() {
     whole "$1"
 }
 
-# prepare COUNT: sets `ready`, a directory made from this dataset by this program with
-# these settings, from an earlier run where there is one
+# Never evaluate text from a shared dataset as shell code.
+digest() { sha256sum <"$1" | cut -d' ' -f1; }
+failed() { echo "FAILED: $*" >&2; exit 1; }
+
+# Include both products. Compare the complete manifest, so a renamed cache
+# entry cannot stand in for another program or input.
+manifest() {
+    local numbers groups
+    numbers=$(digest "$1/numbers.f32")
+    groups=$(digest "$1/groups.csv")
+    printf '%s\nnumbers_sha256=%s\ngroups_sha256=%s\n' "$inputs" "$numbers" "$groups"
+}
+
+# prepare COUNT: an explicitly named dataset supplies its own count.
 prepare() {
-    local set=${OMS_DATASET:-} from key
+    local set=${OMS_DATASET:-} from key inputs seed count hash state
     if [ -z "$set" ]; then
         set=$kept/synthetic-1-$1
         dataset "$set" 1 "$1"
     fi
-    . "$set/manifest"
-    [ "$(stat -c %s "$set/raw.f32")" = $((count * 4)) ] || { echo "FAILED: $set is cut off" >&2; exit 1; }
-    export DATASET=synthetic DATASET_VERSION FINGERPRINT=$sha256 SEED=$seed
-    DATASET_VERSION=$(head -n 1 "$set/VERSION")
-    key=$({ cat "$set/VERSION" "$set/manifest"; basename "$cpu"; echo "parts=$parts"; } | sha256sum | cut -c1-16)
+    # The producer writes exactly these three fields.
+    {
+        read -r seed && read -r count && read -r hash
+    } <"$set/manifest" || failed "incomplete manifest in $set"
+    [[ $seed =~ ^seed=[0-9]{1,18}$ && $count =~ ^count=[1-9][0-9]{0,9}$ && $hash =~ ^sha256=[0-9a-f]{64}$ ]] ||
+        failed "invalid manifest in $set"
+    SEED=${seed#*=} count=${count#*=} FINGERPRINT=${hash#*=}
+    read -r DATASET_VERSION <"$set/VERSION" || failed "missing version in $set"
+    [[ $DATASET_VERSION =~ ^[0-9]{1,18}$ ]] || failed "invalid version in $set"
+    export DATASET=synthetic DATASET_VERSION FINGERPRINT SEED
+    [ "$(stat -c %s "$set/raw.f32")" = $((count * 4)) ] &&
+        [ "$(digest "$set/raw.f32")" = "$FINGERPRINT" ] || failed "raw data changed in $set"
+    inputs=$(printf 'seed=%s\ncount=%s\nsha256=%s\nversion=%s\nprogram=%s\nparts=%s' \
+        "$SEED" "$count" "$FINGERPRINT" "$DATASET_VERSION" "${cpu##*/}" "$parts")
+    key=$(printf '%s\n' "$inputs" | sha256sum | cut -d' ' -f1)
     ready=$kept/prepared/$key
     from=$(ms)
     if [ -f "$ready/manifest" ]; then
-        [ "$(stat -c %s "$ready/numbers.f32")" = $((count * 4)) ] || { echo "FAILED: $ready is cut off; remove it" >&2; exit 1; }
-        echo "prepared numbers $key: reused"
+        state=reused
     else
-        # Whole and checked first, and only then under its name.
         part=$(mktemp -d "$kept/prepared/.part.XXXXXX")
         "$cpu" prepare "$set/raw.f32" "$part" "$parts"
         "$cpu" check "$part" "$set/raw.f32"
-        { cat "$set/manifest"; echo "version=$DATASET_VERSION"; echo "program=$(basename "$cpu")"; echo "parts=$parts"; } >"$part/manifest"
+        [ "$(digest "$set/raw.f32")" = "$FINGERPRINT" ] || failed "raw data changed during preparation"
+        manifest "$part" >"$part/manifest"
         whole "$ready"
-        echo "prepared numbers $key: made"
+        state=made
     fi
+    # Also check the winner of a race to publish.
+    manifest "$ready" | cmp -s - "$ready/manifest" || failed "prepared files changed in $ready"
+    echo "prepared numbers $key: $state"
     cp "$ready/manifest" "$ready/groups.csv" "$out/"
     echo "prepare_ms = $(($(ms) - from))"
 }
@@ -82,9 +112,11 @@ gpu() {
     # compiler is newer than the driver.
     build gpu.cu nvcc -std=c++17 -O3 -arch="sm_${compute/./}"
     export DRIVER BUSY BUILD_MS=$(($(ms) - from))
+    part=$(mktemp -d "$out/.part.XXXXXX")
     for w in vector_add reduction bandwidth matmul; do
-        "$program" "$w" "$1" "$ready/numbers.f32" "$out/$w.json"
+        "$program" "$w" "$1" "$ready/numbers.f32" "$part/$w.json"
     done
+    mv "$part"/*.json "$out/"
 }
 
 build cpu.cpp g++ -std=c++17 -O3 -ffp-contract=off -Wall -Wextra -pthread
@@ -94,8 +126,6 @@ self-test) "$cpu" self-test ;;
 dataset) dataset "${2:?a directory}" "${3:?a version}" "${4:-33554432}" ;;
 prepare) prepare "${2:-33554432}" ;;
 smoke | benchmark)
-    # A report of an earlier run here is not one of this.
-    rm -f "$out"/{vector_add,reduction,bandwidth,matmul}.json
     [ "$1" = smoke ] && n=1048576 || n=33554432
     prepare "$n"
     gpu "$1"

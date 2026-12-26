@@ -519,6 +519,11 @@ impl Manager {
         let kind = req.requirements.task_kind.clone();
         let evidence =
             crate::blocking(move || Ok(crate::usage::evidence(&recent, kind.as_deref()))).await?;
+        let shadow = plan
+            .as_ref()
+            .ok()
+            .filter(|_| self.cfg.routing.history)
+            .and_then(|p| p.shadow_order(&statuses, &evidence, req.mode() == Mode::Write));
         let mut routes = Vec::new();
         let now = crate::now();
         let mut total = 0;
@@ -566,6 +571,11 @@ impl Manager {
                     Ok(c) => {
                         let sample = evidence.get(&c.route_key(&statuses));
                         row["evidence_28d"] = json!(sample);
+                        if let (Some(order), Some(index)) = (&shadow, selected)
+                            && let Some(pos) = order.iter().position(|&i| i == index)
+                        {
+                            row["shadow_rank"] = json!(pos + 1);
+                        }
                         row["state"] = json!(if m.health.as_ref().is_some_and(|h| !h.up) {
                             "unavailable"
                         } else if sample.is_some_and(|e| e.adopted.of > 0) {
@@ -620,7 +630,7 @@ impl Manager {
         if let Some(local) = plan.local_option.take() {
             let busy = match &local.model.endpoint {
                 Some(endpoint) => {
-                    crate::provider::pi::pressure(endpoint, self.cfg.local.workers).await
+                    crate::provider::pi::pressure(endpoint, self.cfg.local.workers, false).await
                 }
                 None => Some("server unknown"),
             };
@@ -1030,9 +1040,13 @@ impl Manager {
         *times += 1;
         // A core that ends meanwhile starts it again from this, with the waits so far.
         let unpaid = self.cfg.billing.never_pay;
-        let from = lock(&self.live).get(id).and_then(|l| l.from.clone());
+        let (from, verify) = lock(&self.live)
+            .get(id)
+            .map(|l| (l.from.clone(), l.run.pending_verify.clone()))
+            .expect("live until settlement");
         let mut again = req.clone();
         again.model = again.model.filter(|_| named);
+        again.verify = verify;
         let kept = serde_json::json!({"request": again, "since": since, "parks": times,
             "unpaid": unpaid, "from": from});
         let _ = self.store.put(id, "request.json", &kept.to_string());

@@ -245,6 +245,19 @@ fn a_job_can_record_the_git_tree_at_both_ends() {
     }
     let recalled = c.call("memory.recall", json!({"cwd":rig.repo})).unwrap();
     assert_eq!(recalled["entries"].as_array().unwrap().len(), 4);
+    let id = entry["id"].as_str().unwrap();
+    assert_eq!(recalled["assessments"][id]["confidence"], "recheck");
+    let prompt = c
+        .call(
+            "memory.recall",
+            json!({"cwd":rig.repo,"prefer":"unrelated"}),
+        )
+        .unwrap();
+    assert!(prompt["assessments"].get(id).is_none(), "{prompt}");
+    let matched = c
+        .call("memory.recall", json!({"cwd":rig.repo,"prefer":"baseline"}))
+        .unwrap();
+    assert_eq!(matched["assessments"][id]["confidence"], "recheck");
     assert!(
         recalled["text"]
             .as_str()
@@ -838,10 +851,17 @@ fn a_required_worker_must_finish_and_its_patch_must_be_in_the_checked_tree() {
     let mut c = rig.serve();
     let mine = json!({"session":"s"});
     let gate = c.run("FAKE=gate", json!({"session":"s","provider":"claude"}));
-    let patch = c.finish(
-        "FAKE=edit",
-        json!({"provider":"codex","action":"delegate","mode":"write","session":"s"}),
-    );
+    let checks = crate::rig::boundary();
+    let mut write = json!({"provider":"codex","action":"delegate","mode":"write","session":"s"});
+    if checks {
+        rig.break_bwrap();
+        write["verify"] = json!("true");
+    }
+    let patch = c.finish("FAKE=edit", write);
+    if checks {
+        assert_eq!(patch["verify_pending"], true);
+        fs::remove_file(rig.home.join("bin/bwrap")).unwrap();
+    }
     // One that left nothing, and that another goes on with later.
     let short = json!({"provider":"codex","action":"delegate","mode":"write","session":"s","timeout_secs":1});
     let none = c.finish("FAKE=hang", short);
@@ -858,7 +878,7 @@ fn a_required_worker_must_finish_and_its_patch_must_be_in_the_checked_tree() {
     c.call("goal.update", start).unwrap();
     let tick = |item, run: &Value| json!({"session":"s","op":"update","item":item,"run":run["id"],"evidence":"checked"});
     let early = finish(&mut c, &rig, "true", mine.clone());
-    for (n, why) in [(1, "worker"), (2, "patch")] {
+    for (n, why) in [(1, "worker"), (2, if checks { "worker" } else { "patch" })] {
         let refused = c.call("goal.update", tick(n, &early)).unwrap_err();
         assert!(
             refused["message"].as_str().unwrap().contains(why),
@@ -885,6 +905,12 @@ fn a_required_worker_must_finish_and_its_patch_must_be_in_the_checked_tree() {
     let more = c.finish(
         "FAKE=put PUT=more",
         json!({"continue_run":patch["id"],"session":"s"}),
+    );
+    let before = finish(&mut c, &rig, "true", mine.clone());
+    let refused = c.call("goal.update", tick(2, &before)).unwrap_err();
+    assert!(
+        refused["message"].as_str().unwrap().contains("patch"),
+        "{refused}"
     );
     let apply = json!({"cwd":rig.repo,"id":more["id"],"forward":true});
     assert!(c.call("history.undo", apply).unwrap()["entry"].is_object());

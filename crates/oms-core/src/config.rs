@@ -118,10 +118,21 @@ pub struct Limits {
     pub max_provider_workers: usize,
     pub max_nested_depth: u32,
     pub max_fallbacks: usize,
+    /// Optional cumulative admission limits for one Pi request.
+    pub request: RequestLimits,
     pub timeout_secs: u64,
     pub keep_runs: usize,
     /// Per command, plus up to 1 MiB of rotating tail after this prefix fills.
     pub job_head_mib: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestLimits {
+    pub workers: Option<u64>,
+    pub retries: Option<u64>,
+    pub tokens: Option<u64>,
+    pub seconds: Option<u64>,
 }
 
 impl Default for Limits {
@@ -132,6 +143,7 @@ impl Default for Limits {
             max_provider_workers: 3,
             max_nested_depth: 1,
             max_fallbacks: 2,
+            request: RequestLimits::default(),
             timeout_secs: 1800,
             keep_runs: 200,
             job_head_mib: 16,
@@ -507,7 +519,11 @@ pub enum Use {
 pub struct Results {
     /// Patterns from the directory the command ran in, which may name `$OMS_RUN`. One
     /// that starts with `!` leaves files out, and the last that matches counts.
+    #[serde(default)]
     pub files: Vec<String>,
+    /// Exact result paths, relative to the command, which must come back verified.
+    #[serde(default)]
+    pub required: Vec<String>,
     /// For all of them and the log of one run; a file beyond that stays there.
     #[serde(default = "twenty")]
     pub max_mb: u64,
@@ -522,8 +538,19 @@ impl Results {
         if !(1..=1024).contains(&self.max_mb) {
             return Err("max_mb: 1 to 1024".into());
         }
-        if !(1..=50).contains(&self.files.len()) {
-            return Err("files: 1 to 50 patterns".into());
+        if !(1..=50).contains(&(self.files.len() + self.required.len())) {
+            return Err("files: 1 to 50 patterns and required files together".into());
+        }
+        for path in &self.required {
+            if path.len() > 500
+                || path.contains(char::is_control)
+                || path.contains(['*', '?', '[', ']'])
+                || path.starts_with('!')
+                || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+                || !path.contains("$OMS_RUN")
+            {
+                return Err("required: use exact relative paths containing $OMS_RUN".into());
+            }
         }
         let odd = |p: &&String| {
             let empty = p.strip_prefix('!').unwrap_or(p).is_empty();
@@ -532,7 +559,7 @@ impl Results {
         if let Some(odd) = self.files.iter().find(odd) {
             return Err(format!("files: `{}` is no pattern", odd.escape_debug()));
         }
-        match self.files.iter().all(|p| p.starts_with('!')) {
+        match self.required.is_empty() && self.files.iter().all(|p| p.starts_with('!')) {
             true => Err("files: every pattern leaves files out".into()),
             false => Ok(()),
         }
@@ -593,6 +620,15 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Explain the boundary of the routing preference, including on a local main.
+    pub fn worker_scope(&self) -> String {
+        let preference = serde_json::json!(self.routing.preference);
+        format!(
+            "Default worker routing is {}. Even local-only covers workers only. Pi's main model, MCP, web and extension tools have separate destinations. Remote jobs and file transfers use the selected machine.",
+            preference.as_str().unwrap_or("unknown")
+        )
+    }
+
     pub fn load(paths: &Paths) -> Result<Self> {
         let file = paths.config_file();
         match std::fs::read_to_string(&file) {

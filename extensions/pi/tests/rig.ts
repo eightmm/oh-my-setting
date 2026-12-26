@@ -44,7 +44,7 @@ export function onGitHub(r: Rig): (conclusion: string | null, pull?: object) => 
 		const url = "https://github.com/someone/thing/actions/runs/7/job/70";
 		const check = { name: "test", status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion, startedAt: "2026-01-01T00:00:00Z", detailsUrl: url };
 		const checks = { statusCheckRollup: { contexts: { totalCount: 1, nodes: [check] } } };
-		const node = { number: 5, title: "A change", url: "https://github.com/someone/thing/pull/5", state: "OPEN", repository: { nameWithOwner: "someone/thing" }, baseRefName: "main", headRefOid: "@HERE@", ...pull };
+		const node = { number: 5, title: "A change", url: "https://github.com/someone/thing/pull/5", state: "OPEN", repository: { nameWithOwner: "someone/thing" }, baseRefName: "main", headRefOid: "@HERE@", reviewThreads: { totalCount: 0, nodes: [], pageInfo: { hasNextPage: false } }, ...pull };
 		const object = { ...checks, associatedPullRequests: { nodes: pull ? [node] : [] } };
 		const repository = { nameWithOwner: "someone/thing", ref: null, object };
 		writeFileSync(join(r.home, "gh.json.new"), JSON.stringify({ data: { viewer: { login: "me" }, repository } }));
@@ -117,7 +117,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 		calls() {
 			try {
 				const lines = readFileSync(join(home, "calls"), "utf8").split("\n");
-				return lines.filter((l) => /^(codex exec|claude -p|agy --input|kiro-cli chat --v3|pi --mode json)/.test(l));
+				return lines.filter((l) => /^(codex exec|claude -p|agy --input|kiro-cli chat --v3|pi --mode rpc --no-approve --no-session)/.test(l));
 			} catch {
 				return [];
 			}
@@ -207,6 +207,10 @@ export type Request = any;
 export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Error | Promise<string | Call[] | Error>, ids: Record<string, string[]> = { local: ["local"] }) {
 	const requests: Request[] = [];
 	const listen = async (request: IncomingMessage, response: ServerResponse) => {
+		if (request.method === "GET") {
+			response.writeHead(200, {"content-type": "application/json"});
+			return void response.end(request.url === "/v1/models" ? JSON.stringify({data: Object.values(ids).flat().map((id) => ({id}))}) : "");
+		}
 		let body = "";
 		for await (const chunk of request) body += chunk;
 		const sent = JSON.parse(body);

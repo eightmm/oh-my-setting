@@ -170,7 +170,8 @@ run("a background batch arrives as one message and its parts go in together, nam
 	const batch = new RegExp(`r\\w+, r\\w+ \\(batch ${id}\\)`);
 	assert.match(summary ?? "", batch);
 	assert.match(body(await r.tool("oms_status", { about: "recap" })), batch);
-	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`files \\(batch ${id}\\)`));
+	const patches = body(await r.tool("oms_changes", {})).split("\n");
+	assert.equal(patches.filter((line) => line.endsWith(`1 file (batch ${id})`)).length, 2);
 	assert.equal(told.match(/^Text of another agent up to \w{8}:/gm)?.length, 3, "one marked summary per part, including the failure");
 	assert.match(told, new RegExp(`Part 1: succeeded\n[^]*Part 2: failed, tried 2 times\n[^]*Part 3: succeeded\n[^]*Parts 1, 3 of 3 \\(not 2: failed\\) fit together: inspect with oms_changes id ${id} before applying`));
 	assert.equal(existsSync(join(r.repo, "x")), false, "nothing is applied before it is asked for");
@@ -190,6 +191,15 @@ run("a combined check is not a vote of the passing parts", async (r) => {
 	assert.doesNotMatch(body(result), /oms_changes apply/);
 	if (process.env.OMS_REQUIRE_BWRAP === "1" || body(result).includes("Integration check:")) {
 		assert.match(body(result), /Integration check: failed with exit code 6\.[^]*incompatible/);
+		const retry = { action: "batch", task: "FAKE=put", id: result.details.id, verify };
+		const checkOnly = await r.tool("oms_team", { ...retry, parts: [{ task: "PUT=one" }, { task: "PUT=two" }] });
+		assert.match(body(checkOnly), /Integration check: failed with exit code 6/);
+		assert.equal(body(checkOnly).match(/reused from g\w+/g)?.length, 2);
+		const corrected = await r.tool("oms_team", { ...retry, parts: [{ task: "PUT=other" }, { task: "PUT=two" }] });
+		assert.match(body(corrected), /Part 2: succeeded, reused from g\w+/);
+		assert.doesNotMatch(body(corrected), /Part 1: succeeded, reused/);
+		assert.match(body(corrected), /Integration check: passed/);
+		assert.deepEqual(corrected.details.next_actions[0].args, { id: corrected.details.id });
 	} else assert.match(body(result), /its check failed or did not run/);
 	assert.equal(existsSync(join(r.repo, "one")), false);
 	if (process.env.OMS_REQUIRE_BWRAP !== "1") return;
@@ -370,6 +380,14 @@ run("delegate rejects a verify it cannot run instead of dropping it", async (r) 
 	await assert.rejects(delegate({ write: false, verify: "true" }), /`verify` belongs to a write run/);
 	await assert.rejects(delegate({ write: true, verify: "" }), /`verify` must be 1 to \d+ bytes/);
 	assert.deepEqual(r.calls(), []);
+});
+
+run("a writer that stops before its check keeps the patch behind a warning", async (r) => {
+	const result = await r.tool("oms_agents", { action: "delegate", task: "FAKE=editquota", provider: "codex", write: true, verify: "exit 6" });
+	assert.equal(result.details.run.verify_pending, true);
+	assert.match(body(result), /verify command did not run[^]*not offered for applying/);
+	await assert.rejects(r.tool("oms_changes", { id: result.details.id, action: "apply" }), /verify command .* did not run/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 });
 
 // A verify runs only in the OMS sandbox.
@@ -1195,8 +1213,15 @@ run("a late memory offer belongs to the requesting session and is offered at mos
 	assert.ok(bytes <= 4000 && bytes + Buffer.byteLength(`\n${lines.at(-1)}`) > 4000, `${bytes} bytes in ${lines.length} notes`);
 });
 
+run("a watched event can only remind and forwards the named login", async (r) => {
+	const plan = (params: object) => r.tool("oms_schedule", { action: "add", watch: "quota:codex", ...params });
+	await assert.rejects(plan({ task: "run tests" }), /reminder only/);
+	assert.match(body(await plan({ remind: "check the limits" })), /active · when quota:codex · until/);
+});
+
 run("work for later is set from the user's words, agents and repeats only with their yes, and its fires reach the session", async (r) => {
 	const plan = (params: object) => r.tool("oms_schedule", params);
+	assert.match(body(await plan({ action: "survival" })), /tmux attach[^]*linger[^]*oms attach ID[^]*User startup: not installed/);
 	// Print mode has no dialog: only a one-time reminder is stored.
 	await assert.rejects(plan({ action: "add", every_minutes: 60, remind: "stretch" }), /needs the user's yes/);
 	await assert.rejects(plan({ action: "add", in_minutes: 30, task: "check CI", agent: "review" }), /needs the user's yes/);

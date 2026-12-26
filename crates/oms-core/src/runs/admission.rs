@@ -22,6 +22,12 @@ pub(super) enum Resume {
     Files,
 }
 
+pub(super) struct Restart {
+    pub previous: String,
+    pub parked: (i64, u32),
+    pub instructions: Vec<crate::types::Instruction>,
+}
+
 impl Manager {
     pub async fn start(self: &Arc<Self>, req: RunRequest) -> Result<Started> {
         self.launch(req, None, None, None).await
@@ -47,12 +53,12 @@ impl Manager {
         Ok(started.run)
     }
 
-    /// `parked`: since when, and how often, it waited for a reset before a restart.
+    /// Recovery carries both the waiting budget and the constraints on this run.
     pub(super) async fn launch(
         self: &Arc<Self>,
         mut req: RunRequest,
         member: Option<Member>,
-        parked: Option<(i64, u32)>,
+        restart: Option<Restart>,
         linked: Option<oneshot::Receiver<()>>,
     ) -> Result<Started> {
         if self.depth >= self.cfg.limits.max_nested_depth {
@@ -66,9 +72,72 @@ impl Manager {
                 "task must be 1 to {MAX_TASK} bytes"
             )));
         }
+        let parked = restart.as_ref().map(|r| r.parked);
         let cwd = crate::directory(&req.cwd)?;
         req.cwd = cwd.display().to_string();
         self.author_of(&mut req).await?;
+        // The run name identifies a reply. Hold the question across admission
+        // until that name is persisted, including across concurrent cores.
+        let reply = if let Some(qid) = req.reply_to.as_deref() {
+            let id = req
+                .continue_run
+                .as_deref()
+                .filter(|_| member.is_none() && parked.is_none() && linked.is_none())
+                .ok_or_else(|| Failure::invalid("reply_to needs the worker's run id"))?;
+            let claim = self.store.claim_request(&format!("answer:{id}"))?;
+            let old = self.get(id)?;
+            if old.status != RunStatus::Succeeded
+                || old.session != req.session
+                || old.cwd != req.cwd
+            {
+                return Err(Failure::invalid(
+                    "reply requires a finished worker from this session and directory",
+                ));
+            }
+            let question = old
+                .notes
+                .and_then(|n| n.question)
+                .filter(|q| q.id == qid)
+                .ok_or_else(|| Failure::invalid("this run has no such question"))?;
+            let key = cache::name(
+                "reply",
+                &[&serde_json::json!([
+                    req.action,
+                    req.mode,
+                    req.task,
+                    req.model,
+                    req.provider,
+                    req.profile,
+                    req.effort,
+                    req.accounts,
+                    req.requirements,
+                    req.verify,
+                    req.timeout_secs,
+                    req.base
+                ])
+                .to_string()],
+            );
+            if let Some(answer) = question.answered_by {
+                if question.answer_key.as_deref() != Some(&key) {
+                    return Err(Failure::invalid(format!(
+                        "question already answered in {answer}"
+                    )));
+                }
+                return Ok(Started {
+                    run: self.get(&answer)?,
+                    duplicate: true,
+                });
+            }
+            if question.needs_user && !req.answer_confirmed {
+                return Err(Failure::new(
+                    FailureKind::PermissionDenied,
+                    "the user must confirm this answer",
+                ));
+            }
+            Some((id.to_owned(), key, claim))
+        } else {
+            None
+        };
         // As the caller put it, before the run it follows fills in the rest.
         let asked = req.clone();
         let named = asked.model.is_some();
@@ -96,12 +165,25 @@ impl Manager {
         if req.base.is_some() && req.action != Action::Review {
             return Err(Failure::invalid("`base` belongs to a review"));
         }
+        let mut fixed = None;
         let (size, review) = if req.action == Action::Review {
             match workspace::review_input(&cwd, req.base.as_deref()).await {
-                Ok((text, full)) => {
-                    let text = text.unwrap_or_default();
-                    let key = cache::name("review", &[&text, full.as_deref().unwrap_or_default()]);
-                    (Some(text.len()), Some(key))
+                Ok(mut input) => {
+                    input.prioritize(&self.store, req.session.as_deref()).await;
+                    let text = input.text.as_deref().unwrap_or_default();
+                    let key = cache::name(
+                        "review",
+                        &[
+                            text,
+                            &input.scope,
+                            input.full.as_deref().unwrap_or_default(),
+                        ],
+                    );
+                    let size = text.len();
+                    if input.pinned.is_some() {
+                        fixed = Some(input);
+                    }
+                    (Some(size), Some(key))
                 }
                 Err(e) if req.base.is_some() => return Err(e),
                 Err(_) => (None, None),
@@ -119,7 +201,7 @@ impl Manager {
                 )));
             }
         }
-        let key = serde_json::json!([
+        let mut key = serde_json::json!([
             asked.session,
             asked.main_provider,
             asked.profile,
@@ -139,6 +221,15 @@ impl Manager {
             member.as_ref().map(|m| (&m.group, &m.salt))
         ])
         .to_string();
+        // Never join a worker which did not receive the recovered constraints.
+        if let Some(previous) = &restart
+            && !previous.instructions.is_empty()
+        {
+            key.push_str(&previous.previous);
+        }
+        if let Some(qid) = &asked.reply_to {
+            key.push_str(qid);
+        }
         // Changing the diff or timeout must not reset the retry budget.
         let timeout_and_diff = (asked.timeout_secs, review);
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
@@ -231,6 +322,14 @@ impl Manager {
             };
             let mut run = self.record(&live, &req)?;
             run.group = member.as_ref().map(|m| m.group.clone());
+            if let Some(r) = &restart {
+                run.instructions.clone_from(&r.instructions);
+            }
+            let added = run
+                .instructions
+                .iter()
+                .map(|i| super::instruction(&i.text))
+                .collect();
             if let (Some(id), Some(_)) = (&req.continue_run, &after) {
                 run.enter(RunStatus::Waiting);
                 run.activity = Some(format!("waiting for {id}"));
@@ -245,7 +344,7 @@ impl Manager {
                     cancel,
                     done,
                     input: None,
-                    added: Vec::new(),
+                    added,
                     standing: req.standing.and(req.paid.clone()),
                     withdrawn: None,
                     from: member.and_then(|m| m.from),
@@ -256,16 +355,51 @@ impl Manager {
             (run, place)
         };
         let mut run = run;
-        if let Err(e) = self.open_log(&mut run) {
-            lock(&self.live).remove(&run.id);
+        if let Err(e) = self.open_log(&mut run).and_then(|()| {
+            if let Some(previous) = &restart {
+                if let Some(group) = &run.group {
+                    self.relink(group, &previous.previous, &run.id)?;
+                } else {
+                    crate::delivery::replace(&self.store, &previous.previous, &run.id)?;
+                }
+            }
+            if let Some(receipt) = req.receipt.take() {
+                receipt.bind(&self.store, &run.id)?;
+            }
+            Ok(())
+        }) {
+            self.unstarted(&mut run, &e);
             return Err(e);
+        }
+        if let Some((id, key, _claim)) = reply {
+            // No worker starts unless its receipt is durable.
+            let saved = self.decide(&id, |old| {
+                let question = old
+                    .notes
+                    .as_mut()
+                    .and_then(|n| n.question.as_mut())
+                    .filter(|q| q.answered_by.is_none() && Some(&q.id) == asked.reply_to.as_ref())
+                    .ok_or_else(|| Failure::invalid("worker question changed during admission"))?;
+                question.answered_by = Some(run.id.clone());
+                question.answer_key = Some(key);
+                Ok(())
+            });
+            if let Err(e) = saved {
+                let stopped = self.ended(run, RunStatus::Failed, Some(e.clone()));
+                self.settle(stopped, finished).await;
+                return Err(e);
+            }
         }
         if let Some(of) = &run.of {
             self.checked(of, &run.id);
         }
         let (me, id) = (self.clone(), run.id.clone());
         // The run it waits for can still end on another provider.
-        let req = if after.is_some() { asked } else { req };
+        let mut req = if after.is_some() { asked } else { req };
+        if let Some(input) = &fixed {
+            // Keep the exact endpoints also through a quota wait or restart.
+            req.base.clone_from(&input.pinned);
+        }
         tokio::spawn(async move {
             if let Some(linked) = linked
                 && linked.await.is_err()
@@ -280,10 +414,20 @@ impl Manager {
                 me.settle(ended, finished).await;
                 return;
             }
-            let run = me
-                .drive(&id, (req, named), resume, after, cancelled, parked)
+            let anchor = fixed.as_mut().and_then(|input| input.anchor.take());
+            let mut run = me
+                .drive(&id, (req, named, fixed), resume, after, cancelled, parked)
                 .await;
             drop(place);
+            if run.status == RunStatus::Succeeded
+                && let Some(anchor) = anchor
+                && let Err(error) = anchor.record(&me.store, &run)
+            {
+                run.route.push(format!(
+                    "could not save the review range: {}",
+                    error.message
+                ));
+            }
             {
                 use FailureKind::*;
                 let mut repeats = lock(&me.repeats);
@@ -345,6 +489,9 @@ impl Manager {
         me: Option<&str>,
     ) -> Result<Resume> {
         let mut old = self.get(id)?;
+        if old.request_root.is_some() {
+            req.request_root.clone_from(&old.request_root);
+        }
         req.requirements.inherit_locality(&old)?;
         if old.action == Action::Job {
             return Err(Failure::invalid(format!("run {id} is a command, no agent")));
@@ -366,19 +513,21 @@ impl Manager {
                     "run {id} changed files, so its follow-up writes too, in a copy"
                 )));
             }
+            let pending = old.pending_verify.take();
             if !old.status.is_live() {
-                old = self.worked(id).ok_or_else(|| {
-                    Failure::invalid(format!("run {id} never began to work; start a new run"))
-                })?;
-                if !self.store.is_collected(&old.id) && self.store.worktree(&old.id).exists() {
+                old = self.worked(id)?;
+            }
+            if req.verify.is_none() {
+                // A check may still be due, even if the worker ran out of time.
+                let check = pending
+                    .or_else(|| old.pending_verify.take())
+                    .or_else(|| old.verified.take().map(|v| v.command));
+                if check.as_ref().is_some_and(|cmd| cmd.contains(scrub::MARK)) {
                     return Err(Failure::invalid(format!(
-                        "the changes of run {} could not be collected; see its result",
-                        old.id
+                        "the full verify command of run {id} was not kept. Please supply a new verify command"
                     )));
                 }
-                // What was checked stays checked.
-                let check = old.verified.as_ref().map(|v| v.command.clone());
-                req.verify = req.verify.take().or(check);
+                req.verify = check;
             }
             (req.action, req.mode) = (Action::Delegate, Some(Mode::Write));
             req.cwd.clone_from(&old.cwd);
@@ -440,14 +589,19 @@ impl Manager {
     /// Whether another run took over the conversation that `id` left: then it is no longer
     /// about these files. Of two that wait to, the first may.
     pub(super) fn went_on(&self, id: &str, session: &str, me: Option<&str>) -> bool {
-        let runs = self.list(None, 200).unwrap_or_default();
-        let mut others = runs
-            .iter()
-            .filter(|r| r.continues.as_deref() == Some(id) && Some(r.id.as_str()) != me);
-        others.any(|r| {
-            r.provider_session.as_deref() == Some(session)
-                || r.status.is_live() && me.is_none_or(|me| r.id.as_str() < me)
-        })
+        // Unrelated jobs must not push the run that used the session out of sight.
+        // If its history cannot be checked, use the files in a fresh conversation.
+        const LIMIT: usize = 200;
+        let Ok(others) = self.matching(None, LIMIT + 1, |r| {
+            r.continues.as_deref() == Some(id) && Some(r.id.as_str()) != me
+        }) else {
+            return true;
+        };
+        others.len() > LIMIT
+            || others.iter().any(|r| {
+                r.provider_session.as_deref() == Some(session)
+                    || r.status.is_live() && me.is_none_or(|me| r.id.as_str() < me)
+            })
     }
 
     /// The session for a follow-up that was sent while its run still worked. It
@@ -489,11 +643,16 @@ impl Manager {
         }
         let task = scrub::redact(&req.task).into_owned();
         let (id, cwd) = (self.store.new_id()?, req.cwd.clone());
+        if let Some(root) = req.request_root.as_deref() {
+            crate::usage::request::validate(root)?;
+        }
         Ok(RunRecord {
+            request_root: req.request_root.clone(),
             session: req.session.clone(),
             owner: self.me.clone(),
             of: req.of.clone(),
             continues: req.continue_run.clone(),
+            pending_verify: req.verify.as_deref().map(super::changes::saved_check),
             task_kind: req.requirements.task_kind.clone(),
             local_only: self.local_only(req),
             ..RunRecord::new(id, req.action, req.mode(), task, cwd)

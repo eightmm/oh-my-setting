@@ -1,6 +1,7 @@
 // Shell commands in the background, as one more parameter of Pi's own `bash`.
 // Whatever watches or blocks the call of `bash` therefore sees these commands
 // too, but not their output.
+import { ticket } from "./notify.ts";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import {
@@ -36,6 +37,7 @@ export function jobs(
 	core: Core | undefined,
 	started: (run: Run, tree: string | undefined, leaf: string | null) => void,
 	running: () => Run[] = () => [],
+	root: () => string | undefined = () => undefined,
 ): void {
 	if (!core) return;
 
@@ -89,6 +91,8 @@ export function jobs(
 					signal?.throwIfAborted();
 					if (ctx.sessionManager.getSessionId() !== session) throw new Error("Session changed; no job started.");
 					const { run } = await core.call("job.start", {
+						request_root: root(),
+						...await ticket(core, ctx, id, leaf, true),
 						command,
 						cwd,
 						env,
@@ -101,7 +105,7 @@ export function jobs(
 						record_workspace: look !== undefined,
 					});
 					started(run, look?.tree ?? undefined, leaf);
-					text = `Started in the background: ${run.id}. Do not poll; its end arrives as a message and you go on then.`;
+					text = `Started in the background: ${run.id}. Do not poll; completion will be reported. Continue independent work or delegate if useful.`;
 					return { exitCode: 0 };
 				};
 				await createBashToolDefinition(ctx.cwd, { ...options, operations: { exec } }).execute(id, params, signal, undefined, ctx);
@@ -141,13 +145,14 @@ function shell(pi: ExtensionAPI) {
 }
 
 /** Starts the check `line` in the background for OMS itself, its files recorded, in the OMS sandbox where it can be made unless `[goal] check_sandbox = false`, else as `bash` would: nobody is told of its end. */
-export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContext, line: string, expected: CheckTurn, timeout: number): Promise<Run> {
+export async function command(pi: ExtensionAPI, core: Core, ctx: ExtensionContext, line: string, expected: CheckTurn, timeout: number, request_root?: string): Promise<Run> {
 	const sandbox = await core.sandbox();
 	const { shellPath, options } = shell(pi);
 	let started: Run | undefined;
 	const exec: BashOperations["exec"] = async (text, cwd, { env = process.env }) => {
 		const session = ctx.sessionManager.getSessionId();
 		({ run: started } = await core.call("job.start", {
+			request_root,
 			command: text,
 			cwd,
 			env,
@@ -194,5 +199,5 @@ async function checks(event: ToolResultEvent, ctx: ExtensionContext, core: Core)
 	// It may have gone somewhere else than this repository.
 	const { repo, pull } = reading?.value ?? {};
 	if (![repo, pull?.repo].some((name) => name && said.toLowerCase().includes(name.toLowerCase()))) return undefined;
-	return "[GitHub's checks: run `oms ci` with background: true to be told if they fail, with --reviews also of new review remarks; `oms ci --now` says at once how it stands, with every open thread. Do not poll gh.]";
+	return "[GitHub's checks: run `oms ci` with background: true to be told if they fail, with --reviews also of new review remarks; `oms ci --now` says at once how it stands, including open threads. Use --pr N --follow for successive heads, adding --reviewer for revisions only. Do not poll gh.]";
 }

@@ -71,6 +71,9 @@ enum Command {
         /// Instead: runs that ended and plan readings, from OMS's own records.
         #[arg(long)]
         usage: bool,
+        /// Main turns and ended runs for a request ID shown by OMS usage.
+        #[arg(long, requires = "usage", conflicts_with_all = ["by", "days"])]
+        request: Option<String>,
         #[arg(long, value_enum, default_value = "provider", requires = "usage")]
         by: Grouping,
         #[arg(long, default_value_t = 7, requires = "usage", value_parser = clap::value_parser!(u16).range(1..=90))]
@@ -94,6 +97,14 @@ enum Command {
         /// throwaway repository. Unnamed work can go to it by what it managed there.
         #[arg(long = "try", value_name = "MODEL", conflicts_with_all = ["all", "provider"])]
         attempt: Option<String>,
+        /// Also test Korean instructions, log analysis, file search, repeated tools,
+        /// structured output, long input and a follow-up. Up to six extra local calls.
+        #[arg(long, requires = "attempt")]
+        skills: bool,
+        /// Instead submit 1, 2, 4 and 8 read-only requests to a model on this computer.
+        /// Existing worker limits still apply. Use --json for timing and server metrics.
+        #[arg(long, requires = "attempt", conflicts_with = "skills")]
+        load: bool,
     },
     /// Run one agent and print its result.
     Run(Run),
@@ -108,6 +119,18 @@ enum Command {
     /// Print a finished run's full report.
     Result {
         id: String,
+        /// Check this patch or batch on a fresh copy using an offline command.
+        #[arg(long,value_name="COMMAND", conflicts_with_all=["files","patch","transcript"])]
+        recheck: Option<String>,
+        /// With --recheck, start at this local ref instead of the current working files.
+        #[arg(long, requires = "recheck")]
+        base: Option<String>,
+        /// Patches or batches to put on the copy first, in order.
+        #[arg(long, requires = "recheck", value_delimiter = ',', value_name = "ID")]
+        after: Vec<String>,
+        /// Print this page of a review's file list, starting at 1.
+        #[arg(long,conflicts_with_all=["patch","transcript"])]
+        files: Option<usize>,
         /// Print the patch of a write run instead.
         #[arg(long)]
         patch: bool,
@@ -136,6 +159,15 @@ enum Command {
         /// Go on after that until a review brings something new, or the pull request is closed.
         #[arg(long)]
         reviews: bool,
+        /// Track every head of --pr until closed or merged. No check verdict on exit.
+        #[arg(long, requires = "pr", conflicts_with_all = ["now", "reviews"])]
+        follow: bool,
+        /// Link the owner watch to an issue in the PR repository. Pause while closed.
+        #[arg(long, requires = "follow", conflicts_with = "reviewer",value_parser=clap::value_parser!(u64).range(1..=2147483647))]
+        issue: Option<u64>,
+        /// Independently review new revisions. Leave comments and CI failures to the owner.
+        #[arg(long, requires = "follow")]
+        reviewer: bool,
         /// Look once, without waiting: the checks, failed logs, and every remark and open
         /// thread of the pull request. Ends with 0 only when checks passed and nothing
         /// needs a look; without checks, as in a repository without CI, with 1.
@@ -160,9 +192,29 @@ enum Command {
         /// Run in this directory there, as it is, instead of on a copy of this project.
         #[arg(long = "in", value_name = "DIRECTORY")]
         within: Option<String>,
+        /// Retry key for the same execution. Reuse after a lost reply, never to start another.
+        #[arg(long, value_name = "ID")]
+        request_id: Option<String>,
         /// Submit it as a Slurm job: what follows is what `sbatch` gets. `attach` waits for it.
         #[arg(long)]
         submit: bool,
+        /// An srun step index allowed to fail, as in 2 for JOB.2. Repeat for several.
+        #[arg(long, requires = "submit", value_name = "INDEX")]
+        optional_step: Vec<u32>,
+        /// Check on the execution node first. Repeat for program, file, dir, dataset,
+        /// gpu, gpus, vram_mb, scratch_mb or results_mb.
+        #[arg(long, value_name = "KEY=VALUE")]
+        require: Vec<String>,
+        /// A preceding OMS run. Same cluster: afterok, afternotok or aftercorr.
+        /// Across machines: verified (after required files are verified locally).
+        #[arg(long, requires = "submit", value_name = "CONDITION:ID")]
+        after: Option<String>,
+        /// Submit only failed array indices of this run on unchanged input.
+        #[arg(long, requires = "submit", conflicts_with_all = ["after", "again"], value_name = "ID")]
+        retry_failed: Option<String>,
+        /// Resume a timed-out or preempted program from a verified checkpoint.
+        #[arg(long, requires = "submit", conflicts_with_all = ["after", "again", "retry_failed"], value_name = "ID")]
+        resume_from: Option<String>,
         /// Submit although the same job waits or runs already.
         #[arg(long, requires = "submit")]
         again: bool,
@@ -262,7 +314,11 @@ enum Command {
     },
     /// What goes on in each project: runs, patches and goals that wait, sessions and
     /// changes. Read from files here, without Git or SSH; counts, states and run ids only.
-    Projects,
+    Projects {
+        /// Group this checkout with another for one report. Repeat up to seven times.
+        #[arg(long, value_name = "DIR")]
+        with: Vec<PathBuf>,
+    },
     /// Open a provider's own CLI as one of your accounts, for example to log in.
     Cli {
         #[command(flatten)]
@@ -291,6 +347,14 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Later {
+    /// Rearm pending schedules when the systemd user manager starts.
+    Startup {
+        /// Remove only the OMS startup unit. Leave current schedules alone.
+        #[arg(long)]
+        remove: bool,
+    },
+    #[command(hide = true)]
+    Restore { identity: String },
     /// End one; its id is in `oms schedule`.
     Cancel { id: String },
     /// Fire what is due; the schedules' timer runs this.
@@ -562,16 +626,22 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         }
         Command::Cli { .. } => unreachable!("handled in main"),
         Command::Ci {
+            follow,
+            issue,
+            reviewer,
             reviews,
             now,
             pr,
             timeout,
             every,
         } => {
-            let timeout = Duration::from_secs(timeout.saturating_mul(60));
+            let timeout = Duration::from_secs(timeout.min(7 * 24 * 60) * 60);
             let cwd = std::env::current_dir()?;
             let asked = ci::Asked {
-                every: Duration::from_secs(every.max(1)),
+                follow,
+                issue,
+                reviewer,
+                every: Duration::from_secs(every.clamp(1, 3600)),
                 reviews,
                 timeout,
                 now,
@@ -606,12 +676,13 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Jobs(args) => return interruptible(clusters::run(args, json)).await,
         Command::Sessions => sessions(json),
         Command::Schedule { what } => return later(what).await,
-        Command::Projects => return projects(json),
+        Command::Projects { with } => return projects(json, &with).await,
         Command::Status {
             usage: true,
+            request,
             by,
             days,
-        } => return usage(json, by, days),
+        } => return usage(json, by, days, request),
         // Dropped, it closes the connection. What runs there goes on.
         Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } => {
             return interruptible(on::run(command, json)).await;
@@ -641,11 +712,15 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 let mut all = json!({"providers": providers, "running": views(&live),
                     "config": paths.config_file(), "state": paths.state});
                 if full {
+                    all["scope"] = json!(manager.cfg.worker_scope());
                     all["tools"] = tools.iter().map(doctor::Tool::json).collect();
                     all["compatibility"] = compat.iter().map(doctor::Compat::json).collect();
                 }
                 show(all);
                 return Ok(ExitCode::SUCCESS);
+            }
+            if full {
+                say!("{}", manager.cfg.worker_scope());
             }
             let wide = providers.iter().map(|p| p.id.len()).max().unwrap_or(0);
             let small = narrow::width().filter(|_| !full);
@@ -730,10 +805,12 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         }
         Command::Models {
             attempt: Some(model),
+            skills,
+            load,
             ..
         } => {
             let (manager, _) = open_manager(None).await?;
-            let Some(done) = attempt::run(&manager, &model).await? else {
+            let Some(done) = attempt::run(&manager, &model, skills, load).await? else {
                 return Ok(ExitCode::from(130));
             };
             let good = done.iter().all(|step| step["ok"] == true);
@@ -795,6 +872,64 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Watch { id } => watch(&open_manager(None).await?.0, id).await?,
         Command::Result {
             id,
+            recheck: Some(command),
+            base,
+            mut after,
+            ..
+        } => {
+            let (manager, _) = open_manager(None).await?;
+            let cwd = std::env::current_dir()?;
+            after.push(id);
+            let (cancel, stop) = tokio::sync::watch::channel(false);
+            let check = manager.recheck(&cwd, after, base.as_deref(), &command, stop);
+            tokio::pin!(check);
+            let result = tokio::select! {
+                done = &mut check => done?,
+                () = stop_signal() => {
+                    cancel.send_replace(true);
+                    // Let checkout cleanup finish even when the check is cancelled.
+                    let _ = check.await;
+                    return Ok(ExitCode::from(130));
+                }
+            };
+            let good = result.verified.passed && result.current;
+            if json {
+                show(json!(result));
+            } else {
+                say!(
+                    "{} on {} (tree {}) produced tree {}",
+                    result.ids.join(" + "),
+                    result.head,
+                    result.base_tree,
+                    result.result_tree
+                );
+                if !result.changed_base.is_empty() {
+                    say!("Changed base for {}", result.changed_base.join(", "));
+                }
+                if !result.current {
+                    say!("The base changed during the check. The result is stale.");
+                }
+                let state = if result.verified.passed {
+                    "passed"
+                } else {
+                    "failed"
+                };
+                say!(
+                    "Isolated check {state}. No files applied.\n{}",
+                    scrub::visible(&result.verified.tail, true)
+                );
+                if let Some(hint) = result.verified.hint {
+                    say!("{}", scrub::visible(&hint, false));
+                }
+            }
+            return Ok(if good {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
+        Command::Result {
+            id,
             transcript: true,
             offset,
             ..
@@ -814,6 +949,23 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                         Some(_) => format!("{text}\n[continue with --offset {next}]"),
                     }
                 );
+            }
+        }
+        Command::Result {
+            id,
+            files: Some(page),
+            ..
+        } => {
+            let (manager, _) = open_manager(None).await?;
+            let run = manager.get(&id)?;
+            let (text, next) = manager.store.review_files(&id, page)?;
+            if json {
+                show(json!({"run":rpc::view(&run),"text":text,"next_page":next}));
+            } else {
+                say!("{text}");
+                if let Some(next) = next {
+                    say!("next page: oms result {id} --files {next}");
+                }
             }
         }
         Command::Result { id, patch, .. } => {
@@ -915,6 +1067,8 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         args.task
     };
     let mut req = RunRequest {
+        request_root: None,
+        receipt: None,
         requirements: oms_core::types::Requirements {
             preference: args
                 .preference
@@ -945,6 +1099,8 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         mode: args.write.then_some(Mode::Write),
         timeout_secs: args.timeout,
         continue_run: args.continue_run,
+        reply_to: None,
+        answer_confirmed: false,
         base: args.base,
         verify: args.verify,
         accounts: Vec::new(),
@@ -1278,34 +1434,57 @@ fn provider_short(p: &Status) -> String {
 
 fn report(run: &RunRecord, text: &str) {
     let replaced = run.verdict == Some(Verdict::Superseded);
+    let pending = run.pending_verify.is_some();
     say!("{}\n", run_line(run));
+    for scope in run
+        .route
+        .iter()
+        .filter(|note| note.starts_with("review scope: "))
+    {
+        say!("{scope}\nFile list: oms result {} --files 1", run.id);
+    }
     say!("{}", if text.is_empty() { &run.summary } else { text });
     if let Some(patch) = &run.patch {
         say!(
             "\nchanged: {}\npatch:   {patch}",
             run.changed_files.join(", ")
         );
-        match (&run.verified, &run.root) {
-            _ if replaced => {}
-            (Some(v), _) if !v.passed => say!(
-                "verify:  failed ({}): {}\n{}\n{}Not offered for applying.",
+    }
+    if let Some(v) = &run.verified {
+        if v.passed {
+            say!("verify:  passed: {}", v.command);
+        } else {
+            say!(
+                "verify:  failed ({}): {}\n{}",
                 v.exit_code
                     .map_or("no exit code".into(), |c| format!("exit {c}")),
                 v.command,
                 v.tail,
-                v.hint.as_ref().map_or(String::new(), |h| format!("{h}\n"))
-            ),
-            (verified, Some(root)) => {
-                if let Some(v) = verified {
-                    say!("verify:  passed: {}", v.command);
-                }
-                say!("apply:   git -C '{root}' apply '{patch}'");
+            );
+            if let Some(hint) = &v.hint {
+                say!("{hint}");
             }
-            _ => {}
         }
     }
     if let Some(log) = &run.log {
         say!("\nfull output: {log}");
+    }
+    if pending && !run.status.is_live() {
+        let why = run
+            .route
+            .iter()
+            .find(|r| r.starts_with("verify did not run: "));
+        say!("\n{}", why.map_or("verify did not run", String::as_str));
+    }
+    if let (Some(patch), Some(root)) = (&run.patch, &run.root)
+        && !replaced
+        && run.of.is_none()
+    {
+        if run.check_satisfied() {
+            say!("apply:   git -C '{root}' apply '{patch}'");
+        } else {
+            say!("Not offered for applying.");
+        }
     }
     for note in run.route.iter().filter(|r| r.starts_with("continues ")) {
         say!("\n{note}");
@@ -1319,7 +1498,7 @@ fn report(run: &RunRecord, text: &str) {
     } else if let Some(at) = from
         && run.mode == Mode::Write
         && run.action == Action::Delegate
-        && (run.status != RunStatus::Succeeded || run.verified.as_ref().is_some_and(|v| !v.passed))
+        && (run.status != RunStatus::Succeeded || !run.check_satisfied())
     {
         say!(
             "\ngo on:   cd '{at}' && oms run --continue {} 'what is left'",
@@ -1337,7 +1516,11 @@ fn report(run: &RunRecord, text: &str) {
         && run.status == RunStatus::Succeeded
     {
         // Small models sometimes report an edit they never made.
-        say!("\nNo file was changed, whatever the report says.");
+        if run.continues.is_some() {
+            say!("\nNo changes remain to apply.");
+        } else {
+            say!("\nNo file was changed, whatever the report says.");
+        }
     }
 }
 
@@ -1347,6 +1530,14 @@ async fn later(what: Option<Later>) -> Result<ExitCode> {
     let store = Store::open(&paths.state)?;
     let now = oms_core::now();
     match what {
+        Some(Later::Startup { remove }) => {
+            let path = schedule::startup(&store, remove)?;
+            say!(
+                "{:#}",
+                json!({"startup":!remove,"path":path,"effective":"next systemd user manager start. Boot requires linger"})
+            );
+        }
+        Some(Later::Restore { identity }) => schedule::restore(&store, &identity)?,
         Some(Later::Tick) => {
             // With nothing due it ends here, before any config or login is read.
             if schedule::quiet(&schedule::load(&store)?, now) {
@@ -1385,9 +1576,18 @@ async fn later(what: Option<Later>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn usage(json: bool, by: Grouping, days: u16) -> Result<ExitCode> {
+fn usage(json: bool, by: Grouping, days: u16, request: Option<String>) -> Result<ExitCode> {
     use oms_core::usage::By;
     let store = oms_core::store::Store::open(&Paths::from_env()?.state)?;
+    if let Some(root) = request {
+        let summary = oms_core::usage::request::read(&store, &root)?;
+        if json {
+            say!("{}", json!(summary));
+        } else {
+            say!("{}", summary.text());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let by = match by {
         Grouping::Provider => By::Provider,
         Grouping::Login => By::Login,
@@ -1404,12 +1604,16 @@ fn usage(json: bool, by: Grouping, days: u16) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn projects(json: bool) -> Result<ExitCode> {
+async fn projects(json: bool, with: &[PathBuf]) -> Result<ExitCode> {
     let store = oms_core::store::Store::open(&Paths::from_env()?.state)?;
     let here = std::env::current_dir()
         .map(|d| d.display().to_string())
         .unwrap_or_default();
-    let all = oms_core::projects::overview(&store, &here, session::sessions(), oms_core::now());
+    let all = if with.is_empty() {
+        oms_core::projects::overview(&store, &here, session::sessions(), oms_core::now())
+    } else {
+        oms_core::projects::linked(&store, &here, session::sessions(), with).await?
+    };
     if json {
         say!("{}", json!(all));
     } else if all.is_empty() {
@@ -1428,6 +1632,30 @@ fn projects(json: bool) -> Result<ExitCode> {
                     say!("    {}", narrow::cut_start(&root, width.saturating_sub(4)));
                 }
                 None => say!("{head}\n    {root}"),
+            }
+            let detail = |line: &str| {
+                let width = small.unwrap_or(512).saturating_sub(4);
+                say!(
+                    "    {}",
+                    narrow::cut(&line.escape_debug().to_string(), width)
+                )
+            };
+            if let Some(s) = &p.checkout {
+                detail(&format!(
+                    "{} @ {} · {} edited, {} staged, {} new, {} conflicts",
+                    s.branch.as_deref().unwrap_or("detached"),
+                    s.commit.as_deref().unwrap_or("unknown"),
+                    s.changed,
+                    s.staged,
+                    s.untracked,
+                    s.conflicts
+                ));
+            }
+            if let Some(reason) = &p.checkout_error {
+                detail(reason);
+            }
+            for action in &p.actions {
+                detail(&action.line);
             }
         }
     }

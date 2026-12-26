@@ -17,9 +17,8 @@ pub async fn run(asked: Asked<'_>, plan: bool, json: bool) -> Result<ExitCode> {
     let cfg = Config::load(&paths)?;
     let store = Store::open(&paths.state)?;
     let places = storage::survey(&store, &cfg, &asked, &mut |text| eprintln!("[{text}]")).await?;
-    let (files, bytes) = remote::kept(&store);
+    let fetched = remote::kept(&store);
     if json {
-        let fetched = serde_json::json!({ "files": files, "bytes": bytes });
         say!(
             "{:#}",
             serde_json::json!({ "machines": places, "fetched": fetched })
@@ -85,9 +84,23 @@ pub async fn run(asked: Asked<'_>, plan: bool, json: bool) -> Result<ExitCode> {
         } else {
             say!("nothing may go");
         }
-    } else if files > 0 {
-        let files = count(files, "fetched file", "fetched files");
-        say!("here: {files}, {}", mb(bytes / 1024));
+    } else if fetched.files > 0 {
+        let files = count(fetched.files, "fetched file", "fetched files");
+        say!("here: {files}, {}", mb(fetched.bytes / 1024));
+        for (project, space) in fetched.projects {
+            say!(
+                "  {project}: {} used, {} left for automatic collection",
+                mb(space.bytes / 1024),
+                mb(space.remaining / 1024)
+            );
+            if space.largest_bytes > 0 {
+                say!(
+                    "    largest directory: {} ({})",
+                    space.largest.display(),
+                    mb(space.largest_bytes / 1024)
+                );
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

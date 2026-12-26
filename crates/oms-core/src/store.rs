@@ -101,8 +101,19 @@ pub fn plain_id(id: &str) -> bool {
 
 fn read_record(id: &str, dir: PathBuf) -> Result<RunRecord> {
     let text = fs::read(dir.join("run.json"))?;
-    serde_json::from_slice(&text)
-        .map_err(|e| Failure::new(FailureKind::Unknown, format!("run {id}: {e}")))
+    let mut run: RunRecord = serde_json::from_slice(&text)
+        .map_err(|e| Failure::new(FailureKind::Unknown, format!("run {id}: {e}")))?;
+    // Older records kept the sandbox refusal but lost the command.
+    if run.verified.is_none()
+        && run.pending_verify.is_none()
+        && run
+            .route
+            .iter()
+            .any(|note| note.starts_with("verify did not run: "))
+    {
+        run.pending_verify = Some(crate::scrub::MARK.into());
+    }
+    Ok(run)
 }
 
 /// What says whether a run needs recovery, also in a record of a later version that this
@@ -235,7 +246,16 @@ impl Store {
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .collect();
         ids.sort_unstable_by(|a, b| b.cmp(a));
+        if ids.len() <= keep {
+            return;
+        }
+        let Ok(pending) = crate::delivery::protected(self) else {
+            return;
+        };
         for id in ids.iter().skip(keep) {
+            if pending.contains(id) {
+                continue;
+            }
             // Between allocation and the first save there may not be a lock yet.
             if !self.group_dir(id).join("group.json").is_file() || self.keep_group(id) {
                 continue;
@@ -257,6 +277,14 @@ impl Store {
         } else {
             Err(Failure::invalid(format!("unknown run `{id}`")))
         }
+    }
+
+    /// A retained patch may outlive the group that owns it. Lock the directory
+    /// because run.json can be atomically replaced while its patch is in use.
+    pub(crate) fn pin_run(&self, id: &str) -> Result<fs::File> {
+        let dir = fs::File::open(self.checked(id)?)?;
+        dir.try_lock_shared().map_err(std::io::Error::from)?;
+        Ok(dir)
     }
 
     pub fn save(&self, run: &RunRecord) -> Result<()> {
@@ -287,6 +315,39 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
             other => Ok(other?),
         }
+    }
+
+    /// Review inventory as it was at run start. Read at most 100 complete
+    /// lines, even if the original worktree or branch no longer exists.
+    pub fn review_files(&self, id: &str, page: usize) -> Result<(String, Option<usize>)> {
+        use std::io::{BufRead, BufReader};
+        const PER_PAGE: usize = 100;
+        if !(1..=1000).contains(&page) {
+            return Err(Failure::invalid(
+                "give a review files page between 1 and 1000",
+            ));
+        }
+        let file = self.checked(id)?.join("review.txt");
+        let file = fs::File::open(file)
+            .map_err(|e| Failure::invalid(format!("no review files for {id}: {e}")))?;
+        let start = (page - 1) * PER_PAGE;
+        let mut text = String::new();
+        let mut line = String::new();
+        let mut input = BufReader::new(file.take(32 << 20));
+        for n in 0..start + PER_PAGE {
+            line.clear();
+            if input.read_line(&mut line)? == 0 {
+                if n <= start && page > 1 {
+                    return Err(Failure::invalid("no such page of review files"));
+                }
+                break;
+            }
+            if n >= start {
+                text.push_str(&line);
+            }
+        }
+        let next = (!input.fill_buf()?.is_empty()).then_some(page + 1);
+        Ok((text, next))
     }
 
     fn run_ids(&self) -> Result<impl Iterator<Item = String>> {
@@ -513,6 +574,9 @@ impl Store {
     /// Where `usage` keeps what runs and plan readings were.
     pub(crate) fn usage(&self) -> PathBuf {
         self.root.join("usage")
+    }
+    pub(crate) fn requests(&self) -> PathBuf {
+        self.root.join("requests.json")
     }
     /// Where `history` keeps what it knows about repositories.
     pub fn history(&self) -> PathBuf {
@@ -767,13 +831,18 @@ impl Store {
         }
         // A completed part may still be needed for a dependency or for
         // combination. Probe once per group, only on the pruning path.
+        let Ok(pending) = crate::delivery::protected(self) else {
+            return;
+        };
         let mut keep_groups = std::collections::HashMap::new();
         runs.retain(|r| {
-            !r.group.as_ref().is_some_and(|id| {
-                *keep_groups
-                    .entry(id.clone())
-                    .or_insert_with(|| self.keep_group(id))
-            })
+            !pending.contains(&r.id)
+                && !r.group.as_ref().is_some_and(|id| {
+                    pending.contains(id)
+                        || *keep_groups
+                            .entry(id.clone())
+                            .or_insert_with(|| self.keep_group(id))
+                })
         });
         // The records count in seconds, in which many short runs can end.
         runs.sort_by_cached_key(|r| {
@@ -786,6 +855,13 @@ impl Store {
             .skip(keep)
             .chain(agents.into_iter().skip(keep))
         {
+            // Retrying batches hold a shared lock until their last use of the patch.
+            let Ok(dir) = fs::File::open(self.dir(&run.id)) else {
+                continue;
+            };
+            if dir.try_lock().is_err() {
+                continue;
+            }
             // A failed collection can leave the only copy of a writer's
             // changes here. Retain its record too, so it stays discoverable.
             let copy = self.worktree(&run.id);
@@ -1516,9 +1592,13 @@ mod tests {
         assert!(store.load("ra").is_ok());
         assert!(store.load("rb").is_err());
         assert!(store.load("rv").is_ok());
-        // Once the verify has ended, nothing holds `ra` back.
+        // A retry can still be using the earlier run after the verify ends.
+        let pin = store.pin_run("ra").unwrap();
         rv.status = RunStatus::Succeeded;
         store.save(&rv).unwrap();
+        store.prune(0);
+        assert!(store.load("ra").is_ok());
+        drop(pin);
         store.prune(0);
         assert!(store.load("ra").is_err());
         // One at work goes on from the whole row before it.

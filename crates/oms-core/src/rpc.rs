@@ -23,6 +23,8 @@ pub const METHODS: &[&str] = &[
     "providers.list",
     "route.resolve",
     "agent.run",
+    "delivery.pending",
+    "delivery.ack",
     "agent.wait",
     "agent.list",
     "agent.get",
@@ -38,6 +40,7 @@ pub const METHODS: &[&str] = &[
     "agent.batch",
     "agent.group",
     "projects.overview",
+    "usage.turn",
     "usage.summary",
     "job.start",
     "workspace.changes",
@@ -47,6 +50,7 @@ pub const METHODS: &[&str] = &[
     "machines.jobs",
     "machines.fit",
     "history.list",
+    "history.keep",
     "history.record",
     "history.show",
     "history.undo",
@@ -95,6 +99,8 @@ struct Mine {
 #[serde(deny_unknown_fields)]
 struct Fit {
     cwd: String,
+    #[serde(default)]
+    local: bool,
     machine: Option<String>,
     #[serde(default)]
     gpus: u64,
@@ -133,6 +139,14 @@ struct Place {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Retain {
+    cwd: String,
+    id: String,
+    release: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Hosted {
     cwd: String,
     /// For a question of the user: not older than now.
@@ -165,11 +179,14 @@ struct Overview {
     cwd: String,
     #[serde(default)]
     sessions: Vec<projects::Session>,
+    #[serde(default)]
+    with: Vec<std::path::PathBuf>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UsageAsk {
+    request_root: Option<String>,
     #[serde(default = "week")]
     since_secs: i64,
     #[serde(default)]
@@ -188,6 +205,21 @@ struct Id {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Wait {
+    id: String,
+    timeout_secs: Option<u64>,
+    until: Option<Until>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Until {
+    Change,
+    End,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Independent {
     request: RunRequest,
     #[serde(default)]
@@ -199,6 +231,7 @@ struct Independent {
 struct Batch {
     request: RunRequest,
     tasks: Vec<Task>,
+    retry_of: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -222,6 +255,7 @@ struct Withdraw {
 #[serde(deny_unknown_fields)]
 struct ResultRequest {
     id: String,
+    files: Option<usize>,
     #[serde(default)]
     check_workspace: bool,
 }
@@ -320,6 +354,7 @@ fn report(report: &Report) -> Value {
     let mut group = serde_json::to_value(&report.group).unwrap_or_default();
     if let Some(map) = group.as_object_mut() {
         map.remove("owner");
+        map.remove("retry_key");
         if let Some(combined) = map.get_mut("combined").and_then(Value::as_object_mut) {
             combined.remove("result_tree");
         }
@@ -336,9 +371,33 @@ pub fn view(run: &RunRecord) -> Value {
     let mut row = serde_json::to_value(run).unwrap_or_default();
     if let Some(map) = row.as_object_mut() {
         map.remove("owner");
+        if let Some(question) = map
+            .get_mut("notes")
+            .and_then(|n| n["question"].as_object_mut())
+        {
+            question.remove("answer_key");
+        }
         map.remove("child");
         map.remove("patch_identity");
+        if let Some(items) = map.get_mut("instructions").and_then(Value::as_array_mut) {
+            for i in items {
+                if let Some(o) = i.as_object_mut() {
+                    o.remove("replayable");
+                }
+                if let Some(text) = i["text"].as_str().filter(|s| s.len() > 200) {
+                    i["text"] = json!(crate::scrub::head(text, 200));
+                }
+            }
+        }
         map.remove("local_config");
+        map.remove("pending_verify");
+        map.insert("verify_pending".into(), run.pending_verify.is_some().into());
+        if let Some(note) = run.checkpoint() {
+            map.insert("handoff".into(), note.into());
+        }
+        if let Some((text, folded)) = run.focused_report() {
+            map.insert("focus".into(), json!({"text":text,"folded":folded}));
+        }
         map.insert("task".into(), crate::scrub::head(&run.task, 400).into());
     }
     row
@@ -574,9 +633,41 @@ impl Server {
         }))
     }
 
-    async fn call(&self, method: &str, params: Value) -> std::result::Result<Value, Fault> {
+    async fn call(&self, method: &str, mut params: Value) -> std::result::Result<Value, Fault> {
         let manager = self.manager.as_ref().map_err(Clone::clone)?;
+        let claimed = if matches!(
+            method,
+            "agent.run" | "agent.independent" | "agent.batch" | "job.start"
+        ) && let Some(ticket) =
+            params.as_object_mut().and_then(|p| p.remove("receipt"))
+        {
+            Some(parse::<crate::delivery::Ticket>(ticket)?.claim(
+                &manager.store,
+                method,
+                &params,
+            )?)
+        } else {
+            None
+        };
+        let (_guard, receipt) = claimed.unzip();
+        if let Some(id) = receipt.as_ref().and_then(|r| r.previous()) {
+            return Ok(match method {
+                "agent.batch" | "agent.independent" => report(&manager.group(id).await?),
+                "job.start" => json!({"run":view(&manager.get(id)?)}),
+                _ => json!({"run":view(&manager.get(id)?),"duplicate":true}),
+            });
+        }
         Ok(match method {
+            "delivery.pending" | "delivery.ack" => {
+                let branch = parse::<crate::delivery::Branch>(params)?;
+                let ack = method == "delivery.ack";
+                let ids = branch.events(&manager.store, ack)?;
+                if ack {
+                    json!({"acknowledged":ids})
+                } else {
+                    json!({"events":ids})
+                }
+            }
             "providers.list" => {
                 let p: Providers = parse(params)?;
                 if p.refresh {
@@ -587,7 +678,7 @@ impl Server {
                     crate::provider::pi::panel_health(&mut providers).await;
                 }
                 let models = crate::catalog::shelves(&providers, &manager.cfg, crate::now());
-                json!({"providers": providers, "models": models})
+                json!({"providers": providers, "models": models, "scope": manager.cfg.worker_scope()})
             }
             "route.resolve" => {
                 let mut params = params;
@@ -605,13 +696,32 @@ impl Server {
                 }
             }
             "agent.run" => {
-                let req: RunRequest = parse(params)?;
+                let mut req: RunRequest = parse(params)?;
+                req.receipt = receipt.clone();
                 let started = manager.start(req).await?;
+                if started.duplicate
+                    && let Some(mut alias) = receipt
+                {
+                    alias.silent();
+                    alias.bind(&manager.store, &started.run.id)?;
+                }
                 json!({"run": view(&started.run), "duplicate": started.duplicate})
             }
             "agent.wait" => {
-                let p: Id = parse(params)?;
-                json!({"run": view(&manager.wait(&p.id).await?)})
+                let p: Wait = parse(params)?;
+                if p.timeout_secs.is_some() || p.until.is_some() {
+                    let outcome = remote::wait(
+                        &manager.store,
+                        &manager.cfg,
+                        p.id.clone(),
+                        matches!(p.until, Some(Until::End)),
+                        p.timeout_secs.unwrap_or(60),
+                    )
+                    .await?;
+                    json!({"run":view(&manager.get(&p.id)?),"wait":outcome})
+                } else {
+                    json!({"run": view(&manager.wait(&p.id).await?)})
+                }
             }
             "agent.list" => {
                 let p: List = parse(params)?;
@@ -628,9 +738,15 @@ impl Server {
             }
             "agent.result" => {
                 let p: ResultRequest = parse(params)?;
-                let text = manager.store.result(&p.id)?;
                 let run = manager.get(&p.id)?;
+                let (text, next) = match p.files {
+                    Some(page) => manager.store.review_files(&p.id, page)?,
+                    None => (manager.store.result(&p.id)?, None),
+                };
                 let mut result = json!({"run": view(&run), "text": text});
+                if let Some(page) = next {
+                    result["next_page"] = json!(page);
+                }
                 // What the verifies that checked it found out of their records.
                 let checks: Vec<Value> = run
                     .checked_by
@@ -696,12 +812,14 @@ impl Server {
                 json!({"run": view(&manager.judge(&p.id, p.verdict)?)})
             }
             "agent.independent" => {
-                let p: Independent = parse(params)?;
+                let mut p: Independent = parse(params)?;
+                p.request.receipt = receipt;
                 report(&manager.independent(p.request, p.accounts).await?)
             }
             "agent.batch" => {
-                let p: Batch = parse(params)?;
-                report(&manager.batch(p.request, p.tasks).await?)
+                let mut p: Batch = parse(params)?;
+                p.request.receipt = receipt;
+                report(&manager.start_batch(p.request, p.tasks, p.retry_of).await?)
             }
             "agent.group" => {
                 let p: GroupAsk = parse(params)?;
@@ -714,21 +832,37 @@ impl Server {
             "projects.overview" => {
                 let p: Overview = parse(params)?;
                 let store = manager.store.clone();
-                let work = move || Ok(projects::overview(&store, &p.cwd, p.sessions, crate::now()));
-                json!({"projects": blocking(work).await?})
+                let projects = if p.with.is_empty() {
+                    blocking(move || {
+                        Ok(projects::overview(&store, &p.cwd, p.sessions, crate::now()))
+                    })
+                    .await?
+                } else {
+                    projects::linked(&store, &p.cwd, p.sessions, &p.with).await?
+                };
+                json!({"projects":projects})
+            }
+            "usage.turn" => {
+                let p = parse(params)?;
+                let store = manager.store.clone();
+                let limits = manager.cfg.limits.request;
+                blocking(move || crate::usage::request::turn(&store, p, limits)).await?
             }
             "usage.summary" => {
                 let p: UsageAsk = parse(params)?;
                 let store = manager.store.clone();
-                let work = move || {
-                    let summary = crate::usage::summary(&store, p.since_secs, p.by);
-                    Ok((crate::usage::text(&summary), summary))
-                };
-                let (text, summary) = blocking(work).await?;
-                json!({"summary": summary, "text": text})
+                blocking(move || {
+                    let mut summary = crate::usage::summary(&store, p.since_secs, p.by);
+                    if let Some(id) = p.request_root {
+                        summary.request = Some(crate::usage::request::read(&store, &id)?);
+                    }
+                    Ok(json!({"summary": summary, "text": crate::usage::text(&summary)}))
+                })
+                .await?
             }
             "job.start" => {
-                let p: JobRequest = parse(params)?;
+                let mut p: JobRequest = parse(params)?;
+                p.receipt = receipt;
                 json!({"run": view(&manager.start_job(p)?)})
             }
             "workspace.changes" => {
@@ -744,7 +878,12 @@ impl Server {
                 let Some(here) = github::here(Path::new(&p.cwd)).await? else {
                     return Ok(json!({"reading": null, "again_secs": null}));
                 };
-                let r = github::status(&manager.store, &here, p.refresh).await?;
+                let mut r = github::status(&manager.store, &here, p.refresh).await?;
+                if let Some(pull) = r.value.as_mut().and_then(|seen| seen.pull.as_mut()) {
+                    pull.open_threads.clear();
+                    pull.stamp.clear();
+                    pull.base_commit.clear();
+                }
                 let again = r.retry_secs();
                 let again = again.or_else(|| r.value.as_ref()?.again(crate::now()));
                 json!({
@@ -796,6 +935,7 @@ impl Server {
             "machines.fit" => {
                 let p: Fit = parse(params)?;
                 let want = cluster::Want {
+                    local: p.local,
                     gpus: p.gpus,
                     gpu_type: p.gpu_type,
                     vram_gb: p.vram_gb,
@@ -819,6 +959,15 @@ impl Server {
             "history.list" => {
                 let p: Place = parse(params)?;
                 json!(manager.history_list(&p.cwd).await?)
+            }
+            "history.keep" => {
+                let p: Retain = parse(params)?;
+                let until = manager
+                    .history(&p.cwd)
+                    .await?
+                    .keep(&p.id, p.release)
+                    .await?;
+                json!({"kept_until":until})
             }
             "history.record" => {
                 let turn: crate::history::Turn = parse(params)?;
@@ -869,8 +1018,9 @@ impl Server {
                 let query = p.prefer.or(p.query);
                 let work =
                     move || memory::ranked(&store, &place, query.as_deref(), p.obsolete, fill);
-                let (scores, mut found): (Vec<_>, Vec<_>) =
-                    blocking(work).await?.into_iter().unzip();
+                let mut notes = blocking(work).await?;
+                memory::recheck(Path::new(&p.cwd), &mut notes, fill && !p.obsolete).await;
+                let (scores, mut found): (Vec<_>, Vec<_>) = notes.into_iter().unzip();
                 let most = p.limit.unwrap_or(200);
                 let now = crate::now();
                 let text = memory::lines_at(&found, most, NOTES, now);
@@ -993,9 +1143,20 @@ impl Server {
         let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
         let mut facts = schedule::Facts::default();
         if let Some(run) = &add.after_run {
-            store
+            let source = store
                 .load(run)
                 .map_err(|_| Failure::invalid(format!("no run `{run}` to wait for")))?;
+            if add.after_condition == Some(schedule::RunOn::ArtifactsVerified)
+                && source.remote.is_none_or(|r| r.required.is_empty())
+            {
+                return Err(Failure::invalid(
+                    "artifacts_verified needs a remote run with required results",
+                )
+                .into());
+            }
+        }
+        if let Some(event) = &add.watch {
+            schedule::validate_watch(manager, Path::new(&add.cwd), event)?;
         }
         if add.ci.is_some() {
             let here = github::here(Path::new(&add.cwd)).await?;

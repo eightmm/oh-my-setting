@@ -288,6 +288,11 @@ impl Requirements {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
+    /// Opaque identity shared by the main turns and workers of one user request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_root: Option<String>,
+    #[serde(skip)]
+    pub receipt: Option<crate::delivery::Receipt>,
     #[serde(default, skip_serializing_if = "Requirements::empty")]
     pub requirements: Requirements,
     pub action: Action,
@@ -308,6 +313,12 @@ pub struct RunRequest {
     /// Continue the provider session of an earlier run with a follow-up task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_run: Option<String>,
+    /// Optional explicit reply to one question on that run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Set by the UI after the user has confirmed the exact proposed answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answer_confirmed: bool,
     /// For a review: the commit or branch to compare with, two states as `A..B`, or
     /// `A...B` for B since it parted from A, instead of only the uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -372,6 +383,11 @@ impl RunRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobRequest {
+    /// Opaque identity shared by the main turns and workers of one user request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_root: Option<String>,
+    #[serde(skip)]
+    pub receipt: Option<crate::delivery::Receipt>,
     pub command: String,
     /// Only the automatic, once-per-turn check. Ordinary jobs remain repeatable.
     pub goal_check: Option<crate::goal::CheckTurn>,
@@ -578,8 +594,36 @@ pub struct Verified {
     pub hint: Option<String>,
 }
 
+/// Untrusted annotations from a worker's report. Never verification or
+/// permission evidence. Raw output remains available separately.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct WorkerNotes {
+    #[serde(default)]
+    pub reported_checks: Vec<String>,
+    #[serde(default)]
+    pub unresolved: Vec<String>,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+    #[serde(default)]
+    pub suggested_next_steps: Vec<String>,
+    pub question: Option<WorkerQuestion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct WorkerQuestion {
+    pub id: String,
+    pub text: String,
+    pub needs_user: bool,
+    pub answered_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) answer_key: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRecord {
+    /// Opaque identity shared by the main turns and workers of one user request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_root: Option<String>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_kind: Option<String>,
@@ -616,6 +660,8 @@ pub struct RunRecord {
     pub activity: Option<String>,
     pub summary: String,
     pub findings: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<WorkerNotes>,
     pub evidence: Vec<String>,
     /// Tool calls seen. A report made without any rests on the prompt alone.
     #[serde(default)]
@@ -651,6 +697,10 @@ pub struct RunRecord {
     /// verdict on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied_at: Option<i64>,
+    /// A selection was put in, or only part of the patch remains after undo.
+    /// The original verification is evidence for the whole patch only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partially_applied: bool,
     /// For a job: its name, its exit code and, once it ended, the file with its
     /// output.
     #[serde(default)]
@@ -670,6 +720,9 @@ pub struct RunRecord {
     /// How the `verify` command of a write run ended in its copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified: Option<Verified>,
+    /// A requested check until it has a result. Only its presence goes on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_verify: Option<String>,
     pub owner: Option<ProcessId>,
     pub child: Option<ProcessId>,
     /// What the caller added while the run was queued or at work, and how far
@@ -695,9 +748,43 @@ pub struct RunRecord {
 }
 
 impl RunRecord {
+    /// Derived from the retained record, including when the worker could
+    /// not take instructions or left no final report.
+    pub(crate) fn checkpoint(&self) -> Option<String> {
+        if self.status != RunStatus::TimedOut || self.mode != Mode::Write {
+            return None;
+        }
+        let files = self
+            .changed_files
+            .iter()
+            .take(6)
+            .map(|name| crate::scrub::head(name, 120).replace(['\n', '\r'], " "))
+            .collect::<Vec<_>>();
+        let change = if self.patch.is_some() {
+            format!(
+                "patch kept for {} paths ({})",
+                self.changed_files.len(),
+                files.join(", ")
+            )
+        } else {
+            "no patch recorded".into()
+        };
+        let check = match &self.verified {
+            Some(v) if v.passed => "the recorded check passed",
+            Some(_) => "the recorded check failed",
+            None if self.pending_verify.is_some() => "the requested check is still due",
+            None => "no check recorded",
+        };
+        Some(format!(
+            "Time limit on {} after {} tool calls. {change}, {check}. Review partial work and verify remaining changes before applying.",
+            self.id, self.tools
+        ))
+    }
+
     /// A record that has only begun: queued, with nothing learned yet.
     pub fn new(id: String, action: Action, mode: Mode, task: String, cwd: String) -> Self {
         Self {
+            request_root: None,
             id,
             action,
             mode,
@@ -721,6 +808,7 @@ impl RunRecord {
             activity: None,
             summary: String::new(),
             findings: vec![],
+            notes: None,
             evidence: vec![],
             tools: 0,
             changed_files: vec![],
@@ -738,6 +826,7 @@ impl RunRecord {
             continues: None,
             verdict: None,
             applied_at: None,
+            partially_applied: false,
             name: None,
             exit_code: None,
             workspace_observation: None,
@@ -752,6 +841,7 @@ impl RunRecord {
             seq: 0,
             resume_at: None,
             verified: None,
+            pending_verify: None,
             remote: None,
         }
     }
@@ -759,6 +849,11 @@ impl RunRecord {
     /// Someone decided on what it wrote: by a verdict, or by putting its patch in.
     pub fn decided(&self) -> bool {
         self.verdict.is_some() || self.applied_at.is_some()
+    }
+
+    /// Either no check was requested, or the check ran and passed.
+    pub fn check_satisfied(&self) -> bool {
+        self.pending_verify.is_none() && self.verified.as_ref().is_none_or(|v| v.passed)
     }
 
     /// Moves to `next` if [`RunStatus::allows`] it, and says whether it did.
@@ -806,11 +901,13 @@ pub enum Delivery {
 pub struct Instruction {
     /// The caller's key, or OMS's own: the same key is delivered once.
     pub key: String,
-    /// The beginning of the text.
+    /// Bounded display text. A complete queued instruction can resume after a reset.
     pub text: String,
     /// Tells the whole text apart from another under the same key.
     #[serde(default)]
     pub digest: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayable: bool,
     pub delivery: Delivery,
     pub at: i64,
 }

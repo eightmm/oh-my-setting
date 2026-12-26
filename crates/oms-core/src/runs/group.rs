@@ -73,6 +73,9 @@ pub struct Part {
     pub after: Vec<usize>,
     /// Its runs; a part tried again has two.
     pub runs: Vec<String>,
+    /// Original owning batch of a retained run, even across several retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reused_from: Option<String>,
     pub state: PartState,
     /// Why it did not run, or did not succeed.
     pub error: Option<Failure>,
@@ -129,10 +132,23 @@ pub struct Group {
     /// Recovery may rebuild a patch, but must not repeat or bypass a check.
     #[serde(default)]
     pub check_required: bool,
+    /// The immediately preceding batch. Its runs and checks are never overwritten.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_of: Option<String>,
+    /// Match the original request, including verification and account selection,
+    /// without retaining another copy of its text or replaying an old approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retry_key: Option<String>,
     pub notes: Vec<String>,
     /// The calling model, whose vendor an answer may share.
     pub main_provider: Option<String>,
     pub owner: Option<ProcessId>,
+}
+
+impl Part {
+    fn owner<'a>(&'a self, group: &'a Group) -> &'a str {
+        self.reused_from.as_deref().unwrap_or(&group.id)
+    }
 }
 
 impl Group {
@@ -453,13 +469,27 @@ impl Manager {
     /// Publishes a group, with what stops it, before any of its runs starts. Its
     /// driver holds the lock until its last save attempt. The file persists so
     /// a reader can distinguish a departed driver from one in another live core.
-    fn publish(&self, group: &Group) -> Result<(File, watch::Receiver<bool>)> {
+    fn publish(
+        &self,
+        group: &Group,
+        receipt: Option<crate::delivery::Receipt>,
+    ) -> Result<(File, watch::Receiver<bool>)> {
         let id = &group.id;
         let driver = self
             .store
             .lock(&format!("groups/{id}/driver.lock"))?
             .ok_or_else(|| Failure::invalid(format!("group {id} already has a driver")))?;
         self.save_group(group)?;
+        if let Some(receipt) = receipt
+            && let Err(e) = receipt.bind(&self.store, id)
+        {
+            let mut refused = group.clone();
+            refused.status = GroupStatus::Interrupted;
+            refused.finished_at = Some(crate::now());
+            refused.notes.push(e.to_string());
+            self.save_group(&refused)?;
+            return Err(e);
+        }
         let (stop, stopped) = watch::channel(false);
         lock(&self.groups).insert(id.clone(), stop);
         Ok((driver, stopped))
@@ -520,6 +550,24 @@ impl Manager {
             .map_err(|e| Failure::new(FailureKind::Unknown, format!("group {id}: {e}")))
     }
 
+    /// Record the next attempt before the provider can start. Only the part
+    /// which owned the original request can take its replacement.
+    pub(super) fn relink(&self, id: &str, old: &str, new: &str) -> Result<()> {
+        let mut group = self.load_group(id)?;
+        let part = group
+            .parts
+            .iter_mut()
+            .find(|p| p.runs.last().is_some_and(|r| r == old))
+            .ok_or_else(|| Failure::invalid("its group no longer holds this attempt"))?;
+        if group.status != GroupStatus::Running || self.told_to_stop(id) || part.runs.len() >= 8 {
+            return Err(Failure::invalid(
+                "its group stopped or reached the attempt limit",
+            ));
+        }
+        part.runs.push(new.into());
+        self.save_group(&group)
+    }
+
     fn new_group(&self, kind: GroupKind, req: &RunRequest, parts: Vec<Part>) -> Result<Group> {
         Ok(Group {
             id: self.store.new_group_id()?,
@@ -535,6 +583,8 @@ impl Manager {
             base: None,
             combined: None,
             check_required: req.verify.is_some(),
+            retry_of: None,
+            retry_key: None,
             notes: Vec::new(),
             main_provider: req.main_provider.clone(),
             owner: self.me.clone(),
@@ -657,6 +707,7 @@ impl Manager {
             scope: Vec::new(),
             after: Vec::new(),
             runs: Vec::new(),
+            reused_from: None,
             state: PartState::Waiting,
             error: None,
             outside: Vec::new(),
@@ -674,6 +725,7 @@ impl Manager {
                 c.effort.as_deref().unwrap_or("default")
             ));
         }
+        let receipt = req.receipt.take();
         let mut asks = vec![req.clone(); accounts.len()];
         for (at, one) in asks.iter_mut().enumerate() {
             one.provider = Some(accounts[at].clone());
@@ -686,7 +738,7 @@ impl Manager {
                 one.accounts.clear();
             }
         }
-        let (driver, mut stopped) = self.publish(&group)?;
+        let (driver, mut stopped) = self.publish(&group, receipt)?;
         let id = group.id.clone();
         let starts = async {
             for (at, one) in asks.iter().enumerate() {
@@ -794,7 +846,16 @@ impl Manager {
     /// Starts the parts of one change, each in its own copy of the same files,
     /// as places among the workers free up; a part waits for those it needs and
     /// starts from their changes.
-    pub async fn batch(self: &Arc<Self>, mut req: RunRequest, tasks: Vec<Task>) -> Result<Report> {
+    pub async fn batch(self: &Arc<Self>, req: RunRequest, tasks: Vec<Task>) -> Result<Report> {
+        self.start_batch(req, tasks, None).await
+    }
+
+    pub(crate) async fn start_batch(
+        self: &Arc<Self>,
+        mut req: RunRequest,
+        tasks: Vec<Task>,
+        retry_of: Option<String>,
+    ) -> Result<Report> {
         if req.action != Action::Delegate || req.mode == Some(Mode::ReadOnly) {
             return Err(Failure::invalid(
                 "a batch is a delegated change: its parts write",
@@ -856,6 +917,7 @@ impl Manager {
                 scope,
                 after: task.after.clone(),
                 runs: Vec::new(),
+                reused_from: None,
                 state: PartState::Waiting,
                 error: None,
                 outside: Vec::new(),
@@ -864,10 +926,53 @@ impl Manager {
         // Before the group has a directory: one without a record is never pruned.
         let index = history::Temp::new(&self.store.history());
         let (repo, base) = Base::take(&cwd, &index.0).await?;
-        if req.verify.is_some() {
+        if req.verify.is_some() || retry_of.is_some() {
             base.ensure_head(&repo).await?;
         }
+        // Two different instructions can redact to the same text. Never infer
+        // equivalence from a redacted copy.
+        let retry_key = parts
+            .iter()
+            .zip(&tasks)
+            .all(|(p, t)| p.task == t.task.trim())
+            .then(|| {
+                crate::cache::name(
+                    "batch",
+                    &[&serde_json::to_string(&req).expect("serializable run request")],
+                )
+            });
+        let pins = if let Some(previous) = &retry_of {
+            let old = self.load_group(previous)?;
+            if old.id != *previous
+                || old.kind != GroupKind::Batch
+                || old.status == GroupStatus::Running
+                || old.cwd != req.cwd
+                || old.session != req.session
+                || old.root.as_deref() != repo.to_str()
+                || old.parts.len() != parts.len()
+                || retry_key.is_none()
+                || old.retry_key != retry_key
+                || old.check_required != req.verify.is_some()
+            {
+                return Err(Failure::invalid(
+                    "retry requires an ended batch from this session with the same request, checks and part count, and complete inputs",
+                ));
+            }
+            if !old.base.as_ref().is_some_and(|b| {
+                b.head == base.head && b.commit == base.commit && b.skipped.is_empty()
+            }) || !base.skipped.is_empty()
+            {
+                return Err(Failure::invalid(
+                    "batch snapshot changed or incomplete; inspect the prior patches and start a new batch",
+                ));
+            }
+            self.reuse_parts(&old, &mut parts, &order).await?
+        } else {
+            Vec::new()
+        };
         let mut group = self.new_group(GroupKind::Batch, &req, parts)?;
+        group.retry_key = retry_key;
+        group.retry_of = retry_of;
         group.root = Some(repo.display().to_string());
         if !base.skipped.is_empty() {
             group.notes.push(format!(
@@ -904,10 +1009,86 @@ impl Manager {
                 }
             }
         }
-        let (driver, stopped) = self.publish(&group)?;
+        let (driver, stopped) = self.publish(&group, req.receipt.take())?;
         let report = self.report(group.clone());
-        tokio::spawn(self.clone().drive_batch(group, driver, req, order, stopped));
+        let manager = self.clone();
+        tokio::spawn(async move {
+            manager
+                .drive_batch(group, driver, req, order, stopped)
+                .await;
+            drop(pins);
+        });
         Ok(report)
+    }
+
+    /// Compare in dependency order. If a part will run again, every descendant
+    /// must see its new output, even if the descendant's own task did not change.
+    async fn reuse_parts(
+        &self,
+        old: &Group,
+        parts: &mut [Part],
+        order: &[usize],
+    ) -> Result<Vec<File>> {
+        let mut pins = Vec::new();
+        for &at in order {
+            let part = &parts[at];
+            let prior = &old.parts[at];
+            let revised =
+                part.task != prior.task || part.after != prior.after || part.scope != prior.scope;
+            if prior.label != part.label {
+                return Err(Failure::invalid(
+                    "previous batch has inconsistent part numbers",
+                ));
+            }
+            let Some(id) = prior.runs.last() else {
+                if prior.state == PartState::Succeeded {
+                    return Err(Failure::invalid("previous batch lost a successful run"));
+                }
+                continue;
+            };
+            let run = self.get(id)?;
+            if run.id != *id
+                || run.cwd != old.cwd
+                || run.session != old.session
+                || run.group.as_deref() != Some(prior.owner(old))
+                || run.status.is_live()
+            {
+                return Err(Failure::invalid(format!(
+                    "run {id} is still active or does not belong to this batch"
+                )));
+            }
+            if revised {
+                continue;
+            }
+            let passed =
+                !old.check_required || run.verified.as_ref().is_some_and(|check| check.passed);
+            if prior.state != PartState::Succeeded || !prior.outside.is_empty() || !passed {
+                if !run.changed_files.is_empty() || run.patch.is_some() || run.kept.is_some() {
+                    return Err(Failure::invalid(format!(
+                        "part {} left changes in {id}; inspect them and revise its task before retrying",
+                        part.label
+                    )));
+                }
+                continue;
+            }
+            if part
+                .after
+                .iter()
+                .any(|n| parts[n - 1].reused_from.is_none())
+            {
+                continue;
+            }
+            // Catch a missing or damaged patch before spending any more runs.
+            // The actual stack checks a fresh private copy again when used.
+            pins.push(self.store.pin_run(id)?);
+            self.stack_input(old, prior).await.map_err(|why| {
+                Failure::invalid(format!("cannot reuse part {}: {why}", part.label))
+            })?;
+            parts[at].state = PartState::Succeeded;
+            parts[at].runs = vec![id.clone()];
+            parts[at].reused_from = Some(prior.owner(old).to_owned());
+        }
+        Ok(pins)
     }
 
     async fn drive_batch(
@@ -1047,7 +1228,7 @@ impl Manager {
             return Err("its check failed or did not run".into());
         }
         if run.status != RunStatus::Succeeded
-            || run.group.as_ref() != Some(&group.id)
+            || run.group.as_deref() != Some(part.owner(group))
             || run.id != *id
         {
             return Err("not a successful run of this batch".into());
@@ -1283,7 +1464,18 @@ impl Manager {
                         .into(),
                 ),
                 Some((command, stop)) => {
-                    match self.check_stack(group, &integrated, command, stop).await {
+                    let at = dir.join("integration");
+                    match self
+                        .check_stack(
+                            Path::new(&group.cwd),
+                            &at,
+                            &integrated,
+                            command,
+                            stop,
+                            Some(&group.id),
+                        )
+                        .await
+                    {
                         Ok(result) => {
                             if result.passed {
                                 out.checked_commit = Some(integrated.commit.clone());
@@ -1311,22 +1503,21 @@ impl Manager {
     }
 
     /// Test the exact stack that produced the patch, never the user's tree.
-    async fn check_stack(
+    pub(super) async fn check_stack(
         &self,
-        group: &Group,
+        cwd: &Path,
+        at: &Path,
         base: &Base,
         command: &str,
         stop: watch::Receiver<bool>,
+        group: Option<&str>,
     ) -> Result<Verified> {
-        let dir = self.store.group_dir(&group.id);
-        let at = dir.join("integration");
-        let cwd = Path::new(&group.cwd);
-        let cancelled = || self.told_to_stop(&group.id);
+        let cancelled = || group.is_some_and(|id| self.told_to_stop(id));
         if cancelled() {
             return Err(Failure::invalid("cancelled"));
         }
         let checked = async {
-            let copy = workspace::Checkout::create(cwd, &at, Some(base)).await?;
+            let copy = workspace::Checkout::create(cwd, at, Some(base)).await?;
             let spec = self
                 .boundary(&copy.path, &copy.cwd, copy.repo.as_deref(), command)
                 .await
@@ -1338,12 +1529,12 @@ impl Manager {
             };
             tokio::select! {
                 biased;
-                () = watch_cancel => Err(Failure::invalid("cancelled")),
+                () = watch_cancel, if group.is_some() => Err(Failure::invalid("cancelled")),
                 result = self.verified(&copy, spec, stop.clone()) => Ok(result),
             }
         }
         .await;
-        workspace::Checkout::discard(cwd, &at).await;
+        workspace::Checkout::discard(cwd, at).await;
         checked
     }
 
@@ -1353,6 +1544,15 @@ impl Manager {
         let mut group = self.load_group(id)?;
         let driven = lock(&self.groups).contains_key(id);
         if group.status == GroupStatus::Running && !driven && !group.owner_live() {
+            // A restart can have handed a parked part to a new worker.
+            // Do not freeze a partial result while its replacement is live.
+            if group.parts.iter().filter_map(|p| p.runs.last()).any(|run| {
+                self.get(run).is_ok_and(|r| {
+                    r.status.is_live() && r.owner.as_ref().is_some_and(crate::process::is_alive)
+                })
+            }) {
+                return Ok(self.report(group));
+            }
             // Its runs were settled on their own; what finished still counts.
             settle(&mut group.parts, |id| self.get(id).ok());
             if group.kind == GroupKind::Batch {
@@ -1407,10 +1607,12 @@ impl Manager {
                 if report.group.status != GroupStatus::Running {
                     return Ok(report);
                 }
-                return Err(Failure::new(
-                    FailureKind::Unknown,
-                    format!("group {id}: driver ended without saving its final record"),
-                ));
+                if !report.runs.iter().any(|r| r.status.is_live()) {
+                    return Err(Failure::new(
+                        FailureKind::Unknown,
+                        format!("group {id}: driver ended without saving its final record"),
+                    ));
+                }
             }
             let interval = Duration::from_millis(250);
             if let Some(mut stop) = local {
@@ -1438,7 +1640,11 @@ impl Manager {
         }
         // Also by their own records: the group's names a run only once others have started too.
         let found = self.store.matching(|r| r.group.as_deref() == Some(id))?;
-        let named = group.parts.iter().filter_map(|p| p.runs.last().cloned());
+        let named = group
+            .parts
+            .iter()
+            .filter(|p| p.reused_from.is_none())
+            .filter_map(|p| p.runs.last().cloned());
         let runs: BTreeSet<String> = found.into_iter().map(|r| r.id).chain(named).collect();
         // A driver that was told stops a run all the same, but the next core goes by the disk.
         let goes_on = |run: &str| {
@@ -1487,7 +1693,12 @@ impl Manager {
         // Never silently partial: the change's label names first what it leaves out.
         let label = format!("{}: {}", holds(&combined, group.parts.len()), group.task);
         let mut step = history
-            .patched(history::label(&label), &base.commit, Path::new(patch))
+            .patched(
+                group.root.as_deref(),
+                history::label(&label),
+                &base.commit,
+                Path::new(patch),
+            )
             .await?;
         if group.check_required || combined.verified.is_some() || combined.checked_commit.is_some()
         {
@@ -1671,6 +1882,7 @@ mod tests {
                 scope: Vec::new(),
                 after: Vec::new(),
                 runs: Vec::new(),
+                reused_from: None,
                 state: PartState::Succeeded,
                 error: None,
                 outside: Vec::new(),

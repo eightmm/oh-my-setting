@@ -108,9 +108,11 @@ export class Core {
 	private closed = false;
 	/** The protocol the core answered with; unknown before it has. */
 	protocol: number | undefined;
+	requestUsage = false;
 	/** The commit of the core, as it said; an older core does not. */
 	revision: string | undefined;
 	private skewed = false;
+	receipts = false;
 
 	constructor(options: CoreOptions) {
 		this.options = options;
@@ -229,7 +231,8 @@ export class Core {
 					timer = setTimeout(() => reject(new CoreError("the OMS core did not answer", "core_lost")), HELLO_TIMEOUT);
 				}),
 			]);
-			const { main_policy, recovered, hud, hud_height, hud_mouse, bash, machines, goal_check_sandbox, protocol_version, paid_approval_minutes, revision } = reply as {
+			const { main_policy, methods, machines, recovered, hud, hud_height, hud_mouse, bash, goal_check_sandbox, protocol_version, paid_approval_minutes, revision } = reply as {
+				methods?: string[];
 				main_policy?: MainPolicy;
 				goal_check_sandbox?: boolean;
 				machines?: boolean;
@@ -242,7 +245,9 @@ export class Core {
 				protocol_version?: number;
 				revision?: string;
 			};
+			this.receipts = (reply as { methods?: string[] }).methods?.includes("delivery.pending") ?? false;
 			[this.protocol, this.revision] = [protocol_version, revision];
+			this.requestUsage = methods?.includes("usage.turn") ?? false;
 			const ours = this.options.revision ?? REVISION;
 			if (differs(ours, revision)) {
 				this.skew(`OMS: this Pi has the extension of ${ours} and a core of ${revision ?? "an earlier version"}. Type /reload to use what is installed.`);

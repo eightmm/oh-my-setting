@@ -120,6 +120,78 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
 /// by side, where no session looked lately. Waits for them as long as `patience`: one that
 /// hangs must not hold the other schedules. A look that takes longer goes on by itself.
 pub(crate) async fn glance(store: &Store, cfg: &Config, runs: &[String], patience: Duration) {
+    refresh(store, cfg, runs, patience, 2 * super::PACE).await
+}
+
+/// Await a new observation or a terminal record. Dropping the future only
+/// stops the reader. The device-wide cache outlives any individual waiter.
+pub(crate) async fn wait(
+    store: &Store,
+    cfg: &Config,
+    id: String,
+    until_end: bool,
+    secs: u64,
+) -> Result<&'static str> {
+    if !(1..=300).contains(&secs) {
+        return Err(Failure::invalid("remote wait takes 1 to 300 seconds"));
+    }
+    let first = load(store, &id)?;
+    if !first.live() {
+        return Ok("ended");
+    }
+    let machine = machines::known(cfg, &first.machine)?;
+    if !machine.enabled || !Link::new(store, &first.machine, machine).holds(&first) {
+        return Err(Failure::invalid(
+            "the original machine is no longer available",
+        ));
+    }
+    let state = |record: &Record| {
+        record
+            .slurm
+            .as_ref()
+            .map(|s| (s.job.clone(), s.state.clone(), s.held, record.attempt()))
+    };
+    let initial = state(&first);
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut next = Instant::now();
+    loop {
+        let now = Instant::now();
+        if now >= next && now < deadline {
+            let left = deadline.saturating_duration_since(now);
+            refresh(
+                store,
+                cfg,
+                std::slice::from_ref(&id),
+                left.min(super::SOON),
+                super::PACE / 6,
+            )
+            .await;
+            next = now + BRIEF;
+        }
+        let current = load(store, &id)?;
+        if current.machine != first.machine
+            || current.place != first.place
+            || current.commit != first.commit
+        {
+            return Err(Failure::invalid(
+                "remote run identity changed while waiting",
+            ));
+        }
+        if !current.live() {
+            return Ok("ended");
+        }
+        if !until_end && (current.progress != first.progress || state(&current) != initial) {
+            return Ok("changed");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok("timeout");
+        }
+        tokio::time::sleep_until(deadline.min(now + Duration::from_secs(1))).await;
+    }
+}
+
+async fn refresh(store: &Store, cfg: &Config, runs: &[String], patience: Duration, age: i64) {
     let live = runs.iter().filter_map(|id| load(store, id).ok());
     let names = live.filter(Record::live).map(|r| r.machine);
     let looks = names
@@ -130,7 +202,7 @@ pub(crate) async fn glance(store: &Store, cfg: &Config, runs: &[String], patienc
             let (store, machine) = (store.clone(), machine.clone());
             Some(tokio::spawn(async move {
                 let link = Link::new(&store, &name, &machine);
-                let look = look(&link, false, 2 * super::PACE);
+                let look = look(&link, false, age);
                 if tokio::time::timeout(LONG, look).await.is_err() {
                     let error = Failure::new(FailureKind::Timeout, "no answer in time");
                     cache::gave_up::<Found>(&store, &shared(&link), error);
@@ -142,6 +214,99 @@ pub(crate) async fn glance(store: &Store, cfg: &Config, runs: &[String], patienc
     for look in looks {
         let _ = tokio::time::timeout_at(until, look).await;
     }
+}
+
+/// Strict one-shot conditions must not rely on a successful submission that
+/// Slurm has already requeued. Ask once per machine, outside the schedule lock.
+pub(crate) async fn confirmed(
+    store: &Store,
+    cfg: &Config,
+    watched: std::collections::BTreeMap<String, bool>,
+    patience: Duration,
+) -> std::collections::HashMap<String, i64> {
+    let mut machines = std::collections::BTreeMap::new();
+    for (id, artifacts) in watched {
+        if let Ok(record) = load(store, &id)
+            && !record.live()
+        {
+            machines
+                .entry(record.machine.clone())
+                .or_insert_with(Vec::new)
+                .push((record, artifacts));
+        }
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (name, records) in machines {
+        let Some(machine) = cfg.machines.get(&name).filter(|m| m.enabled).cloned() else {
+            continue;
+        };
+        let store = store.clone();
+        set.spawn(async move {
+            let mut confirmed = Vec::new();
+            let link = Link::new(&store, &name, &machine);
+            let jobs = records
+                .iter()
+                .filter(|(r, _)| link.holds(r))
+                .filter_map(|(r, _)| r.slurm.as_ref()?.job.as_deref())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let latest = if jobs.is_empty() {
+                None
+            } else {
+                ask(&link, "", "", &jobs, "1")
+                    .await
+                    .ok()
+                    .filter(|f| !f.blind)
+            };
+            for (mut r, collect) in records {
+                if !link.holds(&r) {
+                    continue;
+                }
+                if r.slurm.is_some() {
+                    let Some(reading) = latest.as_ref() else {
+                        continue;
+                    };
+                    let before = r.attempt();
+                    if !reading.jobs.iter().any(|j| r.owns(j)) || !learn(&mut r, reading) {
+                        continue;
+                    }
+                    if before != r.attempt() || r.live() {
+                        r.seen_at = crate::now();
+                        if save(&store, &r).is_ok() {
+                            unread(&store, &r.id);
+                        }
+                        continue;
+                    }
+                    let Some(attempt) = r.attempt() else { continue };
+                    let Ok(stored) = load(&store, &r.id) else {
+                        continue;
+                    };
+                    if stored.progress != r.progress
+                        || stored.cancelled != r.cancelled
+                        || stored.attempt() != Some(attempt)
+                    {
+                        continue;
+                    }
+                    confirmed.push((r.id.clone(), attempt));
+                }
+                if collect
+                    && r.progress == Progress::Ended(0)
+                    && super::fetch::owed(&store, &r) == Some(0)
+                {
+                    super::finish(&link, &r, false, true, &mut |_| {}).await;
+                }
+            }
+            confirmed
+        });
+    }
+    let mut all = std::collections::HashMap::new();
+    let until = Instant::now() + patience.min(LONG);
+    while let Ok(Some(found)) = tokio::time::timeout_at(until, set.join_next()).await {
+        if let Ok(found) = found {
+            all.extend(found);
+        }
+    }
+    all
 }
 
 /// The name of the reading of a machine that every session shares.
@@ -207,14 +372,24 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
         .jobs
         .iter()
         .filter(|j| j.live() && ours.contains(&&j.id));
+    let over = record
+        .slurm
+        .as_ref()
+        .and_then(|s| s.resume())
+        .is_some_and(|resume| {
+            rows.iter()
+                .any(|row| row.limit.is_none_or(|limit| limit > resume.remaining))
+        });
     let why = match stopping {
         true => Some("you stopped it".into()),
+        false if over => Some("time limit exceeds remaining resume budget".into()),
         false => slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>()),
     };
     if let Some(why) = why {
         control(link, record, "scancel").await?;
         let why = format!("job {job} was cancelled before it started: {why}");
         record.progress = Progress::Never;
+        record.cancelled = stopping;
         record.because(&why);
         save(link.store, record)?;
         return Err(Failure::new(FailureKind::LimitReached, why));
@@ -266,6 +441,8 @@ pub(super) struct Found {
     /// Commands that run on the computer that answered.
     #[serde(default)]
     alive: Vec<String>,
+    #[serde(default)]
+    stopped: Vec<String>,
     /// Commands that had not begun, and cannot any more.
     #[serde(default)]
     never: Vec<String>,
@@ -324,6 +501,7 @@ async fn ask(
     let (mut found, mut ended) = (Found::default(), None);
     let mut said = |line: &str| match word(line) {
         Word::Run(id, how, _) if how == "alive" => found.alive.push(id),
+        Word::Run(id, how, _) if how == "stopped" => found.stopped.push(id),
         Word::Run(id, how, _) if how == "never" => found.never.push(id),
         Word::Run(id, how, span) => found.runs.push((id, how.parse().ok(), span)),
         Word::Clock(at) => found.clock = Some(at),
@@ -345,8 +523,63 @@ async fn ask(
     found.queued = jobs.len();
     found.jobs = jobs;
     found.odd = odd;
-    found.jobs.extend(slurm::history(text("history")));
+    for job in slurm::history(text("history")) {
+        // Only decorate a matching queue entry with data from this submission.
+        // Retain the authoritative queue membership used for cancellation.
+        if let Some(row) = found.jobs[..found.queued]
+            .iter_mut()
+            .find(|r| r.id == job.id && r.task == job.task)
+        {
+            if row.phase() == Phase::Done
+                && job.phase() == Phase::Done
+                && job.submitted_at.is_some()
+                && job.submitted_at == row.submitted_at
+                && row.directory == job.directory
+            {
+                row.derived_exit = job.derived_exit;
+                row.failed_steps = job.failed_steps;
+            }
+        } else if !found.jobs[..found.queued].iter().any(|r| r.id == job.id) {
+            found.jobs.push(job);
+        }
+    }
     Ok(found)
+}
+
+/// Refresh a predecessor under the submission lock before reusing either
+/// its number or the list of failed tasks. A new attempt needs a new decision.
+pub(super) async fn predecessor(link: &Link<'_>, record: &mut Record) -> Result<()> {
+    link.held(record)?;
+    let Some(slurm) = &record.slurm else {
+        return Ok(());
+    };
+    let stale = || {
+        Failure::invalid(format!(
+            "cannot confirm the current Slurm attempt of {}; attach first",
+            record.id
+        ))
+    };
+    let job = slurm.job.as_deref().ok_or_else(stale)?;
+    let found = ask(link, "", "", job, "1").await?;
+    let mut jobs = found.jobs.iter().filter(|j| j.id == job).peekable();
+    if found.blind
+        || jobs.peek().is_none()
+        || jobs.any(|j| !record.owns(j) || j.submitted_at.is_none() || j.directory.is_empty())
+    {
+        return Err(stale());
+    }
+    let attempt = record.attempt().ok_or_else(stale)?;
+    let mut now = record.clone();
+    if !learn(&mut now, &found)
+        || now.attempt() != Some(attempt)
+        || now.progress != record.progress
+        || now.cancelled != record.cancelled
+        || (record.live() && !found.confirms(record, job))
+    {
+        return Err(stale());
+    }
+    *record = now;
+    Ok(())
 }
 
 /// One connection for all that lives on a machine, shared by every session. A
@@ -405,6 +638,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         let mine = found.runs.iter().find(|(id, ..)| *id == record.id);
         if let Some((_, code, span)) = mine {
             record.progress = code.map_or(Progress::Lost, Progress::Ended);
+            record.cancelled = found.stopped.contains(&record.id);
             record.ran(*span);
         } else if found.alive.contains(&record.id) {
             record.progress = Progress::Running;
@@ -459,6 +693,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         }
     };
     record.progress = Progress::Running;
+    record.cancelled = false;
     record.why = None;
     let worst = states.keys().map(|(phase, _)| *phase);
     if !rows.iter().any(|r| r.live()) {
@@ -476,6 +711,24 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         {
             worst = Phase::Failed;
         }
+        let mut step_code = None;
+        if worst == Phase::Done {
+            for row in &rows {
+                match row.step_failure(&slurm.optional_steps) {
+                    Ok(None) => continue,
+                    Ok(Some((code, why))) => {
+                        slurm.state.push_str(&format!("; {why}"));
+                        step_code = Some(code);
+                        worst = Phase::Failed;
+                    }
+                    Err(why) => {
+                        slurm.state.push_str(&format!("; {why}"));
+                        worst = Phase::Unknown;
+                    }
+                }
+                break;
+            }
+        }
         // The accounting may lag behind, and Slurm may start a job again. While the queue
         // still lists some of an array, nobody has asked the accounting for the rest.
         let sure = !matches!(worst, Phase::Unknown | Phase::Broken);
@@ -490,7 +743,9 @@ fn learn(record: &mut Record, found: &Found) -> bool {
                 .iter()
                 .filter_map(|r| r.exit)
                 .map(|(code, _)| code)
+                .chain(step_code)
                 .max();
+            record.cancelled = worst == Phase::Cancelled;
             record.progress = match worst {
                 Phase::Done => Progress::Ended(0),
                 Phase::Unknown => Progress::Lost,
@@ -663,6 +918,8 @@ mod tests {
             id: "101".into(),
             task: Some(task.into()),
             state: state.into(),
+            exit: Some((0, 0)),
+            derived_exit: Some((0, 0)),
             ..Job::default()
         };
         let observe = |record: &mut Record, jobs| {
@@ -802,6 +1059,7 @@ mod tests {
                 id: "7".into(),
                 state: state.into(),
                 exit,
+                derived_exit: Some((0, 0)),
                 started_at,
                 ended_at,
                 ..Job::default()

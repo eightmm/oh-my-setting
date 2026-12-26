@@ -217,6 +217,20 @@ impl Manager {
         written
     }
 
+    /// Admission created a durable record, then could not bind its request.
+    /// Leave an explicit terminal outcome even though no worker was released.
+    pub(super) fn unstarted(&self, run: &mut RunRecord, error: &Failure) {
+        lock(&self.live).remove(&run.id);
+        if self.store.load(&run.id).is_ok() {
+            let before = Seen::of(run);
+            run.enter(RunStatus::Failed);
+            run.error = Some(error.clone());
+            run.finished_at = Some(crate::now());
+            let events = happened(Some(&before), run, false);
+            self.keep(run, events);
+        }
+    }
+
     /// Logs what happened to a run that is not live, as one being recovered, and
     /// saves it; nothing when nothing happened.
     pub(super) fn keep(&self, run: &mut RunRecord, what: Vec<Happened>) {

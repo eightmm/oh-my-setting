@@ -73,6 +73,82 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 	}
 });
 
+test("a broad investigation gets one opportunity to reconsider, with no extra model turn", async () => {
+	const r = rig();
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\nworkers = 1\n");
+	for (const path of ["b.txt", "c.txt"]) writeFileSync(join(r.repo, path), "independent issue");
+	const read = (path: string): Call => ["read", { path }];
+	const { requests, close } = await model(r.home, (turn) => {
+		if (turn === 1 || turn === 5) return [read("a.txt")];
+		if (turn === 7) return [["bash", { command: "printf 'lib/a.rs:1: output\\nb.rs:2: output\\nb.rs:3: output\\nc.rs:1: output\\n'" }]];
+		if (turn === 2) return [read("b.txt"), read("c.txt")];
+		if (turn === 3) return [["oms_agents", { action: "ask", task: "FAKE=look c.txt" }]];
+		return "done";
+	});
+	const session = start(r.repo, "--model", "local/local");
+	try {
+		session.send({ type: "prompt", message: "이 프로그램이 가끔 실패하는 이유를 찾아서 고쳐줘." });
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(requests.length, 4);
+		const messages = (i: number) => JSON.stringify(requests[i].messages);
+		assert.doesNotMatch(messages(1), /Several files inspected/);
+		assert.match(messages(2), /independent issue[^]*Several files inspected/);
+		assert.equal(messages(3).match(/Several files inspected/g)?.length, 1);
+		assert.match(messages(3), /Agent update[^]*Remaining before new starts[^]*0 workers/);
+		assert.equal(r.calls().length, 1);
+		session.send({ type: "prompt", message: "a.txt만 읽어줘." });
+		await until("second request settled", () => session.seen.out.split('"type":"agent_settled"').length === 3);
+		assert.equal(requests.length, 6);
+		assert.equal(messages(5).match(/Several files inspected/g)?.length, 1);
+		assert.equal(r.calls().length, 1);
+		const ledger = readFileSync(join(r.home, ".local/state/oms/usage/runs.jsonl"), "utf8");
+		assert.doesNotMatch(ledger, /FAKE=|a.txt|실패하는|independent issue/);
+		const rows = ledger.trim().split("\n").map((line) => JSON.parse(line));
+		const turns = rows.filter((row) => row.row === "turn");
+		assert.equal(turns.length, 6);
+		const root = rows.find((row) => row.row === "run")?.request_root;
+		assert.match(root, /^[a-f0-9]{32}$/);
+		assert.ok(turns.slice(0, 4).every((row) => row.request_root === root));
+		assert.notEqual(turns[4].request_root, root);
+		assert.equal(turns[4].request_root, turns[5].request_root);
+		session.send({ type: "prompt", message: "검색해줘." });
+		await until("search settled", () => session.seen.out.split('"type":"agent_settled"').length === 4);
+		assert.equal(requests.length, 8);
+		assert.match(messages(7), /Several paths surfaced/);
+		const hints = session.seen.out.trim().split("\n").map((s) => JSON.parse(s))
+			.filter((e) => e.type === "entry_appended" && e.entry.customType === "oms-progress");
+		assert.equal(hints.length, 3);
+		assert.doesNotMatch(hints.at(-1).entry.content, /output|lib\/a/);
+		assert.equal(r.calls().length, 1);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+test("Pi codemode can narrow a single four-machine reading to two names", async () => {
+	const r = rig();
+	onCluster(r);
+	const names = ["east", "north", "south", "west"];
+	writeFileSync(join(r.home, ".config/oms/config.toml"), names.map((n) => `[machines.${n}]\n`).join(""));
+	const code = 'const { machines } = await tools.oms_machines({ about: "machines" }); text(machines.map(m => m.name).sort().slice(0, 2))';
+	const { requests, close } = await model(r.home, (turn) => turn === 1 ? [["codemode", { code }]] : "done");
+	const session = start(r.repo, "--model", "local/local", "-e", "builtin:codemode", "--tools", "+codemode");
+	try {
+		session.send({ type: "prompt", message: "the first two machines by name" });
+		await session.until(/"type":"agent_end"/);
+		const answer = requests[1].messages.find((m: { role: string }) => m.role === "tool")?.content;
+		assert.match(JSON.stringify(answer), /east.*north/);
+		assert.doesNotMatch(JSON.stringify(answer), /south|west/);
+		assert.equal(r.calls().length, 0);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("Pi's tool_search finds the tools that wait for it, and OMS's part of each request stays small", async () => {
 	const r = rig();
 	const search = (query: string): Call => ["tool_search", { query }];
@@ -251,7 +327,7 @@ test("the real Pi projects a compact worker checkpoint without writing it into t
 		const id = /Started: (r\w+)/.exec(session.seen.out)?.[1];
 		assert.ok(id);
 		const settled = () => session.seen.out.split('"type":"agent_settled"').length;
-		for (let pass = 1; pass <= 3; pass++) {
+		for (let pass = 1; pass <= 10; pass++) {
 			const previous = settled();
 			session.send({ type: "prompt", message: `keep this recent note ${pass} ` + "here ".repeat(200) });
 			await until("recent note settled", () => settled() > previous);
@@ -492,6 +568,7 @@ test("the context report tells of the skills Pi loaded, leaves Pi's list as it i
 		const [asked, told, picked] = await say(["what fills it", "/skill:by-hand go"]);
 		const answer: string = told.messages.at(-1).content;
 		assert.match(answer, /\n {2}skills: [1-9]\d*\n[^]*\nSkills: 3 loaded, 2 described in the prompt, 1 manual only [^\n]*\nLargest descriptions, same estimate:\n {2}100 long-one\n {2}5 short-one\nThe user loads any of them with \/skill:NAME; [^\n]*\.$/);
+		assert.match(answer, /cli  \d+\/\d+ tools active, ~[\d.]+k? tokens/);
 		assert.doesNotMatch(answer, /by-hand|SKILL\.md|\.pi\/|BODY of/, "no hidden name, path or content");
 		// The model is shown what Pi alone shows it, before and after the report.
 		assert.match(listed(alone) ?? "", /<name>long-one<[^]*<name>short-one</);
@@ -652,7 +729,7 @@ test("a first reminder reaches real Pi without listing schedules and is acknowle
 	const { requests, close } = await model(r.home, (turn) => {
 		if (turn !== 1) return `turn ${turn}`;
 		const result = execFileSync(binary, ["--json", "run", "--provider", "codex", "fixture"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 });
-		return [["oms_schedule", { action: "add", after_run: JSON.parse(result).run.id, remind: "check the measurement" }]];
+		return [["oms_schedule", { action: "add", after_run: JSON.parse(result).run.id, after_condition: "succeeded", remind: "check the measurement" }]];
 	});
 	const dir = join(r.home, "sessions");
 	const launch = (...more: string[]) => start(r.repo, "--model", "local/local", "--session-dir", dir, ...more);
@@ -960,6 +1037,48 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		host.close();
 		close();
 		await r.close();
+	}
+});
+
+test("a controlled Pi RPC worker takes steering during the same run, with only read tools", async () => {
+	const r = rig();
+	const ready = Promise.withResolvers<void>();
+	const { requests, close } = await model(r.home, async (turn) => {
+		if (turn > 1) return "clean result";
+		await ready.promise;
+		return [["read_file", {path: "a.txt"}]] as Call[];
+	});
+	try {
+		const path = join(r.home, "bin/pi");
+		rmSync(path);
+		writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${pi}" --offline "$@"\n`, {mode: 0o700});
+		const worker = join(r.home, ".local/share/oms/pi/src");
+		mkdirSync(worker, {recursive: true});
+		symlinkSync(join(import.meta.dirname, "../src/worker.ts"), join(worker, "worker.ts"));
+		const ask = {action: "ask", background: true};
+		const started = await r.tool("oms_agents", {...ask, task: "inspect a.txt", provider: "pi", model: "local/local", requirements: {preference: "local-only"}});
+		await until("Pi starts generation", () => requests.length > 0 || r.messages.length > 0);
+		assert.equal(requests.length, 1, JSON.stringify(r.messages).slice(0, 400));
+		const {id} = started.details;
+		const reply = await r.tool("oms_agents", {...ask, id, task: "only the greeting"});
+		assert.match(reply.content[0].text, /acknowledged/);
+		ready.resolve();
+		await until("the original answer", () => r.messages.length > 0);
+		assert.equal(r.messages.length, 1);
+		const result = r.messages[0]?.message.details.runs[0];
+		assert.equal(result.id, id);
+		assert.equal(result.status, "succeeded", JSON.stringify(result.error));
+		assert.equal(result.instructions[0].delivery, "acknowledged");
+		assert.equal(requests.length, 2);
+		assert.match(JSON.stringify(requests[1].messages), /only the greeting/);
+		for (const req of requests) {
+			const tools = req.tools.map((t: {function: {name: string}}) => t.function.name).sort();
+			assert.deepEqual(tools, ["find_files", "grep_files", "list_dir", "read_file"]);
+		}
+	} finally {
+		ready.resolve();
+		await r.close();
+		close();
 	}
 });
 

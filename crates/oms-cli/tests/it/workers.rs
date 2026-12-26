@@ -158,6 +158,10 @@ fn every_method_and_notification_keeps_its_contract() {
         ("machines.jobs", json!({})),
         ("machines.fit", json!({"cwd": cwd, "gpus": 1})),
         ("history.list", json!({"cwd": cwd})),
+        (
+            "history.keep",
+            json!({"cwd":cwd,"id":change["id"],"release":true}),
+        ),
         ("history.show", change.clone()),
         ("history.undo", change),
         ("goal.get", json!({"session": "s1"})),
@@ -168,6 +172,10 @@ fn every_method_and_notification_keeps_its_contract() {
         ("schedule.list", json!({"session": "s1", "cwd": cwd})),
         ("schedule.list", scheduled),
         ("projects.overview", json!({"cwd": cwd})),
+        (
+            "usage.turn",
+            json!({"request_root": "a".repeat(32), "id":"b".repeat(32), "started_ms":1, "finished_ms":2,"model":"p/m"}),
+        ),
         ("usage.summary", json!({"by": "model"})),
     ] {
         let reply = c.call(method, params).unwrap();
@@ -470,6 +478,229 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
 }
 
 #[test]
+fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
+    let rig = Rig::new();
+    let root = "a".repeat(32);
+    let mut c = rig.serve();
+    let turn = json!({"request_root":root,"id":"b".repeat(32),"started_ms":100,"finished_ms":400,"model":"pi/test",
+        "usage":{"input":7,"output":5,"cacheRead":11,"cacheWrite":3,"cost":{"total":1.0},"secret":"do not save this"}});
+    for _ in 0..2 {
+        let got = c.call("usage.turn", turn.clone()).unwrap();
+        assert_eq!(got["recorded"], true);
+    }
+    let ask = json!({"request_root":root});
+    let view =
+        |c: &mut Client| c.call("usage.summary", ask.clone()).unwrap()["summary"]["request"].take();
+    let alone = view(&mut c);
+    assert_eq!(alone["wall_ms"], 300);
+    assert_eq!(alone["turns"], 1);
+    assert_eq!(alone["main_and_workers"]["input"], 21);
+    assert_eq!(alone["main"]["uncached"], 10);
+    assert_eq!(alone["main"]["cache_write"], 3);
+    assert!(alone["worker"]["input"].is_null());
+    assert!(
+        c.call("usage.summary", json!({"request_root":"user input"}))
+            .is_err()
+    );
+    let write = json!({"provider":"codex","request_root":root,"action":"delegate","mode":"write"});
+    let first = c.finish("FAKE=edit", write);
+    let second = c.finish("look", json!({"continue_run":first["id"]}));
+    assert_eq!(second["request_root"], root);
+    let verify = c.finish(
+        "test",
+        json!({"request_root":root,"provider":"claude","action":"verify","of":second["id"]}),
+    );
+    assert_eq!(verify["status"], "succeeded", "{verify}");
+    let job = c
+        .call(
+            "job.start",
+            json!({"command":"true","cwd":rig.repo,"env":{},"request_root":root}),
+        )
+        .unwrap();
+    c.wait(job["run"]["id"].as_str().unwrap());
+    // Neither an unrelated run nor a credit-only worker can turn into known tokens.
+    c.finish(
+        "unrelated",
+        json!({"provider":"codex","request_root":"b".repeat(32)}),
+    );
+    c.finish("credits", json!({"provider":"kiro","request_root":root}));
+    let retry_root = "c".repeat(32);
+    let retried = c.finish("FAKE=quota@codex", json!({"request_root":retry_root}));
+    assert_eq!(retried["provider"], "claude", "{retried}");
+    let summary = c
+        .call("usage.summary", json!({"request_root":retry_root}))
+        .unwrap();
+    let retry = &summary["summary"]["request"];
+    assert_eq!(retry["attempts"], 2, "{retry}");
+    assert_eq!(retry["retry"]["input"], 10);
+    assert_eq!(retry["main_and_workers"]["input"], 10);
+    let mut compact = turn;
+    compact["id"] = json!("d".repeat(32));
+    compact["compaction"] = json!(true);
+    c.call("usage.turn", compact).unwrap();
+    drop(c);
+    let mut c = rig.serve();
+    let all = view(&mut c);
+    assert_eq!(all["workers"], 4, "{all}");
+    assert_eq!(all["jobs"], 1);
+    assert_eq!(all["attempts"], 4);
+    assert_eq!(all["continuations"], 1);
+    assert_eq!(all["worker"]["input"], 30);
+    assert_eq!(all["worker"]["missing"], 1);
+    assert_eq!(all["verification"]["input"], 10);
+    assert_eq!(all["compaction"]["input"], 21);
+    assert_eq!(all["main_and_workers"]["input"], 72);
+    assert_eq!(all["main_and_workers"]["output"], 25);
+    assert_eq!(all["main_and_workers"]["credits"], 0.5);
+    assert!(all["retry"]["input"].is_null());
+    assert!(
+        !rig.read(".local/state/oms/usage/runs.jsonl")
+            .contains("do not save this")
+    );
+    let out = rig.cli(&["status", "--usage", "--request", &root, "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), all);
+}
+
+#[test]
+fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\nworkers = 1\nretries = 0\ntokens = 100\nseconds = 300\n");
+    let root = "a".repeat(32);
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let params = json!({"request_root":root,"provider":"codex"});
+    let first = a.run("FAKE=slow", params.clone());
+    let other = b.run("also start", params);
+    let (first, other) = (a.wait(&first), b.wait(&other));
+    let (one, denied) = if first["status"] == "succeeded" {
+        (first, other)
+    } else {
+        (other, first)
+    };
+    assert_eq!(one["status"], "succeeded", "{one}");
+    assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert_eq!(rig.model_calls().len(), 1);
+    drop(a);
+    drop(b);
+    let mut c = rig.serve();
+    let next = c.finish(
+        "continue",
+        json!({"continue_run":one["id"],"request_root":"b".repeat(32)}),
+    );
+    assert_eq!(next["request_root"], root);
+    assert_eq!(next["error"]["kind"], "limit_reached", "{next}");
+    let now = oms_core::millis();
+    let turn = |n: &str, start, count| {
+        json!({"request_root":n.repeat(32), "id":"d".repeat(32),
+        "started_ms":start, "finished_ms":now, "model":"pi/test", "usage":{"input":count,"output":2}})
+    };
+    let remaining = c.call("usage.turn", turn("a", now, 10)).unwrap();
+    assert!(
+        remaining["budget"]
+            .as_str()
+            .unwrap()
+            .contains("0 workers, 0 retries, 73 tokens"),
+        "{remaining}"
+    );
+    for (id, stale) in [("b", turn("b", 100, 1)), ("c", turn("c", now, 98))] {
+        c.call("usage.turn", stale).unwrap();
+        let denied = c.finish("over", json!({"request_root":id.repeat(32)}));
+        assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    }
+    assert_eq!(rig.model_calls().len(), 1);
+    let retry = c.finish("FAKE=quota@codex", json!({"request_root":"e".repeat(32)}));
+    assert_eq!(retry["error"]["kind"], "limit_reached", "{retry}");
+    assert_eq!(rig.model_calls().len(), 2);
+    let fresh = c.finish("different", json!({"request_root":"f".repeat(32)}));
+    assert_eq!(fresh["status"], "succeeded", "{fresh}");
+    assert_eq!(rig.model_calls().len(), 3);
+}
+
+#[test]
+fn only_accepted_unchanged_locations_in_this_request_reach_a_delegate() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let root = "a".repeat(32);
+    let survey = c.finish(
+        "FAKE=other",
+        json!({"provider":"codex","session":"s","request_root":root}),
+    );
+    assert_eq!(survey["evidence"], json!(["a.txt:1"]));
+    let delegate = |c: &mut Client, action: &str, id: &str, session: &str| {
+        let run = c.finish(
+            "look at a.txt",
+            json!({"action":action,"provider":"codex","session":session,"request_root":id}),
+        );
+        assert_eq!(run["status"], "succeeded", "{run}");
+        let sent = rig.read("task.codex");
+        assert!(!sent.contains("wrong greeting") && !sent.contains("b.txt:3"));
+        sent.contains("unchanged locations: a.txt:1")
+    };
+    assert!(!delegate(&mut c, "delegate", &root, "s"));
+    c.call(
+        "agent.verdict",
+        json!({"id": survey["id"], "verdict":"accepted"}),
+    )
+    .unwrap();
+    assert!(delegate(&mut c, "delegate", &root, "s"));
+    assert!(!delegate(&mut c, "ask", &root, "s"));
+    assert!(!delegate(&mut c, "review", &root, "s"));
+    assert!(!delegate(&mut c, "delegate", &"b".repeat(32), "s"));
+    assert!(!delegate(&mut c, "delegate", &root, "s2"));
+    std::fs::write(rig.repo.join("a.txt"), "world\n").unwrap();
+    assert!(!delegate(&mut c, "delegate", &root, "s"));
+}
+
+#[test]
+fn cross_file_symbol_hints_use_existing_changes_and_accepted_references_only() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    for (name, text) in [
+        ("cache.rs", "fn choose_value() {}\n"),
+        ("test.rs", "// test\nchoose_value();\n"),
+        ("other.rs", "fn not_choose_value() {}\n"),
+        (".env", "choose_value()\n"),
+        ("b.txt", "not_choose_value()\n"),
+    ] {
+        fs::write(rig.repo.join(name), text).unwrap();
+    }
+    rig.git(&["add", "-A"]);
+    c.finish(
+        "review choose_value()",
+        json!({"action":"review","provider":"codex"}),
+    );
+    let task = rig.read("task.codex");
+    assert!(task.contains("include cache.rs:1, test.rs:2."), "{task}");
+    c.finish(
+        "review broadly",
+        json!({"action":"review","provider":"codex"}),
+    );
+    assert!(!rig.read("task.codex").contains("Changed references"));
+    let root = "e".repeat(32);
+    let survey = c.finish(
+        "FAKE=symbols",
+        json!({"session":"z","provider":"codex","request_root":root}),
+    );
+    c.call(
+        "agent.verdict",
+        json!({"id":survey["id"],"verdict":"accepted"}),
+    )
+    .unwrap();
+    c.finish(
+        "change `choose_value`",
+        json!({"action":"delegate","provider":"codex","request_root":root,"session":"z"}),
+    );
+    let sent = rig.read("task.codex");
+    assert!(
+        sent.contains("unchanged locations: a.txt:1.")
+            && !sent.contains("b.txt:1")
+            && !sent.contains("call choose_value() here"),
+        "{sent}"
+    );
+}
+
+#[test]
 fn a_result_carries_summary_findings_evidence_and_usage() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -587,6 +818,124 @@ fn a_review_gets_the_diff_and_another_vendor() {
 }
 
 #[test]
+fn a_range_review_reads_the_pinned_target_and_reports_the_unseen_tail() {
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_parallel_workers = 1\n");
+    let git = |args: &[&str]| rig.git(args).trim().to_owned();
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-qc", "candidate"]);
+    for i in 0..521 {
+        fs::write(
+            rig.repo.join(format!(
+                "01-a-long-candidate-path-for-the-review-{i:03}.txt"
+            )),
+            "line\n",
+        )
+        .unwrap();
+    }
+    fs::write(rig.repo.join(".env"), "secret-outside-the-prompt\n").unwrap();
+    fs::write(rig.repo.join("a.txt"), "defect-in-target\n").unwrap();
+    let mut targets = Vec::new();
+    for kib in [100, 1024, 10240] {
+        fs::write(rig.repo.join("00-first"), "x".repeat(kib * 1024)).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "large"]);
+        targets.push(git(&["rev-parse", "HEAD"]));
+    }
+    git(&["switch", "-q", "-"]);
+    fs::write(rig.repo.join("a.txt"), "unrelated-local-change\n").unwrap();
+    fs::write(rig.repo.join("local-only"), "mine\n").unwrap();
+    let initial = git(&["status", "--porcelain"]);
+    let mut c = rig.serve();
+    let ask = |range: &str| json!({"action":"review","provider":"codex","base":range});
+    for (i, target) in targets.iter().enumerate() {
+        git(&["fetch", "-q", ".", target]);
+        let range = ["HEAD..FETCH_HEAD", "HEAD...FETCH_HEAD", "HEAD...candidate"][i];
+        let run = if i < 2 {
+            c.finish("FAKE=look", ask(range))
+        } else {
+            // A queue must not change the commit the user selected.
+            let blocker = c.run("FAKE=gate", json!({"provider":"claude"}));
+            eventually("the only slot is taken", || rig.model_calls().len() == 3);
+            let id = c.run("FAKE=look", ask(range));
+            git(&["branch", "-f", "candidate", &base]);
+            rig.put("open", "");
+            c.wait(&blocker);
+            c.wait(&id)
+        };
+        assert_eq!(run["status"], "succeeded", "{run}");
+        assert!(
+            run["summary"]
+                .as_str()
+                .unwrap()
+                .contains("defect-in-target"),
+            "{run}"
+        );
+        let route = run["route"].to_string();
+        assert!(
+            route.contains(target)
+                && route.contains(&base)
+                && route.contains("524 files")
+                && route.contains("incomplete"),
+            "{route}"
+        );
+        let prompt = given(&rig, "codex");
+        assert!(
+            !prompt.contains("secret-outside")
+                && !prompt.contains("unrelated-local-change")
+                && !prompt.contains("defect-in-target")
+        );
+        assert!(
+            prompt.contains("incomplete")
+                && prompt.contains("unreviewed")
+                && !prompt.contains("Every changed file")
+        );
+        let id = run["id"].as_str().unwrap();
+        let mut names = BTreeSet::new();
+        for n in 1..=6 {
+            let page = c.call("agent.result", json!({"id":id,"files":n})).unwrap();
+            let text = page["text"].as_str().unwrap();
+            assert!(text.lines().count() <= 100);
+            assert_eq!(
+                page["next_page"],
+                if n == 6 { Value::Null } else { json!(n + 1) }
+            );
+            for line in text.lines() {
+                assert!(names.insert(line.to_owned()));
+            }
+        }
+        assert_eq!(names.len(), 524);
+        let last = rig.json(&["result", id, "--files", "6"]);
+        assert!(last["text"].as_str().unwrap().contains("a.txt"));
+        assert!(
+            names
+                .iter()
+                .any(|l| l.contains("private") && l.ends_with(".env"))
+        );
+        assert!(
+            names
+                .iter()
+                .any(|l| l.contains("unreviewed") && l.ends_with("a.txt"))
+        );
+        assert!(!rig.cli(&["result", id, "--files", "0"]).status.success());
+        assert_eq!(git(&["status", "--porcelain"]), initial);
+        assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
+        assert!(run["patch"].is_null());
+    }
+    // Checkpoints are tree IDs. A detached commit with that tree is sufficient.
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", targets[0])]);
+    let run = c.finish("FAKE=look", ask(&format!("HEAD..{tree}")));
+    assert!(
+        run["summary"]
+            .as_str()
+            .unwrap()
+            .contains("defect-in-target"),
+        "{run}"
+    );
+    assert_eq!(git(&["status", "--porcelain"]), initial);
+}
+
+#[test]
 fn a_review_shows_no_secret_however_it_is_named_moved_or_nested() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let rig = Rig::new();
@@ -680,10 +1029,11 @@ fn a_review_shows_no_secret_however_it_is_named_moved_or_nested() {
     assert!(prompt.contains("Subproject commit"), "{prompt}");
 }
 
-/// What a worker was given, whether it reads plain text or Claude's messages.
+/// Decode the actual prompt across plain text, Pi RPC and Claude's input stream.
 fn given(rig: &Rig, provider: &str) -> String {
     let text = rig.read(&format!("task.{provider}"));
     let text = match serde_json::from_str::<Value>(&text) {
+        Ok(row) if row["type"] == "prompt" => row["message"].as_str().unwrap().to_string(),
         Ok(row) => row["message"]["content"].as_str().unwrap().to_string(),
         Err(_) => text,
     };
@@ -961,6 +1311,51 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         rig.read("task.agy").contains("these exist:") && rig.read("task.agy").contains("a.txt")
     );
     assert!(!rig.home.join("planted").exists());
+}
+
+#[test]
+fn a_question_takes_one_answer_and_keeps_claims_separate_from_evidence() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request = json!({"action":"delegate", "mode":"write","provider":"codex","session":"s"});
+    let run = c.finish("FAKE=userquestion", request.clone());
+    assert_eq!(run["status"], "succeeded", "{run}");
+    let notes = &run["notes"];
+    assert_eq!(notes["reported_checks"], json!(["claimed passed"]));
+    assert_eq!(notes["unresolved"], json!(["runtime"]));
+    assert_eq!(notes["limitations"], json!(["no input"]));
+    assert_eq!(notes["suggested_next_steps"], json!(["retry"]));
+    assert!(run["verified"].is_null());
+    assert_eq!(notes["question"]["needs_user"], true);
+    let mut answer = json!({"action":"delegate","continue_run":run["id"],"session":"s","reply_to":notes["question"]["id"]});
+    assert!(
+        c.try_run("choose A", answer.clone()).unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("user must confirm")
+    );
+    answer["answer_confirmed"] = json!(true);
+    let child = c.finish("choose A", answer.clone());
+    assert_eq!(child["status"], "succeeded", "{child}");
+    drop(c);
+    let mut c = rig.serve();
+    let replay = c.try_run("choose A", answer.clone()).unwrap();
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["run"]["id"], child["id"]);
+    let saved = c.call("agent.get", json!({"id":run["id"]})).unwrap();
+    let question = &saved["run"]["notes"]["question"];
+    assert_eq!(question["answered_by"], child["id"]);
+    assert!(question.get("answer_key").is_none());
+    assert!(c.try_run("choose B", answer.clone()).is_err());
+    answer["session"] = json!("another");
+    assert!(c.try_run("choose A", answer).is_err());
+    assert_eq!(rig.model_calls().len(), 2);
+
+    let other = c.finish("FAKE=question", request);
+    let technical = &other["notes"]["question"];
+    assert_eq!(technical["needs_user"], false);
+    let reply=c.finish("choose B",json!({"action":"delegate","session":"s","continue_run":other["id"],"reply_to":technical["id"]}));
+    assert_eq!(reply["status"], "succeeded");
 }
 
 #[test]
@@ -1752,6 +2147,15 @@ fn a_worker_that_ran_out_of_time_goes_on_with_its_files_and_conversation() {
         short["timeout_secs"] = json!(2);
         let first = c.finish("change it FAKE=editgate", short);
         assert_eq!(first["status"], "timed_out", "{first}");
+        let checkpoint = first["handoff"].as_str().unwrap();
+        assert!(
+            checkpoint.contains("patch kept") && checkpoint.contains("a.txt"),
+            "{first}"
+        );
+        assert_eq!(
+            first["route"].to_string().contains("handoff requested"),
+            matches!(provider, "pi" | "claude")
+        );
         assert_eq!(first["changed_files"], json!(["M\ta.txt"]));
 
         let id = first["id"].as_str().unwrap();
@@ -1759,6 +2163,11 @@ fn a_worker_that_ran_out_of_time_goes_on_with_its_files_and_conversation() {
         assert_eq!(
             (&run["status"], &run["provider"], &run["continues"]),
             (&json!("succeeded"), &json!(provider), &json!(id))
+        );
+        let prompt = given(&rig, provider);
+        assert!(
+            prompt.contains("Prior run status") && prompt.contains("patch kept"),
+            "{prompt}"
         );
         // One patch with both, against the files that the first one started from.
         assert_eq!(run["changed_files"], json!(["M\ta.txt", "A\tnew/b"]));
@@ -1914,6 +2323,217 @@ fn another_provider_goes_on_with_the_files_and_what_was_asked() {
 }
 
 #[test]
+fn unrelated_runs_do_not_make_an_old_conversation_reusable() {
+    let rig = Rig::new();
+    rig.config("[limits]\nkeep_runs = 250\n");
+    let mut c = rig.serve();
+    let first = c.finish("FAKE=edit", json!({"provider":"codex","mode":"write"}));
+    let next = json!({"continue_run":first["id"]});
+    let child = c.finish("FAKE=look", next.clone());
+    assert!(rig.model_calls()[1].contains("resume s-codex"));
+    // Fill the usual list without starting hundreds of processes.
+    let mut other = c.finish("unrelated", json!({"provider":"claude"}));
+    other["created_at"] = json!(child["created_at"].as_i64().unwrap() + 1);
+    for n in 0..200 {
+        other["id"] = json!(format!("rnew{n}"));
+        rig.put(
+            &format!(".local/state/oms/runs/rnew{n}/run.json"),
+            &other.to_string(),
+        );
+    }
+    let fork = c.finish("try again FAKE=look", next);
+    assert_eq!(fork["status"], "succeeded");
+    assert!(!rig.model_calls()[3].contains("resume s-codex"));
+    assert!(given(&rig, "codex").contains("FAKE=edit"));
+}
+
+#[test]
+fn a_verify_cannot_claim_independence_after_an_author_was_pruned() {
+    let rig = Rig::new();
+    rig.config("[limits]\nkeep_runs = 1\n");
+    let mut c = rig.serve();
+    let first = c.finish("FAKE=edit", json!({"provider":"codex","mode":"write"}));
+    let more = c.finish(
+        "FAKE=look",
+        json!({"continue_run":first["id"],"provider":"claude"}),
+    );
+    eventually("first author was pruned", || {
+        c.call("agent.get", json!({"id":first["id"]})).is_err()
+    });
+    let check = c.finish(
+        "check",
+        json!({"action":"verify", "of":more["id"],"provider":"codex"}),
+    );
+    assert!(
+        check["route"]
+            .to_string()
+            .contains("unknown: an earlier author"),
+        "{check}"
+    );
+}
+
+#[test]
+fn undoing_the_whole_patch_is_a_change_even_when_the_combined_diff_is_empty() {
+    for quota in [true, false] {
+        let rig = Rig::new();
+        let mut c = rig.serve();
+        let first = c.finish(
+            "FAKE=put PUT=a.txt",
+            json!({"provider":"codex","mode":"write"}),
+        );
+        let pending = json!({"continue_run": first["id"]});
+        let task = if quota { "FAKE=gatequota" } else { "FAKE=gate" };
+        let id = c.run(task, pending);
+        eventually("the next worker is in its copy", || {
+            rig.model_calls().len() == 2
+        });
+        rig.put(&format!(".local/state/oms/worktrees/{id}/a.txt"), "hello\n");
+        if quota {
+            let limits = json!({"id":3,"result":{"rateLimits":{
+                "primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":oms_core::now() + 3600},
+                "credits":{"hasCredits":false}}}});
+            rig.put("codex.limits", &limits.to_string());
+        }
+        rig.put("open", "");
+        c.until(|n| {
+            n["params"]["run"]["id"] == *id && n["method"] == "agent.finished"
+                || n["params"]["id"] == *id && n["params"]["resume_at"].is_number()
+        });
+        let run = c.call("agent.get", json!({"id":id})).unwrap()["run"].take();
+        let expected = if quota { "failed" } else { "succeeded" };
+        assert_eq!(run["status"], expected, "{run}");
+        assert!(run["patch"].is_null());
+        assert!(run["route"].to_string().contains("undid"), "{run}");
+        let old = c.call("agent.get", json!({"id":first["id"]})).unwrap();
+        assert_eq!(
+            old["run"]["verdict"],
+            if quota {
+                Value::Null
+            } else {
+                json!("superseded")
+            }
+        );
+        assert_eq!(rig.model_calls().len(), 2);
+        if !quota {
+            // Losing the empty copy's base must not resurrect the original edits.
+            fs::remove_file(rig.home.join(format!(".local/state/oms/runs/{id}/base"))).unwrap();
+            let error = c
+                .try_run("FAKE=look", json!({"continue_run":id}))
+                .unwrap_err();
+            assert!(error["message"].to_string().contains("no longer kept"));
+        }
+    }
+}
+
+#[test]
+fn a_follow_up_never_skips_a_lost_snapshot() {
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_parallel_workers = 1\n");
+    let mut c = rig.serve();
+    let write = json!({"provider":"codex", "action":"delegate", "mode":"write"});
+    let first = c.finish("FAKE=edit", write);
+    let second = c.finish("FAKE=put PUT=new/b", json!({"continue_run": first["id"]}));
+    let id = second["id"].as_str().unwrap();
+    assert!(second["changed_files"].to_string().contains("new/b"));
+    let blocker = c.run("FAKE=gate", json!({"provider":"claude"}));
+    eventually("the only slot is taken", || rig.model_calls().len() == 3);
+    let next = json!({"continue_run": id});
+    let queued = c.run("FAKE=look", next.clone());
+    fs::remove_file(rig.home.join(format!(".local/state/oms/runs/{id}/base"))).unwrap();
+    rig.put("open", "");
+    c.wait(&blocker);
+    let failed = c.wait(&queued);
+    let why = format!("the files run {id} started from are no longer kept");
+    assert_eq!(failed["error"]["message"], why, "{failed}");
+    assert_eq!(c.try_run("FAKE=look", next).unwrap_err()["message"], why);
+    let preview = rig.cli(&["run", "--dry-run", "--continue", id, "look"]);
+    assert!(!preview.status.success() && String::from_utf8_lossy(&preview.stderr).contains(&why));
+    assert_eq!(rig.model_calls().len(), 3);
+}
+
+#[test]
+fn a_follow_up_keeps_the_requested_check_even_when_it_never_ran() {
+    if !boundary() {
+        return;
+    }
+    let rig = Rig::new();
+    let write = json!({"provider":"codex", "action":"delegate", "mode":"write", "verify":"echo failed; exit 3"});
+    let first = rig.serve().finish("FAKE=editquota", write);
+    assert_eq!(kind(&first), "quota_exhausted");
+    assert!(first["verified"].is_null());
+    assert_eq!(first["verify_pending"], true);
+    assert!(first.get("pending_verify").is_none());
+    let mut c = rig.serve();
+    let next = json!({"continue_run":first["id"]});
+    let second = c.finish("FAKE=look", next);
+    assert_eq!(second["verified"]["exit_code"], 3, "{second}");
+    let get = |c: &mut Client, run: &Value| {
+        c.call("agent.get", json!({"id":run["id"]})).unwrap()["run"]["verdict"].take()
+    };
+    assert_eq!(get(&mut c, &first), Value::Null);
+
+    rig.break_bwrap();
+    let third = c.finish("FAKE=look", json!({"continue_run":second["id"]}));
+    assert!(
+        third["verified"].is_null() && third["route"].to_string().contains("verify did not run")
+    );
+    assert_eq!(get(&mut c, &second), Value::Null);
+    let out = rig.cli(&["result", third["id"].as_str().unwrap()]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("verify did not run: ") && !text.contains("apply:"),
+        "{text}"
+    );
+    fs::remove_file(rig.home.join("bin/bwrap")).unwrap();
+    let again = c.finish("FAKE=look", json!({"continue_run":third["id"]}));
+    assert_eq!(again["verified"]["exit_code"], 3);
+    let fixed = c.finish(
+        "FAKE=look",
+        json!({"continue_run":again["id"], "verify":"true"}),
+    );
+    assert_eq!(fixed["verified"]["passed"], true);
+    assert_eq!(get(&mut c, &first), "superseded");
+
+    // Before OMS saved unrun commands, only the sandbox refusal survived.
+    let id = third["id"].as_str().unwrap();
+    let path = format!(".local/state/oms/runs/{id}/run.json");
+    let mut old: Value = serde_json::from_str(&rig.read(&path)).unwrap();
+    old.as_object_mut().unwrap().remove("pending_verify");
+    rig.put(&path, &old.to_string());
+    let refused = c
+        .try_run("FAKE=look", json!({"continue_run":id}))
+        .unwrap_err();
+    assert!(refused["message"].to_string().contains("supply"));
+}
+
+#[test]
+fn a_follow_up_never_executes_redacted_display_text() {
+    if !boundary() {
+        return;
+    }
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    // Redacting the two different arguments would turn a failure into a pass.
+    let check = "test 'password=example3' = 'password=example4'";
+    let write = json!({"provider":"codex", "action":"delegate", "mode":"write", "verify":check});
+    let first = c.finish("FAKE=edit", write);
+    assert_eq!(first["verified"]["passed"], false);
+    let id = first["id"].as_str().unwrap();
+    let record = rig.read(&format!(".local/state/oms/runs/{id}/run.json"));
+    assert!(!record.contains("example3") && record.contains("[redacted]"));
+    let refused = c
+        .try_run("FAKE=look", json!({"continue_run": id}))
+        .unwrap_err();
+    assert!(
+        refused["message"].to_string().contains("supply"),
+        "{refused}"
+    );
+    assert_eq!(rig.model_calls().len(), 1);
+    let again = c.finish("FAKE=look", json!({"continue_run":id, "verify":"false"}));
+    assert_eq!(again["verified"]["passed"], false);
+}
+
+#[test]
 fn a_follow_up_goes_on_from_the_run_that_worked_and_is_told_what_happened() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -2003,6 +2623,23 @@ fn a_follow_up_goes_on_from_the_run_that_worked_and_is_told_what_happened() {
         made["id"].as_str().unwrap()
     );
     assert!(route.contains(&said), "{route}");
+
+    // A different vendor from the latest author does not settle an earlier unknown.
+    let opaque = c.finish("FAKE=edit", write("agy"));
+    let more = c.finish(
+        "more FAKE=look",
+        json!({"continue_run": opaque["id"], "provider": "claude"}),
+    );
+    let check = json!({"action": "verify", "of": more["id"], "provider": "codex"});
+    let checked = c.finish("check it", check);
+    let result = c.call("agent.result", json!({"id": more["id"]})).unwrap();
+    let of = opaque["id"].as_str().unwrap();
+    let said = format!("independence from {of} unknown: a vendor is not known");
+    assert!(
+        checked["route"].as_array().unwrap().contains(&json!(said)),
+        "{checked}"
+    );
+    assert_eq!(result["checked_by"][0]["independence"], said);
 
     // One that left nothing has no part in it.
     let none = c.finish("FAKE=ok", write("codex"));
@@ -2610,8 +3247,9 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
 
     fs::write(rig.repo.join("a.txt"), "mine\n").unwrap();
     c.call("agent.cancel", json!({"id": slow})).unwrap();
-    let open =
-        format!("overlap: {quick_id} (not judged yet when this run ended) also changed a.txt");
+    let open = format!(
+        "overlap: {quick_id} (not judged yet when this run ended) also changed a.txt (overlapping edits)"
+    );
     let moved = "overlap: changed in the repository while it worked: a.txt";
     assert_eq!(notes(&c.wait(&slow)), [open.as_str(), moved]);
     // What was decided is not open any more: by a verdict, or by putting it in, until
@@ -2626,9 +3264,20 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     };
     // Some of its files alone leave the rest to decide on.
     let some = json!({"cwd": rig.repo, "id": quick_id, "forward": true, "files": ["a.txt"]});
+    let mut stale = some.clone();
+    stale["expected_tree"] = json!("different");
+    assert!(c.call("history.undo", stale).is_err());
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
+        "hello\n"
+    );
+    let mut some = some;
+    assert!(reply["tree"].is_string());
+    some["expected_tree"] = reply["tree"].clone();
     let some = c.call("history.undo", some).unwrap()["entry"]["id"].take();
     let part = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(part["applied_at"].is_null(), "{part}");
+    assert_eq!(part["partially_applied"], true, "{part}");
     let adopted = |c: &mut Client| {
         let reply = c.call("usage.summary", json!({"by": "provider"})).unwrap();
         let groups = reply["summary"]["groups"].as_array().unwrap().clone();
@@ -2637,6 +3286,8 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     };
     assert_eq!(adopted(&mut c), json!({"of": 0, "yes": 0}));
     put(&mut c, some.as_str().unwrap(), false);
+    let back = c.call("agent.get", json!({"id":quick_id})).unwrap();
+    assert!(back["run"]["partially_applied"].is_null(), "{back}");
     let entry = put(&mut c, quick_id, true);
     let applied = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(applied["applied_at"].is_i64() && applied["verdict"].is_null());
@@ -3141,6 +3792,111 @@ fn a_configured_order_leads_solo_delegates_and_spreads_a_concurrent_peer() {
         assert_eq!(run["status"], "succeeded");
     }
     assert_eq!(c.finish("alone again", write)["provider"], "claude");
+}
+
+#[test]
+fn identical_clones_keep_their_own_runs_memories_and_patch_destinations() {
+    let rig = Rig::new();
+    let roots = [
+        rig.repo.clone(),
+        rig.home.join("b/repo"),
+        rig.home.join("c/repo"),
+    ];
+    for to in &roots[1..] {
+        rig.git(&["clone", "-q", ".", to.to_str().unwrap()]);
+    }
+    let linked = rig.home.join("linked/repo");
+    rig.git(&["worktree", "add", "-qb", "linked", linked.to_str().unwrap()]);
+    let mut clients = [rig.serve(), rig.serve(), rig.serve()];
+    let mut jobs = Vec::new();
+    let start = std::time::Instant::now();
+    for (i, (root, c)) in roots.iter().zip(&mut clients).enumerate() {
+        let note = json!({"cwd":root,"scope":"project","kind":"fact","content": format!("note {i}"),"source":"inferred"});
+        c.call("memory.save", note).unwrap();
+        for provider in ["codex", "claude"] {
+            let cwd = if i == 0 && provider == "claude" {
+                &linked
+            } else {
+                root
+            };
+            let file = format!("result-{i}-{provider}");
+            let opts = json!({"action":"delegate","mode":"write","cwd":cwd,"session":format!("s{i}"),"provider":provider,"timeout_secs":90});
+            let id = c.run(&format!("FAKE=gateput PUT={file}"), opts);
+            jobs.push((i, cwd, file, id));
+        }
+    }
+    eventually("six independent workers in flight", || {
+        rig.model_calls().len() == 6
+    });
+    let active = start.elapsed();
+    // Even a fresh observer sees three projects. A linked worktree has the
+    // project's notes and overview, but still has its own patch destination.
+    let mut observer = rig.serve();
+    let overview = observer
+        .call("projects.overview", json!({"cwd":linked}))
+        .unwrap();
+    let rows = overview["projects"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{overview}");
+    for (i, root) in roots.iter().enumerate() {
+        let row = rows.iter().find(|p| p["root"] == json!(root)).unwrap();
+        assert_eq!(row["counts"]["running"], 2, "{overview}");
+        let ids: BTreeSet<_> = jobs
+            .iter()
+            .filter(|j| j.0 == i)
+            .map(|j| j.3.clone())
+            .collect();
+        assert_eq!(names(&row["ids"]["live"]), ids);
+        let cwd = if i == 0 { &linked } else { root };
+        let notes = observer.call("memory.recall", json!({"cwd":cwd})).unwrap();
+        assert_eq!(notes["entries"].as_array().unwrap().len(), 1, "{notes}");
+        assert_eq!(notes["entries"][0]["content"], format!("note {i}"));
+        let list = observer.call("agent.list", json!({"cwd":cwd})).unwrap();
+        assert_eq!(list["runs"].as_array().unwrap().len(), 2);
+        for run in list["runs"].as_array().unwrap() {
+            assert!(ids.contains(run["id"].as_str().unwrap()));
+            assert_eq!(run["session"], format!("s{i}"));
+        }
+    }
+    rig.put("open", "");
+    for (owner, cwd, file, id) in &jobs {
+        let run = clients[*owner].wait(id);
+        assert_eq!(run["status"], "succeeded", "{run}");
+        assert_eq!(run["root"], json!(cwd));
+        let patch = fs::read_to_string(run["patch"].as_str().unwrap()).unwrap();
+        assert!(patch.contains(&format!("+++ b/{file}")), "{patch}");
+        assert!(!cwd.join(file).exists());
+    }
+    eprintln!(
+        "6 workers active at {active:?}, finished at {:?}",
+        start.elapsed()
+    );
+    let group = group(
+        &mut clients[0],
+        "agent.batch",
+        json!({
+            "request":{"action":"delegate","task":"FAKE=put","cwd":rig.repo},
+            "tasks":[{"task":"PUT=one"},{"task":"PUT=two"}]
+        }),
+    )
+    .unwrap();
+    for id in [&jobs[0].3[..], group["group"]["id"].as_str().unwrap()] {
+        let ask = |dir: &Path, dry: bool| json!({"id":id,"cwd":dir,"forward":true,"dry_run":dry});
+        let own = observer.call("history.undo", ask(&rig.repo, true)).unwrap();
+        assert_eq!(own["conflicts"], json!([]));
+        for other in [&roots[1], &linked] {
+            for dry in [true, false] {
+                let denied = observer.call("history.undo", ask(other, dry)).unwrap_err();
+                assert!(
+                    denied["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("another worktree"),
+                    "{denied}"
+                );
+                assert!(!other.join("one").exists() && !other.join(&jobs[0].2).exists());
+            }
+        }
+    }
 }
 
 /// cargo test -p oms-cli --test it -- --ignored cross_process_dispatch_stress
@@ -3997,6 +4753,17 @@ fn individually_green_parts_cannot_offer_a_failing_integration() {
         let original = fs::read(&file).unwrap();
         fs::write(&file, "drift\n").unwrap();
         blocked(&mut c, &apply);
+        let candidate = good["group"]["id"].as_str().unwrap();
+        let trial = rig.json(&[
+            "result",
+            candidate,
+            "--recheck",
+            "grep -q drift a.txt && test -f file1 && test -f file5",
+        ]);
+        assert_eq!(trial["verified"]["passed"], true, "{trial}");
+        assert_eq!(trial["changed_base"], json!([candidate]));
+        // A separate command does not loosen the original application check.
+        blocked(&mut c, &apply);
         assert_eq!(fs::read_to_string(&file).unwrap(), "drift\n");
         fs::write(&file, original).unwrap();
         // Verifying the original stack did not verify a replacement patch.
@@ -4114,6 +4881,101 @@ fn cancellation_and_recovery_never_publish_an_unfinished_integration() {
 }
 
 #[test]
+fn a_batch_retry_reuses_independent_parts_across_restarts_and_rebuilds_descendants() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let mut params = json!({
+        "request": {"action":"delegate", "task":"FAKE=put", "provider":"codex","cwd":rig.repo,"session":"s"},
+        "tasks": [
+            {"task":"FAKE=crash", "scope":["a"]},
+            {"task":"PUT=b", "after":[1]},
+            {"task":"PUT=c", "scope":["c"]},
+            {"task":"PUT=d", "after":[2]}
+        ]
+    });
+    let first = group(&mut c, "agent.batch", params.clone()).unwrap();
+    let prior = &first["group"];
+    assert_eq!(prior["parts"][0]["state"], "failed", "{first}");
+    assert_eq!(prior["parts"][1]["state"], "blocked");
+    assert_eq!(prior["parts"][3]["state"], "blocked");
+    assert_eq!(prior["combined"]["parts"], json!(["3"]));
+    let kept = &prior["parts"][2]["runs"];
+    params["retry_of"] = prior["id"].clone();
+    drop(c);
+    let mut c = rig.serve();
+
+    for (key, value) in [
+        ("session", "other"),
+        ("provider", "claude"),
+        ("verify", "true"),
+    ] {
+        let mut wrong = params.clone();
+        wrong["request"][key] = json!(value);
+        let error = c.call("agent.batch", wrong).unwrap_err();
+        assert!(
+            error["message"].as_str().unwrap().contains("same request"),
+            "{error}"
+        );
+    }
+    let again = group(&mut c, "agent.batch", params.clone()).unwrap();
+    assert_ne!(
+        again["group"]["parts"][0]["runs"],
+        prior["parts"][0]["runs"]
+    );
+    assert_eq!(again["group"]["parts"][2]["runs"], *kept);
+    assert_eq!(again["group"]["parts"][1]["runs"], json!([]));
+    params["retry_of"] = again["group"]["id"].clone();
+    params["tasks"][0]["task"] = json!("PUT=a");
+    let fixed = group(&mut c, "agent.batch", params.clone()).unwrap();
+    assert_eq!(
+        fixed["group"]["combined"]["parts"],
+        json!(["1", "2", "3", "4"]),
+        "{fixed}"
+    );
+    assert_eq!(fixed["group"]["parts"][2]["runs"], *kept);
+
+    params["retry_of"] = fixed["group"]["id"].clone();
+    params["tasks"][0]["task"] = json!("PUT=a updated");
+    let next = group(&mut c, "agent.batch", params.clone()).unwrap();
+    let parts = &next["group"]["parts"];
+    assert_eq!(next["group"]["retry_of"], fixed["group"]["id"]);
+    assert_eq!(parts[2]["runs"], *kept);
+    assert_eq!(parts[2]["reused_from"], prior["id"]);
+    assert_eq!(next["runs"][2]["group"], prior["id"]);
+    for at in [0, 1, 3] {
+        assert_ne!(parts[at]["runs"], fixed["group"]["parts"][at]["runs"]);
+        assert_eq!(next["runs"][at]["group"], next["group"]["id"]);
+    }
+    assert_eq!(
+        next["group"]["combined"]["parts"],
+        json!(["1", "2", "3", "4"])
+    );
+    assert!(rig.git(&["status", "--porcelain"]).is_empty());
+    fs::write(rig.repo.join("dirty"), "new").unwrap();
+    let stale = c.call("agent.batch", params.clone()).unwrap_err();
+    assert!(
+        stale["message"]
+            .as_str()
+            .unwrap()
+            .contains("snapshot changed"),
+        "{stale}"
+    );
+    fs::remove_file(rig.repo.join("dirty")).unwrap();
+    let path = next["runs"][2]["patch"].as_str().unwrap();
+    fs::write(path, "broken").unwrap();
+    let bad = c.call("agent.batch", params).unwrap_err();
+    assert!(
+        bad["message"]
+            .as_str()
+            .unwrap()
+            .contains("cannot reuse part 3"),
+        "{bad}"
+    );
+    let original = c.call("agent.group", json!({"id":prior["id"]})).unwrap();
+    assert_eq!(original["group"], *prior);
+}
+
+#[test]
 fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_two_collide() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -4135,6 +4997,19 @@ fn a_batch_leaves_out_by_name_parts_that_stray_or_fail_and_applies_nothing_if_tw
     .unwrap();
     let parts = done["group"]["parts"].as_array().unwrap();
     assert_eq!(parts[2]["outside"], json!(["c"]));
+    let refused = c
+        .call(
+            "agent.batch",
+            json!({"request":request,"tasks":tasks,"retry_of":done["group"]["id"]}),
+        )
+        .unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("part 3 left changes"),
+        "{refused}"
+    );
     // An independent crash is still retried; neither its dependents nor
     // the parts that would receive out-of-scope changes spend a run.
     assert_eq!(parts[3]["state"], "failed");
@@ -4717,6 +5592,11 @@ fn a_part_that_waits_for_a_reset_keeps_its_group_and_files_with_the_next_core() 
     assert_eq!((&next["status"], &next["group"]), (&json!("succeeded"), id));
     // The first part made this file, so here it is only changed.
     assert_eq!(next["changed_files"], json!(["M\tone", "A\ttwo"]));
+    let recovered = c.call("agent.group", json!({"id":id})).unwrap();
+    let part = &recovered["group"]["parts"][2];
+    assert_eq!(part["runs"], json!([old["id"], next["id"]]));
+    assert_eq!(part["state"], "succeeded", "{part}");
+    assert_eq!(recovered["group"]["status"], "interrupted");
 }
 
 #[test]
@@ -4978,6 +5858,54 @@ fn randomized_batch_stress() {
 }
 
 #[test]
+fn memory_matches_korean_particles_only_inside_the_project() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let note = c
+        .call(
+            "memory.save",
+            json!({"cwd": rig.repo, "scope":"project", "kind":"fact",
+        "content":"Slurm에서 GPU로 실행, src/train.rs", "source":"user_confirmed"}),
+        )
+        .unwrap();
+    for query in [
+        "슬럼",
+        "슬럼에서",
+        "sLuRm",
+        "gpu",
+        "GPU로",
+        "src/TRAIN.rs",
+        "train을",
+    ] {
+        let here = c
+            .call("memory.recall", json!({"cwd":rig.repo, "query":query}))
+            .unwrap();
+        assert_eq!(
+            here["entries"][0]["id"], note["entry"]["id"],
+            "{query} {here}"
+        );
+        let there = c
+            .call("memory.recall", json!({"cwd":rig.home,"query":query}))
+            .unwrap();
+        assert_eq!(there["entries"], json!([]));
+    }
+    let second = c
+        .call(
+            "memory.save",
+            json!({"cwd":rig.repo, "scope":"project", "kind":"fact",
+        "content":"슬럼에서 실행", "source":"inferred"}),
+        )
+        .unwrap();
+    let here = c
+        .call("memory.recall", json!({"cwd":rig.repo,"prefer":"Slurm"}))
+        .unwrap();
+    assert_eq!(
+        here["assessments"][second["entry"]["id"].as_str().unwrap()]["relevance"],
+        1
+    );
+}
+
+#[test]
 fn memory_prompt_rechecks() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -5086,4 +6014,270 @@ fn memory_prompt_rechecks() {
         assert_eq!(left["superseded_by"], next["id"]);
         id = next["id"].as_str().unwrap().into();
     }
+}
+
+#[test]
+fn receipts_survive_restart_and_belong_to_one_project_session_and_branch() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request =
+        json!({"session":"one","receipt":{"request_id":"tool_1","leaf":"left","notify":true}});
+    let task = "inspect the boundary";
+    let id = c.run(task, request.clone());
+    assert_eq!(c.wait(&id)["status"], "succeeded");
+    let job = json!({"command":"echo once >>count","env":{},"session":"one","cwd":rig.repo,
+        "receipt":{"request_id":"tool_2","leaf":"left","notify":true}});
+    let job_id = c.call("job.start", job.clone()).unwrap()["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(c.wait(&job_id)["status"], "succeeded");
+    let batch = json!({"request":{"action":"delegate","task":"FAKE=put","session":"one","cwd":rig.repo},
+        "tasks":[{"task":"PUT=x"},{"task":"PUT=y"}],
+        "receipt":{"request_id":"tool_3","leaf":"left","notify":true}});
+    let group = c.call("agent.batch", batch.clone()).unwrap()["group"]["id"].clone();
+    c.call("agent.group", json!({"id":group,"wait":true}))
+        .unwrap();
+    drop(c);
+    let before = rig.model_calls().len();
+    let mut c = rig.serve();
+    let again = c.try_run(task, request.clone()).unwrap();
+    assert_eq!(again["duplicate"], true);
+    assert_eq!(again["run"]["id"], id);
+    assert_eq!(c.call("job.start", job).unwrap()["run"]["id"], job_id);
+    assert_eq!(c.call("agent.batch", batch).unwrap()["group"]["id"], group);
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("count")).unwrap(),
+        "once\n"
+    );
+    assert_eq!(rig.model_calls().len(), before);
+    assert!(
+        c.try_run("another task", request.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("different work")
+    );
+    let branch = json!({"session":"one","cwd":rig.repo,"leaves":["root","left"]});
+    let expected = json!([id, job_id, group]);
+    for (field, wrong) in [
+        ("session", json!("two")),
+        ("leaves", json!(["root", "right"])),
+        ("cwd", json!(rig.home)),
+    ] {
+        let mut ask = branch.clone();
+        ask[field] = wrong;
+        assert_eq!(
+            c.call("delivery.pending", ask.clone()).unwrap()["events"],
+            json!([])
+        );
+        ask["ids"] = expected.clone();
+        assert_eq!(
+            c.call("delivery.ack", ask).unwrap()["acknowledged"],
+            json!([])
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            c.call("delivery.pending", branch.clone()).unwrap()["events"],
+            expected
+        );
+    }
+    let mut ack = branch.clone();
+    ack["ids"] = json!([id, group]);
+    assert_eq!(
+        c.call("delivery.ack", ack.clone()).unwrap()["acknowledged"],
+        ack["ids"]
+    );
+    assert_eq!(
+        c.call("delivery.ack", ack).unwrap()["acknowledged"],
+        json!([])
+    );
+    drop(c);
+    let mut c = rig.serve();
+    assert_eq!(
+        c.call("delivery.pending", branch).unwrap()["events"],
+        json!([job_id])
+    );
+    let mut new = request;
+    new["receipt"]["request_id"] = json!("new");
+    assert_ne!(c.run(task, new), id);
+}
+
+#[test]
+fn later_reviews_prioritize_changes_but_never_inherit_an_old_base_or_rewrite() {
+    let rig = Rig::new();
+    let git = |args: &[&str]| rig.git(args).trim().to_owned();
+    git(&["branch", "base"]);
+    git(&["switch", "-qc", "topic"]);
+    let push = |what: &str| {
+        fs::write(rig.repo.join("parse.rs"), what).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "next"]);
+        git(&["rev-parse", "HEAD"])
+    };
+    fs::write(rig.repo.join("test_parse.rs"), "test\n").unwrap();
+    fs::write(rig.repo.join("picture"), [0u8, 1, 2]).unwrap();
+    let old = push("old\n");
+    let mut c = rig.serve();
+    let mut review = |session: &str| {
+        let run = c.finish(
+            "FAKE=look",
+            json!({"base":"base...topic","action":"review","provider":"codex","session":session}),
+        );
+        assert_eq!(run["status"], "succeeded", "{run}");
+        (
+            run["id"].as_str().unwrap().to_string(),
+            given(&rig, "codex"),
+        )
+    };
+    let (first, _) = review("primary");
+    let pages = rig.json(&["result", &first, "--files", "1"]);
+    let files = pages["text"].as_str().unwrap();
+    assert!(
+        files.contains("diff\tA\tparse.rs\t@@ -0,0 +1") && files.contains("binary\tA\tpicture"),
+        "{files}"
+    );
+    let second = push("new\n");
+    let (_, other) = review("other");
+    assert!(!other.contains("prioritize changed hunks"), "{other}");
+    let (_, again) = review("primary");
+    assert!(
+        again.contains(&format!(
+            "Since {first}, prioritize changed hunks of {old}..{second}"
+        )) && again.contains("Related by name: test_parse.rs"),
+        "{again}"
+    );
+    git(&["switch", "-qc", "replacement", "base"]);
+    push("forced\n");
+    git(&["branch", "-f", "topic", "HEAD"]);
+    let (_, replaced) = review("primary");
+    assert!(
+        replaced.contains("Review the whole range again"),
+        "{replaced}"
+    );
+    git(&["branch", "-f", "base", &old]);
+    let (_, moved) = review("primary");
+    assert!(moved.contains("Review the whole range again"), "{moved}");
+}
+
+#[test]
+fn candidate_rechecks_combine_earlier_patches_on_the_latest_base_in_a_copy() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request = || json!({"action":"delegate","provider":"codex","mode":"write"});
+    let first = c.finish("FAKE=put PUT=first", request());
+    let second = c.finish("FAKE=put PUT=second", request());
+    let a = first["id"].as_str().unwrap();
+    let b = second["id"].as_str().unwrap();
+    let git = |args: &[&str]| rig.git(args).trim().to_owned();
+    fs::write(rig.repo.join("a.txt"), "updated\n").unwrap();
+    git(&["commit", "-qam", "advance"]);
+    let head = git(&["rev-parse", "HEAD"]);
+    fs::write(rig.repo.join("mine"), "preserve this\n").unwrap();
+    git(&["add", "mine"]);
+    let status = git(&["status", "--porcelain"]);
+    let index = git(&["write-tree"]);
+    let command = "test -f first && test -f second && test -f mine && grep -q updated a.txt && touch private-result";
+    let check = ["result", b, "--after", a, "--recheck", command];
+    if boundary() {
+        let result = rig.json(&check);
+        assert_eq!(result["head"], head);
+        assert_eq!(result["changed_base"], json!([a, b]));
+        assert_eq!(result["ids"], json!([a, b]));
+        assert_eq!(result["verified"]["passed"], true, "{result}");
+        assert_eq!(result["current"], true);
+        let named = rig.json(&[
+            "result",
+            b,
+            "--base",
+            "HEAD",
+            "--after",
+            a,
+            "--recheck",
+            "test ! -f mine && test -f first && test -f second",
+        ]);
+        assert_eq!(named["verified"]["passed"], true, "{named}");
+        assert_ne!(result["result_tree"], named["result_tree"]);
+        let failed = rig.cli(&["--json", "result", b, "--after", a, "--recheck", "exit 42"]);
+        assert!(!failed.status.success());
+        let error: Value = serde_json::from_slice(&failed.stdout).unwrap();
+        assert_eq!(error["verified"]["exit_code"], 42);
+        git(&["branch", "candidate"]);
+        let mut moving = rig
+            .command()
+            .args([
+                "--json",
+                "result",
+                b,
+                "--base",
+                "candidate",
+                "--recheck",
+                "sleep 2",
+            ])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        eventually("check copy exists", || {
+            assert!(moving.try_wait().unwrap().is_none());
+            git(&["worktree", "list"]).lines().count() > 1
+        });
+        git(&["branch", "-f", "candidate", "HEAD~1"]);
+        let out = moving.wait_with_output().unwrap();
+        assert!(!out.status.success());
+        let stale: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(stale["verified"]["passed"], true);
+        assert_eq!(stale["current"], false);
+    } else {
+        assert!(!rig.cli(&check).status.success());
+    }
+    assert_eq!(git(&["status", "--porcelain"]), status);
+    assert_eq!(git(&["write-tree"]), index);
+    assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
+    fs::write(rig.repo.join("first"), "mine\n").unwrap();
+    let conflict = rig.cli(&check);
+    assert!(
+        !conflict.status.success()
+            && String::from_utf8_lossy(&conflict.stderr).contains("patch conflict"),
+        "{conflict:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("first")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(rig.model_calls().len(), 2);
+}
+
+#[test]
+fn shared_paths_distinguish_separate_edits_collisions_and_stale_inputs() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    fs::write(rig.repo.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    let mut run = |task: &str| {
+        c.finish(
+            task,
+            json!({"action":"delegate","provider":"codex","mode":"write"}),
+        )
+    };
+    let first = run("FAKE=firstline");
+    assert!(first["patch"].is_string());
+    let last = run("FAKE=lastline");
+    assert!(
+        last["route"].to_string().contains("separate edit ranges"),
+        "{last}"
+    );
+    let same = run("FAKE=firstline again");
+    assert!(
+        same["route"].to_string().contains("overlapping edits"),
+        "{same}"
+    );
+    fs::write(rig.repo.join("a.txt"), "some new work\n").unwrap();
+    let stale = run("FAKE=lastline next");
+    assert!(
+        stale["route"].to_string().contains("different snapshots"),
+        "{stale}"
+    );
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
+        "some new work\n"
+    );
 }

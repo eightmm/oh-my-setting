@@ -28,7 +28,10 @@ mod execute;
 mod group;
 mod job;
 mod journal;
+mod locations;
+mod recheck;
 mod recovery;
+pub use recheck::Rechecked;
 
 pub use group::{Group, Report, Task};
 use journal::{Seen, Writer, happened};
@@ -42,6 +45,15 @@ const MAX_TASK: usize = 256 * 1024;
 const UNREAD: usize = 8;
 /// Instructions for one run; more than that is another task.
 const MAX_ADDED: usize = 32;
+
+fn instruction(text: &str) -> String {
+    // The lead also keeps the CLI from reading it as a slash command.
+    format!(
+        "Further instruction from the calling agent. Your report must still cover the whole \
+             task:\n\n{text}"
+    )
+}
+
 /// Longest key a caller may give an instruction.
 const MAX_KEY: usize = 128;
 /// How long an instruction's receipt is awaited before it is reported as sent.
@@ -151,6 +163,7 @@ pub struct Manager {
     unread: Mutex<HashMap<String, u32>>,
     /// Shared by all probes; other Cores may finish runs between readings.
     verified: Mutex<Option<Observations>>,
+    locations: Mutex<VecDeque<locations::Survey>>,
     /// How often an identical request already failed in this process.
     repeats: Mutex<HashMap<String, u32>>,
     /// The last withdrawal of a yes to every run, in milliseconds, by session and
@@ -249,6 +262,7 @@ impl Manager {
             health: Mutex::default(),
             unread: Mutex::default(),
             verified: Mutex::default(),
+            locations: Mutex::default(),
             repeats: Mutex::default(),
             withdrawals: Mutex::default(),
             notices,
@@ -291,13 +305,24 @@ impl Manager {
         cwd: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunRecord>> {
-        let mine = |r: &RunRecord| session.is_none() || r.session.as_deref() == session;
-        let mut runs = self.store.matching(mine)?;
+        self.matching(cwd, limit, |r| {
+            session.is_none() || r.session.as_deref() == session
+        })
+    }
+
+    /// Match on fields fixed at admission before applying the display limit.
+    fn matching(
+        &self,
+        cwd: Option<&str>,
+        limit: usize,
+        keep: impl Fn(&RunRecord) -> bool,
+    ) -> Result<Vec<RunRecord>> {
+        let mut runs = self.store.matching(&keep)?;
         // A failed final save may leave no readable record to overlay. Only
         // the owner has these results, even if an older record reappears.
         let retained: Vec<_> = lock(&self.live)
             .values()
-            .filter(|l| *l.done.borrow() && mine(&l.run))
+            .filter(|l| *l.done.borrow() && keep(&l.run))
             .map(|l| l.run.clone())
             .collect();
         if !retained.is_empty() {
@@ -345,7 +370,9 @@ impl Manager {
         key: Option<&str>,
         session: Option<&str>,
     ) -> Result<Steered> {
-        let text = scrub::redact(text.trim()).into_owned();
+        let original = text.trim();
+        let text = scrub::redact(original).into_owned();
+        let safe = original == text && !text.contains(scrub::MARK) && text.len() <= 8192;
         if text.is_empty() || text.len() > MAX_TASK {
             return Err(Failure::invalid(format!(
                 "an instruction must be 1 to {MAX_TASK} bytes"
@@ -419,11 +446,7 @@ impl Manager {
         }
         let kind = run.provider.as_deref().and_then(|p| self.login(p));
         let kind = kind.map(|(login, _)| login.kind);
-        // The lead also keeps the CLI from reading it as a slash command.
-        let told = format!(
-            "Further instruction from the calling agent. Your report must still cover the whole \
-             task:\n\n{text}"
-        );
+        let told = instruction(&text);
         let (delivery, key, writer) = {
             let mut all = lock(&self.live);
             let Some(live) = all.get_mut(id) else {
@@ -474,7 +497,12 @@ impl Manager {
             let before = Seen::of(&live.run);
             live.run.instructions.push(Instruction {
                 key: key.clone(),
-                text: scrub::head(&text, 200).into(),
+                replayable: safe && delivery == Delivery::Queued,
+                text: if safe && delivery == Delivery::Queued {
+                    text.clone()
+                } else {
+                    scrub::head(&text, 200).into()
+                },
                 digest,
                 delivery,
                 at: crate::now(),
@@ -704,6 +732,10 @@ impl Manager {
     }
 
     pub fn judge(&self, id: &str, verdict: Verdict) -> Result<RunRecord> {
+        self.record_verdict(id, verdict, false)
+    }
+
+    fn record_verdict(&self, id: &str, verdict: Verdict, automatic: bool) -> Result<RunRecord> {
         let run = self.decide(id, |run| {
             if run.action == Action::Remote {
                 return Err(Failure::invalid(format!(
@@ -712,6 +744,10 @@ impl Manager {
             }
             if run.status.is_live() {
                 return Err(Failure::invalid("the run has no result to judge yet"));
+            }
+            // A user may have applied or judged the patch since the follow-up read it.
+            if automatic && run.decided() {
+                return Err(Failure::invalid("the patch already has a decision"));
             }
             run.verdict = Some(verdict);
             Ok(())
@@ -755,6 +791,7 @@ struct Call<'a> {
     prompt: &'a str,
     resume: Option<&'a str>,
     req: &'a RunRequest,
+    review: Option<&'a workspace::Target>,
 }
 
 static PLACE: LazyLock<Regex> =

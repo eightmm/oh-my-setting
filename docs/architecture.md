@@ -99,7 +99,8 @@ tools and their rules grows.
    timeout and, for reviews, the Git diff
    at admission (including text past the prompt cutoff). This is not a workspace
    snapshot: untracked contents, for example, are not part of that diff. A
-   queued review reads the current changes again when it starts. No completed
+   queued working-tree review reads the current changes again when it starts. A
+   fixed range keeps the exact endpoints and the diff computed at admission. No completed
    answer is reused on this basis. In Pi, callers waiting on the same run share
    one `agent.wait`. Aborting a caller that joined only stops its wait. Aborting
    the foreground caller that started the run requests cancellation for everyone,
@@ -125,11 +126,39 @@ tools and their rules grows.
    transport trouble, and only if no file changed. Billing is checked again
    before each one.
 
+An explicit review range resolves both refs before the run waits. For `A...B`,
+Git compares their merge base to B. For `A..B` it compares A to B directly,
+including tree IDs from checkpoints. Each such review uses a detached worktree
+of B and keeps its provider's own read-only restrictions. When B is just a tree,
+the worktree uses a temporary commit with that tree. The original working files,
+index and branch stay untouched. Without a range, the diff snapshot records the
+local HEAD and a fingerprint of the review input. Untracked files are named
+only and the working files can change during the review.
+
+The prompt holds at most 60,000 bytes of diff and file summary together. A cut
+or excluded file makes the diff incomplete. The run records the scope in its
+route and saves `review.txt` with up to 100,000 file entries or 32 MiB. Ask for
+100 at a time with `oms result ID --files 1` or `oms_agents` action `result`
+with `id` and `files: 1`. A row marked `diff` lists the old and new line
+ranges from each supplied Git hunk. `unreviewed` includes a file cut in the
+middle. `private`, `binary` and `untracked` identify files without content
+in the diff. On another review of the same named range in this worktree
+and session, OMS puts paths changed since the last successful run first,
+alongside related names from the change. It includes no earlier findings.
+A different base, merge base or rewritten history calls for a full review.
+The inventory describes the input. Neither the worker's exit code nor the
+presence of a file in the prompt proves that the worker reviewed it.
+
 A follow-up (`continue_run`) names the run it goes on with in `continues`. After a run that
 changed files it writes too, from what that run left, also after a timeout, a failed check
-or a limit ([providers](providers.md)). Its patch holds the earlier changes, so when it succeeds the
-earlier patch, if nobody decided on it, is marked `superseded`. That run's record is kept while
-the follow-up works.
+or a limit ([providers](providers.md)). OMS keeps the earlier records while the follow-up
+works. Once it succeeds and any requested check passes, its combined patch supersedes
+the earlier patches that nobody applied or judged. Undoing all the earlier edits leaves
+no patch to apply. It still counts as a change, so a usage limit at that point ends the run.
+
+Pi can steer a live worker with another task for the same action and compatible access.
+A review always goes through admission so it gets a fresh diff when it starts. A writer's
+patch can be checked with `verify` after it finishes.
 
 A follow-up to a run that still works waits (`waiting`) and starts when that run
 succeeds; if it ends otherwise, so does the follow-up. A queued run that every
@@ -147,12 +176,15 @@ wait only the plans that refused are read again. The request of a waiting run is
 in its directory, with its waits so far: a core that ends meanwhile leaves the run
 `interrupted`, and the next one starts it anew as a run of its own (its route says
 which), without the consent to pay, if the reset is still within 24 h; the 3 waits
-count across these restarts. One of a group keeps its `group`, and a part of a batch the files
-it was to start from, but the interrupted group does not take in its result.
-One whose record or log holds an instruction
-(`agent.steer`), however far that got, is not started anew: the kept request lacks it, the
-record keeps only its first 200 bytes, and the rest may be what limits the run. It stays
-`interrupted`, and its error asks for a new run with the task and all of its instructions.
+count across these restarts. A restarted part keeps its group, its base and its place in the part's attempt list.
+An interrupted batch can show that result. Its driver does not start new dependent
+work or repeat the integration check.
+
+A queued instruction follows the replacement in order when the complete text
+(at most 8 KiB) was safe to store, its digest matches and every queued key agrees
+with the journal. The RPC still shows only 200 bytes. An already sent, redacted,
+cut or missing instruction leaves the run interrupted and asks for a new request.
+No permission to pay carries over.
 
 A cancel of a waiting run is noted in its directory (`cancel`) before it is answered, by
 its own core too. The next core ends such a run `cancelled` instead of starting it anew,
@@ -194,9 +226,12 @@ in the same sandbox around its repository, with `/bin/sh` and the sandbox's own
 environment, where it can be made (`job.start` with `sandbox`, which fails the job
 rather than run it outside), still only once the user approved it. Where that sandbox
 cannot be made the run returns its patch with the route note `verify did not run: …` and why, and
-`verified` stays empty. Where a `verified` record says the command
-failed, the extension leaves the patch out of what it offers the model, and the
-Agent Hub asks once more before applying it. A Claude worker can take
+`verified` stays empty. A run with a requested check and no result reports
+`verify_pending: true`. The command stays in the private record until the check
+has a result. If it was redacted, a follow-up requires a new command and recovery
+cannot automatically restart a waiting run with it. A failed or missing check keeps
+the patch available for inspection. The user can still apply it after a warning
+in the Agent Hub. A Claude worker can take
 an instruction at once, because its stdin stays open until its final event. One
 that arrives after the last answer gets a turn of its own, and the report keeps
 both answers.
@@ -229,7 +264,9 @@ own checks itself and to run those that bear on the claim.
 When the attempt that ran ends, its route says how independent it was, by the models
 both runs served: `independent of …: another vendor than its author`, `not independent:
 same vendor as the author of …`, `not independent: the same model as …`, or that a vendor
-is not known. A selector like `auto` is not a model identity, nor does an agy
+is not known. A match with any contributor rules out independence. Otherwise,
+if a contributor's vendor is unknown or an earlier record has expired, independence
+is unknown. A selector like `auto` is not a model identity, nor does an agy
 login establish that Google served the model. Kiro and agy can name one Claude
 version with a dot or a dash. OMS treats those as the same model, and flags
 different versions of the same named Claude series as the same family. Other
@@ -299,8 +336,11 @@ same `key` puts it on disk and answers as above.
 A run that has a `session` takes instructions only from that session.
 
 When a write run starts and ends, its route names files that another write run of
-the last day, neither judged nor applied yet, or the user changed as well (`overlap: …`). That is
-a hint; nothing is locked.
+the last day, neither judged nor applied yet, or the user changed as well (`overlap: …`).
+For completed patches on the same starting commit, OMS compares changed line
+ranges without context for up to four shared files within two seconds.
+Different snapshots need a fresh check. Binary or unreadable diffs retain
+the file-level warning. Overlap is advisory and never locks the files.
 
 OMS cores lock the common Git directory while registering or removing a worker
 worktree. Registration waits at most 130 seconds for the lock and fails if the
@@ -433,6 +473,25 @@ group's id, all or nothing as any change; with conflicts it refuses and single p
 can still be inspected by their run ids. Ask for a command with `verify` to check
 both each part and the exact combined change, in separate sandboxed copies.
 
+**Retry a batch** by supplying its `id` to `oms_team` with `action: batch`
+and repeating the request and numbered parts. Revise just the part tasks,
+paths or dependencies that need correction. The new group names its
+`retry_of`. Rust schedules failed and revised parts and all their dependents
+in dependency order. Unaffected successes keep their original run ID and
+owning group (`reused_from`). A retry never cancels those runs or charges
+their use again. To retry only a failed integration test, repeat all the
+parts unchanged. The stack and its check are built afresh without starting
+another worker if each part passed. A change to part 1 also reruns part 2
+with `after: [1]`, leaving independent part 3 as it was.
+
+A retry requires the same session, worktree, HEAD, file snapshot, check and
+request options. OMS refuses reuse if the earlier inputs were incomplete or
+the batch predates this evidence. A failed part with changes requires an
+explicit correction to its instructions or scope. Inspect its run first.
+The earlier group and its partial output stay available under their own IDs
+subject to normal retention. Each retained patch must pass the checks below
+before any new worker starts and again when used.
+
 Git can apply a patch cut between complete file diffs. A new run therefore
 records its base commit, patch byte length and resulting Git tree in
 `patch_identity`. Collection checks a replay against the staged tree. Before a
@@ -448,6 +507,15 @@ not authentication of the local state directory.
 Parts whose check failed or could not run are omitted, as are their dependents. A failed
 or unavailable integration check withholds the combined patch without discarding
 individual changes. Without `verify`, fitting together does not mean tests passed.
+`oms result ID --recheck COMMAND` rebuilds a recorded worker or batch patch
+from its verified tree pair and checks it against a fresh snapshot. Add
+`--after ID` for each earlier candidate in order, up to 16 candidates in
+all. `--base REF` starts from a named local commit instead of working files.
+The check runs once, in the same offline sandbox as batch integration.
+A conflict stops before the check. A moving base leaves the result stale
+even when the command passed. This separate test keeps the original
+integration requirement intact and applies nothing.
+
 Cancel reaches every member and the integration check. A group whose core ended
 while it ran is shown `interrupted`, its unfinished parts `interrupted` too. Parts
 that finished can still be combined unless a required check was interrupted:
@@ -467,6 +535,20 @@ and the full patch against the checked commit before selecting files. It does
 not require the pre-apply workspace or HEAD. If that proof is unavailable, undo
 the recorded application entry instead. Ignored build products are not
 inputs; this does not lock out external editors or check external dependencies.
+
+In a worker diff, `n` and `p` select the next or previous file. `f` asks the
+core to preview applying just that file. Confirm with `y`. The preview and
+the write both check the tree that was displayed. A new history entry undoes
+exactly this selection. A worker with `partially_applied` still has an open
+patch. Its original verification covers the full change only. Undo of the
+selection checks for remaining edits before clearing this state.
+
+Use `r` from a file header or scroll to a hunk to ask for a revision.
+The Hub returns to Pi's input box. After submission the core checks
+the recorded tree, file and session again. Conflicting edits, a superseded
+patch or an abandoned input start no worker. The existing continuation
+and paid approval paths handle the follow-up. Its report distinguishes
+a recorded check from a patch awaiting verification.
 
 ## A background command
 
@@ -538,7 +620,21 @@ OMS records the Pi entry when a background job, agent or group is requested,
 not when the core replies with its ID. Moving to a branch that lacks that entry
 before or after the start reply suppresses automatic
 result delivery; the run ID still works for an explicit lookup. A reload of the
-live extension keeps the pending batch; quitting Pi is not a durable message queue.
+live extension keeps the pending batch. In a saved Pi session, the tool call ID,
+session, directory and branch entry also identify the request across restarts.
+The core records a fingerprint and the admitted run or group ID in a private
+atomic index before releasing work. The same request returns that ID, even after
+completion. Different work under the same ID is refused. If a retained ID's
+result has expired the lookup fails, so a deliberate retry needs a new call ID.
+
+The index holds 2,048 receipts. Unacknowledged background results and their
+records are protected for seven days. At capacity, an acknowledged or expired
+receipt makes room first. On resume the extension checks the last 4,096 entries
+of this branch and offers up to 32 short completion messages without calling a
+model. Pi's recorded message confirms delivery, even across a crash before the
+core received the acknowledgement. No-session runs keep their in-memory delivery.
+This covers the agent, group and background command tools. Standalone CLI
+submissions to other machines have no Pi branch to receive a message.
 Local background commands retain up to 16 MiB of redacted output before
 rotating the tail in two 512 KiB parts. Set `[limits] job_head_mib = 3` for the
 old prefix size, or 128 for a 100 MiB log (range 3–1024 MiB). This is per job,
@@ -603,7 +699,12 @@ why it cannot be read; the goal, what is left and the next step
 of the last handoff brief on this branch; the repository and its uncommitted files, GitHub's last answer
 for the commit, this session's running, failed and finished agents and jobs (a few of each),
 patches and paid approvals that wait for the user, and the last record of each benchmark.
-The full recap is on demand. After a successful Pi compaction, a local checkpoint
+The full recap is on demand. During Pi's pre-compaction hook OMS collects
+only candidate run IDs from the branch Pi is summarizing. It discards them
+on a failed compaction, model or branch change, and checks the parent entry
+before reuse. Live status and patch decisions are read after compaction.
+Pi alone chooses when to summarize and calls the model.
+After a successful Pi compaction, a local checkpoint
 of up to 4,000 UTF-8 bytes can accompany the projected summary: goal, stop rule,
 progress, open criteria and up to three checked criteria with run IDs, workspace,
 and up to ten live runs of this branch. It
@@ -831,13 +932,31 @@ protection; after upgrading, reload the extension and use the matching core.
 A criterion is `{text, command, worker}`, the last two optional. For example,
 “wait for this worker and check the integrated fix” names the existing worker's
 run ID **and** a command. The worker must belong to this session and directory,
-succeed before the check and not be rejected or superseded. The command records
+succeed before the check and not be rejected or superseded. Its own `verify`
+command, if requested, must also have passed. The command records
 which required workers had succeeded **before launch**. Equal timestamps or a
 legacy record lacking that observation do not prove the order. At tick time OMS
 previews any implementation patch without applying it: the full change must
 already be present. A verify run's disposable output is not a patch to adopt.
 A later workspace change invalidates the command proof. Optional opinions need
 not be named. Older cores reject the new field rather than ignore it.
+
+A command criterion can also require `remote: {}`. Run the approved
+`oms on ...` command as one background job and tick with that job's ID.
+The launcher must exit successfully with exactly one OMS remote child for
+the goal's working directory. OMS checks the child's own success and the
+tree sent against the current workspace. A Slurm job needs fresh accounting
+for the same attempt. Multiple children, omitted files and `--in` cannot prove
+a match. Use one criterion per command.
+
+Set `remote.artifacts_verified` for the project's [required results](machines.md).
+For a numeric limit, `remote.benchmark` also requires those results and reads
+a verified JSON report of at most 1 MiB, for example
+`{"report":"out/$OMS_RUN/result.json","metric":"time_ms","max":10}`.
+Both `min` and `max` are inclusive. The run ID, submission time, HEAD, tree
+and any measured value and checksum stay with the criterion. The core checks
+these again before completion alongside other commands and any CI condition.
+This does not submit or retry a job.
 
 More than 20 criteria are
 refused rather than silently dropping any. A tick is `verified` by a run
@@ -992,7 +1111,12 @@ for a phone over SSH, and a line in the HUD when a patch, or a goal paused withi
 waits in another project. `projects.overview` ranks projects from run records of the last seven days (by the time in
 a run's id, or a record written since), the goal files, the times in the change history
 and the sessions the caller passes; no Git, no SSH and no model, and off the core's async
-workers. A project is a main worktree: a linked worktree is found by the `gitdir:` line in
+workers. A worker or group patch can be previewed, applied or undone only
+in its recorded worktree. Identical commits in another clone or a shared
+Git object database do not establish ownership. A legacy patch without a
+recorded root remains available for inspection by run ID.
+
+A project is a main worktree: a linked worktree is found by the `gitdir:` line in
 its `.git` file (up to 4 KB), when that names a `worktrees/<name>` directory whose
 `gitdir` points back to this checkout, and counted under it; a submodule, a directory outside Git and a checkout whose
 worktree entry is gone are projects of their own. The answer for a directory is kept a
@@ -1040,8 +1164,9 @@ its own and is only named.
 All sessions share one answer per commit (`cache.rs`): while one asks, the others
 wait for it. It is asked again after a commit, a push, a change of branch or a `gh`
 command, and by itself only while checks run, every 30 s, then every 5 minutes for what is
-still pending after two hours. Nothing is asked for a repository without a GitHub remote. After a failure the last good answer stays, with
-the reason, and the pause before the next try doubles up to 15 minutes.
+still pending after two hours. Nothing is asked for a repository without a GitHub remote. After a failure the last good answer stays in the cache, with
+the reason. OMS withholds a stale PR from the HUD so that an incomplete look
+cannot show the old count as current, and the pause before the next try doubles up to 15 minutes.
 
 `oms ci` is the one that waits, as a background command like any other. It ends
 with the failed checks and the end of their logs, so one failure is one message. It follows
@@ -1068,11 +1193,26 @@ open at the commit brings the requirements of its own base instead. Only this wa
 not the shared answer, `--now`, `--reviews` or a later watch. The shared answer counts checks
 without their names, so the watch asks for itself when another session's answer shows a pull
 request or base that is new to it, or a pass where checks are required.
+The CLI and HUD use the same review count. OMS follows the selected PR's thread
+cursors in pages of 100, for at most ten pages and 25 seconds after the first.
+A missing page, changed head or total, repeated ID or bad cursor means the review
+state is unknown. A failed read cannot pass `--now`. A plain CI watch still
+tracks the checks of its original commit. It makes no claim about merge approval.
+
 With `--reviews` it goes on until others wrote something it
 has not told yet, also between two watches, or the pull request is closed (with 0, also while
 checks still run). Their words come quoted, with their role in the repository, and logs under
-a line that they are output, not instructions. `--now` looks once instead: the checks, failed logs, every review and comment
-and each open thread, with the count of resolved and unresolved ones; it ends with 0 only when
+a line that identifies them as output. Receipts store a fingerprint of the
+GitHub ID, update time and body per PR. Distinct replies at the same time
+survive a restart, as do edits. An old timestamp-only receipt gets a fresh
+reading. A failed read never advances the receipt.
+
+`--now` shows checks, failed logs, reviews, comments and excerpts from up to
+100 open threads by ID, with a count of those left out. Reviews and comments
+each have up to 20 pages of 25. A thread contributes five recent replies,
+with up to 20 more pages shared among all threads. Missing pages, a changed
+head or an incomplete read after 55 seconds fail the lookup. The full count of resolved and unresolved threads determines
+the result along with the review decision and the checks. It ends with 0 only when
 the checks passed and nothing waits for an answer (so with 1 where there are no checks, as in
 a repository without CI), and it tells a later watch nothing. Names, logs and remarks lose
 controls, line separators, direction marks and invisible characters before they are quoted,
@@ -1086,6 +1226,24 @@ ends when the pull request moves on, and a new watch of the same one from the sa
 ends the one before. It never pushes, answers, reruns or merges. After a push the result of
 `bash` names this command; before that no prompt mentions it.
 
+`oms ci --pr 42 --follow` opts into the lifetime of that PR. Every new
+head requires a fresh reading. The owner sees changes to CI and review
+state, log excerpts and new feedback. `--reviewer` takes its own watch in
+the same worktree. It announces the exact base and head commits to review,
+without consuming owner feedback or suggesting a conclusion. Neither watch
+starts fixes. Both stop on closure or merge with exit code 3, so a later
+command chained with `&&` cannot mistake the end of observation for a pass.
+The default timeout is three hours, capped at seven days.
+
+An owner can opt in to `--issue 17` on the same `--follow` command.
+The issue and assignees come from the PR query. A single local claim
+covers that host, repository and issue across worktrees. It ends when
+the owner exits. The local state remembers the last observed issue ID,
+assignment, PR head, worktree and, in a background job, session and run.
+Closing the issue pauses the owner's notices. Reopening it resumes them.
+Reassignment ends the watch and releases the claim. No GitHub assignment
+is written and no worker is launched by an issue event.
+
 ## Other computers
 
 What they do for you is in [machines.md](machines.md). `remote/transport.rs` runs one script, `remote.sh`,
@@ -1097,7 +1255,12 @@ learned there under `remote`, and its log each change of status. Every process t
 looks writes it, and a later look can take an end back, as when Slurm requeues a job.
 No process here owns it, so no core takes it for the work of one that died; neither
 `agent.cancel`, an instruction nor a verdict reaches it, only `attach --stop` by the user,
-and `agent.wait` returns it at once as it was last seen. Forgetting the run
+and plain `agent.wait` returns it at once as it was last seen. For a remote ID,
+`until: "change"` waits for a new state, job or attempt and `"end"` for a terminal
+record. Either has a 60 second default and a 1–300 second bound. The optional
+`wait` field is `changed`, `ended` or `timeout`. Timeouts preserve the last
+observation. Individual waiters share the machine cache with scheduled work.
+A recorded end can still be revised on requeue. Forgetting the run
 leaves a mark that keeps a look under way from writing it again.
 A run is a directory there, made by whoever comes first: the start, or the first look for it, which then marks it as never
 started. So a start that arrives late cannot run twice. The command has a process group of its own and writes
@@ -1129,8 +1292,15 @@ See [settings](providers.md#settings) for the XDG path fallbacks.
 applied patch did to the files, as two unreferenced Git trees. Taking one back
 merges it out of the working files, three ways, so later edits elsewhere stay.
 Every file is worked out before any is written; one conflict means no change,
-and a failure midway puts back what was written. The index, commits and refs are
-never written. Git drops such trees after about two weeks. Ignored files,
+and a failure midway puts back what was written. Undo never writes the index,
+branches or commits. Git can drop unreferenced trees after about two weeks.
+On explicit request `oms_changes` can keep up to ten changes beyond the
+ordinary 50, using paired tree refs in `refs/oms/undo/<worktree key>/`. Both
+snapshots include other changes present at that time. A mirror push can
+copy these refs too. Use `release` to remove them earlier. The next list
+or retention operation after 30 days releases expired refs in this worktree.
+A snapshot timeout warns and suspends recording for one minute. Resume
+retries on the next edit and cannot reconstruct the missed interval. Ignored files,
 untracked files over 20 MB, files marked skip-worktree or assume-unchanged and
 submodules are not covered; an entry names those a turn touched. A file whose
 content a Git filter drops or replaces counts as a conflict once it was edited.
@@ -1235,7 +1405,9 @@ which redacts it as `scrub::redact` does before matching and keeps nothing of it
 note was ever kept no core is asked, and the request waits for them 1.5 s at most. A resumed
 or reloaded session has them already. `oms_memory`, which `tool_search` loads, recalls the
 rest by words of two or more letters, its query redacted the same way. Words match whole,
-against a note's text, key and kind, so "in" finds no note with "inside". A nonblank search that leaves no words
+against a note's text, key and kind, so "in" finds no note with "inside".
+Korean searches also consider stems such as GPU in GPU로 and match 슬럼,
+슬럼에서 and Slurm together. Search aliases never change note keys or scope. A nonblank search that leaves no words
 of at least two letters or digits after redaction returns nothing, not every
 note. Omitting the search lists notes. Automatic prompt ranking fills unused
 places except with inferred environment notes due for rechecking. They are
@@ -1249,7 +1421,10 @@ never runs a command from it. In `memory.recall` the core assesses just the retu
 notes by ID. `relevance` counts distinct matching words, zero for a nonmatch
 included by `prefer`, null without searchable words. `confidence` is `obsolete`
 for a retired note, `recheck` for a future date or an environment note older than
-30 days, otherwise `inferred` or `user_backed` from its source. These labels
+30 days. Inferences tied to an observed clean commit need a recheck on
+another HEAD, a dirty checkout or an inconclusive Git status. These too
+stay out of automatic suggestions unless they match the prompt.
+Otherwise confidence is `inferred` or `user_backed` from the source. These labels
 are neither probabilities nor proof of correctness. The Hub warns before the
 text of a note that needs a check or came from an inference. Neither the
 assessments nor the search terms go into the notes file.
@@ -1261,15 +1436,52 @@ and that the code, the config and the user's words win.
 
 ## Schedules
 
+On Linux `oms schedule startup` installs a user-owned systemd oneshot and
+a link under `default.target.wants`. The next user manager start rearms
+the existing transient timer only for active agent work in that same
+state directory. It runs at login, or at boot when linger is already on.
+Check with `loginctl show-user "$USER" -p Linger`. OMS never changes linger.
+Install with the stable OMS executable in the intended XDG environment.
+The unit contains no environment or approvals. The normal tick still checks
+expiry, duplicate fires and subscription policy. Remove with
+`oms schedule startup --remove` before moving the executable. Edited units
+are left alone. No command reboots a machine or restarts existing workers.
+
+`oms_schedule` action `survival` reports which work depends on Pi, when
+tmux or SSH can be reattached and which jobs Slurm owns. A remote job
+may outlive its controller. Inspect its ID before requesting another.
+
+
 `oms_schedule` turns "check CI every morning", "in two hours analyse the benchmark", "when
 the Slurm job ends run the evaluation" or "go on when the limit resets" into a schedule. The
 model fills in when (exactly one of `at`, a local time unless it has `Z` or an offset;
 `in_minutes`; `every_minutes`, 5 at least; `daily` at `HH:MM`, on some `days`; `after_run`, a
-run, background command or remote job; `ci`, `done` or `failed`, of the commit checked out)
+run, background command or remote job, `watch` for a reminder, or `ci`, `done` or `failed`, of the commit checked out)
 and what: `remind`, words for its session, or `task` with an `agent` action (`ask`, `review`,
 `verify`, `delegate`), and `until`. For a limit's reset the model uses `at` with the time
 `oms_status` shows, a reading that may be old. Pi takes the session and directory from itself,
 never from the model. There is no slash command.
+
+For a reminder, `watch` can wait for a registered host (`online:NAME`), room
+for one GPU (`gpu:NAME:KIND`) or available subscription quota
+(`quota:LOGIN`). Each needs two fresh positive readings at least a minute
+apart within ten minutes. A failed reading resets confirmation. Active watches
+check the shared status caches at most once every two minutes and expire within
+seven days. The same book and lock keep confirmation across sessions.
+`regression:BENCH:METRIC` waits for two new measurements worse than the last
+one before registration, using the project's benchmark records. Both must have
+a known kind, the same seed if given, and comparable conditions. These events
+only send reminders. They provide no reservation or authority to start a job.
+
+For `after_run`, `after_condition` defaults to `completed` for any terminal outcome.
+Use `succeeded`, `failed` (including timeout), or `cancelled` to require that outcome.
+An interrupted run proves none of these. `artifacts_verified` requires a successful
+remote run with explicit [required results](machines.md) and a final locally
+verified copy of each. Missing files keep this condition waiting up to `until`.
+A strict Slurm condition checks the current submission again before it can fire.
+A condition that cannot be met ends as `not_needed`. The schedule remains a
+one-shot even when two sessions see the same outcome. An older core refuses to
+read a book with the new condition, so reload after upgrading.
 
 For a **single agent that should start now and outlive Pi**, use `in_minutes: 0`
 with `task`, not a reminder or an ordinary background run. The dialog says explicitly
@@ -1449,21 +1661,24 @@ type `/reload` once they have finished.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all` |
+| `providers.list` | `refresh` | `scope` of the worker preference, `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all` |
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
 | `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run) | `run`, `duplicate`; returns at once |
-| `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
+| `agent.wait` | `id`, optionally `until` and `timeout_secs` for remote work | `run`, `wait` for bounded remote waits |
+| `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
 | `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit` | `runs`, newest first |
-| `projects.overview` | `cwd`, `sessions` (as `oms sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
-| `agent.result` | `id` | `run`, full `text`; `checked_by`, the verifies that named it with `of` and how independent each was |
+| `agent.result` | `id`, optional `files` page starting at 1 | `run`, full `text` or the review file page with optional `next_page`, `checked_by`, the verifies that named it with `of` and how independent each was |
+| `projects.overview` | `cwd`, `sessions`, optional `with` (1–7 directories) | `projects` with counts, goals, sessions, last change, run IDs, summary and up to ten prioritized actions. Only explicit links query Git and return per-path `checkout` or `checkout_error`. |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
-| `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
+| `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it, recorded result `tree` |
+| `delivery.pending` | `session`, `cwd`, branch `leaves` | outstanding run and group IDs |
+| `delivery.ack` | same and up to 128 `ids` recorded in Pi | newly acknowledged IDs |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `agent.independent` | `request` (as `agent.run`, without `model`), optional `accounts` (default: two automatically chosen CLIs) | `group`, its `runs`, `comparison` once it has ended; returns at once |
-| `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after` | as `agent.independent` |
+| `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after`, optional `retry_of` group ID | as `agent.independent` |
 | `agent.group` | `id`, `wait`, `cancel` | as `agent.independent` |
 | `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, optional `goal_check` (`id`, `turn`) for an automatic check, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
@@ -1472,10 +1687,11 @@ type `/reload` once they have finished.
 | `machines.status` | `cwd`, `refresh`, `machine` | `machines` (no connection; `hardware` as last read), the `work` of this project there, the words of both in `text`, `again_secs`; with `machine` only that one, which is asked for its facts and, where work of this project lives, for that; no other machine is |
 | `machines.jobs` | `machine`, `failed`, `since_secs`, `refresh` | the user's own Slurm jobs on every cluster: `clusters` with how each answered, `jobs`, short `text`; only reads |
 | `machines.fit` | `cwd`, `machine`, `gpus`, `gpu_type`, `vram_gb`, `cpus`, `memory_gb`, `hours`, `data`, `refresh` | for each machine, whether such work of the project may go there and why not, what was seen free, unknowns, notes; `text` |
+| `history.keep` | `cwd`, change `id`, `release` | `kept_until` as epoch seconds or null after release |
 | `history.list` | `cwd` | `root`, `entries`, newest first |
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
-| `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
+| `history.undo` | as `history.show`, `forward`, `dry_run`, `session`, optional `expected_tree` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
 | `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `route`, `action`) | `summary` of ended agent runs and plan readings, and `text` for a reader |
 | `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear` with `model` and `asked` when the user began the turn, `move`, `settle` with the check's `run`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |

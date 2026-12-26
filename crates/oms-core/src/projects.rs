@@ -7,7 +7,8 @@ use crate::{
     remote,
     runs::orphaned,
     store::Store,
-    types::{Action, RunRecord, RunStatus},
+    types::{Action, Failure, Result as CoreResult, RunRecord, RunStatus},
+    workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -76,6 +77,68 @@ pub struct Session {
 }
 
 #[derive(Debug, Serialize)]
+pub struct Attention {
+    pub priority: u8,
+    pub id: String,
+    pub at: i64,
+    pub next: &'static str,
+    pub line: String,
+}
+
+/// Decisions only. Never copy task text, paths, commands or worker output
+/// into another project's summary. Keep the most urgent rows as we scan.
+fn observe(g: &mut Gathered, run: &RunRecord, recent: bool, now: i64) {
+    let (priority, next) = if waits(run) {
+        (
+            1,
+            if run.verified.as_ref().is_some_and(|v| !v.passed) {
+                "inspect failed verification"
+            } else {
+                "review patch"
+            },
+        )
+    } else if recent && failed(run.status) {
+        (
+            2,
+            if run.patch.is_some() {
+                "inspect partial patch"
+            } else {
+                "inspect failure"
+            },
+        )
+    } else if run.status == RunStatus::Waiting && run.resume_at.is_some() {
+        (3, "check usage reset")
+    } else if run.status.is_live() {
+        (
+            4,
+            if run.remote.is_some() {
+                "check remote job"
+            } else {
+                "view progress"
+            },
+        )
+    } else if recent && run.remote.as_ref().is_some_and(|r| !r.results.is_empty()) {
+        (5, "check collected files")
+    } else {
+        return;
+    };
+    let at = run.finished_at.unwrap_or(run.created_at);
+    g.actions.push(Attention {
+        priority,
+        id: run.id.clone(),
+        at,
+        next,
+        line: format!("{} · {} · {}", next, ago(now - at), run.id),
+    });
+    rank(&mut g.actions);
+}
+
+fn rank(actions: &mut Vec<Attention>) {
+    actions.sort_by_key(|a| (a.priority, a.at));
+    actions.truncate(10);
+}
+
+#[derive(Debug, Serialize)]
 pub struct Project {
     /// The main worktree, or the directory outside Git; the [`key`] of a remote job's
     /// project that is not seen here.
@@ -94,6 +157,11 @@ pub struct Project {
     pub changes: u32,
     /// All of it in one line, for the Hub and the terminal.
     pub summary: String,
+    pub actions: Vec<Attention>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout: Option<workspace::Overview>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checkout_error: Option<String>,
     /// Linked worktrees with runs, for the summary.
     #[serde(skip)]
     worktrees: u32,
@@ -276,6 +344,7 @@ struct At {
 
 #[derive(Default)]
 struct Gathered {
+    actions: Vec<Attention>,
     /// Of a remote job's project, whose root is not known.
     name: Option<String>,
     counts: Counts,
@@ -293,15 +362,78 @@ struct Gathered {
 /// Every project with something in the last week, or a session; those that wait
 /// for the user first, then the most recently active.
 pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> Vec<Project> {
-    let mut all: BTreeMap<PathBuf, Gathered> = BTreeMap::new();
+    gather(store, cwd, sessions, now, &BTreeSet::new())
+}
+
+/// A request-scoped set. Git is queried only for explicitly linked checkouts.
+/// Separate a linked worktree's evidence from its main checkout in this view.
+pub async fn linked(
+    store: &Store,
+    cwd: &str,
+    sessions: Vec<Session>,
+    paths: &[PathBuf],
+) -> CoreResult<Vec<Project>> {
+    if paths.is_empty() || paths.len() > 7 {
+        return Err(Failure::invalid("link one to seven additional directories"));
+    }
+    let here = Path::new(cwd);
+    let mut roots = BTreeSet::new();
+    for path in std::iter::once(here).chain(paths.iter().map(PathBuf::as_path)) {
+        let path = here.join(path);
+        let real = path.canonicalize().unwrap_or_else(|_| clean(&path));
+        if !real.is_dir() {
+            roots.insert(real);
+            continue;
+        }
+        let (main, linked) = find(&real);
+        roots.insert(linked.unwrap_or(main));
+    }
+    let work = store.clone();
+    let cwd = cwd.to_string();
+    let mut all =
+        crate::blocking(move || Ok(gather(&work, &cwd, sessions, crate::now(), &roots))).await?;
+    for p in &mut all {
+        match workspace::overview(Path::new(&p.root)).await {
+            Ok(state) if state.name.is_some() => p.checkout = Some(state),
+            Ok(_) => p.checkout_error = Some("not a Git checkout".into()),
+            Err(e) => p.checkout_error = Some(e.message),
+        }
+    }
+    Ok(all)
+}
+
+fn gather(
+    store: &Store,
+    cwd: &str,
+    sessions: Vec<Session>,
+    now: i64,
+    roots: &BTreeSet<PathBuf>,
+) -> Vec<Project> {
+    let separate = !roots.is_empty();
+    let scope = |path: &Path| {
+        if !separate {
+            return place(path).0;
+        }
+        let (main, linked) = find(path);
+        linked.unwrap_or(main)
+    };
+    let mut all: BTreeMap<PathBuf, Gathered> = roots
+        .iter()
+        .map(|r| (r.clone(), Gathered::default()))
+        .collect();
     for mut run in store.recent(now - WEEK) {
         orphaned(&mut run);
-        let (root, worktree) = home(&run);
+        let (root, worktree) = if separate && run.remote.is_none() {
+            (scope(Path::new(&run.cwd)), None)
+        } else {
+            home(&run)
+        };
         let g = all.entry(root).or_default();
         g.name = run.remote.as_ref().map(|job| job.project.clone());
         g.active_at = g.active_at.max(run.finished_at.unwrap_or(run.created_at));
         let recent = run.finished_at.is_some_and(|at| at >= now - DAY);
         count(&mut g.counts, &run, recent);
+        observe(g, &run, recent, now);
         g.worktrees.extend(worktree);
         let ids = if run.status.is_live() {
             Some(&mut g.ids.live)
@@ -315,7 +447,7 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
         }
     }
     for (aim, fresh) in goals(store) {
-        let g = all.entry(place(Path::new(&aim.cwd)).0).or_default();
+        let g = all.entry(scope(Path::new(&aim.cwd))).or_default();
         match aim.state {
             State::Active => g.goals.active += 1,
             State::Paused => {
@@ -330,15 +462,13 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
         }
     }
     for session in sessions {
-        let g = all
-            .entry(place(Path::new(&session.directory)).0)
-            .or_default();
+        let g = all.entry(scope(Path::new(&session.directory))).or_default();
         g.active_at = g.active_at.max(session.used_at);
         g.sessions.push(session);
     }
     // Last, as sessions list projects too; a change alone lists none.
-    for changes in changes(store, |root| all.contains_key(&place(root).0)) {
-        let Some(g) = all.get_mut(&place(&changes.root).0) else {
+    for changes in changes(store, |root| all.contains_key(&scope(root))) {
+        let Some(g) = all.get_mut(&scope(&changes.root)) else {
             continue;
         };
         let at = changes.entries.iter().map(|e| e.at);
@@ -351,7 +481,7 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
     all.retain(|root, g| {
         let open = !g.ids.live.is_empty() || !g.sessions.is_empty() || g.counts.patches > 0;
         let open = open || g.goals.active + g.goals.paused > 0;
-        open || !root.starts_with(&scratch) || root.exists()
+        roots.contains(root) || open || !root.starts_with(&scratch) || root.exists()
     });
     // A remote job joins its project here, by the key both have and not by a name that
     // another may have too.
@@ -365,11 +495,16 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
         let away = all.remove(&name).unwrap_or_default();
         let g = all.entry(local.clone()).or_default();
         merge(&mut g.counts, &away.counts);
+        g.actions.extend(away.actions);
+        rank(&mut g.actions);
         g.ids.live.extend(away.ids.live);
         g.ids.failed.extend(away.ids.failed);
         g.active_at = g.active_at.max(away.active_at);
     }
-    let here = place(Path::new(cwd)).0;
+    let here = scope(Path::new(cwd));
+    if separate {
+        all.retain(|root, _| roots.contains(root));
+    }
     let mut projects: Vec<Project> = all
         .into_iter()
         .map(|(root, g)| {
@@ -393,6 +528,9 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
                 changed_at: g.changed_at,
                 changes: g.changes,
                 summary: String::new(),
+                actions: g.actions,
+                checkout: None,
+                checkout_error: None,
                 active_at: g.active_at,
             }
         })

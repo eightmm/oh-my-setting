@@ -520,7 +520,8 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     // A result of the run itself also has the number, by its path there or here; one whose
     // path does not name the run has not: others write there too.
     let write = |to: &str, speed: u32| {
-        let json = format!(r#"{{"speed": {speed}, "hardware": {{"gpu_model": "A100"}}}}"#);
+        let json =
+            format!(r#"{{"size": 42, "speed": {speed}, "hardware": {{"gpu_model": "A100"}}}}"#);
         let command = format!("mkdir -p out/$OMS_RUN && echo '{json}' >{to}");
         let done = rig.cli(&["on", "lab", "--", &command]);
         let text = err(&done);
@@ -541,6 +542,28 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         (json!(7.0), &json!("A100")),
         "{done:?}"
     );
+    for _ in 0..2 {
+        let batch = bench(
+            &rig,
+            &[
+                "combined",
+                "--metric",
+                "speed",
+                "--metric",
+                "size:lower:MB",
+                "--from",
+                &own,
+                "--meta",
+                &format!("out/{own}/a.json"),
+            ],
+        );
+        assert!(batch.status.success(), "{batch:?}");
+    }
+    let rows = records(&rig, "combined");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["value"], 42.0);
+    assert_eq!(rows[1]["from"], own);
+    assert!(Path::new(rows[1]["manifest"].as_str().unwrap()).is_file());
     let shared = write("./out/a.json", 8);
     let (done, _, _) = speed(&shared, "out/a.json");
     let why = format!("nobody can tell that {shared} wrote");
@@ -749,4 +772,156 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
             .contains("quality dataset=casf "),
         "{listed}"
     );
+}
+
+#[test]
+fn a_report_records_multiple_metrics_from_one_execution_and_marks_partial_batches() {
+    let rig = Rig::new();
+    let read = |text: &str| {
+        rig.put("input.json", text);
+        bench(
+            &rig,
+            &[
+                "--json",
+                "train",
+                "--metric",
+                "ms:lower:ms:speed",
+                "--metric",
+                "auc:higher::quality",
+                "--meta",
+                "../report.json",
+                "--",
+                "echo x >> ../calls; cp ../input.json ../report.json; echo auc=1",
+            ],
+        )
+    };
+    let complete = read(
+        r#"{"metrics":{"ms":8,"auc":0.8},"experiment_id":"x","mlflow_run_id":"xyz","runtime":{"compiler":"test"}}"#,
+    );
+    assert!(complete.status.success(), "{complete:?}");
+    let rows = records(&rig, "train");
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&complete.stdout).unwrap(),
+        rows
+    );
+    assert!(err(&complete).contains("auc=1"));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["unit"], " ms");
+    assert_eq!(rows[0]["lower"], true);
+    assert_eq!(rows[1]["kind"], "quality");
+    assert_eq!(rows[1]["value"], 0.8);
+    assert!(rows[0]["local_id"].is_string());
+    assert_eq!(rows[0]["local_id"], rows[1]["local_id"]);
+    assert!(rows.iter().all(|r| r["experiment_id"] == "x"
+        && r["mlflow_run_id"] == "xyz"
+        && r["conditions"]["compiler"] == "test"));
+    assert_eq!(rig.json(&["bench"])[0]["runs"], 1);
+    let incomplete = read(r#"{"metrics":{"ms":6}}"#);
+    assert!(!incomplete.status.success() && err(&incomplete).contains("partial batch"));
+    let rows = records(&rig, "train");
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&incomplete.stdout).unwrap(),
+        &rows[2..]
+    );
+    assert_eq!(rows.len(), 4);
+    assert!(rows[2]["partial"] == true && rows[3]["partial"] == true);
+    assert!(
+        rows[3]["value"].is_null(),
+        "a missing report value must not come from stdout"
+    );
+    assert_eq!(rows[2]["value"], 6.0);
+    assert_eq!(rig.read("calls"), "x\nx\n");
+}
+
+#[test]
+fn comparison_requires_every_metric_and_export_keeps_the_scope_of_the_query() {
+    let rig = Rig::new();
+    let measure = |ms: i32, accuracy: f64, seed: u32| {
+        rig.put(
+            "input.json",
+            &json!({"metrics":{"ms":ms,"accuracy":accuracy},
+            "experiment_id":"x","configuration":{"seed":seed}})
+            .to_string(),
+        );
+        let read = bench(
+            &rig,
+            &[
+                "train",
+                "--metric",
+                "ms:lower:ms",
+                "--metric",
+                "accuracy:higher",
+                "--meta",
+                "../report.json",
+                "--",
+                "cp ../input.json ../report.json",
+            ],
+        );
+        assert!(read.status.success(), "{read:?}");
+        records(&rig, "train").pop().unwrap()["local_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let baseline = measure(100, 0.8, 1);
+    let faster = measure(80, 0.79, 1);
+    let better = measure(80, 0.81, 1);
+    let other = measure(80, 0.9, 2);
+    let compare = |candidate: &str, more: &[&str]| {
+        bench(
+            &rig,
+            &[
+                &[
+                    "train",
+                    "--baseline",
+                    &baseline,
+                    "--candidate",
+                    candidate,
+                    "--target",
+                    "ms=gain:15",
+                    "--target",
+                    "accuracy=min:0.78",
+                ],
+                more,
+            ]
+            .concat(),
+        )
+    };
+    assert!(!compare(&faster, &[]).status.success());
+    let allowed = compare(&faster, &["--target", "accuracy=tolerance:0.011"]);
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert!(compare(&better, &[]).status.success());
+    assert!(!compare(&other, &[]).status.success());
+    assert!(
+        !compare(&better, &["--target", "missing=min:0"])
+            .status
+            .success()
+    );
+    assert!(
+        !compare(&better, &["--target", "ms=max:75"])
+            .status
+            .success()
+    );
+    let find = [
+        "--where",
+        "metric=ms",
+        "--where",
+        "experiment=x",
+        "--where",
+        "seed=2",
+    ];
+    let selected = rig.json(&[&["bench"], &find[..]].concat());
+    assert_eq!(selected.as_array().unwrap().len(), 1);
+    assert_eq!(selected[0]["local_id"], other);
+    let export = bench(&rig, &[&["--csv"], &find[..]].concat());
+    let text = out(&export);
+    assert!(
+        export.status.success() && text.contains(&other) && !text.contains(&faster),
+        "{export:?}"
+    );
+    assert_eq!(text.lines().count(), 2);
+    let odd = bench(&rig, &["=1+2", "--metric", "a", "--", "echo a=2"]);
+    assert!(odd.status.success(), "{odd:?}");
+    let csv = out(&bench(&rig, &["--csv"]));
+    assert!(csv.contains("\"'=1+2\""), "{csv}");
 }

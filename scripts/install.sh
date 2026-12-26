@@ -4,9 +4,10 @@ set -euo pipefail
 
 usage() {
     cat <<'TEXT'
-usage: scripts/install.sh [--pi] [--binary FILE] [--with NAME]... [--without NAME]...
-       scripts/install.sh --uninstall
+usage: scripts/install.sh [--dry-run] [--pi] [--binary FILE] [--with NAME]... [--without NAME]...
+       scripts/install.sh [--dry-run] --uninstall
 
+  --dry-run      show planned changes without building, registering or writing
   --pi           also register the extension in Pi (`pi install`)
   --binary FILE  install this build instead of compiling one
   --with NAME    also install a tested Pi package (needs pi and node); repeat for more
@@ -38,7 +39,7 @@ config=$(xdg "${XDG_CONFIG_HOME-}" .config)
 agent=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
 agent=${agent/#"~/"/"$HOME/"} # as Pi does
 ops=()
-register=0 uninstall=0 built=
+register=0 uninstall=0 preview=0 built=
 pin() { # the tested packages: one line each
     case $1 in
     lsp) echo npm:@ian-pascoe/pi-lsp@0.15.6 ;;
@@ -49,6 +50,7 @@ pin() { # the tested packages: one line each
 }
 while [ $# -gt 0 ]; do
     case $1 in
+    --dry-run) preview=1 ;;
     --pi) register=1 ;;
     --uninstall) uninstall=1 ;;
     --binary) built=${2:?--binary needs a file}; shift ;;
@@ -134,6 +136,12 @@ package() { # with|without SOURCE LABEL
             "and one may be yours; left alone; keep one and try again"
         failed=1; return
     fi
+    if [ "$preview" = 1 ]; then
+        local target=absent
+        if [ "$act" = with ]; then target=$src; fi
+        printf '%s (%s) %s -> %s\n' "$agent/settings.json" "$label" "${have:-absent}" "$target"
+        return
+    fi
     if [ "$act" = with ] && [ "$have" = "$src" ]; then
         if ! versioned "$src" ||
             grep -qF -- "/${name#npm:}/" <<<"$(broken)"; then
@@ -196,6 +204,12 @@ if [ "$uninstall" = 1 ]; then
             echo "kept the Pi packages this script installed (no pi or node on PATH): $owned"
         fi
     fi
+    if [ "$preview" = 1 ]; then
+        printf 'Remove if installed %s\n' "$bin" "$alias_bin" "$pi_dir"
+        echo "$agent/settings.json would drop the OMS extension if Pi is available"
+        echo "Stop the OMS user timer if present. Keep $config and $state"
+        exit "$failed"
+    fi
     if [ -d "$pi_dir" ] && command -v pi >/dev/null; then
         pi remove "$pi_dir" >/dev/null 2>&1 || true
     fi
@@ -228,6 +242,21 @@ if [ ${#ops[@]} -gt 0 ] && [ "$register" = 0 ] && [ -z "$built" ]; then
     packages "${ops[@]}"
     exit "$failed"
 fi
+if [ "$preview" = 1 ]; then
+    [ -z "$built" ] || core "$built" || { echo "not an OMS build: $built" >&2; exit 1; }
+    for dest in "$bin" "$alias_bin" "$pi_dir"; do
+        if exists "$dest"; then echo "Update $dest"; else echo "Create $dest"; fi
+    done
+    echo "Keep configuration contents in $config/config.toml"
+    if [ -f "$config-v2/config.toml" ] && ! exists "$config/config.toml"; then
+        echo "Link $config/config.toml -> $config-v2/config.toml"
+    fi
+    if [ -d "$state-v2" ] && ! exists "$state"; then echo "Link $state -> $state-v2"; fi
+    if [ "$pi_dir" != "$share/pi" ] && ! exists "$share/pi"; then echo "Link $share/pi -> $pi_dir"; fi
+    if [ "$register" = 1 ]; then echo "$agent/settings.json would register $pi_dir through Pi"; fi
+    [ ${#ops[@]} = 0 ] || packages "${ops[@]}"
+    exit "$failed"
+fi
 if [ -z "$built" ]; then
     cargo build --release --locked --manifest-path "$root/Cargo.toml" -p oms-cli
     built=${CARGO_TARGET_DIR:-$root/target}/release/oms
@@ -244,7 +273,8 @@ if [ "$pi_dir" != "$share/pi" ] && ! exists "$share/pi"; then ln -sT "$pi_dir" "
 stage=$(mktemp -d "$bin.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
 bundle=$(mktemp -d "$pi_dir.XXXXXXXX")
-trap 'rm -rf "$stage" "$bundle" "$bundle.old"' EXIT
+if exists "$bundle.old"; then rmdir "$bundle"; conflict "$bundle.old"; fi
+trap 'rm -rf "$stage" "$bundle"' EXIT
 install -m 755 "$built" "$stage/oms"
 ln -s oms "$stage/oms-v2"
 cp -R "$root/extensions/pi/package.json" "$root/extensions/pi/src" "$bundle/"
@@ -256,16 +286,41 @@ if [ "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" = "$root" ]; then
     [ -z "$changed" ] || revision=$revision+dirty
 fi
 echo "$revision" >"$bundle/revision"
+# Preserve both old command names before replacing either. Pi owns settings.json.
+# Never snapshot its contents or overwrite a concurrent change to those settings.
+if exists "$bin"; then cp -a "$bin" "$stage/previous"; fi
+if exists "$alias_bin"; then cp -a "$alias_bin" "$stage/alias"; fi
+rollback() {
+    local rc=$?
+    trap - EXIT
+    set +e
+    echo "Installation failed. Restoring OMS files. Check registration with pi list." >&2
+    if exists "$bundle.old"; then
+        if ! exists "$bundle"; then mv -T "$pi_dir" "$bundle"; fi
+        mv -T "$bundle.old" "$pi_dir" || { echo "Previous extension kept at $bundle.old" >&2; exit "$rc"; }
+    elif ! exists "$bundle"; then
+        mv -T "$pi_dir" "$bundle"
+    fi
+    for dest in "$bin" "$alias_bin"; do
+        backup=$stage/previous
+        if [ "$dest" = "$alias_bin" ]; then backup=$stage/alias; fi
+        if exists "$backup"; then
+            mv -fT "$backup" "$dest" || { echo "Previous command kept at $backup" >&2; exit "$rc"; }
+        else
+            rm -f "$dest"
+        fi
+    done
+    rm -rf "$stage" "$bundle"
+    exit "$rc"
+}
+trap rollback EXIT
 mv -fT "$stage/oms" "$bin"
 mv -fT "$stage/oms-v2" "$alias_bin"
 if exists "$pi_dir"; then mv -T "$pi_dir" "$bundle.old"; fi
 mv -T "$bundle" "$pi_dir"
-rm -rf "$bundle.old"
+if [ "$register" = 1 ]; then pi install "$pi_dir"; fi
+trap 'rm -rf "$stage" "$bundle.old"' EXIT
 echo "Installed $("$bin" --version) to $bin"
-if [ "$register" = 1 ]; then
-    pi install "$pi_dir"
-else
-    echo "To use it in Pi: pi install $pi_dir"
-fi
+if [ "$register" != 1 ]; then echo "To use it in Pi: pi install $pi_dir"; fi
 [ ${#ops[@]} = 0 ] || packages "${ops[@]}"
 exit "$failed"

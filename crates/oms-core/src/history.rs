@@ -1,6 +1,6 @@
 //! What each turn changed, so that one change can be shown, taken back or put in
-//! again without touching the rest. Both states are unreferenced Git trees. The
-//! user's index, commits and refs are never written, only working files.
+//! again without touching the rest. Both states are Git trees. Explicit retention
+//! uses private refs below refs/oms/undo, never branches or the index.
 use crate::{
     scrub,
     store::{self, Store},
@@ -68,6 +68,8 @@ pub struct Entry {
     /// Git has dropped its files. Looked up for each list.
     #[serde(default)]
     pub gone: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept_until: Option<i64>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -142,6 +144,8 @@ pub struct Request {
     pub id: String,
     /// All when empty; a directory stands for what is below it.
     pub files: Vec<String>,
+    /// The worker result tree that the user reviewed in the Hub.
+    pub expected_tree: Option<String>,
     /// Put the change in instead of taking it back.
     pub forward: bool,
     pub dry_run: bool,
@@ -152,7 +156,7 @@ pub struct Request {
 pub struct Step {
     pub label: String,
     pub(crate) check: Integration,
-    before: String,
+    pub(crate) before: String,
     pub(crate) after: String,
     by_tool: HashSet<String>,
     left_out: Vec<String>,
@@ -345,7 +349,12 @@ impl History {
     }
 
     fn save(&self, mut entries: Vec<Entry>) -> Result<()> {
-        entries.drain(..entries.len().saturating_sub(KEEP));
+        let skip = entries.len().saturating_sub(KEEP);
+        let mut at = 0;
+        entries.retain(|e| {
+            at += 1;
+            at > skip || e.kept_until.is_some()
+        });
         let saved = Saved {
             root: self.root.clone(),
             entries,
@@ -365,6 +374,15 @@ impl History {
             let in_use =
                 path.extension() == Some("lock".as_ref()) && path.with_extension("json").exists();
             if old && !in_use {
+                // Only a core in that checkout can release its expired refs.
+                if path.extension() == Some("json".as_ref())
+                    && fs::read(&path)
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
+                        .is_some_and(|s| s.entries.iter().any(|e| e.kept_until.is_some()))
+                {
+                    continue;
+                }
                 drop(Temp(path));
             }
         }
@@ -399,8 +417,92 @@ impl History {
         Ok(entry)
     }
 
+    /// One transaction per pair. Creation refuses occupied names, deletion
+    /// checks both object ids. Never follow a symbolic reference on either path.
+    async fn retain_trees(&self, e: &Entry, keep: bool) -> Result<()> {
+        let valid =
+            |oid: &str| matches!(oid.len(), 40 | 64) && oid.bytes().all(|c| c.is_ascii_hexdigit());
+        if !valid(&e.before)
+            || !valid(&e.after)
+            || !e.id.starts_with('c')
+            || !e.id[1..].bytes().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(Failure::invalid("invalid checkpoint record"));
+        }
+        let name = format!("refs/oms/undo/{}/{}", self.key, e.id);
+        let op = if keep { "create" } else { "delete" };
+        let mut input = String::new();
+        for (side, oid) in [("before", &e.before), ("after", &e.after)] {
+            input.push_str(&format!("{op} {name}/{side} {oid}\n"));
+        }
+        git_with(
+            &self.root,
+            &["update-ref", "--no-deref", "--stdin"],
+            &[],
+            input.into_bytes(),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Expiry is lazy. A read must not silently renew an expired checkpoint.
+    async fn expire(&self, entries: &mut [Entry]) -> Result<()> {
+        let now = crate::now();
+        for at in 0..entries.len() {
+            if entries[at].kept_until.is_some_and(|end| end <= now) {
+                self.retain_trees(&entries[at], false).await?;
+                entries[at].kept_until = None;
+                if let Err(err) = self.save(entries.to_vec()) {
+                    self.retain_trees(&entries[at], true).await?;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn keep(&self, id: &str, release: bool) -> Result<Option<i64>> {
+        let _held = self.lock().await?;
+        let mut entries = self.load();
+        self.expire(&mut entries).await?;
+        let at = entries
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or_else(|| Failure::invalid("unknown change in this worktree"))?;
+        if !release
+            && entries[at].kept_until.is_none()
+            && entries.iter().filter(|e| e.kept_until.is_some()).count() >= 10
+        {
+            return Err(Failure::invalid(
+                "ten changes already kept; release one first",
+            ));
+        }
+        let old = entries[at].clone();
+        let until = (!release).then(|| crate::now() + 30 * 86400);
+        let changed = old.kept_until.is_some() == release;
+        if changed {
+            self.retain_trees(&old, !release).await?;
+        }
+        entries[at].kept_until = until;
+        if let Err(error) = self.save(entries) {
+            if changed {
+                self.retain_trees(&old, release).await?;
+            }
+            return Err(error);
+        }
+        Ok(until)
+    }
+
     pub async fn list(&self) -> Result<List> {
         let mut entries = self.load();
+        if entries
+            .iter()
+            .any(|e| e.kept_until.is_some_and(|end| end <= crate::now()))
+        {
+            let _held = self.lock().await?;
+            entries = self.load();
+            self.expire(&mut entries).await?;
+        }
         entries.reverse();
         let names = entries.iter().flat_map(|e| [&e.before, &e.after]);
         let names: String = names.map(|tree| format!("{tree}\n")).collect();
@@ -487,6 +589,7 @@ impl History {
             files,
             left_out,
             gone: false,
+            kept_until: None,
         };
         let _lock = self.lock().await?;
         recorded.entry = Some(self.add(entry)?);
@@ -633,7 +736,24 @@ impl History {
     }
 
     /// The step behind a worker's patch: from the snapshot its copy started with.
-    pub async fn patched(&self, label: String, base: &str, patch: &Path) -> Result<Step> {
+    pub async fn patched(
+        &self,
+        owner: Option<&str>,
+        label: String,
+        base: &str,
+        patch: &Path,
+    ) -> Result<Step> {
+        // Clones can resolve exactly the same base, and linked worktrees share
+        // every object. Neither proves this is the destination the run owned.
+        let owner = owner.ok_or_else(|| {
+            Failure::invalid("this patch has no recorded worktree; inspect its run before using it")
+        })?;
+        if Path::new(owner) != self.root {
+            return Err(Failure::invalid(format!(
+                "this patch belongs to another worktree; inspect or apply it from {}",
+                crate::scrub::visible(owner, false)
+            )));
+        }
         let before = tree(&self.root, base.trim()).await.map_err(|_| {
             Failure::invalid(format!(
                 "this run started from files that {} does not have: it worked in another \
@@ -710,19 +830,37 @@ impl History {
             .collect()
     }
 
-    pub async fn show(&self, mut step: Step, files: &[String]) -> Result<Shown> {
-        let rows = self.select(&mut step, files).await?;
-        let (before, after) = self.trees(&rows.iter().collect::<Vec<_>>()).await?;
+    // Rebuild from the immutable pair validated by patched(). Never reopen a
+    // candidate patch path between validation and integration.
+    pub(crate) async fn candidate(&self, step: &Step) -> Result<Temp> {
+        if !self.still_checked(step, false).await {
+            return Err(Failure::invalid(
+                "the original checked patch no longer matches",
+            ));
+        }
+        self.diff(&step.before, &step.after, true).await
+    }
+
+    async fn diff(&self, before: &str, after: &str, binary: bool) -> Result<Temp> {
         // Git writes the file itself: the bytes must arrive unchanged.
         let patch = Temp::new(&self.dir);
         let output = format!("--output={}", patch.0.display());
+        let format = if binary { &["--binary"][..] } else { &[] };
         let args = [
             &PLAIN_NAMES[..],
             &["diff", "--no-renames", &output],
+            format,
             &PATCH[..],
-            &[&before, &after],
+            &[before, after],
         ];
         git(&self.root, &args.concat(), &[]).await?;
+        Ok(patch)
+    }
+
+    pub async fn show(&self, mut step: Step, files: &[String]) -> Result<Shown> {
+        let rows = self.select(&mut step, files).await?;
+        let (before, after) = self.trees(&rows.iter().collect::<Vec<_>>()).await?;
+        let patch = self.diff(&before, &after, false).await?;
         let mut bytes = Vec::new();
         let file = fs::File::open(&patch.0)?;
         let size = file.metadata()?.len();
@@ -773,6 +911,15 @@ impl History {
     /// they are now. What was done later in other places stays.
     pub async fn revert(&self, mut step: Step, request: &Request) -> Result<Outcome> {
         let _lock = self.lock().await?;
+        if request
+            .expected_tree
+            .as_ref()
+            .is_some_and(|expected| *expected != step.after)
+        {
+            return Err(Failure::invalid(
+                "the patch changed, reopen its diff before selecting files",
+            ));
+        }
         // Check the entire batch before selecting an explicit subset to undo.
         if !request.forward && !self.still_checked(&step, false).await {
             return Err(Failure::invalid(
@@ -806,7 +953,7 @@ impl History {
             return Ok(outcome);
         }
         if request.forward && !self.still_checked(&step, true).await {
-            let why = "the integration check does not cover this base and patch; review and check the change again";
+            let why = "the integration check does not cover this base and patch; review and check the change again. Use `oms result ID --recheck COMMAND` for a separate test on a fresh copy";
             if !request.dry_run {
                 return Err(Failure::invalid(why));
             }
@@ -835,6 +982,7 @@ impl History {
             total: jobs.len(),
             left_out: Vec::new(),
             gone: false,
+            kept_until: None,
         })?;
         // Removals first: a file can take the place of a directory.
         jobs.sort_by_key(|job| job.new != Seen::Absent);

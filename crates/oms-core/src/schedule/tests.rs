@@ -46,6 +46,8 @@ fn look(
             now,
             agents: true,
             run,
+            watched: &HashMap::new(),
+            confirmed: &HashMap::new(),
             checks: &checks,
             offset: &new_york,
         },
@@ -233,6 +235,9 @@ fn recovering(_: &str) -> Result<Option<Going>> {
         status: RunStatus::Interrupted,
         live: false,
         why: None,
+        artifacts_verified: false,
+        slurm: false,
+        attempt: None,
         orphan: true,
     }))
 }
@@ -302,6 +307,8 @@ fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
         now: now + 600,
         agents: false,
         run: &nobody,
+        watched: &HashMap::new(),
+        confirmed: &HashMap::new(),
         checks: &checks,
         offset: &new_york,
     };
@@ -324,6 +331,9 @@ fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
             status: RunStatus::Running,
             live: true,
             why: None,
+            artifacts_verified: false,
+            slurm: false,
+            attempt: None,
             orphan: false,
         }))
     };
@@ -380,6 +390,9 @@ fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
             status: RunStatus::Succeeded,
             live: false,
             why: None,
+            artifacts_verified: false,
+            slurm: false,
+            attempt: None,
             orphan: false,
         }))
     };
@@ -435,6 +448,9 @@ fn approval_events_and_expiry() {
             status: RunStatus::Running,
             live: true,
             why: None,
+            artifacts_verified: false,
+            slurm: false,
+            attempt: None,
             orphan: false,
         }))
     };
@@ -445,6 +461,9 @@ fn approval_events_and_expiry() {
             status: RunStatus::Failed,
             live: false,
             why: None,
+            artifacts_verified: false,
+            slurm: false,
+            attempt: None,
             orphan: false,
         }))
     };
@@ -461,6 +480,8 @@ fn approval_events_and_expiry() {
         now,
         agents: false,
         run: &going,
+        watched: &HashMap::new(),
+        confirmed: &HashMap::new(),
         checks: &HashMap::new(),
         offset: &new_york,
     };
@@ -565,4 +586,61 @@ fn ended_schedules_go_with_their_directory_and_past_the_newest_hundred() {
         .unwrap();
     assert_eq!(smallest, now - 1000 + 5);
     assert_eq!(all.len(), 101);
+}
+
+#[test]
+fn a_watch_needs_distinct_recent_positive_readings_across_passes_and_sessions() {
+    let now = 1_800_000_000;
+    let watch = || Add {
+        cwd: std::env::temp_dir().display().to_string(),
+        watch: Some("online:lab".into()),
+        remind: Some("look".into()),
+        ..Add::default()
+    };
+    for bad in [
+        Add {
+            watch: Some("gpu:lab".into()),
+            ..watch()
+        },
+        Add {
+            watch: Some("online:lab:".into()),
+            ..watch()
+        },
+        Add {
+            remind: None,
+            task: Some("act".into()),
+            ..watch()
+        },
+        Add {
+            until: Some(Moment::Epoch(now + DEFAULT_END + 1)),
+            ..watch()
+        },
+    ] {
+        assert!(plan(bad, Facts::default(), now, &new_york).is_err());
+    }
+    let mut all = vec![schedule(watch(), now)];
+    let mut pass = |elapsed: i64, reading: Option<i64>| {
+        let watched = HashMap::from([(all[0].id.clone(), reading.map(|v| now + v))]);
+        let seen = Seen {
+            now: now + elapsed,
+            agents: false,
+            run: &nobody,
+            watched: &watched,
+            confirmed: &HashMap::new(),
+            checks: &HashMap::new(),
+            offset: &new_york,
+        };
+        assert!(claim(&mut all, &seen).is_empty());
+        all = serde_json::from_str(&serde_json::to_string(&all).unwrap()).unwrap();
+        all[0].fires
+    };
+    assert_eq!(pass(0, Some(0)), 0);
+    assert_eq!(pass(1, Some(1)), 0);
+    assert_eq!(pass(120, Some(0)), 0);
+    assert_eq!(pass(240, None), 0);
+    assert_eq!(pass(360, Some(360)), 0);
+    assert_eq!(pass(480, Some(200)), 0, "stale cache");
+    assert_eq!(pass(600, Some(600)), 0);
+    assert_eq!(pass(720, Some(720)), 1);
+    assert_eq!(pass(840, Some(840)), 1);
 }
