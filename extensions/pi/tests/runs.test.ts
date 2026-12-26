@@ -813,7 +813,7 @@ run("only a successful Pi compaction bridges local goal state, once per projecte
 	const projected = async () => (await r.emit("context_with_system", { messages: structuredClone(messages) }))?.messages ?? messages;
 	await r.emit("session_compact_failed", { aborted: true });
 	assert.deepEqual(await projected(), messages);
-	for (let i = 0; i < 3; i++) {
+	for (let i = 0; i < 10; i++) {
 		await r.emit("session_compact", { compactionEntry: { id: `c${i}` } });
 		const next = await projected();
 		assert.deepEqual(next[0], messages[0]);

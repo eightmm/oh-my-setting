@@ -53,6 +53,22 @@ A copy you add yourself with `pi install` is yours: OMS neither replaces nor
 removes it, and does not limit what its tools reach. `local-only` covers workers,
 which load neither package, not the tools of your main session.
 
+## Pi Code Mode
+
+With Pi's built-in `codemode` enabled, the same read-only `oms_machines`
+tool returns `machines`, `clusters` and the ordinary `text` to a script. For
+example, to return two eligible candidates using the core's order, and
+show every unresolved candidate separately, a script can use
+
+```js
+const { machines } = await tools.oms_machines({ gpus: 1 })
+text(machines.filter(m => m.eligible === true).slice(0, 2))
+text(machines.filter(m => m.eligible == null).map(m => [m.name, m.unknown]))
+```
+
+This selection is advisory. It grants no permission to submit or transfer files.
+The built-in tool is optional. Ordinary Pi sessions still receive text.
+
 ## Language servers only where they are used
 
 pi-lsp's own settings (`lsp` in Pi's `settings.json` or a trusted project's
