@@ -2284,6 +2284,27 @@ fn a_lost_required_result_holds_its_copy_from_the_next_run() {
 }
 
 #[test]
+fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
+    let rig = rig();
+    assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
+    let current = || out(&rig.cli(&["machines"])).contains("(the files here now)");
+    rig.program(
+        "bin/git",
+        "#!/bin/sh\nPATH=${PATH#*:}\necho \"$*\" >> ~/history-git\n\
+         case \" $* \" in *' status '*) if [ -e ~/move-head ]; then\n\
+           git \"$@\" && git commit --allow-empty -qm moved; exit $?\n\
+         fi;; esac\nexec git \"$@\"\n",
+    );
+    assert!(current());
+    let calls = rig.read("history-git");
+    assert!(calls.lines().count() <= 3, "{calls}");
+    rig.put("move-head", "yes");
+    assert!(!current(), "HEAD moved after status");
+    fs::remove_file(rig.home.join("bin/git")).unwrap();
+    assert!(current(), "a different commit but the same tree");
+}
+
+#[test]
 fn named_results_come_back_and_their_copy_waits() {
     let rig = rig();
     let run_file = rig.home.join("far/scratch/$OMS_RUN.json");
