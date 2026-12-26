@@ -811,6 +811,45 @@ pub async fn fetch(
     })
 }
 
+/// The file of a run that `path` names as `attach --get` would, fetched now if it has not
+/// come, and whether only that run can have written it. None for a file of elsewhere here.
+pub async fn file(
+    store: &Store,
+    cfg: &Config,
+    id: &str,
+    path: &Path,
+    on: &mut (dyn FnMut(Event) + Send),
+) -> Result<Option<(PathBuf, bool)>> {
+    let record = load(store, id)?;
+    let to = directory(store, &record).0;
+    let whole = |path: &Path| path.canonicalize().unwrap_or(path.into());
+    let named = match whole(path).strip_prefix(whole(&to)) {
+        Ok(within) => within.display().to_string(),
+        Err(_) if path.is_absolute() => return Ok(None),
+        Err(_) => path.display().to_string().replace("$OMS_RUN", id),
+    };
+    let named = named.trim_start_matches("./");
+    // From where it ran, then from the top, as there.
+    let inside = record.inside.as_deref().unwrap_or_default();
+    let names = [format!("{inside}/{named}"), named.into()];
+    let here = |manifest: &Manifest| {
+        let row = |name| manifest.files.iter().find(|r| r.from == name);
+        let row = names.iter().find_map(|n| row(n.trim_start_matches('/')))?;
+        let file = to.join(row.name.as_ref()?);
+        // In a directory that others used too, only a name of its own tells.
+        let alone = manifest.later_runs.is_empty() || row.from.contains(id);
+        file.is_file().then_some((file, alone))
+    };
+    if let Some(found) = manifest_at(&to).as_ref().and_then(here) {
+        return Ok(Some(found));
+    }
+    let got = fetch(store, cfg, id, &[named.into()], on).await?;
+    here(&got.manifest).map(Some).ok_or_else(|| {
+        let missing = got.missing.unwrap_or_else(|| "it is no single file".into());
+        Failure::invalid(format!("{named} did not come: {missing}"))
+    })
+}
+
 /// `by_itself` is there for results that nobody asked for now: the most bytes that may
 /// come, the logs of a job, one a line, and how to call a pattern that nothing matches.
 async fn bring(
@@ -833,12 +872,12 @@ async fn bring(
         files: Vec::new(),
     };
     let mut files = Files::open(to, manifest, provisional);
-    // Both by the clock there.
+    // Both by the clock there, in whole seconds: one of the same second may have been later.
     let slurm = record.slurm.iter().flat_map(|s| &s.rows);
     let began = slurm.filter_map(|r| r.submitted_at).min();
     if let Some(began) = began.or(record.began_at) {
         let before = |r: &Record| {
-            r.machine == record.machine && !r.live() && r.ended_at.is_some_and(|at| at <= began)
+            r.machine == record.machine && !r.live() && r.ended_at.is_some_and(|at| at < began)
         };
         let before = super::records(link.store).into_iter().filter(before);
         files.over = before.map(|r| r.id).collect();

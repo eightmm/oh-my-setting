@@ -37,6 +37,7 @@ pub struct Bench {
     /// A JSON file the command writes, read when it has ended: the metric, and
     /// conditions such as dataset.name, dataset.split, hardware.gpu_model,
     /// runtime.precision or configuration.seed. A file the run did not write is not read.
+    /// With --from, a result of that run by its path there, fetched if it is not here.
     #[arg(long, value_name = "FILE", requires = "metric")]
     meta: Option<std::path::PathBuf>,
     /// A condition at a dotted path of the --meta file, such as `data=eval.set.name`.
@@ -88,7 +89,6 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
     };
     let (set, picks) = (pairs(&args.set)?, pairs(&args.pick)?);
     let mut notes = Vec::new();
-    // Whether the command wrote the file shows in it, not in a clock's seconds.
     let before = args
         .meta
         .as_deref()
@@ -112,32 +112,45 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         KindArg::Speed => Kind::Speed,
         KindArg::Quality => Kind::Quality,
     });
-    let meta = args.meta.as_ref().filter(|_| record.exit == 0).map(|path| {
-        let after = bench::stamp(path);
-        match &before {
-            Some(before @ Some(_)) if *before == after => Err(format!(
-                "{} was not written by this run: neither its {metric} nor its conditions \
-                 are taken, no value recorded",
-                path.display()
-            )),
-            // A file here says nothing about which run elsewhere wrote it.
-            _ => bench::meta(path, &mut record, &picks)
-                .map(|(found, value)| (found, value.filter(|_| args.from.is_none()))),
-        }
-    });
+    let printed = bench::settle(&tail.text(), &metric, record.exit);
+    let meta = match args.meta.as_deref().filter(|_| record.exit == 0) {
+        None => None,
+        Some(path) => Some(
+            match &args.from {
+                Some(id) => report(&paths, &store, id, path, &mut notes).await,
+                // Whether the command wrote the file shows in it, not in a clock's seconds.
+                None if before
+                    .flatten()
+                    .is_some_and(|was| Some(was) == bench::stamp(path)) =>
+                {
+                    Err(format!(
+                        "{} was not written by this run: neither its {metric} nor its conditions \
+                     are taken, no value recorded",
+                        path.display()
+                    ))
+                }
+                None => Ok((path.to_owned(), true)),
+            }
+            .and_then(|(path, own)| {
+                let (found, value) = bench::meta(&path, &mut record, &picks, own)?;
+                Ok((found, value.filter(|_| own)))
+            }),
+        ),
+    };
     let invalid_meta = matches!(meta, Some(Err(_)));
     let (value, exit, note) = match meta {
         Some(Err(why)) => (None, 1, Some(why)),
-        Some(Ok((found, Some(value)))) => {
+        Some(Ok((found, value))) => {
             record.conditions.extend(found);
-            // Nothing is printed after a number in a file.
-            (Some((value, String::new())), 0, None)
+            match value {
+                // Records of a run elsewhere have the unit that is printed with the number.
+                Some(_) if args.from.is_some() && printed.0.is_some() => printed,
+                // Nothing is printed after a number in a file.
+                Some(value) => (Some((value, String::new())), 0, None),
+                None => printed,
+            }
         }
-        Some(Ok((found, None))) => {
-            record.conditions.extend(found);
-            bench::settle(&tail.text(), &metric, record.exit)
-        }
-        None => bench::settle(&tail.text(), &metric, record.exit),
+        None => printed,
     };
     record.conditions.extend(set);
     notes.extend(bench::disagreements(&record));
@@ -170,6 +183,38 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         eprintln!("[{line}]");
     }
     Ok(ExitCode::from(u8::try_from(exit).unwrap_or(1)))
+}
+
+/// The --meta file of a run elsewhere, and whether that run alone can have written it:
+/// one of its own results, or a file here that nobody can tell the origin of.
+async fn report(
+    paths: &Paths,
+    store: &Store,
+    id: &str,
+    path: &std::path::Path,
+    notes: &mut Vec<String>,
+) -> std::result::Result<(std::path::PathBuf, bool), String> {
+    let shown = path.display();
+    let mut on = |event: Event| {
+        if let Event::Note(text) = event {
+            eprintln!("[{text}]");
+        }
+    };
+    let found = match Config::load(paths) {
+        Ok(cfg) => remote::file(store, &cfg, id, path, &mut on).await,
+        Err(e) => Err(e),
+    };
+    let (file, own) = match found {
+        Ok(Some(found)) => found,
+        Err(e) if !path.is_file() => return Err(format!("{}: no value recorded", e.message)),
+        _ => (path.to_owned(), false),
+    };
+    if !own {
+        notes.push(format!(
+            "nobody can tell that {id} wrote {shown}: only its conditions are taken"
+        ));
+    }
+    Ok((file, own))
 }
 
 /// `here` is the tree of the files as they are now.

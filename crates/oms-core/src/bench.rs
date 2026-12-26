@@ -401,11 +401,13 @@ fn mark_not_finite(text: &str) -> String {
     out
 }
 
-/// Extract the references and the metric from a single read of the same report.
+/// Extract the references and the metric from a single read of the same report. `own`
+/// is whether the run itself wrote it.
 pub fn meta(
     path: &Path,
     record: &mut Record,
     picks: &[(String, String)],
+    own: bool,
 ) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
     let shown = path.display();
     let text = std::fs::read_to_string(path)
@@ -413,8 +415,8 @@ pub fn meta(
     let invalid = |why: String| format!("{shown} {why}: no value recorded");
     let json = parse_meta(&text).map_err(invalid)?;
     let fields = read_fields(&json, &record.metric, picks).map_err(invalid)?;
-    // With --from, a local file is not proof of a remote run's identity.
-    if record.from.is_none() {
+    // A file of elsewhere is not proof of a remote run's identity.
+    if own {
         let id = |key: &str| {
             json[key]
                 .as_str()

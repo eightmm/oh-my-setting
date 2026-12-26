@@ -3139,6 +3139,13 @@ fn work_goes_where_its_data_and_room_are() {
     let bare = on(&["a", "--data", "bare@1", "--", "true"]);
     let unsure = "with bare@1 (version not checked), in ";
     assert!(err(&bare).contains(unsure), "{bare:?}");
+    // What Git ignores in a copy may be made of the data: other data gets another copy,
+    // the same data and a run that names none go on in one that is there.
+    let none = on(&["a", "--", "true"]);
+    let same = on(&["a", "--data", "casf@2016", "--", "true"]);
+    assert_ne!(place(&bare), place(&ran));
+    assert_eq!(place(&same), place(&ran));
+    assert!([place(&ran), place(&bare)].contains(&place(&none)));
     fs::remove_file(rig.home.join("far-a/ran")).unwrap();
     rig.put("far-a/data/casf/VERSION", "2017\n");
     for (data, why) in [

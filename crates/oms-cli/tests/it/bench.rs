@@ -512,6 +512,46 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         err(&unknown).contains("no command `mnothing` was started"),
         "{unknown:?}"
     );
+    // A result of the run itself also has the number, by its path there or here; one that
+    // a later run in the same copy may have written has not.
+    let write = |to: &str, speed: u32| {
+        let json = format!(r#"{{"speed": {speed}, "hardware": {{"gpu_model": "A100"}}}}"#);
+        let command = format!("mkdir -p out/$OMS_RUN && echo '{json}' >{to}");
+        let done = rig.cli(&["on", "lab", "--", &command]);
+        let text = err(&done);
+        let start = text.find("[m").unwrap() + 1;
+        text[start..text[start..].find(' ').unwrap() + start].to_string()
+    };
+    fs::write(rig.repo.join(".gitignore"), "out/\n").unwrap();
+    let speed = |id: &str, file: &str| {
+        let words = ["speed", "--metric", "speed", "--from", id, "--meta", file];
+        let done = bench(&rig, &words);
+        let last = records(&rig, "speed").pop().unwrap_or_default();
+        (done, last["value"].clone(), last["conditions"].clone())
+    };
+    let own = write("out/$OMS_RUN/a.json", 7);
+    let (done, value, kept) = speed(&own, &format!("out/{own}/a.json"));
+    assert_eq!(
+        (value, &kept["gpu_model"]),
+        (json!(7.0), &json!("A100")),
+        "{done:?}"
+    );
+    let (old, new) = (write("out/a.json", 8), write("out/a.json", 9));
+    let (done, value, _) = speed(&new, "./out/a.json");
+    assert_eq!(value, json!(9.0), "{done:?}");
+    let (done, _, _) = speed(&old, "out/a.json");
+    assert!(
+        !done.status.success() && err(&done).contains(&format!("nobody can tell that {old} wrote")),
+        "{done:?}"
+    );
+    let got = out(&rig.cli(&["attach", &own, "--get", "out/$OMS_RUN/a.json"]));
+    let (done, value, _) = speed(&own, "out/$OMS_RUN/a.json");
+    assert_eq!(value, json!(7.0), "{done:?} {got}");
+    let (done, _, _) = speed(&own, "out/none.json");
+    assert!(
+        !done.status.success() && err(&done).contains("nothing there matches out/none.json"),
+        "{done:?}"
+    );
 }
 
 #[test]

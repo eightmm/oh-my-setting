@@ -54,6 +54,8 @@ busy() {
 	while IFS= read -r one; do
 		one=${one%/tree}
 		case " $DONE " in *" ${one##*/} "*) ;; *) return 0 ;; esac
+		# What it made of another dataset may lie there, ignored by Git.
+		[ -z "$SET" ] || [ ! -s "$one/set" ] || [ "$(cat "$one/set")" = "$SET" ] || return 0
 		[ ! -s "$one/slurm" ] || started
 		[ ! -s "$one/slurm" ] || slurmed
 		reran "$one"
@@ -225,6 +227,7 @@ enter() {
 	printf '%s\n' "$me" >"$run/host" &&
 		printf '%s' "$tree" >"$run/tree" &&
 		printf '%s' "$SUB" >"$run/sub" &&
+		printf '%s' "$SET" >"$run/set" &&
 		printf '%s' "$rev $changed" >"$run/code" &&
 		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || unused "cannot write to $run"
 	# Where times are whole seconds, what it writes at once would seem to be from before.
