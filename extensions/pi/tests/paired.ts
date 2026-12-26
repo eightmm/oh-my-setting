@@ -72,10 +72,22 @@ export class Trial {
 	readonly launches = new Map<string, { reply: number; ms: number }>();
 	private readonly pending = new Map<string, { reply: number; ms: number }>();
 	readonly paths: string[];
+	private readonly logEvidence = new Map<string, string>();
+	private readonly seenFailure = new Map<string, { reply: number; ms: number }>();
+	private readonly applied = new Map<string, number>();
 	readonly progress: { reply: number; ms: number }[] = [];
 	constructor(task: Task) {
 		const prompt = prompts[task.id] ?? task.prompt;
-		this.paths = Object.keys(found(task)).filter((path) => !prompt.includes(path));
+		const input = found(task);
+		this.paths = Object.keys(input).filter((path) => !prompt.includes(path));
+		// Match the public incident line, not a directory listing or an oracle.
+		for (const [name, body] of Object.entries(input)) {
+			if (!name.startsWith("logs/")) continue;
+			for (const line of body.split("\n")) {
+				const path = /^\d{3} \S+ converter (\S+) /.exec(line)?.[1];
+				if (path && this.paths.includes(path) && !prompt.includes(line)) this.logEvidence.set(path, line);
+			}
+		}
 	}
 	// Pi RPC wire events. The event stream is discarded as it arrives.
 	// biome-ignore lint: Only named RPC fields are inspected.
@@ -112,6 +124,8 @@ export class Trial {
 		if (type === "tool_execution_end") {
 			if (event.isError) this.toolErrors++;
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
+			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
+				this.applied.set(id, ms);
 			const launch = this.pending.get(event.toolCallId);
 			this.pending.delete(event.toolCallId);
 			if (launch && id && !event.isError && !this.launches.has(id)) this.launches.set(id, launch);
@@ -123,11 +137,21 @@ export class Trial {
 		const text = typeof parts === "string" ? parts : JSON.stringify(parts);
 		for (const path of this.paths)
 			if (!this.observations.has(path) && text.includes(path)) this.observations.set(path, { reply: this.requests, ms });
+		if (type === "tool_execution_end" && ["bash", "read", "grep"].includes(toolName)) {
+			for (const [path, line] of this.logEvidence)
+				if (!this.seenFailure.has(path) && text.includes(line)) this.seenFailure.set(path, { reply: this.requests, ms });
+		}
 	}
 	worker(run: Run, start: number) {
 		const launch = this.launches.get(run.group ?? run.id);
-		const path = this.paths.find((p) => run.task.includes(p) && (this.observations.get(p)?.reply ?? Infinity) < (launch?.reply ?? 0));
 		const began = run.started_at === null ? null : Math.max(0, run.started_at * 1000 - start);
+		const earlier = (facts: typeof this.observations) => {
+			if (!launch || began === null || run.continues || run.of) return null;
+			for (const [path, seen] of facts)
+				if (seen.reply < launch.reply && seen.ms <= launch.ms && seen.ms < began + 1000 && run.task.includes(path))
+					return { path, ...seen };
+			return null;
+		};
 		const usage = run.usage;
 		return {
 			id: run.id, action: run.action, provider: run.provider, model: run.served_model ?? run.model,
@@ -136,7 +160,8 @@ export class Trial {
 			hasPatch: run.patch != null, partiallyApplied: !!run.partially_applied, verified: run.verified?.passed ?? null,
 			requestedMs: launch?.ms, startMsRounded: began, reply: launch?.reply,
 			finishMsRounded: run.finished_at == null ? null : Math.max(0, run.finished_at * 1000 - start),
-			afterDiscovery: path && began !== null && !run.continues && !run.of ? { path, ...this.observations.get(path) } : null,
+			afterDiscovery: earlier(this.observations), afterIncident: earlier(this.seenFailure),
+			appliedMs: run.applied_at == null ? null : this.applied.get(run.id) ?? null,
 			usage: usage && (usage.input_tokens || usage.output_tokens) ? usage : null,
 		};
 	}

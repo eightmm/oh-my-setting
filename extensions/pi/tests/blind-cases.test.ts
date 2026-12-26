@@ -80,6 +80,33 @@ test("a trial separates a later discovery from an initial split and a queued req
 	assert.deepEqual(Object.fromEntries(trial.tools), { oms_agents: 3 });
 });
 
+test("listing a path is not observing the incident; a later application is not the worker finish", () => {
+	const task = natural.find(t => t.id === "v03")!;
+	const trial = new Trial(task);
+	const path = "packages/slug/index.mjs";
+	const reply = { type: "message_end", message: { role: "assistant", content: [] } };
+	const result = (text: string) => ({ type: "tool_execution_end", toolName: "bash", result: { content: [{ text }] } });
+	const worker = (id: string, at: number) => trial.worker({ id, task: `look at ${path}`, started_at: at, finished_at: at + 1,
+		attempts: [], applied_at: 8 } as unknown as Run, 0);
+	const request = (id: string, ms: number) => {
+		trial.observe({ type: "tool_execution_start", toolCallId: id, toolName: "oms_agents", args: { action: "delegate" } }, ms);
+		trial.observe({ type: "tool_execution_end", toolCallId: id, toolName: "oms_agents", result: { details: { id } } }, ms + 1);
+	};
+	trial.observe(reply, 100);
+	trial.observe(result(path), 110);
+	trial.observe(reply, 200);
+	request("r1", 210);
+	trial.observe(result(task.files["logs/daily/part-01"]!), 250);
+	trial.observe(reply, 300);
+	request("r2", 310);
+	trial.observe({ type: "tool_execution_end", toolName: "oms_changes", result: { details: { state: "applied", id: "r2" } } }, 8001);
+	assert.ok(worker("r1", 1).afterDiscovery);
+	assert.equal(worker("r1", 1).afterIncident, null);
+	assert.deepEqual(worker("r2", 2).afterIncident, { path, reply: 2, ms: 250 });
+	assert.equal(worker("r2", 2).appliedMs, 8001);
+	assert.equal(worker("r2", 2).finishMsRounded, 3000);
+});
+
 test("a worker row reports patch presence, partial application and verification as plain facts, never their texts", () => {
 	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
 	const worker = (more: Partial<Run>) => trial.worker({
