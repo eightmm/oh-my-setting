@@ -452,14 +452,21 @@ fn a_woken_tick_finishes_its_workers_durable_write_before_retiring() {
     c.call("shutdown", json!({})).unwrap();
     rig.due(2);
     let mut tick = rig.command().args(["schedule", "tick"]).spawn().unwrap();
-    eventually("one gated worker", || rig.model_calls().len() == 1);
+    eventually("one gated worker", || {
+        rig.model_calls().len() == 1 && rig.schedules()[0]["history"][0]["run"].is_string()
+    });
     let fire = &rig.schedules()[0]["history"][0];
     let id = fire["run"].as_str().unwrap();
     let run = format!(".local/state/oms/runs/{id}");
     let events = format!("{run}/events.jsonl");
     let path = rig.home.join(&events);
-    std::fs::rename(&path, path.with_extension("kept")).unwrap();
-    std::fs::create_dir(&path).unwrap();
+    // Keep the original inode and swap in a directory link atomically.
+    // A worker can still append its first activity after the gate starts;
+    // leaving the path absent even briefly lets it create another log.
+    let blocked = path.with_extension("blocked");
+    std::fs::hard_link(&path, path.with_extension("kept")).unwrap();
+    std::os::unix::fs::symlink(".", &blocked).unwrap();
+    std::fs::rename(blocked, &path).unwrap();
     rig.put("open", "");
     eventually(
         "the terminal status is visible before the log retry",
@@ -474,13 +481,17 @@ fn a_woken_tick_finishes_its_workers_durable_write_before_retiring() {
     eventually("owner made another pass", || {
         rig.schedules()[0]["history"][0]["outcome"] == "ended"
     });
-    std::fs::remove_dir(&path).unwrap();
     std::fs::rename(path.with_extension("kept"), &path).unwrap();
     assert!(tick.wait().unwrap().success());
-    assert!(
-        rig.read(&events).contains("\"succeeded\""),
-        "lost the terminal event"
-    );
+    let mut successes = 0;
+    for (i, line) in rig.read(&events).lines().enumerate() {
+        let event: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(event["seq"], i + 1);
+        if event["to"] == "succeeded" {
+            successes += 1;
+        }
+    }
+    assert_eq!(successes, 1, "lost or duplicated the terminal event");
     assert_eq!(rig.model_calls().len(), 1);
 }
 
