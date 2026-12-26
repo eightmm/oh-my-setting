@@ -15,6 +15,8 @@ use crate::{
 use serde::{Deserialize, Serialize};
 
 mod evidence;
+mod remote;
+pub use remote::{RemoteCheck, RemoteProof, Threshold};
 mod storage;
 mod transition;
 
@@ -69,6 +71,10 @@ pub struct Item {
     /// An existing worker this command must check, not optional advice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteCheck>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof: Option<RemoteProof>,
     pub done: bool,
     pub evidence: Option<String>,
     /// The evidence is a run of `command` in the session, begun after the goal was
@@ -168,6 +174,7 @@ pub struct Criterion {
     pub text: String,
     pub command: Option<String>,
     pub worker: Option<String>,
+    pub remote: Option<RemoteCheck>,
 }
 
 #[derive(Deserialize)]
@@ -300,6 +307,7 @@ struct Seen {
     /// The goal and the fresh GitHub reading for its pushed commit.
     ci: Option<(String, github::Hosted)>,
     point: Option<WorkspacePoint>,
+    remote: remote::Readings,
 }
 
 fn outdated(goal: &Goal, id: Option<&str>, turn: Option<u32>) -> bool {
@@ -366,6 +374,21 @@ pub async fn update(
                     }
                 }
                 let settling = matches!(request.op, Op::Settle { .. });
+                let ticking = match &request.op {
+                    Op::Update {
+                        item: Some(n),
+                        run: Some(id),
+                        ..
+                    } if n
+                        .checked_sub(1)
+                        .and_then(|i| goal.items.get(i))
+                        .is_some_and(|i| i.remote.is_some()) =>
+                    {
+                        Some(id.as_str())
+                    }
+                    _ => None,
+                };
+                seen.remote = remote::read(manager, &goal, ticking, settling).await;
                 let ci = settling && goal.ci;
                 if ci {
                     seen.ci = current_ci(manager, &goal.cwd)

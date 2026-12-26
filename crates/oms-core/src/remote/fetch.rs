@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, FileTimes},
-    io::{self, Write},
+    io::{self, Read, Write},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path, PathBuf},
     sync::Mutex,
@@ -816,30 +816,47 @@ fn remaining(store: &Store, record: &Record) -> u64 {
 /// Find the exact, verified checkpoint of the last Slurm attempt. The
 /// execution node verifies the remote bytes again before handing them over.
 pub(super) fn checkpoint(store: &Store, record: &Record) -> Option<(String, String, String)> {
-    let (to, attempt) = directory(store, record);
-    let submitted = attempt?;
-    let m = manifest_at(&to)?;
-    if !m.belongs_to(record) || m.tree.is_none() {
-        return None;
-    }
+    record.attempt()?;
     let mut checkpoints = record
         .required
         .iter()
         .filter(|p| p.ends_with("/checkpoint.json"));
-    let name = Path::new(record.inside.as_deref().unwrap_or_default()).join(checkpoints.next()?);
+    let path = checkpoints.next()?;
     if checkpoints.next().is_some() {
         return None;
     }
+    required_text(store, record, path, 65536)
+}
+
+/// Read only a declared, verified output. Keep the read bounded even if
+/// another process replaces the file after we checked its metadata.
+pub(crate) fn required_text(
+    store: &Store,
+    record: &Record,
+    path: &str,
+    limit: u64,
+) -> Option<(String, String, String)> {
+    let (to, attempt) = directory(store, record);
+    let m = manifest_at(&to)?;
+    if !m.belongs_to(record) || m.tree.is_none() || !record.required.iter().any(|p| p == path) {
+        return None;
+    }
+    let name = Path::new(record.inside.as_deref().unwrap_or_default()).join(path);
     let row = m.files.iter().find(|r| Path::new(&r.from) == name)?;
     if row.level != Level::Checksum
         || row.provisional
-        || row.size? > 65536
-        || row.modified_at? < submitted
+        || row.size? > limit
+        || record.slurm.is_some() && row.modified_at? < attempt?
         || !row.intact(&to)
     {
         return None;
     }
-    let text = fs::read_to_string(to.join(row.name.as_ref()?)).ok()?;
+    let mut text = String::new();
+    let file = File::open(to.join(row.name.as_ref()?)).ok()?;
+    file.take(limit + 1).read_to_string(&mut text).ok()?;
+    if text.len() as u64 != row.size? {
+        return None;
+    }
     let path = Path::new(record.directory.as_deref()?).join(name);
     if !row.intact(&to) {
         return None;

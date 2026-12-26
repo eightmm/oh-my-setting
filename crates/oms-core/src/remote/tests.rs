@@ -42,6 +42,7 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         requirements: vec![],
         required: Vec::new(),
         tree: None,
+        launcher: None,
     }
 }
 fn moves(store: &Store, id: &str) -> Vec<RunStatus> {

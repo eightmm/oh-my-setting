@@ -941,6 +941,23 @@ already be present. A verify run's disposable output is not a patch to adopt.
 A later workspace change invalidates the command proof. Optional opinions need
 not be named. Older cores reject the new field rather than ignore it.
 
+A command criterion can also require `remote: {}`. Run the approved
+`oms on ...` command as one background job and tick with that job's ID.
+The launcher must exit successfully with exactly one OMS remote child for
+the goal's working directory. OMS checks the child's own success and the
+tree sent against the current workspace. A Slurm job needs fresh accounting
+for the same attempt. Multiple children, omitted files and `--in` cannot prove
+a match. Use one criterion per command.
+
+Set `remote.artifacts_verified` for the project's [required results](machines.md).
+For a numeric limit, `remote.benchmark` also requires those results and reads
+a verified JSON report of at most 1 MiB, for example
+`{"report":"out/$OMS_RUN/result.json","metric":"time_ms","max":10}`.
+Both `min` and `max` are inclusive. The run ID, submission time, HEAD, tree
+and any measured value and checksum stay with the criterion. The core checks
+these again before completion alongside other commands and any CI condition.
+This does not submit or retry a job.
+
 More than 20 criteria are
 refused rather than silently dropping any. A tick is `verified` by a run
 of exactly that command (behind Pi's shell prefix, if one is set), started by the same session (a background `bash`) where the
