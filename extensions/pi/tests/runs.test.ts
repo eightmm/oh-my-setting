@@ -899,6 +899,20 @@ run("only a successful Pi compaction bridges local goal state, once per projecte
 		assert.equal(/\[Limits of this update[^]*Write at most 40000 [^]*the user's constraints/.test(preparation.previousSummary), told);
 		assert.equal(preparation.previousSummary.length > size, told);
 	}
+	const text = "사용자 정정: 외부 전송 금지. 미완료 패치 유지.\n" + "s".repeat(39_960);
+	const previous = text + "\n\n<read-files>\na.txt\n</read-files>\n\n<modified-files>\nb.txt\n</modified-files>";
+	const details = { readFiles: ["a.txt"], modifiedFiles: ["b.txt"] };
+	const original = { type: "compaction", summary: previous, details };
+	for (const [entry, trim] of [[original, true], [{ ...original, fromHook: true }, false],
+		[{ ...original, summary: "other branch" }, false], [{ ...original, details: { ...details, readFiles: [] } }, false]] as const) {
+		const fileOps = { read: new Set(["a.txt"]), edited: new Set(["b.txt"]), written: new Set() };
+		const preparation = { previousSummary: previous, fileOps };
+		await r.emit("session_before_compact", { preparation, branchEntries: [entry] });
+		if (trim) assert.equal(preparation.previousSummary, text);
+		else assert.ok(preparation.previousSummary.startsWith(previous));
+		assert.equal(original.summary, previous);
+		assert.deepEqual([...fileOps.edited], ["b.txt"]);
+	}
 	assert.equal(r.messages.length, 0, "no wake or durable conversation copy");
 	assert.equal(r.calls().length, 0);
 });

@@ -728,8 +728,13 @@ session of 62 compactions they had grown to 2,000 paths, some 60,000 tokens a re
 Before Pi summarizes, OMS leaves in Pi's own two sets the 50 paths of each used last, by
 the calls of the branch, as Pi sorts the carried lists by name. No
 model is asked, Pi still writes the summary, and the calls stay in the session file.
-The summary itself grows too, since Pi asks to preserve all of the earlier one. Once that has
-over 40,000 characters, OMS adds a note to it for the model that updates it: how short to be,
+For a previous summary over 40,000 characters, OMS checks whether Pi has
+already imported its file lists. Only an exact trailing list matching the most
+recent Pi compaction, its recorded paths and the imported sets is left out of
+the summary update request. Pi appends the current lists itself. A different
+branch, custom compaction or ambiguous suffix keeps the earlier text. This
+never rewrites the transcript. If the text still exceeds 40,000 characters,
+OMS adds a note for the model that updates it: how short to be,
 what to merge or leave out (finished work, superseded results) and what to keep in full (goals,
 constraints, open work, blockers, decisions, next steps).
 
