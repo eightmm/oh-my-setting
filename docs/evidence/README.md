@@ -187,6 +187,36 @@ of `scripts/install.sh`; those matched the source. It did **not** attest to
 reading every file. Input was 82,083 tokens, including 43,602 cached, for a
 narrow review. No full-coverage claim or efficiency win follows from this.
 
+## Reusing a reported location
+
+[Three alternating pairs](citation.csv), not autonomous decisions or B8 cells.
+For each arm a fresh `oms serve` ran two read-only calls in the same session,
+request and checkout, using the Claude subscription and `fast` profile. All
+reported `claude-haiku-5-5`. In a synthetic project with 24 modules the first
+worker had to find and read the definition of `dailyAllowance`, then report
+`./src/rule-17.mjs:2` with the symbol. All six cited it. After `agent.verdict`
+accepted that report, a delegate was asked to check the implementation and
+return only the number for 11 units. The function computes
+`min(950, 20 * units + 17)` on that input. No files changed.
+
+| Follow-up, three runs | `1326f1c0f876` | `53573bc205b3` |
+| --- | ---: | ---: |
+| Correct first line | 3 | 3 |
+| Number only | 0 | 1 |
+| Searches / separate reads | 3 / 0 | 3 / 3 |
+| Input, including cache | 43,155 | 43,725 |
+| Median elapsed | 5.719 s | 6.070 s |
+
+The first baseline run stopped the driver at the strict check. Its result
+was retained and only the missing arm resumed. The later first-line check
+is descriptive, not a replacement pass criterion. Blank `offered` means no
+receipt, not zero. Each trial delegate had one accepted location in its
+prompt and read that path. Search output can also contain code. A reference
+is **not** evidence of less exploration. This trial supports correcting the
+evidence list and measuring what was sent, not a speed or token claim. A
+separate wording probe still produced a search and a read on both sides;
+that prompt change was dropped.
+
 ## History and routing costs
 
 [v06-git.csv](v06-git.csv) and [v06-route.csv](v06-route.csv) compare release
