@@ -12,6 +12,14 @@ const MOST_RECORDS: usize = 200;
 /// A remote job is a run of action `remote`: `runs/<id>/run.json` holds it, with
 /// what is known there in `remote`, and its event log each change of status.
 pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
+    save_with_request(store, record, None)
+}
+
+pub(super) fn save_with_request(
+    store: &Store,
+    record: &Record,
+    request_root: Option<String>,
+) -> Result<()> {
     store.make_dir(&record.id)?;
     let _turn = turn_of(store, &record.id)?;
     // Forgotten while this look was under way: it does not come back.
@@ -35,6 +43,7 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
     let mut run = known.unwrap_or_else(|| {
         let (task, cwd) = (record.command.clone(), record.project.clone());
         RunRecord {
+            request_root,
             created_at: record.started_at,
             ..RunRecord::new(record.id.clone(), Action::Remote, Mode::Write, task, cwd)
         }
@@ -76,6 +85,11 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
         .as_ref()
         .map(|s| s.state.clone())
         .filter(|s| !ended && !s.is_empty());
+    // A new attempt can replace an ended one without an intervening live observation.
+    let usage = run.request_root.as_deref().and_then(|root| {
+        let seconds = record.gpu_seconds();
+        (before.as_deref().map(Record::gpu_seconds) != Some(seconds)).then_some((root, seconds))
+    });
     // Whoever saves a record that it read before the user's stop does not undo that.
     let before = before.and_then(|r| r.slurm);
     if let (Some(now), Some(before)) = (&mut record.slurm, before) {
@@ -90,7 +104,11 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
         exit_code: run.exit_code.filter(|_| ended),
     });
     store.log(&run.id, &mut run.seq, what.into_iter().collect())?;
-    store.save(&run)
+    store.save(&run)?;
+    if let Some((root, seconds)) = usage {
+        crate::usage::request::remote(store, root, &run.id, seconds);
+    }
+    Ok(())
 }
 
 /// Each process that looks writes the record: one at a time, so that a change of
@@ -164,6 +182,17 @@ pub fn records(store: &Store) -> Vec<Record> {
 }
 
 impl Record {
+    fn gpu_seconds(&self) -> Option<u64> {
+        let slurm = self.slurm.as_ref()?;
+        if !matches!(self.progress, Progress::Ended(_)) || !slurm.complete_rows() {
+            return None;
+        }
+        slurm
+            .rows
+            .iter()
+            .try_fold(0u64, |n, row| n.checked_add(row.allocated_gpu_seconds?))
+    }
+
     pub(super) fn owes_results(&self, store: &Store) -> bool {
         collected(store, self).is_some_and(|c| c != Collected::Complete)
     }
