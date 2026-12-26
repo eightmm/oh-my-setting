@@ -644,17 +644,40 @@ impl Config {
         }
     }
 
-    /// A key that OMS no longer has is refused like any unknown one, but by name.
+    /// Show a key-only diff. A source excerpt could echo the entire value,
+    /// especially for inline tables. Advice never changes what we accept.
     fn parse(text: &str) -> std::result::Result<Self, String> {
         toml::from_str::<Self>(text).map_err(|e| {
-            let given = text.parse::<toml::Table>();
-            let gone = given.is_ok_and(|table| table.contains_key("notify"));
-            let what = if gone {
-                "\nOMS no longer has desktop notices: delete the `[notify]` table"
-            } else {
-                ""
+            let Some((key, expected)) = e.message().strip_prefix("unknown field `")
+                .and_then(|s| s.rsplit_once("`, expected ")) else { return e.to_string() };
+            let Some(before) = e.span().and_then(|span| text.get(..span.start)) else {
+                return e.message().to_owned();
             };
-            format!("{e}{what}")
+            let line = before.bytes().filter(|c| *c == b'\n').count() + 1;
+            let col = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
+            let mut why = format!("TOML parse error at line {line}, column {col}\n{}", e.message());
+            if key == "notify" && text.parse::<toml::Table>().is_ok_and(|t| t.contains_key(key)) {
+                why.push_str("\nOMS no longer has desktop notices: delete the `[notify]` table and its entries (no replacement).\n- [notify]");
+            } else if key.len() <= 80 && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                // Use serde's choices for this table. If the diagnostic changes
+                // or more than one key fits, output the error without a guess.
+                let mut close = expected.split('`').skip(1).step_by(2).filter(|name| {
+                    let a = key.as_bytes();
+                    let b = name.as_bytes();
+                    let n = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+                    let (a, b) = (&a[n..], &b[n..]);
+                    match (a, b) {
+                        ([_], []) | ([], [_]) => true,
+                        ([x, xs @ ..], [y, ys @ ..]) => xs == ys || xs == b || ys == a ||
+                            (xs.first() == Some(y) && ys.first() == Some(x) && xs[1..] == ys[1..]),
+                        _ => false,
+                    }
+                });
+                if let (Some(name), None) = (close.next(), close.next()) {
+                    why.push_str(&format!("\nDid you mean this key? Check its value before editing.\n- {key}\n+ {name}"));
+                }
+            }
+            why
         })
     }
 
@@ -1146,8 +1169,17 @@ mod tests {
 
     #[test]
     fn a_misspelled_key_is_an_error_not_a_silent_default() {
-        assert!(toml::from_str::<Config>("[billing]\nsubscripton_only = false").is_err());
-        assert!(toml::from_str::<Config>("[hud]\nheigth = 9").is_err());
+        for bad in [
+            "subscripton_only",
+            "subscription_onl",
+            "subscription_onlyy",
+            "subscraption_only",
+            "subscriptoin_only",
+        ] {
+            let why = Config::parse(&format!("[billing]\n{bad} = false")).unwrap_err();
+            assert!(why.contains("+ subscription_only"), "{why}");
+        }
+        assert!(Config::parse("[hud]\nheigth = 9").is_err());
     }
 
     #[test]
