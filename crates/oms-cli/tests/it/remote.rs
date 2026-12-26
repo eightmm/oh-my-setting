@@ -4275,6 +4275,31 @@ fn preflight_runs_on_the_compute_node_before_the_payload() {
     ]);
     fs::create_dir(rig.home.join("far/empty")).unwrap();
     blocked("samples", "submodules");
+    let before = rig.read("far/slurm/calls").matches("sbatch").count();
+    for (body, message) in [
+        ("# only comments\n".to_owned(), "no commands"),
+        ("echo x\n".repeat(150_000), "1 MiB"),
+    ] {
+        fs::write(rig.repo.join("job.sh"), format!("{header}{body}")).unwrap();
+        let rejected = rig.cli(&[
+            "on",
+            "lab",
+            "--submit",
+            "--require",
+            "program=bash",
+            "--",
+            "--time=1:00:00",
+            "job.sh",
+        ]);
+        assert!(
+            !rejected.status.success() && err(&rejected).contains(message),
+            "{rejected:?}"
+        );
+    }
+    assert_eq!(
+        rig.read("far/slurm/calls").matches("sbatch").count(),
+        before
+    );
     let bad = rig.cli(&["on", "lab", "--require", "gpus=0", "--", "true"]);
     assert!(!bad.status.success());
     let good = rig.cli(&["on", "lab", "--require", "file=a.txt", "--", "echo ran"]);
