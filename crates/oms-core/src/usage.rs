@@ -34,6 +34,7 @@ enum Row {
         request_root: String,
         id: String,
         gpu_seconds: Option<u64>,
+        execution_seconds: Option<u64>,
     },
     Admission {
         request_root: String,

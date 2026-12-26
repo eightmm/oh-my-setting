@@ -4675,6 +4675,39 @@ fn a_goal_binds_remote_evidence_to_its_launcher_and_verified_report() {
 }
 
 #[test]
+fn request_usage_counts_an_ssh_duration_once_and_keeps_old_gpu_rows() {
+    let rig = rig();
+    symlink(env!("CARGO_BIN_EXE_oms"), rig.home.join("bin/oms")).unwrap();
+    let root = "a".repeat(32);
+    let mut server = rig.serve();
+    let command = json!({"command":"oms on lab -- true", "cwd":rig.repo, "request_root":root,
+        "env":{"HOME":rig.home,"PATH":format!("{}/bin:/usr/bin:/bin",rig.home.display())}});
+    let started = server.call("job.start", command).unwrap();
+    let job = server.wait(started["run"]["id"].as_str().unwrap());
+    assert_eq!(job["status"], "succeeded", "{job}");
+    drop(server);
+    let run = &rig.json(&["machines"])["ended"][0];
+    let seconds = run["ended_at"].as_i64().unwrap() - run["began_at"].as_i64().unwrap();
+    let usage = || rig.json(&["status", "--usage", "--request", &root]);
+    let measured = usage();
+    assert_eq!(measured["remote_execution_seconds"], seconds);
+    assert_eq!(measured["remote_missing_execution_seconds"], 0);
+    assert_eq!(measured["remote_gpu_seconds"], Value::Null);
+    assert_eq!(measured["remote_missing_gpu_seconds"], 1);
+    // The previous ledger format did not report elapsed time, even for a known zero GPU count.
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let old =
+        json!({"row":"remote", "request_root":root, "id":"m123456789abcdef0", "gpu_seconds":0});
+    rig.put(ledger, &format!("{}{old}\n", rig.read(ledger)));
+    let all = usage();
+    assert_eq!(all["remote_runs"], 2);
+    assert_eq!(all["remote_execution_seconds"], seconds);
+    assert_eq!(all["remote_missing_execution_seconds"], 1);
+    assert_eq!(all["remote_gpu_seconds"], 0);
+    assert_eq!(all["remote_missing_gpu_seconds"], 1);
+}
+
+#[test]
 fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     let rig = rig();
     cluster(&rig);
@@ -4695,6 +4728,14 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     assert_eq!(pending["remote_runs"], 1, "{pending}");
     assert_eq!(pending["remote_missing_gpu_seconds"], 1);
     assert_eq!(pending["remote_gpu_seconds"], Value::Null);
+    assert_eq!(pending["remote_execution_seconds"], Value::Null);
+    assert_eq!(pending["remote_missing_execution_seconds"], 1);
+    assert_eq!(pending["jobs_missing_execution_seconds"], 0);
+    assert_eq!(
+        pending["job_execution_seconds"],
+        pending["execution_sum_secs"]
+    );
+    assert!(pending["job_execution_seconds"].is_number());
     // The launcher can already have rotated out when the cluster reports results.
     fs::remove_dir_all(
         rig.home
@@ -4714,6 +4755,15 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     }
     let done = usage();
     assert_eq!(done["remote_gpu_seconds"], 10, "{done}");
+    assert_eq!(
+        done["remote_execution_seconds"], 10,
+        "two five-second tasks"
+    );
+    assert_eq!(done["remote_missing_execution_seconds"], 0);
+    assert_eq!(
+        done["job_execution_seconds"],
+        pending["job_execution_seconds"]
+    );
     assert_eq!(done["remote_missing_gpu_seconds"], 0);
     assert_eq!(done["jobs"], 1);
     assert_eq!(done["workers"], 0);
@@ -4725,12 +4775,20 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     let unknown = usage();
     assert_eq!(unknown["remote_gpu_seconds"], Value::Null, "{unknown}");
     assert_eq!(unknown["remote_missing_gpu_seconds"], 1);
+    assert_eq!(
+        unknown["remote_execution_seconds"], 10,
+        "GPU count not needed for task time"
+    );
     fs::remove_file(rig.home.join("far/slurm/101_1.bare")).unwrap();
     set(&rig, "101_1", 8, &(submitted + 2).to_string());
     set(&rig, "101_1", 3, "0");
     assert!(rig.cli(&["attach", id]).status.success());
     let latest = usage();
     assert_eq!(latest["remote_gpu_seconds"], 5, "{latest}");
+    assert_eq!(
+        latest["remote_execution_seconds"], 10,
+        "the CPU-only task still ran"
+    );
     assert_eq!(latest["remote_runs"], 1);
     assert_eq!(
         rig.json(&["status", "--usage", "--request", &"d".repeat(32)])["remote_runs"],

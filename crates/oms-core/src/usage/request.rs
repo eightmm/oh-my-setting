@@ -73,7 +73,13 @@ pub(crate) fn turn(
 }
 
 /// A requeue can invalidate a previous measurement. Keep the latest, even when unknown.
-pub(crate) fn remote(store: &Store, root: &str, id: &str, gpu_seconds: Option<u64>) {
+pub(crate) fn remote(
+    store: &Store,
+    root: &str,
+    id: &str,
+    gpu_seconds: Option<u64>,
+    execution_seconds: Option<u64>,
+) {
     if validate(root).is_ok() && identifier(id) {
         record(
             store,
@@ -81,6 +87,7 @@ pub(crate) fn remote(store: &Store, root: &str, id: &str, gpu_seconds: Option<u6
                 request_root: root.into(),
                 id: id.into(),
                 gpu_seconds,
+                execution_seconds,
             },
         );
     }
@@ -146,7 +153,11 @@ pub struct Summary {
     compactions: usize,
     workers: usize,
     jobs: usize,
+    job_execution_seconds: Option<u64>,
+    jobs_missing_execution_seconds: usize,
     remote_runs: usize,
+    remote_execution_seconds: Option<u64>,
+    remote_missing_execution_seconds: usize,
     remote_missing_gpu_seconds: usize,
     remote_gpu_seconds: Option<u64>,
     attempts: usize,
@@ -176,6 +187,22 @@ pub struct Summary {
     admitted: HashSet<String>,
 }
 
+/// Sum only observed values. An explicit zero differs from no observation.
+fn measured(values: impl Iterator<Item = Option<u64>>) -> (Option<u64>, usize) {
+    let mut missing = 0;
+    let mut seen = false;
+    let mut sum = Some(0u64);
+    for value in values {
+        if let Some(n) = value {
+            seen = true;
+            sum = sum.and_then(|s| s.checked_add(n));
+        } else {
+            missing += 1;
+        }
+    }
+    (if seen { sum } else { None }, missing)
+}
+
 pub fn read(store: &Store, root: &str) -> Result<Summary> {
     validate(root)?;
     let mut runs = HashMap::new();
@@ -197,8 +224,9 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
                 request_root,
                 id,
                 gpu_seconds,
+                execution_seconds,
             }) if request_root == root => {
-                remote.insert(id, gpu_seconds);
+                remote.insert(id, (gpu_seconds, execution_seconds));
             }
             Some(Row::Turn(t)) if t.request_root == root => {
                 turns.insert(t.id.clone(), t);
@@ -224,17 +252,21 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             _ => {}
         }
     });
-    let measured = remote.values().flatten();
-    let missing = remote.len() - measured.clone().count();
+    let (remote_gpu_seconds, remote_missing_gpu_seconds) = measured(remote.values().map(|r| r.0));
+    let (remote_execution_seconds, remote_missing_execution_seconds) =
+        measured(remote.values().map(|r| r.1));
+    let jobs = runs.values().filter(|r| r.action == Action::Job);
+    let (job_execution_seconds, jobs_missing_execution_seconds) =
+        measured(jobs.map(|r| r.finished.checked_sub(r.started?)?.try_into().ok()));
     let mut summary = Summary {
         request_root: root.into(),
         remote_runs: remote.len(),
-        remote_missing_gpu_seconds: missing,
-        remote_gpu_seconds: if missing == remote.len() {
-            None
-        } else {
-            measured.copied().try_fold(0u64, u64::checked_add)
-        },
+        remote_missing_gpu_seconds,
+        remote_gpu_seconds,
+        remote_execution_seconds,
+        remote_missing_execution_seconds,
+        job_execution_seconds,
+        jobs_missing_execution_seconds,
         attempts: attempts.len(),
         ..Summary::default()
     };
@@ -334,8 +366,10 @@ impl Summary {
             String::new()
         } else {
             format!(
-                " {} remote runs, reported allocated GPU-seconds {} ({} unmeasured).",
+                " {} remote runs, task-seconds {} ({} unmeasured), reported allocated GPU-seconds {} ({} unmeasured).",
                 self.remote_runs,
+                count(self.remote_execution_seconds),
+                self.remote_missing_execution_seconds,
                 count(self.remote_gpu_seconds),
                 self.remote_missing_gpu_seconds
             )

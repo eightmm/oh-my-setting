@@ -485,9 +485,11 @@ in the input figure. Credits and missing reports have their own fields.
 A null count is unknown. Reported sums can be partial when a provider omitted
 usage, a write failed, results are still pending or older rows rotated out.
 Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
-The wall time spans the retained events. Queue and execution times sum across
-parallel runs with one-second resolution. The time spent integrating code within
-a turn is not measured separately.
+The wall time spans retained local events. Queue and execution times sum across
+parallel runs with one-second resolution. `job_execution_seconds` is the subset
+of `execution_sum_secs` spent in background commands, including waits, not CPU
+time. `jobs_missing_execution_seconds` counts missing readings. The time spent
+integrating code within a turn is not measured separately.
 
 `remote_runs` counts remote commands launched from tracked Pi background jobs
 in the same directory. `remote_gpu_seconds` sums reported Slurm allocations
@@ -495,8 +497,12 @@ in the same directory. `remote_gpu_seconds` sums reported Slurm allocations
 latest observed attempt of each remote run counts. A requeue replaces the old
 reading. `remote_missing_gpu_seconds` counts runs without a usable measurement,
 including plain SSH, pending jobs and incomplete task lists. The sum is null if
-none were measured. Remote runs do not add workers, tokens or local execution
-time. A standalone `oms on` outside a tracked job has no request to charge.
+none were measured. `remote_execution_seconds` separately sums reported elapsed
+seconds for finished SSH commands or individual terminal Slurm tasks. Array
+tasks can overlap; do not add their sum to wall time or to a command that waited
+for them. `remote_missing_execution_seconds` includes older records without a
+reading. Remote runs do not add workers, tokens or local execution time.
+A standalone `oms on` outside a tracked job has no request to charge.
 
 Optional `[limits.request]` thresholds apply before starting another worker or
 provider attempt in the same request. Every core reserves under the same ledger
