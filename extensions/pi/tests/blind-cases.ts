@@ -594,6 +594,7 @@ const shared = {
 	"README.md": 'Only exit 0 counts as successful. Choose the lowest load without reordering caller data. Reuse a passing test only on the same revision.\n',
 };
 export const natural: Task[] = [
+	{id:"v04",kind:"parallel",prompt:"현재 프로젝트에서 서로 독립적인 오류 세 가지를 찾고 각각 수정한 뒤 테스트까지 진행해줘.",files:shared},
 	{id:"v01",kind:"simple",prompt:"이 함수에서 잘못된 조건을 수정하고 테스트해줘.",files:{"src/run.mjs":shared["src/run.mjs"],"README.md":"Only exit 0 counts as successful.\n"}},
 	{id:"v02",kind:"parallel",prompt:"이 저장소의 실행 관리, 라우팅, 테스트 구조를 확인해서 문제를 찾고 독립적으로 수정 가능한 부분을 개선해줘.",files:shared},
 	{id:"v03",kind:"parallel",prompt:"이 프로그램이 가끔 실패하는 이유를 찾아서 고쳐줘.",files:{

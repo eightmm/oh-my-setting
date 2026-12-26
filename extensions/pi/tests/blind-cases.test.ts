@@ -53,22 +53,31 @@ test("a trial separates a later discovery from an initial split and a queued req
 	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
 	const response = { type: "message_end", message: { role: "assistant", content: [], usage: { input: 8, cacheRead: 12, cacheWrite: 3, output: 4 } } };
 	const path = "packages/bytes/index.mjs";
-	const launch = (id: string) => ({ type: "tool_execution_end", toolName: "oms_agents", result: { details: { id } } });
+	const start = (id: string, action = "ask") => ({ type: "tool_execution_start", toolCallId: `call-${id}`, toolName: "oms_agents", args: { action } });
+	const launch = (id: string) => ({ type: "tool_execution_end", toolCallId: `call-${id}`, toolName: "oms_agents", result: { details: { id } } });
 	const worker = (id: string, at: number | null) => trial.worker({
 		id, task: `look at ${path}`, started_at: at, action: "ask", attempts: [], usage: { input_tokens: 0, output_tokens: 0, cached_tokens: 0, credits: 7 },
 	} as unknown as Run, 0);
 	trial.observe(response, 100);
 	trial.observe({ type: "tool_execution_end", toolName: "bash", result: { content: [{ text: path }] } }, 150);
-	trial.observe(launch("r1"), 160);
+	trial.observe(start("r1"), 160);
 	trial.observe({ type: "entry_appended", entry: { customType: "oms-progress", content: "omit this" } }, 180);
 	assert.deepEqual(trial.progress, [{ reply: 1, ms: 180 }]);
 	trial.observe(response, 200);
+	trial.observe(launch("r1"), 205); // A late result does not turn an early split into a new decision.
+	trial.observe(start("r2"), 210);
 	trial.observe(launch("r2"), 220);
+	trial.observe(start("r3", "result"), 230);
+	trial.observe(launch("r3"), 240);
+	assert.equal(worker("r3", 1).afterDiscovery, null, "looking up an earlier result is not a launch");
+	assert.equal(worker("r2", 1).requestedMs, 210);
 	assert.equal(worker("r1", 1).afterDiscovery, null, "planned in the same reply");
 	assert.equal(worker("r2", null).afterDiscovery, null, "not started");
 	assert.equal(worker("r2", 1).usage, null, "credits alone do not establish a token count");
 	assert.deepEqual(worker("r2", 1).afterDiscovery, { path, reply: 1, ms: 150 });
 	assert.equal(trial.input, 46);
+	assert.equal(trial.firstInput, 23);
+	assert.deepEqual(Object.fromEntries(trial.tools), { oms_agents: 3 });
 });
 
 test("a worker row reports patch presence, partial application and verification as plain facts, never their texts", () => {

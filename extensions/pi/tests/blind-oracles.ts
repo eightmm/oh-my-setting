@@ -791,3 +791,4 @@ oracles.v02 = {
 	wrong: { "only exit code": oracles.v01.right },
 };
 oracles.v03 = oracles.t31!;
+oracles.v04 = oracles.v02;
