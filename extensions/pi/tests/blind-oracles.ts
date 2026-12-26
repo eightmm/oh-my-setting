@@ -770,3 +770,24 @@ export async function grade(task: Task, after: Files, answer: string): Promise<s
 	}
 	return problems;
 }
+
+oracles.v01 = {
+	may: /^src\/run\.mjs$/,
+	check: gives('import {ended} from "./src/run.mjs"; out([-1,0,1,9].map(ended));', [false, true, false, false]),
+	right: { files: { "src/run.mjs": swap(">= 0", "=== 0") } },
+	wrong: { "allows negatives": { files: { "src/run.mjs": swap(">= 0", "<= 0") } } },
+};
+oracles.v02 = {
+	may: /^src\/(run|routes|fixture)\.mjs$/,
+	check: gives(
+		'import {ended} from "./src/run.mjs"; import {select} from "./src/routes.mjs"; import {fresh} from "./src/fixture.mjs"; const xs=[{load:4},{load:1}]; out([[-1,0,1].map(ended),select(xs).load,xs[0].load,fresh({passed:true,revision:1},1),fresh({passed:true,revision:1},2),fresh({passed:false,revision:1},1)]);',
+		[[false, true, false], 1, 4, true, false, false],
+	),
+	right: { files: {
+		...oracles.v01.right.files,
+		"src/routes.mjs": swap("items.sort((a,b) => b.load - a.load)", "[...items].sort((a,b) => a.load - b.load)"),
+		"src/fixture.mjs": swap(" || ", " && "),
+	} },
+	wrong: { "only exit code": oracles.v01.right },
+};
+oracles.v03 = oracles.t31!;

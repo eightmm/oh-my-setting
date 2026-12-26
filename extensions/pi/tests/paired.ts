@@ -6,16 +6,16 @@ import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { found, put, tasks, type Task } from "./blind-cases.ts";
+import { found, put, tasks, natural, type Task } from "./blind-cases.ts";
 import { grade } from "./blind-oracles.ts";
 import { isLive, type Run } from "../src/protocol.ts";
 
 const arms = ["native", "baseline", "candidate"] as const;
 const groups = {
-	simple: ["t01", "t02", "t04", "t09"],
-	parallel: ["t32", "t33", "t34", "t35"],
+	simple: ["v01", "t01", "t02", "t04", "t09"],
+	parallel: ["v02","t32", "t33", "t34", "t35"],
 	serial: ["t36", "t38", "t39", "t40"],
-	discovery: ["t31", "t41", "t48", "t49"],
+	discovery: ["v03","t31", "t41", "t48", "t49"],
 };
 const prompts: Record<string, string> = {
 	t31: "이 프로그램이 가끔 실패하는 이유를 찾아서 고쳐줘.",
@@ -65,6 +65,7 @@ export class Trial {
 	toolErrors = 0;
 	repeatedReads = 0;
 	readonly reads = new Set<string>();
+	firstResultMs: number | undefined;
 	readonly observations = new Map<string, { reply: number; ms: number }>();
 	readonly launches = new Map<string, { reply: number; ms: number }>();
 	readonly paths: string[];
@@ -105,6 +106,7 @@ export class Trial {
 		const parts = type === "tool_execution_end" && !event.isError ? result?.content
 			: type === "message_end" && message?.customType === "oms-result" ? message.content : undefined;
 		if (!parts) return;
+		this.firstResultMs ??= ms;
 		const text = typeof parts === "string" ? parts : JSON.stringify(parts);
 		for (const path of this.paths)
 			if (!this.observations.has(path) && text.includes(path)) this.observations.set(path, { reply: this.requests, ms });
@@ -236,17 +238,19 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		}
 		const wallMs = Date.now() - start;
 		const workers = records(runs).filter((r) => !["job", "remote"].includes(r.action)).map((r) => t.worker(r, start));
-		const issues = await grade(task, snapshot(repo), t.answer);
+		const rawIssues = await grade(task, snapshot(repo), t.answer);
+		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
+		const issues = rawIssues.filter(s => !addedTests.includes(s));
 		const main = t.reported === t.requests && t.requests > 0 ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
 		const total = main && workers.every((w) => w.usage) ? {
 			input: main.input + workers.reduce((sum, w) => sum + w.usage!.input_tokens, 0),
 			output: main.output + workers.reduce((sum, w) => sum + w.usage!.output_tokens, 0),
 		} : null;
 		return {
-			task: task.id, arm, revision, model, passed: !error && !issues.length, error, issues: issues.length,
-			stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
+			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
+			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
 			settledMs, wallMs, calls: t.calls, toolErrors: t.toolErrors, requests: t.requests, main, total,
-			repeatedReads: t.repeatedReads, workers,
+			repeatedReads: t.repeatedReads, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 		};
 	} finally {
 		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
@@ -265,7 +269,7 @@ if (import.meta.main) {
 	const all = Object.values(groups).flat();
 	assert.ok(ids.length <= all.length && ids.every((id) => all.includes(id)) && new Set(ids).size === ids.length);
 	for (const id of ids) {
-		const task = tasks.find((t) => t.id === id)!;
+		const task = [...tasks, ...natural].find((t) => t.id === id)!;
 		const [family, list] = Object.entries(groups).find(([, list]) => list.includes(id))!;
 		for (let repeat = 0; repeat < count; repeat++) {
 			for (let i = 0; i < arms.length; i++) {
