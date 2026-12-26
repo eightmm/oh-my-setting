@@ -116,7 +116,15 @@ impl Review {
                     .map(|line| line.split_once("\t@@ ").map_or(line, |(names, _)| names))
                     .filter_map(|l| l.rsplit_once('\t').map(|(_, name)| name))
             };
-            let paths: Vec<_> = visible().filter(|n| changed.contains(n)).take(20).collect();
+            let mut paths = Vec::new();
+            let mut count = 0;
+            for path in visible().filter(|n| changed.contains(n)) {
+                count += 1;
+                if paths.len() == 20 {
+                    paths.pop(); // keep the tail visible too
+                }
+                paths.push(path);
+            }
             if paths.is_empty() {
                 return;
             }
@@ -136,10 +144,16 @@ impl Review {
                 .filter(|n| !changed.contains(n) && stems.iter().any(|s| n.contains(s)))
                 .take(8)
                 .collect();
-            let mut summary = format!(
-                "Since {id}, prioritize changed hunks of {old}..{new} and their callers. Candidate paths: {}",
-                paths.join(", ")
-            );
+            let mut summary =
+                format!("Since {id}, prioritize changed hunks of {old}..{new} and their callers. ");
+            let list = paths.join(", ");
+            if count > paths.len() || list.len() > 1400 {
+                summary.push_str(&format!(
+                    "{count} changed paths; list cut. Last: {}. ",
+                    scrub::head(paths.last().unwrap(), 320)
+                ));
+            }
+            summary.push_str(&format!("Candidate paths: {}", scrub::head(&list, 1400)));
             if !related.is_empty() {
                 summary.push_str(&format!(". Related by name: {}", related.join(", ")));
             }
@@ -390,15 +404,30 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
     // available after the temporary checkout and original refs are gone.
     let mut shown = 0;
     let mut count = 0;
+    let mut excluded = 0;
     let mut record = |status: &str, line: &str| {
         count += 1;
+        excluded += usize::from(status == "private");
         input.files.push_str(&format!("{status}\t{line}\n"));
     };
     let mut ranges = ranges.into_iter();
     for line in names.lines() {
         if line.split('\t').skip(1).any(|name| seen.contains(name)) {
             record("private", line);
-        } else if let Some(hunks) = ranges.next() {
+        } else if let Some(mut hunks) = ranges.next() {
+            // Git emits a deletion and an addition for a single T in
+            // --name-status. Neither half belongs to the following path.
+            if line.starts_with("T\t") {
+                let Some(other) = ranges.next() else {
+                    record("unreviewed", line);
+                    continue;
+                };
+                if other == "binary" {
+                    hunks = other;
+                } else if hunks != "binary" {
+                    hunks.push_str(&other);
+                }
+            }
             if hunks == "binary" {
                 record("binary", line);
             } else {
@@ -442,15 +471,17 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
             if !cutoff.is_empty() {
                 input.scope += &format!(", {cutoff}");
             }
-            let omitted = count - shown;
+            let omitted = count - shown - excluded;
             input.scope += &format!(
-                ", diff incomplete. Outside the supplied diff: {omitted} {}.",
+                ", diff incomplete. Outside the supplied diff: {omitted} {}; private exclusions: {excluded}.",
                 unit(omitted)
             );
-            text = format!(
-                "Diff incomplete. Treat {omitted} {} as unreviewed unless inspected separately. State the limits of your review.\n{text}",
-                unit(omitted)
-            );
+            if omitted > 0 {
+                text = format!(
+                    "Diff incomplete. Treat {omitted} {} as unreviewed unless inspected separately. State the limits of your review.\n{text}",
+                    unit(omitted)
+                );
+            }
         }
     }
     input.text = (!text.trim().is_empty()).then_some(text);

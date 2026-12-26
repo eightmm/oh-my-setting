@@ -2498,6 +2498,9 @@ fn local_only_passes_a_busy_server_without_leaving_the_host() {
                         r#"{"data":[{"id":"fixture"}]}"#
                     } else if i == 0 && busy.load(Ordering::Relaxed) {
                         "vllm:num_requests_waiting 2\n"
+                    } else if i == 0 {
+                        // An old, timestamped queue must not override today's reading.
+                        "vllm:num_requests_waiting 2 1600000000000\nvllm:num_requests_waiting 0\n"
                     } else {
                         "vllm:num_requests_waiting 0\n"
                     };

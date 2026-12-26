@@ -926,6 +926,7 @@ fn a_range_review_reads_the_pinned_target_and_reports_the_unseen_tail() {
             route.contains(target)
                 && route.contains(&base)
                 && route.contains("524 files")
+                && route.contains("private exclusions: 1")
                 && route.contains("incomplete"),
             "{route}"
         );
@@ -6154,6 +6155,25 @@ fn receipts_survive_restart_and_belong_to_one_project_session_and_branch() {
 }
 
 #[test]
+fn a_type_change_does_not_shift_review_evidence_onto_the_next_file() {
+    let rig = Rig::new();
+    fs::remove_file(rig.repo.join("a.txt")).unwrap();
+    std::os::unix::fs::symlink("z.txt", rig.repo.join("a.txt")).unwrap();
+    fs::write(rig.repo.join("z.txt"), "x\n".repeat(50_000)).unwrap();
+    rig.git(&["add", "-A"]);
+    let run = rig
+        .serve()
+        .finish("FAKE=look", json!({"action":"review","provider":"codex"}));
+    let view = rig.json(&["result", run["id"].as_str().unwrap(), "--files", "1"]);
+    let text = view["text"].as_str().unwrap();
+    assert!(text.contains("unreviewed\tA\tz.txt"), "{text}");
+    assert!(
+        text.contains("diff\tT\ta.txt\t@@ -1 +0,0 @@ -0,0 +1"),
+        "{text}"
+    );
+}
+
+#[test]
 fn later_reviews_prioritize_changes_but_never_inherit_an_old_base_or_rewrite() {
     let rig = Rig::new();
     let git = |args: &[&str]| rig.git(args).trim().to_owned();
@@ -6196,6 +6216,15 @@ fn later_reviews_prioritize_changes_but_never_inherit_an_old_base_or_rewrite() {
             "Since {first}, prioritize changed hunks of {old}..{second}"
         )) && again.contains("Related by name: test_parse.rs"),
         "{again}"
+    );
+    for n in 0..30 {
+        fs::write(rig.repo.join(format!("src{n:02}.rs")), "more\n").unwrap();
+    }
+    push("another update\n");
+    let (_, wide) = review("primary");
+    assert!(
+        wide.contains("31 changed paths; list cut. Last: src29.rs."),
+        "{wide}"
     );
     git(&["switch", "-qc", "replacement", "base"]);
     push("forced\n");

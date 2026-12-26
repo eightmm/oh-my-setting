@@ -266,6 +266,8 @@ const FILES = 50;
 export function recentFiles({ preparation, branchEntries }: SessionBeforeCompactEvent): void {
 	const { read, written, edited } = preparation.fileOps;
 	const changed = new Set([...edited, ...written]);
+	for (const path of changed) read.delete(path);
+	if (changed.size <= FILES && read.size <= FILES) return;
 	// Only the calls tell which was used last: each moves its path to the end.
 	for (const entry of branchEntries) {
 		if (entry.type !== "message") continue;
@@ -276,7 +278,6 @@ export function recentFiles({ preparation, branchEntries }: SessionBeforeCompact
 			if (typeof path === "string") for (const files of [read, changed]) if (files.delete(path)) files.add(path);
 		}
 	}
-	for (const path of changed) read.delete(path);
 	for (const path of [...read].slice(0, -FILES)) read.delete(path);
 	for (const path of [...changed].slice(0, -FILES)) for (const files of [written, edited]) files.delete(path);
 }
@@ -284,9 +285,37 @@ export function recentFiles({ preparation, branchEntries }: SessionBeforeCompact
 /** Characters a summary may have before it is told to shrink: every later request carries it. */
 const SUMMARY = 40_000;
 
+/** Pi already imported the previous file lists into fileOps and appends
+ * them again after summarizing. Don't make the model copy them as prose.
+ * Only remove an exact Pi-generated suffix backed by this branch's entry. */
+function previousText({ preparation, branchEntries }: SessionBeforeCompactEvent, previous: string): string {
+	const entry = branchEntries.findLast(e => e.type === "compaction");
+	if (!entry || entry.fromHook || entry.summary !== previous) return previous;
+	const details = entry.details as { readFiles?: unknown; modifiedFiles?: unknown } | undefined;
+	const { read, edited } = preparation.fileOps;
+	let suffix = "";
+	for (const [tag, list, files] of [["read", details?.readFiles, read], ["modified", details?.modifiedFiles, edited]] as const) {
+		if (!Array.isArray(list) || list.length > 8192) return previous;
+		if (!list.length) continue;
+		let length = 0;
+		for (const path of list) {
+			if (typeof path !== "string" || !files.has(path) || (length += path.length) > 1 << 20) return previous;
+		}
+		suffix += `\n\n<${tag}-files>\n${list.join("\n")}\n</${tag}-files>`;
+	}
+	if (!suffix || previous.length <= suffix.length || !previous.endsWith(suffix)) return previous;
+	const body = previous.slice(0, -suffix.length);
+	// A partial match (for example stale details missing the read list)
+	// is not enough to identify the boundary.
+	return body.endsWith("</read-files>") || body.endsWith("</modified-files>") ? previous : body;
+}
+
 /** Pi asks to preserve all of the earlier summary, so in a long session it only grows. */
-function foldSummary({ preparation }: { preparation: { previousSummary?: string } }): void {
-	const size = preparation.previousSummary?.length ?? 0;
+function foldSummary(event: SessionBeforeCompactEvent): void {
+	const { preparation } = event;
+	if (!preparation.previousSummary || preparation.previousSummary.length <= SUMMARY) return;
+	preparation.previousSummary = previousText(event, preparation.previousSummary);
+	const size = preparation.previousSummary.length;
 	if (size <= SUMMARY) return;
 	preparation.previousSummary +=
 		`\n\n[Limits of this update, before the rule to preserve all: this summary has ${size} characters, each request carries it and writing it takes minutes. ` +
@@ -311,15 +340,15 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 	};
 	pi.on("session_tree", clear);
 	pi.on("session_shutdown", clear);
-	pi.on("session_before_compact", recentFiles);
 	pi.on("session_before_compact", (event, ctx) => {
 		foldSummary(event);
+		recentFiles(event);
 		const session = ctx.sessionManager.getSessionId();
 		const parent = event.branchEntries.at(-1)?.id;
 		prepared = parent && active(session) ? { session, parent, ids: branchPatches(event.branchEntries) } : undefined;
 	});
 	const discard = () => { prepared = undefined; };
-	pi.on("model_select", discard);
+	pi.on("model_select", () => { discard(); generation++; });
 	pi.on("session_compact_failed", discard);
 	// No change on a failed or cancelled compaction.
 	pi.on("session_compact", async ({ compactionEntry }, ctx) => {

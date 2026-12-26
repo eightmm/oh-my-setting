@@ -817,6 +817,11 @@ pub async fn gauges(endpoint: &str) -> Option<Load> {
     if head.split_whitespace().nth(1) != Some("200") {
         return None;
     }
+    for (name, value) in head.lines().filter_map(|l| l.split_once(':')) {
+        if name.eq_ignore_ascii_case("age") && value.trim().parse::<u64>().ok()? > 2 {
+            return None;
+        }
+    }
     parse_gauges(body)
 }
 
@@ -896,6 +901,7 @@ fn parse_gauges(body: &str) -> Option<Load> {
     // To Prometheus an empty label is a missing one, so only a value of some length matches.
     static LABEL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"([a-zA-Z0-9_]+)\s*=\s*"((?:[^"\\]|\\.)+)""#).unwrap());
+    let now = crate::millis();
     let mut out = Load::default();
     let (mut running, mut waiting) = (Counts::new(), Counts::new());
     let mut samples = Samples::new();
@@ -911,13 +917,19 @@ fn parse_gauges(body: &str) -> Option<Load> {
             continue;
         };
         let (labels, sample) = rest.rsplit_once('}').unwrap_or(("", rest));
-        let Some(value) = sample
-            .split_whitespace()
-            .next()
-            .and_then(|s| s.parse::<f64>().ok())
-        else {
+        let mut fields = sample.split_whitespace();
+        let Some(value) = fields.next().and_then(|s| s.parse::<f64>().ok()) else {
             continue;
         };
+        // A quick scrape can still return an old queue. Prometheus text uses
+        // Unix milliseconds. Untimestamped vLLM samples use the live scrape.
+        if let Some(stamp) = fields.next().filter(|s| *s != "#")
+            && !stamp
+                .parse::<i64>()
+                .is_ok_and(|at| (0..=2000).contains(&now.saturating_sub(at)))
+        {
+            continue;
+        }
         if !value.is_finite() {
             continue;
         }
@@ -1534,6 +1546,25 @@ vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
         use std::io::{Read, Write};
         // Reject invalid values and return None when no valid gauge is present.
         assert_eq!(parse_gauges(""), None);
+        let now = crate::millis();
+        assert_eq!(
+            parse_gauges(&format!("vllm:num_requests_waiting 3 {now}"))
+                .unwrap()
+                .waiting,
+            Some(3)
+        );
+        for stamp in [
+            "unknown".to_string(),
+            (now - 60_000).to_string(),
+            (now + 60_000).to_string(),
+        ] {
+            assert_eq!(
+                parse_gauges(&format!(
+                    "vllm:num_requests_running 5 {stamp}\nvllm:generation_tokens_total 90 {stamp}"
+                )),
+                None
+            );
+        }
         assert_eq!(
             parse_gauges(
                 "vllm:num_requests_running -1\n\
@@ -1659,7 +1690,7 @@ vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             std::thread::spawn(move || {
-                let requests = if reply.starts_with(b"HTTP/1.0 200") {
+                let requests = if reply.starts_with(b"HTTP/1.0 200 OK\r\n\r\n") {
                     3
                 } else {
                     1
@@ -1701,6 +1732,8 @@ vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
             gauges(&format!("http://127.0.0.1:{ok_port}/v2")).await,
             None
         );
+        let stale = serve(b"HTTP/1.0 200 OK\r\naGe: 90\r\n\r\nvllm:num_requests_waiting 7\n");
+        assert_eq!(gauges(&format!("http://127.0.0.1:{stale}/v1")).await, None);
         let err_port = serve(b"HTTP/1.0 500 Internal Server Error\r\n\r\n");
         assert_eq!(
             gauges(&format!("http://127.0.0.1:{err_port}/v1")).await,

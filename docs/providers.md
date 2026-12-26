@@ -893,7 +893,11 @@ the unnamed choice off.
 
 Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
 on loopback only, a worker about to start also checks `/metrics` without a key
-(200 ms limit). A nonempty vLLM waiting queue, running requests at or
+(200 ms limit). Cached responses reporting an HTTP `Age` over two seconds
+and explicit Prometheus timestamps outside the last two seconds are ignored.
+Prometheus text timestamps are Unix milliseconds. A live scrape without a
+timestamp cannot detect stale data inside the exporter. A nonempty vLLM
+waiting queue, running requests at or
 above `[local] workers`, or KV cache at least 95% full can send an automatic
 choice to the next eligible route. Before switching for queue or KV pressure,
 OMS waits 150 ms and looks once more. The worker cap still applies immediately.
