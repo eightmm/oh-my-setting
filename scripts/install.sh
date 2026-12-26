@@ -2,6 +2,14 @@
 # Upgrade in place without replacing an unrelated command or moving live stores.
 set -euo pipefail
 
+impact() { # measured request deltas and caveats in docs/extensions.md
+    case $1 in
+    charts) echo 'charts: Unicode charts; no tools, short UI prompt (+71 sample tokens).' ;;
+    lsp) echo 'lsp: 10 tools, +7304 schema characters (+1746 sample tokens including instructions); no server until configured.' ;;
+    mobile) echo 'mobile: no added tools or prompt tokens in the sample. One-user machines only. /remote persists and starts tailscale serve unless tailscale is false in ~/.pi/agent/pi-mobile/config.json. Removal does not stop that service.' ;;
+    esac
+}
+
 usage() {
     cat <<'TEXT'
 usage: scripts/install.sh [--dry-run] [--pi] [--binary FILE] [--with NAME]... [--without NAME]...
@@ -19,14 +27,11 @@ usage: scripts/install.sh [--dry-run] [--pi] [--binary FILE] [--with NAME]... [-
 Alone, --with and --without only handle packages of an installed oms; with
 --pi or --binary they run after the installation. A package you installed
 yourself, in any version, is never replaced or removed. Packages, each pinned:
-  charts  render chart blocks as Unicode in Pi; adds a short UI prompt
-  lsp     language servers (starts none until `lsp` is set in Pi's settings;
-          adds about 8,500 characters of tool descriptions to every session)
-  mobile  Pi on the phone, for a machine with one user. Off until /remote, which
-          stays on for every later session and starts `tailscale serve` unless
-          `tailscale` is false in ~/.pi/agent/pi-mobile/config.json; removing
-          the package does not end that serve
+Sample counts are for one Pi request, not billing. See docs/extensions.md.
 TEXT
+    impact charts
+    impact lsp
+    impact mobile
 }
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
@@ -152,6 +157,8 @@ package() { # with|without SOURCE LABEL
         local target=absent
         if [ "$act" = with ]; then target=$src; fi
         printf '%s (%s) %s -> %s\n' "$agent/settings.json" "$label" "${have:-absent}" "$target"
+        if [ "$act" = with ]; then impact "$label"; fi
+        if [ "$act" = without ] && [ "$name" = npm:pi-mobile ]; then impact mobile; fi
         return
     fi
     if [ "$act" = with ] && [ "$have" = "$src" ]; then
@@ -169,7 +176,9 @@ package() { # with|without SOURCE LABEL
         quiet remove "$name" --no-approve
         now=$(listed "$name") || { echo "$label: settings.json is not valid JSON; left alone"; failed=1; return; }
         if [ -n "$now" ]; then echo "$label: could not remove $have"; failed=1; return; fi
-        record "$name"; echo "$label: removed ${have:-$name}"; return
+        record "$name"; echo "$label: removed ${have:-$name}"
+        if [ "$name" = npm:pi-mobile ]; then impact mobile; fi
+        return
     fi
     before=$(broken)
     # Ours from here on, so an interrupted run can be repeated or taken back.

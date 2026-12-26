@@ -40,6 +40,40 @@ fn run(rig: &Rig, id: &str) -> Value {
 }
 
 #[test]
+fn a_remote_failure_belongs_to_the_checkout_that_sent_the_snapshot() {
+    let rig = rig();
+    let tree = rig.home.join("linked");
+    let path = tree.to_str().unwrap();
+    rig.git(&["worktree", "add", "-q", "--detach", path, "HEAD"]);
+    let done = rig
+        .command()
+        .current_dir(&tree)
+        .args(["on", "lab", "--", "exit 23"])
+        .output()
+        .unwrap();
+    assert_eq!(done.status.code(), Some(23), "{done:?}");
+    let before = connections(&rig);
+    let linked = rig.json(&["projects", "--with", path]);
+    let rows = linked.as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{linked}");
+    for row in rows {
+        let count = usize::from(row["root"] == path);
+        assert_eq!(
+            row["ids"]["failed"].as_array().map_or(0, Vec::len),
+            count,
+            "{linked}"
+        );
+    }
+    let together = rig.json(&["projects"]);
+    assert_eq!(
+        together[0]["ids"]["failed"].as_array().unwrap().len(),
+        1,
+        "{together}"
+    );
+    assert_eq!(connections(&rig), before);
+}
+
+#[test]
 fn a_command_runs_on_the_files_as_they_are_here_and_leaves_them_alone() {
     let rig = rig();
     rig.git(&["config", "core.excludesFile", "/dev/null"]);

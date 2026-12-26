@@ -615,11 +615,17 @@ fn a_pane_without_a_socket_fails_at_once() {
 fn project_actions_stay_with_their_checkout_when_linked() {
     let rig = Rig::new();
     let mut c = rig.serve();
+    let sub = rig.repo.join("pkg");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("a.txt"), "hello\n").unwrap();
     let result = c.finish(
         "FAKE=edit",
-        serde_json::json!({"action":"delegate","mode":"write","provider":"codex"}),
+        serde_json::json!({"action":"delegate","mode":"write","provider":"codex","cwd":sub}),
     );
     assert_eq!(result["status"], "succeeded", "{result}");
+    // A branch change can remove a nested directory while a patch is pending.
+    fs::remove_file(sub.join("a.txt")).unwrap();
+    fs::remove_dir(&sub).unwrap();
     let sibling = rig.home.join("other/repo");
     let tree = rig.home.join("tree");
     let s = sibling.to_str().unwrap();
@@ -649,6 +655,34 @@ fn project_actions_stay_with_their_checkout_when_linked() {
         all.iter()
             .filter(|r| r["current"] != true)
             .all(|r| r["actions"].as_array().is_none_or(Vec::is_empty))
+    );
+    // Explicit paths are canonicalized. The current checkout and session
+    // must still match when reached via an alias, not the same-named clone.
+    let alias = rig.home.join("alias");
+    std::os::unix::fs::symlink(&rig.repo, &alias).unwrap();
+    let via_alias = c
+        .call(
+            "projects.overview",
+            serde_json::json!({
+                "cwd":alias, "with":[s, t, rig.repo],
+                "sessions":[{"name":"here", "directory":alias, "terminals":1, "used_at":12}]
+            }),
+        )
+        .unwrap();
+    let linked = via_alias["projects"].as_array().unwrap();
+    assert_eq!(linked.len(), 3);
+    let here = linked
+        .iter()
+        .find(|p| p["root"] == rig.repo.to_str().unwrap())
+        .unwrap();
+    assert_eq!(here["current"], true, "{via_alias}");
+    assert_eq!(here["sessions"][0]["name"], "here");
+    assert_eq!(here["actions"][0]["id"], result["id"]);
+    assert!(
+        linked
+            .iter()
+            .filter(|p| p["current"] != true)
+            .all(|p| p["sessions"].as_array().is_none_or(Vec::is_empty))
     );
     let scope = c.call("providers.list", serde_json::json!({})).unwrap();
     assert!(

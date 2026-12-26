@@ -5,7 +5,7 @@ see the [README](../README.md#optional-pi-packages).
 
 | Package | Decision | Why |
 |---|---|---|
-| `@ian-pascoe/pi-lsp` 0.15.6 | optional install (`lsp`) | starts no server until set up; adds ten tools, about 8,500 characters or 2,200 tokens, to every request; see [below](#language-servers-only-where-they-are-used) |
+| `@ian-pascoe/pi-lsp` 0.15.6 | optional install (`lsp`) | starts no server until set up; adds ten tools to each request; see the measured costs and [project installation](#language-servers-only-where-they-are-used) |
 | `pi-mobile` 0.4.0 | optional install (`mobile`) | Pi on the phone; off until `/remote`, which starts `tailscale serve` and stays on for later sessions; also brings `/dictate` and `/voice` (OpenAI), whose answers to dialogs come from a model, so approve [paid runs](providers.md#paid-runs) by tap or in the terminal; one-user machines only |
 | `pi-subagents` 0.91.0 | not offered | its steering, resume and questions work only for Pi's own child sessions, not for the CLIs OMS runs |
 | `@howaboua/pi-unicode-charts` 0.1.7 | optional install (`charts`) | Pi 1.10+ renders fenced `chart` blocks in the terminal; adds a short UI prompt and no tools. Saved Markdown stays text. |
@@ -48,6 +48,32 @@ result's host. The same query without that flag did not. The lookup failed
 in isolation; this was not a successful external fetch. Search-only use
 would need to restrict arguments and destinations as well as tools. Neither
 package is an OMS fallback for local-only work.
+
+### What the three options cost
+
+`scripts/install.sh --dry-run --with lsp --with charts --with mobile` previews
+changes and sample costs. The preview does not start a server or change Pi.
+`--without mobile` removes an OMS-owned package, **not** a Tailscale service.
+Inspect `tailscale serve status` separately if you enabled `/remote`. Do not
+stop a shared service just because Pi no longer uses it.
+
+| Option | Added tools | Schema characters | Schema / message tokens | First reply (ms) | Install (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| None | 0 | 0 | 0 / 0 | 546 | — |
+| charts | 0 | 0 | 0 / 71 | 539 | 3.37 |
+| lsp | 10 | 7,304 | 1,600 / 146 | 1,197 | 5.38 |
+| mobile | 0 | 0 | 0 / 0 | 1,567 | 6.99 |
+
+These are sample deltas, not a pricing table. We installed the pins above
+separately in disposable homes using Pi 1.12.0 (one install each, shared npm
+cache). We started a fresh Pi three times per option without OMS or a project,
+using an isolated network namespace, a loopback stand-in and the same `hi`
+request. Time is median startup through `agent_settled`, not model latency;
+the small chart difference is within the spread. The base had four tools and
+2,841 schema characters. We tokenized compact JSON arrays of the **actual**
+request's tools and messages separately with Qwen4's local compatibility
+tokenizer (`96ea0a8503ca`), without chat framing. A provider may encode them
+differently. We did not enable language servers, voice or remote access.
 
 A copy you add yourself with `pi install` is yours: OMS neither replaces nor
 removes it, and does not limit what its tools reach. `local-only` covers workers,

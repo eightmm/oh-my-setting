@@ -1130,7 +1130,15 @@ in its recorded worktree. Identical commits in another clone or a shared
 Git object database do not establish ownership. A legacy patch without a
 recorded root remains available for inspection by run ID.
 
-A project is a main worktree: a linked worktree is found by the `gitdir:` line in
+With explicit `projects --with` links, the view separates checkouts. It
+resolves aliases for the selection, current directory and session paths with
+the same rules. Each selected checkout gets its own Git inspection or error.
+A new remote snapshot records a separate `checkout_place` when its checkout
+key differs from the shared repository key. Only this view uses it. Older
+jobs and `--in` runs without a snapshot retain project-level attribution;
+their originating worktree is unknown. Linking grants no new permissions.
+
+By default a project is a main worktree: a linked worktree is found by the `gitdir:` line in
 its `.git` file (up to 4 KB), when that names a `worktrees/<name>` directory whose
 `gitdir` points back to this checkout, and counted under it; a submodule, a directory outside Git and a checkout whose
 worktree entry is gone are projects of their own. The answer for a directory is kept a
@@ -1250,9 +1258,12 @@ command chained with `&&` cannot mistake the end of observation for a pass.
 The default timeout is three hours, capped at seven days.
 
 An owner can opt in to `--issue 17` on the same `--follow` command.
-The issue and assignees come from the PR query. A single local claim
-covers that host, repository and issue across worktrees. It ends when
-the owner exits. The local state remembers the last observed issue ID,
+The issue, repository node ID and assignees come from the PR query.
+The owner first holds the old name-based claim for compatibility. Before
+reporting checks it also claims the host, immutable repository ID and issue
+number across worktrees. A second name for the same repository does not
+bypass the claim. A changed repository ID during a watch stops it. Both
+claims end when the owner exits. The local state remembers the last observed issue ID,
 assignment, PR head, worktree and, in a background job, session and run.
 Closing the issue pauses the owner's notices. Reopening it resumes them.
 Reassignment ends the watch and releases the claim. No GitHub assignment

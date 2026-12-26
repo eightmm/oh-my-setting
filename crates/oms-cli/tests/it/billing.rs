@@ -2740,7 +2740,22 @@ fn a_project_can_keep_a_provider_out_and_nothing_below_lets_it_in() {
         let error = c.try_run("x", json!({"cwd": sub})).unwrap_err();
         assert_eq!(error["data"]["kind"], "invalid_request");
     }
+    let before = rig.model_calls();
+    fs::write(&nested, "deny_providers = ['sensitive-test-value'\n").unwrap();
+    let error = c.try_run("x", json!({"cwd": sub})).unwrap_err();
+    assert!(
+        !error.to_string().contains("sensitive-test-value"),
+        "{error}"
+    );
+    fs::write(&nested, "#".repeat(65_537)).unwrap();
+    let error = c.try_run("x", json!({"cwd": sub})).unwrap_err();
+    assert_eq!(error["data"]["kind"], "invalid_request");
+    fs::remove_file(&nested).unwrap();
+    std::os::unix::fs::symlink("missing-policy", &nested).unwrap();
+    let error = c.try_run("x", json!({"cwd": sub})).unwrap_err();
+    assert_eq!(error["data"]["kind"], "invalid_request");
     fs::remove_file(nested).unwrap();
+    assert_eq!(rig.model_calls(), before);
     fs::write(&file, "deny_providers = [\"pi/openai-codex\"]\n").unwrap();
     let error = c.try_run("x", pi).unwrap_err();
     assert_eq!(error["data"]["kind"], "permission_denied");

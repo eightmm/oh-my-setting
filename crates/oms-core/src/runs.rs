@@ -444,8 +444,11 @@ impl Manager {
         if stopping {
             return stopped(run);
         }
-        let kind = run.provider.as_deref().and_then(|p| self.login(p));
-        let kind = kind.map(|(login, _)| login.kind);
+        // A live message bypasses normal routing. Read current restrictions
+        // outside the live lock, then check the receiving attempt under it.
+        let cwd = run.cwd.clone();
+        let project =
+            crate::blocking(move || crate::config::Project::load(Path::new(&cwd))).await?;
         let told = instruction(&text);
         let (delivery, key, writer) = {
             let mut all = lock(&self.live);
@@ -466,6 +469,12 @@ impl Manager {
                 let why = format!("has had {MAX_ADDED} instructions already");
                 return refuse(live.run.clone(), Delivery::Rejected, &why);
             }
+            let kind = live
+                .run
+                .provider
+                .as_deref()
+                .and_then(|p| self.login(p))
+                .map(|(login, _)| login.kind);
             let delivery = match (live.run.status, kind) {
                 // Read with the prompt, which is written when the worker starts.
                 (RunStatus::Queued | RunStatus::Waiting, _) => Delivery::Queued,
@@ -486,6 +495,15 @@ impl Manager {
                         let why = "is just starting or ending";
                         return refuse(live.run.clone(), Delivery::Rejected, why);
                     };
+                    if project.denies(kind.id(), live.run.model.as_deref().unwrap_or_default()) {
+                        return Err(Failure::new(
+                            FailureKind::PermissionDenied,
+                            format!(
+                                "this project denies further instructions to {} on run {id}",
+                                kind.id()
+                            ),
+                        ));
+                    }
                     if input.try_send(message).is_err() {
                         let why = format!("has not read the last {UNREAD} instructions yet");
                         return refuse(live.run.clone(), Delivery::Rejected, &why);

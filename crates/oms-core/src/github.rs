@@ -435,7 +435,7 @@ async fn read(
         if let Some(issue) = &issue {
             query = query
                 .replacen("$pr:Int!)", "$pr:Int!,$issue:Int!)",1)
-                .replacen("{nameWithOwner pullRequest", "{nameWithOwner issue(number:$issue){id number state assignees(first:50){totalCount nodes{id}}} pullRequest",1);
+                .replacen("{nameWithOwner pullRequest", "{nameWithOwner id issue(number:$issue){id number state assignees(first:50){totalCount nodes{id}}} pullRequest",1);
             more.extend(["-F", issue]);
         }
         query.push_str(THREADS);

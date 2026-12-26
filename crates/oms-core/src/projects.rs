@@ -365,6 +365,24 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
     gather(store, cwd, sessions, now, &BTreeSet::new())
 }
 
+// Use the same filesystem identity for the selection and its evidence. A
+// missing selection stays a separate row rather than joining its parent.
+fn checkout(path: &Path, selection: bool) -> PathBuf {
+    let real = path.canonicalize();
+    if selection && !real.as_ref().is_ok_and(|p| p.is_dir()) {
+        return real.unwrap_or_else(|_| clean(path));
+    }
+    // Evidence can outlive its subdirectory. Find the owning checkout
+    // through an existing ancestor, including a symlink to a worktree.
+    let (main, linked) = find(real.as_deref().unwrap_or(path));
+    let root = linked.unwrap_or(main);
+    if real.is_ok() {
+        root
+    } else {
+        root.canonicalize().unwrap_or_else(|_| clean(&root))
+    }
+}
+
 /// A request-scoped set. Git is queried only for explicitly linked checkouts.
 /// Separate a linked worktree's evidence from its main checkout in this view.
 pub async fn linked(
@@ -379,14 +397,7 @@ pub async fn linked(
     let here = Path::new(cwd);
     let mut roots = BTreeSet::new();
     for path in std::iter::once(here).chain(paths.iter().map(PathBuf::as_path)) {
-        let path = here.join(path);
-        let real = path.canonicalize().unwrap_or_else(|_| clean(&path));
-        if !real.is_dir() {
-            roots.insert(real);
-            continue;
-        }
-        let (main, linked) = find(&real);
-        roots.insert(linked.unwrap_or(main));
+        roots.insert(checkout(&here.join(path), true));
     }
     let work = store.clone();
     let cwd = cwd.to_string();
@@ -411,11 +422,11 @@ fn gather(
 ) -> Vec<Project> {
     let separate = !roots.is_empty();
     let scope = |path: &Path| {
-        if !separate {
-            return place(path).0;
+        if separate && path.is_absolute() {
+            checkout(path, false)
+        } else {
+            place(path).0
         }
-        let (main, linked) = find(path);
-        linked.unwrap_or(main)
     };
     let mut all: BTreeMap<PathBuf, Gathered> = roots
         .iter()
@@ -423,10 +434,13 @@ fn gather(
         .collect();
     for mut run in store.recent(now - WEEK) {
         orphaned(&mut run);
-        let (root, worktree) = if separate && run.remote.is_none() {
-            (scope(Path::new(&run.cwd)), None)
-        } else {
-            home(&run)
+        let (root, worktree) = match run.remote.as_deref() {
+            Some(job) if separate => (
+                PathBuf::from(job.checkout_place.as_ref().unwrap_or(&job.place)),
+                None,
+            ),
+            None if separate => (scope(Path::new(&run.cwd)), None),
+            _ => home(&run),
         };
         let g = all.entry(root).or_default();
         g.name = run.remote.as_ref().map(|job| job.project.clone());

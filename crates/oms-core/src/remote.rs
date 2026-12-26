@@ -71,6 +71,10 @@ pub struct Record {
     pub project: String,
     /// The place of its copies there, which tells it from others of that name.
     pub place: String,
+    /// Local checkout key when different from the shared repository. For
+    /// explicitly scoped project views only, never used for remote lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkout_place: Option<String>,
     pub command: String,
     pub started_at: i64,
     /// Break ties among runs the controller launched during the same second.
@@ -687,6 +691,10 @@ pub async fn start(
         id,
         machine: asked.machine.into(),
         project,
+        checkout_place: code
+            .as_ref()
+            .and_then(|c| crate::projects::key(&c.repo))
+            .filter(|key| *key != place),
         place,
         command: scrub::command(asked.command),
         started_at: started / 1000,
