@@ -2,15 +2,17 @@
 // The parent grades a disposable repository only after Pi and its workers exit.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { found, put, tasks, natural, type Task } from "./blind-cases.ts";
 import { grade } from "./blind-oracles.ts";
 import { isLive, type Run } from "../src/protocol.ts";
 
 const arms = ["native", "baseline", "candidate"] as const;
+const limits = "[limits]\nmax_global_workers=2\nmax_provider_workers=1\ntimeout_secs=300\n";
 const groups = {
 	simple: ["v01", "t01", "t02", "t04", "t09"],
 	parallel: ["v02", "v04", "t32", "t33", "t34", "t35"],
@@ -187,7 +189,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		}
 		const config = join(dir, "config");
 		mkdirSync(join(config, "oms"), { recursive: true });
-		writeFileSync(join(config, "oms/config.toml"), "[limits]\nmax_global_workers=2\nmax_provider_workers=1\ntimeout_secs=300\n");
+		writeFileSync(join(config, "oms/config.toml"), limits);
 		const args = ["--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-mcp", "--no-approve",
 			"--no-skills", "--no-prompt-templates", "--no-context-files", "--model", model,
 			"-e", "builtin:tool-search", "-e", join(import.meta.dirname, "pilot-guard.ts")];
@@ -306,6 +308,12 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 	}
 }
 
+function rotations(count: number) {
+	return Array.from({ length: count }, (_, repeat) => arms.map((_, i) => ({
+		repeat, arm: arms[(i + repeat) % arms.length]!,
+	}))).flat();
+}
+
 /** Check the entire selection before starting a single live request. */
 export function plan(ids: string[], count: number) {
 	assert.ok(Number.isInteger(count) && count >= 1 && count <= 3);
@@ -318,24 +326,149 @@ export function plan(ids: string[], count: number) {
 		const group = Object.entries(groups).find(([, list]) => list.includes(id));
 		const family = group?.[0] ?? task.kind;
 		const heldOut = group ? id === group[1].at(-1) : null;
-		return Array.from({ length: count }, (_, repeat) => arms.map((_, i) => ({
-			task, family, heldOut, repeat, arm: arms[(i + repeat) % arms.length]!,
-		}))).flat();
+		return rotations(count).map(turn => ({ task, family, heldOut, ...turn }));
 	});
+}
+
+/** The four documented pilot groups, plus reserved positions for real remote work. */
+export function b8Plan() {
+	const families = new Map([["parallel", "independent"], ["serial", "sequential"]]);
+	const ids = Object.values(groups).flat().filter(id => id.startsWith("t"));
+	const ordinary = plan(ids, 3).map(({ task, family, ...cell }) => ({
+		...cell, task: task.id, family: families.get(family) ?? family, blocked: false,
+	}));
+	const remote = Array.from({ length: 4 }, (_, slot) => rotations(3).map(turn => ({
+		...turn, task: `remote-${slot + 1}`, family: "real remote", heldOut: slot === 3,
+		blocked: true, reason: "No approved equal-access remote fixture",
+	}))).flat();
+	return [...ordinary, ...remote];
+}
+
+type Cell = ReturnType<typeof b8Plan>[number];
+type Config = { model: string; baseline: string; candidate: string; seconds: number; fingerprint: string };
+type Result = { passed: boolean; error?: string };
+const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+const maxRow = 256 << 10;
+
+/** Check the entire checkpoint before launching. A missing cell is always pending,
+ * even when later cells have results. A recorded failure counts as an attempt. */
+export async function runB8(path: string, config: Config, attempt: (cell: Cell) => Promise<Result>,
+	report: (row: object) => void, limit = 144) {
+	assert.ok(Number.isInteger(limit) && limit >= 1 && limit <= 144, "invalid B8 attempt limit");
+	const cells = b8Plan();
+	const key = (cell: Cell) => `${cell.task}/${cell.arm}/${cell.repeat}`;
+	const runnable = new Map(cells.filter(c => !c.blocked).map(c => [key(c), c]));
+	assert.equal(runnable.size, 144, "B8 requires 144 distinct runnable cells");
+	const fingerprint = hash({ config, cells, prompts, limits, tasks: tasks.filter(t => cells.some(c => c.task === t.id)) });
+	const rows: Record<string, Result & Cell & { model: string }> = {};
+	const metadata = { config, fingerprint };
+	const maxBytes = maxRow * runnable.size + 4096;
+	assert.ok(Buffer.byteLength(JSON.stringify(metadata)) <= 1024, "oversized B8 configuration");
+	const lock = path + ".lock";
+	mkdirSync(lock, { mode: 0o700 });
+	try {
+		if (existsSync(path)) {
+			const stat = lstatSync(path);
+			assert.ok(stat.isFile() && stat.size <= maxBytes, "invalid B8 ledger size");
+			const saved = JSON.parse(readFileSync(path, "utf8"));
+			assert.equal(saved.fingerprint, fingerprint, "B8 ledger mismatch");
+			assert.deepEqual(saved.config, config, "B8 ledger mismatch");
+			assert.ok(saved.rows && typeof saved.rows === "object" && !Array.isArray(saved.rows), "invalid B8 ledger");
+			assert.equal(saved.checksum, hash([fingerprint, saved.rows]), "damaged B8 ledger");
+			for (const [id, row] of Object.entries<typeof rows[string]>(saved.rows)) {
+				const cell = runnable.get(id);
+				assert.ok(cell && row?.model === config.model && typeof row.passed === "boolean" &&
+					(row.error === undefined || (!row.passed && typeof row.error === "string" && row.error.length > 0)) &&
+					key(row) === id && row.family === cell.family && row.heldOut === cell.heldOut && row.blocked === false &&
+					Buffer.byteLength(JSON.stringify(row)) <= maxRow, "invalid B8 attempt");
+				rows[id] = row;
+			}
+		}
+		let started = 0;
+		for (const cell of cells) {
+			if (cell.blocked) {
+				report(cell);
+				continue;
+			}
+			const id = key(cell);
+			if (Object.hasOwn(rows, id)) continue;
+			if (started === limit) break;
+			started++;
+			let result: Result;
+			try {
+				result = await attempt(cell);
+			} catch (error) {
+				// A thrown setup or grading error may contain raw CLI output.
+				const code = error instanceof Error && "code" in error ? error.code : undefined;
+				result = { passed: false, error: typeof code === "string" ? code : "trial failed" };
+			}
+			const identity = { ...cell, model: config.model };
+			let row = { ...result, ...identity };
+			if (Buffer.byteLength(JSON.stringify(row)) > maxRow)
+				row = { ...identity, passed: false, error: "oversized trial row" };
+			rows[id] = row;
+			const next = join(lock, "next");
+			writeFileSync(next, JSON.stringify({ ...metadata, rows, checksum: hash([fingerprint, rows]) }), { mode: 0o600 });
+			renameSync(next, path);
+			report(row);
+			if (row.error) throw new Error(`B8 trial stopped at ${id}: ${row.error}`);
+		}
+	} finally {
+		rmSync(join(lock, "next"), { force: true });
+		rmdirSync(lock);
+	}
+}
+
+function revision(root: string, ledger: string) {
+	const options = { cwd: root, timeout: 10_000, maxBuffer: 1 << 20, encoding: "utf8" } as const;
+	const git = (...args: string[]) => execFileSync("git", args, options).trim();
+	const top = realpathSync(git("rev-parse", "--show-toplevel"));
+	assert.equal(top, realpathSync(root), "B8 requires checkout roots");
+	assert.ok(!ledger.startsWith(top + "/"), "Keep the B8 ledger outside both checkouts");
+	assert.equal(git("status", "--porcelain", "--untracked-files=all"), "", "B8 needs clean checkouts");
+	const head = git("rev-parse", "HEAD");
+	const build = execFileSync(join(root, "target/debug/oms"), ["--version"], options).trim();
+	const commit = /\(([a-f0-9]{12,64})\)$/.exec(build)?.[1];
+	assert.ok(commit && head.startsWith(commit), "B8 requires a matching OMS build");
+	return head;
 }
 
 if (import.meta.main) {
 	const { values: args } = parseArgs({ options: {
 		live: { type: "boolean" }, model: { type: "string" }, baseline: { type: "string" },
-		cases: { type: "string", default: "t01" }, repeats: { type: "string", default: "1" }, seconds: { type: "string", default: "300" },
+		b8: { type: "boolean" }, ledger: { type: "string" }, limit: { type: "string" },
+		cases: { type: "string" }, repeats: { type: "string" }, seconds: { type: "string", default: "300" },
 	} });
-	const count = Number(args.repeats), seconds = Number(args.seconds);
-	assert.ok(args.live && args.model && args.model.includes("/") && args.baseline, "requires --live --model provider/id --baseline PATH");
+	const seconds = Number(args.seconds);
 	assert.ok(Number.isInteger(seconds) && seconds >= 10 && seconds <= 900);
-	for (const { task, arm, family, heldOut, repeat } of plan(args.cases.split(","), count)) {
-		const root = resolve(arm === "baseline" ? args.baseline : join(import.meta.dirname, "../../.."));
-		const row = await pilot(task, arm, root, args.model, seconds);
-		console.log(JSON.stringify({ family, heldOut, repeat, ...row }));
-		if (row.error) process.exit(1);
+	const print = (row: object) => console.log(JSON.stringify(row));
+	if (args.b8) assert.ok(args.cases === undefined && args.repeats === undefined, "B8 fixes the cases and repeats");
+	else assert.ok(args.ledger === undefined, "--ledger requires --b8");
+	assert.ok(args.limit === undefined || args.live && args.b8, "--limit requires --b8 --live");
+	if (args.b8 && !args.live) {
+		for (const cell of b8Plan()) print(cell);
+	} else {
+		const { model } = args;
+		assert.ok(args.live && model && model.includes("/") && args.baseline, "requires --live --model provider/id --baseline PATH");
+		const baseline = resolve(args.baseline), candidate = resolve(import.meta.dirname, "../../..");
+		if (args.b8) {
+			assert.ok(args.ledger, "B8 live runs require --ledger PATH");
+			const limit = Number(args.limit ?? 3);
+			assert.ok(Number.isInteger(limit) && limit >= 1 && limit <= 18, "run at most 18 B8 cells between budget checks");
+			const ledger = resolve(args.ledger);
+			const parent = realpathSync(dirname(ledger));
+			const pi = execFileSync("pi", ["--version"], { timeout: 10_000, maxBuffer: 1024 }).toString();
+			const config = { model, seconds, baseline: revision(baseline, parent + "/"), candidate: revision(candidate, parent + "/"),
+				fingerprint: hash([process.version, pi]) };
+			await runB8(ledger, config, cell => pilot(tasks.find(t => t.id === cell.task)!,
+				cell.arm, cell.arm === "baseline" ? baseline : candidate, model, seconds), print, limit);
+		} else {
+			for (const { task, arm, family, heldOut, repeat } of plan((args.cases ?? "t01").split(","), Number(args.repeats ?? 1))) {
+				const root = arm === "baseline" ? baseline : candidate;
+				const row = await pilot(task, arm, root, model, seconds);
+				print({ family, heldOut, repeat, ...row });
+				if (row.error) process.exit(1);
+			}
+		}
 	}
 }
