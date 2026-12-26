@@ -54,6 +54,8 @@ busy() {
 	while IFS= read -r one; do
 		one=${one%/tree}
 		case " $DONE " in *" ${one##*/} "*) ;; *) return 0 ;; esac
+		# What it made of another dataset may lie there, ignored by Git.
+		[ -z "$SET" ] || [ ! -s "$one/set" ] || [ "$(cat "$one/set")" = "$SET" ] || return 0
 		[ ! -s "$one/slurm" ] || started
 		[ ! -s "$one/slurm" ] || slurmed
 		reran "$one"
@@ -225,6 +227,7 @@ enter() {
 	printf '%s\n' "$me" >"$run/host" &&
 		printf '%s' "$tree" >"$run/tree" &&
 		printf '%s' "$SUB" >"$run/sub" &&
+		printf '%s' "$SET" >"$run/set" &&
 		printf '%s' "$rev $changed" >"$run/code" &&
 		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || unused "cannot write to $run"
 	# Where times are whole seconds, what it writes at once would seem to be from before.
@@ -464,7 +467,7 @@ graphics() {
 			case $one in *', Enabled') fact divided "${one%%,*}" ;; esac
 		done < <(printf '%s' "$rows" | head -n 64)
 		smi
-		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
+		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA [UMD ]*Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
 		return
 		;;
 	*'No devices were found'*) fact gpus none '' && return ;;
@@ -489,11 +492,15 @@ software() {
 	quiet bash -c 'printf "tools\037read\n"
 	for tool in git flock rsync python3 uv gcc nvcc sbatch squeue sacct; do
 		path=$(command -v "$tool") || path=
-		[ -n "$path" ] || [ "$tool" != nvcc ] || [ ! -x /usr/local/cuda/bin/nvcc ] || path=/usr/local/cuda/bin/nvcc
+		aside=
+		[ -n "$path" ] || [ "$tool" != nvcc ] || [ ! -x /usr/local/cuda/bin/nvcc ] || {
+			path=/usr/local/cuda/bin/nvcc
+			aside=" in /usr/local/cuda/bin, not in PATH"
+		}
 		[ -n "$path" ] || continue
 		case $tool in
 		sbatch | squeue | sacct) version= ;;
-		nvcc) version=$(timeout 10 "$path" --version 2>/dev/null | sed -n "s/.*release \([0-9.]*\).*/\1/p") ;;
+		nvcc) version=$(timeout 10 "$path" --version 2>/dev/null | sed -n "s/.*release \([0-9.]*\).*/\1/p")$aside ;;
 		*) version=$(timeout 10 "$tool" --version 2>/dev/null </dev/null | grep -o "[0-9][0-9]*\.[0-9][0-9.]*" | head -n 1) ;;
 		esac
 		printf "tool\037%s\037%s\n" "$tool" "$version"
@@ -543,7 +550,7 @@ datasets() {
 queue() {
 	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
 		Partition NumNodes MaxNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
-		TimeLimit SubmitTime StartTime EndTime exit_code Account Reason WorkDir StdOut Name)")
+		TimeLimit SubmitTime StartTime EndTime exit_code Account Reason WorkDir StdOut StdErr Name)")
 	code=$?
 	say queue
 	printf '%s\n' "$rows"
@@ -628,7 +635,7 @@ how() {
 		# One that ended is listed for a while too: it counts as gone.
 		state=$(printf '%s\n' "$jobs_now" | awk -v id="$id" \
 			'$2 ~ /^(BOOT_FAIL|CANCELLED|COMPLETED|DEADLINE|FAILED|NODE_FAIL|OUT_OF_MEMORY|PREEMPTED|REVOKED|TIMEOUT)$/ { next }
-			$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { print $2; exit }')
+			$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { s = $2; if (s != "PENDING") exit } END { print s }')
 		if [ -z "$jobs_known" ]; then
 			echo 'job?'
 		elif [ -n "$state" ]; then

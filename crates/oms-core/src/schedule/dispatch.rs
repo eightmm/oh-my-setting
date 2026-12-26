@@ -7,7 +7,7 @@ use super::{
 use crate::{
     blocking,
     github::{self, CheckState},
-    process,
+    process, remote,
     runs::Manager,
     scrub,
     store::Store,
@@ -345,13 +345,23 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
         return Ok((Vec::new(), false));
     }
     let mut read = HashMap::new();
+    let mut away = Vec::new();
     for s in all {
         if let (State::Active, When::Ci { commit, .. }) = (s.state, &s.when)
             && let Some(state) = checks(&store, &s.cwd, commit).await
         {
             read.insert(s.id, state);
         }
+        if let (State::Active, When::AfterRun { run }) = (s.state, s.when)
+            && run.starts_with('m')
+        {
+            away.push(run);
+        }
     }
+    // Their records are only as new as the last look, and with Pi closed nobody else looks. A
+    // session reads what comes later in its next pass; a tick ends after this one.
+    let patience = if agents { Duration::MAX } else { remote::SOON };
+    remote::glance(&store, &manager.cfg, &away, patience).await;
     let book = if agents {
         Some(tick_lock(&store).await?)
     } else {

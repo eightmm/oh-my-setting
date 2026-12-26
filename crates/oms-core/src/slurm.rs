@@ -39,6 +39,8 @@ pub struct Job {
     pub account: Option<String>,
     pub directory: String,
     pub output: Option<String>,
+    /// Only when they go to a file of their own.
+    pub errors: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,19 +55,24 @@ pub enum Phase {
     Unknown,
 }
 
+/// What one of Slurm's words for the state of a job says.
+pub fn phase(state: &str) -> Phase {
+    match state {
+        "RUNNING" | "COMPLETING" | "CONFIGURING" | "SUSPENDED" | "STOPPED" | "SIGNALING"
+        | "STAGE_OUT" | "RESIZING" | "EXPEDITING" => Phase::Running,
+        "PENDING" | "REQUEUED" | "REQUEUE_HOLD" | "REQUEUE_FED" | "SPECIAL_EXIT"
+        | "RESV_DEL_HOLD" => Phase::Waiting,
+        "COMPLETED" => Phase::Done,
+        "CANCELLED" => Phase::Cancelled,
+        "NODE_FAIL" | "PREEMPTED" | "BOOT_FAIL" => Phase::Broken,
+        "FAILED" | "TIMEOUT" | "OUT_OF_MEMORY" | "DEADLINE" | "REVOKED" => Phase::Failed,
+        _ => Phase::Unknown,
+    }
+}
+
 impl Job {
     pub fn phase(&self) -> Phase {
-        match self.state.as_str() {
-            "RUNNING" | "COMPLETING" | "CONFIGURING" | "SUSPENDED" | "STOPPED" | "SIGNALING"
-            | "STAGE_OUT" | "RESIZING" | "EXPEDITING" => Phase::Running,
-            "PENDING" | "REQUEUED" | "REQUEUE_HOLD" | "REQUEUE_FED" | "SPECIAL_EXIT"
-            | "RESV_DEL_HOLD" => Phase::Waiting,
-            "COMPLETED" => Phase::Done,
-            "CANCELLED" => Phase::Cancelled,
-            "NODE_FAIL" | "PREEMPTED" | "BOOT_FAIL" => Phase::Broken,
-            "FAILED" | "TIMEOUT" | "OUT_OF_MEMORY" | "DEADLINE" | "REVOKED" => Phase::Failed,
-            _ => Phase::Unknown,
-        }
+        phase(&self.state)
     }
     /// Whether it still waits for whoever submitted it on hold.
     pub fn held(&self) -> bool {
@@ -228,6 +235,7 @@ pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
             reason,
             directory,
             out,
+            err,
             name,
             "",
         ] = &parts[..]
@@ -274,6 +282,7 @@ pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
             job.exit = exit(code);
         }
         job.output = output(out, &job, raw);
+        job.errors = output(err, &job, raw).filter(|_| err != out);
         // The parts of a heterogeneous job are numbered on from its first.
         let part = match (raw.parse::<u64>(), whole_of.parse::<u64>()) {
             (Ok(raw), Ok(first)) if first != 0 && raw >= first => Some((raw - first).to_string()),
@@ -774,11 +783,11 @@ mod tests {
     #[test]
     fn rows_of_the_queue_are_read_for_what_they_say() {
         let (jobs, odd) = read(&[
-            "18~N/A~18~0~PENDING~gpu~1~0~2~cpu=2,mem=300M,node=1,billing=2,gres/gpu=2,gres/gpu:a100=2~gres/gpu:a100:2~N/A~N/A~0:00~1-02:00:00~1797000000~1797000500~1797094100~0:0~acct~Resources~/work~/work/logs/%x-%j.out~name with|pipe~",
-            "24~1-3,7%2~24~0~PENDING~main~1~0~1~cpu=1,mem=10M,node=1~N/A~N/A~N/A~0:00~10:00~1797000000~N/A~N/A~0:0~acct~JobArrayTaskLimit~/work~/work/%x-%A_%a.out~arr~",
+            "18~N/A~18~0~PENDING~gpu~1~0~2~cpu=2,mem=300M,node=1,billing=2,gres/gpu=2,gres/gpu:a100=2~gres/gpu:a100:2~N/A~N/A~0:00~1-02:00:00~1797000000~1797000500~1797094100~0:0~acct~Resources~/work~/work/logs/%x-%j.out~/work/logs/%x-%j.out~name with|pipe~",
+            "24~1-3,7%2~24~0~PENDING~main~1~0~1~cpu=1,mem=10M,node=1~N/A~N/A~N/A~0:00~10:00~1797000000~N/A~N/A~0:0~acct~JobArrayTaskLimit~/work~/work/%x-%A_%a.out~/work/%x-%A_%a.out~arr~",
             // A task of an array without -o: 23.11 names slurm-26.out, which does not exist.
-            "24~0~26~0~FAILED~main~1~0~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~1797000100~1797000128~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~arr~",
-            "9~N/A~9~0~RUNNING~gpu~1~0~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~1797000100~1797000700~0:0~acct~None~/work~/work/%N.out~x~",
+            "24~0~26~0~FAILED~main~1~0~1~cpu=1~N/A~N/A~N/A~0:28~UNLIMITED~1797000000~1797000100~1797000128~768~acct~NonZeroExitCode~/work~/work/slurm-26.out~/work/%A_%a.err~arr~",
+            "9~N/A~9~0~RUNNING~gpu~1~0~1~cpu=1,mem=1M~gres/gpu:1~N/A~N/A~0:28~10:00~1797000000~1797000100~1797000700~0:0~acct~None~/work~/work/%N.out~/work/%N.out~x~",
             "4~N/A~4~RUNNING~gpu~1~1~cpu=1~N/A~N/A~N/A~0:28~10:00~1797000000~N/A~N/A~0:0~acct~None~/work~/w~two",
             "lines~of one name~",
         ]);
@@ -793,6 +802,8 @@ mod tests {
         assert_eq!(wait.reason.as_deref(), Some("Resources"));
         let file = wait.output.as_deref();
         assert_eq!(file, Some("/work/logs/name with|pipe-18.out"));
+        assert_eq!(wait.errors, None);
+        assert_eq!(task.errors.as_deref(), Some("/work/24_0.err"));
         assert_eq!((group.tasks(), &group.output), (4, &None));
         let mut range = group.clone();
         range.task = Some("1-7:3,9%2".into());
@@ -836,9 +847,9 @@ mod tests {
     #[test]
     fn all_parts_and_all_nodes_count() {
         let (jobs, odd) = read(&[
-            "126~N/A~126~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~5:00~1797524594~N/A~N/A~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-126.out~wrap~",
-            "127~N/A~127~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~10:00:00~1797524594~N/A~N/A~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-127.out~wrap~",
-            "123~N/A~123~0~PENDING~gpu~1~4~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres/gpu:2~N/A~N/A~0:00~5:00~1797524588~N/A~N/A~0:0~acct~Priority~/home/u/t~/home/u/t/slurm-%j.out~range~",
+            "126~N/A~126~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~5:00~1797524594~N/A~N/A~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-126.out~/home/u/t/slurm-126.out~wrap~",
+            "127~N/A~127~126~PENDING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres:gpu:a100:2~N/A~N/A~0:00~10:00:00~1797524594~N/A~N/A~0~acct~JobHeldUser~/home/u/t~/home/u/t/slurm-127.out~/home/u/t/slurm-127.out~wrap~",
+            "123~N/A~123~0~PENDING~gpu~1~4~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2~gres/gpu:2~N/A~N/A~0:00~5:00~1797524588~N/A~N/A~0:0~acct~Priority~/home/u/t~/home/u/t/slurm-%j.out~/home/u/t/slurm-%j.out~range~",
         ]);
         assert_eq!(odd, 0);
         let [first, second, range] = &jobs[..] else {
@@ -859,7 +870,7 @@ mod tests {
     /// Each waiting task is shown once, by the queue.
     #[test]
     fn requeued_tasks_of_an_array_wait_in_the_queue_only() {
-        let queue = "147015~0-1,4-6~147015~0~PENDING~gpu~1~0~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1~gres/gpu:6000ada:1~N/A~N/A~0:00~1-00:00:00~1797000000~N/A~N/A~0:0~acct~JobArrayTaskLimit~/w~/w/slurm-%A_%a.out~sweep~";
+        let queue = "147015~0-1,4-6~147015~0~PENDING~gpu~1~0~4~cpu=4,mem=32G,node=1,billing=4,gres/gpu=1~gres/gpu:6000ada:1~N/A~N/A~0:00~1-00:00:00~1797000000~N/A~N/A~0:0~acct~JobArrayTaskLimit~/w~/w/slurm-%A_%a.out~/w/slurm-%A_%a.out~sweep~";
         let (rows, odd) = listed(&queue.replace('~', "\u{1f}")).unwrap();
         assert_eq!(odd, 0);
         let row = &rows[0].job;
@@ -928,9 +939,9 @@ mod tests {
     #[test]
     fn every_row_of_the_user_is_told_apart() {
         let rows = [
-            "126~N/A~126~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2,gres/gpu:a100=2~gres:gpu:a100:2~N/A~N/A~1:00~5:00~1797524594~N/A~N/A~0:0~acct~None~/home/u/t~/home/u/t/slurm-126.out~het~",
-            "127~N/A~127~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=1~gres/gpu:1~N/A~N/A~1:00~5:00~1797524594~N/A~N/A~0:0~acct~None~/home/u/t~/home/u/t/slurm-127.out~het~",
-            "300~4~304~0~PENDING~gpu~1~0~1~cpu=1,mem=1G,node=1~N/A~gres/gpu:v100:1~N/A~0:00~1:00:00~1797524594~N/A~N/A~0:0~acct~QOSMaxGRESPerUser~/w~/w/%x_%A_%a.out~sweep~",
+            "126~N/A~126~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=2,gres/gpu:a100=2~gres:gpu:a100:2~N/A~N/A~1:00~5:00~1797524594~N/A~N/A~0:0~acct~None~/home/u/t~/home/u/t/slurm-126.out~/home/u/t/slurm-126.out~het~",
+            "127~N/A~127~126~RUNNING~gpu~1~0~1~cpu=1,mem=100M,node=1,billing=1,gres/gpu=1~gres/gpu:1~N/A~N/A~1:00~5:00~1797524594~N/A~N/A~0:0~acct~None~/home/u/t~/home/u/t/slurm-127.out~/home/u/t/slurm-127.out~het~",
+            "300~4~304~0~PENDING~gpu~1~0~1~cpu=1,mem=1G,node=1~N/A~gres/gpu:v100:1~N/A~0:00~1:00:00~1797524594~N/A~N/A~0:0~acct~QOSMaxGRESPerUser~/w~/w/%x_%A_%a.out~/w/%x_%A_%a.out~sweep~",
         ];
         let (all, odd) = listed(&rows.join("\n").replace('~', "\u{1f}")).unwrap();
         assert_eq!(odd, 0);
