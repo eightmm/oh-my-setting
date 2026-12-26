@@ -52,7 +52,10 @@ package is an OMS fallback for local-only work.
 ### What the three options cost
 
 `scripts/install.sh --dry-run --with lsp --with charts --with mobile` previews
-changes and sample costs. The preview does not start a server or change Pi.
+changes and sample costs. It distinguishes absent entries, OMS registrations
+and your own entries in Pi settings. An unrecognized version gets no numeric
+estimate. Registration does not establish which tools are active in a running
+session. The preview does not inspect services, start a server or change Pi.
 `--without mobile` removes an OMS-owned package, **not** a Tailscale service.
 Inspect `tailscale serve status` separately if you enabled `/remote`. Do not
 stop a shared service just because Pi no longer uses it.
