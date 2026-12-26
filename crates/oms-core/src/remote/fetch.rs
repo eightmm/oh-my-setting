@@ -1303,10 +1303,17 @@ async fn bring(
             files.manifest.collected = Collected::Partial;
         }
     }
-    if by_itself.is_some() && files.manifest.collected == Collected::Complete {
+    let collected = by_itself.is_some() && files.manifest.collected == Collected::Complete;
+    if collected {
         files.manifest.collection_ms = began_collecting.elapsed().as_millis().try_into().ok();
     }
     files.save()?;
+    if collected
+        && let Some(ms) = files.manifest.collection_ms
+        && (record.slurm.is_none() || record.attempt().is_some_and(|at| at > 0))
+    {
+        crate::usage::request::collected(link.store, &record.id, record.attempt(), ms);
+    }
     if files.parts.is_empty() {
         let _ = fs::remove_dir_all(&files.aside);
     }

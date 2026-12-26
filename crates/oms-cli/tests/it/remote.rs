@@ -4811,10 +4811,11 @@ fn a_goal_binds_remote_evidence_to_its_launcher_and_verified_report() {
 #[test]
 fn request_usage_counts_an_ssh_duration_once_and_keeps_old_gpu_rows() {
     let rig = rig();
+    results(&rig, &["out"]);
     symlink(env!("CARGO_BIN_EXE_oms"), rig.home.join("bin/oms")).unwrap();
     let root = "a".repeat(32);
     let mut server = rig.serve();
-    let command = json!({"command":"oms on lab -- true", "cwd":rig.repo, "request_root":root,
+    let command = json!({"command":"oms on lab -- 'mkdir out; echo ok > out/file'", "cwd":rig.repo, "request_root":root,
         "env":{"HOME":rig.home,"PATH":format!("{}/bin:/usr/bin:/bin",rig.home.display())}});
     let started = server.call("job.start", command).unwrap();
     let job = server.wait(started["run"]["id"].as_str().unwrap());
@@ -4824,6 +4825,23 @@ fn request_usage_counts_an_ssh_duration_once_and_keeps_old_gpu_rows() {
     let seconds = run["ended_at"].as_i64().unwrap() - run["began_at"].as_i64().unwrap();
     let usage = || rig.json(&["status", "--usage", "--request", &root]);
     let measured = usage();
+    let id = run["id"].as_str().unwrap();
+    let stored: Value =
+        serde_json::from_str(&rig.read(&format!(".local/state/oms/runs/{id}/run.json"))).unwrap();
+    let manifest = manifest(&rig, id);
+    for (phase, source) in [
+        ("preparation", &stored["remote"]),
+        ("transfer", &stored["remote"]),
+        ("collection", &manifest),
+    ] {
+        let expected = source[format!("{phase}_ms")].as_u64().unwrap();
+        assert_eq!(
+            measured[format!("remote_{phase}_ms")],
+            expected,
+            "{measured}"
+        );
+        assert_eq!(measured[format!("remote_missing_{phase}_ms")], 0);
+    }
     assert_eq!(measured["remote_execution_seconds"], seconds);
     assert_eq!(measured["remote_missing_execution_seconds"], 0);
     assert_eq!(measured["remote_gpu_seconds"], Value::Null);
@@ -4835,6 +4853,11 @@ fn request_usage_counts_an_ssh_duration_once_and_keeps_old_gpu_rows() {
     rig.put(ledger, &format!("{}{old}\n", rig.read(ledger)));
     let all = usage();
     assert_eq!(all["remote_runs"], 2);
+    for phase in ["preparation", "transfer", "collection"] {
+        let key = format!("remote_{phase}_ms");
+        assert_eq!(all[&key], measured[&key]);
+        assert_eq!(all[format!("remote_missing_{phase}_ms")], 1);
+    }
     assert_eq!(all["remote_execution_seconds"], seconds);
     assert_eq!(all["remote_missing_execution_seconds"], 1);
     assert_eq!(all["remote_gpu_seconds"], 0);
@@ -4893,6 +4916,13 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     assert_eq!(done["remote_gpu_seconds"], 10, "{done}");
     assert_eq!(done["remote_observed_gpu_seconds"], 10);
     assert_eq!(done["remote_observed_tasks"], 2);
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let receipt = json!({"row":"collection", "request_root":root, "id":id, "attempt":submitted, "collection_ms":130});
+    rig.put(
+        ledger,
+        &format!("{}{receipt}\n{receipt}\n", rig.read(ledger)),
+    );
+    assert_eq!(usage()["remote_collection_ms"], 130);
     assert_eq!(
         done["remote_execution_seconds"], 10,
         "two five-second tasks"
@@ -4911,6 +4941,8 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     rig.put("far/slurm/101_1.bare", "");
     assert!(rig.cli(&["attach", id]).status.success());
     let unknown = usage();
+    assert!(unknown["remote_collection_ms"].is_null());
+    assert_eq!(unknown["remote_missing_collection_ms"], 1);
     assert_eq!(unknown["remote_gpu_seconds"], Value::Null, "{unknown}");
     assert_eq!(unknown["remote_missing_gpu_seconds"], 1);
     assert_eq!(unknown["remote_observed_gpu_seconds"], 10);

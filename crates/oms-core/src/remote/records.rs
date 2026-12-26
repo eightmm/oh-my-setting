@@ -87,11 +87,11 @@ pub(super) fn save_with_request(
         .filter(|s| !ended && !s.is_empty());
     // A new attempt can replace an ended one without an intervening live observation.
     let usage = run.request_root.as_deref().and_then(|root| {
-        let times = record.reported_seconds();
+        let times = record.reported_times();
         let allocations = record.allocations();
         let changed = before
             .as_ref()
-            .is_none_or(|old| old.reported_seconds() != times || old.allocations() != allocations);
+            .is_none_or(|old| old.reported_times() != times || old.allocations() != allocations);
         changed.then_some((root, times, allocations))
     });
     // Whoever saves a record that it read before the user's stop does not undo that.
@@ -109,8 +109,8 @@ pub(super) fn save_with_request(
     });
     store.log(&run.id, &mut run.seq, what.into_iter().collect())?;
     store.save(&run)?;
-    if let Some((root, (gpu, elapsed), allocations)) = usage {
-        crate::usage::request::remote(store, root, &run.id, gpu, elapsed, allocations);
+    if let Some((root, times, allocations)) = usage {
+        crate::usage::request::remote(store, root, &run.id, times, allocations);
     }
     Ok(())
 }
@@ -208,6 +208,17 @@ impl Record {
                 })
             })
             .collect()
+    }
+
+    fn reported_times(&self) -> crate::usage::request::RemoteTimes {
+        let (gpu_seconds, execution_seconds) = self.reported_seconds();
+        crate::usage::request::RemoteTimes {
+            gpu_seconds,
+            execution_seconds,
+            preparation_ms: self.preparation_ms,
+            transfer_ms: self.transfer_ms,
+            attempt: self.attempt(),
+        }
     }
 
     /// GPU allocation and elapsed task time. Never substitute time until collection.

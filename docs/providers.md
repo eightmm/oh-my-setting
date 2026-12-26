@@ -509,6 +509,16 @@ for them. `remote_missing_execution_seconds` includes older records without a
 reading. Remote runs do not add workers, tokens or local execution time.
 A standalone `oms on` outside a tracked job has no request to charge.
 
+Request JSON also sums `remote_preparation_ms` (snapshot), `remote_transfer_ms`
+(push) and `remote_collection_ms` (last complete automatic collection for the
+current attempt). These are parts of elapsed time, not extra wall time.
+The matching `remote_missing_preparation_ms`, `remote_missing_transfer_ms`
+and `remote_missing_collection_ms` count remote runs without such a reading,
+including ones without configured results. A manual `--get` does not count.
+A receipt can arrive after the launcher exits. It cannot replace job status,
+and a different Slurm submit time invalidates it. As with the manifest, an
+array uses the latest visible submit time, not a separate download per task.
+
 `remote_observed_gpu_seconds` is a different view, **not** an amount to add
 on top. It sums known allocations from retained terminal tasks, including
 previous attempts. Each remote ID, array index and Slurm submit time counts
