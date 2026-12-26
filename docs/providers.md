@@ -532,6 +532,14 @@ for them. `remote_missing_execution_seconds` includes older records without a
 reading. Remote runs do not add workers, tokens or local execution time.
 A standalone `oms on` outside a tracked job has no request to charge.
 
+`remote_queue_seconds` sums submit-to-start seconds on the scheduler's clock
+for the latest complete terminal Slurm tasks, including holds. This is a
+sum of task waits, not the longest wait shown for a machine example and not
+local `queue_sum_secs`. An unknown or reversed timestamp on any task withholds
+that run. `remote_missing_queue_seconds` counts such runs, pending or incomplete
+jobs, plain SSH and older records without a scheduler reading. A simultaneous
+submit and start is a measured zero; no readings gives null.
+
 Request JSON also sums `remote_preparation_ms` (snapshot), `remote_transfer_ms`
 (push) and `remote_collection_ms` (last complete automatic collection for the
 current attempt). These are parts of elapsed time, not extra wall time.

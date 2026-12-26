@@ -91,6 +91,7 @@ pub(crate) struct Allocation {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RemoteTimes {
     pub gpu_seconds: Option<u64>,
+    pub queue_seconds: Option<u64>,
     pub execution_seconds: Option<u64>,
     pub preparation_ms: Option<u64>,
     pub transfer_ms: Option<u64>,
@@ -231,6 +232,8 @@ pub struct Summary {
     remote_missing_transfer_ms: usize,
     remote_collection_ms: Option<u64>,
     remote_missing_collection_ms: usize,
+    remote_queue_seconds: Option<u64>,
+    remote_missing_queue_seconds: usize,
     remote_execution_seconds: Option<u64>,
     remote_missing_execution_seconds: usize,
     remote_missing_gpu_seconds: usize,
@@ -352,6 +355,8 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     });
     let (remote_gpu_seconds, remote_missing_gpu_seconds) =
         measured(remote.values().map(|r| r.gpu_seconds));
+    let (remote_queue_seconds, remote_missing_queue_seconds) =
+        measured(remote.values().map(|r| r.queue_seconds));
     let (remote_execution_seconds, remote_missing_execution_seconds) =
         measured(remote.values().map(|r| r.execution_seconds));
     let (remote_preparation_ms, remote_missing_preparation_ms) =
@@ -385,6 +390,8 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         remote_observed_tasks_missing_gpu_seconds,
         remote_missing_gpu_seconds,
         remote_gpu_seconds,
+        remote_queue_seconds,
+        remote_missing_queue_seconds,
         remote_execution_seconds,
         remote_missing_execution_seconds,
         job_execution_seconds,
@@ -503,10 +510,12 @@ impl Summary {
             String::new()
         } else {
             format!(
-                " {} remote runs, task-seconds {} ({} unmeasured), reported allocated GPU-seconds {} ({} unmeasured).",
+                " {} remote runs, task-seconds {} ({} unmeasured), scheduler queue-seconds {} ({} unmeasured), reported allocated GPU-seconds {} ({} unmeasured).",
                 self.remote_runs,
                 count(self.remote_execution_seconds),
                 self.remote_missing_execution_seconds,
+                count(self.remote_queue_seconds),
+                self.remote_missing_queue_seconds,
                 count(self.remote_gpu_seconds),
                 self.remote_missing_gpu_seconds
             )

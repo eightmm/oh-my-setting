@@ -741,11 +741,7 @@ impl Timing {
                 timing.queue_secs = job
                     .rows
                     .iter()
-                    .filter_map(|j| {
-                        j.started_at?
-                            .checked_sub(j.submitted_at?)
-                            .filter(|s| *s >= 0)
-                    })
+                    .filter_map(crate::slurm::Job::queue_seconds)
                     .max();
             }
         }

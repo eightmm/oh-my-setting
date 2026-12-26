@@ -4936,6 +4936,8 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     assert_eq!(pending["remote_gpu_seconds"], Value::Null);
     assert_eq!(pending["remote_execution_seconds"], Value::Null);
     assert_eq!(pending["remote_missing_execution_seconds"], 1);
+    assert!(pending["remote_queue_seconds"].is_null());
+    assert_eq!(pending["remote_missing_queue_seconds"], 1);
     assert_eq!(pending["jobs_missing_execution_seconds"], 0);
     assert_eq!(
         pending["job_execution_seconds"],
@@ -4956,11 +4958,15 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
         rig.put(&format!("far/slurm/{task}"), &row);
         rig.put(&format!("far/slurm/{task}.gone"), "");
     }
+    rig.put("far/slurm/101_0.start", &(submitted + 3).to_string());
+    rig.put("far/slurm/101_1.start", &(submitted + 2).to_string());
     for _ in 0..2 {
         assert!(rig.cli(&["attach", id]).status.success());
     }
     let done = usage();
     assert_eq!(done["remote_gpu_seconds"], 10, "{done}");
+    assert_eq!(done["remote_queue_seconds"], 5, "{done}");
+    assert_eq!(done["remote_missing_queue_seconds"], 0);
     assert_eq!(done["remote_observed_gpu_seconds"], 10);
     assert_eq!(done["remote_observed_tasks"], 2);
     let ledger = ".local/state/oms/usage/runs.jsonl";
@@ -4985,6 +4991,9 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     assert_eq!(done["main_and_workers"], pending["main_and_workers"]);
     // A new attempt with one incomplete allocation invalidates the whole total.
     set(&rig, "101_1", 8, &(submitted + 1).to_string());
+    // This start predates the new submission. Don't keep the old queue
+    // reading, count it as zero or include just its sibling.
+    rig.put("far/slurm/101_1.start", &submitted.to_string());
     rig.put("far/slurm/101_1.bare", "");
     assert!(rig.cli(&["attach", id]).status.success());
     let unknown = usage();
@@ -4994,6 +5003,8 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     assert_eq!(unknown["remote_missing_gpu_seconds"], 1);
     assert_eq!(unknown["remote_observed_gpu_seconds"], 10);
     assert_eq!(unknown["remote_observed_tasks"], 3);
+    assert!(unknown["remote_queue_seconds"].is_null());
+    assert_eq!(unknown["remote_missing_queue_seconds"], 1);
     assert_eq!(unknown["remote_observed_tasks_missing_gpu_seconds"], 1);
     assert_eq!(
         unknown["remote_execution_seconds"], 10,
@@ -5001,10 +5012,12 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     );
     fs::remove_file(rig.home.join("far/slurm/101_1.bare")).unwrap();
     set(&rig, "101_1", 8, &(submitted + 2).to_string());
+    rig.put("far/slurm/101_1.start", &(submitted + 2).to_string());
     set(&rig, "101_1", 3, "0");
     assert!(rig.cli(&["attach", id]).status.success());
     let latest = usage();
     assert_eq!(latest["remote_gpu_seconds"], 5, "{latest}");
+    assert_eq!(latest["remote_queue_seconds"], 3);
     assert_eq!(latest["remote_observed_gpu_seconds"], 10);
     assert_eq!(latest["remote_observed_tasks"], 4);
     assert_eq!(latest["remote_observed_tasks_missing_gpu_seconds"], 1);
@@ -5017,6 +5030,7 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
         assert_eq!(rerun["remote_gpu_seconds"], 5);
         assert_eq!(rerun["remote_observed_gpu_seconds"], 15);
         assert_eq!(rerun["remote_observed_tasks"], 5);
+        assert_eq!(rerun["remote_queue_seconds"], 0);
     }
     assert_eq!(
         latest["remote_execution_seconds"], 10,
