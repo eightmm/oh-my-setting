@@ -384,6 +384,13 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 				rows[id] = row;
 			}
 		}
+		function save(id: string, row: typeof rows[string]) {
+			rows[id] = row;
+			const next = join(lock, "next");
+			writeFileSync(next, JSON.stringify({ ...metadata, rows, checksum: hash([fingerprint, rows]) }),
+				{ mode: 0o600, flag: "wx", flush: true });
+			renameSync(next, path);
+		}
 		let started = 0;
 		for (const cell of cells) {
 			if (cell.blocked) {
@@ -394,6 +401,10 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 			if (Object.hasOwn(rows, id)) continue;
 			if (started === limit) break;
 			started++;
+			// A killed controller cannot know whether Pi spent quota. Reserve
+			// the cell before launching; never repeat a possibly billed call.
+			const identity = { ...cell, model: config.model };
+			save(id, { ...identity, passed: false, error: "interrupted before result" });
 			let result: Result;
 			try {
 				result = await attempt(cell);
@@ -402,14 +413,10 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 				const code = error instanceof Error && "code" in error ? error.code : undefined;
 				result = { passed: false, error: typeof code === "string" ? code : "trial failed" };
 			}
-			const identity = { ...cell, model: config.model };
 			let row = { ...result, ...identity };
 			if (Buffer.byteLength(JSON.stringify(row)) > maxRow)
 				row = { ...identity, passed: false, error: "oversized trial row" };
-			rows[id] = row;
-			const next = join(lock, "next");
-			writeFileSync(next, JSON.stringify({ ...metadata, rows, checksum: hash([fingerprint, rows]) }), { mode: 0o600 });
-			renameSync(next, path);
+			save(id, row);
 			report(row);
 			if (row.error) throw new Error(`B8 trial stopped at ${id}: ${row.error}`);
 		}

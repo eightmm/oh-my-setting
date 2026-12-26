@@ -1064,6 +1064,41 @@ fixtures schedules 180 live trials, **not** 180 fresh holdouts. The offline
 test checks the plan, not model performance. No trial uses a remote machine;
 the autonomous remote workload still needs a separate evaluation.
 
+For the separate B8 comparison, preview its complete matrix **offline** from
+`extensions/pi`. Do not add rows from the older 60-case pilot. Four families
+have three selected fixtures plus one reserved fixture each. The fixtures are
+known to the harness, not fresh blind samples. The fifth family needs a real
+remote fixture with equal permissions in all arms. Its 36 cells are blocked,
+not simulated. `--b8` alone prints the 180 planned cells, not measurements.
+
+```bash
+node tests/paired.ts --b8
+# Only with a permitted model and a budget for live calls:
+node tests/paired.ts --b8 --live --baseline "$BASELINE" --model "$PI_MODEL" \
+  --ledger "$PRIVATE_DIR/comparison.json" --limit 3
+```
+
+Use two clean checkouts with matching `target/debug/oms` binaries. Keep the
+ledger outside both in a private directory. Each invocation attempts up to
+`--limit` new cells (default 3, maximum 18). Review quota and results before
+continuing. Repeat the same command to fill gaps. The checkpoint verifies the
+plan, revisions, model, runtime versions and timeout, not provider-side cache
+state or account identity. A failed or interrupted attempt counts and is not
+silently retried. If the process was killed, confirm the controller and workers
+have exited before removing a stale `.lock` directory beside the ledger.
+An interrupted reservation does not prove that inference started.
+
+The first 36 live cells on 2026-12-26 used Pi 1.12.0, `gpt-6.3-astra`,
+`1326f1c0f876` and trial build `1c59798ba579`, 300 s per trial. All 12 simple
+cases per arm passed strict grading without workers. Native, baseline and
+candidate used 59,308 / 90,580 / 95,104 total input tokens (41,001 / 64,292 /
+68,689 cached), in 43 / 44 / 46 model replies. Median settlement took 11.82 /
+13.10 / 12.78 s. The median of matched candidate/native input ratios was
+**1.514**, above the 1.10 target. In the first `t01` comparison the same two
+tools and three replies cost 666 extra input tokens per request. These data
+do not establish savings or successful delegation. This build predates the
+pre-launch checkpoint reservation described above.
+
 Each JSON line contains the test result, stray changes, main read repeats,
 requests, reported tokens, workers and their outcomes. Worker rows distinguish
 `hasPatch`, `partiallyApplied`, `applied` and the recorded `verdict`. A partial

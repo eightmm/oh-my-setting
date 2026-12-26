@@ -74,7 +74,10 @@ test("B8 checkpoints failures, resumes every missing cell and refuses mismatches
 	const blocked: object[] = [];
 	const run = (options = config, limit?: number) => runB8(path, options, async cell => {
 		assert.equal(cell.blocked, false);
-		attempts.push(`${cell.task}/${cell.arm}/${cell.repeat}`);
+		const id = `${cell.task}/${cell.arm}/${cell.repeat}`;
+		const inFlight = JSON.parse(readFileSync(path, "utf8"));
+		assert.equal(inFlight.rows[id].error, "interrupted before result");
+		attempts.push(id);
 		if (attempts.length === 1) return { passed: false };
 		if (attempts.length === 3) return { passed: false, error: "deadline" };
 		return { passed: true };
@@ -92,6 +95,7 @@ test("B8 checkpoints failures, resumes every missing cell and refuses mismatches
 	}
 	assert.equal(attempts.length, 3);
 	// A valid sparse checkpoint must fill the gap before the later recorded failure.
+	saved.rows[attempts[0]!].error = "interrupted before result";
 	delete saved.rows[attempts[1]!];
 	saved.checksum = createHash("sha256").update(JSON.stringify([saved.fingerprint, saved.rows])).digest("hex");
 	writeFileSync(path, JSON.stringify(saved));
@@ -105,6 +109,7 @@ test("B8 checkpoints failures, resumes every missing cell and refuses mismatches
 	const complete = JSON.parse(readFileSync(path, "utf8"));
 	assert.equal(Object.keys(complete.rows).length, 144);
 	assert.equal(complete.rows[attempts[2]!].error, "deadline");
+	assert.equal(complete.rows[attempts[0]!].error, "interrupted before result");
 	complete.rows[attempts[0]!].passed = true;
 	writeFileSync(path, JSON.stringify(complete));
 	await assert.rejects(run(), /damaged B8 ledger/);
