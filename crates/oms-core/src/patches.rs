@@ -32,11 +32,11 @@ pub struct Patch {
     pub tree: Option<String>,
 }
 
-async fn read(patch: &Path) -> Result<Patch> {
+fn prefix(patch: &Path, limit: u64) -> Result<(String, u64)> {
     let file = std::fs::File::open(patch)?;
     let size = file.metadata()?.len();
     let mut bytes = Vec::new();
-    file.take(MAX_TEXT).read_to_end(&mut bytes)?;
+    file.take(limit).read_to_end(&mut bytes)?;
     if size > bytes.len() as u64 {
         let end = bytes
             .iter()
@@ -44,12 +44,17 @@ async fn read(patch: &Path) -> Result<Patch> {
             .map_or(0, |at| at + 1);
         bytes.truncate(end);
     }
-    let cut = size - bytes.len() as u64;
+    let cut = size.saturating_sub(bytes.len() as u64);
+    Ok((String::from_utf8_lossy(&bytes).into_owned(), cut))
+}
+
+async fn read(patch: &Path) -> Result<Patch> {
+    let (text, cut) = prefix(patch, MAX_TEXT)?;
     let mut files = workspace::counts(patch).await?;
     files.truncate(MAX_FILES);
     Ok(Patch {
         files,
-        text: String::from_utf8_lossy(&bytes).into_owned(),
+        text,
         cut,
         tree: None,
     })
@@ -110,6 +115,66 @@ async fn ranges(root: &Path, patch: &PatchIdentity, path: &str) -> Option<Vec<(u
         }
     }
     (!changed.is_empty()).then_some(changed)
+}
+
+/// A lexical hint, not a dependency graph. Never put code or names from
+/// an untrusted patch into a route. Only changed definitions vs changed calls.
+#[derive(Default)]
+struct Api {
+    definitions: BTreeSet<String>,
+    calls: BTreeSet<String>,
+}
+
+impl Api {
+    fn from_patch(path: &Path) -> Self {
+        static SYMBOL: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"\b(?:(fn|def|function|func)\s+)?([a-zA-Z_][a-zA-Z0-9_]{4,79})\s*\(")
+                .expect("static pattern")
+        });
+        let mut api = Self::default();
+        let Ok((diff, _)) = prefix(path, 64 * 1024) else {
+            return api;
+        };
+        for file in diff.split("\ndiff --git ") {
+            let Some((header, hunks)) = file.split_once("\n@@ ") else {
+                continue;
+            };
+            let public = |marker: &str, side: &str| {
+                header
+                    .lines()
+                    .find_map(|l| l.strip_prefix(marker))
+                    .is_some_and(|s| {
+                        s == "/dev/null"
+                            || s.strip_prefix(side)
+                                .is_some_and(|p| !workspace::is_private(p.trim_end()))
+                    })
+            };
+            if !public("--- ", "a/") || !public("+++ ", "b/") {
+                continue;
+            }
+            for line in hunks.lines().filter_map(|s| s.strip_prefix(['+', '-'])) {
+                let line = line.trim_start();
+                if line.starts_with(['/', '#', '*']) {
+                    continue;
+                }
+                for symbol in SYMBOL.captures_iter(line) {
+                    let names = if symbol.get(1).is_some() {
+                        &mut api.definitions
+                    } else {
+                        &mut api.calls
+                    };
+                    if names.len() < 128 {
+                        names.insert(symbol[2].to_owned());
+                    }
+                }
+            }
+        }
+        api
+    }
+
+    fn related(&self, other: &Self) -> bool {
+        !self.definitions.is_disjoint(&other.calls) || !other.definitions.is_disjoint(&self.calls)
+    }
 }
 
 impl Manager {
@@ -201,6 +266,8 @@ impl Manager {
         // Bound the extra probes, and only pay for a shared file on two
         // completed patches. The caller's checkout never supplies the hunks.
         let mut inspected = 0;
+        let mut api = None;
+        let mut probes = 0;
         let mut known = HashMap::new();
         let until = tokio::time::Instant::now() + Duration::from_secs(2);
         for other in self.list(None, 50).unwrap_or_default() {
@@ -276,6 +343,20 @@ impl Manager {
                     other.id,
                     listed(&files, 8)
                 ));
+            } else if ended
+                && !other.status.is_live()
+                && run.patch.is_some()
+                && other.patch.is_some()
+                && probes < 8
+                && tokio::time::Instant::now() < until
+            {
+                let ours = api.get_or_insert_with(|| Api::from_patch(&self.store.patch(&run.id)));
+                if !ours.calls.is_empty() || !ours.definitions.is_empty() {
+                    probes += 1;
+                    if ours.related(&Api::from_patch(&self.store.patch(&other.id))) {
+                        notes.push(format!("possible common API with {} on different paths when this run ended; check changed definitions and calls together", other.id));
+                    }
+                }
             }
         }
         if ended

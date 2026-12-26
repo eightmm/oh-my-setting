@@ -6360,3 +6360,103 @@ fn shared_paths_distinguish_separate_edits_collisions_and_stale_inputs() {
         "some new work\n"
     );
 }
+
+#[test]
+fn different_paths_warn_advisory_when_pending_patches_touch_common_api() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    fs::write(
+        rig.repo.join("api.rs"),
+        "pub fn compute_score(x: i32) -> i32 { x }\n",
+    )
+    .unwrap();
+    fs::write(
+        rig.repo.join("caller.rs"),
+        "fn use_it() { let _ = compute_score(1); }\n",
+    )
+    .unwrap();
+    fs::write(
+        rig.repo.join("other_caller.rs"),
+        "fn use_more() { let _ = compute_score(2); }\n",
+    )
+    .unwrap();
+    fs::write(
+        rig.repo.join("api_extra.rs"),
+        "pub fn unrelated_helper(x: i32) -> i32 { x }\n",
+    )
+    .unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&rig.repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+    };
+    git(&[
+        "add",
+        "api.rs",
+        "caller.rs",
+        "other_caller.rs",
+        "api_extra.rs",
+    ]);
+    git(&["commit", "-q", "-m", "seed api files"]);
+
+    let write = || json!({"action":"delegate","provider":"codex","mode":"write"});
+
+    let caller = c.finish("FAKE=put PUT=caller.rs", write());
+    let caller_id = caller["id"].as_str().unwrap();
+    assert!(caller["patch"].is_string());
+
+    // Two changed calls on different paths without a changed definition do not warn.
+    let other_caller = c.finish("FAKE=put PUT=other_caller.rs", write());
+    assert!(
+        !other_caller["route"].to_string().contains("common API"),
+        "{other_caller}"
+    );
+
+    // Similar filename prefix alone without a common API does not warn.
+    let unrelated = c.finish("FAKE=put PUT=api_extra.rs", write());
+    assert!(
+        !unrelated["route"].to_string().contains("common API"),
+        "{unrelated}"
+    );
+
+    // Changed definition against pending changed call emits an advisory warning only.
+    let def = c.finish("FAKE=put PUT=api.rs", write());
+    let def_id = def["id"].as_str().unwrap();
+    let def_route = def["route"].to_string();
+    assert_eq!(def["status"], "succeeded");
+    assert!(def["patch"].is_string());
+    assert!(
+        def_route.contains(&format!(
+            "possible common API with {caller_id} on different paths"
+        )),
+        "{def}"
+    );
+    assert!(
+        !def_route.contains("compute_score")
+            && !def_route.contains("overlapping edits")
+            && !def_route.contains("conflict")
+            && !def_route.contains("verified"),
+        "{def}"
+    );
+
+    // Symmetric direction: changed call against pending changed definition also warns.
+    for id in [
+        caller_id,
+        other_caller["id"].as_str().unwrap(),
+        unrelated["id"].as_str().unwrap(),
+    ] {
+        c.call("agent.verdict", json!({"id": id, "verdict": "rejected"}))
+            .unwrap();
+    }
+    let reverse = c.finish("FAKE=put PUT=caller.rs again", write());
+    let reverse_route = reverse["route"].to_string();
+    assert!(
+        reverse_route.contains(&format!(
+            "possible common API with {def_id} on different paths"
+        )),
+        "{reverse}"
+    );
+}

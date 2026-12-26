@@ -343,6 +343,13 @@ For completed patches on the same starting commit, OMS compares changed line
 ranges without context for up to four shared files within two seconds.
 Different snapshots need a fresh check. Binary or unreadable diffs retain
 the file-level warning. Overlap is advisory and never locks the files.
+For disjoint paths, a separate **possible common API** hint compares changed
+`fn`, `def`, `func` or `function` declarations with changed calls in up to eight
+other pending patches. It reads the first 64 KiB of each saved patch, keeps at
+most 128 names per kind (5–80 ASCII identifier characters), and sends no
+names or code. Namesakes can match. Unchanged callers, multiline signatures
+and dynamic dispatch may be missed. This is not a conflict or a substitute
+for testing the combined change.
 
 OMS cores lock the common Git directory while registering or removing a worker
 worktree. Registration waits at most 130 seconds for the lock and fails if the
