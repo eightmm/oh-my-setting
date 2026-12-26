@@ -507,6 +507,16 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
         "Pi's own total, not a recalculation"
     );
     assert_eq!(alone["pi_missing_totals"], 0);
+    assert_eq!(alone["turns_without_origin"], 1, "legacy Pi client");
+    assert!(alone["integration"]["input"].is_null());
+    let mut result = turn.clone();
+    result["id"] = json!("e".repeat(32));
+    result["from_result"] = json!(true);
+    for _ in 0..2 {
+        c.call("usage.turn", result.clone()).unwrap();
+    }
+    result["compaction"] = json!(true);
+    assert!(c.call("usage.turn", result).is_err());
     assert!(alone["worker"]["input"].is_null());
     assert!(
         c.call("usage.summary", json!({"request_root":"user input"}))
@@ -560,10 +570,15 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     assert_eq!(all["worker"]["missing"], 1);
     assert_eq!(all["verification"]["input"], 10);
     assert_eq!(all["compaction"]["input"], 21);
-    assert_eq!(all["pi_total_tokens"], 29);
+    assert_eq!(all["pi_total_tokens"], 58);
     assert_eq!(all["pi_missing_totals"], 1);
-    assert_eq!(all["main_and_workers"]["input"], 72);
-    assert_eq!(all["main_and_workers"]["output"], 25);
+    assert_eq!(all["continuation"]["input"], 10);
+    assert_eq!(all["turns_without_origin"], 1);
+    assert_eq!(all["main"]["input"], 42);
+    assert_eq!(all["integration"]["input"], 21);
+    assert_eq!(all["integration"]["reports"], 1);
+    assert_eq!(all["main_and_workers"]["input"], 93);
+    assert_eq!(all["main_and_workers"]["output"], 30);
     assert_eq!(all["main_and_workers"]["credits"], 0.5);
     assert!(all["retry"]["input"].is_null());
     assert!(

@@ -10,6 +10,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let current: string | undefined;
 	let previous: string | undefined;
 	let started: number | undefined;
+	let fromResult = false;
 	let compact: number | undefined;
 	let warned = false;
 	let budget: string | undefined;
@@ -17,10 +18,12 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	pi.on("session_tree", () => { current = previous = undefined; });
 	pi.on("before_agent_start", (event) => {
 		budget = undefined;
+		fromResult = false;
 		if (event.messageType === "user" || event.message.customType === "oms-schedule") {
 			previous = current;
 			current = randomUUID().replaceAll("-", "");
 		} else if (event.message.customType === "oms-result") {
+			fromResult = true;
 			// A group can finish after a different prompt, and a retry can
 			// reuse members of another request. Never infer its owner from them.
 			const { runs, group } = (event.message.details ?? {}) as { runs?: Run[]; group?: Group };
@@ -39,6 +42,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		const finished_ms = Date.now();
 		const saved = await within(750, core.call("usage.turn", {
 			request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms,
+			from_result: core.turnOrigin && !compaction ? fromResult : undefined,
 			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens },
 		}));
 		if (root() === request_root) budget = saved?.budget;

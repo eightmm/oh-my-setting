@@ -29,6 +29,7 @@ pub(crate) struct Observation {
     finished_ms: i64,
     #[serde(default)]
     compaction: bool,
+    from_result: Option<bool>,
     usage: Option<serde_json::Value>,
 }
 
@@ -40,6 +41,8 @@ pub(super) struct Turn {
     started_ms: i64,
     finished_ms: i64,
     compaction: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    from_result: Option<bool>,
     usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pi_total: Option<u64>,
@@ -55,6 +58,9 @@ pub(crate) fn turn(
     if input.started_ms <= 0 || input.finished_ms < input.started_ms {
         return Err(Failure::invalid("invalid turn times"));
     }
+    if input.compaction && input.from_result == Some(true) {
+        return Err(Failure::invalid("a compaction is not a result turn"));
+    }
     let row = Turn {
         request_root: input.request_root,
         id: input.id,
@@ -62,6 +68,7 @@ pub(crate) fn turn(
         started_ms: input.started_ms,
         finished_ms: input.finished_ms,
         compaction: input.compaction,
+        from_result: input.from_result,
         // Same normalization as a Pi worker. Its price table is an estimate.
         usage: input.usage.as_ref().map(crate::provider::pi::tokens),
         pi_total: input
@@ -248,7 +255,11 @@ pub struct Summary {
     cancellations: usize,
     continuations: usize,
     main: Tokens,
+    /// Main turns started by a background result, not a claim of adoption.
+    integration: Tokens,
+    turns_without_origin: usize,
     worker: Tokens,
+    continuation: Tokens,
     /// Subsets of worker usage, never added to the total a second time.
     verification: Tokens,
     retry: Tokens,
@@ -409,6 +420,11 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         } else {
             summary.turns += 1;
             summary.main.add(t.usage.as_ref());
+            match t.from_result {
+                Some(true) => summary.integration.add(t.usage.as_ref()),
+                Some(false) => {}
+                None => summary.turns_without_origin += 1,
+            }
         }
         summary.main_and_workers.add(t.usage.as_ref());
     }
@@ -428,7 +444,6 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             continue;
         }
         summary.workers += 1;
-        summary.continuations += usize::from(r.continues.is_some());
         let usage = Usage {
             input_tokens: r.input_tokens,
             output_tokens: r.output_tokens,
@@ -439,6 +454,10 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         };
         summary.worker.add(Some(&usage));
         summary.main_and_workers.add(Some(&usage));
+        if r.continues.is_some() {
+            summary.continuations += 1;
+            summary.continuation.add(Some(&usage));
+        }
         if r.action == Action::Verify {
             summary.verification.add(Some(&usage));
         }

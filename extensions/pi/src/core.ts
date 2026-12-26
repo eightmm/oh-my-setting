@@ -109,6 +109,7 @@ export class Core {
 	/** The protocol the core answered with; unknown before it has. */
 	protocol: number | undefined;
 	requestUsage = false;
+	turnOrigin = false;
 	/** The commit of the core, as it said; an older core does not. */
 	revision: string | undefined;
 	private skewed = false;
@@ -248,6 +249,7 @@ export class Core {
 			this.receipts = (reply as { methods?: string[] }).methods?.includes("delivery.pending") ?? false;
 			[this.protocol, this.revision] = [protocol_version, revision];
 			this.requestUsage = methods?.includes("usage.turn") ?? false;
+			this.turnOrigin = (reply as { turn_origin?: boolean }).turn_origin === true;
 			const ours = this.options.revision ?? REVISION;
 			if (differs(ours, revision)) {
 				this.skew(`OMS: this Pi has the extension of ${ours} and a core of ${revision ?? "an earlier version"}. Type /reload to use what is installed.`);

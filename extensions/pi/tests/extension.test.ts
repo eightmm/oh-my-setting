@@ -176,6 +176,7 @@ run("a late group result belongs to its launch, not the most recent prompt or a 
 	assert.equal(roots.length, 4);
 	assert.notEqual(roots[0], roots[1]);
 	assert.equal(roots[2], roots[0], "integrating the group must not use the unrelated request");
+	assert.deepEqual(rows.filter(row => row.row === "turn").map(row => row.from_result), [false, false, true, false]);
 	assert.ok(!roots.slice(0, 3).includes(roots[3]), "a reminder cannot spend an unrelated request's budget");
 	assert.deepEqual(rows.filter(row => row.row === "run").map(row => row.request_root), [roots[0], roots[0]]);
 });
