@@ -226,6 +226,7 @@ struct Withdraw {
 #[serde(deny_unknown_fields)]
 struct ResultRequest {
     id: String,
+    files: Option<usize>,
     #[serde(default)]
     check_workspace: bool,
 }
@@ -683,9 +684,15 @@ impl Server {
             }
             "agent.result" => {
                 let p: ResultRequest = parse(params)?;
-                let text = manager.store.result(&p.id)?;
                 let run = manager.get(&p.id)?;
+                let (text, next) = match p.files {
+                    Some(page) => manager.store.review_files(&p.id, page)?,
+                    None => (manager.store.result(&p.id)?, None),
+                };
                 let mut result = json!({"run": view(&run), "text": text});
+                if let Some(page) = next {
+                    result["next_page"] = json!(page);
+                }
                 // What the verifies that checked it found out of their records.
                 let checks: Vec<Value> = run
                     .checked_by
@@ -810,7 +817,10 @@ impl Server {
                 let Some(here) = github::here(Path::new(&p.cwd)).await? else {
                     return Ok(json!({"reading": null, "again_secs": null}));
                 };
-                let r = github::status(&manager.store, &here, p.refresh).await?;
+                let mut r = github::status(&manager.store, &here, p.refresh).await?;
+                if let Some(pull) = r.value.as_mut().and_then(|seen| seen.pull.as_mut()) {
+                    pull.open_threads.clear();
+                }
                 let again = r.retry_secs();
                 let again = again.or_else(|| r.value.as_ref()?.again(crate::now()));
                 json!({

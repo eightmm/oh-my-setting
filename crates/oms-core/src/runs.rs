@@ -786,6 +786,7 @@ struct Call<'a> {
     prompt: &'a str,
     resume: Option<&'a str>,
     req: &'a RunRequest,
+    review: Option<&'a workspace::Target>,
 }
 
 static PLACE: LazyLock<Regex> =

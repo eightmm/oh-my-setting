@@ -676,6 +676,124 @@ fn a_review_gets_the_diff_and_another_vendor() {
 }
 
 #[test]
+fn a_range_review_reads_the_pinned_target_and_reports_the_unseen_tail() {
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_parallel_workers = 1\n");
+    let git = |args: &[&str]| rig.git(args).trim().to_owned();
+    let base = git(&["rev-parse", "HEAD"]);
+    git(&["switch", "-qc", "candidate"]);
+    for i in 0..521 {
+        fs::write(
+            rig.repo.join(format!(
+                "01-a-long-candidate-path-for-the-review-{i:03}.txt"
+            )),
+            "line\n",
+        )
+        .unwrap();
+    }
+    fs::write(rig.repo.join(".env"), "secret-outside-the-prompt\n").unwrap();
+    fs::write(rig.repo.join("a.txt"), "defect-in-target\n").unwrap();
+    let mut targets = Vec::new();
+    for kib in [100, 1024, 10240] {
+        fs::write(rig.repo.join("00-first"), "x".repeat(kib * 1024)).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "large"]);
+        targets.push(git(&["rev-parse", "HEAD"]));
+    }
+    git(&["switch", "-q", "-"]);
+    fs::write(rig.repo.join("a.txt"), "unrelated-local-change\n").unwrap();
+    fs::write(rig.repo.join("local-only"), "mine\n").unwrap();
+    let initial = git(&["status", "--porcelain"]);
+    let mut c = rig.serve();
+    let ask = |range: &str| json!({"action":"review","provider":"codex","base":range});
+    for (i, target) in targets.iter().enumerate() {
+        git(&["fetch", "-q", ".", target]);
+        let range = ["HEAD..FETCH_HEAD", "HEAD...FETCH_HEAD", "HEAD...candidate"][i];
+        let run = if i < 2 {
+            c.finish("FAKE=look", ask(range))
+        } else {
+            // A queue must not change the commit the user selected.
+            let blocker = c.run("FAKE=gate", json!({"provider":"claude"}));
+            eventually("the only slot is taken", || rig.model_calls().len() == 3);
+            let id = c.run("FAKE=look", ask(range));
+            git(&["branch", "-f", "candidate", &base]);
+            rig.put("open", "");
+            c.wait(&blocker);
+            c.wait(&id)
+        };
+        assert_eq!(run["status"], "succeeded", "{run}");
+        assert!(
+            run["summary"]
+                .as_str()
+                .unwrap()
+                .contains("defect-in-target"),
+            "{run}"
+        );
+        let route = run["route"].to_string();
+        assert!(
+            route.contains(target)
+                && route.contains(&base)
+                && route.contains("524 files")
+                && route.contains("incomplete"),
+            "{route}"
+        );
+        let prompt = given(&rig, "codex");
+        assert!(
+            !prompt.contains("secret-outside")
+                && !prompt.contains("unrelated-local-change")
+                && !prompt.contains("defect-in-target")
+        );
+        assert!(
+            prompt.contains("incomplete")
+                && prompt.contains("unreviewed")
+                && !prompt.contains("Every changed file")
+        );
+        let id = run["id"].as_str().unwrap();
+        let mut names = BTreeSet::new();
+        for n in 1..=6 {
+            let page = c.call("agent.result", json!({"id":id,"files":n})).unwrap();
+            let text = page["text"].as_str().unwrap();
+            assert!(text.lines().count() <= 100);
+            assert_eq!(
+                page["next_page"],
+                if n == 6 { Value::Null } else { json!(n + 1) }
+            );
+            for line in text.lines() {
+                assert!(names.insert(line.to_owned()));
+            }
+        }
+        assert_eq!(names.len(), 524);
+        let last = rig.json(&["result", id, "--files", "6"]);
+        assert!(last["text"].as_str().unwrap().contains("a.txt"));
+        assert!(
+            names
+                .iter()
+                .any(|l| l.contains("private") && l.ends_with(".env"))
+        );
+        assert!(
+            names
+                .iter()
+                .any(|l| l.contains("unreviewed") && l.ends_with("a.txt"))
+        );
+        assert!(!rig.cli(&["result", id, "--files", "0"]).status.success());
+        assert_eq!(git(&["status", "--porcelain"]), initial);
+        assert_eq!(git(&["worktree", "list"]).lines().count(), 1);
+        assert!(run["patch"].is_null());
+    }
+    // Checkpoints are tree IDs. A detached commit with that tree is sufficient.
+    let tree = git(&["rev-parse", &format!("{}^{{tree}}", targets[0])]);
+    let run = c.finish("FAKE=look", ask(&format!("HEAD..{tree}")));
+    assert!(
+        run["summary"]
+            .as_str()
+            .unwrap()
+            .contains("defect-in-target"),
+        "{run}"
+    );
+    assert_eq!(git(&["status", "--porcelain"]), initial);
+}
+
+#[test]
 fn a_review_shows_no_secret_however_it_is_named_moved_or_nested() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let rig = Rig::new();

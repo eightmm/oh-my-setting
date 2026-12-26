@@ -587,17 +587,18 @@ export default function oms(pi: ExtensionAPI): void {
 			task: Type.Optional(Type.String()),
 			id: Type.Optional(Type.String({ description: "An earlier run" })),
 			provider: Type.Optional(
-				Type.String({ description: "Account or omit for auto. Paid only on request" }),
+				Type.String({ description: "Auto if omitted. Paid on request" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
 			profile: Type.Optional(choice(PROFILES)),
 			requirements: requirementsSchema,
-			write: Type.Optional(Type.Boolean({ description: "To change files, as a patch" })),
-			verify: Type.Optional(Type.String({ description: "write: offline test command for its copy" })),
+			write: Type.Optional(Type.Boolean({ description: "Return a patch" })),
+			verify: Type.Optional(Type.String({ description: "Offline check of the patch" })),
 			background: Type.Optional(Type.Boolean()),
 			base: Type.Optional(Type.String({ description: "review: commit, branch, A..B, A...B" })),
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
+			files: Type.Optional(Type.Integer()),
 			transcript: Type.Optional(Type.Boolean()),
 			offset: Type.Optional(Type.Number({ minimum: 0 })),
 			verdict: Type.Optional(choice(VERDICTS)),
@@ -608,6 +609,7 @@ export default function oms(pi: ExtensionAPI): void {
 			const { action, task, id, provider, model, effort, profile, requirements, base: since } = params;
 			const { write, verify, background: detached, timeout_minutes } = params;
 			signal?.throwIfAborted();
+			if (params.files !== undefined && (action !== "result" || params.transcript || params.offset !== undefined || params.verdict)) throw new Error("Give files with a review result id alone.");
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
 				if (action === "cancel") return cancel(id);
@@ -799,7 +801,11 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh, recent: usage.recent });
 
-	async function result(id: string, { transcript, offset, verdict }: { transcript?: boolean; offset?: number; verdict?: Verdict }) {
+	async function result(id: string, { files, transcript, offset, verdict }: { files?: number; transcript?: boolean; offset?: number; verdict?: Verdict }) {
+		if (files !== undefined) {
+			const { run, text: page, next_page: more } = await core.call("agent.result", { id, files });
+			return reply(`${format.line(run)}\n${format.quote(page, run)}`, run, more === undefined ? [] : [{ tool: "oms_agents", args: { action: "result", id, files: more }, why: "next file page" }]);
+		}
 		if (verdict) await core.call("agent.verdict", { id, verdict });
 		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, check_workspace: !transcript });
 		known(run);

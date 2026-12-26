@@ -532,6 +532,7 @@ export interface Hosted {
 		/** Of that commit. */
 		checks: CheckState;
 		review: "approved" | "changes_requested" | "review_required" | null;
+		threads?: number;
 		unresolved: number;
 		/** When somebody else last reviewed, or a person commented. */
 		remarked_at: string | null;
@@ -698,10 +699,11 @@ export interface Methods {
 	/** Each project with something in the last week: counts, states and run ids, never a task. */
 	"projects.overview": [{ cwd: string; sessions?: TerminalSession[] }, { projects: Project[] }];
 	"agent.result": [
-		{ id: string; check_workspace?: boolean },
+		{ id: string; check_workspace?: boolean; files?: number },
 		{
 			run: Run;
 			text: string;
+			next_page?: number;
 			workspace_comparison?: "matches_snapshot" | "changed_during" | "changed_since" | "unknown" | "not_recorded";
 			/** The verifies that named it with `of`. */
 			checked_by?: { id: string; provider: string | null; model: string | null; status: RunStatus; independence: string | null }[];

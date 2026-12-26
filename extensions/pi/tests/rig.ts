@@ -44,7 +44,7 @@ export function onGitHub(r: Rig): (conclusion: string | null, pull?: object) => 
 		const url = "https://github.com/someone/thing/actions/runs/7/job/70";
 		const check = { name: "test", status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion, startedAt: "2026-01-01T00:00:00Z", detailsUrl: url };
 		const checks = { statusCheckRollup: { contexts: { totalCount: 1, nodes: [check] } } };
-		const node = { number: 5, title: "A change", url: "https://github.com/someone/thing/pull/5", state: "OPEN", repository: { nameWithOwner: "someone/thing" }, baseRefName: "main", headRefOid: "@HERE@", ...pull };
+		const node = { number: 5, title: "A change", url: "https://github.com/someone/thing/pull/5", state: "OPEN", repository: { nameWithOwner: "someone/thing" }, baseRefName: "main", headRefOid: "@HERE@", reviewThreads: { totalCount: 0, nodes: [], pageInfo: { hasNextPage: false } }, ...pull };
 		const object = { ...checks, associatedPullRequests: { nodes: pull ? [node] : [] } };
 		const repository = { nameWithOwner: "someone/thing", ref: null, object };
 		writeFileSync(join(r.home, "gh.json.new"), JSON.stringify({ data: { viewer: { login: "me" }, repository } }));

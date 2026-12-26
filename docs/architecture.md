@@ -99,7 +99,8 @@ tools and their rules grows.
    timeout and, for reviews, the Git diff
    at admission (including text past the prompt cutoff). This is not a workspace
    snapshot: untracked contents, for example, are not part of that diff. A
-   queued review reads the current changes again when it starts. No completed
+   queued working-tree review reads the current changes again when it starts. A
+   fixed range keeps the exact endpoints and the diff computed at admission. No completed
    answer is reused on this basis. In Pi, callers waiting on the same run share
    one `agent.wait`. Aborting a caller that joined only stops its wait. Aborting
    the foreground caller that started the run requests cancellation for everyone,
@@ -124,6 +125,25 @@ tools and their rules grows.
 5. **Fallback.** Only for an unnamed provider, only on login, limit, model or
    transport trouble, and only if no file changed. Billing is checked again
    before each one.
+
+An explicit review range resolves both refs before the run waits. For `A...B`,
+Git compares their merge base to B. For `A..B` it compares A to B directly,
+including tree IDs from checkpoints. Each such review uses a detached worktree
+of B and keeps its provider's own read-only restrictions. When B is just a tree,
+the worktree uses a temporary commit with that tree. The original working files,
+index and branch stay untouched. Without a range, the diff snapshot records the
+local HEAD and a fingerprint of the review input. Untracked files are named
+only and the working files can change during the review.
+
+The prompt holds at most 60,000 bytes of diff and file summary together. A cut
+or excluded file makes the diff incomplete. The run records the scope in its
+route and saves `review.txt` with up to 100,000 file entries or 32 MiB. Ask for
+100 at a time with `oms result ID --files 1` or `oms_agents` action `result`
+with `id` and `files: 1`. A row marked `diff` had Git's output attached, which
+can be just metadata for binary files. `unreviewed` includes a file cut in the
+middle. `private` and `untracked` identify files excluded from the diff.
+The inventory describes the input. Neither the worker's exit code nor the
+presence of a file in the prompt proves that the worker reviewed it.
 
 A follow-up (`continue_run`) names the run it goes on with in `continues`. After a run that
 changed files it writes too, from what that run left, also after a timeout, a failed check
@@ -1068,8 +1088,9 @@ its own and is only named.
 All sessions share one answer per commit (`cache.rs`): while one asks, the others
 wait for it. It is asked again after a commit, a push, a change of branch or a `gh`
 command, and by itself only while checks run, every 30 s, then every 5 minutes for what is
-still pending after two hours. Nothing is asked for a repository without a GitHub remote. After a failure the last good answer stays, with
-the reason, and the pause before the next try doubles up to 15 minutes.
+still pending after two hours. Nothing is asked for a repository without a GitHub remote. After a failure the last good answer stays in the cache, with
+the reason. OMS withholds a stale PR from the HUD so that an incomplete look
+cannot show the old count as current, and the pause before the next try doubles up to 15 minutes.
 
 `oms ci` is the one that waits, as a background command like any other. It ends
 with the failed checks and the end of their logs, so one failure is one message. It follows
@@ -1096,11 +1117,19 @@ open at the commit brings the requirements of its own base instead. Only this wa
 not the shared answer, `--now`, `--reviews` or a later watch. The shared answer counts checks
 without their names, so the watch asks for itself when another session's answer shows a pull
 request or base that is new to it, or a pass where checks are required.
+The CLI and HUD use the same review count. OMS follows the selected PR's thread
+cursors in pages of 100, for at most ten pages and 25 seconds after the first.
+A missing page, changed head or total, repeated ID or bad cursor means the review
+state is unknown. A failed read cannot pass `--now`. A plain CI watch still
+tracks the checks of its original commit. It makes no claim about merge approval.
+
 With `--reviews` it goes on until others wrote something it
 has not told yet, also between two watches, or the pull request is closed (with 0, also while
 checks still run). Their words come quoted, with their role in the repository, and logs under
-a line that they are output, not instructions. `--now` looks once instead: the checks, failed logs, every review and comment
-and each open thread, with the count of resolved and unresolved ones; it ends with 0 only when
+a line that they are output, not instructions. `--now` looks once instead: the checks, failed logs, the latest 20 reviews and comments each
+and excerpts from up to 100 open threads by their exact IDs, with a count of
+those left out. The full count of resolved and unresolved threads determines
+the result along with the review decision and the checks. It ends with 0 only when
 the checks passed and nothing waits for an answer (so with 1 where there are no checks, as in
 a repository without CI), and it tells a later watch nothing. Names, logs and remarks lose
 controls, line separators, direction marks and invisible characters before they are quoted,
@@ -1494,7 +1523,7 @@ type `/reload` once they have finished.
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
 | `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit` | `runs`, newest first |
 | `projects.overview` | `cwd`, `sessions` (as `oms sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
-| `agent.result` | `id` | `run`, full `text`; `checked_by`, the verifies that named it with `of` and how independent each was |
+| `agent.result` | `id`, optional `files` page starting at 1 | `run`, full `text` or the review file page with optional `next_page`, `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |

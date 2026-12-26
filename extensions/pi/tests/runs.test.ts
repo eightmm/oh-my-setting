@@ -22,6 +22,13 @@ run("a review can cover commits and says when there is nothing to see", async (r
 	assert.match(seen(), /No diff is attached: there are no uncommitted changes/);
 	await r.tool("oms_agents", { action: "review", task: "look", provider: "claude", base: main });
 	assert.match(seen(), /committed or not, under review, as Git showed them[^]*\+committed change/);
+	writeFileSync(join(r.repo, "a.txt"), "after the commit\n");
+	const checked = await r.tool("oms_agents", { action: "review", task: "FAKE=look", provider: "codex", base: "HEAD~1...HEAD" });
+	assert.match(body(checked), /review scope: base [a-f0-9]+, target [a-f0-9]+, merge-base [a-f0-9]+/);
+	assert.match(body(checked), /a.txt: committed change/);
+	const id = checked.details.id;
+	assert.match(body(await r.tool("oms_agents", { action: "result", id, files: 1 })), /diff\s+M\s+a.txt/);
+	await assert.rejects(r.tool("oms_agents", { action: "result", id, files: 2 }), /no such page/);
 	await assert.rejects(r.tool("oms_agents", { action: "review", task: "x", base: "--output=/tmp/x" }), /not a commit or branch/);
 	await assert.rejects(r.tool("oms_agents", { action: "ask", task: "x", base: main }), /belongs to a review/);
 });

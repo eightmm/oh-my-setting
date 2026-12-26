@@ -25,8 +25,8 @@ impl Manager {
     pub(super) async fn drive(
         &self,
         id: &str,
-        // With whether the caller named the model.
-        (mut req, named): (RunRequest, bool),
+        // With whether the caller named the model and any immutable review diff.
+        (mut req, named, mut fixed): (RunRequest, bool, Option<workspace::Review>),
         mut resume: Option<String>,
         after: Option<watch::Receiver<bool>>,
         mut cancelled: watch::Receiver<bool>,
@@ -104,15 +104,17 @@ impl Manager {
             }
             let placed = std::time::Instant::now();
             let review = req.action == Action::Review;
-            let diff = if review {
-                workspace::diff(Path::new(&req.cwd), req.base.as_deref()).await
+            let input = if let Some(frozen) = fixed.take() {
+                Ok(frozen)
+            } else if review {
+                workspace::review_input(Path::new(&req.cwd), req.base.as_deref()).await
             } else {
-                Ok(None)
+                Ok(workspace::Review::default())
             };
-            let size = diff
+            let size = input
                 .as_ref()
                 .ok()
-                .map(|d| d.as_ref().map_or(0, String::len));
+                .map(|d| d.text.as_ref().map_or(0, String::len));
             // Routed again here because limits can change while a run is queued.
             let size = size.map(|n| n.saturating_add(context.len() + story.len()));
             let (mut plan, statuses, _) = match self.route_over(&req, size, false).await {
@@ -130,10 +132,19 @@ impl Manager {
                 }
             };
             // After routing, so that a refusal is told first, as before.
-            let diff = match diff {
+            let input = match input {
                 Ok(found) => found,
                 Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
             };
+            if review
+                && let Err(e) = self
+                    .store
+                    .put(id, "review.txt", &scrub::redact(&input.files))
+            {
+                return finish(snapshot(), RunStatus::Failed, Some(e));
+            }
+            drop(input.files);
+            let diff = input.text;
             let prompt =
                 prompt(&req, diff.as_deref(), resume.is_some(), grouped, &story) + &context;
             let total = plan.choices.len();
@@ -318,6 +329,9 @@ impl Manager {
                     let skipped = plan.excluded.iter();
                     run.route
                         .extend(skipped.map(|e| format!("skipped {}: {}", e.provider, e.reason)));
+                    if !input.scope.is_empty() {
+                        run.route.push(input.scope.clone());
+                    }
                     if review && diff.is_none() {
                         run.route
                             .push("no diff attached: nothing has changed".into());
@@ -356,6 +370,7 @@ impl Manager {
                     prompt: &prompt,
                     resume: resume.as_deref(),
                     req: &req,
+                    review: input.target.as_ref(),
                 };
                 let mut failure = self.execute(call, cancelled.clone()).await.err();
                 // Each attempt starts its route anew, so this says who checked in the
@@ -633,7 +648,11 @@ fn prompt(
     match diff {
         Some(diff) => {
             let what = against.map_or("Uncommitted changes".into(), |base| {
-                format!("Changes since `{base}`, committed or not,")
+                if base.contains("..") {
+                    format!("Fixed range `{base}` in a separate checkout of its target,")
+                } else {
+                    format!("Changes since `{base}`, committed or not,")
+                }
             });
             out.push_str(&format!(
                 "\n\n{what} under review, as Git showed them at run start; you \
