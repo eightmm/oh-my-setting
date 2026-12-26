@@ -25,6 +25,7 @@ if [ -n "$1" ]; then
 		[ -n "$version" ] && [ "${version#v}" = "${wanted#v}" ] || fail "check VERSION for $1"
 	fi
 fi
+selected=$1
 shift
 model= gpus= vram=
 for spec; do
@@ -32,8 +33,11 @@ for spec; do
 	case ${spec%%=*} in
 	program) command -v -- "$value" >/dev/null || fail "load or install $value" ;;
 	file) regular "$value" ;;
-	dataset) [ -n "$OMS_DATASET" ] || fail "select a dataset with --data"
-		regular "$OMS_DATASET/$value" ;;
+	dataset) [ -n "$selected" ] || fail "select a dataset with --data"
+		root=$(realpath -e -- "$OMS_DATASET") || fail "cannot resolve dataset $selected"
+		file=$(realpath -e -- "$root/$value") || fail "provide readable file $OMS_DATASET/$value"
+		[[ $file == "${root%/}/"* ]] || fail "file $value is outside dataset $selected"
+		regular "$file" ;;
 	dir) [ -d "$value" ] && [ -n "$(find -- "$value" -mindepth 1 -print -quit)" ] ||
 		fail "populate $value (check submodules)" ;;
 	scratch_mb) space "${OMS_SCRATCH:-${TMPDIR:-/tmp}}" "$value" ;;

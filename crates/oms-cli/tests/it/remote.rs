@@ -4244,6 +4244,9 @@ fn preflight_runs_on_the_compute_node_before_the_payload() {
     blocked("other", "VERSION");
     rig.put("far/other/VERSION", "1");
     blocked("other", "readable file");
+    symlink("../samples/x", rig.home.join("far/other/x")).unwrap();
+    blocked("other", "outside dataset");
+    fs::remove_file(rig.home.join("far/other/x")).unwrap();
     rig.put(
         "far/other/x",
         "version https://git-lfs.github.com/spec/v1\noid sha256:abc",
@@ -4300,6 +4303,19 @@ fn preflight_runs_on_the_compute_node_before_the_payload() {
         rig.read("far/slurm/calls").matches("sbatch").count(),
         before
     );
+    let before = connections(&rig);
+    for args in [
+        vec!["--require", "dataset=x"],
+        vec!["--data", "samples@1", "--require", "dataset=/x"],
+        vec!["--data", "samples@1", "--require", "dataset=../other/x"],
+    ] {
+        let bad = rig.cli(&[&["on", "lab"][..], &args, &["--", "true"]].concat());
+        assert!(
+            !bad.status.success() && err(&bad).contains("relative to that dataset"),
+            "{bad:?}"
+        );
+    }
+    assert_eq!(connections(&rig), before);
     let bad = rig.cli(&["on", "lab", "--require", "gpus=0", "--", "true"]);
     assert!(!bad.status.success());
     let good = rig.cli(&["on", "lab", "--require", "file=a.txt", "--", "echo ran"]);

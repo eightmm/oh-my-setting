@@ -139,7 +139,9 @@ oms on hpc --submit --data samples@1 --require dataset=x --require results_mb=10
   --require gpus=1 --require vram_mb=8192 -- --gpus=1 --time=00:10:00 train.sh
 ```
 
-`file` and `dataset` reject missing files and LFS pointers. `dir` expects a nonempty
+`file` and `dataset` reject missing files and LFS pointers. `dataset=FILE` requires
+`--data` and a relative path that resolves inside the selected dataset. For a file
+elsewhere use `file=PATH`. `dir` expects a nonempty
 directory. `scratch_mb` checks free MiB on `$OMS_SCRATCH` (otherwise `$TMPDIR` or
 `/tmp`), `results_mb` on the current directory. Only GPU checks (`gpu=MODEL`,
 `gpus=COUNT`, `vram_mb=FREE`) need Python 3 and a loadable CUDA driver and runtime.
