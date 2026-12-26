@@ -602,6 +602,8 @@ export interface Work {
 	seen_at: number;
 	progress: { state: "unknown" | "running" | "lost" | "never" } | { state: "ended"; code: number };
 	head: string | null;
+	/** Sent snapshot, absent for an in-place run or an older record. */
+	tree?: string;
 	changed: number;
 	/** Files and submodules that did not go along. This and the next seven are absent from older cores. */
 	left_out?: number;

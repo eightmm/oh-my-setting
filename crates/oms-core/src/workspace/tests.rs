@@ -55,12 +55,19 @@ async fn an_edit_of_a_private_file_is_not_sent_and_still_tells_runs_apart() {
     let three = sendable(&repo, &index).await.unwrap();
     let id = async |name: &str| tree(&repo, name).await.unwrap();
     assert_ne!(id(&two.here).await, id(&three.here).await);
+    assert_eq!(two.tree, id(&two.commit).await);
+    assert_eq!(three.tree, two.tree);
+    assert_ne!(three.tree, three.here);
+    sh(&repo, "echo never-send > .env");
     // Settings of the environment are no source, whatever the ending.
     assert!(!is_source("a/.env.sh") && is_source("secrets.sh"));
     // Source that only has such a name goes as it is.
     sh(&repo, "echo two > credentials.py");
     let source = sendable(&repo, &index).await.unwrap();
     assert_eq!((source.changed, source.edited), (1, 3));
+    assert_eq!(source.tree, id(&source.commit).await);
+    assert_ne!(source.tree, three.tree);
+    assert_ne!(source.tree, source.here);
     let show = format!("git show {}:credentials.py {0}:train.env", source.commit);
     assert_eq!(sh(&repo, &show), "two\none\n");
     let _ = std::fs::remove_dir_all(&tmp);

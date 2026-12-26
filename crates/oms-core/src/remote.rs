@@ -659,12 +659,7 @@ pub async fn start(
                 .is_some_and(|w| w.goal_id.is_some())
         })
         .map(|r| r.id);
-    let tree = match &code {
-        Some(c) if results.is_some() || launcher.is_some() => {
-            Some(workspace::tree(&c.repo, &c.commit).await?)
-        }
-        _ => None,
-    };
+    let tree = code.as_ref().map(|c| c.tree.clone());
     let mut record = Record {
         intent,
         launcher,

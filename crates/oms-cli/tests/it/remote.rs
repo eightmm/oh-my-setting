@@ -537,6 +537,8 @@ fn a_fetch_goes_on_where_it_was_cut_and_checks_what_came() {
     let before = connections(&rig);
     let (got, all) = fetched(&rig, &id, &["big", "crlf", "empty"]);
     assert!(got.status.success(), "{got:?}");
+    // Even a manual fetch without a results policy identifies the sent snapshot.
+    assert_eq!(all["tree"], rig.git(&["rev-parse", "HEAD^{tree}"]).trim());
     assert!(err(&got).contains("connecting again"), "{got:?}");
     assert_eq!(connections(&rig), before + 2);
     let whole = fs::read_to_string(Path::new(&there).join("big")).unwrap();
@@ -4844,6 +4846,15 @@ fn remote_request_keys_reconcile_a_lost_submission_once_and_still_check_the_hold
     let replay = rig.cli(&words);
     assert_eq!(id(&replay), run_id);
     assert_eq!(out(&replay), out(&next));
+    let receipt = rig.json(&words);
+    assert_eq!(receipt["id"], run_id);
+    assert_eq!(receipt["job"], "101");
+    assert_eq!(receipt["machine"], "lab");
+    assert_eq!(
+        receipt["tree"],
+        rig.git(&["rev-parse", "HEAD^{tree}"]).trim()
+    );
+    assert!(receipt["state"].is_string());
     let mut changed = words;
     changed[8] = "b.sh";
     assert!(err(&rig.cli(&changed)).contains("different work"));

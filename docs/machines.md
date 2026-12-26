@@ -104,6 +104,12 @@ run ID and outcome. Use `oms attach ID` with that run ID to recover output.
 An uncertain Slurm submission is checked under the existing limits before any
 held job is released. No retry submits a second job.
 
+For scripts, `oms --json on hpc --submit -- --time=00:05:00 job.sh` returns a
+receipt with `id` (OMS), `machine`, `job` (Slurm), `state`, `commit` and `tree`.
+A successful submission is **not** a successful calculation. Run `oms attach ID`
+to wait for the outcome before `oms --json attach ID --get PATH`. Fetching
+while the job can still write yields provisional files or no match yet.
+
 The key identifies one execution across projects in this OMS state directory.
 A different command or destination with that key is refused. When sending
 local code, the branch and snapshot must match as well.
@@ -189,7 +195,9 @@ still share the physical disk and its free space reserve.
 Use `required = ["out/$OMS_RUN/metrics.json"]` alongside or in place of `files` for
 exact paths relative to the command. Each must include the run ID variable and come
 back with a matching checksum. Missing, changed, oversized or provisional files leave
-collection partial. The manifest records the sent code tree, project, submission, remote
+collection partial. Even a manual fetch without a results policy records the tree of
+the snapshot sent by OMS, after local-only changes have been excluded. Runs in a
+pre-existing remote directory have no sent tree. The manifest includes project, submission, remote
 timestamps and local file identity. OMS checks that identity including change time
 before trusting a previous digest, even if the file size and modification time match.
 Old manifests without that information require a fresh hash. If a required file

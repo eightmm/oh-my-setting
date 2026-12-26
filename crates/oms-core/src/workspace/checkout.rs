@@ -191,7 +191,8 @@ impl Base {
         })?;
         let snapshot = frozen(&repo, index).await;
         let _ = std::fs::remove_file(index);
-        Ok((repo, snapshot?))
+        let (base, _, _) = snapshot?;
+        Ok((repo, base))
     }
 
     /// This base with `patches` put on it one after another, as far as each
