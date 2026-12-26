@@ -5248,7 +5248,7 @@ fn later_reviews_prioritize_changes_but_never_inherit_an_old_base_or_rewrite() {
     let pages = rig.json(&["result", &first, "--files", "1"]);
     let files = pages["text"].as_str().unwrap();
     assert!(
-        files.contains("diff @@ -0,0 +1") && files.contains("binary\tA\tpicture"),
+        files.contains("diff\tA\tparse.rs\t@@ -0,0 +1") && files.contains("binary\tA\tpicture"),
         "{files}"
     );
     let second = push("new\n");

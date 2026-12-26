@@ -113,6 +113,7 @@ impl Review {
                 self.files
                     .lines()
                     .filter(|l| !l.starts_with("private\t"))
+                    .map(|line| line.split_once("\t@@ ").map_or(line, |(names, _)| names))
                     .filter_map(|l| l.rsplit_once('\t').map(|(_, name)| name))
             };
             let paths: Vec<_> = visible().filter(|n| changed.contains(n)).take(20).collect();
@@ -402,7 +403,11 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
                 record("binary", line);
             } else {
                 shown += 1;
-                record(&format!("diff{hunks}"), line);
+                if hunks.is_empty() {
+                    record("diff", line);
+                } else {
+                    record("diff", &format!("{line}\t{}", hunks.trim_start()));
+                }
             }
         } else {
             record("unreviewed", line);
