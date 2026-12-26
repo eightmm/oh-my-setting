@@ -270,6 +270,14 @@ impl Store {
         }
     }
 
+    /// A retained patch may outlive the group that owns it. Lock the directory
+    /// because run.json can be atomically replaced while its patch is in use.
+    pub(crate) fn pin_run(&self, id: &str) -> Result<fs::File> {
+        let dir = fs::File::open(self.checked(id)?)?;
+        dir.try_lock_shared().map_err(std::io::Error::from)?;
+        Ok(dir)
+    }
+
     pub fn save(&self, run: &RunRecord) -> Result<()> {
         self.put_record(run, true)
     }
@@ -797,6 +805,13 @@ impl Store {
             .skip(keep)
             .chain(agents.into_iter().skip(keep))
         {
+            // Retrying batches hold a shared lock until their last use of the patch.
+            let Ok(dir) = fs::File::open(self.dir(&run.id)) else {
+                continue;
+            };
+            if dir.try_lock().is_err() {
+                continue;
+            }
             // A failed collection can leave the only copy of a writer's
             // changes here. Retain its record too, so it stays discoverable.
             let copy = self.worktree(&run.id);
@@ -1527,9 +1542,13 @@ mod tests {
         assert!(store.load("ra").is_ok());
         assert!(store.load("rb").is_err());
         assert!(store.load("rv").is_ok());
-        // Once the verify has ended, nothing holds `ra` back.
+        // A retry can still be using the earlier run after the verify ends.
+        let pin = store.pin_run("ra").unwrap();
         rv.status = RunStatus::Succeeded;
         store.save(&rv).unwrap();
+        store.prune(0);
+        assert!(store.load("ra").is_ok());
+        drop(pin);
         store.prune(0);
         assert!(store.load("ra").is_err());
         // One at work goes on from the whole row before it.

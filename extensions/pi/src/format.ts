@@ -387,7 +387,7 @@ export function group({ group: g, runs, comparison }: GroupReport): string {
 		// Where a provider reported no model, the core compared the selected one.
 		const reported = run?.served_model && earlier?.served_model;
 		const same = first ? `, the same model as ${first}${reported ? "" : " (by selection)"}` : "";
-		const tried = part.runs.length > 1 ? `, tried ${part.runs.length} times` : "";
+		const tried = part.reused_from ? `, reused from ${part.reused_from}` : part.runs.length > 1 ? `, tried ${part.runs.length} times` : "";
 		// Without a run to show, a bare heading would read as an empty answer.
 		const missing = run ? "" : `: ${part.state}, ${last ? `run ${last} unavailable` : "no run recorded"}`;
 		const head = g.kind === "batch" ? `Part ${part.label}: ${part.state}${tried}` : `Answer of ${part.label}${same}${missing}`;

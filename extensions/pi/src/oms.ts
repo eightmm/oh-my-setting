@@ -722,7 +722,7 @@ export default function oms(pi: ExtensionAPI): void {
 			requirements: requirementsSchema,
 			timeout_minutes: Type.Optional(Type.Number({ minimum: 1 })),
 			background: Type.Optional(Type.Boolean({ description: "Return now" })),
-			id: Type.Optional(Type.String({ description: "result, cancel: the group" })),
+			id: Type.Optional(Type.String({ description: "Group. batch: retry it with the same request and parts, revising only corrections. Reuses unaffected successes." })),
 		}),
 		executionMode: "parallel",
 		async execute(_call, params, signal, _onUpdate, ctx) {
@@ -736,7 +736,7 @@ export default function oms(pi: ExtensionAPI): void {
 	/** Several runs from one call: independent answers, or the parts of a batch. */
 	async function together(
 		ctx: ExtensionContext,
-		{ action, task, accounts: named, review, parts, provider, verify, profile, effort, requirements, base: since, timeout_minutes, background: detached }: { action: "independent" | "batch"; verify?: string; task?: string; accounts?: string[]; review?: boolean; parts?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; profile?: RunRequest["profile"]; effort?: string; requirements?: RouteRequirements; base?: string; timeout_minutes?: number; background?: boolean },
+		{ action, id: retry_of, task, accounts: named, review, parts, provider, verify, profile, effort, requirements, base: since, timeout_minutes, background: detached }: { action: "independent" | "batch"; id?: string; verify?: string; task?: string; accounts?: string[]; review?: boolean; parts?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; profile?: RunRequest["profile"]; effort?: string; requirements?: RouteRequirements; base?: string; timeout_minutes?: number; background?: boolean },
 		signal?: AbortSignal,
 	) {
 		fresh();
@@ -749,8 +749,8 @@ export default function oms(pi: ExtensionAPI): void {
 			...(timeout_minutes ? { timeout_secs: Math.round(timeout_minutes * 60) } : {}),
 		};
 		if (action === "independent" && !task && !review) throw new Error("independent needs task: the question each account answers.");
-		const given = { accounts: named, review, base: since, parts, provider, verify };
-		const other = action === "independent" ? ["parts", "provider", "verify"] : ["accounts", "review", "base"];
+		const given = { id: retry_of, accounts: named, review, base: since, parts, provider, verify };
+		const other = action === "independent" ? ["parts", "provider", "verify", "id"] : ["accounts", "review", "base"];
 		const stray = other.filter((key) => {
 			const value = given[key as keyof typeof given];
 			return value !== undefined && value !== false && !(Array.isArray(value) && !value.length);
@@ -761,15 +761,15 @@ export default function oms(pi: ExtensionAPI): void {
 		const started =
 			action === "independent"
 				? await core.call("agent.independent", { request: { ...request, action: review ? "review" : "ask", base: since }, accounts: named ?? [] })
-				: await core.call("agent.batch", { request: { ...request, action: "delegate", mode: "write", provider, verify }, tasks: parts ?? [] });
+				: await core.call("agent.batch", { request: { ...request, action: "delegate", mode: "write", provider, verify }, tasks: parts ?? [], ...(retry_of !== undefined ? { retry_of } : {}) });
 		const { id } = started.group;
-		for (const run of started.runs) track(run);
+		for (const run of started.runs) if (run.group === id) track(run);
 		if (detached) {
 			anchor(id, leaf);
 			groups.add(id);
 			// All of it may have been refused at once, before its end could be heard.
 			if (started.group.status !== "running") gone(await core.call("agent.group", { id }));
-			return text(`Started ${id} with ${started.group.parts.length} runs. Go on with other work; all their results arrive as one message.`);
+			return text(`Started ${id} with ${started.group.parts.length} ${retry_of ? "parts including retained results" : "runs"}. Go on with other work; all their results arrive as one message.`);
 		}
 		const stop = () => void core.call("agent.group", { id, cancel: true }).catch((error: Error) => failed(id, error));
 		signal?.addEventListener("abort", stop, { once: true });
