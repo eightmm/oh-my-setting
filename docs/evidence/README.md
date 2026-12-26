@@ -186,6 +186,53 @@ and no live process with the original PID and start time. Separately, a real
 no failures, no overruns and no processes killed by final cleanup. Peak sampled
 RSS was 35,108 KiB. This is not an operating-system reboot test.
 
+## Repeating a CPU measurement on another machine
+
+A one-CPU Slurm submission on build `56c981c24381` and a subsequent local
+replay used the same clean tree `2ed65cbe292b3049eee9a3da8c4225a20bc2548c`.
+The program recorded CPU model and Python version **inside** the allocation.
+Before replay we compared those fields to local observations: different CPU,
+same Python. The allocation used no GPU. The two reports used seed 41 and
+131,072 little-endian integers, with an independent closed-form check of the
+sum of squares. These were the SHA-256 digests, equal on both sides:
+
+| Item | Digest |
+| --- | --- |
+| [measure.sh](measure.sh) | `d24dcee70aeda243b130c82b9e5e0b24c85c65479f2a2bd530ea367775dac527` |
+| Input (524,288 bytes) | `7a49bad8b73bab8397961b9a01082a2c7530414c8156c5539e0ff75881ca9127` |
+| Decimal result, no newline | `255031922af49f24237c9e609784caf2f00f7f57fddeeca709fe2bca93624f50` |
+
+All four imported values had `value_source=report`. Both `exact` values were
+1, **not** the deliberately conflicting `999` on stdout. The two durations
+were 9,094,455 and 8,518,029 ns (one sample each). The explicit comparison
+returned `incomparable`, including a CPU mismatch. Equal results on this
+input are not evidence of a speedup. This is an opt-in report from the
+program, not automatic attestation of the full software environment.
+
+To repeat on Linux/x86, copy just `measure.sh` (executable) and a `.gitignore`
+containing `/out/` into a new repository. Commit those two files. From that
+repository, verify `git rev-parse 'HEAD^{tree}'` and the program digest before
+submitting. Use **only** an approved CPU partition on a registered machine.
+Run the remote command once, keeping its ID, and use that same ID for recovery.
+
+```bash
+oms on "$MACHINE" --submit --require program=python3 -- --partition="$CPU_PARTITION" \
+  --cpus-per-task=1 --ntasks=1 --mem=512M --time=00:01:00 measure.sh
+# Set ID to the returned OMS run ID. Check exit status and checksum.
+oms attach "$ID"
+oms attach "$ID" --get "out/$ID/report.json"
+measure() {
+  oms --json bench reproduction --metric exact:higher::quality \
+    --metric duration_ns:lower:ns:speed --pick program=identity.program_sha256 \
+    --pick output=identity.output_sha256 "$@"
+}
+measure --from "$ID" --meta "out/$ID/report.json"
+# Compare hardware, runtime and input before choosing to replay.
+measure --meta out/local/report.json -- ./measure.sh
+# Set LOCAL to the local_id returned above. Check status even on nonzero exit.
+oms --json bench reproduction --baseline "$ID" --candidate "$LOCAL" --target exact=min:1
+```
+
 ## Code and rollback boundaries
 
 From `1326f1c0f876` through `bab5dc0fd87b`, Rust under `crates/*/src` grew
