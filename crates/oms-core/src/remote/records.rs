@@ -177,7 +177,9 @@ pub fn records(store: &Store) -> Vec<Record> {
     let ids = dirs.filter_map(|d| d.ok()?.file_name().into_string().ok());
     let ids = ids.filter(|id| id.starts_with('m'));
     let mut all: Vec<_> = ids.filter_map(|id| load(store, &id).ok()).collect();
-    all.sort_by_key(|r| std::cmp::Reverse(r.started_at));
+    all.sort_by(|a, b| {
+        (b.started_at, b.started_ms, &b.id).cmp(&(a.started_at, a.started_ms, &a.id))
+    });
     all
 }
 

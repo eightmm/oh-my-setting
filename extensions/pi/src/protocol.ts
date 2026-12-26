@@ -604,6 +604,7 @@ export interface Work {
 	head: string | null;
 	/** Sent snapshot, absent for an in-place run or an older record. */
 	tree?: string;
+	started_ms?: number;
 	preparation_ms?: number;
 	transfer_ms?: number;
 	changed: number;

@@ -73,6 +73,9 @@ pub struct Record {
     pub place: String,
     pub command: String,
     pub started_at: i64,
+    /// Break ties among runs the controller launched during the same second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<i64>,
     /// When `progress` was last learned.
     pub seen_at: i64,
     pub progress: Progress,
@@ -675,6 +678,7 @@ pub async fn start(
         })
         .map(|r| r.id);
     let tree = code.as_ref().map(|c| c.tree.clone());
+    let started = crate::millis();
     let mut record = Record {
         preparation_ms,
         transfer_ms: None,
@@ -685,8 +689,9 @@ pub async fn start(
         project,
         place,
         command: scrub::command(asked.command),
-        started_at: crate::now(),
-        seen_at: crate::now(),
+        started_at: started / 1000,
+        started_ms: Some(started),
+        seen_at: started / 1000,
         progress: Progress::Unknown,
         head: code.as_ref().map(|c| c.head.clone()),
         changed: code.as_ref().map_or(0, |c| c.changed),

@@ -17,6 +17,7 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         place: "p".into(),
         command: "train".into(),
         started_at: 1,
+        started_ms: None,
         seen_at: 1,
         progress,
         head: None,
@@ -88,6 +89,20 @@ fn the_place_of_a_project_never_changes() {
     let at = |dir: &str| place("my repo", Path::new(dir));
     assert_eq!(at("/home/me/my repo/.git"), "my_repo-d34cf075");
     assert_ne!(at("/home/me/my repo/.git"), at("/srv/my repo/.git"));
+}
+
+#[test]
+fn the_latest_project_example_is_not_chosen_by_directory_order() {
+    let store = store("same-second");
+    let mut first = job("m1", Progress::Ended(0));
+    let mut next = job("m2", Progress::Ended(0));
+    for (a, b, expected) in [(1010, 1200, "m2"), (1550, 1200, "m1")] {
+        first.started_ms = Some(a);
+        next.started_ms = Some(b);
+        save(&store, &first).unwrap();
+        save(&store, &next).unwrap();
+        assert_eq!(records(&store)[0].id, expected);
+    }
 }
 
 #[test]
