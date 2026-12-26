@@ -1598,6 +1598,9 @@ mod tests {
         store.save(&rv).unwrap();
         store.prune(0);
         assert!(store.load("ra").is_ok());
+        // A concurrent test may have forked with the descriptor and not yet
+        // exec'd. Close alone need not release the lock before this prune.
+        pin.unlock().unwrap();
         drop(pin);
         store.prune(0);
         assert!(store.load("ra").is_err());
