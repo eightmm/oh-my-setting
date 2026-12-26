@@ -748,6 +748,8 @@ fn only_normal_checkout_files_count_as_report_evidence() {
     let root = "a".repeat(32);
     fs::write(rig.repo.join("../outside.txt"), "synthetic").unwrap();
     fs::write(rig.repo.join("fixture.key"), "synthetic").unwrap();
+    fs::create_dir(rig.repo.join(".docker")).unwrap();
+    fs::write(rig.repo.join(".docker/config.json"), "{}").unwrap();
     fs::write(rig.repo.join(".git/note.txt"), "synthetic").unwrap();
     fs::create_dir(rig.repo.join("../other")).unwrap();
     fs::write(rig.repo.join("../other/file.txt"), "synthetic").unwrap();
@@ -792,6 +794,7 @@ fn cross_file_symbol_hints_use_existing_changes_and_accepted_references_only() {
     ] {
         fs::write(rig.repo.join(name), text).unwrap();
     }
+    std::os::unix::fs::symlink("choose_value", rig.repo.join("alias.rs")).unwrap();
     rig.git(&["add", "-A"]);
     c.finish(
         "review choose_value()",
@@ -799,6 +802,7 @@ fn cross_file_symbol_hints_use_existing_changes_and_accepted_references_only() {
     );
     let task = rig.read("task.codex");
     assert!(task.contains("include cache.rs:1, test.rs:2."), "{task}");
+    assert!(!task.contains("alias.rs:1"), "{task}");
     c.finish(
         "review broadly",
         json!({"action":"review","provider":"codex"}),

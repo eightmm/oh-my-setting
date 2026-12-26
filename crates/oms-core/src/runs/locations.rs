@@ -4,7 +4,7 @@ use super::{Call, Manager, lock};
 use crate::types::{Action, Mode, RunRecord, RunStatus, Verdict};
 use crate::workspace;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
@@ -26,20 +26,21 @@ struct Version {
     changed: SystemTime,
 }
 
+// Reject aliases before checking private names: e.g. .docker/./config.json.
+fn ordinary(file: &str) -> bool {
+    file.split('/')
+        .all(|part| !matches!(part, "" | "." | ".." | ".git"))
+        && !workspace::is_private(file)
+}
+
 fn version(cwd: &Path, place: &str) -> Option<Version> {
     let (file, line) = place.rsplit_once(':')?;
-    if place.len() > 256 || line.parse::<u32>().ok()? == 0 || workspace::is_private(file) {
+    if place.len() > 256 || line.parse::<u32>().ok()? == 0 || !ordinary(file) {
         return None;
     }
     let mut path = cwd.to_path_buf();
     let mut metadata = None;
-    for part in Path::new(file).components() {
-        let Component::Normal(name) = part else {
-            return None;
-        };
-        if name == ".git" {
-            return None;
-        }
+    for name in file.split('/') {
         path.push(name);
         let stat = path.symlink_metadata().ok()?;
         if stat.is_symlink() {
@@ -102,13 +103,15 @@ pub(super) fn changed_references(task: &str, diff: &str) -> Option<String> {
         let Some(path) = lines
             .by_ref()
             .take(10)
+            // A symlink's target is not a source line. Both new-file and
+            // index headers carry the mode before the new-side path.
+            .take_while(|s| !s.ends_with(" 120000"))
             .find_map(|s| s.strip_prefix("+++ b/"))
         else {
             continue;
         };
-        if path.is_empty()
-            || path.len() > 128
-            || workspace::is_private(path)
+        if path.len() > 128
+            || !ordinary(path)
             || !path
                 .chars()
                 .all(|c| c.is_alphanumeric() || "_./+-".contains(c))
@@ -160,7 +163,7 @@ impl Manager {
                 continue;
             };
             // Exclude files changed during the investigation from reuse.
-            if run.evidence.len() < MAX_CITATIONS && began.is_some_and(|at| v.changed <= at) {
+            if locations.len() < MAX_CITATIONS && began.is_some_and(|at| v.changed <= at) {
                 locations.push((place.to_owned(), v));
             }
             run.evidence.push(place.to_owned());
