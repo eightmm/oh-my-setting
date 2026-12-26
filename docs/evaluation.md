@@ -1088,16 +1088,40 @@ silently retried. If the process was killed, confirm the controller and workers
 have exited before removing a stale `.lock` directory beside the ledger.
 An interrupted reservation does not prove that inference started.
 
-The first 36 live cells on 2026-12-26 used Pi 1.12.0, `gpt-6.3-astra`,
-`1326f1c0f876` and trial build `1c59798ba579`, 300 s per trial. All 12 simple
-cases per arm passed strict grading without workers. Native, baseline and
-candidate used 59,308 / 90,580 / 95,104 total input tokens (41,001 / 64,292 /
-68,689 cached), in 43 / 44 / 46 model replies. Median settlement took 11.82 /
-13.10 / 12.78 s. The median of matched candidate/native input ratios was
-**1.514**, above the 1.10 target. In the first `t01` comparison the same two
-tools and three replies cost 666 extra input tokens per request. These data
-do not establish savings or successful delegation. This build predates the
-pre-launch checkpoint reservation described above.
+### B8: 144 live trials, 36 blocked
+
+On December 26–27, 2026 KST, we ran four families with Pi 1.12.0,
+`openai-codex/gpt-6.3-astra`, baseline `1326f1c0f876` and trial build
+`1c59798ba579`, 300 s per trial. That experimental build tested additional
+mid-turn hints and predates the pre-launch reservation above. **No evidence
+for promotion:** all arms scored 45/48 under strict grading, including 12/12
+reserved runs. The candidate used more total input and took longer in total.
+Neither OMS arm started a worker, so there is no adoption rate or measured
+parallel speedup. The 36 remote cells were excluded, not counted as failures
+or successes. The [per-family CSV](paired-144.csv) uses milliseconds and
+nearest-rank p95, with only 12 observations per arm per family.
+
+| Arm | Replies | Input incl. cache | Cached | Output | Settlement p50 / p95 (s) | Total settlement (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native | 223 | 386,691 | 285,999 | 22,868 | 20.62 / 41.20 | 1,010.26 |
+| Baseline | 229 | 555,676 | 423,511 | 23,306 | 22.63 / 41.57 | 1,063.94 |
+| Candidate | 232 | 567,314 | 435,521 | 23,856 | 22.43 / 49.76 | 1,084.79 |
+
+All nine failures were `t31`. Seven had one scope violation each: a test file
+not on the allowed list (2 native, 2 baseline, 3 candidate). The other two
+had one non-scope issue each; the pilot retained counts, not the detailed
+reason. We did not relax the grader after seeing the results. No timeout or
+cancel was recorded. Settlement is not the first correct result or the total
+harness wall time. Neither a progress hint nor seeing a path establishes
+that the model diagnosed an incident.
+
+All simple cases passed. The median of matched candidate/native input ratios
+was **1.514**, above the 1.10 target. In the first `t01` comparison the same
+two tools and three replies cost 666 extra input tokens per request. Over the
+other three families, candidate input was 472,210 versus baseline 465,096.
+Fewer replies on sequential cases did not offset increases on independent and
+discovery cases. The sampled prompts, provider cache state and small repeat
+count do not support a causal claim about the hints.
 
 Each JSON line contains the test result, stray changes, main read repeats,
 requests, reported tokens, workers and their outcomes. Worker rows distinguish
