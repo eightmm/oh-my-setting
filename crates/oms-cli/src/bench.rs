@@ -52,7 +52,11 @@ pub struct Bench {
         conflicts_with = "command"
     )]
     from: Option<String>,
-    /// Filter current-project measurements by run, attempt, experiment, commit, tree,
+    /// Include measurements at an old absolute Git root whose commits are here.
+    /// Read only, for this query only. The old directory need not exist.
+    #[arg(long, value_name = "ROOT", conflicts_with = "metric")]
+    history_from: Option<std::path::PathBuf>,
+    /// Filter measurements by run, attempt, experiment, commit, tree,
     /// machine, dataset, dataset_version, seed, date (UTC) or metric. Repeat to narrow.
     #[arg(long = "where", value_name = "KEY=VALUE", conflicts_with = "metric")]
     filters: Vec<String>,
@@ -88,7 +92,10 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
     let cwd = std::env::current_dir()?;
     let (project, key) = bench::project(&cwd).await?;
     let listed = async |name: Option<&str>| {
-        let mut rows = bench::load(&store, &key);
+        let mut rows = match &args.history_from {
+            Some(root) => bench::with_history(&store, &cwd, &key, root).await?,
+            None => bench::load(&store, &key),
+        };
         rows.retain(|r| name.is_none_or(|n| n == r.name));
         bench::select(&mut rows, &args.filters)?;
         if let (Some(base), Some(next)) = (&args.baseline, &args.candidate) {

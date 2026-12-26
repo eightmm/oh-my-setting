@@ -578,6 +578,71 @@ pub fn load(store: &Store, key: &str) -> Vec<Record> {
         .collect()
 }
 
+/// Read a former checkout's measurements without changing either project's identity.
+/// A shared commit permits displaying a measurement, not reusing a remote checkout.
+pub async fn with_history(
+    store: &Store,
+    cwd: &Path,
+    key: &str,
+    former: &Path,
+) -> Result<Vec<Record>> {
+    if !former.is_absolute()
+        || former
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return Err(Failure::invalid(
+            "--history-from needs the original absolute repository root",
+        ));
+    }
+    // A moved repository no longer has a .git there. Do not resolve whatever
+    // might have taken its place, nor read a path supplied by the old project.
+    let name = former
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| Failure::invalid("missing original repository name"))?;
+    let other = remote::place(name, &former.join(".git"));
+    if other == key {
+        return Err(Failure::invalid("that is already this project's history"));
+    }
+    let mut prior = load(store, &other);
+    let ids: BTreeSet<_> = prior
+        .iter()
+        .filter_map(|r| r.commit.as_deref())
+        .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .take(MOST_RECORDS)
+        .collect();
+    if ids.is_empty() {
+        return Err(Failure::invalid(
+            "no benchmark history with commits at that root",
+        ));
+    }
+    let input = ids.iter().map(|s| format!("{s}\n")).collect::<String>();
+    let kinds = workspace::git_with(
+        cwd,
+        &["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+        &[
+            ("GIT_NO_LAZY_FETCH", Path::new("1")),
+            ("GIT_NO_REPLACE_OBJECTS", Path::new("1")),
+        ],
+        input.into_bytes(),
+    )
+    .await?;
+    let shared: BTreeSet<_> = kinds
+        .lines()
+        .filter_map(|line| line.strip_suffix(" commit"))
+        .collect();
+    prior.retain(|r| r.commit.as_deref().is_some_and(|id| shared.contains(id)));
+    if prior.is_empty() {
+        return Err(Failure::invalid(
+            "no benchmark commit from that root is present here",
+        ));
+    }
+    prior.extend(load(store, key));
+    prior.sort_by_key(|r| r.started_at);
+    Ok(prior)
+}
+
 /// An activity hint, not a measurement.
 pub(crate) fn activity(store: &Store, root: &Path, since: i64, now: i64) -> Option<i64> {
     use std::io::{Read, Seek, SeekFrom};
