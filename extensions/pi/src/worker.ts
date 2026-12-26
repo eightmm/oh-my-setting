@@ -166,9 +166,11 @@ export default function worker(pi: ExtensionAPI): void {
 		},
 	});
 	// Pi still handles explicit ranges, images, byte limits and the continuation offset.
-	const page = 200;
+	const page = 400;
 	const readRange = readFileTool.execute;
-	readFileTool.description = `Read text (${page} lines by default) or an image. Use grep_files to locate matches, offset/limit to read ranges.`;
+	readFileTool.description = `Read text (${page} lines by default) or an image.`;
+	readFileTool.promptGuidelines = [...(readFileTool.promptGuidelines ?? []),
+		"Use supplied paths directly. For large files, grep_files first, then read_file with offset and limit around matches."];
 	readFileTool.execute = (id, params, ...rest) => readRange(id, { ...params, limit: params.limit ?? page }, ...rest);
 	const tools: ToolDefinition<any, any, any>[] = [
 		readFileTool,

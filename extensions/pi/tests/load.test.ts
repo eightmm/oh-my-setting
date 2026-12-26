@@ -82,7 +82,8 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 	const { requests, close } = await model(r.home, (turn) => {
 		if (turn === 1 || turn === 5) return [read("a.txt")];
 		if (turn === 7) return [["bash", { command: "printf 'lib/a.rs:1: output\\nb.rs:2: output\\nb.rs:3: output\\nc.rs:1: output\\n'" }]];
-		if (turn === 9) return [["bash", { command: "printf 'lib/a.rs:match\\nlib/b.rs:match\\nlib/c.rs:match\\n'" }]];
+		if (turn === 9) return [["bash", { command: "printf 'lib/a.rs\\nlib/b.rs\\nlib/c.rs\\n'" }]];
+		if (turn === 10) return [["bash", { command: "printf 'lib/a.rs:match\\nlib/b.rs:match\\nlib/c.rs:match\\n'" }]];
 		if (turn === 2) return [read("b.txt"), read("c.txt")];
 		if (turn === 3) return [["oms_agents", { action: "ask", task: "FAKE=look c.txt" }]];
 		return "done";
@@ -123,8 +124,9 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		assert.doesNotMatch(hints.at(-1).entry.content, /output|lib\/a/);
 		session.send({ type: "prompt", message: "다른 결과를 찾아봐." });
 		await until("un-numbered search settled", () => session.seen.out.split('"type":"agent_settled"').length === 5);
-		assert.equal(requests.length, 10);
-		const fresh = JSON.stringify(requests[9].messages.at(-1));
+		assert.equal(requests.length, 11);
+		assert.equal(messages(9).match(/Several paths surfaced/g)?.length, 1, "listing alone adds no new hint");
+		const fresh = JSON.stringify(requests[10].messages.at(-1));
 		assert.match(fresh, /Several paths surfaced[^]*oms_agents\(background:true\)[^]*continue directly/);
 		assert.doesNotMatch(fresh, /lib\/|match/);
 		assert.equal(r.calls().length, 1);
@@ -1019,7 +1021,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		// What a command started ended with it.
 		assert.ok(!existsSync(join(copy, "late.txt")));
 		// A read-only worker gets the reading tools, kept to its folder.
-		writeFileSync(join(copy, "large.txt"), "row\n".repeat(199) + "page-end\nnext-page\nnot-requested\n");
+		writeFileSync(join(copy, "large.txt"), "row\n".repeat(399) + "page-end\nnext-page\nnot-requested\n");
 		script = [
 			[
 				["read_file", { path: "a.txt" }],
@@ -1027,7 +1029,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 				["find_files", { pattern: "*.yml" }],
 				["read_file", { path: "nested/.git/config" }],
 				["read_file", { path: "large.txt" }],
-				["read_file", { path: "large.txt", offset: 201, limit: 1 }],
+				["read_file", { path: "large.txt", offset: 401, limit: 1 }],
 				["grep_files", { pattern: "GIT-KEY" }],
 				["grep_files", { pattern: "GIT-KEY", glob: "**/config" }],
 				["find_files", { pattern: "config" }],
@@ -1038,7 +1040,7 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		const reading = answers(requests[5]);
 		assert.match(reading, /changed.*is outside what this worker may read.*\.github\/ci\.yml.*nested\/\.git\/config is outside/);
 		assert.doesNotMatch(reading, /GIT-KEY|not-requested/);
-		assert.match(reading, /page-end[^]*offset=201[^]*next-page/);
+		assert.match(reading, /page-end[^]*offset=401[^]*next-page/);
 		assert.equal(reading.split("next-page").length, 2);
 		assert.equal(reading.split("No matches found").length - 1, 2, reading);
 		assert.equal(reading.split("No files found matching pattern").length - 1, 1, reading);
