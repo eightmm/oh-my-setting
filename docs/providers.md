@@ -473,11 +473,20 @@ limits apply even when request thresholds are unset.
 
 When delegating implementation, name the relevant files in the task. In the
 same core, request, session and directory, OMS can point the new agent to up
-to six locations in those files from earlier accepted read-only reports. It
+to six locations in those files from earlier accepted read-only reports.
+For an explicit symbol like `parse_value()` or a backtick-quoted identifier,
+it can also use citations on lines that mention that exact symbol. OMS
 keeps a short list of citations in memory and checks file identity and change
 time again. Links and private files are excluded. Only locations are shared.
 An independent question, review, verification, group or continuation gets no
 such hints. A citation is a starting point and does not certify a finding.
+
+In a multi-file review, OMS can point to up to six changed files where the
+diff adds a line mentioning a requested symbol. This can expose callers,
+interfaces or tests alongside a definition. The hint uses only the already
+filtered prompt diff, without indexing the tree or running Git again.
+A partial diff gives a partial view. A matching name alone does not prove
+that a call resolves to the definition under review.
 
 ## How one is chosen
 

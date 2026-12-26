@@ -5,6 +5,7 @@ use crate::types::{Action, Mode, RunRecord, RunStatus, Verdict};
 use crate::workspace;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
+use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
 #[derive(Clone)]
@@ -54,6 +55,86 @@ fn version(cwd: &Path, place: &str) -> Option<Version> {
         inode: m.ino(),
         changed,
     })
+}
+
+// Explicit code references only. Never propagate text from an earlier
+// opinion or ask a language server to index the project for a small edit.
+fn symbols(task: &str) -> Vec<&str> {
+    static CODE: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"`([A-Za-z_]\w{1,79})`|\b([A-Za-z_]\w{1,79})\(").expect("static pattern")
+    });
+    CODE.captures_iter(task)
+        .filter_map(|c| c.get(1).or_else(|| c.get(2)).map(|s| s.as_str()))
+        .take(8)
+        .collect()
+}
+
+fn mentions(line: &str, names: &[&str]) -> bool {
+    line.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|word| names.contains(&word))
+}
+
+/// Point to changed definitions, callers and tests in the diff already
+/// attached for review. Use new-side line numbers only. If Git omits a
+/// name or quotes it, leave that file to the normal review.
+pub(super) fn changed_references(task: &str, diff: &str) -> Option<String> {
+    if !task.contains(['`', '('])
+        || diff
+            .lines()
+            .filter(|line| line.starts_with("diff --git "))
+            .nth(1)
+            .is_none()
+    {
+        return None;
+    }
+    let names = symbols(task);
+    if names.is_empty() {
+        return None;
+    }
+    let mut found = Vec::new();
+    for file in diff
+        .split("\ndiff --git ")
+        .skip(usize::from(!diff.starts_with("diff --git ")))
+    {
+        let mut lines = file.lines();
+        let Some(path) = lines
+            .by_ref()
+            .take(10)
+            .find_map(|s| s.strip_prefix("+++ b/"))
+        else {
+            continue;
+        };
+        if path.is_empty()
+            || path.len() > 128
+            || workspace::is_private(path)
+            || !path
+                .chars()
+                .all(|c| c.is_alphanumeric() || "_./+-".contains(c))
+        {
+            continue;
+        }
+        let mut number = None;
+        for line in lines {
+            if line.starts_with("@@ ") {
+                number = line
+                    .split_whitespace()
+                    .nth(2)
+                    .and_then(|n| n.strip_prefix('+')?.split(',').next()?.parse::<u32>().ok());
+            } else if let Some(n) = number
+                && line.starts_with(['+', ' '])
+            {
+                if line.starts_with('+') && mentions(line, &names) {
+                    found.push(format!("{path}:{n}"));
+                    break;
+                }
+                number = n.checked_add(1);
+            }
+        }
+        if found.len() == 6 {
+            break;
+        }
+    }
+    (found.len() >= 2).then(|| found.join(", "))
 }
 
 impl Manager {
@@ -127,14 +208,19 @@ impl Manager {
             .filter(|w| w.contains('.'))
             .take(64)
             .collect::<Vec<_>>();
+        let names = symbols(&req.task);
+        if wanted.is_empty() && names.is_empty() {
+            return None;
+        }
         for survey in surveys {
             let matching = survey
                 .locations
                 .iter()
                 .filter_map(|(place, stamp)| {
                     let (file, _) = place.rsplit_once(':')?;
-                    (wanted.contains(&file) && version(cwd, place).as_ref() == Some(stamp))
-                        .then_some(place)
+                    ((wanted.contains(&file) || !names.is_empty())
+                        && version(cwd, place).as_ref() == Some(stamp))
+                    .then_some(place)
                 })
                 .collect::<Vec<_>>();
             if matching.is_empty() {
@@ -151,7 +237,15 @@ impl Manager {
                 continue;
             }
             for place in matching {
-                if !cited.contains(place) {
+                let by_path = place
+                    .rsplit_once(':')
+                    .is_some_and(|(file, _)| wanted.contains(&file));
+                let by_symbol = !names.is_empty()
+                    && run.summary.lines().any(|line| {
+                        mentions(line, &names)
+                            && super::PLACE.find_iter(line).any(|m| m.as_str() == place)
+                    });
+                if (by_path || by_symbol) && !cited.contains(place) {
                     cited.push(place.clone());
                     if cited.len() == 6 {
                         break;

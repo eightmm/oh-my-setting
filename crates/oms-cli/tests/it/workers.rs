@@ -649,6 +649,54 @@ fn only_accepted_unchanged_locations_in_this_request_reach_a_delegate() {
 }
 
 #[test]
+fn cross_file_symbol_hints_use_existing_changes_and_accepted_references_only() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    for (name, text) in [
+        ("cache.rs", "fn choose_value() {}\n"),
+        ("test.rs", "// test\nchoose_value();\n"),
+        ("other.rs", "fn not_choose_value() {}\n"),
+        (".env", "choose_value()\n"),
+        ("b.txt", "not_choose_value()\n"),
+    ] {
+        fs::write(rig.repo.join(name), text).unwrap();
+    }
+    rig.git(&["add", "-A"]);
+    c.finish(
+        "review choose_value()",
+        json!({"action":"review","provider":"codex"}),
+    );
+    let task = rig.read("task.codex");
+    assert!(task.contains("include cache.rs:1, test.rs:2."), "{task}");
+    c.finish(
+        "review broadly",
+        json!({"action":"review","provider":"codex"}),
+    );
+    assert!(!rig.read("task.codex").contains("Changed references"));
+    let root = "e".repeat(32);
+    let survey = c.finish(
+        "FAKE=symbols",
+        json!({"session":"z","provider":"codex","request_root":root}),
+    );
+    c.call(
+        "agent.verdict",
+        json!({"id":survey["id"],"verdict":"accepted"}),
+    )
+    .unwrap();
+    c.finish(
+        "change `choose_value`",
+        json!({"action":"delegate","provider":"codex","request_root":root,"session":"z"}),
+    );
+    let sent = rig.read("task.codex");
+    assert!(
+        sent.contains("unchanged locations: a.txt:1.")
+            && !sent.contains("b.txt:1")
+            && !sent.contains("call choose_value() here"),
+        "{sent}"
+    );
+}
+
+#[test]
 fn a_result_carries_summary_findings_evidence_and_usage() {
     let rig = Rig::new();
     let mut c = rig.serve();

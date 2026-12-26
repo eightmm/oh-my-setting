@@ -209,6 +209,10 @@ put|flaky)
         printf '%s\n' "$task" | cksum | cut -d' ' -f1 >"$at"
     done
     say "put"; end "put" ;;
+symbols)
+    begin
+    text='- [low] a.txt:1 call choose_value() here\n- [high] b.txt:1 not_choose_value()'
+    say "$text"; end "$text" ;;
 other)
     begin
     text='Risky.\n- [low] a.txt:1 wrong greeting\n- [high] b.txt:3 race'
