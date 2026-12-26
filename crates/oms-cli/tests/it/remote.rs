@@ -4109,3 +4109,52 @@ fn preflight_runs_on_the_compute_node_before_the_payload() {
     let good = rig.cli(&["on", "lab", "--require", "file=a.txt", "--", "echo ran"]);
     assert_eq!(out(&good), "101\nran\n", "{good:?}");
 }
+
+#[test]
+fn required_reports_come_first_and_another_clone_has_its_own_budget() {
+    let rig = rig();
+    rig.config(
+        "[machines.lab]\n[projects.repo.results]\nmax_mb = 1\n\
+         files = ['out/*/a']\nrequired = ['out/$OMS_RUN/metrics.json']",
+    );
+    let words = [
+        "on",
+        "lab",
+        "--",
+        "mkdir -p out/$OMS_RUN; truncate -s 1048576 out/$OMS_RUN/a; echo 1 >out/$OMS_RUN/metrics.json",
+    ];
+    let first = id(&rig.cli(&words));
+    let manifest1 = manifest(&rig, &first);
+    assert_eq!(manifest1["collected"], "complete", "{manifest1}");
+    assert_eq!(
+        file(&manifest1, &format!("out/{first}/a"))["level"],
+        "remote_only"
+    );
+    let root = rig.home.join(".local/state/oms/remote/files").join(&first);
+    fs::File::create(root.join("large"))
+        .unwrap()
+        .set_len(10 << 30)
+        .unwrap();
+    let blocked = rig.cli(&words);
+    assert!(
+        err(&blocked).contains("10 GiB of fetched files"),
+        "{blocked:?}"
+    );
+    let other = rig.home.join("other/repo");
+    rig.git(&["clone", "-q", ".", other.to_str().unwrap()]);
+    let result = rig
+        .command()
+        .current_dir(&other)
+        .args(words)
+        .output()
+        .unwrap();
+    let manifest2 = manifest(&rig, &id(&result));
+    assert_eq!(manifest2["collected"], "complete", "{result:?}");
+    assert_ne!(manifest1["project"], manifest2["project"]);
+    let report = rig.json(&["storage"]);
+    let projects = &report["fetched"]["projects"];
+    let usage = |m: &Value| projects[m["project"].as_str().unwrap()].clone();
+    assert_eq!(usage(&manifest1)["remaining"], 0);
+    assert!(usage(&manifest2)["remaining"].as_u64().unwrap() > 0);
+    assert_eq!(usage(&manifest1)["largest"], json!(root));
+}

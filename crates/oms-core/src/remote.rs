@@ -228,7 +228,7 @@ impl Submitted {
 }
 
 impl Record {
-    pub(crate) fn attempt(&self) -> Option<i64> {
+    pub fn attempt(&self) -> Option<i64> {
         self.slurm
             .as_ref()?
             .rows
@@ -389,7 +389,7 @@ pub struct Link<'a> {
 }
 
 /// A number nobody else has: it is in names that must not meet.
-fn fresh() -> u64 {
+pub(crate) fn fresh() -> u64 {
     use std::hash::{BuildHasher, RandomState};
     RandomState::new().hash_one(std::process::id())
 }

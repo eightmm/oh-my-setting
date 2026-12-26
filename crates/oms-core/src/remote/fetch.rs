@@ -31,7 +31,7 @@ const MOST_FILES: usize = 5000;
 const MOST_LINKS: u32 = 500;
 /// Bytes that the disk here keeps free.
 const SPARE: u64 = 64 << 20;
-/// Fetched files here, of all runs, beyond which nothing more comes by itself. They are
+/// Fetched files here, per project, beyond which nothing more comes by itself. They are
 /// the user's, so none is ever deleted for it.
 const MOST_KEPT: u64 = 10 << 30;
 /// How long a fetch that somebody asked for waits for another one of the same run. What
@@ -667,7 +667,7 @@ pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
         return None;
     }
     let state = collected(store, record)?;
-    if state == Collected::Complete || kept(store).1 >= MOST_KEPT {
+    if state == Collected::Complete || remaining(store, record) == 0 {
         return None;
     }
     // They came once, and whoever removed them since did not want them back.
@@ -703,21 +703,84 @@ async fn turn(store: &Store, id: &str, wait: Duration) -> Result<File> {
     }
 }
 
-/// How many fetched files are here, and their bytes.
-pub fn kept(store: &Store) -> (usize, u64) {
-    let home = home(store);
-    let (mut files, mut size, mut dirs) = (0, 0, vec![home.clone()]);
-    while let Some(dir) = dirs.pop() {
-        for one in fs::read_dir(&dir).into_iter().flatten().flatten() {
-            match one.metadata() {
-                Ok(m) if m.is_dir() => dirs.push(one.path()),
-                // Beside the directories are only locks and what is known of the files.
-                Ok(m) if m.is_file() && dir != home => (files, size) = (files + 1, size + m.len()),
-                _ => {}
+/// Usage is keyed by the same repository identity as runs. A missing or old
+/// manifest cannot charge an unrelated project. No cleanup follows this scan.
+#[derive(Default, Serialize)]
+pub struct Inventory {
+    pub files: usize,
+    pub bytes: u64,
+    pub projects: BTreeMap<String, Usage>,
+}
+
+#[derive(Default, Serialize)]
+pub struct Usage {
+    pub files: usize,
+    pub bytes: u64,
+    pub remaining: u64,
+    pub largest: PathBuf,
+    pub largest_bytes: u64,
+}
+
+pub fn kept(store: &Store) -> Inventory {
+    inventory(store, None)
+}
+
+/// Count completed and partial directories once. For a retry, exclude its own
+/// directory because the sender already deducts that attempt's existing bytes.
+fn inventory(store: &Store, retry: Option<&Record>) -> Inventory {
+    let mut all = Inventory::default();
+    let current = retry.map(|r| directory(store, r).0);
+    for entry in fs::read_dir(home(store)).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let root = entry.path();
+        let to = root.with_extension("");
+        if current.as_ref() == Some(&to) {
+            continue;
+        }
+        let project = manifest_at(&to)
+            .map(|m| m.project)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let id = to.file_name()?.to_str()?.split('-').next()?;
+                plain_id(id)
+                    .then(|| load(store, id).ok().map(|r| r.place))
+                    .flatten()
+            })
+            .unwrap_or_else(|| "unknown".into());
+        if retry.is_some_and(|r| project != r.place) {
+            continue;
+        }
+        let usage = all.projects.entry(project).or_default();
+        let mut dirs = vec![root.clone()];
+        let mut size = 0u64;
+        while let Some(dir) = dirs.pop() {
+            for one in fs::read_dir(dir).into_iter().flatten().flatten() {
+                match one.metadata() {
+                    Ok(m) if m.is_dir() => dirs.push(one.path()),
+                    Ok(m) if m.is_file() => {
+                        size = size.saturating_add(m.len());
+                        usage.files += 1;
+                        all.files += 1;
+                    }
+                    _ => {}
+                }
             }
         }
+        if size > usage.largest_bytes {
+            usage.largest_bytes = size;
+            usage.largest = root;
+        }
+        usage.bytes = usage.bytes.saturating_add(size);
+        usage.remaining = MOST_KEPT.saturating_sub(usage.bytes);
+        all.bytes = all.bytes.saturating_add(size);
     }
-    (files, size)
+    all
+}
+
+fn remaining(store: &Store, record: &Record) -> u64 {
+    MOST_KEPT.saturating_sub(inventory(store, Some(record)).bytes)
 }
 
 /// A pattern is best effort. Every explicitly required path needs a final,
@@ -849,10 +912,13 @@ async fn named(
     if collected(link.store, record) == Some(Collected::Complete) {
         return Ok((true, brought(link.store, record).unwrap_or_default()));
     }
-    if kept(link.store).1 >= MOST_KEPT {
+    let key = crate::cache::name("project", &[&record.place]);
+    let _project = turn(link.store, &key, TURN).await?;
+    let room = remaining(link.store, record);
+    if room == 0 {
         return Err(Failure::invalid(format!(
-            "{} holds {} GB, and no more comes by itself; make room there",
-            home(link.store).display(),
+            "{} holds {} GiB of fetched files; inspect this project with `oms storage`",
+            record.place,
             MOST_KEPT >> 30
         )));
     }
@@ -866,7 +932,7 @@ async fn named(
     });
     let there = Path::new(there.unwrap_or_default());
     let logs = logs.collect::<Vec<_>>().join("\n");
-    let most = (record.results_max_mb << 20).to_string();
+    let most = room.min(record.results_max_mb << 20).to_string();
     // One that failed may have written none of them. Not every command writes some, but
     // those of a job may only be late: another computer wrote them.
     let strict = match (&record.progress, &record.slurm) {
@@ -1071,6 +1137,7 @@ async fn bring(
     }
     let home = home(link.store);
     let [bytes, logs, strict] = by_itself.unwrap_or_default();
+    let required = record.required.join("\n");
     let (mut tries, mut links, mut pause) = (0, 0, Duration::from_secs(2));
     let (mut met, mut last) = (false, false);
     loop {
@@ -1089,6 +1156,7 @@ async fn bring(
             ("FILES", &most),
             ("MOST", bytes),
             ("LOGS", logs),
+            ("REQUIRED", &required),
             ("STRICT", strict),
         ];
         let mut ended = None;
