@@ -206,9 +206,8 @@ async fn report(
         Err(e) => Err(e),
     };
     let (file, own) = match found {
-        Ok(Some(found)) => found,
-        Err(e) if !path.is_file() => return Err(format!("{}: no value recorded", e.message)),
-        _ => (path.to_owned(), false),
+        Ok(found) => found.unwrap_or_else(|| (path.to_owned(), false)),
+        Err(e) => return Err(format!("{}: no value recorded", e.message)),
     };
     if !own {
         notes.push(format!(
@@ -363,7 +362,7 @@ async fn elsewhere(
         });
         return Ok((found, tail));
     };
-    let Some(tree) = bench::tree_of(cwd, &commit).await else {
+    let Some(tree) = bench::trees(cwd, &[&commit]).await.remove(0) else {
         notes.push(format!(
             "the commit {id} ran on is not here: whether it is the code here now is unknown"
         ));

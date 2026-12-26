@@ -445,11 +445,15 @@ pub fn stamp(path: &Path) -> Option<(i64, i64, u64, u64)> {
     Some((m.mtime(), m.mtime_nsec(), m.size(), m.ino()))
 }
 
-/// The tree of a commit that is here, so that code here and elsewhere compares.
-pub async fn tree_of(cwd: &Path, commit: &str) -> Option<String> {
-    workspace::tree(&workspace::root(cwd).await?, commit)
-        .await
-        .ok()
+/// The trees of commits, none for one that is not here, so that code here and elsewhere
+/// compares.
+pub async fn trees(cwd: &Path, commits: &[&str]) -> Vec<Option<String>> {
+    let names: String = commits.iter().map(|c| format!("{c}^{{tree}}\n")).collect();
+    let args = ["cat-file", "--batch-check=%(objectname)"];
+    let said = workspace::git_with(cwd, &args, &[], names.into_bytes()).await;
+    let said = said.unwrap_or_default();
+    let mut said = said.lines().map(|l| (!l.contains(' ')).then(|| l.into()));
+    commits.iter().map(|_| said.next().flatten()).collect()
 }
 
 /// The project's name and the key of its file, the same as for its copies elsewhere.

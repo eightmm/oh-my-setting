@@ -314,13 +314,24 @@ async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
     let rows = live.into_iter().chain(ended.into_iter().take(EARLIER));
     let mut rows: Vec<_> = rows.map(|r| machines::row(store, r, &all)).collect();
     // As with a benchmark: whether it is of the files that are here now.
-    if rows.iter().any(|r| own(r.record))
+    let clean = |r: &&Record| own(r) && r.changed_there == 0;
+    let commits = rows.iter().map(|r| r.record).filter(clean);
+    let commits: Vec<_> = commits.filter_map(|r| r.commit.as_deref()).collect();
+    if !commits.is_empty()
         && let Ok((.., now)) = bench::identify(cwd, store).await
     {
-        for row in rows.iter_mut().filter(|r| own(r.record)) {
-            let clean = row.record.changed_there == 0;
-            if let Some(commit) = row.record.commit.as_ref().filter(|_| clean)
-                && bench::tree_of(cwd, commit).await.as_ref() == Some(&now)
+        let trees = bench::trees(cwd, &commits).await.into_iter();
+        let same = commits
+            .iter()
+            .zip(trees)
+            .filter(|(_, tree)| *tree == Some(now.clone()));
+        let same: BTreeSet<_> = same.map(|(commit, _)| *commit).collect();
+        for row in rows.iter_mut().filter(|r| clean(&r.record)) {
+            if row
+                .record
+                .commit
+                .as_deref()
+                .is_some_and(|c| same.contains(c))
             {
                 row.line += "  (the files here now)";
             }

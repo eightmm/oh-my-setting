@@ -699,8 +699,20 @@ fn a_fetched_result_is_never_replaced_by_that_of_another_run() {
     assert_eq!(file(&all, "out/m.json")["provisional"], true);
     write("m.json", "of the first");
     assert_eq!(came(&get(&["out"]).1, "out/m.json"), "of the first");
+    // A number of the run is of its last file, also by the path of the copy that came before.
+    let (_, all) = get(&["out"]);
+    let copy = Path::new(all["path"].as_str().unwrap()).join("out/m.json");
+    let result = r#"{"acc": 0.9}"#;
+    write("m.json", result);
     set(&rig, "101", 1, "COMPLETED");
     assert!(rig.cli(&["attach", &first]).status.success());
+    let copy = copy.to_str().unwrap();
+    let read = [
+        "bench", "acc", "--metric", "acc", "--from", &first, "--meta", copy,
+    ];
+    let read = rig.cli(&read);
+    assert!(err(&read).contains("nobody can tell that"), "{read:?}");
+    assert_eq!(fs::read_to_string(copy).unwrap(), result);
     let (_, all) = get(&["out"]);
     assert_eq!(file(&all, "out/m.json")["provisional"], false);
 
@@ -709,7 +721,7 @@ fn a_fetched_result_is_never_replaced_by_that_of_another_run() {
     write("m.json", "of the second run");
     write("n.json", "new");
     let (said, all) = get(&["out"]);
-    assert_eq!(came(&all, "out/m.json"), "of the first");
+    assert_eq!(came(&all, "out/m.json"), result);
     let why = format!("overwritten there by {second}; the file here stays");
     let row = file(&all, "out/m.json");
     assert_eq!(
@@ -729,7 +741,7 @@ fn a_fetched_result_is_never_replaced_by_that_of_another_run() {
     let (_, all) = get(&["out"]);
     assert_eq!(file(&all, "out/o.json")["provisional"], true);
     assert_eq!(file(&all, "out/m.json")["provisional"], false);
-    assert_eq!(came(&all, "out/m.json"), "of the first");
+    assert_eq!(came(&all, "out/m.json"), result);
     fs::remove_file(rig.home.join(squeue)).unwrap();
 
     // The first one had ended before the second one got the copy.
@@ -744,7 +756,7 @@ fn a_fetched_result_is_never_replaced_by_that_of_another_run() {
     assert_eq!(again["attempt"], submitted + 100);
     assert_ne!(again["path"], all["path"]);
     assert_eq!(came(&again, "out/m.json"), "of the second run");
-    assert_eq!(came(&all, "out/m.json"), "of the first");
+    assert_eq!(came(&all, "out/m.json"), result);
 }
 
 #[test]
