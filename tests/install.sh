@@ -68,8 +68,11 @@ installs() { grep -c '^npm install' "$home/calls" || true; }
 pi install npm:mine@1.0.0 >/dev/null
 pi install npm:pi-mobile@0.3.0 >/dev/null
 node -e 'const f=process.argv[1],j=require(f);j.keep="me";require("fs").writeFileSync(f,JSON.stringify(j))' "$settings"
-out=$(scripts/install.sh --dry-run --with lsp --with mobile)
+out=$(scripts/install.sh --dry-run --with lsp --with mobile --with charts)
 grep -q 'absent -> npm:@ian-pascoe/pi-lsp' <<<"$out"
+grep -q 'lsp: 10 tools.*schema characters' <<<"$out"
+grep -q 'charts: Unicode charts; no tools' <<<"$out"
+refute grep -q 'starts tailscale serve' <<<"$out" # already owned by the user
 refute test -e "$owned"
 out=$(scripts/install.sh --with lsp --with mobile)
 grep -q '^lsp: installed npm:@ian-pascoe/pi-lsp@0.15.6$' <<<"$out"
@@ -160,7 +163,10 @@ rm "$home/npm.broken" "$home/npm.fail"
 pi install npm:pi-mobile@0.3.0 >/dev/null
 echo npm:pi-mobile@0.3.0 >>"$owned"
 grep -q '^mobile: upgraded from npm:pi-mobile@0.3.0 to npm:pi-mobile@0.4.0$' < <(scripts/install.sh --with mobile)
-scripts/install.sh --without mobile >/dev/null
+out=$(scripts/install.sh --dry-run --without mobile)
+grep -q 'Removal does not stop that service' <<<"$out"
+out=$(scripts/install.sh --without mobile)
+grep -q 'Removal does not stop that service' <<<"$out"
 touch "$home/npm.kill"
 refute setsid scripts/install.sh --with mobile >/dev/null 2>&1
 rm "$home/npm.kill"
