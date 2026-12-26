@@ -481,7 +481,12 @@ the original request ID when available, even across a later prompt.
 
 `main_and_workers` includes main, compaction and ended worker reports. Retry and
 verification counts are subsets. Pi cache reads and writes are already included
-in the input figure. Credits and missing reports have their own fields.
+in the input figure. `uncached` excludes cache reads; `input_excluding_cache`
+excludes both reads and writes and is unknown without both counts.
+`pi_total_tokens` preserves the positive `totalTokens` values supplied by Pi
+for main turns and compactions. `pi_missing_totals` counts the others. Pi may
+normalize this figure itself. It is not a separate charge, a worker total or
+a substitute for an invoice. Credits and missing reports have their own fields.
 A null count is unknown. Reported sums can be partial when a provider omitted
 usage, a write failed, results are still pending or older rows rotated out.
 Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
@@ -504,6 +509,16 @@ for them. `remote_missing_execution_seconds` includes older records without a
 reading. Remote runs do not add workers, tokens or local execution time.
 A standalone `oms on` outside a tracked job has no request to charge.
 
+`remote_observed_gpu_seconds` is a different view, **not** an amount to add
+on top. It sums known allocations from retained terminal tasks, including
+previous attempts. Each remote ID, array index and Slurm submit time counts
+once. `remote_observed_tasks` includes the ones with missing GPU counts;
+`remote_observed_tasks_missing_gpu_seconds` counts that subset. If no usable
+allocation was seen the sum is null. Only individual retained task rows with
+a submit time qualify. A requeue between observations, an indistinguishable
+same-second submission, truncated arrays, earlier ledger versions or rotation
+can leave gaps. This is not a complete lifetime cost.
+
 Optional `[limits.request]` thresholds apply before starting another worker or
 provider attempt in the same request. Every core reserves under the same ledger
 lock. A cancellation keeps the place spent and any usage reported. A worker
@@ -511,6 +526,17 @@ limit counts distinct admitted runs. A retry limit counts additional attempts
 on the same run, excluding providers skipped before starting. Main and worker
 tokens include cached input. The clock starts at the earliest recorded turn
 or admission. Progress updates show the remaining allowance.
+
+With a request token limit, the core also reserves an estimate before each
+start. It uses the median reported input plus output of whole runs over the
+last 28 days for the same login, model, local configuration, action and mode.
+At least eight reports with positive input are required. A start that would
+exceed the remaining allowance is refused. With too little history the estimate
+is unknown and only existing charges and estimates constrain the start.
+`pending_estimated_tokens` and `pending_without_estimate` describe outstanding
+reservations separately from actual usage. A matching attempt or final run
+retires the estimate; a missing terminal record can keep a reservation in
+place until ledger rotation. Whole-run history may include past retries.
 
 These are thresholds on retained observations, not a spending guarantee.
 An unreported, unconfirmed or rotated record cannot be counted. In-flight

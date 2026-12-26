@@ -40,6 +40,8 @@ pub(super) struct Turn {
     finished_ms: i64,
     compaction: bool,
     usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pi_total: Option<u64>,
 }
 
 pub(crate) fn turn(
@@ -61,6 +63,11 @@ pub(crate) fn turn(
         compaction: input.compaction,
         // Same normalization as a Pi worker. Its price table is an estimate.
         usage: input.usage.as_ref().map(crate::provider::pi::tokens),
+        pi_total: input
+            .usage
+            .as_ref()
+            .and_then(|u| u.get("totalTokens")?.as_u64())
+            .filter(|n| *n > 0),
     };
     let root = row.request_root.clone();
     let recorded = record(store, &Row::Turn(row));
@@ -72,6 +79,14 @@ pub(crate) fn turn(
     Ok(response)
 }
 
+/// A single terminal Slurm task; a requeued array member gets a new submit time.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Allocation {
+    pub task: Option<u32>,
+    pub submitted: i64,
+    pub gpu_seconds: Option<u64>,
+}
+
 /// A requeue can invalidate a previous measurement. Keep the latest, even when unknown.
 pub(crate) fn remote(
     store: &Store,
@@ -79,6 +94,7 @@ pub(crate) fn remote(
     id: &str,
     gpu_seconds: Option<u64>,
     execution_seconds: Option<u64>,
+    allocations: Vec<Allocation>,
 ) {
     if validate(root).is_ok() && identifier(id) {
         record(
@@ -88,6 +104,7 @@ pub(crate) fn remote(
                 id: id.into(),
                 gpu_seconds,
                 execution_seconds,
+                allocations,
             },
         );
     }
@@ -114,6 +131,7 @@ struct Tokens {
     output: Option<u64>,
     cached: Option<u64>,
     uncached: Option<u64>,
+    input_excluding_cache: Option<u64>,
     cache_write: Option<u64>,
     credits: Option<f64>,
 }
@@ -142,6 +160,10 @@ impl Tokens {
         self.cached = sum(self.cached, u.cached_read_tokens());
         self.uncached = self.input.zip(self.cached).map(|(n, c)| n - c);
         self.cache_write = sum(self.cache_write, u.cache_write_tokens);
+        self.input_excluding_cache = self
+            .uncached
+            .zip(self.cache_write)
+            .and_then(|(n, w)| n.checked_sub(w));
         self.reports += 1;
     }
 }
@@ -151,6 +173,8 @@ pub struct Summary {
     request_root: String,
     turns: usize,
     compactions: usize,
+    pi_total_tokens: Option<u64>,
+    pi_missing_totals: usize,
     workers: usize,
     jobs: usize,
     job_execution_seconds: Option<u64>,
@@ -160,6 +184,10 @@ pub struct Summary {
     remote_missing_execution_seconds: usize,
     remote_missing_gpu_seconds: usize,
     remote_gpu_seconds: Option<u64>,
+    /// Includes earlier attempts actually observed, never inferred from a requeue.
+    remote_observed_gpu_seconds: Option<u64>,
+    remote_observed_tasks: usize,
+    remote_observed_tasks_missing_gpu_seconds: usize,
     attempts: usize,
     attempts_missing_tokens: usize,
     cancellations: usize,
@@ -179,6 +207,9 @@ pub struct Summary {
     /// budget reserved a place before starting. No labels or task data.
     admitted_workers: usize,
     admitted_retries: usize,
+    /// Only admissions still awaiting attempt or end records. Never included in usage.
+    pending_estimated_tokens: Option<u64>,
+    pending_without_estimate: usize,
     #[serde(skip)]
     first_ms: Option<i64>,
     #[serde(skip)]
@@ -207,9 +238,10 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     validate(root)?;
     let mut runs = HashMap::new();
     let mut remote = HashMap::new();
+    let mut observed = HashMap::new();
     let mut turns = HashMap::new();
     let mut attempts = HashMap::new();
-    let mut admissions = HashSet::new();
+    let mut admissions = HashMap::new();
     let mut begin = i64::MAX;
     // Bounded by the two rotating ledger files. Keep the last observation per ID.
     lines(&place(store, "runs.jsonl"), |line| {
@@ -225,7 +257,11 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
                 id,
                 gpu_seconds,
                 execution_seconds,
+                allocations,
             }) if request_root == root => {
+                for task in allocations {
+                    observed.insert((id.clone(), task.task, task.submitted), task.gpu_seconds);
+                }
                 remote.insert(id, (gpu_seconds, execution_seconds));
             }
             Some(Row::Turn(t)) if t.request_root == root => {
@@ -236,9 +272,10 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
                 id,
                 number,
                 created,
+                estimated_tokens,
             }) if request_root == root => {
                 begin = begin.min(created.saturating_mul(1000));
-                admissions.insert((id, number));
+                admissions.insert((id, number), estimated_tokens);
             }
             Some(Row::Attempt {
                 request_root,
@@ -255,12 +292,20 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     let (remote_gpu_seconds, remote_missing_gpu_seconds) = measured(remote.values().map(|r| r.0));
     let (remote_execution_seconds, remote_missing_execution_seconds) =
         measured(remote.values().map(|r| r.1));
+    let (remote_observed_gpu_seconds, remote_observed_tasks_missing_gpu_seconds) =
+        measured(observed.values().copied());
     let jobs = runs.values().filter(|r| r.action == Action::Job);
     let (job_execution_seconds, jobs_missing_execution_seconds) =
         measured(jobs.map(|r| r.finished.checked_sub(r.started?)?.try_into().ok()));
+    let (pi_total_tokens, pi_missing_totals) = measured(turns.values().map(|t| t.pi_total));
     let mut summary = Summary {
         request_root: root.into(),
+        pi_total_tokens,
+        pi_missing_totals,
         remote_runs: remote.len(),
+        remote_observed_gpu_seconds,
+        remote_observed_tasks: observed.len(),
+        remote_observed_tasks_missing_gpu_seconds,
         remote_missing_gpu_seconds,
         remote_gpu_seconds,
         remote_execution_seconds,
@@ -320,8 +365,16 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         .unwrap_or_default()
         .saturating_add(reported.output.unwrap_or_default());
     let mut first = HashMap::new();
-    admissions.extend(attempts.keys().cloned());
-    for (id, number) in &admissions {
+    admissions.extend(attempts.keys().cloned().map(|key| (key, None)));
+    for (key @ (id, number), estimate) in &admissions {
+        if !runs.contains_key(id) && !attempts.contains_key(key) {
+            if let Some(n) = estimate {
+                let total = summary.pending_estimated_tokens.get_or_insert(0);
+                *total = total.saturating_add(*n);
+            } else {
+                summary.pending_without_estimate += 1;
+            }
+        }
         first
             .entry(id)
             .and_modify(|n: &mut usize| *n = (*n).min(*number))
@@ -349,7 +402,7 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             summary.retry.add(usage.as_ref());
         }
     }
-    summary.admitted = admissions.into_iter().map(|(id, _)| id).collect();
+    summary.admitted = admissions.into_keys().map(|(id, _)| id).collect();
     summary.first_ms = (begin != i64::MAX).then_some(begin);
     summary.wall_ms = (begin <= end).then(|| end.saturating_sub(begin));
     Ok(summary)
@@ -401,7 +454,10 @@ impl Summary {
             retries: limits
                 .retries
                 .map(|n| n.saturating_sub(self.admitted_retries as u64)),
-            tokens: limits.tokens.map(|n| n.saturating_sub(self.tokens)),
+            tokens: limits.tokens.map(|n| {
+                n.saturating_sub(self.tokens)
+                    .saturating_sub(self.pending_estimated_tokens.unwrap_or_default())
+            }),
             seconds: limits.seconds.map(|n| n.saturating_sub(elapsed)),
         }
     }
@@ -420,7 +476,7 @@ impl RequestLimits {
             .filter_map(|(n, label)| Some(format!("{} {label}", n?)))
             .collect::<Vec<_>>();
         format!(
-            "Remaining before new starts (reported usage): {}.",
+            "Remaining before new starts (reports and pending estimates): {}.",
             items.join(", ")
         )
     }
@@ -428,7 +484,12 @@ impl RequestLimits {
 
 /// Count and reserve in a single ledger transaction shared by all cores.
 /// A cancelled reservation is not refunded. In-flight work keeps its result.
-pub(crate) async fn reserve(store: Store, limits: RequestLimits, run: RunRecord) -> Result<()> {
+pub(crate) async fn reserve(
+    store: Store,
+    limits: RequestLimits,
+    run: RunRecord,
+    estimated_tokens: Option<u64>,
+) -> Result<()> {
     let Some(root) = run.request_root else {
         return Ok(());
     };
@@ -442,6 +503,10 @@ pub(crate) async fn reserve(store: Store, limits: RequestLimits, run: RunRecord)
         let retry = summary.admitted.contains(&run.id);
         if remaining.seconds == Some(0)
             || remaining.tokens == Some(0)
+            || remaining
+                .tokens
+                .zip(estimated_tokens)
+                .is_some_and(|(left, expected)| expected > left)
             || if retry {
                 remaining.retries == Some(0)
             } else {
@@ -450,7 +515,13 @@ pub(crate) async fn reserve(store: Store, limits: RequestLimits, run: RunRecord)
         {
             return Err(Failure::new(
                 FailureKind::LimitReached,
-                format!("request budget reached. {}", remaining.text()),
+                format!(
+                    "request budget reached. {}{}",
+                    remaining.text(),
+                    estimated_tokens.map_or_else(String::new, |n| format!(
+                        " Estimated for this start: {n} tokens."
+                    ))
+                ),
             ));
         }
         let row = Row::Admission {
@@ -458,6 +529,7 @@ pub(crate) async fn reserve(store: Store, limits: RequestLimits, run: RunRecord)
             id: run.id,
             number: run.attempts.len(),
             created: run.created_at,
+            estimated_tokens,
         };
         if !append(&place(&store, "runs.jsonl"), &row) {
             return Err(Failure::invalid("could not reserve the request budget"));

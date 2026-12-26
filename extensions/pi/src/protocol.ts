@@ -812,7 +812,7 @@ export interface Methods {
 	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
 	"usage.turn": [
 		{ request_root: string; id: string; started_ms: number; finished_ms: number; model: string; compaction: boolean;
-			usage?: { input: number; output: number; cacheRead: number; cacheWrite: number } },
+			usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number } },
 		{ recorded: boolean; budget?: string },
 	];
 	"usage.summary": [{ request_root?: string; since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];

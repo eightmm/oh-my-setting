@@ -35,12 +35,16 @@ enum Row {
         id: String,
         gpu_seconds: Option<u64>,
         execution_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allocations: Vec<request::Allocation>,
     },
     Admission {
         request_root: String,
         id: String,
         number: usize,
         created: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimated_tokens: Option<u64>,
     },
     Attempt {
         request_root: String,
@@ -568,13 +572,14 @@ fn adoption(r: &Ran, verdict: Option<Verdict>, applied: bool) -> Option<bool> {
     }
 }
 
+fn median(v: &mut [u64]) -> u64 {
+    v.sort_unstable();
+    v[(v.len() - 1) / 2].midpoint(v[v.len() / 2])
+}
+
 impl Cost {
     fn describe(mut self) -> String {
         let n = self.elapsed.len();
-        let median = |v: &mut [u64]| {
-            v.sort_unstable();
-            v[(v.len() - 1) / 2].midpoint(v[v.len() / 2])
-        };
         let caution = if n < 8 { " (small sample)" } else { "" };
         let seconds = median(&mut self.elapsed);
         let input = match self.input.len() {
@@ -647,6 +652,24 @@ impl Recent {
                 })
                 .collect()
         })
+    }
+
+    /// Admission hint only. Use whole-run reports from the same route, action
+    /// and mode; never invent a tokenizer or a price for an unseen model.
+    pub(crate) fn estimated_tokens(&self) -> HashMap<RouteKey, u64> {
+        let mut samples = HashMap::new();
+        for (key, r, _, _) in self.routes() {
+            if r.input_tokens > 0
+                && let Some(n) = r.input_tokens.checked_add(r.output_tokens)
+            {
+                samples.entry(key).or_insert_with(Vec::new).push(n);
+            }
+        }
+        samples
+            .into_iter()
+            .filter(|(_, v)| v.len() >= ENOUGH as usize)
+            .map(|(key, mut v)| (key, median(&mut v)))
+            .collect()
     }
 
     /// Those with a model and times that make sense.
