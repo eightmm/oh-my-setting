@@ -445,6 +445,46 @@ fn records_are_private_redacted_bounded_and_survive_two_processes() {
 }
 
 #[test]
+fn a_remote_measurement_keeps_the_sent_tree_after_snapshot_pruning() {
+    let rig = Rig::new();
+    let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/ssh.sh");
+    symlink(fs::canonicalize(fake).unwrap(), rig.home.join("bin/ssh")).unwrap();
+    rig.config("[machines.lab]\nhost = \"lab.invalid\"");
+    fs::write(rig.repo.join("a.txt"), "not committed\n").unwrap();
+    let done = rig.cli(&["on", "lab", "--", "echo loss: 7"]);
+    assert!(done.status.success(), "{done:?}");
+    let run = &rig.json(&["machines"])["ended"][0];
+    let id = run["id"].as_str().unwrap();
+    let record: Value =
+        serde_json::from_str(&rig.read(&format!(".local/state/oms/runs/{id}/run.json"))).unwrap();
+    let remote = &record["remote"];
+    let commit = remote["commit"].as_str().unwrap();
+    let tree = remote["tree"].as_str().unwrap();
+    assert_eq!(
+        rig.git(&["rev-parse", &format!("{commit}^{{tree}}")])
+            .trim(),
+        tree
+    );
+    rig.git(&["prune", "--expire=now"]);
+    assert!(
+        rig.git(&["rev-parse", &format!("--disambiguate={commit}")])
+            .trim()
+            .is_empty()
+    );
+    let import = bench(&rig, &["fit", "--metric", "loss", "--from", id]);
+    assert!(import.status.success(), "{import:?}");
+    assert_eq!(records(&rig, "fit")[0]["tree"], tree);
+    assert_eq!(records(&rig, "fit")[0]["value_source"], "output");
+    let local = bench(&rig, &["here", "--metric", "loss", "--", "echo", "loss: 7"]);
+    assert!(local.status.success(), "{local:?}");
+    assert_eq!(records(&rig, "here")[0]["tree"], tree);
+    assert!(
+        out(&bench(&rig, &["fit", "--where", &format!("tree={tree}")]))
+            .contains("(the files here now)")
+    );
+}
+
+#[test]
 fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     let rig = Rig::new();
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/ssh.sh");
@@ -503,6 +543,7 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     ];
     assert!(bench(&rig, &words).status.success());
     let last = &records(&rig, "fit")[1];
+    assert_eq!(last["value_source"], "output");
     assert_eq!(
         (&last["value"], &last["conditions"]["dataset"]),
         (&json!(0.4), &json!("casf"))
@@ -589,7 +630,15 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     let write = |to: &str, speed: u32| {
         let json =
             format!(r#"{{"size": 42, "speed": {speed}, "hardware": {{"gpu_model": "A100"}}}}"#);
-        let command = format!("mkdir -p out/$OMS_RUN && echo '{json}' >{to}");
+        // An intermediate printed value must not outrank a verified, run-specific report.
+        let command = format!(
+            "mkdir -p out/$OMS_RUN && echo '{json}' >{to}{}",
+            if to.ends_with("both.json") {
+                " && echo speed: 999"
+            } else {
+                ""
+            }
+        );
         let done = rig.cli(&["on", "lab", "--", &command]);
         let text = err(&done);
         let start = text.find("[m").unwrap() + 1;
@@ -602,6 +651,11 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         let last = records(&rig, "speed").pop().unwrap_or_default();
         (done, last["value"].clone(), last["conditions"].clone())
     };
+    let both = write("out/$OMS_RUN/both.json", 11);
+    let (done, value, _) = speed(&both, &format!("out/{both}/both.json"));
+    assert_eq!(value, json!(11.0), "{done:?}");
+    assert_eq!(records(&rig, "speed")[0]["value_source"], "report");
+    assert!(out(&bench(&rig, &["speed", "--csv"])).contains("\"report\""));
     let own = write("out/$OMS_RUN/a.json", 7);
     let (done, value, kept) = speed(&own, &format!("out/{own}/a.json"));
     assert_eq!(

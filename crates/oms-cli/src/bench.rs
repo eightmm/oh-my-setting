@@ -419,7 +419,11 @@ async fn elsewhere(
         eprintln!("[the job has no output to read]");
     }
     let mut found = from_remote(name, &record, code);
-    let Some(commit) = found.tree.clone() else {
+    let Some(commit) = record
+        .commit
+        .as_deref()
+        .filter(|_| record.changed_there == 0)
+    else {
         notes.push(match record.changed_there {
             0 => format!("the code {id} ran on is unknown"),
             n => format!(
@@ -428,11 +432,19 @@ async fn elsewhere(
         });
         return Ok((found, tail));
     };
-    let Some(tree) = bench::trees(cwd, &[&commit]).await.remove(0) else {
-        notes.push(format!(
-            "the commit {id} ran on is not here: whether it is the code here now is unknown"
-        ));
-        return Ok((found, tail));
+    // The temporary snapshot commit may already have been pruned. Its
+    // recorded tree survives. Only older records and --in need a Git lookup.
+    let tree = match record.tree {
+        Some(tree) => tree,
+        None => {
+            let Some(tree) = bench::trees(cwd, &[commit]).await.remove(0) else {
+                notes.push(format!(
+                    "the commit {id} ran on is not here: whether it is the code here now is unknown"
+                ));
+                return Ok((found, tail));
+            };
+            tree
+        }
     };
     let now = bench::identify(cwd, store)
         .await
@@ -473,7 +485,6 @@ fn from_remote(name: &str, r: &remote::Record, exit: i32) -> Record {
         // A command in a directory there has no commit here.
         commit: r.head.clone().or(r.commit.clone()),
         changed: r.changed + r.changed_there,
-        tree: r.commit.clone().filter(|_| r.changed_there == 0),
         started_at: r.started_at,
         secs: r.secs(),
         exit,

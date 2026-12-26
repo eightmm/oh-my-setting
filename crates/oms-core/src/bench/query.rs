@@ -50,7 +50,7 @@ pub fn select(rows: &mut Vec<Record>, filters: &[String]) -> Result<()> {
     Ok(())
 }
 
-pub const CSV: &str = "project,name,run,attempt,experiment,mlflow_run_id,commit,tree,machine,job,started_at,secs,metric,value,unit,lower,exit,partial,conditions,manifest";
+pub const CSV: &str = "project,name,run,attempt,experiment,mlflow_run_id,commit,tree,machine,job,started_at,secs,metric,value,unit,lower,exit,partial,conditions,manifest,value_source";
 
 pub fn csv(r: &Record) -> String {
     // Keep untrusted labels inert in spreadsheet readers. Numbers are formatted
@@ -90,6 +90,9 @@ pub fn csv(r: &Record) -> String {
                 .and_then(|p| p.to_str())
                 .unwrap_or_default(),
         ),
+        r.value_source
+            .and_then(|s| serde_json::to_string(&s).ok())
+            .unwrap_or_default(),
     ]
     .join(",")
 }

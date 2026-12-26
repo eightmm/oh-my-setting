@@ -137,18 +137,18 @@ impl Metric {
         });
         let printed = || settle(output, &record.metric, record.exit);
         let invalid = matches!(meta, Some(Err(_)));
+        let source = if matches!(meta, Some(Ok(Some(_)))) {
+            super::ValueSource::Report
+        } else {
+            super::ValueSource::Output
+        };
         let (value, exit, note) = match meta {
             Some(Err(why)) => (None, 1, Some(why)),
             Some(Ok(None)) if batch => {
                 (None, 1, Some(format!("{} missing from report", self.name)))
             }
-            Some(Ok(Some(value))) => {
-                if !batch && record.from.is_some() && printed().0.is_some() {
-                    printed()
-                } else {
-                    (Some((value, String::new())), 0, None)
-                }
-            }
+            // measure returns a number only for a report this run owns.
+            Some(Ok(Some(value))) => (Some((value, String::new())), 0, None),
             _ => printed(),
         };
         record.failure = value.is_none().then(|| {
@@ -160,11 +160,13 @@ impl Metric {
             .to_owned()
         });
         (record.value, record.unit) = value.unzip();
+        record.value_source = record.value.map(|_| source);
         record.exit = exit;
         if let (Some(wanted), Some(unit)) = (&self.unit, &mut record.unit) {
             if !unit.is_empty() && unit.trim() != wanted.trim() {
                 record.failure = Some("conflicting units".to_owned());
                 record.value = None;
+                record.value_source = None;
                 record.unit = None;
                 record.exit = 1;
                 return (
