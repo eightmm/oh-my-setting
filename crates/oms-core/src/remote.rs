@@ -153,6 +153,8 @@ fn none(n: &u64) -> bool {
 pub struct Submitted {
     /// Slurm's number on that cluster; another cluster may have the same.
     pub job: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    optional_steps: Vec<u32>,
     /// Not released yet: nobody has compared it with the user's limits.
     pub held: bool,
     /// Slurm's words, such as `RUNNING` or, for an array, `2 RUNNING, 1 PENDING`.
@@ -309,6 +311,7 @@ pub struct Asked<'a> {
     pub within: Option<&'a str>,
     /// The command is what `sbatch` gets.
     pub submit: bool,
+    pub optional_steps: &'a [u32],
     /// Also when the same job waits or runs already.
     pub again: bool,
     /// `SET@VERSION`, registered there.
@@ -406,6 +409,11 @@ pub async fn start(
     asked: &Asked<'_>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
+    if asked.optional_steps.len() > 32 || (!asked.optional_steps.is_empty() && !asked.submit) {
+        return Err(Failure::invalid(
+            "at most 32 optional step indices, only for Slurm",
+        ));
+    }
     let barred = Project::load(asked.cwd)?.bars(asked.machine);
     let machine = machines::allowed(cfg, asked.machine, barred)?;
     let set_path = match asked.data {
@@ -503,7 +511,10 @@ pub async fn start(
         directory: None,
         computer: None,
         device: Link::new(store, asked.machine, machine).device(),
-        slurm: asked.submit.then(Submitted::default),
+        slurm: asked.submit.then(|| Submitted {
+            optional_steps: asked.optional_steps.to_vec(),
+            ..Submitted::default()
+        }),
         left_out: code
             .as_ref()
             .map_or(0, |c| c.left_out.len() + c.submodules.len()),

@@ -248,6 +248,15 @@ It cannot identify tasks the scheduler never showed. Older records contribute on
 their saved count and whatever task indices they still contain. A nonzero exit or signal contradicts
 `COMPLETED` and counts as failure. OMS shows why a job is waiting, not a start-time guess.
 
+A successful batch script alone cannot establish success. For a completed job
+OMS asks `sacct` for the batch exit, `DerivedExitCode` and the steps in one query
+for all relevant job IDs. It matches the task, submission and working directory.
+Missing step accounting leaves the outcome uncertain. A failed step fails the job,
+even when a script ends with a successful command. If a particular `srun` step may
+fail, specify its numeric index with `oms on lab --submit --optional-step 2 -- job.sh`.
+The exception applies only when the accounting identifies the failed step and no
+required step failed. It never excuses a failed batch script.
+
 ### All your jobs
 
 ```bash

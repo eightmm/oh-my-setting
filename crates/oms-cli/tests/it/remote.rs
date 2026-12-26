@@ -3666,6 +3666,39 @@ fn a_job_keeps_its_copy_while_slurm_has_it_and_gives_it_up_after() {
 }
 
 #[test]
+fn a_zero_batch_exit_cannot_hide_a_failed_srun_step() {
+    let rig = rig();
+    cluster(&rig);
+    for (i, optional, steps, aggregate, code) in [
+        (101, false, "0 FAILED 3:0\n", "3:0", 3),
+        (102, true, "0 FAILED 3:0\n", "3:0", 0),
+        (103, true, "0 FAILED 3:0\n1 OUT_OF_MEMORY 1:0\n", "3:0", 1),
+        (104, false, "", "2:0", 2),
+        (105, false, "2 TIMEOUT 0:15\n", "0:0", 1),
+        (106, false, "", "", 1),
+    ] {
+        let mut args = vec!["on", "lab", "--submit"];
+        if optional {
+            args.extend(["--optional-step", "0"]);
+        }
+        args.extend(["--", "--time=1:00:00", "job.sh"]);
+        let job = id(&rig.cli(&args));
+        set(&rig, &i.to_string(), 1, "COMPLETED");
+        rig.put(&format!("far/slurm/{i}.derived"), aggregate);
+        rig.put(&format!("far/slurm/{i}.steps"), steps);
+        let done = rig.cli(&["attach", &job, "--every", "1"]);
+        assert_eq!(done.status.code(), Some(code), "{done:?}");
+        let r = run(&rig, &job);
+        assert_eq!(r["remote"]["slurm"]["rows"][0]["exit"], json!([0, 0]));
+        if aggregate.is_empty() {
+            assert_eq!(r["status"], "interrupted", "{r}");
+        } else if code != 0 {
+            assert_eq!(r["status"], "failed");
+        }
+    }
+}
+
+#[test]
 fn an_array_ends_only_with_the_last_run_of_every_task() {
     let rig = rig();
     cluster(&rig);
@@ -3690,12 +3723,12 @@ fn an_array_ends_only_with_the_last_run_of_every_task() {
     assert_eq!(state(), "2 RUNNING");
 
     // The queue has forgotten the first task and still lists the last one, which ended too.
-    // Until it forgets both, nobody asks the accounting, and no look tells that one is lost.
+    // Account for the last task's step results, but no look can infer a missing task.
     set(&rig, "101_0", 1, "COMPLETED");
     forgotten("101_0");
     set(&rig, "101_1", 1, "COMPLETED");
     (0..4).for_each(|_| look());
-    assert_eq!(asked("sacct"), 0);
+    assert!(asked("sacct") > 0);
     forgotten("101_1");
     let done = rig.cli(&["attach", &array]);
     assert_eq!(done.status.code(), Some(0), "{done:?}");

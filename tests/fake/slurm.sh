@@ -71,11 +71,22 @@ sacct)
 		;;
 	esac
 	# Asked for a time, it also names what waits and runs.
-	case " $* " in *" --starttime "*) all=$(ls | grep '^[0-9_]*$') ;; *) all=$(ls | sed -n 's/\.gone$//p') ;; esac
+	case " $* " in *" --starttime "* | *DerivedExitCode*) all=$(ls | grep '^[0-9_]*$') ;; *) all=$(ls | sed -n 's/\.gone$//p') ;; esac
 	for id in $all; do
 		row "$id"
 		case " $* " in *" -u "*) [ "$owner" != other ] || continue ;; esac
 		[ ! -e "$id.bare" ] || tres=cpu=2
+		case "$*" in *DerivedExitCode*)
+			[ ! -f "$id.delayed" ] || continue
+			derived=$(cat "$id.derived" 2>/dev/null || echo 0:0)
+			printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\037%s\037%s\037%s\037%s\037%s\037a job\037%s\n' "$id" "$state" "$tres" "$limit" "$submitted" "$started" "$ended" "$code" "$dir" "$derived"
+			if [ -f "$id.steps" ]; then
+				while read -r step status result; do
+					printf '%s.%s\037%s\037gpu\0371\0372\037%s\03700:00:05\037%s\037%s\037%s\037%s\037%s\037%s\037task\037\n' "$id" "$step" "$status" "$tres" "$limit" "$submitted" "$started" "$ended" "$result" "$dir"
+				done <"$id.steps"
+			fi
+			continue ;;
+		esac
 		printf '%s\037%s by 7\037gpu\0371\0372\037%s\03700:00:05\037%s\037%s\037%s\037%s\037%s\037%s\037a job\n' "$id" "$state" "$tres" "$limit" "$submitted" "$started" "$ended" "$code" "$dir"
 	done
 	;;

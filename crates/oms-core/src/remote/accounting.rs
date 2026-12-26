@@ -345,7 +345,26 @@ async fn ask(
     found.queued = jobs.len();
     found.jobs = jobs;
     found.odd = odd;
-    found.jobs.extend(slurm::history(text("history")));
+    for job in slurm::history(text("history")) {
+        // Only decorate a matching queue entry with data from this submission.
+        // Retain the authoritative queue membership used for cancellation.
+        if let Some(row) = found.jobs[..found.queued]
+            .iter_mut()
+            .find(|r| r.id == job.id && r.task == job.task)
+        {
+            if row.phase() == Phase::Done
+                && job.phase() == Phase::Done
+                && job.submitted_at.is_some()
+                && job.submitted_at == row.submitted_at
+                && row.directory == job.directory
+            {
+                row.derived_exit = job.derived_exit;
+                row.failed_steps = job.failed_steps;
+            }
+        } else if !found.jobs[..found.queued].iter().any(|r| r.id == job.id) {
+            found.jobs.push(job);
+        }
+    }
     Ok(found)
 }
 
@@ -476,6 +495,41 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         {
             worst = Phase::Failed;
         }
+        let mut step_code = None;
+        if worst == Phase::Done {
+            for row in &rows {
+                let Some(derived) = row.derived_exit.filter(|_| row.exit.is_some()) else {
+                    slurm.state.push_str("; step accounting unknown");
+                    worst = Phase::Unknown;
+                    break;
+                };
+                let required = row.failed_steps.iter().find(|(step, _, _)| {
+                    !step
+                        .parse::<u32>()
+                        .is_ok_and(|id| slurm.optional_steps.contains(&id))
+                });
+                if let Some((step, state, (code, signal))) = required {
+                    slurm
+                        .state
+                        .push_str(&format!("; step {step} {state} ({code}:{signal})"));
+                    step_code = Some(*code);
+                    worst = Phase::Failed;
+                    break;
+                }
+                // A nonzero aggregate without matching optional step evidence
+                // cannot be excused by a successful batch script.
+                if derived != (0, 0)
+                    && !row.failed_steps.iter().any(|(_, _, code)| *code == derived)
+                {
+                    slurm
+                        .state
+                        .push_str(&format!("; DerivedExitCode {}:{}", derived.0, derived.1));
+                    step_code = Some(derived.0);
+                    worst = Phase::Failed;
+                    break;
+                }
+            }
+        }
         // The accounting may lag behind, and Slurm may start a job again. While the queue
         // still lists some of an array, nobody has asked the accounting for the rest.
         let sure = !matches!(worst, Phase::Unknown | Phase::Broken);
@@ -490,6 +544,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
                 .iter()
                 .filter_map(|r| r.exit)
                 .map(|(code, _)| code)
+                .chain(step_code)
                 .max();
             record.progress = match worst {
                 Phase::Done => Progress::Ended(0),
@@ -663,6 +718,8 @@ mod tests {
             id: "101".into(),
             task: Some(task.into()),
             state: state.into(),
+            exit: Some((0, 0)),
+            derived_exit: Some((0, 0)),
             ..Job::default()
         };
         let observe = |record: &mut Record, jobs| {
@@ -802,6 +859,7 @@ mod tests {
                 id: "7".into(),
                 state: state.into(),
                 exit,
+                derived_exit: Some((0, 0)),
                 started_at,
                 ended_at,
                 ..Job::default()

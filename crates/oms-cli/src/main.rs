@@ -163,6 +163,9 @@ enum Command {
         /// Submit it as a Slurm job: what follows is what `sbatch` gets. `attach` waits for it.
         #[arg(long)]
         submit: bool,
+        /// An srun step index allowed to fail, as in 2 for JOB.2. Repeat for several.
+        #[arg(long, requires = "submit", value_name = "INDEX")]
+        optional_step: Vec<u32>,
         /// Submit although the same job waits or runs already.
         #[arg(long, requires = "submit")]
         again: bool,

@@ -353,11 +353,11 @@ refuse() {
 quiet() {
 	local all code
 	# Every user can read a command line there, and only its owner the environment.
-	all=$(OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
+	all=$(set -o pipefail; OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
 		unset SETUP SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
 		export SLURM_TIME_FORMAT=%s
 		printf "\036"
-		exec "$@"' oms "$@" 2>&1)
+		exec "$@"' oms "$@" 2>&1 | head -c 4194305)
 	code=$?
 	case $all in
 	*$'\036'*) printf '%s' "${all#*$'\036'}" ;;
@@ -555,14 +555,15 @@ queue() {
 	say queue
 	printf '%s\n' "$rows"
 	[ $code = 0 ] || return $code
-	# What the queue has forgotten is asked of the accounting, once and by name.
-	gone=
-	for id in $JOBS; do
-		case $'\n'$rows in *$'\n'"$id"$'\x1f'*) ;; *) gone=$gone,$id ;; esac
-	done
+	# Completed allocations need their step results, even while they remain in
+	# the queue. One bounded query for those and the jobs it has forgotten.
+	[ -n "$JOBS" ] || return 0
+	gone=$(awk -F '\037' -v ids="$JOBS" '
+		$1 ~ /^[0-9]+$/ && $5 != "COMPLETED" { busy[$1] = 1 }
+		END { n=split(ids, a, " "); for (i=1;i<=n;i++) if (!busy[a[i]]) printf ",%s",a[i] }' <<<"$rows")
 	[ -n "$gone" ] || return 0
-	if rows=$(quiet sacct -X -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
-		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName); then
+	if rows=$(quiet sacct -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
+		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName,DerivedExitCode); then
 		say history
 	else
 		# Out of reach, it cannot say that a job is forgotten. Switched off, it never will.
