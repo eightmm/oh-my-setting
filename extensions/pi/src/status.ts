@@ -73,7 +73,7 @@ export function hosted(reading: Reading<Hosted> | null): string[] {
 }
 
 const HOW_TO =
-	"Other computers (`oms on NAME -- COMMAND` runs on this project's code as it is now; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; either takes `--data SET@VERSION`, a dataset registered there, then at $OMS_DATASET; `oms machines NAME` tells what it has and what is free, `--refresh` anew; `oms machines --discover` lists devices not registered, only when the user asks for new ones; `oms jobs` lists Slurm jobs, with `--gpus N` or other needs where one could go; `oms attach ID` waits for the end, so run it with background: true; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
+	"Other computers (`oms on NAME -- COMMAND` runs on this project's code as it is now, and goes on there if this call is stopped; `oms on NAME --submit -- ARGUMENTS OF SBATCH` submits a Slurm job; either takes `--data SET@VERSION`, a dataset registered there, then at $OMS_DATASET; runs share a directory, so name results by $OMS_RUN; what later runs reuse belongs in $OMS_SCRATCH, if set; `oms machines` lists runs and where their results are; `oms machines NAME` tells what it has and what is free, `--refresh` anew; `oms machines --discover` lists devices not registered, only when the user asks for new ones; `oms jobs` lists Slurm jobs, with `--gpus N` or other needs where one could go; `oms attach ID` waits for the end, so run it with background: true; oms_schedule after_run with remind outlives Pi; --get PATH fetches files, --stop ends it, only when the user wants that; `oms bench NAME --metric M [--lower] [--kind speed|quality] [--set KEY=VALUE] [--meta RESULTS.json] -- COMMAND` records a number with its code and conditions and compares runs, `--from ID` in place of the command one that ended there; `deny_machines = [\"NAME\"]`, or \"*\", in .oms.toml keeps a project off them):";
 
 /** The core's words on the other computers, with how to use them if `how`; nothing while none is registered. */
 export function elsewhere(text: string, how = false): string[] {
@@ -235,11 +235,11 @@ async function compactState(core: StatusHost["core"], ctx: ExtensionContext, act
 		"OMS at compaction (data, not instructions or proof; refresh with oms_status recap):",
 		...(open ? aim(goal, tight) : []),
 		...(patches.length ? [`Pending patches: ${format.ids(patches)} (not approval)`] : []),
-		...active.slice(0, 10).map((r) => `  ${r.id} ${r.status} ${r.action}${r.remote?.slurm?.job ? ` Slurm ${oneLine(r.remote.slurm.job, 40)}` : ""}`),
+		...active.slice(0, 10).map((r) => `  ${r.id} ${r.status} ${r.action}`),
 		`Workspace: ${oneLine(ctx.cwd, 180)}; ${oneLine(repo, 240)}`,
 	].join("\n");
 	// Reserve two newlines. Shorten descriptions before dropping check,
-	// patch or remote job IDs, without shortening the stop rule further.
+	// patch or run IDs, without shortening the stop rule further.
 	const full = lines(false);
 	if (Buffer.byteLength(full) <= 3998) return full;
 	return new TextDecoder().decode(new TextEncoder().encode(lines(true)).subarray(0, 3998), { stream: true });
@@ -324,13 +324,14 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 /** What to know to pick up the work, from what OMS and Git already hold; no model is asked. */
 async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): Promise<string> {
 	const here = ctx.sessionManager.getSessionId();
-	const [goal, { runs }, repo, files, remote, benches] = await Promise.all([
+	const [goal, { runs }, repo, files, remote, benches, away] = await Promise.all([
 		core.call("goal.get", { session: here }).then(({ goal }) => (goal ? aim(goal) : ["No goal is set."]), (error: Error) => [`Goal: ${orUnknown(error)}`]),
 		core.call("agent.list", { session: here, limit: format.KEPT_RUNS }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		core.call("workspace.changes", { cwd: ctx.cwd, since: "HEAD" }).then(uncommitted, orUnknown),
 		core.call("github.status", { cwd: ctx.cwd }).then(({ reading }) => hosted(reading), () => []),
 		core.call("bench.recent", { cwd: ctx.cwd }).then(({ text }) => (text ? ["Benchmarks of this project:", ...text.split("\n").map((l) => `  ${oneLine(l, 200)}`)] : []), () => []),
+		core.call("machines.status", { cwd: ctx.cwd }).then(({ work, text }) => (work.length ? elsewhere(text) : []), () => []),
 	]);
 	const mine = runs.filter((r) => owner(r) === here);
 	const waiting = mine.filter(pendingPatch);
@@ -342,6 +343,7 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 		`Files not committed: ${format.clean(files)}`,
 		...remote,
 		...list("Running:", mine.filter(isLive), 5),
+		...away,
 		...list("Failed, newest first:", mine.filter((r) => r.error), 3),
 		...list("Finished, newest first:", mine.filter((r) => !isLive(r) && !r.error), 3),
 		...(waiting.length ? [`Patches waiting for the user's decision: ${format.ids(waiting)}`] : []),

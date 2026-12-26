@@ -36,6 +36,17 @@ pub enum CiOn {
     Failed,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOn {
+    #[default]
+    Completed,
+    Succeeded,
+    Failed,
+    Cancelled,
+    ArtifactsVerified,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum When {
@@ -55,6 +66,11 @@ pub enum When {
     AfterRun {
         run: String,
     },
+    /// A separate variant prevents an older core from firing on any exit.
+    AfterOutcome {
+        run: String,
+        on: RunOn,
+    },
     /// When GitHub's checks of this commit end, the one checked out when it was set.
     Ci {
         on: CiOn,
@@ -70,7 +86,10 @@ impl When {
         matches!(self, Self::Every { .. } | Self::Daily { .. })
     }
     pub(super) fn event(&self) -> bool {
-        matches!(self, Self::AfterRun { .. } | Self::Ci { .. })
+        matches!(
+            self,
+            Self::AfterRun { .. } | Self::AfterOutcome { .. } | Self::Ci { .. }
+        )
     }
     /// The first due time after `t` of what follows a clock; none for an event or
     /// when none is left.
@@ -86,7 +105,7 @@ impl When {
                 })
             }
             Self::Daily { at, days } => Some(daily(at, days, t, offset)?),
-            Self::AfterRun { .. } | Self::Ci { .. } => None,
+            Self::AfterRun { .. } | Self::AfterOutcome { .. } | Self::Ci { .. } => None,
         })
     }
 }

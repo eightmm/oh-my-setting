@@ -54,6 +54,8 @@ busy() {
 	while IFS= read -r one; do
 		one=${one%/tree}
 		case " $DONE " in *" ${one##*/} "*) ;; *) return 0 ;; esac
+		# What it made of another dataset may lie there, ignored by Git.
+		[ -z "$SET" ] || [ ! -s "$one/set" ] || [ "$(cat "$one/set")" = "$SET" ] || return 0
 		[ ! -s "$one/slurm" ] || started
 		[ ! -s "$one/slurm" ] || slurmed
 		reran "$one"
@@ -216,6 +218,8 @@ enter() {
 		[ -z "$version" ] || [ "${version#v}" = "${wanted#v}" ] ||
 			no "$SET_PATH there says it is version $version, not $SET"
 		export OMS_DATASET=$SET_PATH OMS_DATASET_ID=$SET
+		export OMS_DATASET_CHECK=unchecked
+		[ -z "$version" ] || export OMS_DATASET_CHECK=checked
 	fi
 	prepare
 	claim || no "this run was given up before it started"
@@ -225,6 +229,7 @@ enter() {
 	printf '%s\n' "$me" >"$run/host" &&
 		printf '%s' "$tree" >"$run/tree" &&
 		printf '%s' "$SUB" >"$run/sub" &&
+		printf '%s' "$SET" >"$run/set" &&
 		printf '%s' "$rev $changed" >"$run/code" &&
 		printf ': >%q\n%s\n' "$run/began" "$JOB" >"$run/job" || unused "cannot write to $run"
 	# Where times are whole seconds, what it writes at once would seem to be from before.
@@ -308,6 +313,12 @@ report() {
 	say at "$(cat "$run/code")" "$(cut -d' ' -f1 "$run/host")" "$tree"
 }
 
+report_end() {
+	[ ! -e "$run/stopped" ] || say stopped
+	say ran $(times)
+	say end "$(cat "$run/exit")"
+}
+
 follow() {
 	began=$SECONDS
 	at=$FROM
@@ -321,8 +332,7 @@ follow() {
 			tail -c "+$((at + 1))" "$run/out" | head -c "$((size - at))"
 			at=$size
 		elif [ -n "$ended" ]; then
-			say ran $(times)
-			say end "$(cat "$run/exit")"
+			report_end
 			return
 		elif lost; then
 			say lost
@@ -350,11 +360,11 @@ refuse() {
 quiet() {
 	local all code
 	# Every user can read a command line there, and only its owner the environment.
-	all=$(OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
+	all=$(set -o pipefail; OMS_RUN=$ID SETUP=$SETUP timeout 60 bash -lc 'eval "$SETUP"
 		unset SETUP SLURM_CLUSTERS "${!SQUEUE_@}" "${!SACCT_@}" "${!SINFO_@}"
 		export SLURM_TIME_FORMAT=%s
 		printf "\036"
-		exec "$@"' oms "$@" 2>&1)
+		exec "$@"' oms "$@" 2>&1 | head -c 4194305)
 	code=$?
 	case $all in
 	*$'\036'*) printf '%s' "${all#*$'\036'}" ;;
@@ -464,7 +474,7 @@ graphics() {
 			case $one in *', Enabled') fact divided "${one%%,*}" ;; esac
 		done < <(printf '%s' "$rows" | head -n 64)
 		smi
-		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
+		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA [UMD ]*Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
 		return
 		;;
 	*'No devices were found'*) fact gpus none '' && return ;;
@@ -489,11 +499,15 @@ software() {
 	quiet bash -c 'printf "tools\037read\n"
 	for tool in git flock rsync python3 uv gcc nvcc sbatch squeue sacct; do
 		path=$(command -v "$tool") || path=
-		[ -n "$path" ] || [ "$tool" != nvcc ] || [ ! -x /usr/local/cuda/bin/nvcc ] || path=/usr/local/cuda/bin/nvcc
+		aside=
+		[ -n "$path" ] || [ "$tool" != nvcc ] || [ ! -x /usr/local/cuda/bin/nvcc ] || {
+			path=/usr/local/cuda/bin/nvcc
+			aside=" in /usr/local/cuda/bin, not in PATH"
+		}
 		[ -n "$path" ] || continue
 		case $tool in
 		sbatch | squeue | sacct) version= ;;
-		nvcc) version=$(timeout 10 "$path" --version 2>/dev/null | sed -n "s/.*release \([0-9.]*\).*/\1/p") ;;
+		nvcc) version=$(timeout 10 "$path" --version 2>/dev/null | sed -n "s/.*release \([0-9.]*\).*/\1/p")$aside ;;
 		*) version=$(timeout 10 "$tool" --version 2>/dev/null </dev/null | grep -o "[0-9][0-9]*\.[0-9][0-9.]*" | head -n 1) ;;
 		esac
 		printf "tool\037%s\037%s\n" "$tool" "$version"
@@ -543,19 +557,20 @@ datasets() {
 queue() {
 	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
 		Partition NumNodes MaxNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
-		TimeLimit SubmitTime StartTime EndTime exit_code Account Reason WorkDir StdOut Name)")
+		TimeLimit SubmitTime StartTime EndTime exit_code Account Reason WorkDir StdOut StdErr Name)")
 	code=$?
 	say queue
 	printf '%s\n' "$rows"
 	[ $code = 0 ] || return $code
-	# What the queue has forgotten is asked of the accounting, once and by name.
-	gone=
-	for id in $JOBS; do
-		case $'\n'$rows in *$'\n'"$id"$'\x1f'*) ;; *) gone=$gone,$id ;; esac
-	done
+	# Completed allocations need their step results, even while they remain in
+	# the queue. One bounded query for those and the jobs it has forgotten.
+	[ -n "$JOBS" ] || return 0
+	gone=$(awk -F '\037' -v ids="$JOBS" '
+		$1 ~ /^[0-9]+$/ && $5 != "COMPLETED" { busy[$1] = 1 }
+		END { n=split(ids, a, " "); for (i=1;i<=n;i++) if (!busy[a[i]]) printf ",%s",a[i] }' <<<"$rows")
 	[ -n "$gone" ] || return 0
-	if rows=$(quiet sacct -X -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
-		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName); then
+	if rows=$(quiet sacct -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
+		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName,DerivedExitCode); then
 		say history
 	else
 		# Out of reach, it cannot say that a job is forgotten. Switched off, it never will.
@@ -628,7 +643,7 @@ how() {
 		# One that ended is listed for a while too: it counts as gone.
 		state=$(printf '%s\n' "$jobs_now" | awk -v id="$id" \
 			'$2 ~ /^(BOOT_FAIL|CANCELLED|COMPLETED|DEADLINE|FAILED|NODE_FAIL|OUT_OF_MEMORY|PREEMPTED|REVOKED|TIMEOUT)$/ { next }
-			$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { print $2; exit }')
+			$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { s = $2; if (s != "PENDING") exit } END { print s }')
 		if [ -z "$jobs_known" ]; then
 			echo 'job?'
 		elif [ -n "$state" ]; then
@@ -868,6 +883,7 @@ state)
 	for one in $RUNS; do
 		run=$base/$one home=$base/${one%%/*}
 		if [ -e "$run/exit" ]; then
+			[ ! -e "$run/stopped" ] || say run "${one##*/}" stopped
 			say run "${one##*/}" "$(cat "$run/exit")" $(times)
 		elif [ -e "$run/pid" ]; then
 			began=$SECONDS
@@ -923,8 +939,7 @@ follow)
 stop)
 	found
 	[ ! -e "$run/exit" ] || {
-		say ran $(times)
-		say end "$(cat "$run/exit")"
+		report_end
 		exit 0
 	}
 	began=$SECONDS
@@ -947,8 +962,7 @@ stop)
 	done
 	! alive || no "some of it cannot be ended: $(members | tr '\n' ' ')"
 	[ -e "$run/exit" ] || echo 143 >"$run/exit"
-	say ran $(times)
-	say end "$(cat "$run/exit")"
+	report_end
 	;;
 get)
 	found
@@ -1078,22 +1092,19 @@ get)
 		need=$((need + ${now% *} - offset))
 	done
 	[ "$need" -le "$ROOM" ] || no "$(((need >> 20) + 1)) MB are to come, and the disk here has room for $((ROOM >> 20)) MB"
-	hash=() sums=()
+	sums=()
 	for at in "${!send[@]}"; do
 		one=${send[at]} offset=${offsets[at]}
 		size=${sent[$one]% *}
 		say file ${sent[$one]} "$offset" "$one"
 		[ "$offset" -ge "$size" ] || tail -c "+$((offset + 1))" -- "$one" | head -c "$((size - offset))"
-		# A large file is read a second time only where two connections made it.
-		[ "$size" -gt $((200 << 20)) ] && [ "$offset" = 0 ] || hash+=("$at")
 	done
 	# From `/`, where no setting of a repository counts.
 	at=0
 	while IFS= read -r one; do
-		sums[hash[at]]=$one
+		sums[at]=$one
 		at=$((at + 1))
-	done < <(for at in "${hash[@]}"; do
-		one=${send[at]}
+	done < <(for one in "${send[@]}"; do
 		[ "${one:0:1}" = / ] || one=$PWD/$one
 		printf '%s\n' "$one"
 	done | git -C / hash-object --no-filters --stdin-paths 2>/dev/null)

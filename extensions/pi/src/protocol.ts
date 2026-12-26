@@ -65,6 +65,7 @@ export type NoteAssessment = { confidence: "user_backed" | "inferred" | "recheck
 
 export const SCHEDULE_STATES = ["active", "paused", "done", "cancelled", "expired", "failed"] as const;
 export const SCHEDULE_OUTCOMES = ["reminded", "starting", "started", "ended", "skipped", "refused", "not_needed", "lost"] as const;
+export const RUN_CONDITIONS = ["completed","succeeded","failed","cancelled","artifacts_verified"] as const;
 export const DAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"] as const;
 
 /** When a schedule fires; times are seconds since the epoch, `daily` the local clock's `HH:MM`. */
@@ -73,6 +74,7 @@ export type When =
 	| { kind: "every"; minutes: number; from: number }
 	| { kind: "daily"; at: string; days: (typeof DAYS)[number][] }
 	| { kind: "after_run"; run: string }
+    | { kind: "after_outcome"; run: string; on: (typeof RUN_CONDITIONS)[number] }
 	| { kind: "ci"; on: "done" | "failed"; commit: string };
 
 export interface Fire {
@@ -118,6 +120,7 @@ export interface ScheduleRequest {
 	daily?: string;
 	days?: (typeof DAYS)[number][];
 	after_run?: string;
+	after_condition?: (typeof RUN_CONDITIONS)[number];
 	ci?: "done" | "failed";
 	until?: string | number;
 	remind?: string;
@@ -568,6 +571,7 @@ export interface Work {
 	changed: number;
 	/** Files and submodules that did not go along. This and the next seven are absent from older cores. */
 	left_out?: number;
+	cancelled?: boolean;
 	/** The same job, which had not ended when the user asked for another. */
 	again_of?: string | null;
 	/** Both by that machine's clock. */
@@ -587,6 +591,8 @@ export interface Work {
 		held: boolean;
 		/** Slurm's words, such as `RUNNING` or, for an array, `2 RUNNING, 1 PENDING`. */
 		state: string;
+		/** When it said so, by the cluster's clock, as `began_at` is. */
+		asked_at?: number | null;
 		rows: { reason: string | null; gpus: number | null; gpu_type?: string | null; output: string | null }[];
 	} | null;
 	/** What `--data` gave it; `checked` when the dataset itself names that version. */

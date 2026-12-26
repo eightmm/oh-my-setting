@@ -13,7 +13,7 @@ use crate::{
     types::{Failure, FailureKind, Result},
 };
 use serde::{Deserialize, Serialize};
-use std::{fs::File, path::Path, time::Duration};
+use std::{collections::BTreeSet, fs::File, path::Path, time::Duration};
 use tokio::time::Instant;
 
 /// Looks that have to agree before something uncertain counts.
@@ -21,6 +21,8 @@ pub(super) const SURE: u32 = 3;
 /// How long a submission waits for another. What a display's look settles takes less.
 const TURN: Duration = Duration::from_secs(30);
 const BRIEF: Duration = Duration::from_secs(20);
+/// More than a slow cluster takes for its login files, its queue and its accounting.
+const LONG: Duration = Duration::from_secs(150);
 /// Seconds after which a start nobody heard of is given up.
 const GIVEN_UP: i64 = 2 * 3600;
 
@@ -114,6 +116,127 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
     cache::gave_up::<Found>(store, &shared(&link), error);
 }
 
+/// Looks for the schedules that wait for the end of these runs, at each machine once and side
+/// by side, where no session looked lately. Waits for them as long as `patience`: one that
+/// hangs must not hold the other schedules. A look that takes longer goes on by itself.
+pub(crate) async fn glance(store: &Store, cfg: &Config, runs: &[String], patience: Duration) {
+    let live = runs.iter().filter_map(|id| load(store, id).ok());
+    let names = live.filter(Record::live).map(|r| r.machine);
+    let looks = names
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|name| {
+            let machine = machines::known(cfg, &name).ok().filter(|m| m.enabled)?;
+            let (store, machine) = (store.clone(), machine.clone());
+            Some(tokio::spawn(async move {
+                let link = Link::new(&store, &name, &machine);
+                let look = look(&link, false, 2 * super::PACE);
+                if tokio::time::timeout(LONG, look).await.is_err() {
+                    let error = Failure::new(FailureKind::Timeout, "no answer in time");
+                    cache::gave_up::<Found>(&store, &shared(&link), error);
+                }
+            }))
+        });
+    let looks: Vec<_> = looks.collect();
+    let until = Instant::now() + patience.min(LONG);
+    for look in looks {
+        let _ = tokio::time::timeout_at(until, look).await;
+    }
+}
+
+/// Strict one-shot conditions must not rely on a successful submission that
+/// Slurm has already requeued. Ask once per machine, outside the schedule lock.
+pub(crate) async fn confirmed(
+    store: &Store,
+    cfg: &Config,
+    watched: std::collections::BTreeMap<String, bool>,
+    patience: Duration,
+) -> std::collections::HashMap<String, i64> {
+    let mut machines = std::collections::BTreeMap::new();
+    for (id, artifacts) in watched {
+        if let Ok(record) = load(store, &id)
+            && !record.live()
+        {
+            machines
+                .entry(record.machine.clone())
+                .or_insert_with(Vec::new)
+                .push((record, artifacts));
+        }
+    }
+    let mut set = tokio::task::JoinSet::new();
+    for (name, records) in machines {
+        let Some(machine) = cfg.machines.get(&name).filter(|m| m.enabled).cloned() else {
+            continue;
+        };
+        let store = store.clone();
+        set.spawn(async move {
+            let mut confirmed = Vec::new();
+            let link = Link::new(&store, &name, &machine);
+            let jobs = records
+                .iter()
+                .filter(|(r, _)| link.holds(r))
+                .filter_map(|(r, _)| r.slurm.as_ref()?.job.as_deref())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let latest = if jobs.is_empty() {
+                None
+            } else {
+                ask(&link, "", "", &jobs, "1")
+                    .await
+                    .ok()
+                    .filter(|f| !f.blind)
+            };
+            for (mut r, collect) in records {
+                if !link.holds(&r) {
+                    continue;
+                }
+                if r.slurm.is_some() {
+                    let Some(reading) = latest.as_ref() else {
+                        continue;
+                    };
+                    let before = r.attempt();
+                    if !reading.jobs.iter().any(|j| r.owns(j)) || !learn(&mut r, reading) {
+                        continue;
+                    }
+                    if before != r.attempt() || r.live() {
+                        r.seen_at = crate::now();
+                        if save(&store, &r).is_ok() {
+                            unread(&store, &r.id);
+                        }
+                        continue;
+                    }
+                    let Some(attempt) = r.attempt() else { continue };
+                    let Ok(stored) = load(&store, &r.id) else {
+                        continue;
+                    };
+                    if stored.progress != r.progress
+                        || stored.cancelled != r.cancelled
+                        || stored.attempt() != Some(attempt)
+                    {
+                        continue;
+                    }
+                    confirmed.push((r.id.clone(), attempt));
+                }
+                if collect
+                    && r.progress == Progress::Ended(0)
+                    && super::fetch::owed(&store, &r) == Some(0)
+                {
+                    super::finish(&link, &r, false, true, &mut |_| {}).await;
+                }
+            }
+            confirmed
+        });
+    }
+    let mut all = std::collections::HashMap::new();
+    let until = Instant::now() + patience.min(LONG);
+    while let Ok(Some(found)) = tokio::time::timeout_at(until, set.join_next()).await {
+        if let Ok(found) = found {
+            all.extend(found);
+        }
+    }
+    all
+}
+
 /// The name of the reading of a machine that every session shares.
 fn shared(link: &Link<'_>) -> String {
     cache::name("machine", &[link.name, link.machine.host(link.name)])
@@ -185,6 +308,7 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
         control(link, record, "scancel").await?;
         let why = format!("job {job} was cancelled before it started: {why}");
         record.progress = Progress::Never;
+        record.cancelled = stopping;
         record.because(&why);
         save(link.store, record)?;
         return Err(Failure::new(FailureKind::LimitReached, why));
@@ -236,6 +360,8 @@ pub(super) struct Found {
     /// Commands that run on the computer that answered.
     #[serde(default)]
     alive: Vec<String>,
+    #[serde(default)]
+    stopped: Vec<String>,
     /// Commands that had not begun, and cannot any more.
     #[serde(default)]
     never: Vec<String>,
@@ -294,6 +420,7 @@ async fn ask(
     let (mut found, mut ended) = (Found::default(), None);
     let mut said = |line: &str| match word(line) {
         Word::Run(id, how, _) if how == "alive" => found.alive.push(id),
+        Word::Run(id, how, _) if how == "stopped" => found.stopped.push(id),
         Word::Run(id, how, _) if how == "never" => found.never.push(id),
         Word::Run(id, how, span) => found.runs.push((id, how.parse().ok(), span)),
         Word::Clock(at) => found.clock = Some(at),
@@ -315,7 +442,26 @@ async fn ask(
     found.queued = jobs.len();
     found.jobs = jobs;
     found.odd = odd;
-    found.jobs.extend(slurm::history(text("history")));
+    for job in slurm::history(text("history")) {
+        // Only decorate a matching queue entry with data from this submission.
+        // Retain the authoritative queue membership used for cancellation.
+        if let Some(row) = found.jobs[..found.queued]
+            .iter_mut()
+            .find(|r| r.id == job.id && r.task == job.task)
+        {
+            if row.phase() == Phase::Done
+                && job.phase() == Phase::Done
+                && job.submitted_at.is_some()
+                && job.submitted_at == row.submitted_at
+                && row.directory == job.directory
+            {
+                row.derived_exit = job.derived_exit;
+                row.failed_steps = job.failed_steps;
+            }
+        } else if !found.jobs[..found.queued].iter().any(|r| r.id == job.id) {
+            found.jobs.push(job);
+        }
+    }
     Ok(found)
 }
 
@@ -375,6 +521,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         let mine = found.runs.iter().find(|(id, ..)| *id == record.id);
         if let Some((_, code, span)) = mine {
             record.progress = code.map_or(Progress::Lost, Progress::Ended);
+            record.cancelled = found.stopped.contains(&record.id);
             record.ran(*span);
         } else if found.alive.contains(&record.id) {
             record.progress = Progress::Running;
@@ -429,6 +576,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         }
     };
     record.progress = Progress::Running;
+    record.cancelled = false;
     record.why = None;
     let worst = states.keys().map(|(phase, _)| *phase);
     if !rows.iter().any(|r| r.live()) {
@@ -446,6 +594,41 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         {
             worst = Phase::Failed;
         }
+        let mut step_code = None;
+        if worst == Phase::Done {
+            for row in &rows {
+                let Some(derived) = row.derived_exit.filter(|_| row.exit.is_some()) else {
+                    slurm.state.push_str("; step accounting unknown");
+                    worst = Phase::Unknown;
+                    break;
+                };
+                let required = row.failed_steps.iter().find(|(step, _, _)| {
+                    !step
+                        .parse::<u32>()
+                        .is_ok_and(|id| slurm.optional_steps.contains(&id))
+                });
+                if let Some((step, state, (code, signal))) = required {
+                    slurm
+                        .state
+                        .push_str(&format!("; step {step} {state} ({code}:{signal})"));
+                    step_code = Some(*code);
+                    worst = Phase::Failed;
+                    break;
+                }
+                // A nonzero aggregate without matching optional step evidence
+                // cannot be excused by a successful batch script.
+                if derived != (0, 0)
+                    && !row.failed_steps.iter().any(|(_, _, code)| *code == derived)
+                {
+                    slurm
+                        .state
+                        .push_str(&format!("; DerivedExitCode {}:{}", derived.0, derived.1));
+                    step_code = Some(derived.0);
+                    worst = Phase::Failed;
+                    break;
+                }
+            }
+        }
         // The accounting may lag behind, and Slurm may start a job again. While the queue
         // still lists some of an array, nobody has asked the accounting for the rest.
         let sure = !matches!(worst, Phase::Unknown | Phase::Broken);
@@ -460,7 +643,9 @@ fn learn(record: &mut Record, found: &Found) -> bool {
                 .iter()
                 .filter_map(|r| r.exit)
                 .map(|(code, _)| code)
+                .chain(step_code)
                 .max();
+            record.cancelled = worst == Phase::Cancelled;
             record.progress = match worst {
                 Phase::Done => Progress::Ended(0),
                 Phase::Unknown => Progress::Lost,
@@ -476,7 +661,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         slurm.unsure = 0;
     }
     // Only the queue names the file of the output, and it forgets a job in minutes.
-    let named = |row: &Job| before.iter().find(|b| b.task == row.task)?.output.clone();
+    let named = |row: &Job| before.iter().find(|b| b.task == row.task);
     let rows = rows.into_iter().map(|row| newer(row).unwrap_or(row));
     // Of all tasks, not only of the rows that are kept.
     let began = rows.clone().filter_map(|r| r.started_at).min();
@@ -484,9 +669,9 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     slurm.rows = rows
         .take(MOST_ROWS)
         .map(|row| Job {
-            output: row.output.clone().or_else(|| named(row)),
-            gpu_type: (row.gpu_type.clone())
-                .or_else(|| before.iter().find(|b| b.task == row.task)?.gpu_type.clone()),
+            output: (row.output.clone()).or_else(|| named(row)?.output.clone()),
+            errors: (row.errors.clone()).or_else(|| named(row)?.errors.clone()),
+            gpu_type: (row.gpu_type.clone()).or_else(|| named(row)?.gpu_type.clone()),
             ..row.clone()
         })
         .collect();
@@ -633,6 +818,8 @@ mod tests {
             id: "101".into(),
             task: Some(task.into()),
             state: state.into(),
+            exit: Some((0, 0)),
+            derived_exit: Some((0, 0)),
             ..Job::default()
         };
         let observe = |record: &mut Record, jobs| {
@@ -772,6 +959,7 @@ mod tests {
                 id: "7".into(),
                 state: state.into(),
                 exit,
+                derived_exit: Some((0, 0)),
                 started_at,
                 ended_at,
                 ..Job::default()

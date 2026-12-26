@@ -1,6 +1,6 @@
 //! Durable remote runs and their retention.
 
-use super::{Progress, Record, seen, storage};
+use super::{Collected, Progress, Record, fetch::collected, seen, storage};
 use crate::{
     store::{Store, write_atomic},
     types::{Action, Failure, FailureKind, Happened, Mode, Result, RunRecord, RunStatus},
@@ -48,6 +48,12 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
         record.progress = done.progress;
         (record.began_at, record.ended_at) = (done.began_at, done.ended_at);
         record.why.clone_from(&done.why);
+    }
+    if before
+        .as_ref()
+        .is_some_and(|b| b.cancelled && record.slurm.is_none())
+    {
+        record.cancelled = true;
     }
     let (to, error) = outcome(&record);
     run.revise(to);
@@ -115,6 +121,10 @@ pub(super) fn outcome(record: &Record) -> (RunStatus, Option<Failure>) {
     match record.progress {
         Progress::Unknown => (RunStatus::Starting, None),
         Progress::Running => (RunStatus::Running, None),
+        Progress::Ended(_) | Progress::Never if record.cancelled => (
+            RunStatus::Cancelled,
+            failed(FailureKind::Cancelled, "cancelled".into()),
+        ),
         Progress::Ended(0) => (RunStatus::Succeeded, None),
         Progress::Ended(code) => (
             RunStatus::Failed,
@@ -153,10 +163,13 @@ pub fn records(store: &Store) -> Vec<Record> {
     all
 }
 
-/// Ended ones make room; one that may still run is kept, whatever its age.
+/// Ended ones make room; one that may still run is kept, whatever its age, and one whose
+/// named results are not here for five times as many others.
 pub(super) fn prune(store: &Store) {
-    let old = records(store).into_iter().skip(MOST_RECORDS);
-    for old in old.filter(|r| !r.live()) {
+    let old = records(store).into_iter().enumerate().skip(MOST_RECORDS);
+    let owed = |r: &Record| collected(store, r).is_some_and(|c| c != Collected::Complete);
+    let old = old.filter(|(at, r)| !r.live() && (*at >= 5 * MOST_RECORDS || !owed(r)));
+    for (_, old) in old {
         let _ = discard(store, &old.id);
     }
     // What an interrupted start or fetch has left.

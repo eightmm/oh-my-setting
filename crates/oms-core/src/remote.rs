@@ -21,13 +21,15 @@ use tokio::time::Instant;
 mod accounting;
 pub mod facts;
 mod fetch;
+mod preflight;
 mod records;
 pub mod storage;
 mod transport;
 
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
+pub(crate) use accounting::{confirmed, glance};
 use fetch::collect;
-pub use fetch::{Collected, fetch, kept};
+pub use fetch::{Collected, fetch, file, kept, results};
 pub use records::{forget, load, records};
 use records::{prune, save};
 pub(crate) use transport::Contact;
@@ -43,7 +45,7 @@ const TRIES: u32 = 3;
 /// Seconds between two looks at what lives on a machine.
 const PACE: i64 = 120;
 /// How long a display waits for an answer.
-const SOON: Duration = Duration::from_secs(8);
+pub(crate) const SOON: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "code")]
@@ -116,8 +118,17 @@ pub struct Record {
     /// is not about this run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
+    /// Actual tree sent, which may differ from both HEAD and the private working tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     #[serde(default, skip_serializing_if = "none")]
     pub results_max_mb: u64,
+    #[serde(default)]
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
 }
 
 /// The dataset of a run.
@@ -147,6 +158,8 @@ fn none(n: &u64) -> bool {
 pub struct Submitted {
     /// Slurm's number on that cluster; another cluster may have the same.
     pub job: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    optional_steps: Vec<u32>,
     /// Not released yet: nobody has compared it with the user's limits.
     pub held: bool,
     /// Slurm's words, such as `RUNNING` or, for an array, `2 RUNNING, 1 PENDING`.
@@ -215,16 +228,44 @@ impl Submitted {
 }
 
 impl Record {
+    pub(crate) fn attempt(&self) -> Option<i64> {
+        self.slurm
+            .as_ref()?
+            .rows
+            .iter()
+            .filter_map(|r| r.submitted_at)
+            .max()
+    }
+
+    pub(crate) fn artifacts_verified(&self, store: &Store) -> bool {
+        !self.required.is_empty()
+            && self.progress == Progress::Ended(0)
+            && fetch::collected(store, self) == Some(Collected::Complete)
+    }
+
     pub fn live(&self) -> bool {
         matches!(self.progress, Progress::Running | Progress::Unknown)
     }
     /// How long it ran, by one clock: that machine's, or, where nobody could read
     /// that, this one's until somebody looked.
     pub fn secs(&self) -> i64 {
-        let there = self.ended_at.zip(self.began_at);
-        let there = there.map(|(end, start)| end - start);
-        there.unwrap_or(self.seen_at - self.started_at).max(0)
+        let least = (self.seen_at - self.started_at).max(0);
+        self.ran_for().unwrap_or(least)
     }
+
+    /// The same where it is known, by the clock there or Slurm's: a job's time in the queue
+    /// is no part of it. None before its end, and of one that nobody saw end.
+    pub fn ran_for(&self) -> Option<i64> {
+        if !matches!(self.progress, Progress::Ended(_)) {
+            return None;
+        }
+        let there = self.ended_at.zip(self.began_at);
+        let there = there.map(|(end, start)| (end - start).max(0));
+        let rows = self.slurm.iter().flat_map(|s| &s.rows);
+        let slurm = rows.filter_map(|j| slurm::seconds(&j.elapsed)).max();
+        there.or(slurm.and_then(|s| s.try_into().ok()))
+    }
+
     /// An end before the start is no end.
     fn ran(&mut self, (began, ended): Span) {
         self.began_at = began;
@@ -290,6 +331,8 @@ pub struct Asked<'a> {
     pub within: Option<&'a str>,
     /// The command is what `sbatch` gets.
     pub submit: bool,
+    pub optional_steps: &'a [u32],
+    pub requirements: &'a [String],
     /// Also when the same job waits or runs already.
     pub again: bool,
     /// `SET@VERSION`, registered there.
@@ -329,6 +372,14 @@ pub fn sh(text: &str) -> String {
         return text.into();
     }
     format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The words of a command as one line for a shell: a single one is taken as it is.
+pub fn line(words: &[String]) -> String {
+    match words {
+        [line] => line.clone(),
+        words => words.iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "),
+    }
 }
 
 pub struct Link<'a> {
@@ -379,6 +430,12 @@ pub async fn start(
     asked: &Asked<'_>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
+    let guard = preflight::guards(asked)?;
+    if asked.optional_steps.len() > 32 || (!asked.optional_steps.is_empty() && !asked.submit) {
+        return Err(Failure::invalid(
+            "at most 32 optional step indices, only for Slurm",
+        ));
+    }
     let barred = Project::load(asked.cwd)?.bars(asked.machine);
     let machine = machines::allowed(cfg, asked.machine, barred)?;
     let set_path = match asked.data {
@@ -444,8 +501,22 @@ pub async fn start(
         None => ("-".into(), "none".into()),
     };
     let results = cfg.results(&project);
-    let patterns = results.iter().flat_map(|r| &r.files);
-    let patterns = patterns.map(|p| p.replace("$OMS_RUN", &id)).collect();
+    let expand = |p: &String| p.replace("$OMS_RUN", &id);
+    let required: Vec<_> = results
+        .iter()
+        .flat_map(|r| &r.required)
+        .map(expand)
+        .collect();
+    let patterns = results
+        .iter()
+        .flat_map(|r| &r.files)
+        .map(expand)
+        .chain(required.iter().cloned())
+        .collect();
+    let tree = match &code {
+        Some(c) if results.is_some() => Some(workspace::tree(&c.repo, &c.commit).await?),
+        _ => None,
+    };
     let mut record = Record {
         id,
         machine: asked.machine.into(),
@@ -462,7 +533,10 @@ pub async fn start(
         directory: None,
         computer: None,
         device: Link::new(store, asked.machine, machine).device(),
-        slurm: asked.submit.then(Submitted::default),
+        slurm: asked.submit.then(|| Submitted {
+            optional_steps: asked.optional_steps.to_vec(),
+            ..Submitted::default()
+        }),
         left_out: code
             .as_ref()
             .map_or(0, |c| c.left_out.len() + c.submodules.len()),
@@ -478,7 +552,15 @@ pub async fn start(
             checked: false,
         }),
         results: patterns,
+        required,
+        tree,
         results_max_mb: results.map_or(0, |r| r.max_mb),
+        cancelled: false,
+        requirements: asked
+            .requirements
+            .iter()
+            .map(|r| scrub::redact(r).into_owned())
+            .collect(),
     };
     // What was asked for: without code of here, `commit` is what was found there.
     fn same(r: &Record) -> impl PartialEq {
@@ -494,14 +576,22 @@ pub async fn start(
     let twin = twin
         .into_iter()
         .find(|r| same(r) == same(&record) && there(r));
-    if let Some(twin) = twin.filter(|_| asked.submit) {
-        if !asked.again {
+    if let Some(twin) = twin {
+        if !asked.submit {
+            // What is known of it may be old, so this is no reason to refuse.
+            on(Event::Note(format!(
+                "{0} started the same there and was not seen to end; `oms attach {0}` follows \
+                 it, --stop ends it",
+                twin.id
+            )));
+        } else if !asked.again {
             return Err(Failure::invalid(format!(
                 "the same job was submitted as {} and has not ended; --again submits another",
                 twin.id
             )));
+        } else {
+            record.again_of = Some(twin.id);
         }
-        record.again_of = Some(twin.id);
     }
     let setup = machine.setup.as_deref().unwrap_or_default();
     let command = match &machine.submit {
@@ -510,11 +600,12 @@ pub async fn start(
             let account = account.map(|a| format!("--account={} ", sh(a)));
             let account = account.unwrap_or_default();
             format!(
-                "printf '\\036'; sbatch --parsable --hold {account}{}",
+                "printf '\\036'; {}--parsable --hold {account}{}",
+                if guard.is_empty() { "sbatch " } else { &guard },
                 asked.command
             )
         }
-        _ => asked.command.into(),
+        _ => format!("{guard}{}", asked.command),
     };
     let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());
@@ -708,39 +799,45 @@ async fn outlast(
     }
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
-    let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
+    // Why it failed may be in a file of its own.
+    let errors = bad.clone().find_map(|r| r.errors.clone());
+    let files = [bad.chain(rows).find_map(|r| r.output.clone()), errors];
+    if files[0].is_none() {
         let why = "Slurm names the file of its output no more: it is in the directory of the job";
         on(Event::Note(why.into()));
-        return Ok(true);
-    };
-    let vars = [
-        ("DO", "tail"),
-        ("PROJECT", &*record.place),
-        ("ID", &*record.id),
-        ("FILE", &file),
-        ("MOST", "8000"),
-    ];
-    // The result is known; the output is an extra.
-    let mut named = false;
-    let mut bytes = |b: &[u8]| {
-        if !std::mem::replace(&mut named, true) {
-            on(Event::Note(format!("the end of {file}")));
-        }
-        on(Event::Output(b));
-        true
-    };
-    let mut why = None;
-    let mut said = |line: &str| {
-        if let Word::No(text) = word(line) {
-            why = Some(text);
-        }
-    };
-    let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
-    // On a compute node's own disk, nobody can read it later either.
-    if let Some(why) = why {
-        on(Event::Note(format!("its output cannot be shown: {why}")));
     }
-    Ok(matches!(contact, Ok(Contact::Said)))
+    let mut all = true;
+    for file in files.into_iter().flatten() {
+        let vars = [
+            ("DO", "tail"),
+            ("PROJECT", &*record.place),
+            ("ID", &*record.id),
+            ("FILE", &file),
+            ("MOST", "8000"),
+        ];
+        // The result is known; the output is an extra.
+        let mut named = false;
+        let mut bytes = |b: &[u8]| {
+            if !std::mem::replace(&mut named, true) {
+                on(Event::Note(format!("the end of {file}")));
+            }
+            on(Event::Output(b));
+            true
+        };
+        let mut why = None;
+        let mut said = |line: &str| {
+            if let Word::No(text) = word(line) {
+                why = Some(text);
+            }
+        };
+        let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
+        // On a compute node's own disk, nobody can read it later either.
+        if let Some(why) = why {
+            on(Event::Note(format!("its output cannot be shown: {why}")));
+        }
+        all &= matches!(contact, Ok(Contact::Said));
+    }
+    Ok(all)
 }
 
 /// Its output, or the end of a job's, and its named results reached the user here: what
@@ -784,6 +881,15 @@ pub async fn attach(
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
     let mut record = load(store, id)?;
+    // Said before anything connects: its machine may be away, or gone from the settings.
+    let here = fetch::brought(store, &record).filter(|_| !record.live());
+    let ended = record.seen_at;
+    let ended = matches!(record.progress, Progress::Ended(_)).then_some(ended);
+    here.iter().for_each(|text| on(Event::Note(text.clone())));
+    let on = &mut |event: Event<'_>| match &event {
+        Event::Note(text) if Some(text) == here.as_ref() => {}
+        _ => on(event),
+    };
     let name = record.machine.clone();
     let machine = machines::known(cfg, &name)?;
     let link = Link::new(store, &name, machine);
@@ -791,6 +897,8 @@ pub async fn attach(
     link.held(&record)?;
     let Some(slurm) = &record.slurm else {
         let done = follow(&link, &mut record, None, PATIENCE, on).await;
+        // One read again is no newer for it.
+        record.seen_at = ended.unwrap_or(record.seen_at);
         save(store, &record)?;
         done?;
         finish(&link, &record, true, true, on).await;
@@ -800,6 +908,7 @@ pub async fn attach(
         settle(&link, &mut record, PATIENCE, None, on).await?;
     }
     let sure = again(&link, &mut record, on).await?;
+    on(Event::About(&record));
     let shown = outlast(&link, &mut record, every, on).await?;
     finish(&link, &record, shown, sure, on).await;
     Ok(record)
@@ -874,6 +983,7 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
             &[],
             &mut |line| match word(line) {
                 Word::Ran(times) => span = times,
+                Word::Other if line == "stopped" => record.cancelled = true,
                 other => heard = Some(other),
             },
             &mut |_| true,
@@ -957,6 +1067,7 @@ async fn follow(
                         (events.lock().unwrap())(Event::About(&known));
                         met = Some(known);
                     }
+                    Word::Other if line == "stopped" => record.cancelled = true,
                     Word::Other => {}
                     Word::Ran(times) => span = Some(times),
                     Word::Checked => checked = true,

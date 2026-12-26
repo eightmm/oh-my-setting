@@ -566,6 +566,7 @@ impl Server {
             "hud_height": manager.cfg.hud.height,
             "hud_mouse": manager.cfg.hud.mouse,
             "bash": manager.cfg.bash,
+            "machines": !manager.cfg.machines.is_empty(),
             "goal_check_sandbox": manager.check_sandbox().await,
             // An extension not yet reloaded refuses a checked batch without it; goes with protocol 7.
             "batch_verify": true,
@@ -774,7 +775,7 @@ impl Server {
                 if let Some(name) = one {
                     all.retain(|m| m.name == name);
                 }
-                let rows: Vec<_> = work.iter().map(|r| machines::row(r, &all)).collect();
+                let rows: Vec<_> = work.iter().map(|r| machines::row(store, r, &all)).collect();
                 let here = machines::here(cfg, &project).filter(|_| one.is_none());
                 let text = machines::text(&all, &detail, &rows, here);
                 json!({"machines": all, "work": rows, "text": text, "again_secs": again})
@@ -992,9 +993,17 @@ impl Server {
         let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
         let mut facts = schedule::Facts::default();
         if let Some(run) = &add.after_run {
-            store
+            let source = store
                 .load(run)
                 .map_err(|_| Failure::invalid(format!("no run `{run}` to wait for")))?;
+            if add.after_condition == Some(schedule::RunOn::ArtifactsVerified)
+                && source.remote.is_none_or(|r| r.required.is_empty())
+            {
+                return Err(Failure::invalid(
+                    "artifacts_verified needs a remote run with required results",
+                )
+                .into());
+            }
         }
         if add.ci.is_some() {
             let here = github::here(Path::new(&add.cwd)).await?;

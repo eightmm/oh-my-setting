@@ -1,7 +1,7 @@
 {
   "protocol_version": 6,
   "methods": {
-    "initialize": ["bash", "batch_verify", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
+    "initialize": ["bash", "batch_verify", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "machines", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
     "providers.list": ["models", "providers"],
     "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],
@@ -94,17 +94,17 @@
     "until", "uses"
   ],
   "work": [
-    "again_of", "began_at", "changed", "changed_there", "command", "commit", "computer", "directory", "ended_at", "head", "id",
+    "again_of", "began_at", "cancelled", "changed", "changed_there", "command", "commit", "computer", "directory", "ended_at", "head", "id",
     "inside", "left_out", "machine", "place", "progress", "project", "repository", "seen_at", "slurm", "started_at", "why"
   ],
   "work_row": ["line", "phase"],
   "job": [
-    "account", "cpus", "directory", "elapsed", "ended_at", "exit", "gpu_type", "gpus", "id", "limit", "memory", "name", "nodes", "output",
+    "account", "cpus", "directory", "elapsed", "ended_at", "errors", "exit", "gpu_type", "gpus", "id", "limit", "memory", "name", "nodes", "output",
     "partition", "reason", "started_at", "state", "submitted_at", "task"
   ],
   "cluster": ["accounting", "detail", "name", "observed_at", "status"],
   "cluster_job": [
-    "elapsed", "exit", "gpu_type", "gpus", "id", "left", "machine", "name", "oms", "output", "part", "partition", "phase",
+    "elapsed", "errors", "exit", "gpu_type", "gpus", "id", "left", "machine", "name", "oms", "output", "part", "partition", "phase",
     "reason", "state", "submitted_at", "task"
   ],
   "memory": [

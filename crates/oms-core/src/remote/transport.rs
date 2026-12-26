@@ -122,6 +122,8 @@ fn refused(stderr: &str) -> Option<State> {
         Some(State::LoginRequired)
     } else if line.starts_with("ssh: connect to host ")
         || line.starts_with("ssh: Could not resolve hostname ")
+        // Its jump host answers, and does not reach it. Older clients say more after it.
+        || stderr.lines().any(|l| l.trim() == "stdio forwarding failed")
     {
         Some(State::Unreachable)
     } else if line == EATEN {
@@ -260,9 +262,9 @@ impl<'a> Link<'a> {
         }
         let heard = heard.load(Relaxed);
         if !heard && let Some(state) = refused(&words) {
-            let line = words.lines().last().unwrap_or_default().to_string();
-            machines::met(self.store, self.name, state, Some(line.clone()));
-            return Ok(Contact::Refused(state, line));
+            let why = scrub::tail(&words, 300).to_string();
+            machines::met(self.store, self.name, state, Some(why.clone()));
+            return Ok(Contact::Refused(state, why));
         }
         let why = match exit.end {
             End::Cancelled => "it connects but does not answer".into(),

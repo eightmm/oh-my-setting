@@ -652,7 +652,7 @@ test("a first reminder reaches real Pi without listing schedules and is acknowle
 	const { requests, close } = await model(r.home, (turn) => {
 		if (turn !== 1) return `turn ${turn}`;
 		const result = execFileSync(binary, ["--json", "run", "--provider", "codex", "fixture"], { cwd: r.repo, encoding: "utf8", timeout: 15_000 });
-		return [["oms_schedule", { action: "add", after_run: JSON.parse(result).run.id, remind: "check the measurement" }]];
+		return [["oms_schedule", { action: "add", after_run: JSON.parse(result).run.id, after_condition: "succeeded", remind: "check the measurement" }]];
 	});
 	const dir = join(r.home, "sessions");
 	const launch = (...more: string[]) => start(r.repo, "--model", "local/local", "--session-dir", dir, ...more);

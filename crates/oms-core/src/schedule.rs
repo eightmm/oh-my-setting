@@ -29,7 +29,7 @@ mod dispatch;
 mod timer;
 
 use clock::clock;
-pub use clock::{CiOn, Day, Offset, When, local_offset, moment};
+pub use clock::{CiOn, Day, Offset, RunOn, When, local_offset, moment};
 pub use dispatch::{Going, Seen, Start, claim, quiet, tick};
 use dispatch::{next_look, pass};
 pub(crate) use timer::hand_over;
@@ -307,6 +307,8 @@ pub struct Add {
     #[serde(default)]
     pub days: Vec<Day>,
     pub after_run: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub after_condition: Option<RunOn>,
     pub ci: Option<CiOn>,
     #[serde(skip_serializing)]
     pub until: Option<Moment>,
@@ -371,6 +373,9 @@ fn new_id() -> String {
 /// The schedule a request would store; nothing is stored.
 pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule> {
     let cwd = crate::directory(&add.cwd)?;
+    if add.after_condition.is_some() && add.after_run.is_none() {
+        return Err(Failure::invalid("after_condition needs after_run"));
+    }
     let given = [
         add.at.is_some(),
         add.in_minutes.is_some(),
@@ -427,7 +432,13 @@ pub fn plan(add: Add, facts: Facts, now: i64, offset: Offset) -> Result<Schedule
             days,
         }
     } else if let Some(run) = &add.after_run {
-        When::AfterRun { run: run.clone() }
+        match add.after_condition.unwrap_or_default() {
+            RunOn::Completed => When::AfterRun { run: run.clone() },
+            on => When::AfterOutcome {
+                run: run.clone(),
+                on,
+            },
+        }
     } else {
         let on = add.ci.unwrap_or(CiOn::Done);
         let commit = facts

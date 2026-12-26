@@ -46,6 +46,7 @@ fn look(
             now,
             agents: true,
             run,
+            confirmed: &HashMap::new(),
             checks: &checks,
             offset: &new_york,
         },
@@ -233,6 +234,9 @@ fn recovering(_: &str) -> Result<Option<Going>> {
         status: RunStatus::Interrupted,
         live: false,
         why: None,
+        artifacts_verified: false,
+        slurm: false,
+        attempt: None,
         orphan: true,
     }))
 }
@@ -302,6 +306,7 @@ fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
         now: now + 600,
         agents: false,
         run: &nobody,
+        confirmed: &HashMap::new(),
         checks: &checks,
         offset: &new_york,
     };
@@ -324,6 +329,9 @@ fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
             status: RunStatus::Running,
             live: true,
             why: None,
+            artifacts_verified: false,
+            slurm: false,
+            attempt: None,
             orphan: false,
         }))
     };
@@ -380,6 +388,9 @@ fn agent_work_is_claimed_once_and_skipped_for_as_long_as_its_run_goes() {
             status: RunStatus::Succeeded,
             live: false,
             why: None,
+            artifacts_verified: false,
+            slurm: false,
+            attempt: None,
             orphan: false,
         }))
     };
@@ -435,6 +446,9 @@ fn approval_events_and_expiry() {
             status: RunStatus::Running,
             live: true,
             why: None,
+            artifacts_verified: false,
+            slurm: false,
+            attempt: None,
             orphan: false,
         }))
     };
@@ -445,6 +459,9 @@ fn approval_events_and_expiry() {
             status: RunStatus::Failed,
             live: false,
             why: None,
+            artifacts_verified: false,
+            slurm: false,
+            attempt: None,
             orphan: false,
         }))
     };
@@ -461,6 +478,7 @@ fn approval_events_and_expiry() {
         now,
         agents: false,
         run: &going,
+        confirmed: &HashMap::new(),
         checks: &HashMap::new(),
         offset: &new_york,
     };
