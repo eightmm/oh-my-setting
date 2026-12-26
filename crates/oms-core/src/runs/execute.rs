@@ -29,6 +29,7 @@ impl Manager {
                 "local-only: refused a non-local worker",
             ));
         }
+        let began = std::time::SystemTime::now();
         let mode = call.req.mode();
         let goes_on = call.req.continue_run.as_deref();
         let goes_on = goes_on.and_then(|id| self.worked(id));
@@ -91,6 +92,9 @@ impl Manager {
             None => call.req.cwd.clone().into(),
         };
         let mut prompt = call.prompt.to_string();
+        if let Some(locations) = self.relevant_locations(&call) {
+            prompt.push_str(&locations);
+        }
         if goes_on.is_some() && checkout.is_some() {
             prompt.push_str(&format!("\n\n{left}."));
         }
@@ -272,6 +276,9 @@ impl Manager {
         }
         run.child = None;
         describe(&mut run, &text);
+        if outcome.is_ok() && call.req.base.is_none() {
+            self.remember_locations(&run, began);
+        }
         // Worker-written code runs only inside the OMS sandbox, in the copy.
         let verify = match (&call.req.verify, &checkout) {
             (Some(command), Some(copy)) if outcome.is_ok() => {

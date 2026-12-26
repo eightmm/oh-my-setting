@@ -471,6 +471,14 @@ model or cancels other work to honor these thresholds. They do not apply to
 commands or calls outside a tracked request. All existing provider and billing
 limits apply even when request thresholds are unset.
 
+When delegating implementation, name the relevant files in the task. In the
+same core, request, session and directory, OMS can point the new agent to up
+to six locations in those files from earlier accepted read-only reports. It
+keeps a short list of citations in memory and checks file identity and change
+time again. Links and private files are excluded. Only locations are shared.
+An independent question, review, verification, group or continuation gets no
+such hints. A citation is a starting point and does not certify a finding.
+
 ## How one is chosen
 
 Pi can ask for another agent at any step. The background command receipt

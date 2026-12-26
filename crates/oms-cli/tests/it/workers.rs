@@ -614,6 +614,41 @@ fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
 }
 
 #[test]
+fn only_accepted_unchanged_locations_in_this_request_reach_a_delegate() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let root = "a".repeat(32);
+    let survey = c.finish(
+        "FAKE=other",
+        json!({"provider":"codex","session":"s","request_root":root}),
+    );
+    assert_eq!(survey["evidence"], json!(["a.txt:1"]));
+    let delegate = |c: &mut Client, action: &str, id: &str, session: &str| {
+        let run = c.finish(
+            "look at a.txt",
+            json!({"action":action,"provider":"codex","session":session,"request_root":id}),
+        );
+        assert_eq!(run["status"], "succeeded", "{run}");
+        let sent = rig.read("task.codex");
+        assert!(!sent.contains("wrong greeting") && !sent.contains("b.txt:3"));
+        sent.contains("unchanged locations: a.txt:1")
+    };
+    assert!(!delegate(&mut c, "delegate", &root, "s"));
+    c.call(
+        "agent.verdict",
+        json!({"id": survey["id"], "verdict":"accepted"}),
+    )
+    .unwrap();
+    assert!(delegate(&mut c, "delegate", &root, "s"));
+    assert!(!delegate(&mut c, "ask", &root, "s"));
+    assert!(!delegate(&mut c, "review", &root, "s"));
+    assert!(!delegate(&mut c, "delegate", &"b".repeat(32), "s"));
+    assert!(!delegate(&mut c, "delegate", &root, "s2"));
+    std::fs::write(rig.repo.join("a.txt"), "world\n").unwrap();
+    assert!(!delegate(&mut c, "delegate", &root, "s"));
+}
+
+#[test]
 fn a_result_carries_summary_findings_evidence_and_usage() {
     let rig = Rig::new();
     let mut c = rig.serve();

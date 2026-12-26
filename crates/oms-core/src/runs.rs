@@ -28,6 +28,7 @@ mod execute;
 mod group;
 mod job;
 mod journal;
+mod locations;
 mod recovery;
 
 pub use group::{Group, Report, Task};
@@ -151,6 +152,7 @@ pub struct Manager {
     unread: Mutex<HashMap<String, u32>>,
     /// Shared by all probes; other Cores may finish runs between readings.
     verified: Mutex<Option<Observations>>,
+    locations: Mutex<VecDeque<locations::Survey>>,
     /// How often an identical request already failed in this process.
     repeats: Mutex<HashMap<String, u32>>,
     /// The last withdrawal of a yes to every run, in milliseconds, by session and
@@ -249,6 +251,7 @@ impl Manager {
             health: Mutex::default(),
             unread: Mutex::default(),
             verified: Mutex::default(),
+            locations: Mutex::default(),
             repeats: Mutex::default(),
             withdrawals: Mutex::default(),
             notices,
