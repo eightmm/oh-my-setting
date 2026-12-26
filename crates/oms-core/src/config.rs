@@ -620,6 +620,15 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Explain the boundary of the routing preference, including on a local main.
+    pub fn worker_scope(&self) -> String {
+        let preference = serde_json::json!(self.routing.preference);
+        format!(
+            "Default worker routing is {}. Even local-only covers workers only. Pi's main model, MCP, web and extension tools have separate destinations. Remote jobs and file transfers use the selected machine.",
+            preference.as_str().unwrap_or("unknown")
+        )
+    }
+
     pub fn load(paths: &Paths) -> Result<Self> {
         let file = paths.config_file();
         match std::fs::read_to_string(&file) {

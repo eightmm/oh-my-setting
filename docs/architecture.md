@@ -1620,15 +1620,15 @@ type `/reload` once they have finished.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all` |
+| `providers.list` | `refresh` | `scope` of the worker preference, `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all` |
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
 | `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run) | `run`, `duplicate`; returns at once |
 | `agent.wait` | `id`, optionally `until` and `timeout_secs` for remote work | `run`, `wait` for bounded remote waits |
 | `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
 | `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit` | `runs`, newest first |
-| `projects.overview` | `cwd`, `sessions` (as `oms sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |
 | `agent.result` | `id`, optional `files` page starting at 1 | `run`, full `text` or the review file page with optional `next_page`, `checked_by`, the verifies that named it with `of` and how independent each was |
+| `projects.overview` | `cwd`, `sessions`, optional `with` (1–7 directories) | `projects` with counts, goals, sessions, last change, run IDs, summary and up to ten prioritized actions. Only explicit links query Git and return per-path `checkout` or `checkout_error`. |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it, recorded result `tree` |

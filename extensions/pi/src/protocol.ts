@@ -296,6 +296,7 @@ export interface TerminalSession {
 
 /** What goes on in one project, its linked worktrees included. */
 export interface Project {
+	actions?: { id: string; at: number; priority: number; next: string; line: string }[];
 	/** The main worktree; for a remote job whose project is not seen here, the key of its copies there. */
 	root: string;
 	name: string;
@@ -705,7 +706,7 @@ export interface Methods {
 	"delivery.pending": [Branch, { events: string[] }];
 	"delivery.ack": [Branch & { ids: string[] }, { acknowledged: string[] }];
 	/** `models`: each account's models as the core shows them; absent from a core built before it. */
-	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[] }];
+	"providers.list": [{ refresh?: boolean; local_health?: boolean }, { providers: Provider[]; models?: Shelf[]; scope?: string }];
 	/** A dry run: who would run, and why, with no model asked. */
 	"route.resolve": [RunRequest & { details?: boolean }, { candidates: Candidate[]; parallel_peers?: string[]; routes?: RouteRow[]; refusal?: string; total?: number }];
 	"agent.run": [RunRequest & Receipt, { run: Run; duplicate: boolean }];
@@ -714,7 +715,7 @@ export interface Methods {
 	/** `cwd`: only runs of the project that holds it, with its worktrees. */
 	"agent.list": [{ session?: string; cwd?: string; limit?: number }, { runs: Run[] }];
 	/** Each project with something in the last week: counts, states and run ids, never a task. */
-	"projects.overview": [{ cwd: string; sessions?: TerminalSession[] }, { projects: Project[] }];
+	"projects.overview": [{ cwd: string; with?: string[]; sessions?: TerminalSession[] }, { projects: Project[] }];
 	"agent.result": [
 		{ id: string; check_workspace?: boolean; files?: number },
 		{

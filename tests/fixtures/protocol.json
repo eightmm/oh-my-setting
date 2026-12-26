@@ -2,7 +2,7 @@
   "protocol_version": 6,
   "methods": {
     "initialize": ["bash", "batch_verify", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "machines", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "version"],
-    "providers.list": ["models", "providers"],
+    "providers.list": ["models", "providers", "scope"],
     "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],
     "delivery.pending": ["events"],
@@ -66,7 +66,7 @@
     "session", "status", "task"
   ],
   "project": [
-    "changed_at", "changes", "counts", "current", "goals", "ids", "name", "needs_you", "root", "sessions", "summary"
+    "actions", "changed_at", "changes", "counts", "current", "goals", "ids", "name", "needs_you", "root", "sessions", "summary"
   ],
   "project_counts": ["commands_failed", "done", "failed", "patches", "running", "waiting"],
   "usage_summary": ["by", "groups", "quota", "since"],

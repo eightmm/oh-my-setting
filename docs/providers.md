@@ -1036,3 +1036,9 @@ deny_providers = ["agy", "kiro"]    # or one login of Pi: "pi/xai"
 Files in nested directories add to it and cannot take anything back. `codex` and
 `agy` also cover the same vendor's login in Pi. An unknown name or a file that
 cannot be read refuses every run there, so a typo does not open the project.
+
+`oms doctor` and the Pi status report describe the configured worker preference.
+`local-only` concerns worker routing. Check Pi's main provider separately.
+MCP servers, web tools, extensions, remote commands and file transfers can
+each have their own destination. A program update retains the version of the
+last successful run separately from the installed version.
