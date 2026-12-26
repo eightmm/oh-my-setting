@@ -247,6 +247,17 @@ fn a_job_can_record_the_git_tree_at_both_ends() {
     assert_eq!(recalled["entries"].as_array().unwrap().len(), 4);
     let id = entry["id"].as_str().unwrap();
     assert_eq!(recalled["assessments"][id]["confidence"], "recheck");
+    // An explicit decision citing the same moved run is preserved, not invalidated.
+    let decision = c
+        .call(
+            "memory.save",
+            json!({"cwd":rig.repo, "session":"here", "scope":"project", "kind":"decision",
+                "content":"Keep the ten-sample baseline for comparison",
+                "source":"explicit_user_instruction", "related_run":same_run["id"]}),
+        )
+        .unwrap()["entry"]
+        .clone();
+    let decision_id = decision["id"].as_str().unwrap();
     let prompt = c
         .call(
             "memory.recall",
@@ -254,10 +265,56 @@ fn a_job_can_record_the_git_tree_at_both_ends() {
         )
         .unwrap();
     assert!(prompt["assessments"].get(id).is_none(), "{prompt}");
+    assert_eq!(
+        prompt["assessments"][decision_id]["confidence"],
+        "user_backed"
+    );
     let matched = c
         .call("memory.recall", json!({"cwd":rig.repo,"prefer":"baseline"}))
         .unwrap();
     assert_eq!(matched["assessments"][id]["confidence"], "recheck");
+    assert_eq!(
+        matched["assessments"][decision_id]["confidence"],
+        "user_backed"
+    );
+    // An inferred environment note citing a clean run from another machine still asks
+    // for recheck even when the repository is clean at the exact same commit.
+    fs::remove_file(rig.repo.join("tracked.txt")).unwrap();
+    let clean_now = check(&mut c, "true");
+    let run_id = clean_now["id"].as_str().unwrap();
+    let run_path = rig
+        .home
+        .join(format!(".local/state/oms/runs/{run_id}/run.json"));
+    let mut record: Value = serde_json::from_slice(&fs::read(&run_path).unwrap()).unwrap();
+    record["workspace_observation"]["machine"] = json!("elsewhere");
+    fs::write(&run_path, serde_json::to_vec(&record).unwrap()).unwrap();
+    let env_note = c
+        .call(
+            "memory.save",
+            json!({"cwd":rig.repo, "session":"here", "scope":"project", "kind":"environment",
+                "content":"The build uses system clang", "source":"inferred",
+                "related_run":run_id}),
+        )
+        .unwrap()["entry"]
+        .clone();
+    assert_eq!(env_note["machine"], "elsewhere");
+    assert_eq!(
+        env_note["related_commit"],
+        clean_now["workspace_observation"]["before"]["head"]
+    );
+    let env_id = env_note["id"].as_str().unwrap();
+    let env_prompt = c
+        .call(
+            "memory.recall",
+            json!({"cwd":rig.repo,"prefer":"unrelated"}),
+        )
+        .unwrap();
+    assert!(
+        env_prompt["assessments"].get(env_id).is_none(),
+        "{env_prompt}"
+    );
+    let env_listed = c.call("memory.recall", json!({"cwd":rig.repo})).unwrap();
+    assert_eq!(env_listed["assessments"][env_id]["confidence"], "recheck");
     assert!(
         recalled["text"]
             .as_str()

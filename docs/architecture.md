@@ -1423,7 +1423,12 @@ never runs a command from it. In `memory.recall` the core assesses just the retu
 notes by ID. `relevance` counts distinct matching words, zero for a nonmatch
 included by `prefer`, null without searchable words. `confidence` is `obsolete`
 for a retired note, `recheck` for a future date or an environment note older than
-30 days. Inferences tied to an observed clean commit need a recheck on
+30 days. New inferred environment notes in a project, task or experiment
+also record the host of a cited workspace observation, otherwise the local
+host. Another host name requires a recheck even at the same clean commit.
+Older notes without that field keep their original date and commit checks.
+A shared host name does not prove identical environments. Inferences tied to
+an observed clean commit need a recheck on
 another HEAD, a dirty checkout or an inconclusive Git status. These too
 stay out of automatic suggestions unless they match the prompt.
 Otherwise confidence is `inferred` or `user_backed` from the source. These labels

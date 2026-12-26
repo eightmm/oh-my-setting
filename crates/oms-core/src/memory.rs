@@ -86,7 +86,7 @@ pub struct Entry {
     /// The Git common directory, so that every worktree shares the notes, or the
     /// directory itself outside Git. Set for project, task and experiment notes.
     pub project: Option<String>,
-    /// The host name, for machine notes: a home directory may be shared.
+    /// Host scope for machine notes, observation origin for inferred environments.
     pub machine: Option<String>,
     /// The note this one took the place of, which may be gone since.
     pub replaces: Option<String>,
@@ -642,7 +642,16 @@ pub(crate) fn save_with_run(
             changed_since: false,
             project: matches!(scope, Scope::Project | Scope::Task | Scope::Experiment)
                 .then(|| place.project.clone()),
-            machine: (scope == Scope::Machine).then(|| place.machine.clone()),
+            machine: match scope {
+                Scope::Machine => Some(place.machine.clone()),
+                Scope::Project | Scope::Task | Scope::Experiment
+                    if source == Source::Inferred && kind == Kind::Environment =>
+                {
+                    run.and_then(|r| r.workspace_observation.as_ref()?.machine.clone())
+                        .or_else(|| Some(place.machine.clone()))
+                }
+                _ => None,
+            },
             replaces,
             superseded_by: None,
             extra: Default::default(),
@@ -769,7 +778,12 @@ pub(crate) fn ranked(
         .into_iter()
         .rev()
         .filter(|e| place.sees(e) && (obsolete || e.status == Status::Active))
-        .map(|e| ((!words.is_empty()).then(|| hits(&e)), e))
+        .map(|mut e| {
+            e.changed_since = e.source == Source::Inferred
+                && e.kind == Kind::Environment
+                && e.machine.as_ref().is_some_and(|m| *m != place.machine);
+            ((!words.is_empty()).then(|| hits(&e)), e)
+        })
         .filter(|(n, _)| !asked || fill || n.is_some_and(|hits| hits > 0))
         .filter(|(n, e)| {
             !(fill
@@ -814,7 +828,7 @@ pub(crate) async fn recheck(cwd: &Path, notes: &mut Vec<(Option<usize>, Entry)>,
         .filter(|s| s.lines().all(|l| l.starts_with("# ")))
         .and_then(|s| s.lines().find_map(|l| l.strip_prefix("# branch.oid ")));
     notes.retain_mut(|(score, note)| {
-        note.changed_since = cited(note) && note.related_commit.as_deref() != clean;
+        note.changed_since |= cited(note) && note.related_commit.as_deref() != clean;
         !(fill && note.changed_since && score.unwrap_or_default() == 0)
     });
 }
