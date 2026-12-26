@@ -286,6 +286,8 @@ required step failed. It never excuses a failed batch script.
 oms jobs                            # every Slurm machine: what runs, waits, and ended in 24 h
 oms jobs --machine lab --failed --since 7d
 oms jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
+oms jobs --local --cpus 2           # compare the workstation too
+oms jobs --gpus 2 --gpu-type "RTX 2080 Ti,A100"   # in order of preference
 oms jobs --cpus 16 --memory-gb 64 --data pdbbind@2020   # also your machines without Slurm
 ```
 
@@ -316,13 +318,19 @@ down, drained or reserved, the answer is `unknown`. OMS does not add up nodes or
 different models on one node as the same GPU. On a machine without Slurm, what is in use now does
 not count, as nothing queues there, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
 then exclusions. Within a tier it prefers enough free now, then a machine
-whose data was checked, then one where it is only registered, then more free GPUs (or processors)
-and finally the machine name. A busy partition may still fit later. This computer is not listed, which the
-answer says. The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
+whose data was checked, then one where it is only registered, then GPU preference,
+free GPUs (or processors) and finally machine name. A busy partition may still fit later.
+With `--local` (Pi `local: true`), the workstation joins the comparison using the same
+CPU and GPU probe. A CPU-only local comparison skips GPU inspection. Local dataset
+availability stays unknown. JSON includes `timing` with zero transfer, queue and collection
+for local execution. Remote execution and queue times are historical examples identified by run
+ID. Unmeasured phases remain null. The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
 of this project there with how long it took; without Slurm also the room in `root` and `scratch` and the commands of
 OMS that run there now, whose GPU use may only begin. OMS estimates no waiting or running time.
 
-`--gpu-type` is the name Slurm gives it, or words of the card's name elsewhere: `a100`, `rtx3090`.
+`--gpu-type` accepts a single kind or up to eight comma-separated alternatives in
+preference order. OMS tests each kind independently on the same reading. It never
+adds together the available cards of two alternatives to satisfy the requested count.
 
 A missing reading, incomplete job array, or unverified allocation on a
 configured account cannot establish eligibility. The free count is conservative

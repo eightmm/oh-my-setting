@@ -623,13 +623,14 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		label: "OMS machines",
 		description:
 			"The user's other computers and Slurm clusters, read only. machines: each one, what this project has there, and how to run, submit or benchmark there. " +
-			"clusters: the user's Slurm jobs, OMS's or not (filter: machine, failed, since_hours); with any of gpus (gpu_type, vram_gb), cpus, ram_gb, hours, data (SET@VERSION): to which of the computers such work could go.",
+			"clusters: the user's Slurm jobs, OMS's or not (filter: machine, failed, since_hours); with local (include this computer), gpus (gpu_type in preference order, comma-separated, vram_gb), cpus, ram_gb, hours, data (SET@VERSION): to which of the computers such work could go.",
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof kinds)[number]>({ type: "string", enum: kinds })),
 			machine: Type.Optional(Type.String()),
 			failed: Type.Optional(Type.Boolean()),
 			since_hours: Type.Optional(Type.Number({ minimum: 1, maximum: 168 })),
 			gpus: Type.Optional(Type.Integer({ minimum: 0 })),
+			local: Type.Optional(Type.Boolean()),
 			gpu_type: Type.Optional(Type.String()),
 			vram_gb: Type.Optional(Type.Integer({ minimum: 1 })),
 			cpus: Type.Optional(Type.Integer({ minimum: 1 })),

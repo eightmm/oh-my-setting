@@ -95,6 +95,8 @@ struct Mine {
 #[serde(deny_unknown_fields)]
 struct Fit {
     cwd: String,
+    #[serde(default)]
+    local: bool,
     machine: Option<String>,
     #[serde(default)]
     gpus: u64,
@@ -796,6 +798,7 @@ impl Server {
             "machines.fit" => {
                 let p: Fit = parse(params)?;
                 let want = cluster::Want {
+                    local: p.local,
                     gpus: p.gpus,
                     gpu_type: p.gpu_type,
                     vram_gb: p.vram_gb,

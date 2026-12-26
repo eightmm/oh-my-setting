@@ -23,7 +23,10 @@ pub struct Jobs {
     /// So does each of the following.
     #[arg(long, value_name = "N", conflicts_with = "failed")]
     gpus: Option<u64>,
-    /// The kind of GPU, as the cluster names it, such as a100.
+    /// Include this workstation when comparing resources.
+    #[arg(long, conflicts_with = "failed")]
+    local: bool,
+    /// GPU kind or a comma-separated list of alternatives in preference order.
     #[arg(long, value_name = "KIND", requires = "gpus")]
     gpu_type: Option<String>,
     /// The memory that each of these GPUs has.
@@ -78,8 +81,9 @@ pub async fn run(args: Jobs, json: bool) -> Result<ExitCode> {
         now: true,
     };
     let amounts = [args.gpus, args.cpus, args.memory_gb, args.hours];
-    if args.data.is_some() || amounts.iter().any(Option::is_some) {
+    if args.local || args.data.is_some() || amounts.iter().any(Option::is_some) {
         let want = Want {
+            local: args.local,
             gpus: args.gpus.unwrap_or(0),
             gpu_type: args.gpu_type,
             vram_gb: args.vram_gb,

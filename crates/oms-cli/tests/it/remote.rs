@@ -3393,6 +3393,22 @@ fn work_goes_where_its_data_and_room_are() {
         "{two}"
     );
 
+    // Alternatives are compared against a single reading. An unavailable
+    // preferred model can be replaced only by one explicitly listed.
+    let before = calls("a");
+    let alternatives = ask(&["--gpus", "1", "--gpu-type", "RTX4090,A100"]);
+    assert!(
+        line(&alternatives, "a").contains("GPU choice 2: A100"),
+        "{alternatives}"
+    );
+    assert!(
+        line(&alternatives, "c").contains("GPU choice 1: RTX4090"),
+        "{alternatives}"
+    );
+    assert_eq!(calls("a"), before + 1);
+    let order = alternatives.find("  c:").unwrap() < alternatives.find("  a:").unwrap();
+    assert!(order, "{alternatives}");
+
     // Processors and memory: the partition that has them on one node.
     let cpus = ask(&["--cpus", "8", "--memory-gb", "100", "--machine", "hpc"]);
     let part = "hpc: eligible; partition cpu: 16 of 16 CPUs idle, 125 GB a node";
@@ -4064,4 +4080,19 @@ fn preflight_runs_on_the_compute_node_before_the_payload() {
     assert!(!bad.status.success());
     let good = rig.cli(&["on", "lab", "--require", "file=a.txt", "--", "echo ran"]);
     assert_eq!(out(&good), "101\nran\n", "{good:?}");
+}
+
+#[test]
+fn the_workstation_is_an_optional_execution_candidate_without_ssh() {
+    let rig = rig();
+    rig.config("");
+    rig.program("bin/nvidia-smi", r#"touch "$HOME/gpu-asked""#);
+    let local = rig.json(&["jobs", "--cpus", "1", "--local"]);
+    let local = &local["machines"][0];
+    assert_eq!(local["name"], "(local)", "{local}");
+    assert_eq!(local["timing"]["transfer_secs"], 0);
+    assert_eq!(local["timing"]["queue_secs"], 0);
+    assert!(local["timing"]["execution_secs"].is_null());
+    assert!(!rig.home.join("ssh-calls").exists());
+    assert!(!rig.home.join("gpu-asked").exists());
 }

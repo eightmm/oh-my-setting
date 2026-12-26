@@ -730,7 +730,7 @@ export interface Methods {
 	];
 	/** Where a job of `cwd` with these needs could go, as observations; `data` is SET@VERSION. */
 	"machines.fit": [
-		{ cwd: string; machine?: string; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
+		{ cwd: string; machine?: string; local?: boolean; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
 		{ machines: unknown[]; text: string },
 	];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
