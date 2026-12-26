@@ -1,6 +1,6 @@
 //! Run one provider process and fold its event stream into a report.
 
-use super::{Call, DEPTH_ENV, Manager, Notice, PLACE, UNREAD, lock, wire_id};
+use super::{Call, DEPTH_ENV, Manager, Notice, UNREAD, lock, wire_id};
 use crate::process::{End, Spec};
 use crate::provider::{Billing, Event, Job, Kind, classify};
 use crate::store::Transcript;
@@ -148,9 +148,14 @@ impl Manager {
             None => call.req.cwd.clone().into(),
         };
         let mut prompt = call.prompt.to_string();
-        if let Some(locations) = self.relevant_locations(&call) {
-            prompt.push_str(&locations);
-        }
+        let cited = self.relevant_locations(&call).map(|places| {
+            let names = places.join(", ");
+            prompt.push_str(&format!(
+                "\n\nEarlier accepted reports cited these unchanged locations: {names}. \
+                 Start there if useful. Recheck before editing."
+            ));
+            places.len()
+        });
         if mode == Mode::Write && goes_on.is_some() {
             prompt.push_str(&format!("\n\n{left}."));
         }
@@ -289,7 +294,13 @@ impl Manager {
             more,
             halted,
             |child| {
-                self.update(call.id, |run| run.child = Some(child.clone()));
+                self.update(call.id, |run| {
+                    run.child = Some(child.clone());
+                    if let Some(n) = cited {
+                        run.route
+                            .push(format!("accepted locations in the worker prompt: {n}"));
+                    }
+                });
                 let _ = self.save_live(call.id);
                 // Saved first, then checked; a canceller marks first, then looks
                 // for the child. So one of the two always sees the other.
@@ -354,9 +365,8 @@ impl Manager {
         }
         run.child = None;
         describe(&mut run, &text);
-        if outcome.is_ok() && call.req.base.is_none() {
-            self.remember_locations(&run, began);
-        }
+        let reusable = (outcome.is_ok() && call.req.base.is_none()).then_some(began);
+        self.report_locations(&mut run, &text, reusable);
         // Worker-written code runs only inside the OMS sandbox, in the copy.
         let verify = match (&call.req.verify, &checkout) {
             (Some(command), Some(copy)) if outcome.is_ok() => {
@@ -774,16 +784,4 @@ fn describe(run: &mut RunRecord, text: &str) {
         })
         .take(MOST)
         .collect();
-    let cwd = Path::new(&run.cwd);
-    run.evidence.clear();
-    for place in PLACE.find_iter(text).map(|m| m.as_str()) {
-        let (path, _) = place.rsplit_once(':').unwrap_or((place, ""));
-        // Only places that exist count as evidence.
-        if run.evidence.len() < 20
-            && !run.evidence.iter().any(|e| e == place)
-            && cwd.join(path).is_file()
-        {
-            run.evidence.push(place.into());
-        }
-    }
 }

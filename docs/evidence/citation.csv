@@ -1,0 +1,13 @@
+pair,arm,revision,action,input,cached,writes,output,seconds,reads,searches,offered,first_line_correct,number_only
+1,baseline,1326f1c0f876,ask,21843,17638,4199,339,5.479,1,1,,,
+1,baseline,1326f1c0f876,delegate,14385,13018,1363,318,5.807,0,1,,True,False
+1,trial,53573bc205b3,ask,21877,21361,510,367,5.367,1,1,,,
+1,trial,53573bc205b3,delegate,14575,13066,1505,354,6.07,1,1,1,True,True
+2,trial,53573bc205b3,ask,21840,21344,490,350,5.03,1,1,,,
+2,trial,53573bc205b3,delegate,14575,14571,0,398,6.372,1,1,1,True,False
+2,baseline,1326f1c0f876,ask,21821,21344,471,328,5.047,1,1,,,
+2,baseline,1326f1c0f876,delegate,14385,14381,0,317,5.582,0,1,,True,False
+3,baseline,1326f1c0f876,ask,21843,21355,482,339,5.425,1,1,,,
+3,baseline,1326f1c0f876,delegate,14385,14381,0,328,5.719,0,1,,True,False
+3,trial,53573bc205b3,ask,21827,21347,474,331,5.179,1,1,,,
+3,trial,53573bc205b3,delegate,14575,14571,0,399,6.003,1,1,1,True,False

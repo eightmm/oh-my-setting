@@ -600,6 +600,12 @@ For an explicit symbol like `parse_value()` or a backtick-quoted identifier,
 it can also use citations on lines that mention that exact symbol. OMS
 keeps a short list of citations in memory and checks file identity and change
 time again. Links and private files are excluded. Only locations are shared.
+The report's `evidence` uses the same file checks. Of the first 128 citation
+matches, at most 20 distinct local file references with positive line numbers
+count. An initial `./` is optional. The original report is not rewritten.
+When a worker starts with reused locations, its route records their count,
+not a claim that it read or understood them. A reference is not proof that
+the cited line exists or that a finding is correct.
 An independent question, review, verification, group or continuation gets no
 such hints. A citation is a starting point and does not certify a finding.
 

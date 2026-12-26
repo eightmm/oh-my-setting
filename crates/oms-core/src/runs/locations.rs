@@ -4,7 +4,7 @@ use super::{Call, Manager, lock};
 use crate::types::{Action, Mode, RunRecord, RunStatus, Verdict};
 use crate::workspace;
 use std::os::unix::fs::MetadataExt;
-use std::path::{Component, Path};
+use std::path::Path;
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
@@ -26,20 +26,21 @@ struct Version {
     changed: SystemTime,
 }
 
+// Reject aliases before checking private names: e.g. .docker/./config.json.
+fn ordinary(file: &str) -> bool {
+    file.split('/')
+        .all(|part| !matches!(part, "" | "." | ".." | ".git"))
+        && !workspace::is_private(file)
+}
+
 fn version(cwd: &Path, place: &str) -> Option<Version> {
     let (file, line) = place.rsplit_once(':')?;
-    if place.len() > 256 || line.parse::<u32>().ok()? == 0 || workspace::is_private(file) {
+    if place.len() > 256 || line.parse::<u32>().ok()? == 0 || !ordinary(file) {
         return None;
     }
     let mut path = cwd.to_path_buf();
     let mut metadata = None;
-    for part in Path::new(file).components() {
-        let Component::Normal(name) = part else {
-            return None;
-        };
-        if name == ".git" {
-            return None;
-        }
+    for name in file.split('/') {
         path.push(name);
         let stat = path.symlink_metadata().ok()?;
         if stat.is_symlink() {
@@ -102,13 +103,15 @@ pub(super) fn changed_references(task: &str, diff: &str) -> Option<String> {
         let Some(path) = lines
             .by_ref()
             .take(10)
+            // A symlink's target is not a source line. Both new-file and
+            // index headers carry the mode before the new-side path.
+            .take_while(|s| !s.ends_with(" 120000"))
             .find_map(|s| s.strip_prefix("+++ b/"))
         else {
             continue;
         };
-        if path.is_empty()
-            || path.len() > 128
-            || workspace::is_private(path)
+        if path.len() > 128
+            || !ordinary(path)
             || !path
                 .chars()
                 .all(|c| c.is_alphanumeric() || "_./+-".contains(c))
@@ -140,30 +143,44 @@ pub(super) fn changed_references(task: &str, diff: &str) -> Option<String> {
 }
 
 impl Manager {
-    pub(super) fn remember_locations(&self, run: &RunRecord, began: SystemTime) {
+    /// The report is untrusted. Validate the same path once for both the
+    /// displayed evidence and the narrower set available to later workers.
+    pub(super) fn report_locations(
+        &self,
+        run: &mut RunRecord,
+        text: &str,
+        began: Option<SystemTime>,
+    ) {
+        let cwd = Path::new(&run.cwd);
+        run.evidence.clear();
+        let mut locations = Vec::new();
+        for m in super::PLACE.find_iter(text).take(128) {
+            let place = m.as_str().trim_start_matches("./");
+            if run.evidence.iter().any(|e| e == place) {
+                continue;
+            }
+            let Some(v) = version(cwd, place) else {
+                continue;
+            };
+            // Exclude files changed during the investigation from reuse.
+            if locations.len() < MAX_CITATIONS && began.is_some_and(|at| v.changed <= at) {
+                locations.push((place.to_owned(), v));
+            }
+            run.evidence.push(place.to_owned());
+            if run.evidence.len() == 20 {
+                break;
+            }
+        }
         let (Some(request), Some(session)) = (&run.request_root, &run.session) else {
             return;
         };
-        if session.is_empty()
+        if locations.is_empty()
+            || session.is_empty()
             || session.len() > 256
             || run.cwd.len() > 4096
             || run.mode != Mode::ReadOnly
             || !matches!(run.action, Action::Ask | Action::Review)
         {
-            return;
-        }
-        let cwd = Path::new(&run.cwd);
-        let locations = run
-            .evidence
-            .iter()
-            .take(MAX_CITATIONS)
-            .filter_map(|place| {
-                // Exclude files changed during the investigation itself.
-                let v = version(cwd, place)?;
-                (v.changed <= began).then(|| (place.clone(), v))
-            })
-            .collect::<Vec<_>>();
-        if locations.is_empty() {
             return;
         }
         let mut index = lock(&self.locations);
@@ -181,7 +198,7 @@ impl Manager {
 
     // Keep independent opinions, reviews, verifications, group members and
     // follow-ups with their own context free of prior conclusions.
-    pub(super) fn relevant_locations(&self, call: &Call<'_>) -> Option<String> {
+    pub(super) fn relevant_locations(&self, call: &Call<'_>) -> Option<Vec<String>> {
         let req = call.req;
         let root = req.request_root.as_ref()?;
         let session = req.session.as_ref()?;
@@ -247,8 +264,8 @@ impl Manager {
             if !names.is_empty() {
                 for line in run.summary.lines().filter(|line| mentions(line, &names)) {
                     for m in super::PLACE.find_iter(line) {
-                        if let Some(i) = survey.locations.iter().position(|(s, _)| s == m.as_str())
-                        {
+                        let place = m.as_str().trim_start_matches("./");
+                        if let Some(i) = survey.locations.iter().position(|(s, _)| s == place) {
                             linked[i] = true;
                         }
                     }
@@ -269,13 +286,6 @@ impl Manager {
                 break;
             }
         }
-        if cited.is_empty() {
-            return None;
-        }
-        let names = cited.join(", ");
-        Some(format!(
-            "\n\nEarlier accepted reports cited these unchanged locations: {names}. \
-             Start there if useful. Recheck before editing."
-        ))
+        (!cited.is_empty()).then_some(cited)
     }
 }
