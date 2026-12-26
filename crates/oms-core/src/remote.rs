@@ -206,7 +206,12 @@ impl Submitted {
         else {
             return false;
         };
-        !self.rows.is_empty() && self.clone().covers(self.rows.iter(), count)
+        let mut coverage = Self {
+            tasks_seen: self.tasks_seen,
+            task_ids: self.task_ids.clone(),
+            ..Self::default()
+        };
+        !self.rows.is_empty() && coverage.covers(self.rows.iter(), count)
     }
 
     /// Can these rows account for every task ever observed? A different task

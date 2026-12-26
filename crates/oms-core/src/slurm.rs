@@ -131,12 +131,19 @@ impl Job {
         let over = began && phase != Phase::Running;
         self.started_at = started.parse().ok().filter(|_| began);
         self.ended_at = ended.parse().ok().filter(|_| over);
-        if over && self.tasks() == 1 {
-            self.allocated_gpu_seconds = self
-                .gpus
-                .and_then(|n| n.checked_mul(seconds(&self.elapsed)?));
-        }
+        self.allocated_gpu_seconds = self.gpus.and_then(|n| n.checked_mul(self.task_seconds()?));
         self
+    }
+    /// One terminal task, not the elapsed clock of a live or grouped row.
+    pub(crate) fn task_seconds(&self) -> Option<u64> {
+        if matches!(
+            self.phase(),
+            Phase::Running | Phase::Waiting | Phase::Unknown
+        ) || self.tasks() != 1
+        {
+            return None;
+        }
+        seconds(&self.elapsed)
     }
     /// How many tasks one row stands for, as in `1-3,7%2`.
     pub fn tasks(&self) -> u64 {

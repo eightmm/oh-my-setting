@@ -87,8 +87,8 @@ pub(super) fn save_with_request(
         .filter(|s| !ended && !s.is_empty());
     // A new attempt can replace an ended one without an intervening live observation.
     let usage = run.request_root.as_deref().and_then(|root| {
-        let seconds = record.gpu_seconds();
-        (before.as_deref().map(Record::gpu_seconds) != Some(seconds)).then_some((root, seconds))
+        let times = record.reported_seconds();
+        (before.as_deref().map(Record::reported_seconds) != Some(times)).then_some((root, times))
     });
     // Whoever saves a record that it read before the user's stop does not undo that.
     let before = before.and_then(|r| r.slurm);
@@ -105,8 +105,8 @@ pub(super) fn save_with_request(
     });
     store.log(&run.id, &mut run.seq, what.into_iter().collect())?;
     store.save(&run)?;
-    if let Some((root, seconds)) = usage {
-        crate::usage::request::remote(store, root, &run.id, seconds);
+    if let Some((root, (gpu, elapsed))) = usage {
+        crate::usage::request::remote(store, root, &run.id, gpu, elapsed);
     }
     Ok(())
 }
@@ -182,15 +182,22 @@ pub fn records(store: &Store) -> Vec<Record> {
 }
 
 impl Record {
-    fn gpu_seconds(&self) -> Option<u64> {
-        let slurm = self.slurm.as_ref()?;
+    /// GPU allocation and elapsed task time. Never substitute time until collection.
+    fn reported_seconds(&self) -> (Option<u64>, Option<u64>) {
+        let Some(slurm) = self.slurm.as_ref() else {
+            return (None, self.ran_for().and_then(|s| s.try_into().ok()));
+        };
         if !matches!(self.progress, Progress::Ended(_)) || !slurm.complete_rows() {
-            return None;
+            return (None, None);
         }
-        slurm
-            .rows
+        let rows = &slurm.rows;
+        let gpu = rows
             .iter()
-            .try_fold(0u64, |n, row| n.checked_add(row.allocated_gpu_seconds?))
+            .try_fold(0u64, |n, row| n.checked_add(row.allocated_gpu_seconds?));
+        let elapsed = rows
+            .iter()
+            .try_fold(0u64, |n, row| n.checked_add(row.task_seconds()?));
+        (gpu, elapsed)
     }
 
     pub(super) fn owes_results(&self, store: &Store) -> bool {
