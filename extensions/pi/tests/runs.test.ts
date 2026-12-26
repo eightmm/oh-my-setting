@@ -6,6 +6,7 @@ import { mock, test } from "node:test";
 import { queryObjects } from "node:v8";
 import { Core } from "../src/core.ts";
 import { clock } from "../src/format.ts";
+import type { Hub, Revision } from "../src/hub.ts";
 import type { Methods } from "../src/protocol.ts";
 import { binary, body, inHub, onCluster, onGitHub, type Rig, rig, run, until } from "./rig.ts";
 
@@ -1535,4 +1536,51 @@ run("the OMS footer comes back after a reload, until Pi's own is chosen", async 
 	await until("the footer again", () => set.length === 2);
 	await r.command("footer pi");
 	assert.deepEqual(set.map((factory) => typeof factory), ["function", "function", "undefined"]);
+});
+
+run("a Hub revision rechecks the selected hunk and starts a continuation only after input", async (r) => {
+	const first = await r.tool("oms_agents", { action: "delegate", provider: "codex", write: true, task: "FAKE=edit" });
+	const id = first.details.id;
+	r.ctx.mode = "tui";
+	r.ctx.ui.custom = async (open: (...args: unknown[]) => Hub) => {
+		let selected: Revision | undefined;
+		const theme = { fg: (_c: string, text: string) => text, bold: (text: string) => text };
+		const hub = open({ terminal: { rows: 40 }, requestRender: () => {} }, theme, {}, (value: Revision) => { selected = value; });
+		try {
+			const render = () => hub.render(120).join("\n");
+			await until("the patch is listed", () => render().includes("a.txt"));
+			hub.handleInput("d");
+			await until("the diff is open", () => render().includes("file 1/2"));
+			hub.handleInput("\u001b[B");
+			assert.match(render(), /file 1\/2 · -1 \+1/);
+			hub.handleInput("r");
+			assert.equal(selected?.id, id);
+			return selected;
+		} finally {
+			hub.dispose();
+		}
+	};
+	r.ctx.ui.input = async () => undefined;
+	await r.command("");
+	assert.equal(r.calls().length, 1);
+	r.ctx.ui.input = async () => {
+		writeFileSync(join(r.repo, "a.txt"), "changed while deciding\n");
+		return "do not run with stale lines";
+	};
+	await r.command("");
+	assert.equal(r.calls().length, 1);
+	assert.match(r.notes.join(" "), /selected file no longer fits/);
+	writeFileSync(join(r.repo, "a.txt"), "hello\n");
+	r.ctx.ui.input = async (title: string) => {
+		assert.match(title, /a\.txt.*@@ -1 \+1 @@/);
+		return "FAKE=put PUT=extra";
+	};
+	await r.command("");
+	await until("follow-up result", () => r.messages.some(({ message }) => message.content.includes("extra")));
+	assert.equal(r.calls().length, 2);
+	const task = readFileSync(join(r.home, "task.codex"), "utf8");
+	assert.match(task, /Selected diff location in tree [a-f0-9]+.*a\.txt.*@@ -1 \+1 @@/);
+	assert.match(r.messages.map(({ message }) => message.content).join(" "), /Follow-up patch has no recorded verification/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+	assert.ok(!existsSync(join(r.repo, "extra")));
 });

@@ -511,6 +511,13 @@ exactly this selection. A worker with `partially_applied` still has an open
 patch. Its original verification covers the full change only. Undo of the
 selection checks for remaining edits before clearing this state.
 
+Use `r` from a file header or scroll to a hunk to ask for a revision.
+The Hub returns to Pi's input box. After submission the core checks
+the recorded tree, file and session again. Conflicting edits, a superseded
+patch or an abandoned input start no worker. The existing continuation
+and paid approval paths handle the follow-up. Its report distinguishes
+a recorded check from a patch awaiting verification.
+
 ## A background command
 
 The extension gives Pi's own `bash` one more parameter, `background`,

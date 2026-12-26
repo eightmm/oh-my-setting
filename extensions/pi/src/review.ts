@@ -49,6 +49,11 @@ export class Diff {
 	private rows: string[] = [];
 	/** The row each file starts at, for the last width. */
 	files: number[] = [];
+	private hunks: { index: number; row: number; span: string }[] = [];
+
+	get lastHunk(): number {
+		return this.hunks.at(-1)?.row ?? 0;
+	}
 
 	constructor(patch: Patch, theme: Pick<Theme, "fg" | "bold">) {
 		this.patch = patch;
@@ -61,6 +66,7 @@ export class Diff {
 		this.width = width;
 		this.rows = [];
 		this.files = [];
+		this.hunks = [];
 		const add = (color: Parameters<Theme["fg"]>[0], text: string, sign = "") => {
 			const cut = text.length > MAX_LINE ? `${text.slice(0, MAX_LINE)} [${text.length - MAX_LINE} more characters]` : text;
 			const body = pieces(visible(cut), Math.max(1, width - sign.length));
@@ -83,6 +89,8 @@ export class Diff {
 				const color = sign === "+" ? "toolDiffAdded" : sign === "-" ? "toolDiffRemoved" : "toolDiffContext";
 				add(color, line.slice(1), `${sign} `);
 			} else if (line.startsWith("@@ ")) {
+				const span = /^@@ (-\d+(?:,\d+)? \+\d+(?:,\d+)?) @@/.exec(line)?.[1];
+				if (span) this.hunks.push({ index: this.files.length - 1, row: this.rows.length, span });
 				const size = /^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/.exec(line);
 				[old, now] = [Number(size?.[1] ?? 1), Number(size?.[2] ?? 1)];
 				add("muted", line);
@@ -105,16 +113,18 @@ export class Diff {
 	}
 
 	/** A position is valid only for this exact patch. */
-	selection(top: number): { path: string; tree: string } | undefined {
+	selection(top: number): { path: string; tree: string; span?: string } | undefined {
 		const index = this.files.findLastIndex((row) => row <= top);
 		const file = this.patch.files[index];
 		if (!file || !this.patch.tree || (this.patch.cut && index === this.files.length - 1)) return;
-		return { path: file.path, tree: this.patch.tree };
+		const hunk = this.hunks.findLast((item) => item.row <= top && item.index === index);
+		return { path: file.path, tree: this.patch.tree, ...(hunk ? { span: hunk.span } : {}) };
 	}
 
 	/** Such as `file 2/5`. */
 	place(top: number): string {
-		return `file ${Math.max(1, this.files.filter((row) => row <= top).length)}/${this.patch.files.length}`;
+		const span = this.selection(top)?.span;
+		return `file ${Math.max(1, this.files.filter((row) => row <= top).length)}/${this.patch.files.length}${span ? ` · ${span}` : ""}`;
 	}
 }
 

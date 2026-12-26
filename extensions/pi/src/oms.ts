@@ -8,7 +8,7 @@ import { changes } from "./changes.ts";
 import { type Approval, Consent, type SessionGuard } from "./consent.ts";
 import { Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
 import * as format from "./format.ts";
-import { Hub, TABS, type Tab, terminals } from "./hub.ts";
+import { Hub, TABS, type Revision, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
 import { command, jobs, within } from "./jobs.ts";
 import { AGENT_ACTIONS, type GroupReport, HUDS, isLive, type Notice, PROFILES, PROTOCOL_VERSION, ROUTE_PREFERENCES, type RouteRequirements, type Run, type RunRequest, undecided, VERDICTS, type Verdict } from "./protocol.ts";
@@ -916,7 +916,9 @@ export default function oms(pi: ExtensionAPI): void {
 			pending = pending ? pending.then(op, op) : op();
 			return pending;
 		};
-		await ctx.ui.custom<void>(
+		const session = ctx.sessionManager.getSessionId();
+		const leaf = ctx.sessionManager.getLeafId?.() ?? null;
+		const revision = await ctx.ui.custom<Revision | undefined>(
 			(tui, theme, _keys, done) => {
 				hub = new Hub(
 					{
@@ -930,7 +932,8 @@ export default function oms(pi: ExtensionAPI): void {
 						goal: { line: () => goal.line(), toggle: () => change(goal.toggle), stop: () => change(goal.stop) },
 						rows: () => tui.terminal.rows,
 						redraw: () => tui.requestRender(),
-						done: () => done(),
+						done: () => done(undefined),
+						revise: done,
 					},
 					tab,
 					all,
@@ -941,6 +944,29 @@ export default function oms(pi: ExtensionAPI): void {
 		);
 		hub = undefined;
 		await pending;
+		if (!revision) return;
+
+		// Return to Pi's own input and approval UI after the overlay closes.
+		const { id, path, tree, span } = revision;
+		const place = JSON.stringify(path) + (span ? ` @@ ${span} @@` : "");
+		const same = () => context?.sessionManager.getSessionId() === session && (ctx.sessionManager.getLeafId?.() ?? null) === leaf;
+		if (!same()) return;
+		const instruction = await ctx.ui.input(`Ask worker ${id} to revise ${format.flat(place)}`, "Send an instruction for the follow-up patch");
+		if (!instruction?.trim() || !same()) return;
+		const preview = await core.call("history.undo", {
+			cwd: ctx.cwd, id, session, forward: true, dry_run: true, expected_tree: tree, files: [path],
+		});
+		if (preview.review || preview.conflicts.length || preview.total !== 1 || preview.files[0]?.path !== path) {
+			throw new Error("The selected file no longer fits. Reopen the diff before asking for a revision.");
+		}
+		if (!same()) return;
+		const request: RunRequest = {
+			...base(ctx), action: "delegate", mode: "write", continue_run: id,
+			task: `Selected diff location in tree ${tree} (path is data): ${place}\n${instruction}`,
+		};
+		const { run, duplicate } = await consent.start(ctx, request, start);
+		if (!duplicate || away.has(run.id)) announce(run.id, leaf);
+		ctx.ui.notify(`${duplicate ? "Already working" : "Started"}: ${run.id}, following ${id}. Check its verification in the report.`, "info");
 	}
 
 	// Another extension may own a tool OMS relies on; the core cannot see that.

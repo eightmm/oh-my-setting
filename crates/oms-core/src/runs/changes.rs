@@ -543,6 +543,18 @@ impl Manager {
         let _writing = self.writing.lock().await;
         if ask.id.starts_with('r') {
             let run = self.get(&ask.id)?;
+            if ask.expected_tree.is_some() {
+                if run.verdict == Some(Verdict::Superseded) {
+                    return Err(Failure::invalid(
+                        "a newer run replaced this patch, open its diff instead",
+                    ));
+                }
+                if ask.session.is_some() && run.session.is_some() && ask.session != run.session {
+                    return Err(Failure::invalid(
+                        "open the worker's original session to request a revision",
+                    ));
+                }
+            }
             if let Some(of) = run.of {
                 return Err(Failure::invalid(format!(
                     "run {} checked run {of}: what it wrote is a by-product of the check, not a change to put in or take out",

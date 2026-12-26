@@ -155,6 +155,7 @@ export function facts(run: Run, whole = false): string {
 		}
 	}
 	const checked = run.verified;
+	if (run.continues && !checked && run.patch && !isLive(run)) out.push("Follow-up patch has no recorded verification.");
 	const replaced = run.verdict === "superseded";
 	if (checked) {
 		out.push(`Its verify command ${checkOutcome(checked)} in its copy: ${checked.command.replace(/\s+/g, " ").slice(0, 200)}`);

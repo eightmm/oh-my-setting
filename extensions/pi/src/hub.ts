@@ -17,6 +17,7 @@ export const TABS = ["agents", "projects", "providers", "models", "memory", "sch
 const PROJECTS_MS = 5000;
 export type Tab = (typeof TABS)[number];
 type Selection = { files: [string]; expected_tree: string };
+export type Revision = { id: string } & NonNullable<ReturnType<Diff["selection"]>>;
 
 export interface HubHost {
 	core: Pick<Core, "call">;
@@ -33,6 +34,7 @@ export interface HubHost {
 	rows(): number;
 	redraw(): void;
 	done(): void;
+	revise?(revision: Revision): void;
 }
 
 /** OMS's terminal sessions here, as `oms sessions` lists them; none where it cannot say. */
@@ -478,6 +480,11 @@ export class Hub implements Component {
 		} else if (key("x") && this.tab === "agents") {
 			const id = this.reader?.run ?? this.current?.id;
 			if (id) this.act(this.cancel(id));
+		} else if (this.reader?.diff && this.host.revise && key("r")) {
+			const run = this.runs.find((r) => r.id === this.reader?.run);
+			const position = this.reader.diff.selection(this.top);
+			if (!position) this.problem = "Open a complete file from a patch with a recorded tree first.";
+			else if (run?.patch && !run.of && !isLive(run)) this.host.revise({ id: run.id, ...position });
 		} else if (this.reader?.diff && key("f")) {
 			const run = this.runs.find((r) => r.id === this.reader?.run);
 			if (run?.patch && !run.of && !isLive(run)) this.act(this.selectFile(run, this.reader.diff));
@@ -519,7 +526,7 @@ export class Hub implements Component {
 		const apply = run?.verified?.passed === false || run?.of ? "" : "a apply · ";
 		const aim = this.tab === "agents" && !this.reader ? this.host.goal?.line() : undefined;
 		const keys = this.reader?.diff
-			? `↑↓ scroll · n/p file · ${apply ? "f apply file · " : ""}${apply}v verdict · esc back`
+			? `↑↓ scroll · n/p file · ${this.host.revise && !run?.of ? "r revise · " : ""}${apply ? "f apply file · " : ""}${apply}v verdict · esc back`
 			: this.reader
 				? this.reader.run ? "↑↓ scroll · end follow · x cancel · esc back" : "↑↓ scroll · esc back"
 				: width < 70 && (this.tab === "models" || this.tab === "providers")
@@ -660,7 +667,7 @@ export class Hub implements Component {
 		const size = Math.max(10, width - 2);
 		const lines = diff ? diff.render(size) : text.trimEnd().split("\n").flatMap((l) => wrapTextWithAnsi(l, size));
 		// A short last file can still be brought to the top.
-		const last = Math.max(0, lines.length - this.page, diff?.files.at(-1) ?? 0);
+		const last = Math.max(0, lines.length - this.page, diff?.files.at(-1) ?? 0, diff?.lastHunk ?? 0);
 		this.top = this.follow ? last : Math.min(last, Math.max(0, this.top));
 		if (this.reader?.offset !== undefined && this.top === last) this.follow = true;
 		return lines.slice(this.top, this.top + this.page).map((l) => ` ${l}`);
