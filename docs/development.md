@@ -92,3 +92,11 @@ For a longer batch check with fake providers, run
 `cargo test --locked -p oms-cli --test it -- --ignored --nocapture workers::randomized_batch_stress`.
 It uses seed 271828 and disposable repositories. Keep the seed and trial number
 with any failure; do not count an interrupted run as 240 passing cases.
+
+For an installation preview add `--dry-run` to the install, package or removal
+command. It uses local ownership checks without running Pi or building OMS.
+It describes intended changes from the current state of each package.
+A failed Pi registration restores the prior command, alias and extension.
+Pi manages its own settings. Inspect `pi list` after a failure and retry
+`scripts/install.sh --pi` after addressing the reported cause. Old state
+and configuration links still point to the original files.
