@@ -115,6 +115,27 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		await r.close();
 	}
 });
+test("Pi codemode can narrow a single four-machine reading to two names", async () => {
+	const r = rig();
+	onCluster(r);
+	const names = ["east", "north", "south", "west"];
+	writeFileSync(join(r.home, ".config/oms/config.toml"), names.map((n) => `[machines.${n}]\n`).join(""));
+	const code = 'const { machines } = await tools.oms_machines({ about: "machines" }); text(machines.map(m => m.name).sort().slice(0, 2))';
+	const { requests, close } = await model(r.home, (turn) => turn === 1 ? [["codemode", { code }]] : "done");
+	const session = start(r.repo, "--model", "local/local", "-e", "builtin:codemode", "--tools", "+codemode");
+	try {
+		session.send({ type: "prompt", message: "the first two machines by name" });
+		await session.until(/"type":"agent_end"/);
+		const answer = requests[1].messages.find((m: { role: string }) => m.role === "tool")?.content;
+		assert.match(JSON.stringify(answer), /east.*north/);
+		assert.doesNotMatch(JSON.stringify(answer), /south|west/);
+		assert.equal(r.calls().length, 0);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
 
 test("Pi's tool_search finds the tools that wait for it, and OMS's part of each request stays small", async () => {
 	const r = rig();
@@ -294,7 +315,7 @@ test("the real Pi projects a compact worker checkpoint without writing it into t
 		const id = /Started: (r\w+)/.exec(session.seen.out)?.[1];
 		assert.ok(id);
 		const settled = () => session.seen.out.split('"type":"agent_settled"').length;
-		for (let pass = 1; pass <= 3; pass++) {
+		for (let pass = 1; pass <= 10; pass++) {
 			const previous = settled();
 			session.send({ type: "prompt", message: `keep this recent note ${pass} ` + "here ".repeat(200) });
 			await until("recent note settled", () => settled() > previous);

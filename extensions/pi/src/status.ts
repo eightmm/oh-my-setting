@@ -202,10 +202,11 @@ const pendingPatch = (run: Run) => undecided(run) && !run.of && !isLive(run);
 
 /** Branch entries only nominate ids. Confirm the patch and current verdict
  * with the core before mentioning it. Never project a worker's text or paths. */
-async function branchPatches(core: StatusHost["core"], ctx: ExtensionContext, session: string): Promise<Run[]> {
+function branchPatches(entries: SessionBeforeCompactEvent["branchEntries"]): Set<string> {
 	/** Of runs and of batches. */
 	const ids = new Set<string>();
-	for (const entry of ctx.sessionManager.getBranch()) {
+	for (let i = entries.length - 1; i >= 0 && ids.size < format.KEPT_RUNS; i--) {
+		const entry = entries[i]!;
 		const message = entry.type === "message" ? entry.message : undefined;
 		const details = entry.type === "custom_message" && entry.customType === "oms-result" ? entry.details
 			: message?.role === "toolResult" && (message.toolName === "oms_agents" || message.toolName === "oms_team") ? message.details : undefined;
@@ -216,6 +217,10 @@ async function branchPatches(core: StatusHost["core"], ctx: ExtensionContext, se
 			if (r?.patch && typeof r.id === "string") ids.add(r.id);
 		}
 	}
+	return ids;
+}
+
+async function pending(core: StatusHost["core"], ids: Set<string>, session: string): Promise<Run[]> {
 	if (!ids.size) return [];
 	const { runs } = await core.call("agent.list", { session, limit: format.KEPT_RUNS });
 	return runs.filter((r) => (ids.has(r.id) || ids.has(r.group ?? "")) && r.session === session && pendingPatch(r)).slice(0, 5);
@@ -223,12 +228,12 @@ async function branchPatches(core: StatusHost["core"], ctx: ExtensionContext, se
 
 /** Local portion of recap, for the projection only. Never fetch CI, read
  * other branches' results or repeat command output in an automatic bridge. */
-async function compactState(core: StatusHost["core"], ctx: ExtensionContext, active: Run[]): Promise<string | undefined> {
+async function compactState(core: StatusHost["core"], ctx: ExtensionContext, active: Run[], ids: Set<string>): Promise<string | undefined> {
 	const session = ctx.sessionManager.getSessionId();
 	const [{ goal }, repo, patches] = await Promise.all([
 		core.call("goal.get", { session }),
 		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
-		branchPatches(core, ctx, session).catch(() => []),
+		pending(core, ids, session).catch(() => []),
 	]);
 	const open = goal && goal.state !== "met";
 	if (!open && !active.length && !patches.length) return;
@@ -293,21 +298,37 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 	let note: string | undefined;
 	let projecting = false;
 	let generation = 0;
+	// Keep only candidate ids during Pi's summary request. A verdict or a
+	// workspace observation prepared before a long compaction could be stale.
+	let prepared: { session: string; parent: string; ids: Set<string> } | undefined;
 	const clear = () => {
 		note = undefined;
+		prepared = undefined;
 		generation++;
 	};
 	pi.on("session_tree", clear);
 	pi.on("session_shutdown", clear);
 	pi.on("session_before_compact", recentFiles);
-	pi.on("session_before_compact", foldSummary);
+	pi.on("session_before_compact", (event, ctx) => {
+		foldSummary(event);
+		const session = ctx.sessionManager.getSessionId();
+		const parent = event.branchEntries.at(-1)?.id;
+		prepared = parent && active(session) ? { session, parent, ids: branchPatches(event.branchEntries) } : undefined;
+	});
+	const discard = () => { prepared = undefined; };
+	pi.on("model_select", discard);
+	pi.on("session_compact_failed", discard);
 	// No change on a failed or cancelled compaction.
-	pi.on("session_compact", async (_event, ctx) => {
+	pi.on("session_compact", async ({ compactionEntry }, ctx) => {
+		const snapshot = prepared;
 		clear();
 		const mine = generation;
-		const runs = active(ctx.sessionManager.getSessionId());
+		const session = ctx.sessionManager.getSessionId();
+		const runs = active(session);
 		if (!runs) return;
-		const state = await within(1500, compactState(core, ctx, runs));
+		const ids = snapshot?.session === session && snapshot.parent === compactionEntry.parentId
+			? snapshot.ids : branchPatches(ctx.sessionManager.getBranch());
+		const state = await within(1500, compactState(core, ctx, runs, ids));
 		if (!state || mine !== generation) return;
 		note = `\n\n${state}`;
 		if (projecting) return;
@@ -353,9 +374,9 @@ async function recap({ core, owner, paid }: StatusHost, ctx: ExtensionContext): 
 	].join("\n");
 }
 
-async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext, machine?: string): Promise<string> {
-	const { text } = await core.call("machines.status", { cwd: ctx.cwd, refresh: true, machine });
-	return elsewhere(text, true).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md).";
+async function elsewhereNow({ core }: StatusHost, ctx: ExtensionContext, machine?: string) {
+	const { text, machines } = await core.call("machines.status", { cwd: ctx.cwd, refresh: true, machine });
+	return { clusters: [], machines: machines.map(({ name, state, barred, scheduler, role, hardware }) => ({ name, state, barred, scheduler, role, hardware: hardware ?? null })), text: elsewhere(text, true).join("\n") || "No other computer is registered: `[machines.NAME]` in the OMS config adds one (docs/machines.md)." };
 }
 
 /** Only read: OMS never touches a job it did not submit. */
@@ -363,14 +384,16 @@ async function clusters(
 	{ core }: StatusHost,
 	cwd: string,
 	asked: { machine?: string; failed?: boolean; since_hours?: number; ram_gb?: number } & Omit<Methods["machines.fit"][0], "cwd" | "memory_gb" | "refresh">,
-): Promise<string> {
+) {
 	const { machine, failed, since_hours, ram_gb: memory_gb, ...rest } = asked;
 	const want = { ...rest, memory_gb };
 	const reply = Object.values(want).some((value) => value !== undefined)
 		? core.call("machines.fit", { ...want, machine, cwd, refresh: true })
 		: core.call("machines.jobs", { machine, failed, since_secs: since_hours && Math.round(since_hours * 3600), refresh: true });
-	const { text } = await reply;
-	return text || "No machine has scheduler = \"slurm\" in the configuration.";
+	const data = await reply;
+	const text = data.text || 'No machine has scheduler = "slurm" in the configuration.';
+	// Job filters apply to the core's text. Never expose its unfiltered jobs.
+	return "machines" in data ? { text, clusters: [], machines: data.machines.map(({ name, eligible, why, unknown, observed_at }) => ({ name, eligible, why, unknown, observed_at })) } : { text, machines: [], clusters: data.clusters };
 }
 
 /**
@@ -623,8 +646,13 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_machines",
 		label: "OMS machines",
 		description:
-			"The user's other computers and Slurm clusters, read only. machines: each one, what this project has there, and how to run, submit or benchmark there. " +
-			"clusters: the user's Slurm jobs, OMS's or not (filter: machine, failed, since_hours); with any of gpus (gpu_type, vram_gb), cpus, ram_gb, hours, data (SET@VERSION): to which of the computers such work could go.",
+			"Read only. machines: other computers, project runs and how to submit or benchmark. " +
+			"clusters: user's Slurm jobs (machine, failed, since_hours) or fit by GPU, CPU, RAM, hours, data (SET@VERSION).",
+		outputSchema: Type.Object({
+			text: Type.String(),
+			machines: Type.Array(Type.Unknown()),
+			clusters: Type.Array(Type.Unknown()),
+		}),
 		parameters: Type.Object({
 			about: Type.Optional(Type.Unsafe<(typeof kinds)[number]>({ type: "string", enum: kinds })),
 			machine: Type.Optional(Type.String()),
@@ -645,8 +673,8 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 			const filtered = Object.values(filters).some((value) => value !== undefined);
 			const one = about === "machines" && !filtered;
 			const clustered = !one && (about === "clusters" || filtered || machine !== undefined);
-			const text = clustered ? await clusters(host, ctx.cwd, asked) : await elsewhereNow(host, ctx, machine);
-			return { content: [{ type: "text", text }], details: { about: clustered ? "clusters" : "machines" } };
+			const data = clustered ? await clusters(host, ctx.cwd, asked) : await elsewhereNow(host, ctx, machine);
+			return { content: [{ type: "text", text: data.text }], structuredContent: data, details: { about: clustered ? "clusters" : "machines" } };
 		},
 	});
 	pi.registerTool(status);

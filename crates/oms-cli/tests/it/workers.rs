@@ -5418,6 +5418,54 @@ fn randomized_batch_stress() {
 }
 
 #[test]
+fn memory_matches_korean_particles_only_inside_the_project() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let note = c
+        .call(
+            "memory.save",
+            json!({"cwd": rig.repo, "scope":"project", "kind":"fact",
+        "content":"Slurm에서 GPU로 실행, src/train.rs", "source":"user_confirmed"}),
+        )
+        .unwrap();
+    for query in [
+        "슬럼",
+        "슬럼에서",
+        "sLuRm",
+        "gpu",
+        "GPU로",
+        "src/TRAIN.rs",
+        "train을",
+    ] {
+        let here = c
+            .call("memory.recall", json!({"cwd":rig.repo, "query":query}))
+            .unwrap();
+        assert_eq!(
+            here["entries"][0]["id"], note["entry"]["id"],
+            "{query} {here}"
+        );
+        let there = c
+            .call("memory.recall", json!({"cwd":rig.home,"query":query}))
+            .unwrap();
+        assert_eq!(there["entries"], json!([]));
+    }
+    let second = c
+        .call(
+            "memory.save",
+            json!({"cwd":rig.repo, "scope":"project", "kind":"fact",
+        "content":"슬럼에서 실행", "source":"inferred"}),
+        )
+        .unwrap();
+    let here = c
+        .call("memory.recall", json!({"cwd":rig.repo,"prefer":"Slurm"}))
+        .unwrap();
+    assert_eq!(
+        here["assessments"][second["entry"]["id"].as_str().unwrap()]["relevance"],
+        1
+    );
+}
+
+#[test]
 fn memory_prompt_rechecks() {
     let rig = Rig::new();
     let mut c = rig.serve();

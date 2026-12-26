@@ -650,7 +650,12 @@ why it cannot be read; the goal, what is left and the next step
 of the last handoff brief on this branch; the repository and its uncommitted files, GitHub's last answer
 for the commit, this session's running, failed and finished agents and jobs (a few of each),
 patches and paid approvals that wait for the user, and the last record of each benchmark.
-The full recap is on demand. After a successful Pi compaction, a local checkpoint
+The full recap is on demand. During Pi's pre-compaction hook OMS collects
+only candidate run IDs from the branch Pi is summarizing. It discards them
+on a failed compaction, model or branch change, and checks the parent entry
+before reuse. Live status and patch decisions are read after compaction.
+Pi alone chooses when to summarize and calls the model.
+After a successful Pi compaction, a local checkpoint
 of up to 4,000 UTF-8 bytes can accompany the projected summary: goal, stop rule,
 progress, open criteria and up to three checked criteria with run IDs, workspace,
 and up to ten live runs of this branch. It
@@ -1292,7 +1297,9 @@ which redacts it as `scrub::redact` does before matching and keeps nothing of it
 note was ever kept no core is asked, and the request waits for them 1.5 s at most. A resumed
 or reloaded session has them already. `oms_memory`, which `tool_search` loads, recalls the
 rest by words of two or more letters, its query redacted the same way. Words match whole,
-against a note's text, key and kind, so "in" finds no note with "inside". A nonblank search that leaves no words
+against a note's text, key and kind, so "in" finds no note with "inside".
+Korean searches also consider stems such as GPU in GPU로 and match 슬럼,
+슬럼에서 and Slurm together. Search aliases never change note keys or scope. A nonblank search that leaves no words
 of at least two letters or digits after redaction returns nothing, not every
 note. Omitting the search lists notes. Automatic prompt ranking fills unused
 places except with inferred environment notes due for rechecking. They are
@@ -1306,7 +1313,10 @@ never runs a command from it. In `memory.recall` the core assesses just the retu
 notes by ID. `relevance` counts distinct matching words, zero for a nonmatch
 included by `prefer`, null without searchable words. `confidence` is `obsolete`
 for a retired note, `recheck` for a future date or an environment note older than
-30 days, otherwise `inferred` or `user_backed` from its source. These labels
+30 days. Inferences tied to an observed clean commit need a recheck on
+another HEAD, a dirty checkout or an inconclusive Git status. These too
+stay out of automatic suggestions unless they match the prompt.
+Otherwise confidence is `inferred` or `user_backed` from the source. These labels
 are neither probabilities nor proof of correctness. The Hub warns before the
 text of a note that needs a check or came from an inference. Neither the
 assessments nor the search terms go into the notes file.
