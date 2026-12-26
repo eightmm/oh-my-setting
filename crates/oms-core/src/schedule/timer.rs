@@ -1,7 +1,13 @@
 //! Detached worker handoff and the transient user timer.
 
 use super::{State, load};
-use crate::{billing, process, scrub, store::Store};
+use crate::{
+    billing,
+    config::Paths,
+    process, scrub,
+    store::Store,
+    types::{Failure, Result},
+};
 use serde::Serialize;
 use std::{
     path::PathBuf,
@@ -39,6 +45,8 @@ fn tick_env() -> Vec<(String, String)> {
 pub struct Timer {
     pub unit: String,
     pub armed: bool,
+    pub startup: bool,
+    pub survival: &'static str,
     /// Why agent work waits for an open Pi, when it does.
     pub note: Option<String>,
 }
@@ -71,7 +79,126 @@ pub fn timer(store: &Store) -> Timer {
     let (unit, armed) = (unit(store), armed(store));
     let note = (!armed)
         .then(|| "no systemd user timer runs; agent schedules fire only while a Pi is open".into());
-    Timer { unit, armed, note }
+    let startup = service(store).is_ok_and(|(file, link, contents)| {
+        std::fs::read_link(link)
+            .as_ref()
+            .is_ok_and(|target| target == &file)
+            && same_service(&file, &contents)
+    });
+    Timer {
+        unit,
+        armed,
+        note,
+        startup,
+        survival: SURVIVAL,
+    }
+}
+
+/// An observation of lifetimes, never evidence that any particular job survived.
+const SURVIVAL: &str = "Pi foreground and background commands depend on Pi. Closing the terminal can end both. Reattach a running tmux session with tmux attach. Detached schedule workers can outlive Pi while logged in. None survives a workstation reboot. User startup can rearm pending schedules at login or at boot with linger. SSH work may continue remotely after a disconnect. Slurm owns accepted jobs even across local reboots. Check oms attach ID before any resubmission.";
+
+/// The user manager reads this once when starting its default target. Never
+/// persist the invoking environment or restore a session's paid approval.
+fn service(store: &Store) -> Result<(PathBuf, PathBuf, String)> {
+    let dir = Paths::from_env()?
+        .config
+        .parent()
+        .ok_or_else(|| Failure::invalid("missing XDG config root"))?
+        .join("systemd/user");
+    let identity = unit(store);
+    let name = format!("{identity}-restore.service");
+    let exe = program().ok_or_else(|| Failure::invalid("cannot locate oms"))?;
+    let exe = exe
+        .to_str()
+        .filter(|p| {
+            p.starts_with('/')
+                && !p.contains(['"', '\\', '%', '$'])
+                && !p.chars().any(char::is_control)
+        })
+        .ok_or_else(|| Failure::invalid("the OMS executable path cannot be used in a user unit"))?;
+    let contents = format!(
+        "[Unit]\nDescription=Restore pending OMS schedules\n[Service]\nType=oneshot\nExecStart=\"{exe}\" schedule restore {identity}\nTimeoutStartSec=45s\n"
+    );
+    Ok((
+        dir.join(&name),
+        dir.join("default.target.wants").join(name),
+        contents,
+    ))
+}
+
+fn same_service(file: &std::path::Path, contents: &str) -> bool {
+    file.symlink_metadata()
+        .is_ok_and(|m| m.is_file() && m.len() == contents.len() as u64)
+        && std::fs::read(file).is_ok_and(|b| b == contents.as_bytes())
+}
+
+/// Install or remove just this store's oneshot. An existing, edited unit
+/// or a link to another file belongs to the user. Leave both untouched.
+pub fn startup(store: &Store, remove: bool) -> Result<PathBuf> {
+    use std::{
+        fs,
+        io::Write,
+        os::unix::fs::{OpenOptionsExt, symlink},
+    };
+    let _held = store.hold("schedules/lock", "the schedules are busy")?;
+    let (file, link, contents) = service(store)?;
+    let exists = fs::symlink_metadata(&file).is_ok();
+    let linked = fs::symlink_metadata(&link).is_ok();
+    if (exists && !same_service(&file, &contents))
+        || (linked && fs::read_link(&link).ok().as_ref() != Some(&file))
+    {
+        return Err(Failure::invalid(format!(
+            "a different unit or link already exists for {}. Nothing was changed",
+            file.display()
+        )));
+    }
+    if remove {
+        if linked {
+            fs::remove_file(link)?;
+        }
+        if exists {
+            fs::remove_file(&file)?;
+        }
+    } else {
+        fs::create_dir_all(link.parent().unwrap())?;
+        if !exists {
+            let mut out = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(&file)?;
+            if let Err(e) = out
+                .write_all(contents.as_bytes())
+                .and_then(|_| out.sync_all())
+            {
+                let _ = fs::remove_file(&file);
+                return Err(e.into());
+            }
+        }
+        if !linked && let Err(e) = symlink(&file, &link) {
+            if !exists {
+                let _ = fs::remove_file(&file);
+            }
+            return Err(e.into());
+        }
+    }
+    Ok(file)
+}
+
+pub fn restore(store: &Store, identity: &str) -> Result<()> {
+    if identity != unit(store) {
+        return Err(Failure::invalid(
+            "this user manager selected a different OMS state directory",
+        ));
+    }
+    if load(store)?
+        .iter()
+        .any(|s| s.state == State::Active && s.agent())
+        && let Some(reason) = arm(store)
+    {
+        return Err(Failure::invalid(reason));
+    }
+    Ok(())
 }
 
 /// This program, as installed: one replaced since it started is named anew.

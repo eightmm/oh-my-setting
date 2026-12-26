@@ -984,3 +984,44 @@ fn a_used_up_plan_holds_scheduled_work_until_its_reset_and_nothing_is_paid() {
     );
     assert!(rig.model_calls().is_empty(), "{:?}", rig.model_calls());
 }
+
+#[test]
+fn startup_only_rearms_the_same_store_and_leaves_foreign_files_alone() {
+    let rig = Rig::new();
+    let install = || rig.json(&["schedule", "startup"]);
+    let one = install();
+    assert_eq!(install(), one);
+    let path = std::path::Path::new(one["path"].as_str().unwrap());
+    assert!(path.starts_with(rig.home.join(".config/systemd/user")));
+    let contents = std::fs::read_to_string(path).unwrap();
+    assert!(!contents.contains("Environment"));
+    let id = rig.json(&["schedule"])["timer"]["unit"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(contents.contains(&format!("schedule restore {id}")));
+    assert_eq!(rig.json(&["schedule"])["timer"]["startup"], true);
+    assert!(
+        !rig.cli(&["schedule", "restore", "foreign"])
+            .status
+            .success()
+    );
+    assert!(rig.cli(&["schedule", "restore", &id]).status.success());
+    assert!(rig.model_calls().is_empty());
+    std::fs::write(path, "my changes").unwrap();
+    assert!(
+        !rig.cli(&["schedule", "startup", "--remove"])
+            .status
+            .success()
+    );
+    assert!(!rig.cli(&["schedule", "startup"]).status.success());
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "my changes");
+    std::fs::write(path, contents).unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            rig.json(&["schedule", "startup", "--remove"])["startup"],
+            false
+        );
+        assert!(!path.exists());
+    }
+}

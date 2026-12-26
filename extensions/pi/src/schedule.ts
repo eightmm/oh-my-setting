@@ -11,7 +11,7 @@ import * as format from "./format.ts";
 import { inspect } from "./main.ts";
 import { ACTIONS, DAYS, type Fire, type Schedule, type ScheduleRequest } from "./protocol.ts";
 
-const WHAT = ["add", "list", "pause", "resume", "cancel"] as const;
+const WHAT = ["survival", "add", "list", "pause", "resume", "cancel"] as const;
 /** What the model may say of a new schedule; where and whose come from Pi alone. */
 const ASKED = ["at", "in_minutes", "every_minutes", "daily", "days", "after_run", "ci", "until", "remind", "task", "provider", "model"] as const;
 const SHOWN = "oms-schedule";
@@ -99,7 +99,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			"use at with the reset time oms_status shows, which is its last reading. " +
 			"add takes exactly one of at (YYYY-MM-DDTHH:MM, local time), in_minutes, every_minutes (5 or more), daily (HH:MM, days optional), " +
 			"after_run or ci, and remind (its words) or task. until ends it. OMS asks the user before agents or repeats. " +
-			"For one task that must continue after Pi closes, use in_minutes:0. list, with id its fires; pause, resume and cancel take schedule id. Stop a running worker with oms_agents cancel by run id.",
+			"survival explains shutdown and reconnect. To outlive Pi, use in_minutes:0. list with id shows fires; pause, resume and cancel take schedule id. Stop a running worker with oms_agents cancel by run id.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof WHAT)[number]>({ type: "string", enum: WHAT }),
 			id: Type.Optional(Type.String()),
@@ -128,6 +128,11 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 				if (!ctx.hasUI) throw new Error("This needs the user's yes, which OMS can ask only in Pi's interactive or RPC mode; nothing was scheduled. A one-time reminder needs none.");
 				return consent.confirmed(ctx, current, title, message, signal);
 			};
+			if (action === "survival") {
+				const { timer } = await core.call("schedule.list", { session, cwd });
+				if (!timer.survival) return text("Update OMS for execution lifetimes.");
+				return text(`${timer.survival}\nUser startup: ${timer.startup ? "installed" : "not installed"}. Timer: ${timer.armed ? "active" : "inactive"}.`);
+			}
 			if (action === "list" && id) {
 				const [s] = (await core.call("schedule.list", { id })).schedules;
 				return text(s?.history.length ? s.history.map(fireLine).join("\n") : "It has not fired yet.");

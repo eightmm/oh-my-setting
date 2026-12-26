@@ -771,7 +771,7 @@ export interface Methods {
 	/** With `session` and `cwd`, the core tells that session of fires from now on; with `id`, that one with all its fires. */
 	"schedule.list": [
 		{ session?: string; cwd?: string; all?: boolean; id?: string },
-		{ schedules: Schedule[]; timer: { unit: string; armed: boolean; note: string | null } },
+		{ schedules: Schedule[]; timer: { unit: string; armed: boolean; note: string | null; survival?: string; startup?: boolean } },
 	];
 }
 

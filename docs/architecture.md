@@ -1268,6 +1268,22 @@ and that the code, the config and the user's words win.
 
 ## Schedules
 
+On Linux `oms schedule startup` installs a user-owned systemd oneshot and
+a link under `default.target.wants`. The next user manager start rearms
+the existing transient timer only for active agent work in that same
+state directory. It runs at login, or at boot when linger is already on.
+Check with `loginctl show-user "$USER" -p Linger`. OMS never changes linger.
+Install with the stable OMS executable in the intended XDG environment.
+The unit contains no environment or approvals. The normal tick still checks
+expiry, duplicate fires and subscription policy. Remove with
+`oms schedule startup --remove` before moving the executable. Edited units
+are left alone. No command reboots a machine or restarts existing workers.
+
+`oms_schedule` action `survival` reports which work depends on Pi, when
+tmux or SSH can be reattached and which jobs Slurm owns. A remote job
+may outlive its controller. Inspect its ID before requesting another.
+
+
 `oms_schedule` turns "check CI every morning", "in two hours analyse the benchmark", "when
 the Slurm job ends run the evaluation" or "go on when the limit resets" into a schedule. The
 model fills in when (exactly one of `at`, a local time unless it has `Z` or an offset;
