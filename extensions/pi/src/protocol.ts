@@ -770,7 +770,7 @@ export interface Methods {
 	];
 	/** Where a job of `cwd` with these needs could go, as observations; `data` is SET@VERSION. */
 	"machines.fit": [
-		{ cwd: string; machine?: string; local?: boolean; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
+		{ cwd: string; machine?: string; local?: boolean; gpus?: number; gpu_type?: string; vram_gb?: number; build_cache?: string; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
 		{ machines: { name: string; eligible: boolean | null; why: string[]; unknown: string[]; observed_at: number | null }[]; text: string },
 	];
 	"history.keep": [{ cwd: string; id: string; release: boolean }, { kept_until: number | null }];

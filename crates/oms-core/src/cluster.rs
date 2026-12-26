@@ -623,6 +623,8 @@ pub struct Want {
     pub hours: Option<u64>,
     /// `SET@VERSION`.
     pub data: Option<String>,
+    /// An ignored file relative to the root of the next remote checkout.
+    pub build_cache: Option<String>,
 }
 
 impl Want {
@@ -677,6 +679,8 @@ pub struct Fit {
     pub observed_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timing: Option<Timing>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub build_cache: Option<bool>,
     #[serde(skip)]
     preference: usize,
     /// For the order: 0 when the data was found there, 1 when it is only registered.
@@ -1030,6 +1034,27 @@ pub async fn fit(
     }
     let project = Project::load(cwd)?;
     let here = workspace::project(cwd).await;
+    let probe = if let Some(marker) = &want.build_cache {
+        if marker.len() > 256
+            || marker.contains(char::is_control)
+            || workspace::is_private(marker)
+            || marker
+                .split('/')
+                .any(|part| matches!(part, "" | "." | ".." | ".git"))
+        {
+            return Err(Failure::invalid(
+                "build_cache needs a non-private file relative to the repository root",
+            ));
+        }
+        let (name, objects) = here
+            .as_ref()
+            .ok_or_else(|| Failure::invalid("build_cache needs a Git repository"))?;
+        let code = remote::snapshot(store, cwd).await?;
+        Some((remote::place(name, objects), code.commit, marker))
+    } else {
+        None
+    };
+    let until = Instant::now() + ask.wait;
     let records = remote::records(store);
     let names = cfg.machines.keys();
     let names = names.filter(|name| ask.machine.is_none_or(|m| m == *name));
@@ -1113,6 +1138,38 @@ pub async fn fit(
         let notes = cfg.machines[&fit.name].notes.as_deref();
         fit.notes
             .extend(notes.map(|text| machines::one_line(text, 160)));
+    }
+    if let Some((place, commit, marker)) = probe {
+        let mut probes = tokio::task::JoinSet::new();
+        for (i, fit) in all.iter().enumerate() {
+            if !fit.why.is_empty() || fit.observed_at.is_none() {
+                continue;
+            }
+            let (name, machine) = (fit.name.clone(), cfg.machines[&fit.name].clone());
+            let (store, place, commit, marker) =
+                (store.clone(), place.clone(), commit.clone(), marker.clone());
+            let data = want.data.clone().unwrap_or_default();
+            probes.spawn(async move {
+                let link = Link::new(&store, &name, &machine);
+                let hit =
+                    remote::storage::build_cache(&link, &place, &commit, &data, &marker, until)
+                        .await;
+                (i, hit)
+            });
+        }
+        while let Some(result) = probes.join_next().await {
+            if let Ok((i, hit)) = result {
+                all[i].build_cache = hit;
+            }
+        }
+        for fit in all.iter_mut().filter(|f| f.why.is_empty()) {
+            let what = match fit.build_cache {
+                Some(true) => "build cache marker found",
+                Some(false) => "no build cache marker",
+                None => "build cache unknown",
+            };
+            fit.notes.push(format!("{what} for this snapshot"));
+        }
     }
     all.extend(local);
     rank(&mut all);
@@ -1334,6 +1391,7 @@ fn rank(all: &mut [Fit]) {
             !fit.enough,
             fit.data,
             fit.preference,
+            fit.build_cache != Some(true),
             more,
             fit.name.clone(),
         )
