@@ -120,6 +120,15 @@ preparation, 0 ms transfer (already present), 9 s remote execution. Manual
 retrieval time and GPU allocation were unknown. This was explicit control,
 not an autonomous hardware decision, preemption or remote GPU test.
 
+A second CPU job on the same build requeued **itself** once. The first
+allocation created an exclusive run directory and recorded its Slurm ID.
+The second accepted only `SLURM_RESTART_COUNT=1` and the identical ID before
+writing the result. The controller attached successfully and two checksum
+retrievals returned the expected integer. The final accounting row reported
+`0:00` at second precision. We did not observe every allocation's elapsed
+time. This is a real same-ID requeue, not a new submission, scheduler-induced
+preemption, or evidence of GPU-seconds.
+
 ## Code and rollback boundaries
 
 From `1326f1c0f876` through `bab5dc0fd87b`, Rust under `crates/*/src` grew
