@@ -1642,13 +1642,14 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         .next()
         .unwrap();
     let job = || rig.json(&["machines"])["running"][0]["slurm"].clone();
-    let wait = || {
+    let attach = || {
         let mut wait = rig.command();
         wait.args(["attach", id, "--every", "1"]);
         wait.stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        wait.spawn().unwrap()
+        wait
     };
+    let wait = || attach().spawn().unwrap();
     // By the clock of that cluster, or what it expects as long as the job waits or runs.
     rig.put("far/slurm/101.start", "2000000000");
     rig.put("far/slurm/101.end", "2000000700");
@@ -1715,7 +1716,6 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     );
     fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
     assert_eq!(connections(&rig), before);
-    let mut first = wait();
     // Another repository of the same name has nothing to do with it.
     let twin = rig.home.join("other/repo");
     rig.git(&["init", "-q", twin.to_str().unwrap()]);
@@ -1736,9 +1736,21 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         "slurm_load_jobs error: Unable to contact slurm controller\n",
     );
     let looks = || rig.read("far/slurm/calls").matches("squeue").count();
+    // The first failed poll starts a minute of backoff. Count from before
+    // attach starts, and wait until it has processed the failed response.
     let before = looks();
-    eventually("it asks", || looks() > before);
+    let mut offline = attach()
+        .stderr(fs::File::create(rig.home.join("attach.err")).unwrap())
+        .spawn()
+        .unwrap();
+    eventually("attach reports that it will retry", || {
+        let note = rig.read("attach.err");
+        assert!(offline.try_wait().unwrap().is_none(), "{note}");
+        looks() > before && note.contains("it is asked again")
+    });
     assert_eq!(job()["state"], "RUNNING");
+    offline.kill().unwrap();
+    offline.wait().unwrap();
     fs::write(own.with_file_name("slurm-101.out"), "epoch 1\n").unwrap();
     fs::write(own.with_file_name("e-101.err"), "out of memory\n").unwrap();
     set(&rig, "101", 1, "FAILED");
@@ -1747,10 +1759,8 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
     // Gone from the queue while the accounting is down: nobody knows how it ended.
     rig.put("far/slurm/fail.sacct", "sacct: error: Connection refused\n");
-    first.kill().unwrap();
-    first.wait().unwrap();
-    let mut blind = wait();
     let before = looks();
+    let mut blind = wait();
     eventually("it looks often", || looks() > before + 4);
     blind.kill().unwrap();
     blind.wait().unwrap();
