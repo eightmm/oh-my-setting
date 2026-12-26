@@ -170,7 +170,8 @@ run("a background batch arrives as one message and its parts go in together, nam
 	const batch = new RegExp(`r\\w+, r\\w+ \\(batch ${id}\\)`);
 	assert.match(summary ?? "", batch);
 	assert.match(body(await r.tool("oms_status", { about: "recap" })), batch);
-	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`files \\(batch ${id}\\)`));
+	const patches = body(await r.tool("oms_changes", {})).split("\n");
+	assert.equal(patches.filter((line) => line.endsWith(`1 file (batch ${id})`)).length, 2);
 	assert.equal(told.match(/^Text of another agent up to \w{8}:/gm)?.length, 3, "one marked summary per part, including the failure");
 	assert.match(told, new RegExp(`Part 1: succeeded\n[^]*Part 2: failed, tried 2 times\n[^]*Part 3: succeeded\n[^]*Parts 1, 3 of 3 \\(not 2: failed\\) fit together: inspect with oms_changes id ${id} before applying`));
 	assert.equal(existsSync(join(r.repo, "x")), false, "nothing is applied before it is asked for");
