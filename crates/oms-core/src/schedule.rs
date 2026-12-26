@@ -33,7 +33,7 @@ pub use clock::{CiOn, Day, Offset, RunOn, When, local_offset, moment};
 pub use dispatch::{Going, Seen, Start, claim, quiet, tick};
 use dispatch::{next_look, pass};
 pub(crate) use timer::hand_over;
-pub use timer::{Timer, arm, armed, rearm, settled, timer};
+pub use timer::{Timer, arm, armed, rearm, restore, settled, startup, timer};
 
 const SCHEMA: u32 = 1;
 /// Schedules that have not ended, at most.

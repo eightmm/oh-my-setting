@@ -1206,6 +1206,7 @@ run("a late memory offer belongs to the requesting session and is offered at mos
 
 run("work for later is set from the user's words, agents and repeats only with their yes, and its fires reach the session", async (r) => {
 	const plan = (params: object) => r.tool("oms_schedule", params);
+	assert.match(body(await plan({ action: "survival" })), /tmux attach[^]*linger[^]*oms attach ID[^]*User startup: not installed/);
 	// Print mode has no dialog: only a one-time reminder is stored.
 	await assert.rejects(plan({ action: "add", every_minutes: 60, remind: "stretch" }), /needs the user's yes/);
 	await assert.rejects(plan({ action: "add", in_minutes: 30, task: "check CI", agent: "review" }), /needs the user's yes/);

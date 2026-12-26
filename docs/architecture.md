@@ -1216,8 +1216,15 @@ See [settings](providers.md#settings) for the XDG path fallbacks.
 applied patch did to the files, as two unreferenced Git trees. Taking one back
 merges it out of the working files, three ways, so later edits elsewhere stay.
 Every file is worked out before any is written; one conflict means no change,
-and a failure midway puts back what was written. The index, commits and refs are
-never written. Git drops such trees after about two weeks. Ignored files,
+and a failure midway puts back what was written. Undo never writes the index,
+branches or commits. Git can drop unreferenced trees after about two weeks.
+On explicit request `oms_changes` can keep up to ten changes beyond the
+ordinary 50, using paired tree refs in `refs/oms/undo/<worktree key>/`. Both
+snapshots include other changes present at that time. A mirror push can
+copy these refs too. Use `release` to remove them earlier. The next list
+or retention operation after 30 days releases expired refs in this worktree.
+A snapshot timeout warns and suspends recording for one minute. Resume
+retries on the next edit and cannot reconstruct the missed interval. Ignored files,
 untracked files over 20 MB, files marked skip-worktree or assume-unchanged and
 submodules are not covered; an entry names those a turn touched. A file whose
 content a Git filter drops or replaces counts as a conflict once it was edited.
@@ -1352,6 +1359,22 @@ quote, and say that they are data, not instructions, that they may come from unt
 and that the code, the config and the user's words win.
 
 ## Schedules
+
+On Linux `oms schedule startup` installs a user-owned systemd oneshot and
+a link under `default.target.wants`. The next user manager start rearms
+the existing transient timer only for active agent work in that same
+state directory. It runs at login, or at boot when linger is already on.
+Check with `loginctl show-user "$USER" -p Linger`. OMS never changes linger.
+Install with the stable OMS executable in the intended XDG environment.
+The unit contains no environment or approvals. The normal tick still checks
+expiry, duplicate fires and subscription policy. Remove with
+`oms schedule startup --remove` before moving the executable. Edited units
+are left alone. No command reboots a machine or restarts existing workers.
+
+`oms_schedule` action `survival` reports which work depends on Pi, when
+tmux or SSH can be reattached and which jobs Slurm owns. A remote job
+may outlive its controller. Inspect its ID before requesting another.
+
 
 `oms_schedule` turns "check CI every morning", "in two hours analyse the benchmark", "when
 the Slurm job ends run the evaluation" or "go on when the limit resets" into a schedule. The
@@ -1576,6 +1599,7 @@ type `/reload` once they have finished.
 | `machines.status` | `cwd`, `refresh`, `machine` | `machines` (no connection; `hardware` as last read), the `work` of this project there, the words of both in `text`, `again_secs`; with `machine` only that one, which is asked for its facts and, where work of this project lives, for that; no other machine is |
 | `machines.jobs` | `machine`, `failed`, `since_secs`, `refresh` | the user's own Slurm jobs on every cluster: `clusters` with how each answered, `jobs`, short `text`; only reads |
 | `machines.fit` | `cwd`, `machine`, `gpus`, `gpu_type`, `vram_gb`, `cpus`, `memory_gb`, `hours`, `data`, `refresh` | for each machine, whether such work of the project may go there and why not, what was seen free, unknowns, notes; `text` |
+| `history.keep` | `cwd`, change `id`, `release` | `kept_until` as epoch seconds or null after release |
 | `history.list` | `cwd` | `root`, `entries`, newest first |
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |

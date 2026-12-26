@@ -1524,6 +1524,7 @@ run("a look that takes long does not hold up the agent", async (r) => {
 	assert.match(r.notes.join("\n"), /^Changes are not recorded [^\n]* takes too long here\.$/);
 	const asked = readFileSync(join(r.home, "asked"), "utf8").trim().split("\n");
 	assert.equal(asked.filter((line) => !line.includes('"machines.status"')).length, 1, "asked once");
+	assert.match(body(await r.tool("oms_changes", { action: "resume" })), /next edit/);
 });
 
 run("a failed look at other computers or GitHub is tried again a minute later", async (r) => {

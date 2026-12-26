@@ -485,6 +485,7 @@ export interface Change {
 	total: number;
 	left_out: string[];
 	gone: boolean;
+	kept_until?: number;
 }
 
 /** What a status line shows of a repository; `name` is null outside one. */
@@ -744,6 +745,7 @@ export interface Methods {
 		{ cwd: string; machine?: string; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
 		{ machines: { name: string; eligible: boolean | null; why: string[]; unknown: string[]; observed_at: number | null }[]; text: string },
 	];
+	"history.keep": [{ cwd: string; id: string; release: boolean }, { kept_until: number | null }];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
 	"history.record": [
 		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },
@@ -789,7 +791,7 @@ export interface Methods {
 	/** With `session` and `cwd`, the core tells that session of fires from now on; with `id`, that one with all its fires. */
 	"schedule.list": [
 		{ session?: string; cwd?: string; all?: boolean; id?: string },
-		{ schedules: Schedule[]; timer: { unit: string; armed: boolean; note: string | null } },
+		{ schedules: Schedule[]; timer: { unit: string; armed: boolean; note: string | null; survival?: string; startup?: boolean } },
 	];
 }
 

@@ -116,6 +116,9 @@ Ask in plain words; the agent finds and uses the right tool itself:
   keep the whole conversation running or guarantee survival across a reboot.
 - "Remind me when CI finishes" or "Check CI every morning": Pi asks for approval
   before [scheduling](docs/architecture.md#schedules) recurring reminders or agent work.
+  On Linux, `oms schedule startup` opts into restoring pending agent schedules
+  when your systemd user manager next starts. Remove with `oms schedule startup --remove`.
+  Ask Pi what survives a disconnect or reboot to see the current timer and reconnect options.
 - "How is everything going?": repository, checks and pull request, agents, limits and context use.
 - "Push this and fix it if CI fails", "handle the review remarks when they come": it waits in
   the background and goes on when there is something to do. Needs [`gh`](https://cli.github.com), logged in.
