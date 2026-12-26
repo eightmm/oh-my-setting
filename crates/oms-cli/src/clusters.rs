@@ -43,6 +43,9 @@ pub struct Jobs {
     /// A dataset as the machines register it; none is copied.
     #[arg(long, value_name = "SET@VERSION", conflicts_with = "failed")]
     data: Option<String>,
+    /// Look for this ignored build output in the next remote copy (relative to the repo root).
+    #[arg(long, value_name = "FILE", conflicts_with = "failed")]
+    build_cache: Option<String>,
     /// Seconds to wait for each machine.
     #[arg(long, value_name = "SECONDS", default_value_t = 20, hide = true)]
     wait: u64,
@@ -81,7 +84,11 @@ pub async fn run(args: Jobs, json: bool) -> Result<ExitCode> {
         now: true,
     };
     let amounts = [args.gpus, args.cpus, args.memory_gb, args.hours];
-    if args.local || args.data.is_some() || amounts.iter().any(Option::is_some) {
+    if args.local
+        || args.data.is_some()
+        || args.build_cache.is_some()
+        || amounts.iter().any(Option::is_some)
+    {
         let want = Want {
             local: args.local,
             gpus: args.gpus.unwrap_or(0),
@@ -91,6 +98,7 @@ pub async fn run(args: Jobs, json: bool) -> Result<ExitCode> {
             memory_gb: args.memory_gb,
             hours: args.hours,
             data: args.data,
+            build_cache: args.build_cache,
         };
         let cwd = std::env::current_dir()?;
         let all = cluster::fit(&store, &cfg, &cwd, &want, &ask).await?;

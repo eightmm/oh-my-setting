@@ -246,6 +246,50 @@ async fn one(
     }
 }
 
+/// Share the start's eligibility check without reserving the copy. A broken
+/// connection or a partial answer is no evidence for or against this cache.
+pub(crate) async fn build_cache(
+    link: &Link<'_>,
+    project: &str,
+    commit: &str,
+    dataset: &str,
+    marker: &str,
+    until: tokio::time::Instant,
+) -> Option<bool> {
+    if until <= tokio::time::Instant::now() {
+        return None;
+    }
+    let done = done(link.store, link.name, |p| p == project);
+    let vars = [
+        ("DO", "build_cache"),
+        ("PROJECT", project),
+        ("ID", "-"),
+        ("COMMIT", commit),
+        ("SET", dataset),
+        ("MARKER", marker),
+        ("DONE", &done),
+        ("READ", &reads(link.store, &done)),
+    ];
+    let mut hit = None;
+    let mut said = |line: &str| match line {
+        "end 0" => hit = Some(true),
+        "end 1" => hit = Some(false),
+        _ => (),
+    };
+    let contact = link
+        .parts(
+            &vars,
+            &[],
+            until.saturating_duration_since(tokio::time::Instant::now()),
+            &mut said,
+        )
+        .await;
+    match contact {
+        Ok((Contact::Said, _)) => hit,
+        _ => None,
+    }
+}
+
 /// The runs that have ended and whose output reached the user here, of every
 /// machine: only what they left may be removed, or taken by another run.
 pub(super) fn done(store: &Store, machine: &str, of: impl Fn(&str) -> bool) -> String {

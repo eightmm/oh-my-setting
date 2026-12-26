@@ -28,7 +28,7 @@ claim() {
 # What Git ignores, such as build caches, stays for the next run, as in any checkout.
 free() {
 	local words
-	[ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] && ! busy "$1" &&
+	[ ! -L "$1" ] && [ "$(git -C "$1" rev-parse HEAD 2>/dev/null)" = "$COMMIT" ] && ! busy "$1" &&
 		words=$(changes "$1" 2>&1) && [ -z "$words" ]
 }
 # What differs from the commit, also where the user's settings would hide new files.
@@ -159,6 +159,18 @@ unused() {
 	no "$@"
 }
 
+# A placement probe must look in the very copy a start would choose, not
+# another one of this commit that is in use or comes later in the search.
+next_tree() {
+	local at=1
+	tree=$home/trees/${COMMIT:0:12}
+	while { [ -e "$tree" ] || [ -L "$tree" ]; } && ! free "$tree"; do
+		[ "$at" -lt 1024 ] || no "too many copies of this commit"
+		at=$((at + 1))
+		tree=$home/trees/${COMMIT:0:12}-$at
+	done
+}
+
 prepare() {
 	if [ -n "$IN" ]; then
 		tree=$(place "$IN")
@@ -188,12 +200,7 @@ prepare() {
 		say need "$repo"
 		exit 0
 	fi
-	at=1
-	tree=$home/trees/${COMMIT:0:12}
-	while [ -e "$tree" ] && ! free "$tree"; do
-		at=$((at + 1))
-		tree=$home/trees/${COMMIT:0:12}-$at
-	done
+	next_tree
 	[ -e "$tree" ] || room "$repo"
 	# -f: whoever deleted a copy by hand did not tell Git.
 	[ -e "$tree" ] || words=$(GIT_LFS_SKIP_SMUDGE=1 git -C "$repo" worktree add -f -q --detach "$tree" "$COMMIT" 2>&1) ||
@@ -1037,6 +1044,24 @@ get)
 		say sum "$id" "$one"
 	done
 	say end 0
+	;;
+build_cache)
+	# Only an observation. Never create, lock, reserve or fetch a copy.
+	command -v git >/dev/null || no "git is not installed there"
+	[ ! -L "$home" ] && [ ! -L "$home/trees" ] || no "linked copy storage"
+	next_tree
+	file=$tree
+	IFS=/ read -r -a parts <<<"$MARKER"
+	for part in "${parts[@]}"; do
+		file=$file/$part
+		[ ! -L "$file" ] || { say end 1; exit 0; }
+	done
+	if [ -f "$file" ] && [ -s "$file" ] && [ -r "$file" ] &&
+		git -C "$tree" check-ignore -q -- "./$MARKER" 2>/dev/null; then
+		say end 0
+	else
+		say end 1
+	fi
 	;;
 storage)
 	command -v git >/dev/null || no "git is not installed there"

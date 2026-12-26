@@ -410,6 +410,19 @@ pub(crate) fn fresh() -> u64 {
     RandomState::new().hash_one(std::process::id())
 }
 
+/// A shared core can compare, benchmark and start the same project at once.
+/// Give each snapshot its own Git index and discard it also on cancellation.
+pub(crate) async fn snapshot(store: &Store, cwd: &Path) -> Result<Sendable> {
+    struct Index(std::path::PathBuf);
+    impl Drop for Index {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let index = Index(store.remote().join(format!("{:016x}.index", fresh())));
+    workspace::sendable(cwd, &index.0).await
+}
+
 /// The first ten names, and how many more there are.
 pub(crate) fn some(names: &[String]) -> String {
     let shown = names[..names.len().min(10)].join(", ");
@@ -522,15 +535,11 @@ pub async fn start(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
         ));
     }
-    // Each caller needs its own temporary index, even when they share a key.
     let mut id = format!("m{:x}{:04x}", crate::now(), fresh() as u16);
     let code = match asked.within {
         Some(_) => None,
         None => {
-            let index = store.remote().join(format!("{id}.index"));
-            let code = workspace::sendable(asked.cwd, &index).await;
-            let _ = std::fs::remove_file(&index);
-            let code = code.map_err(|e| {
+            let code = snapshot(store, asked.cwd).await.map_err(|e| {
                 let hint = "--in DIRECTORY runs a command there without sending code";
                 Failure::new(e.kind, format!("{}; {hint}", e.message))
             })?;

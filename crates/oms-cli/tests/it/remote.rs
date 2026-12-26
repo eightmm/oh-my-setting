@@ -2695,6 +2695,63 @@ fn only_copies_that_hold_nothing_of_value_go_and_only_when_asked() {
 }
 
 #[test]
+fn a_build_cache_marker_is_found_only_in_the_snapshot_that_left_it() {
+    let rig = rig();
+    // What Git ignores, such as a build cache, stays in the copy of one commit.
+    fs::write(rig.repo.join(".gitignore"), "cache/\n").unwrap();
+    let jobs = |cache: &str| {
+        rig.cli(&[
+            "jobs",
+            "--machine",
+            "lab",
+            "--cpus",
+            "1",
+            "--build-cache",
+            cache,
+        ])
+    };
+    let check = |expected: &str| {
+        let result = jobs("cache/x");
+        assert!(
+            result.status.success() && out(&result).contains(expected),
+            "{result:?}"
+        );
+    };
+    let run = |command: &str| {
+        let result = rig.cli(&["on", "lab", "--", command]);
+        assert!(result.status.success(), "{result:?}");
+    };
+    let build = "mkdir -p cache; echo marker > cache/x";
+    run(build);
+    check("build cache marker found");
+    let mut server = rig.serve();
+    let want = json!({"cwd": rig.repo, "machine": "lab", "build_cache": "cache/x"});
+    let fit = server.call("machines.fit", want).unwrap();
+    assert_eq!(fit["machines"][0]["build_cache"], true, "{fit}");
+    drop(server);
+
+    // Another commit is another copy, which has no cache of its own yet.
+    fs::write(rig.repo.join("a.txt"), "changed\n").unwrap();
+    rig.git(&["commit", "-qam", "next"]);
+    check("no build cache marker");
+    run(build);
+    check("build cache marker found");
+    run(": > cache/x");
+    check("no build cache marker");
+    run("rm cache/x && ln -s ../a.txt cache/x");
+    check("no build cache marker");
+    assert!(out(&jobs("a.txt")).contains("no build cache marker"));
+
+    // A path that leaves the project is refused before any connection.
+    let before = connections(&rig);
+    for path in ["../outside", "/absolute", "cache/.env", ".git/config"] {
+        let outside = jobs(path);
+        assert!(!outside.status.success(), "{outside:?}");
+    }
+    assert_eq!(connections(&rig), before);
+}
+
+#[test]
 fn a_start_and_a_cleanup_never_take_the_same_copy() {
     let rig = rig();
     let first = rig.cli(&["on", "lab", "--", "true"]);
@@ -3608,7 +3665,7 @@ fn work_goes_where_its_data_and_room_are() {
     let why = "a: not eligible: this project's machine policy keeps its code off";
     assert!(barred.contains(why), "{barred}");
     let mut server = rig.serve();
-    let want = json!({"cwd": rig.repo, "machine": "a", "cpus": 1});
+    let want = json!({"cwd": rig.repo, "machine": "a", "cpus": 1, "build_cache": "cache/x"});
     let fit = server.call("machines.fit", want).unwrap();
     assert!(fit["text"].as_str().unwrap().contains(why), "{fit}");
     drop(server);
@@ -3617,7 +3674,9 @@ fn work_goes_where_its_data_and_room_are() {
 
     // A run gets the data it names, or does not begin.
     let on = |words: &[&str]| rig.cli(&[&["on"], words].concat());
-    let show = "echo $OMS_DATA $OMS_DATASET $OMS_DATASET_ID; touch ~/ran";
+    fs::write(rig.repo.join(".gitignore"), "cache/\n").unwrap();
+    let show =
+        "echo $OMS_DATA $OMS_DATASET $OMS_DATASET_ID; touch ~/ran; mkdir -p cache; echo 1 >cache/x";
     let ran = on(&["a", "--data", "casf@2016", "--", show]);
     let data = rig.home.join("far-a/data");
     let data = data.display();
@@ -3627,7 +3686,24 @@ fn work_goes_where_its_data_and_room_are() {
         "{ran:?}"
     );
     assert!(err(&ran).contains(", with casf@2016, in "), "{ran:?}");
-    let again = ask(&["--data", "casf@2016", "--machine", "a"]);
+    let again = ask(&[
+        "--data",
+        "casf@2016",
+        "--machine",
+        "a",
+        "--build-cache",
+        "cache/x",
+    ]);
+    assert!(again.contains("build cache marker found"), "{again}");
+    let other = ask(&[
+        "--data",
+        "bare@1",
+        "--machine",
+        "a",
+        "--build-cache",
+        "cache/x",
+    ]);
+    assert!(other.contains("no build cache marker"), "{other}");
     assert!(
         again.contains("this project last ran `echo $OMS_DATA "),
         "{again}"
