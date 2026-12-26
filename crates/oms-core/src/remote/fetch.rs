@@ -647,8 +647,7 @@ fn home(store: &Store) -> PathBuf {
 
 /// Where the files of a run's last attempt are kept here, and which attempt that is.
 fn directory(store: &Store, record: &Record) -> (PathBuf, Option<i64>) {
-    let rows = record.slurm.iter().flat_map(|s| &s.rows);
-    let attempt = rows.filter_map(|r| r.submitted_at).max();
+    let attempt = record.attempt();
     let id = &record.id;
     let name = attempt.map_or(id.clone(), |at| format!("{id}-{at}"));
     (home(store).join(name), attempt)

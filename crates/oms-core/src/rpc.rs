@@ -993,9 +993,17 @@ impl Server {
         let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
         let mut facts = schedule::Facts::default();
         if let Some(run) = &add.after_run {
-            store
+            let source = store
                 .load(run)
                 .map_err(|_| Failure::invalid(format!("no run `{run}` to wait for")))?;
+            if add.after_condition == Some(schedule::RunOn::ArtifactsVerified)
+                && source.remote.is_none_or(|r| r.required.is_empty())
+            {
+                return Err(Failure::invalid(
+                    "artifacts_verified needs a remote run with required results",
+                )
+                .into());
+            }
         }
         if add.ci.is_some() {
             let here = github::here(Path::new(&add.cwd)).await?;

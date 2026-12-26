@@ -49,6 +49,12 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
         (record.began_at, record.ended_at) = (done.began_at, done.ended_at);
         record.why.clone_from(&done.why);
     }
+    if before
+        .as_ref()
+        .is_some_and(|b| b.cancelled && record.slurm.is_none())
+    {
+        record.cancelled = true;
+    }
     let (to, error) = outcome(&record);
     run.revise(to);
     let ended = !to.is_live();
@@ -115,6 +121,10 @@ pub(super) fn outcome(record: &Record) -> (RunStatus, Option<Failure>) {
     match record.progress {
         Progress::Unknown => (RunStatus::Starting, None),
         Progress::Running => (RunStatus::Running, None),
+        Progress::Ended(_) | Progress::Never if record.cancelled => (
+            RunStatus::Cancelled,
+            failed(FailureKind::Cancelled, "cancelled".into()),
+        ),
         Progress::Ended(0) => (RunStatus::Succeeded, None),
         Progress::Ended(code) => (
             RunStatus::Failed,

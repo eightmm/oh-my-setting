@@ -1,8 +1,8 @@
 //! Claim due work once, record its outcome and keep the tick alive through settlement.
 
 use super::{
-    CiOn, Do, ENDED, Fire, KEEP, LATE, LOST, Offset, Outcome, PASS, Schedule, State, UNREAD, When,
-    load, local_offset, settled, tick_lock, under_lock,
+    CiOn, Do, ENDED, Fire, KEEP, LATE, LOST, Offset, Outcome, PASS, RunOn, Schedule, State, UNREAD,
+    When, load, local_offset, settled, tick_lock, under_lock,
 };
 use crate::{
     blocking,
@@ -25,6 +25,9 @@ pub struct Going {
     pub why: Option<String>,
     /// Its owner died and no core has recorded its end yet.
     pub orphan: bool,
+    pub artifacts_verified: bool,
+    pub slurm: bool,
+    pub attempt: Option<i64>,
 }
 
 /// A run's status, and whether it still goes on: one whose owner died does not,
@@ -35,19 +38,20 @@ pub(super) fn going(store: &Store, id: &str) -> Result<Option<Going>> {
     };
     let why = run.error.as_ref().map(|e| e.message.clone());
     let dead = run.owner.as_ref().is_some_and(|o| !process::is_alive(o));
-    Ok(Some(match run.status.is_live() && dead {
-        true => Going {
-            status: RunStatus::Interrupted,
-            live: false,
-            why,
-            orphan: true,
+    let orphan = run.status.is_live() && dead;
+    let remote = run.remote.as_deref();
+    Ok(Some(Going {
+        status: if orphan {
+            RunStatus::Interrupted
+        } else {
+            run.status
         },
-        false => Going {
-            status: run.status,
-            live: run.status.is_live(),
-            why,
-            orphan: false,
-        },
+        live: run.status.is_live() && !dead,
+        why,
+        orphan,
+        artifacts_verified: remote.is_some_and(|r| r.artifacts_verified(store)),
+        slurm: remote.is_some_and(|r| r.slurm.is_some()),
+        attempt: remote.and_then(remote::Record::attempt),
     }))
 }
 
@@ -60,6 +64,7 @@ pub struct Seen<'a> {
     pub run: &'a dyn Fn(&str) -> Result<Option<Going>>,
     /// The checks of each CI schedule that could be read, by schedule id.
     pub checks: &'a HashMap<String, CheckState>,
+    pub confirmed: &'a HashMap<String, i64>,
     pub offset: Offset<'a>,
 }
 
@@ -131,10 +136,40 @@ fn settle(s: &mut Schedule, seen: &Seen) {
 fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
     let now = seen.now;
     match &s.when {
-        When::AfterRun { run } => match (seen.run)(run) {
+        When::AfterRun { run } | When::AfterOutcome { run, .. } => match (seen.run)(run) {
             // A dead owner cannot tell us that its worker has stopped.
             Ok(Some(g)) if g.live || g.orphan => None,
-            Ok(Some(_)) => Some(now),
+            Ok(Some(g)) => {
+                let When::AfterOutcome { on, .. } = s.when else {
+                    return Some(now);
+                };
+                if g.slurm
+                    && g.attempt
+                        .is_none_or(|a| seen.confirmed.get(run) != Some(&a))
+                {
+                    return None;
+                }
+                let matches = match on {
+                    RunOn::Completed => true,
+                    RunOn::Succeeded => g.status == RunStatus::Succeeded,
+                    RunOn::Failed => matches!(g.status, RunStatus::Failed | RunStatus::TimedOut),
+                    RunOn::Cancelled => g.status == RunStatus::Cancelled,
+                    RunOn::ArtifactsVerified
+                        if g.status == RunStatus::Succeeded && !g.artifacts_verified =>
+                    {
+                        return None;
+                    }
+                    RunOn::ArtifactsVerified => g.artifacts_verified,
+                };
+                if matches {
+                    return Some(now);
+                }
+                let why = format!("run {run} ended as {:?}", g.status);
+                s.record(Fire::new(now, now, Outcome::NotNeeded, Some(why.clone())));
+                s.tell(now);
+                s.end(State::Done, why, now);
+                None
+            }
             // Nor can a record that cannot be read now; `until` ends the wait.
             Err(_) => None,
             Ok(None) => {
@@ -220,6 +255,11 @@ pub fn claim(all: &mut Vec<Schedule>, seen: &Seen) -> Vec<Start> {
         }
         s.fires += 1;
         let mut fire = Fire::new(due, now, Outcome::Reminded, None);
+        if let When::AfterOutcome { run, .. } = &s.when
+            && let Some(attempt) = seen.confirmed.get(run)
+        {
+            fire.note = Some(format!("run {run}, submission {attempt}"));
+        }
         fire.late_secs = if now - due > LATE { now - due } else { 0 };
         match &s.action {
             Do::Remind { .. } => s.tell(due),
@@ -346,22 +386,29 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
     }
     let mut read = HashMap::new();
     let mut away = Vec::new();
+    let mut strict = std::collections::BTreeMap::new();
     for s in all {
         if let (State::Active, When::Ci { commit, .. }) = (s.state, &s.when)
             && let Some(state) = checks(&store, &s.cwd, commit).await
         {
             read.insert(s.id, state);
         }
-        if let (State::Active, When::AfterRun { run }) = (s.state, s.when)
-            && run.starts_with('m')
-        {
-            away.push(run);
+        if s.state == State::Active {
+            match s.when {
+                When::AfterRun { run } if run.starts_with('m') => away.push(run),
+                When::AfterOutcome { run, on } if run.starts_with('m') => {
+                    away.push(run.clone());
+                    *strict.entry(run).or_insert(false) |= on == RunOn::ArtifactsVerified;
+                }
+                _ => {}
+            }
         }
     }
     // Their records are only as new as the last look, and with Pi closed nobody else looks. A
     // session reads what comes later in its next pass; a tick ends after this one.
     let patience = if agents { Duration::MAX } else { remote::SOON };
     remote::glance(&store, &manager.cfg, &away, patience).await;
+    let confirmed = remote::confirmed(&store, &manager.cfg, strict, patience).await;
     let book = if agents {
         Some(tick_lock(&store).await?)
     } else {
@@ -379,6 +426,7 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
             agents,
             run: &run,
             checks: &read,
+            confirmed: &confirmed,
             offset: &local_offset,
         };
         under_lock(&kept, book, |all| {

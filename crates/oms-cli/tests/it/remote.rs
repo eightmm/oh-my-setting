@@ -1966,6 +1966,82 @@ fn checksums_cover_both_sides_of_the_old_limit_and_a_large_resume() {
 }
 
 #[test]
+fn a_schedule_needs_the_requested_outcome_and_a_current_verified_artifact() {
+    let rig = rig();
+    let text = rig.read(".config/oms/config.toml");
+    rig.config(&format!(
+        "{text}\n[projects.repo.results]\nrequired = [\"out/$OMS_RUN/result.json\"]"
+    ));
+    let start = |script: &str| id(&rig.cli(&["on", "lab", "--", script]));
+    let good = start("mkdir -p out/$OMS_RUN; echo ok > out/$OMS_RUN/result.json");
+    let missing = start("true");
+    let failed = start("exit 8");
+    let edited = start("mkdir -p out/$OMS_RUN; echo ok > out/$OMS_RUN/result.json");
+    let all = manifest(&rig, &edited);
+    let file = Path::new(all["path"].as_str().unwrap()).join(format!("out/{edited}/result.json"));
+    fs::write(file, "no\n").unwrap();
+    let mut server = rig.serve();
+    for (id, on) in [
+        (&good, "artifacts_verified"),
+        (&missing, "artifacts_verified"),
+        (&failed, "failed"),
+        (&failed, "completed"),
+        (&failed, "succeeded"),
+        (&good, "cancelled"),
+        (&edited, "artifacts_verified"),
+    ] {
+        let ask = json!({"session":"s1","cwd":rig.repo,"after_run":id,"after_condition":on,"remind":"read the report"});
+        server.call("schedule.set", ask).unwrap();
+    }
+    drop(server);
+    for _ in 0..2 {
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+    }
+    let rows = rig.schedules();
+    for (row, times) in rows.iter().zip([1, 0, 1, 1, 0, 0, 0]) {
+        assert_eq!(row["fires"], times, "{row}");
+    }
+    assert_eq!(rows[1]["state"], "active");
+    assert_eq!(rows[4]["history"][0]["outcome"], "not_needed");
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn a_strict_schedule_rechecks_slurm_before_accepting_previous_success() {
+    let rig = rig();
+    cluster(&rig);
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    let run_id = id(&sent);
+    set(&rig, "101", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &run_id]).status.success());
+    let first = rig.read("far/slurm/101");
+    let submit = first.lines().nth(7).unwrap().parse::<i64>().unwrap();
+    set(&rig, "101", 1, "RUNNING");
+    set(&rig, "101", 8, &(submit + 1).to_string());
+    let mut server = rig.serve();
+    for condition in ["succeeded", "cancelled"] {
+        let ask = json!({"session":"s1","cwd":rig.repo,"after_run":run_id,"after_condition":condition,"remind":"look"});
+        server.call("schedule.set", ask).unwrap();
+    }
+    drop(server);
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    assert_eq!(run(&rig, &run_id)["status"], "running");
+    assert!(rig.schedules().iter().all(|s| s["fires"] == 0));
+    set(&rig, "101", 1, "CANCELLED");
+    let done = rig.cli(&["attach", &run_id, "--every", "1"]);
+    assert!(!done.status.success(), "{done:?}");
+    for _ in 0..2 {
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+    }
+    let rows = rig.schedules();
+    assert_eq!(rows[0]["fires"], 0);
+    assert_eq!(rows[1]["fires"], 1);
+    let note = rows[1]["history"][0]["note"].as_str().unwrap();
+    assert!(note.contains(&(submit + 1).to_string()), "{note}");
+    assert_eq!(rig.read("far/slurm/calls").matches("sbatch").count(), 1);
+}
+
+#[test]
 fn a_required_result_has_to_be_here_from_this_run_with_its_original_content() {
     let rig = rig();
     let text = rig.read(".config/oms/config.toml");

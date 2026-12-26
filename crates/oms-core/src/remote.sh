@@ -311,6 +311,12 @@ report() {
 	say at "$(cat "$run/code")" "$(cut -d' ' -f1 "$run/host")" "$tree"
 }
 
+report_end() {
+	[ ! -e "$run/stopped" ] || say stopped
+	say ran $(times)
+	say end "$(cat "$run/exit")"
+}
+
 follow() {
 	began=$SECONDS
 	at=$FROM
@@ -324,8 +330,7 @@ follow() {
 			tail -c "+$((at + 1))" "$run/out" | head -c "$((size - at))"
 			at=$size
 		elif [ -n "$ended" ]; then
-			say ran $(times)
-			say end "$(cat "$run/exit")"
+			report_end
 			return
 		elif lost; then
 			say lost
@@ -876,6 +881,7 @@ state)
 	for one in $RUNS; do
 		run=$base/$one home=$base/${one%%/*}
 		if [ -e "$run/exit" ]; then
+			[ ! -e "$run/stopped" ] || say run "${one##*/}" stopped
 			say run "${one##*/}" "$(cat "$run/exit")" $(times)
 		elif [ -e "$run/pid" ]; then
 			began=$SECONDS
@@ -931,8 +937,7 @@ follow)
 stop)
 	found
 	[ ! -e "$run/exit" ] || {
-		say ran $(times)
-		say end "$(cat "$run/exit")"
+		report_end
 		exit 0
 	}
 	began=$SECONDS
@@ -955,8 +960,7 @@ stop)
 	done
 	! alive || no "some of it cannot be ended: $(members | tr '\n' ' ')"
 	[ -e "$run/exit" ] || echo 143 >"$run/exit"
-	say ran $(times)
-	say end "$(cat "$run/exit")"
+	report_end
 	;;
 get)
 	found

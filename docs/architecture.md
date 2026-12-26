@@ -1271,6 +1271,16 @@ and what: `remind`, words for its session, or `task` with an `agent` action (`as
 `oms_status` shows, a reading that may be old. Pi takes the session and directory from itself,
 never from the model. There is no slash command.
 
+For `after_run`, `after_condition` defaults to `completed` for any terminal outcome.
+Use `succeeded`, `failed` (including timeout), or `cancelled` to require that outcome.
+An interrupted run proves none of these. `artifacts_verified` requires a successful
+remote run with explicit [required results](machines.md) and a final locally
+verified copy of each. Missing files keep this condition waiting up to `until`.
+A strict Slurm condition checks the current submission again before it can fire.
+A condition that cannot be met ends as `not_needed`. The schedule remains a
+one-shot even when two sessions see the same outcome. An older core refuses to
+read a book with the new condition, so reload after upgrading.
+
 For a **single agent that should start now and outlive Pi**, use `in_minutes: 0`
 with `task`, not a reminder or an ordinary background run. The dialog says explicitly
 that Pi can close. Its confirmation is bound to the requesting client, session,

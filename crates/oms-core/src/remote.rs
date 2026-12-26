@@ -25,8 +25,8 @@ mod records;
 pub mod storage;
 mod transport;
 
-pub(crate) use accounting::glance;
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
+pub(crate) use accounting::{confirmed, glance};
 use fetch::collect;
 pub use fetch::{Collected, fetch, file, kept, results};
 pub use records::{forget, load, records};
@@ -124,6 +124,8 @@ pub struct Record {
     pub tree: Option<String>,
     #[serde(default, skip_serializing_if = "none")]
     pub results_max_mb: u64,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 /// The dataset of a run.
@@ -223,6 +225,21 @@ impl Submitted {
 }
 
 impl Record {
+    pub(crate) fn attempt(&self) -> Option<i64> {
+        self.slurm
+            .as_ref()?
+            .rows
+            .iter()
+            .filter_map(|r| r.submitted_at)
+            .max()
+    }
+
+    pub(crate) fn artifacts_verified(&self, store: &Store) -> bool {
+        !self.required.is_empty()
+            && self.progress == Progress::Ended(0)
+            && fetch::collected(store, self) == Some(Collected::Complete)
+    }
+
     pub fn live(&self) -> bool {
         matches!(self.progress, Progress::Running | Progress::Unknown)
     }
@@ -533,6 +550,7 @@ pub async fn start(
         required,
         tree,
         results_max_mb: results.map_or(0, |r| r.max_mb),
+        cancelled: false,
     };
     // What was asked for: without code of here, `commit` is what was found there.
     fn same(r: &Record) -> impl PartialEq {
@@ -954,6 +972,7 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
             &[],
             &mut |line| match word(line) {
                 Word::Ran(times) => span = times,
+                Word::Other if line == "stopped" => record.cancelled = true,
                 other => heard = Some(other),
             },
             &mut |_| true,
@@ -1037,6 +1056,7 @@ async fn follow(
                         (events.lock().unwrap())(Event::About(&known));
                         met = Some(known);
                     }
+                    Word::Other if line == "stopped" => record.cancelled = true,
                     Word::Other => {}
                     Word::Ran(times) => span = Some(times),
                     Word::Checked => checked = true,
