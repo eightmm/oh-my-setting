@@ -343,6 +343,7 @@ oms jobs                            # every Slurm machine: what runs, waits, and
 oms jobs --machine lab --failed --since 7d
 oms jobs --gpus 2 --gpu-type a100 --hours 4   # where such a job could go
 oms jobs --local --cpus 2           # compare the workstation too
+oms jobs --cpus 4 --build-cache build/CMakeCache.txt   # check the next remote copy
 oms jobs --gpus 2 --gpu-type "RTX 2080 Ti,A100"   # in order of preference
 oms jobs --cpus 16 --memory-gb 64 --data pdbbind@2020   # also your machines without Slurm
 ```
@@ -375,7 +376,18 @@ different models on one node as the same GPU. On a machine without Slurm, what i
 not count, as nothing queues there, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
 then exclusions. Within a tier it prefers enough free now, then a machine
 whose data was checked, then one where it is only registered, then GPU preference,
-free GPUs (or processors) and finally machine name. A busy partition may still fit later.
+a requested build cache marker, free GPUs (or processors) and finally machine name.
+A busy partition may still fit later.
+
+`--build-cache FILE` (Pi `build_cache`) checks for a readable, nonempty, ignored
+file relative to the repository root, not a directory or symlink. OMS computes the
+snapshot it would send, without sending code. Only when requested, an extra SSH
+check looks in the first copy the next run could reuse, accounting for `--data`,
+active runs and unread results. It checks remote machines only, never reserves a
+copy and never reads the marker contents. The JSON field `build_cache` is omitted
+when unknown. A hit is evidence of a prior build, not a guarantee that its outputs
+are current or that the next run will get the same copy.
+
 With `--local` (Pi `local: true`), the workstation joins the comparison using the same
 CPU and GPU probe. A CPU-only local comparison skips GPU inspection. Local dataset
 availability stays unknown. JSON includes `timing` with zero transfer, queue and collection
