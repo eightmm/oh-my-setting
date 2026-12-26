@@ -162,8 +162,11 @@ directory (`.json`) names machine, size, time and checksum of each file. With `[
 the files that match come by themselves once a run has ended: when `on` or `attach` follows it, and also when an open Pi
 or the agent looks and finds it ended. What did not come then is tried again for a day, each time after a longer pause.
 Files that were there before the run got its copy do not come. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
-nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. More than 10 GB
-of fetched files here stop this, not `--get`. OMS deletes none of them; `oms storage` says how many there are.
+nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. Each repository has a 10 GiB automatic collection allowance. Explicit
+`--get` still works when it is used up. Required files come first, followed by JSON, CSV and
+error reports up to 1 MiB. `oms storage` shows each project's usage, remaining allowance
+and largest directory for manual review. OMS deletes none of these files. All projects
+still share the physical disk and its free space reserve.
 Use `required = ["out/$OMS_RUN/metrics.json"]` alongside or in place of `files` for
 exact paths relative to the command. Each must include the run ID variable and come
 back with a matching checksum. Missing, changed, oversized or provisional files leave

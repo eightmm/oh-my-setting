@@ -1067,7 +1067,22 @@ get)
 		[[ $one =~ ^([0-9]+\ -?[0-9]+\ [0-9-]+)\ (.*)$ ]] && had[${BASH_REMATCH[2]}]=${BASH_REMATCH[1]}
 	done < <(printf '%s\n' "$HAVE")
 	measure
-	listed=("${send[@]}") send=() offsets=() need=0 left=${MOST:-0}
+	# Small evidence must not be crowded out by a log or checkpoint.
+	declare -A necessary
+	while IFS= read -r one; do
+		[ -z "$one" ] || necessary[${sub:+$sub/}$one]=1
+	done < <(printf '%s\n' "$REQUIRED")
+	first=() reports=() other=()
+	for one in "${send[@]}"; do
+		if [ -n "$MOST" ] && [ -n "${necessary[$one]}" ]; then
+			first+=("$one")
+		elif [ -n "$MOST" ] && [[ $one == *.json || $one == *.err || $one == *.csv ]] && [ "${has[$one]%% *}" -le 1048576 ]; then
+			reports+=("$one")
+		else
+			other+=("$one")
+		fi
+	done
+	listed=("${first[@]}" "${reports[@]}" "${other[@]}") send=() offsets=() need=0 left=${MOST:-0}
 	for one in "${listed[@]}"; do
 		now=${has[$one]} old=${had[$one]} offset=0
 		case $old in
