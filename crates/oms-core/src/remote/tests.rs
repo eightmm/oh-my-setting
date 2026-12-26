@@ -15,6 +15,7 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         machine: "lab".into(),
         project: "p".into(),
         place: "p".into(),
+        checkout_place: None,
         command: "train".into(),
         started_at: 1,
         started_ms: None,

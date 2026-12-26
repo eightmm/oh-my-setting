@@ -622,6 +622,7 @@ export interface Work {
 	inside?: string | null;
 	/** Git's directory of the repository here when it began. */
 	repository?: string | null;
+	checkout_place?: string;
 	/** How it stands; `unknown` is one sent and not heard of, or gone without an exit code. */
 	phase: "queued" | "running" | "succeeded" | "failed" | "unknown";
 	line: string;

@@ -1130,7 +1130,15 @@ in its recorded worktree. Identical commits in another clone or a shared
 Git object database do not establish ownership. A legacy patch without a
 recorded root remains available for inspection by run ID.
 
-A project is a main worktree: a linked worktree is found by the `gitdir:` line in
+With explicit `projects --with` links, the view separates checkouts. It
+resolves aliases for the selection, current directory and session paths with
+the same rules. Each selected checkout gets its own Git inspection or error.
+A new remote snapshot records a separate `checkout_place` when its checkout
+key differs from the shared repository key. Only this view uses it. Older
+jobs and `--in` runs without a snapshot retain project-level attribution;
+their originating worktree is unknown. Linking grants no new permissions.
+
+By default a project is a main worktree: a linked worktree is found by the `gitdir:` line in
 its `.git` file (up to 4 KB), when that names a `worktrees/<name>` directory whose
 `gitdir` points back to this checkout, and counted under it; a submodule, a directory outside Git and a checkout whose
 worktree entry is gone are projects of their own. The answer for a directory is kept a
