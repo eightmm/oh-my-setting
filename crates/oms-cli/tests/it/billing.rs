@@ -2180,7 +2180,8 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     assert!(option["route_id"].is_string() && option["rank"].is_null());
     assert_eq!(rig.model_calls().len(), 1);
     // Picked by OMS, Pi offers only its plans.
-    let run = c.finish("look", json!({"provider": "pi"}));
+    let root = "7".repeat(32);
+    let run = c.finish("look", json!({"provider": "pi", "request_root":root}));
     assert_eq!(run["model"], "github-copilot/claude-sonnet-9", "{run}");
     assert!(
         rig.read("calls")
@@ -2189,7 +2190,7 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     // Named, a model on a computer of the user's runs, and one of unknown billing does not.
     let local = c.finish(
         "look",
-        json!({"provider": "pi", "model": "ollama/qwen-9-coder", "requirements":{"preference":"local-only"}}),
+        json!({"provider": "pi", "request_root":root, "model": "ollama/qwen-9-coder", "requirements":{"preference":"local-only"}}),
     );
     assert_eq!(local["status"], "succeeded", "{local}");
     assert_eq!(local["local_only"], true);
@@ -2199,8 +2200,26 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
         assert!(denied.to_string().contains("local-only"), "{denied}");
     }
     assert_eq!(rig.model_calls(), before);
-    let unknown = c.try_run("look", json!({"provider": "pi", "model": "minimax/m-9"}));
+    let unknown = c.try_run(
+        "look",
+        json!({"provider": "pi", "request_root":root, "model": "minimax/m-9"}),
+    );
     assert_eq!(unknown.unwrap_err()["data"]["kind"], "billing_blocked");
+    let report = c
+        .call("usage.summary", json!({"request_root":root}))
+        .unwrap();
+    let endpoints = &report["summary"]["request"]["worker_endpoints"];
+    assert_eq!(
+        *endpoints,
+        json!({"cloud":1,"local":1,"remote":0,"unknown":0}),
+        "{report}"
+    );
+    assert_eq!(
+        &rig.json(&["status", "--usage", "--request", &root])["worker_endpoints"],
+        endpoints
+    );
+    assert!(!endpoints.to_string().contains("http"));
+    assert_eq!(rig.model_calls(), before);
     // The last success of each route is known from the run records, with no call.
     let models = rig.json(&["models", "pi"])[0]["models"].clone();
     let verified = |id: &str| {
