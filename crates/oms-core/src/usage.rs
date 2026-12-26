@@ -640,6 +640,8 @@ impl Recent {
                     r.action == self.action
                         && r.mode == self.mode
                         && !r.status.is_live()
+                        && r.created >= 0
+                        && r.created <= r.finished
                         && r.finished <= now
                         && r.task_kind.as_deref() != Some(TRIAL)
                 })
@@ -650,9 +652,6 @@ impl Recent {
     /// Those with a model and times that make sense.
     fn routes(&self) -> impl Iterator<Item = (RouteKey, &Ran, Option<Verdict>, bool)> {
         self.runs().iter().filter_map(|(r, verdict, applied)| {
-            if r.created < 0 || r.finished < r.created {
-                return None;
-            }
             Some((route_key(r)?, r.as_ref(), *verdict, *applied))
         })
     }
@@ -1335,6 +1334,16 @@ mod tests {
         add(&run, "broad", "bugfix", yes);
         add(&run, "broad", "bug-report", no);
         add(&run, "broad", TRIAL, no); // practice, not work
+        // Invalid timestamps cannot influence the default tie-break while
+        // being absent from the detailed evidence for the same route.
+        let mut reversed = run.clone();
+        reversed.created_at = now + 10;
+        add(&reversed, "broad", "bugfix", no);
+        let recent = Recent::new(&store, Action::Delegate, Mode::Write);
+        assert_eq!(
+            outcomes(&recent)[&("broad".into(), "model".into(), None)],
+            Share { of: 2, yes: 1 }
+        );
         // Work without a quality label: unjudged, partial, superseded, trouble.
         add(&run, "unlabelled", "bugfix", None);
         let partial = Some(Verdict::PartiallyAccepted);
