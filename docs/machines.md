@@ -190,7 +190,10 @@ back with a matching checksum. Missing, changed, oversized or provisional files 
 collection partial. The manifest records the sent code tree, project, submission, remote
 timestamps and local file identity. OMS checks that identity including change time
 before trusting a previous digest, even if the file size and modification time match.
-Old manifests without that information require a fresh hash.
+Old manifests without that information require a fresh hash. If a required file
+is lost or changed locally while its run record is retained, the original remote
+copy is kept out of reuse. Move a changed file aside and use `oms attach ID` to
+fetch it again, or explicitly give up recovery with `oms attach ID --forget`.
 
 What you delete after the output was read does not come back by itself; `attach ID --get PATTERN` fetches it.
 

@@ -1071,8 +1071,11 @@ pub fn reopen(store: &Store, id: &str, state: &str) -> Result<()> {
     save(store, &record)
 }
 
-fn unread(store: &Store, id: &str) {
-    let _ = std::fs::remove_file(store.remote().join(format!("{id}.read")));
+fn unread(store: &Store, id: &str) -> bool {
+    match std::fs::remove_file(store.remote().join(format!("{id}.read"))) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 /// Ends a command there. The user asked for it.
