@@ -193,6 +193,7 @@ oms result ID --recheck 'cargo test'             # isolated check on the current
 oms ci                                           # waits for GitHub's checks of this commit
 oms ci --now                                     # checks, failed logs and open threads
 oms ci --pr 42 --follow                          # watch successive heads until closure
+oms ci --pr 42 --follow --issue 17               # owner watch: pause notices while the issue is closed
 oms ci --pr 42 --follow --reviewer               # independent review, revisions only
 oms machines                                     # registered hosts, remote runs and where their results are
 oms machines --discover                          # devices of your Tailscale network
@@ -210,9 +211,25 @@ workers alike. A review is handed `git status --short` and the diff, cut after 6
 a warning about anything omitted. Files that look like secrets (`.env`, keys) are named
 but left out. For a fixed range like `origin/main...FETCH_HEAD`, the reviewer reads
 a detached copy of the target. `oms result ID --files 1` lists the first 100 files
-and how much of the change the reviewer was given.
+and how much of the change the reviewer was given. This is not a record of
+which files it read. Use `oms projects --with ../api` for a one-time view of
+both checkouts. A link does not transfer a patch or grant permission to apply
+one in a different worktree.
 
 ## Costs
+
+Ask Pi for usage after a task, then use its request ID (not a worker ID):
+
+```bash
+oms status --usage --request ID --json
+```
+
+[Request usage](providers.md#usage-of-one-request) includes cache reads and
+writes in input. Don't add `integration` to main usage or `continuation`,
+`verification` and `retry` to worker usage. Check missing counts before
+comparing totals. A local command that waits for Slurm can overlap both
+scheduler queue time and execution; use `wall_ms` for the observed span.
+A separate terminal's `oms on` isn't automatically charged to a Pi request.
 
 By default, OMS routes work to subscription logins and can use
 [verified local models](providers.md#models-on-your-computers) for light tasks.
