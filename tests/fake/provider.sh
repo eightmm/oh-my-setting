@@ -207,7 +207,11 @@ ignored) begin; mkdir -p config; echo made >config/settings
     mkdir -p taken/.git.left-out/full && echo x >taken/.git.left-out/full/x
     say "made it"; end "made it" ;;
 # Each PUT=path in the task gets a line of its own; flaky crashes the first time.
-put|flaky)
+put|flaky|gateput)
+    if [ "$mode" = gateput ]; then
+        n=1200
+        while [ ! -e "$HOME/open" ]; do n=$((n-1)); [ "$n" -gt 0 ] || exit 1; sleep 0.05; done
+    fi
     if [ "$mode" = flaky ] && [ ! -e "$HOME/crashed" ]; then : >"$HOME/crashed"; kill -SEGV $$; fi
     begin
     for at in $(printf '%s\n' "$task" | grep -o 'PUT=[A-Za-z0-9./_-]*'); do
