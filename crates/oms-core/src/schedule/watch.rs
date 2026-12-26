@@ -78,26 +78,20 @@ fn regressed(records: &[bench::Record], name: &str, metric: &str, since: i64) ->
     let rows = records
         .iter()
         .rev()
-        .filter(|r| r.name == name && r.metric == metric);
+        .filter(|r| r.name == name && r.covers(metric));
     let mut later = rows.clone().filter(|r| r.started_at > since);
     let mut earlier = rows.filter(|r| r.started_at <= since);
     let old = earlier.next()?;
     let baseline = old.value?;
     let (first, second) = (later.next()?, later.next()?);
-    if old.exit != 0
-        || old.kind.is_none()
-        || !bench::disagreements(old).is_empty()
+    if old.kind.is_none()
         || first.started_at == second.started_at
         || bench::same_reading(first, second)
     {
         return None;
     }
     Some([first, second].iter().all(|r| {
-        r.exit == 0
-            && r.kind == old.kind
-            && bench::disagreements(r).is_empty()
-            && r.conditions.get("seed") == old.conditions.get("seed")
-            && bench::judge(old, r).0 == bench::Level::Comparable
+        bench::judge_pair(old, r).0 == bench::Level::Comparable
             && r.value.is_some_and(|v| {
                 if old.lower {
                     v > baseline
@@ -236,6 +230,20 @@ fn regression_requires_two_distinct_worse_comparable_readings_after_registration
     assert!(!worse(&rows));
     rows[2].started_at = 4;
     assert!(worse(&rows));
+    for i in [1, 2, 0] {
+        rows[i].partial = true;
+        assert!(!worse(&rows), "partial reading {i} caused an alert");
+        rows[i].partial = false;
+    }
+    let mut latest = rows[2].clone();
+    latest.started_at = 5;
+    latest.partial = true;
+    rows.push(latest);
+    assert!(
+        !worse(&rows),
+        "must not look through an incomplete latest result"
+    );
+    rows.pop();
     rows[2].conditions.insert("seed".into(), "2".into());
     assert!(!worse(&rows));
     rows[2] = record(5, 2.);

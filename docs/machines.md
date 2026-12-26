@@ -492,6 +492,20 @@ report once and saves the batch atomically. A missing value marks the batch
 `partial` and exits unsuccessfully. Printed output cannot fill a missing batch value.
 The optional `mlflow_run_id` is a reference only and makes no network request.
 
+Each new row lists `expected_metrics`. OMS checks the full measurement before
+filtering it. Incomplete results keep their readable numbers, but cannot win a
+comparison, enter the Pareto set or trigger a regression watch. The latest
+incomplete reading is not silently replaced with a previous one. Explicit JSON
+comparisons keep the `passed` boolean and distinguish `passed`, `failed`,
+`incomparable` and `insufficient_evidence` in `status`.
+
+Within a project the benchmark name, run ID and attempt identify one measurement.
+Re-import all metrics together; a failed retry cannot overwrite a good batch.
+The 1,000-row limit evicts entire oldest measurements, so the retained file can
+be shorter. Old single readings without run IDs still work. For identified runs
+without a metric list, OMS cannot prove completeness: inspect the raw values or
+re-import from the original report rather than using them as a baseline.
+
 ```bash
 oms bench training --where experiment=trial-2 --where seed=7 --json
 oms bench --where machine=lab --where metric=execution_ms --csv >runs.csv

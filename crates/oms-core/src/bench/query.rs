@@ -1,5 +1,5 @@
 //! Read-only operations over the current repository's benchmark records.
-use super::{Failure, Level, Record, Result, disagreements, judge, pair};
+use super::{Failure, Level, Record, Result, pair};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -96,6 +96,8 @@ pub fn csv(r: &Record) -> String {
 
 #[derive(Serialize)]
 pub struct Verdict {
+    /// Kept alongside the legacy boolean so a withheld result is not a loss.
+    pub status: &'static str,
     pub passed: bool,
     pub details: Vec<String>,
 }
@@ -178,6 +180,7 @@ pub fn assess(
         }
     }
     let mut passed = true;
+    let mut eligibility = Level::Comparable;
     let mut details = Vec::new();
     let metrics: BTreeSet<_> = before
         .keys()
@@ -188,26 +191,15 @@ pub fn assess(
     for metric in metrics {
         let (Some(&a), Some(&b)) = (before.get(metric), after.get(metric)) else {
             details.push(format!("{metric} missing from one or both measurements"));
+            eligibility = eligibility.min(Level::Unknown);
             passed = false;
             continue;
         };
-        let (level, why) = judge(a, b);
-        let values = a.value.zip(b.value).filter(|_| {
-            level == Level::Comparable
-                && !a.partial
-                && !b.partial
-                && a.exit == 0
-                && b.exit == 0
-                && a.conditions.get("seed") == b.conditions.get("seed")
-                && disagreements(a).is_empty()
-                && disagreements(b).is_empty()
-        });
+        let (level, why) = super::judge_pair(a, b);
+        let values = a.value.zip(b.value).filter(|_| level == Level::Comparable);
         let Some((old, new)) = values else {
-            let reason = if level == Level::Comparable {
-                "unknown (incomplete, conflicting or different seeds)".into()
-            } else {
-                format!("{} ({})", level.words(), why.join(", "))
-            };
+            eligibility = eligibility.min(level);
+            let reason = format!("{} ({})", level.words(), why.join(", "));
             details.push(format!("{metric} {reason}"));
             passed = false;
             continue;
@@ -227,5 +219,15 @@ pub fn assess(
             b.unit.as_deref().unwrap_or("")
         ));
     }
-    Ok(Verdict { passed, details })
+    let status = match eligibility {
+        Level::Incomparable => "incomparable",
+        Level::Unknown | Level::PartiallyComparable => "insufficient_evidence",
+        Level::Comparable if passed => "passed",
+        Level::Comparable => "failed",
+    };
+    Ok(Verdict {
+        status,
+        passed,
+        details,
+    })
 }
