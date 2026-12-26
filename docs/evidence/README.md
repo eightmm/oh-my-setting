@@ -20,7 +20,15 @@ started. Do not infer a zero cost of a successful delegation from this sample.
   `settledMs` ends at Pi settlement and `wallMs` includes process overhead.
   `extra_paths` is a count, not a list of filenames. There is no prompt, model
   output, private path or endpoint in this file.
-- To audit completeness without invoking a model:
+
+The trial used more input than Native in **48 of 48** matched cases. Compared
+with the OMS baseline, it used less in 25, the same in one and more in 22.
+The larger increases outweighed the savings: +46.71% total input vs Native,
++2.09% vs baseline. Settlement was faster in 19 and 24 cases respectively,
+but total time to settlement rose 7.38% and 1.96%. This is a paired
+observation, not evidence of a productivity gain.
+
+To audit completeness and paired counts without invoking a model:
 
 ```bash
 python3 - <<'PY'
@@ -32,6 +40,13 @@ assert Counter(r['arm'] for r in rows if r['strict']) == dict(native=45,baseline
 for arm in ['native','baseline','candidate']:
     group = [r for r in rows if r['arm'] == arm]
     print(arm, sum(r['all_input'] for r in group), sum(r['settledMs'] for r in group))
+index = {(r['task'],r['repeat'],r['arm']): r for r in rows}
+trial = [r for r in rows if r['arm'] == 'candidate']
+for ref in ['native','baseline']:
+    for metric in ['all_input','settledMs']:
+        delta = [r[metric] - index[r['task'],r['repeat'],ref][metric] for r in trial]
+        print(ref, metric, 'fewer/equal/more', sum(d < 0 for d in delta),
+              delta.count(0), sum(d > 0 for d in delta))
 PY
 ```
 
@@ -487,6 +502,8 @@ No Cargo or npm manifest/lockfile changed. This is net growth, not a size win.
 | Per-row eviction and partial reimports | `batches` validates and evicts a complete run/attempt group under the file lock | Unknown legacy group width does not establish completeness. |
 | Re-resolving a sent tree via a disposable commit | Reuse the recorded tree when the remote checkout was clean | Lookup remains for old jobs and directories without a recorded tree. |
 | A second scan of the report for each cited symbol location | One pass over each accepted report, then revalidate relevant file identities | No citation reuse across sessions, independent reviews or verifications. |
+| Per-path nested worker checks and separate terminal outcome mappings | `check_depth` runs before automatic account selection; `RunStatus::outcome` covers jobs and workers | Explicit accounts still get individual refusals. |
+| Redundant clean history tree lookup | Resolve the tree and recheck HEAD together when it is the sole displayed commit | Other commits and uncertain working trees still take the full comparison path. |
 | Separate project and user TOML source excerpts | `toml_error` reports the location without echoing the source line | Both project policy filenames remain effective. |
 
 To roll back code, first finish or reattach live work. Preserve the current
