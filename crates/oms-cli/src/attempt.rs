@@ -13,12 +13,35 @@ use std::{path::Path, sync::Arc};
 const LIMIT: u64 = 180;
 
 /// Whether a run did what was asked; if not, why.
-fn judge(run: &RunRecord, text: &str) -> std::result::Result<(), String> {
+fn judge(run: &RunRecord, what: &str, text: &str) -> std::result::Result<(), String> {
     if let Some(error) = &run.error {
         return Err(error.message.clone());
     }
+    if run.served_mismatch {
+        return Err("another model served this run".into());
+    }
+    if what == "long-input" {
+        return exact(text, "stone-glass-cedar");
+    }
     if run.tools == 0 {
         return Err("it used no tool".into());
+    }
+    match what {
+        "korean" => return exact(text, "서울"),
+        "logs" => return exact(text, "BUSY 3"),
+        "search" => {
+            if run.tools < 2 {
+                return Err("fewer than two tool calls".into());
+            }
+            return exact(text, "iris-79");
+        }
+        "json" => {
+            let result = serde_json::from_str::<Value>(text.trim()).ok();
+            if result != Some(json!({"ok": 2, "errors": 4})) {
+                return Err("expected a JSON object with both counts".into());
+            }
+        }
+        _ => {}
     }
     let last = text.lines().rfind(|l| l.contains(char::is_alphanumeric));
     let last = last.unwrap_or_default().to_lowercase();
@@ -36,8 +59,16 @@ fn judge(run: &RunRecord, text: &str) -> std::result::Result<(), String> {
     }
 }
 
+fn exact(text: &str, expected: &str) -> std::result::Result<(), String> {
+    if text.trim() == expected {
+        Ok(())
+    } else {
+        Err("the answer differed from the requested value or format".into())
+    }
+}
+
 /// What each step showed, or nothing if it was stopped.
-pub async fn run(manager: &Arc<Manager>, model: &str) -> Result<Option<Vec<Value>>> {
+pub async fn run(manager: &Arc<Manager>, model: &str, skills: bool) -> Result<Option<Vec<Value>>> {
     let statuses = manager.statuses(&["pi"], false).await;
     if let Some(pi) = statuses.iter().find(|s| s.models.is_empty()) {
         let why = pi.unread.clone().filter(|_| pi.installed());
@@ -67,7 +98,7 @@ pub async fn run(manager: &Arc<Manager>, model: &str) -> Result<Option<Vec<Value
     let dir = std::env::temp_dir().join(format!("oms-try-{}", std::process::id()));
     std::fs::create_dir(&dir)?;
     let done = tokio::select! {
-        done = steps(manager, model, &dir) => done.map(Some),
+        done = steps(manager, model, &dir, skills) => done.map(Some),
         () = crate::stop_signal() => {
             manager.shutdown().await;
             Ok(None)
@@ -77,10 +108,29 @@ pub async fn run(manager: &Arc<Manager>, model: &str) -> Result<Option<Vec<Value
     done
 }
 
-async fn steps(manager: &Arc<Manager>, model: &str, dir: &Path) -> Result<Vec<Value>> {
+async fn steps(
+    manager: &Arc<Manager>,
+    model: &str,
+    dir: &Path,
+    skills: bool,
+) -> Result<Vec<Value>> {
     std::fs::write(dir.join("greet.sh"), "echo \"$1 $1\"\n")?;
     let total = |sum: &str| format!("awk '{{ s {sum} $1 }} END {{ print s }}' \"$1\"\n");
     std::fs::write(dir.join("total.sh"), total("+="))?;
+    if skills {
+        for (name, contents) in [
+            ("locations", "인천=10\n서울=7\n부산=12\n"),
+            (
+                "events",
+                "OK\nERROR BUSY\nERROR FULL\nERROR BUSY\nOK\nERROR BUSY\n",
+            ),
+            ("source", "batch=dusk\n"),
+            ("morning.txt", "batch=dawn\nlabel=lily-02\n"),
+            ("evening.txt", "batch=dusk\nlabel=iris-79\n"),
+        ] {
+            std::fs::write(dir.join(name), contents)?;
+        }
+    }
     git(dir, &["init", "-q"], &[]).await?;
     git(dir, &["add", "."], &[]).await?;
     let who = ["-c", "user.name=oms", "-c", "user.email=oms@localhost"];
@@ -88,7 +138,7 @@ async fn steps(manager: &Arc<Manager>, model: &str, dir: &Path) -> Result<Vec<Va
     git(dir, &[&who[..], &commit].concat(), &[]).await?;
     std::fs::write(dir.join("total.sh"), total("="))?;
     let mut done: Vec<Value> = Vec::new();
-    for (action, what, task) in [
+    let mut tasks = vec![
         (
             Action::Delegate,
             "write",
@@ -107,13 +157,40 @@ async fn steps(manager: &Arc<Manager>, model: &str, dir: &Path) -> Result<Vec<Va
             "verify",
             "Run `sh greet.sh Ada` and report the exact line it prints.",
         ),
-    ] {
+    ];
+    let long;
+    if skills {
+        // This input, unlike a fixture file, has to fit through the real prompt.
+        let filler = "status=normal\n".repeat(950);
+        long = format!(
+            "Return only the three 'mark' values in order, joined by hyphens.\nmark=stone\n{filler}mark=glass\n{filler}mark=cedar"
+        );
+        tasks.extend([
+            (Action::Ask, "korean", "locations 파일에서 값이 가장 작은 도시의 이름만 적으세요."),
+            (Action::Ask, "logs", "Read events. Return only the most frequent error code and its count separated by one space."),
+            (Action::Ask, "search", "First read source. In a separate tool call find the .txt file for its batch. Return only that file's label value."),
+            (Action::Ask, "json", "Read events. Return only a JSON object with integer counts of successful and error events in fields ok and errors respectively."),
+            (Action::Ask, "long-input", long.as_str()),
+            (Action::Delegate, "follow-up", "Keep the earlier change in greet.sh. When no argument is supplied, greet the name world. Change nothing else."),
+        ]);
+    }
+    let mut first = None;
+    for (action, what, task) in tasks {
         let write = action == Action::Delegate;
-        let check = r#"test "$(sh greet.sh Ada)" = "hello Ada""#;
+        let follow = what == "follow-up";
+        if follow && first.is_none() {
+            done.push(json!({"kind": what, "ok": false, "why": "no checked change to continue"}));
+            continue;
+        }
+        let check = if follow {
+            r#"test "$(sh greet.sh Ada)" = "hello Ada" && test "$(sh greet.sh)" = "hello world""#
+        } else {
+            r#"test "$(sh greet.sh Ada)" = "hello Ada""#
+        };
         let req: RunRequest = serde_json::from_value(json!({
             "action": action, "task": task, "cwd": dir, "provider": "pi", "model": model,
             "mode": write.then_some(Mode::Write), "verify": write.then_some(check),
-            "timeout_secs": LIMIT, "session": "cli",
+            "timeout_secs": LIMIT, "session": "cli", "continue_run": follow.then_some(&first),
             "requirements": {"task_kind": oms_core::usage::TRIAL}
         }))
         .map_err(|e| Failure::invalid(e.to_string()))?;
@@ -126,7 +203,10 @@ async fn steps(manager: &Arc<Manager>, model: &str, dir: &Path) -> Result<Vec<Va
         };
         eprintln!("{what}: run {id}");
         let run = manager.wait(&id).await?;
-        let found = judge(&run, &manager.store.result(&id)?);
+        let found = judge(&run, what, &manager.store.result(&id)?);
+        if what == "write" && found.is_ok() {
+            first = Some(id.clone());
+        }
         // Practice is no work that waits for a decision; a wrong answer counts against it.
         if run.error.is_none() {
             let verdict = if found.is_ok() {
@@ -137,7 +217,7 @@ async fn steps(manager: &Arc<Manager>, model: &str, dir: &Path) -> Result<Vec<Va
             manager.judge(&id, verdict)?;
         }
         let seconds = run.finished_at.unwrap_or(run.created_at) - run.created_at;
-        done.push(json!({"kind": what, "ok": found.is_ok(), "why": found.err(), "seconds": seconds, "run": id}));
+        done.push(json!({"kind": what, "ok": found.is_ok(), "why": found.err(), "seconds": seconds, "run": id, "model": run.model, "config": run.local_config, "tools": run.tools, "input_tokens": run.usage.as_ref().map(|u| u.input_tokens)}));
     }
     Ok(done)
 }

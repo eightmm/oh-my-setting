@@ -669,8 +669,8 @@ these hold:
   never sends a test prompt. Success does not establish tool use or quality.
   Replacing weights behind identical metadata is not detectable.
 - the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless
-  it asks for `deep`, or a subtask or write run of the `fast` profile. Other work
-  (`deep`, verification, larger reviews, non-fast delegates or writes) can also
+  it asks for `deep`, or a read-only subtask of the `fast` profile. Other work
+  (`deep`, verification, larger reviews, non-fast delegates or any writes) can also
   go unnamed to a local model under `balanced`, but only with tool use on it
   in the last 28 days. A write run also needs a patch
   with a passing check, a review an earlier review with tools, and a verification
@@ -691,11 +691,21 @@ model's billing and local configuration before dispatch.
 write with a check, a review of a planted bug and a verification, each run by name in a
 temporary repository that is removed afterwards. It prints what the model managed and
 exits 1 if anything failed. That counts as experience like any other run: a passed write,
-review or verification opens that kind of work, and any one of them opens `fast` work and
-small reviews. A wrong answer is recorded as rejected, which opens nothing; the same
+review or verification opens that kind of work, and any one of them opens
+`fast` read-only work and small reviews. Fast writes still need a recent checked patch
+and tool use. A wrong answer is recorded as rejected, which opens nothing; the same
 holds for any result you reject. These short runs are left out of the times and adoption
 rates that routes are compared by. It takes models at your own servers in Pi's own login,
 the only one that unnamed local work uses, and counts for that model at that address.
+
+Add `--skills` to this same trial for up to six more calls on the named local model.
+OMS scores Korean instruction following, log counting, file search with at least
+two tool calls, strict JSON, a marker in a 26 KiB prompt, and a checked follow-up
+on the first patch. The follow-up needs a passing write. It carries files forward
+even when the CLI cannot resume a conversation. For repeat trials save `--json`
+output, including elapsed seconds, tool count, input tokens when available and the
+local configuration fingerprint. These exercises sample specific behavior. A tool
+call count alone cannot establish which files were read or the model's context limit.
 
 By default it ranks first for `fast` work and is otherwise the fallback after the
 plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands

@@ -93,6 +93,10 @@ enum Command {
         /// throwaway repository. Unnamed work can go to it by what it managed there.
         #[arg(long = "try", value_name = "MODEL", conflicts_with_all = ["all", "provider"])]
         attempt: Option<String>,
+        /// Also test Korean instructions, log analysis, file search, repeated tools,
+        /// structured output, long input and a follow-up. Up to six extra local calls.
+        #[arg(long, requires = "attempt")]
+        skills: bool,
     },
     /// Run one agent and print its result.
     Run(Run),
@@ -729,10 +733,11 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         }
         Command::Models {
             attempt: Some(model),
+            skills,
             ..
         } => {
             let (manager, _) = open_manager(None).await?;
-            let Some(done) = attempt::run(&manager, &model).await? else {
+            let Some(done) = attempt::run(&manager, &model, skills).await? else {
                 return Ok(ExitCode::from(130));
             };
             let good = done.iter().all(|step| step["ok"] == true);

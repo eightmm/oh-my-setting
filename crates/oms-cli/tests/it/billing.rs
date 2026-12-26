@@ -3876,14 +3876,15 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
     );
     rig.put("tmp/.keep", "");
     let head = rig.git(&["rev-parse", "HEAD"]);
-    let attempt = || {
+    let attempt = |skills: bool| {
         let mut c = rig.command();
         c.env("GIT_DIR", rig.repo.join(".git"))
             .env("TMPDIR", rig.home.join("tmp"));
-        let out = c
-            .args(["--json", "models", "--try", "loop/m"])
-            .output()
-            .unwrap();
+        c.args(["--json", "models", "--try", "loop/m"]);
+        if skills {
+            c.arg("--skills");
+        }
+        let out = c.output().unwrap();
         assert_eq!(out.status.code(), Some(1), "{out:?}");
         let steps: Value = serde_json::from_slice(&out.stdout).unwrap();
         let ok: Vec<_> = (0..3).map(|i| steps[i]["ok"] == true).collect();
@@ -3891,7 +3892,7 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
     };
     let fast = json!({"action":"ask","profile":"fast","task":"x","cwd":rig.repo});
     reply("`s += $1` became `s = $1`, which is correct.\nRight, prints 31");
-    let (ok, steps) = attempt();
+    let (ok, steps) = attempt(false);
     assert_eq!(ok, [false; 3], "{steps}");
     let refused = rig.serve().call("route.resolve", fast.clone()).unwrap_err();
     assert!(
@@ -3900,7 +3901,7 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
             .contains("every result of it was rejected")
     );
     reply("Prints Ada Ada. The change keeps the last number only.\nWrong, prints 31");
-    let (ok, steps) = attempt();
+    let (ok, steps) = attempt(false);
     assert_eq!(ok, [false, true, true], "{steps}");
     assert_eq!(steps[0]["why"], "its patch did not pass the check");
     assert_eq!(rig.git(&["rev-parse", "HEAD"]), head);
@@ -3943,4 +3944,29 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
     .unwrap();
     let refused = route(&mut c, "review", None).unwrap_err().to_string();
     assert!(refused.contains("no recent review with tools"), "{refused}");
+    // A short success never opens even a fast write. A structured response
+    // can pass one exercise and leave the rest failed or blocked.
+    let ask =
+        json!({"action":"delegate","mode":"write","profile":"fast","task":"x","cwd":rig.repo});
+    let refused = c.call("route.resolve", ask).unwrap_err().to_string();
+    assert!(
+        refused.contains("no recent patch with a passing check"),
+        "{refused}"
+    );
+    reply(r#"{"errors":4, "ok":2}"#);
+    let (_, skills) = attempt(true);
+    let rows = skills.as_array().unwrap();
+    assert_eq!(rows.len(), 9);
+    let passed: Vec<_> = rows
+        .iter()
+        .filter(|r| r["ok"] == true)
+        .map(|r| &r["kind"])
+        .collect();
+    assert_eq!(passed, [&json!("json")], "{skills}");
+    assert_eq!(rows[5]["why"], "fewer than two tool calls");
+    assert_eq!(rows[6]["tools"], 1);
+    assert!(rows[6]["config"].is_string());
+    assert!(rows[6]["input_tokens"].is_null());
+    assert_eq!(rows[8]["why"], "no checked change to continue");
+    assert_eq!(rig.git(&["status", "--porcelain"]), "");
 }
