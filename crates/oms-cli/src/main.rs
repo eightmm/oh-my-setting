@@ -97,6 +97,10 @@ enum Command {
         /// structured output, long input and a follow-up. Up to six extra local calls.
         #[arg(long, requires = "attempt")]
         skills: bool,
+        /// Instead submit 1, 2, 4 and 8 read-only requests to a model on this computer.
+        /// Existing worker limits still apply. Use --json for timing and server metrics.
+        #[arg(long, requires = "attempt", conflicts_with = "skills")]
+        load: bool,
     },
     /// Run one agent and print its result.
     Run(Run),
@@ -734,10 +738,11 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Models {
             attempt: Some(model),
             skills,
+            load,
             ..
         } => {
             let (manager, _) = open_manager(None).await?;
-            let Some(done) = attempt::run(&manager, &model, skills).await? else {
+            let Some(done) = attempt::run(&manager, &model, skills, load).await? else {
                 return Ok(ExitCode::from(130));
             };
             let good = done.iter().all(|step| step["ok"] == true);

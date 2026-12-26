@@ -620,7 +620,7 @@ impl Manager {
         if let Some(local) = plan.local_option.take() {
             let busy = match &local.model.endpoint {
                 Some(endpoint) => {
-                    crate::provider::pi::pressure(endpoint, self.cfg.local.workers).await
+                    crate::provider::pi::pressure(endpoint, self.cfg.local.workers, false).await
                 }
                 None => Some("server unknown"),
             };

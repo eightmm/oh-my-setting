@@ -3972,5 +3972,25 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
     assert!(prompt.contains("Use the requested output format exactly"));
     assert!(!prompt.contains("Defects, one per line"));
     assert!(!prompt.contains("with evidence and limits"));
+
+    let load = || rig.json(&["models", "--try", "loop/m", "--load"]);
+    let before = rig.model_calls().len();
+    reply("BUSY 3");
+    let rounds = load();
+    assert_eq!(rig.model_calls().len(), before + 15);
+    for (i, n) in [1, 2, 4, 8].iter().enumerate() {
+        assert_eq!(rounds[i]["requests"], *n);
+        assert_eq!(rounds[i]["passed"], *n);
+        assert_eq!(rounds[i]["results"].as_array().unwrap().len(), *n as usize);
+        assert!(rounds[i]["server_interval"].is_null());
+    }
+    reply("WRONG");
+    let failed = rig.cli(&["models", "--try", "loop/m", "--load"]);
+    assert!(!failed.status.success());
+    assert_eq!(
+        rig.model_calls().len(),
+        before + 16,
+        "stop after a failed round"
+    );
     assert_eq!(rig.git(&["status", "--porcelain"]), "");
 }

@@ -707,6 +707,18 @@ output, including elapsed seconds, tool count, input tokens when available and t
 local configuration fingerprint. These exercises sample specific behavior. A tool
 call count alone cannot establish which files were read or the model's context limit.
 
+For a load trial use `oms --json models --try MODEL --load` instead. It submits
+1, 2, 4 and 8 read-only questions on a loopback model, stopping after a failed
+round. The global, server and shared worker limits still apply. Each trial uses
+a disposable repository and a checked answer. Reported wall time includes
+waiting. The `before` and `after` readings show the server's cumulative queue
+and first token means in ms and generated token count. When available,
+`server_interval` uses differences in the [vLLM counters](https://docs.vllm.ai/en/latest/usage/metrics/)
+during a round. These include *all* clients on this server. Missing, ambiguous,
+or decreasing counters cannot establish throughput. Compare against a separate
+measurement with CUDA activity on a known shared GPU. OMS cannot infer shared
+hardware from a model name.
+
 By default it ranks first for `fast` work and is otherwise the fallback after the
 plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands
 the run to it instead of a wait for a reset. A recent failure moves it last like any other, and
@@ -726,8 +738,10 @@ the unnamed choice off.
 Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
 on loopback only, a worker about to start also checks `/metrics` without a key
 (200 ms limit). A nonempty vLLM waiting queue, running requests at or
-above `[local] workers`, or KV cache at least 95% full sends an automatic
-choice to the next eligible route. Like `workers`, requests are counted for the
+above `[local] workers`, or KV cache at least 95% full can send an automatic
+choice to the next eligible route. Before switching for queue or KV pressure,
+OMS waits 150 ms and looks once more. The worker cap still applies immediately.
+If the second look fails the positive first reading stands. Like `workers`, requests are counted for the
 whole server: all its engines and models together, told apart by vLLM's `engine`
 and `model_name` labels alone. A repeated sample, or one that differs only in
 another label such as an exporter's `pid` or a `replica`, may be the same

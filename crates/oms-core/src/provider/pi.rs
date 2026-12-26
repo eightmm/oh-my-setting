@@ -725,15 +725,60 @@ async fn served(base: &str) -> std::result::Result<Vec<String>, String> {
 /// Load gauges read from a loopback server's `/metrics` endpoint. Requests are those of
 /// the whole server, as `[local] workers` is; the KV cache is that of its fullest engine.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Serialize)]
-pub(crate) struct Load {
-    pub(crate) running: Option<usize>,
-    pub(crate) waiting: Option<usize>,
-    pub(crate) kv_fraction: Option<f64>,
+pub struct Load {
+    running: Option<usize>,
+    waiting: Option<usize>,
+    kv_fraction: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    queue_mean_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttft_mean_ms: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation_tokens_total: Option<usize>,
+    #[serde(skip)]
+    counters: Counters,
+}
+
+// A histogram average needs both components on exactly the same schedulers.
+// Duplicate or mixed levels of aggregation are ambiguous, so omit the reading.
+#[derive(Default, Debug, Clone, Copy, PartialEq)]
+struct Counters {
+    schedulers: u64,
+    queue: Option<(f64, usize)>,
+    ttft: Option<(f64, usize)>,
+}
+
+fn mean_ms((secs, n): (f64, usize)) -> Option<f64> {
+    let mean = secs / n as f64 * 1000.0;
+    (mean >= 0.0 && mean.is_finite()).then_some(mean)
+}
+
+impl Load {
+    /// All clients between two observations, including activity outside OMS.
+    /// Different scheduler sets or reset counters do not make a rate.
+    pub fn interval(&self, old: &Self, elapsed: std::time::Duration) -> Option<Value> {
+        if self.counters.schedulers != old.counters.schedulers || elapsed.is_zero() {
+            return None;
+        }
+        let mean = |new: Option<(f64, usize)>, old: Option<(f64, usize)>| {
+            let (a, b) = (new?, old?);
+            mean_ms((a.0 - b.0, a.1.checked_sub(b.1)?))
+        };
+        let output = self
+            .generation_tokens_total
+            .zip(old.generation_tokens_total)
+            .and_then(|(a, b)| a.checked_sub(b));
+        Some(serde_json::json!({
+            "queue_mean_ms": mean(self.counters.queue, old.counters.queue),
+            "ttft_mean_ms": mean(self.counters.ttft, old.counters.ttft),
+            "generation_tokens_per_second": output.map(|n| n as f64 / elapsed.as_secs_f64())
+        }))
+    }
 }
 
 /// Loopback `/metrics` gauges, bounded and keyless. Never probe remote hosts,
 /// send credentials, retain labels, or infer capacity from the name of a model.
-pub(crate) async fn gauges(endpoint: &str) -> Option<Load> {
+pub async fn gauges(endpoint: &str) -> Option<Load> {
     let to = address(endpoint)?;
     if to.tls || !to.loopback() || to.path.trim_end_matches('/') != "/v1" {
         return None;
@@ -752,8 +797,16 @@ pub(crate) async fn gauges(endpoint: &str) -> Option<Load> {
 /// A loopback server may also be serving other clients. Only a positive
 /// reading adds backpressure. Never probe remote hosts, send credentials,
 /// retain labels, or infer capacity from the name of a model.
-pub async fn pressure(endpoint: &str, workers: usize) -> Option<&'static str> {
-    pressure_of(gauges(endpoint).await?, workers)
+pub async fn pressure(endpoint: &str, workers: usize, confirm: bool) -> Option<&'static str> {
+    let first = gauges(endpoint).await?;
+    let reason = pressure_of(first, workers)?;
+    // Only a queued request or high KV reading that would change the choice
+    // merits a second look. Never defer a hard worker limit.
+    if !confirm || first.running.is_some_and(|n| n >= workers) {
+        return Some(reason);
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    pressure_of(gauges(endpoint).await.unwrap_or(first), workers)
 }
 
 fn whole(value: f64) -> Option<usize> {
@@ -780,12 +833,53 @@ fn total(counts: Counts) -> Option<usize> {
     sums.into_values().max()
 }
 
+// Queue and first token sum/count pairs, then generated tokens. A nonempty
+// set of schedulers with a missing or repeated sample invalidates that metric.
+type Samples<'a> = BTreeMap<[Option<&'a str>; 2], [Option<f64>; 5]>;
+
+fn summarize(samples: Samples<'_>, out: &mut Load) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let Some(shape) = samples.keys().next().map(|k| k.map(|s| s.is_some())) else {
+        return;
+    };
+    let mut identity = DefaultHasher::new();
+    for key in samples.keys() {
+        if key.map(|s| s.is_some()) != shape {
+            return;
+        }
+        key.hash(&mut identity);
+    }
+    let total = |i: usize| {
+        samples.values().try_fold(0.0, |sum, s| {
+            let n = s[i]?;
+            (n >= 0.0 && (sum + n).is_finite()).then_some(sum + n)
+        })
+    };
+    let pair = |i| Some((total(i)?, whole(total(i + 1)?)?));
+    out.counters = Counters {
+        schedulers: identity.finish(),
+        queue: pair(0),
+        ttft: pair(2),
+    };
+    out.queue_mean_ms = out.counters.queue.and_then(mean_ms);
+    out.ttft_mean_ms = out.counters.ttft.and_then(mean_ms);
+    out.generation_tokens_total = total(4).and_then(whole);
+}
+
 fn parse_gauges(body: &str) -> Option<Load> {
     // To Prometheus an empty label is a missing one, so only a value of some length matches.
     static LABEL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"([a-zA-Z0-9_]+)\s*=\s*"((?:[^"\\]|\\.)+)""#).unwrap());
     let mut out = Load::default();
     let (mut running, mut waiting) = (Counts::new(), Counts::new());
+    let mut samples = Samples::new();
+    const COUNTERS: [&str; 5] = [
+        "vllm:request_queue_time_seconds_sum",
+        "vllm:request_queue_time_seconds_count",
+        "vllm:time_to_first_token_seconds_sum",
+        "vllm:time_to_first_token_seconds_count",
+        "vllm:generation_tokens_total",
+    ];
     for line in body.lines() {
         let Some((name, rest)) = line.split_once(['{', ' ']) else {
             continue;
@@ -801,6 +895,24 @@ fn parse_gauges(body: &str) -> Option<Load> {
         if !value.is_finite() {
             continue;
         }
+        let scheduler = || {
+            ["engine", "model_name"].map(|wanted| {
+                let mut all = LABEL.captures_iter(labels).map(|c| c.extract().1);
+                all.find_map(|[name, value]| (name == wanted).then_some(value))
+            })
+        };
+        if let Some(i) = COUNTERS.iter().position(|&c| c == name) {
+            let point = &mut samples.entry(scheduler()).or_default()[i];
+            // All legitimate samples are nonnegative.
+            *point = Some(
+                if point.is_none() && (matches!(i, 0 | 2) || whole(value).is_some()) {
+                    value
+                } else {
+                    -1.0
+                },
+            );
+            continue;
+        }
         let counts = match name {
             "vllm:num_requests_running" => &mut running,
             "vllm:num_requests_waiting" => &mut waiting,
@@ -812,21 +924,16 @@ fn parse_gauges(body: &str) -> Option<Load> {
             _ => continue,
         };
         if let Some(n) = whole(value) {
-            let label = |wanted: &str| {
-                let mut all = LABEL.captures_iter(labels).map(|c| c.extract().1);
-                all.find_map(|[name, value]| (name == wanted).then_some(value))
-            };
             // Samples alike in both may be the same requests again, whatever their other
             // labels, such as an exporter's `pid`.
-            let most = counts
-                .entry(["engine", "model_name"].map(label))
-                .or_default();
+            let most = counts.entry(scheduler()).or_default();
             *most = n.max(*most);
         }
     }
     out.running = total(running);
     out.waiting = total(waiting);
-    (out.running.is_some() || out.waiting.is_some() || out.kv_fraction.is_some()).then_some(out)
+    summarize(samples, &mut out);
+    (out != Load::default()).then_some(out)
 }
 
 fn pressure_of(load: Load, workers: usize) -> Option<&'static str> {
@@ -1325,6 +1432,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn server_intervals_count_completed_observations_without_reusing_reset_values() {
+        let parse = |engine, n, queue, ttft, generated| {
+            parse_gauges(&format!(
+                r#"vllm:request_queue_time_seconds_sum{{engine="{engine}"}} {queue}
+vllm:request_queue_time_seconds_count{{engine="{engine}"}} {n}
+vllm:time_to_first_token_seconds_sum{{engine="{engine}"}} {ttft}
+vllm:time_to_first_token_seconds_count{{engine="{engine}"}} {n}
+vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
+            ))
+            .unwrap()
+        };
+        let a = parse(0, 5, 1.0, 2.5, 45);
+        let b = parse(0, 7, 1.5, 4.0, 145);
+        assert_eq!(a.ttft_mean_ms, Some(500.0));
+        assert_eq!(a.queue_mean_ms, Some(200.0));
+        let elapsed = Duration::from_secs(2);
+        assert_eq!(
+            b.interval(&a, elapsed),
+            Some(
+                json!({"queue_mean_ms":250.0, "ttft_mean_ms":750.0, "generation_tokens_per_second":50.0})
+            )
+        );
+        assert!(a.interval(&b, elapsed).unwrap()["generation_tokens_per_second"].is_null());
+        assert!(a.interval(&a, elapsed).unwrap()["ttft_mean_ms"].is_null());
+        assert!(a.interval(&parse(1, 5, 1.0, 2.5, 45), elapsed).is_none());
+        let duplicate =
+            parse_gauges("vllm:generation_tokens_total 3\nvllm:generation_tokens_total 3").unwrap();
+        assert!(duplicate.generation_tokens_total.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_transient_queue_does_not_change_an_automatic_route() {
+        use std::io::{Read, Write};
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", socket.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for (count, incoming) in [1, 0].into_iter().zip(socket.incoming()) {
+                let mut conn = incoming.unwrap();
+                conn.set_read_timeout(Some(ANSWER)).unwrap();
+                let _ = conn.read(&mut [0; 1024]);
+                write!(
+                    conn,
+                    "HTTP/1.0 200 OK\r\n\r\nvllm:num_requests_waiting {count}\n"
+                )
+                .unwrap();
+            }
+        });
+        assert_eq!(pressure(&url, 2, true).await, None);
+    }
+
     #[tokio::test]
     async fn gauges_and_pressure_parse_and_reject_invalid_metrics() {
         use std::io::{Read, Write};
@@ -1358,6 +1516,7 @@ mod tests {
                 running: Some(2),
                 waiting: Some(0),
                 kv_fraction: Some(0.5),
+                ..Load::default()
             }
         );
         assert_eq!(
@@ -1480,10 +1639,11 @@ mod tests {
                 running: Some(1),
                 waiting: Some(0),
                 kv_fraction: Some(0.42),
+                ..Load::default()
             })
         );
-        assert_eq!(pressure(&endpoint, 2).await, None);
-        assert!(pressure(&endpoint, 1).await.is_some());
+        assert_eq!(pressure(&endpoint, 2, false).await, None);
+        assert!(pressure(&endpoint, 1, true).await.is_some());
 
         // Non-loopback, TLS, non-/v1 path, and non-200 status return None.
         assert_eq!(gauges("http://gpu-box:8000/v1").await, None);
