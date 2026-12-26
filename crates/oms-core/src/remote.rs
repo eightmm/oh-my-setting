@@ -734,39 +734,45 @@ async fn outlast(
     }
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
-    let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
+    let Some(file) = bad.clone().chain(rows).find_map(|r| r.output.clone()) else {
         let why = "Slurm names the file of its output no more: it is in the directory of the job";
         on(Event::Note(why.into()));
         return Ok(true);
     };
-    let vars = [
-        ("DO", "tail"),
-        ("PROJECT", &*record.place),
-        ("ID", &*record.id),
-        ("FILE", &file),
-        ("MOST", "8000"),
-    ];
-    // The result is known; the output is an extra.
-    let mut named = false;
-    let mut bytes = |b: &[u8]| {
-        if !std::mem::replace(&mut named, true) {
-            on(Event::Note(format!("the end of {file}")));
+    let mut all = true;
+    // Why it failed may be in a file of its own.
+    for file in [Some(file), bad.clone().find_map(|r| r.errors.clone())] {
+        let Some(file) = file else { continue };
+        let vars = [
+            ("DO", "tail"),
+            ("PROJECT", &*record.place),
+            ("ID", &*record.id),
+            ("FILE", &file),
+            ("MOST", "8000"),
+        ];
+        // The result is known; the output is an extra.
+        let mut named = false;
+        let mut bytes = |b: &[u8]| {
+            if !std::mem::replace(&mut named, true) {
+                on(Event::Note(format!("the end of {file}")));
+            }
+            on(Event::Output(b));
+            true
+        };
+        let mut why = None;
+        let mut said = |line: &str| {
+            if let Word::No(text) = word(line) {
+                why = Some(text);
+            }
+        };
+        let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
+        // On a compute node's own disk, nobody can read it later either.
+        if let Some(why) = why {
+            on(Event::Note(format!("its output cannot be shown: {why}")));
         }
-        on(Event::Output(b));
-        true
-    };
-    let mut why = None;
-    let mut said = |line: &str| {
-        if let Word::No(text) = word(line) {
-            why = Some(text);
-        }
-    };
-    let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
-    // On a compute node's own disk, nobody can read it later either.
-    if let Some(why) = why {
-        on(Event::Note(format!("its output cannot be shown: {why}")));
+        all &= matches!(contact, Ok(Contact::Said));
     }
-    Ok(matches!(contact, Ok(Contact::Said)))
+    Ok(all)
 }
 
 /// Its output, or the end of a job's, and its named results reached the user here: what

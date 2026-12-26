@@ -1624,6 +1624,9 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
         let row = &job()["rows"][0];
         [row["started_at"].clone(), row["ended_at"].clone()]
     };
+    let tree = rig.json(&["machines"])["running"][0]["directory"].clone();
+    let own = Path::new(tree.as_str().unwrap()).join("e-%j.err");
+    rig.put("far/slurm/101.errors", own.to_str().unwrap());
     let mut first = wait();
     eventually("it waits", || job()["rows"][0]["reason"] == "Priority");
     assert_eq!(times(), [Value::Null, Value::Null]);
@@ -1700,9 +1703,8 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let before = looks();
     eventually("it asks", || looks() > before);
     assert_eq!(job()["state"], "RUNNING");
-    let tree = rig.json(&["machines"])["running"][0]["directory"].clone();
-    let log = Path::new(tree.as_str().unwrap()).join("slurm-101.out");
-    fs::write(log, "epoch 1\nout of memory\n").unwrap();
+    fs::write(own.with_file_name("slurm-101.out"), "epoch 1\n").unwrap();
+    fs::write(own.with_file_name("e-101.err"), "out of memory\n").unwrap();
     set(&rig, "101", 1, "FAILED");
     set(&rig, "101", 5, "3:0");
     rig.put("far/slurm/101.gone", "");
@@ -1723,7 +1725,11 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     rig.put("far/slurm/101.bare", "");
     let done = wait().wait_with_output().unwrap();
     assert_eq!(done.status.code(), Some(3), "{done:?}");
-    assert!(out(&done).contains("out of memory\n"), "{done:?}");
+    // What it said, and why it failed in the file of its own.
+    assert!(
+        out(&done).contains("epoch 1\n") && out(&done).contains("out of memory\n"),
+        "{done:?}"
+    );
     assert!(
         out(&done).ends_with(&format!("[{id}: job 101 on lab: FAILED]\n")),
         "{done:?}"
@@ -1745,7 +1751,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let before = connections(&rig);
     let more = rig.cli(&["attach", id]);
     assert!(out(&more).contains("out of memory\n"), "{more:?}");
-    assert_eq!(connections(&rig), before + 2);
+    assert_eq!(connections(&rig), before + 3);
 
     // A number from a job that went well, with the code it ran on. The queue's login
     // node and waiting time are no part of it.
@@ -2154,10 +2160,14 @@ fn a_look_brings_the_results_of_a_job_that_nobody_followed() {
     // Nobody has seen its output, so its copy stays.
     let read = rig.home.join(format!(".local/state/oms/remote/{job}.read"));
     assert!(!read.exists());
+    // Once somebody has, what the user removes here does not come back by itself.
+    assert!(rig.cli(&["attach", &job]).status.success() && read.exists());
+    fs::remove_dir_all(rig.home.join(".local/state/oms/remote/files")).unwrap();
+    let ask = json!({"cwd": rig.repo, "refresh": true});
+    server.call("machines.status", ask).unwrap();
     // What waits for a job looks at it: with Pi closed nobody else does, and seldom.
     let after = json!({"session": "s1", "cwd": rig.repo, "after_run": id(&next), "remind": "x"});
     server.call("schedule.set", after).unwrap();
-    drop(server);
     set(&rig, "102", 1, "COMPLETED");
     let before = connections(&rig);
     assert!(rig.cli(&["schedule", "tick"]).status.success());
@@ -2166,6 +2176,7 @@ fn a_look_brings_the_results_of_a_job_that_nobody_followed() {
     fs::remove_dir_all(rig.home.join(".local/state/oms/cache")).unwrap();
     // A look counts only when it is later than what the record last learned.
     std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(!rig.home.join(&kept).exists());
     assert!(rig.cli(&["schedule", "tick"]).status.success());
     assert_eq!(connections(&rig), before + 1);
     assert_eq!(run(&rig, &id(&next))["status"], "succeeded");

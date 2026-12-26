@@ -601,6 +601,10 @@ pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
     if state == Collected::Complete || kept(store).1 >= MOST_KEPT {
         return None;
     }
+    // They came once, and whoever removed them since did not want them back.
+    if store.remote().join(format!("{}.read", record.id)).exists() {
+        return None;
+    }
     let known = directory(store, record).0.with_extension("json");
     let tried = known.metadata().and_then(|m| m.modified()).ok();
     let tried = tried.and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
@@ -741,9 +745,10 @@ async fn named(
     let there = record.directory.as_deref();
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     // A log in the run's directory goes by its name there.
-    let logs = rows.filter_map(|r| r.output.as_deref()).map(|log| {
+    let logs = rows.flat_map(|r| [&r.output, &r.errors]).flatten();
+    let logs = logs.map(|log| {
         let inside = there.and_then(|dir| log.strip_prefix(dir)?.strip_prefix('/'));
-        inside.map_or(log.into(), |name| format!("./{name}"))
+        inside.map_or(log.clone(), |name| format!("./{name}"))
     });
     let there = Path::new(there.unwrap_or_default());
     let logs = logs.collect::<Vec<_>>().join("\n");

@@ -110,6 +110,8 @@ pub struct Row {
     pub exit: Option<(i32, i32)>,
     /// Only the queue names it.
     pub output: Option<String>,
+    /// When they go elsewhere.
+    pub errors: Option<String>,
     pub submitted_at: Option<i64>,
     /// The OMS command that submitted it; none for a job of the user's own.
     pub oms: Option<String>,
@@ -388,6 +390,7 @@ fn rows(name: &str, seen: &Seen, ours: &Ours) -> Vec<Row> {
                 .map(|(l, u)| l.saturating_sub(u)),
             exit: job.exit,
             output: job.output.clone(),
+            errors: job.errors.clone(),
             submitted_at: job.submitted_at,
             oms: ours
                 .get(&(name.to_string(), job.id.clone()))
@@ -578,6 +581,9 @@ impl Row {
         }
         if let Some(file) = &self.output {
             out += &format!(", log {file}");
+        }
+        if let Some(file) = self.errors.as_ref().filter(|_| self.phase == "failed") {
+            out += &format!(", errors {file}");
         }
         out
     }

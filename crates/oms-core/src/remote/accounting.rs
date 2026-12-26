@@ -476,7 +476,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         slurm.unsure = 0;
     }
     // Only the queue names the file of the output, and it forgets a job in minutes.
-    let named = |row: &Job| before.iter().find(|b| b.task == row.task)?.output.clone();
+    let named = |row: &Job| before.iter().find(|b| b.task == row.task);
     let rows = rows.into_iter().map(|row| newer(row).unwrap_or(row));
     // Of all tasks, not only of the rows that are kept.
     let began = rows.clone().filter_map(|r| r.started_at).min();
@@ -484,9 +484,9 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     slurm.rows = rows
         .take(MOST_ROWS)
         .map(|row| Job {
-            output: row.output.clone().or_else(|| named(row)),
-            gpu_type: (row.gpu_type.clone())
-                .or_else(|| before.iter().find(|b| b.task == row.task)?.gpu_type.clone()),
+            output: (row.output.clone()).or_else(|| named(row)?.output.clone()),
+            errors: (row.errors.clone()).or_else(|| named(row)?.errors.clone()),
+            gpu_type: (row.gpu_type.clone()).or_else(|| named(row)?.gpu_type.clone()),
             ..row.clone()
         })
         .collect();
