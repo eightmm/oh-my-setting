@@ -1143,6 +1143,60 @@ in `$OMS_SCRATCH`; a second one took them on a GPU node in 38 ms. Its 7 files ca
 with equal checksums, when it was attached after its end, and `oms bench --from` took the four
 numbers from them. The first GPU job had waited 20 minutes in the queue and ran for 28 s.
 
+### Independent recheck of the failure paths
+
+With build `ba15392ad3ab`, the workstation ran both `smoke` and `benchmark` in
+`tests/fixtures/compute` on CUDA. The measured driver copy now has to repopulate
+a cleared buffer too. All eight reports passed the CPU check with no NaN or
+infinity. Addition (2^19 and 2^24 values) and copy (2^20 and 2^25) were exact.
+Maximum relative errors were 6.54e-8 and 3.91e-8 for reduction (2^20 and 2^25),
+9.69e-7 and 2.96e-6 for matrix product (256 and 2048 per side). `tests/compute.sh`
+rejected corrupted 400,000-byte prepared data with size and mtime unchanged.
+This rerun had **no** permission to allocate a Slurm GPU. The earlier cluster
+result above does not verify the current code.
+
+The same build ran a separate CPU-only check on registered Slurm. In a clean
+fixture repository, commit the following as executable `fixture.sh`. These are
+**real jobs**, not part of the automated suite. Use a permitted CPU partition
+and at least two available task slots. Pass `--partition=PARTITION`,
+`--cpus-per-task=1 --ntasks=1 --mem=512M --time=00:01:00` as the `sbatch`
+options after `oms on NAME --submit --`. Attach to each run before proceeding.
+
+```bash
+#!/usr/bin/env bash
+set -eu
+case "$1" in
+array)
+    i=${SLURM_ARRAY_TASK_ID:?}
+    n=${SLURM_ARRAY_TASK_COUNT:?}
+    mkdir -p "out/$OMS_RUN"
+    printf '%s %s %s\n' "$i" "$n" "$(( (i + 7) * (i + 13) ))" > "out/$OMS_RUN/task-$i"
+    if [ "$i" = 1 ] && [ "$n" = 2 ]; then exit 23; fi
+    ;;
+step)
+    srun --ntasks=1 --cpus-per-task=1 /bin/sh -c 'exit 17' || :
+    echo 'batch script intentionally ignores required step failure'
+    ;;
+timeout)
+    # Short, bounded wall-clock timeout with no CPU-intensive work.
+    python3 -c 'import time; time.sleep(100)'
+    ;;
+*) exit 8;;
+esac
+```
+
+- `--array=0-1 fixture.sh array`: index 0 passed and 1 exited 23. With the same
+  commit, add `--retry-failed RUN_ID` **before** `--`, omit `--array=0-1` and
+  keep `fixture.sh array`. Only 1 ran. Two separate `attach RETRY_ID --get
+  out/RETRY_ID/task-1` calls returned verified `1 1 112` plus a newline.
+- `fixture.sh step`: the batch exited 0 and Slurm said `COMPLETED`. OMS failed
+  it with the required step's exit 17. `fixture.sh timeout` produced `TIMEOUT`;
+  the recorded elapsed time was 77 s, not precisely the requested minute.
+- No forced preemption or live requeue was tested by these submissions. A retry
+  receives a new job number and is not a requeue.
+
+### Earlier loopback checks
+
 Tried against the loopback server, each with what was expected:
 
 - A connection cut while a command ran, a controller killed, and two sessions following the same

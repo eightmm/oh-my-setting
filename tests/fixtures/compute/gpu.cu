@@ -215,6 +215,8 @@ int main(int argc, char **argv) {
             OK(cudaMemcpyAsync(y, x, n * sizeof(float), cudaMemcpyDeviceToDevice, 0));
         };
         repeat(warmup, driver);
+        // A missing measured copy must not pass on the warm-up's data.
+        OK(cudaMemset(y, 0xff, n * sizeof(float)));
         copy_ms = repeat(iterations, driver).median();
         launch = [=] { copy<<<unsigned((n + 255) / 256), 256>>>(y, out, n); };
         want = [=](size_t i) { return double(a[i]); };
