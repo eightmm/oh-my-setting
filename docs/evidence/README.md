@@ -496,6 +496,21 @@ from 62,497 to 63,659 newline characters across 93 files, and TypeScript under
 and comments. Overall diff: 55 files, +3,179/−384, including tests and docs.
 No Cargo or npm manifest/lockfile changed. This is net growth, not a size win.
 
+A later count through `3691b5c12865` uses the **same** baseline and includes
+inline tests. Rust core grew from 57,146 to 58,396 lines, Rust CLI from 5,351
+to 5,368, Pi TypeScript from 8,784 to 8,830. File counts stayed at 82, 11
+and 23 respectively. Across the repository: 83 files, +5,256/−584 at that
+revision, still no manifest or lockfile change. `git diff --shortstat
+1326f1c0f876..3691b5c12865` includes tests and docs, not just runtime code.
+
+To check for copied logic, we compared windows of six consecutive nonblank
+source lines, trimming surrounding whitespace and skipping `//` lines.
+We counted distinct windows of at least 144 characters including separators
+that occurred in different files of the same language. Five became two;
+the remaining overlapping windows are imports in `memory.ts` and
+`schedule.ts`. These are not counts of functions, and the test cannot detect
+semantically equivalent code written differently.
+
 | Removed duplication | Common rule | Deliberately retained |
 | --- | --- | --- |
 | Independent eligibility checks in displays and regression alerts | `Record::measured`, `judge` and `judge_pair` reject incomplete measurements; `assess_seeds` calls the existing comparison | Old single metrics remain readable. Incomplete groups cannot be promoted. |
