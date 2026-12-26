@@ -437,12 +437,7 @@ impl Manager {
                         let _ = self.store.remember("verified", &about, word);
                     }
                 }
-                let status = match failure.as_ref().map(|f| f.kind) {
-                    None => RunStatus::Succeeded,
-                    Some(FailureKind::Cancelled) => RunStatus::Cancelled,
-                    Some(FailureKind::Timeout) => RunStatus::TimedOut,
-                    Some(_) => RunStatus::Failed,
-                };
+                let status = RunStatus::outcome(failure.as_ref());
                 // A run of another vendor's model says nothing of this one's health.
                 if !(mismatch && failure.is_none()) {
                     self.note_health(name, failure.as_ref());

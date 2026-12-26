@@ -4455,7 +4455,21 @@ fn a_group_refused_for_its_request_reads_no_login() {
     }
     // A worker's own core starts nothing, and asks no CLI to find that out.
     rig.env.push(("OMS_DEPTH".into(), "1".into()));
-    refused(&rig, &mut rig.serve(), nested, "max_nested_depth");
+    let mut automatic = nested.clone();
+    automatic["accounts"] = json!([]);
+    let mut worker = rig.serve();
+    refused(&rig, &mut worker, nested, "max_nested_depth");
+    // Without account names even choosing two labels would probe logins.
+    let result = worker.call("agent.independent", automatic);
+    assert_eq!(rig.read("calls"), "", "routing must not start any CLI");
+    let error = result.unwrap_err();
+    assert_eq!(error["data"]["kind"], "limit_reached");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("max_nested_depth")
+    );
 }
 
 #[test]
