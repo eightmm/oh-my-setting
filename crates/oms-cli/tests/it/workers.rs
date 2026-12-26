@@ -228,6 +228,10 @@ fn every_method_and_notification_keeps_its_contract() {
         ),
         ("agent.batch", json!({"request": write, "tasks": parts})),
     ] {
+        let mut bad = params.clone();
+        bad["request"]["request_root"] = json!("not a root");
+        let error = c.call(method, bad).unwrap_err();
+        assert!(error.to_string().contains("32-character hex"), "{error}");
         let reply = c.call(method, params).unwrap();
         assert_eq!(
             keys(&reply),
@@ -4283,7 +4287,9 @@ fn named_logins_are_read_at_once_and_a_stop_ends_that() {
         r#"{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}"#,
     );
     let mut c = rig.serve();
-    let ask = json!({"action": "ask", "task": "is it right?", "cwd": rig.repo});
+    let root = "e".repeat(32);
+    let ask =
+        json!({"action": "ask", "task": "is it right?", "cwd": rig.repo, "request_root": root});
     let accounts = json!(["codex", "claude", "codex", "agy"]);
     let params = json!({"request": ask, "accounts": accounts});
     let all = ["agy", "claude", "codex"];
@@ -4293,6 +4299,7 @@ fn named_logins_are_read_at_once_and_a_stop_ends_that() {
     // It ends without their answers: the CLIs are ended, and none is asked again.
     let (stopped, id) = stopped_reading(&rig, &mut c, asked);
     assert_eq!(stopped["result"]["runs"], json!([]), "{stopped}");
+    assert_eq!(stopped["result"]["group"]["request_root"], root);
     let done = c
         .call("agent.group", json!({"id": id, "wait": true}))
         .unwrap();
