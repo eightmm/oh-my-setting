@@ -4,7 +4,9 @@
 # asked by number, gh.log for a job's log; gh.fail holds an
 # exit code and the words on stderr. An answer about a commit waits while
 # gh.hold-COMMIT exists.
-{ printf 'gh'; for a; do printf ' %s' "$a" | tr '\n' ' '; done; echo; } >>"$HOME/gh-calls"
+# Assemble each invocation before appending. Concurrent watches used to
+# interleave partial argument lists and even lose the owner of a request.
+printf 'gh %s\n' "$(printf '%s' "$*" | tr '\n' ' ')" >>"$HOME/gh-calls"
 if [ -f "$HOME/gh.fail" ]; then
 	read -r code words <"$HOME/gh.fail"
 	echo "$words" >&2

@@ -79,6 +79,12 @@ fn ask(c: &mut Client, rig: &Rig, refresh: bool) -> Value {
 fn calls(rig: &Rig) -> usize {
     rig.read("gh-calls").lines().count()
 }
+/// Observe the actual lease, even when other watches are reading checks.
+fn owns_pull(rig: &Rig, run: &str) -> bool {
+    let store = Store::open(&rig.home.join(".local/state/oms")).unwrap();
+    let key = ["ci", rig.repo.to_str().unwrap(), "someone/thing#5"];
+    store.recall("work", &key).as_deref() == Some(run)
+}
 fn said(out: &Output) -> String {
     String::from_utf8_lossy(&out.stdout).into()
 }
@@ -1252,11 +1258,7 @@ fn a_later_watch_of_the_branch_ends_the_one_before_and_never_a_worker() {
     let here = start(&mut c, &format!("{command} --pr 5"));
     let other = format!("{command} --pr https://github.com/other/thing/pull/5");
     let there = start(&mut c, &other);
-    // Before a watch looks at the checks, it takes the work.
-    let asked = ["owner=someone", "oid=", "pr=5"];
-    let looks = |call: &str| asked.iter().all(|word| call.contains(word));
-    let looked = || rig.read("gh-calls").lines().any(looks);
-    eventually("it has the work", looked);
+    eventually("it has the work", || owns_pull(&rig, &here));
     assert!(running(&mut c, &second) && running(&mut c, &here));
     // The commit's watch learns only now that this is its pull request, and that a later
     // watch follows it.
@@ -1567,9 +1569,7 @@ fn what_waits_for_the_checks_never_runs_after_a_watch_that_was_replaced() {
 
     // When it learns that its pull request has a later watch.
     let fifth = start(&mut c, &chain("fifth", "--pr 5"));
-    let looks = |call: &str| call.contains("oid=") && call.contains("pr=5");
-    let looked = || rig.read("gh-calls").lines().any(looks);
-    eventually("it has the work", looked);
+    eventually("it has the work", || owns_pull(&rig, &fifth));
     answer(&rig, pending(), &[pull(5, "OPEN", "@HERE@")]);
     replaced(&mut c, &fourth);
 
