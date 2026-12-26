@@ -1,0 +1,63 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="368" viewBox="0 0 1280 368" role="img" aria-labelledby="title desc">
+  <title id="title">OMS — parallel agents, reviewable patches</title>
+  <desc id="desc">One terminal request branches into code, review and test work in separate copies. The results come back for review.</desc>
+  <defs>
+    <linearGradient id="sky" x2="1" y2="0.3">
+      <stop stop-color="#0b1220"/><stop offset="1" stop-color="#101f34"/>
+    </linearGradient>
+    <radialGradient id="light">
+      <stop stop-color="#377fa3" stop-opacity=".23"/><stop offset="1" stop-color="#267497" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="12" cy="12" r="1.35" fill="#7796bf" opacity=".32"/>
+    </pattern>
+    <linearGradient id="fade">
+      <stop stop-color="white" stop-opacity="0"/><stop offset="1" stop-color="white"/>
+    </linearGradient>
+    <mask id="right"><path fill="url(#fade)" d="M350 0h930v368H350z"/></mask>
+    <g id="copy" stroke-linejoin="round" stroke-width="2.5">
+      <rect x="-58" y="-33" width="106" height="73" rx="15" fill="#101e31" stroke="currentColor" opacity=".48"/>
+      <rect x="-48" y="-41" width="106" height="73" rx="15" fill="#162b40" stroke="currentColor"/>
+      <rect x="-46" y="-39" width="102" height="69" rx="13" fill="currentColor" opacity=".07"/>
+    </g>
+  </defs>
+  <rect width="1280" height="368" rx="22" fill="url(#sky)"/>
+  <rect width="1280" height="368" rx="22" fill="url(#grid)" mask="url(#right)"/>
+  <ellipse fill="url(#light)" cx="873" cy="184" rx="407" ry="184"/>
+  <!-- Geometric lettering, with the terminal cursor set on the baseline. -->
+  <g transform="translate(77 69)" fill="#f3f8ff" fill-rule="evenodd">
+    <path d="M55 0C20 0 0 21 0 57s20 57 55 57 55-21 55-57S90 0 55 0Zm0 24C36 24 28 36 28 57s8 33 27 33 27-12 27-33-8-33-27-33Z"/>
+    <path d="M128 112V2h31l29 53 29-53h31v110h-26V43l-27 49h-15l-26-49v69Z"/>
+    <path d="M315 0c-28 0-46 14-46 35 0 20 13 29 38 34l13 3c11 2 15 5 15 10 0 7-7 10-20 10-14 0-28-5-40-14l-12 19c13 11 32 17 52 17 29 0 48-13 48-35 0-19-13-28-37-33l-14-3c-12-3-16-5-16-11 0-7 7-10 19-10 12 0 24 4 35 11l12-19C349 5 333 0 315 0Z"/>
+    <rect x="381" y="94" width="55" height="18" rx="3" fill="#67ecc2"/>
+  </g>
+  <g font-family="DejaVu Sans, Arial, sans-serif" font-size="35" letter-spacing="-1" fill="#c6d4e9">
+    <text x="78" y="249">Work in parallel.</text>
+    <text x="78" y="296" fill="#f3f8ff">Review every patch.</text>
+  </g>
+  <!-- Each lane carries a separate piece of work. -->
+  <g fill="none" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="#a699ff" d="M731 184c48 0 36-112 97-112h134c64 0 57 112 121 112"/>
+    <path stroke="#ffbd75" d="M731 184c48 0 36 112 97 112h134c64 0 57-112 121-112"/>
+    <path stroke="#67ecc2" d="M683 184h402"/>
+    <g fill="#101f34">
+      <circle cx="731" cy="184" r="7" stroke="#67ecc2"/><circle cx="1083" cy="184" r="7" stroke="#67ecc2"/>
+      <circle cx="788" cy="96" r="5" stroke="#a699ff"/><circle cx="1010" cy="267" r="5" stroke="#ffbd75"/>
+    </g>
+    <rect x="584" y="138" width="114" height="92" rx="19" stroke="#b4cbe8" fill="#101d30"/>
+    <path d="m611 166 20 18-20 18m30 0h27" stroke="#67ecc2" stroke-width="7"/>
+    <g transform="translate(899 72)" color="#b2a7ff">
+      <use href="#copy"/><path stroke="currentColor" stroke-width="5" d="m-12-17-14 13 14 13M22-17 36-4 22 9M11-23-1 15"/>
+    </g>
+    <g transform="translate(899 184)" color="#67ecc2">
+      <use href="#copy"/><g stroke="currentColor" stroke-width="5"><circle cx="0" cy="-9" r="16"/><path d="m12 3 16 16"/></g>
+    </g>
+    <g transform="translate(899 296)" color="#ffc17d">
+      <use href="#copy"/><path stroke="currentColor" stroke-width="5" d="m-22-14 6 6 11-13m-17 29 6 6L-5 1m12-15h24M7 8h24"/>
+    </g>
+    <path stroke="#b4cbe8" fill="#101d30" d="M1101 134q0-12 12-12h54l34 34v76q0 12-12 12h-76q-12 0-12-12Z"/>
+    <path stroke="#b4cbe8" d="M1166 124v23q0 10 10 10h23"/>
+    <path stroke="#67ecc2" stroke-width="5" d="M1122 178h16m-8-8v16m22-8h24"/>
+    <path stroke="#ff947e" stroke-width="5" d="M1122 209h16m14 0h24"/>
+  </g>
+</svg>
