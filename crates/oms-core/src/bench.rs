@@ -20,7 +20,7 @@ use std::{
 
 mod query;
 mod report;
-pub use query::{CSV, assess, csv, select};
+pub use query::{CSV, assess, assess_seeds, csv, select};
 pub use report::{Report, metrics};
 
 const MOST_RECORDS: usize = 1000;

@@ -1002,6 +1002,98 @@ fn a_regression_requires_complete_measurements_and_fires_once_across_restarts() 
 }
 
 #[test]
+fn every_seed_must_meet_both_the_speed_and_quality_targets() {
+    let rig = Rig::new();
+    let measure = |ms: u32, accuracy: f64, seed: &str, budget: u32| {
+        rig.put(
+            "input.json",
+            &json!({"metrics":{"ms":ms,"score":accuracy}}).to_string(),
+        );
+        let result = bench(
+            &rig,
+            &[
+                "train",
+                "--metric",
+                "ms:lower:ms:speed",
+                "--metric",
+                "score:higher::quality",
+                "--meta",
+                "../report.json",
+                "--set",
+                "gpu_count=0",
+                "--set",
+                "cpu_model=lab",
+                "--set",
+                "precision=f32",
+                "--set",
+                "dataset=toy",
+                "--set",
+                "dataset_version=v1",
+                "--set",
+                "split=test",
+                "--set",
+                &format!("evaluation_budget={budget}"),
+                "--set",
+                &format!("seed={seed}"),
+                "--",
+                "cp ../input.json ../report.json",
+            ],
+        );
+        assert!(result.status.success(), "{result:?}");
+        records(&rig, "train").pop().unwrap()["local_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let first = measure(100, 0.9, "1", 50);
+    let second = measure(100, 0.9, "2", 50);
+    let quick = measure(80, 0.901, "1", 50);
+    let compare = |other: &str, minimum: &str, expected: &str| {
+        let result = bench(
+            &rig,
+            &[
+                "--json",
+                "train",
+                "--min-seeds",
+                minimum,
+                "--baseline",
+                &first,
+                "--baseline",
+                &second,
+                "--candidate",
+                other,
+                "--candidate",
+                &quick,
+                "--target",
+                "ms=gain:15",
+                "--target",
+                "score=min:0.89",
+                "--target",
+                "score=tolerance:0.005",
+            ],
+        );
+        let verdict: Value =
+            serde_json::from_slice(&result.stdout).unwrap_or_else(|_| panic!("{result:?}"));
+        assert_eq!(verdict["status"], expected, "{verdict}");
+        assert_eq!(result.status.success(), expected == "passed");
+    };
+    let good = measure(82, 0.898, "2", 50);
+    compare(&good, "2", "passed");
+    compare(&good, "3", "insufficient_evidence");
+    compare(&quick, "2", "insufficient_evidence");
+    compare(&measure(60, 0.8, "2", 50), "2", "failed");
+    compare(&measure(94, 1.0, "2", 50), "2", "failed");
+    compare(&measure(60, 1.0, "2", 20), "2", "insufficient_evidence");
+    compare(
+        &measure(60, 1.0, "unknown", 50),
+        "2",
+        "insufficient_evidence",
+    );
+    compare(&measure(60, 1.0, "3", 50), "2", "insufficient_evidence");
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
 fn comparison_requires_every_metric_and_export_keeps_the_scope_of_the_query() {
     let rig = Rig::new();
     let measure = |ms: i32, accuracy: f64, seed: u32| {
