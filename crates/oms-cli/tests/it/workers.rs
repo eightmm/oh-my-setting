@@ -158,6 +158,10 @@ fn every_method_and_notification_keeps_its_contract() {
         ("machines.jobs", json!({})),
         ("machines.fit", json!({"cwd": cwd, "gpus": 1})),
         ("history.list", json!({"cwd": cwd})),
+        (
+            "history.keep",
+            json!({"cwd":cwd,"id":change["id"],"release":true}),
+        ),
         ("history.show", change.clone()),
         ("history.undo", change),
         ("goal.get", json!({"session": "s1"})),

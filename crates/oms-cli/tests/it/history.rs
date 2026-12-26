@@ -74,6 +74,50 @@ fn names(list: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn a_kept_turn_survives_gc_and_releases_only_its_own_trees() {
+    let mut r = Repo::new("echo before > file; echo staged > scratch; git add scratch");
+    let e = r.turn("protected", &["file"], "echo after > file");
+    let id = &e["id"];
+    let original = r.sh("git write-tree; git rev-parse HEAD; git branch");
+    let keep = json!({"id": id, "release":false});
+    for _ in 0..2 {
+        assert!(r.call("history.keep", keep.clone()).unwrap()["kept_until"].is_number());
+    }
+    r.sh("git gc --prune=now");
+    assert_eq!(r.entries()[0]["gone"], false);
+    assert_eq!(r.sh("git for-each-ref refs/oms/undo").lines().count(), 2);
+    r.undo(id, json!({}));
+    assert_eq!(r.read("file"), "before\n");
+    assert_eq!(
+        r.sh("git write-tree; git rev-parse HEAD; git branch"),
+        original
+    );
+    r.call("history.keep", json!({"id":id,"release":true}))
+        .unwrap();
+    assert!(r.sh("git for-each-ref refs/oms/undo").is_empty());
+    assert!(
+        r.call(
+            "history.keep",
+            json!({"id":"c001\ndelete refs/heads/main","release":false})
+        )
+        .is_err()
+    );
+    r.call("history.keep", keep).unwrap();
+    let dir = r.rig.home.join(".local/state/oms/history");
+    let path = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|d| d.path())
+        .find(|p| p.extension().is_some_and(|e| e == "json"))
+        .unwrap();
+    let mut data: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    data["entries"][0]["kept_until"] = json!(1);
+    fs::write(path, data.to_string()).unwrap();
+    assert!(r.entries().iter().all(|e| e["kept_until"].is_null()));
+    assert!(r.sh("git for-each-ref refs/oms/undo").is_empty());
+}
+
+#[test]
 fn one_turn_is_taken_back_and_the_rest_stays() {
     let mut r = Repo::new(
         "seq 1 30 > code; echo mine > other; git add .; git commit -qm c

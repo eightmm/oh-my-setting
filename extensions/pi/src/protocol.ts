@@ -478,6 +478,7 @@ export interface Change {
 	total: number;
 	left_out: string[];
 	gone: boolean;
+	kept_until?: number;
 }
 
 /** What a status line shows of a repository; `name` is null outside one. */
@@ -727,6 +728,7 @@ export interface Methods {
 		{ cwd: string; machine?: string; gpus?: number; gpu_type?: string; vram_gb?: number; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
 		{ machines: unknown[]; text: string },
 	];
+	"history.keep": [{ cwd: string; id: string; release: boolean }, { kept_until: number | null }];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];
 	"history.record": [
 		{ cwd: string; since: string; label?: string; session?: string; by_tool?: string[] },

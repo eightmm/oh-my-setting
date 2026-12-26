@@ -47,6 +47,7 @@ pub const METHODS: &[&str] = &[
     "machines.jobs",
     "machines.fit",
     "history.list",
+    "history.keep",
     "history.record",
     "history.show",
     "history.undo",
@@ -129,6 +130,14 @@ struct Since {
 #[serde(deny_unknown_fields)]
 struct Place {
     cwd: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Retain {
+    cwd: String,
+    id: String,
+    release: bool,
 }
 
 #[derive(Deserialize)]
@@ -818,6 +827,15 @@ impl Server {
             "history.list" => {
                 let p: Place = parse(params)?;
                 json!(manager.history_list(&p.cwd).await?)
+            }
+            "history.keep" => {
+                let p: Retain = parse(params)?;
+                let until = manager
+                    .history(&p.cwd)
+                    .await?
+                    .keep(&p.id, p.release)
+                    .await?;
+                json!({"kept_until":until})
             }
             "history.record" => {
                 let turn: crate::history::Turn = parse(params)?;

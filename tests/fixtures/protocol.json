@@ -30,6 +30,7 @@
     "machines.status": ["again_secs", "machines", "text", "work"],
     "machines.jobs": ["clusters", "jobs", "text"],
     "machines.fit": ["machines", "text"],
+    "history.keep": ["kept_until"],
     "history.list": ["entries", "root"],
     "history.record": ["entry", "files", "tree"],
     "history.show": ["files", "left_out", "text", "total"],

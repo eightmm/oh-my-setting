@@ -476,7 +476,7 @@ impl Manager {
         Ok(seen)
     }
 
-    async fn history(&self, cwd: &str) -> Result<History> {
+    pub(crate) async fn history(&self, cwd: &str) -> Result<History> {
         let found = History::open(&self.store, Path::new(cwd)).await;
         found.ok_or_else(|| Failure::invalid("changes are kept only inside a Git repository"))
     }
