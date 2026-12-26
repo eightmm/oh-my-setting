@@ -1250,9 +1250,12 @@ command chained with `&&` cannot mistake the end of observation for a pass.
 The default timeout is three hours, capped at seven days.
 
 An owner can opt in to `--issue 17` on the same `--follow` command.
-The issue and assignees come from the PR query. A single local claim
-covers that host, repository and issue across worktrees. It ends when
-the owner exits. The local state remembers the last observed issue ID,
+The issue, repository node ID and assignees come from the PR query.
+The owner first holds the old name-based claim for compatibility. Before
+reporting checks it also claims the host, immutable repository ID and issue
+number across worktrees. A second name for the same repository does not
+bypass the claim. A changed repository ID during a watch stops it. Both
+claims end when the owner exits. The local state remembers the last observed issue ID,
 assignment, PR head, worktree and, in a background job, session and run.
 Closing the issue pauses the owner's notices. Reopening it resumes them.
 Reassignment ends the watch and releases the claim. No GitHub assignment

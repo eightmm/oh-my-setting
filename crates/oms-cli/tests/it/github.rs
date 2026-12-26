@@ -1918,7 +1918,18 @@ fn one_issue_owner_per_repository_survives_close_reopen_and_reassignment() {
     let base: Value = serde_json::from_str(&rig.read("gh.json")).unwrap();
     let update = |name: &str, state: &str, person: &str| {
         let mut data = base.clone();
-        data["data"]["repository"]["issue"] = json!({"id":"issue-id","number":3,"state":state,"assignees":{"totalCount":1,"nodes":[{"id":person}]}});
+        let repo = if name == "other" && person != "alias" {
+            "R_two"
+        } else {
+            "R_one"
+        };
+        data["data"]["repository"]["id"] = json!(repo);
+        let people = if person.is_empty() {
+            vec![]
+        } else {
+            vec![json!({"id":person})]
+        };
+        data["data"]["repository"]["issue"] = json!({"id":"issue-id","number":3,"state":state,"assignees":{"totalCount":people.len(),"nodes":people}});
         let filename = if name == "other" {
             "gh-other.json"
         } else {
@@ -1965,6 +1976,18 @@ fn one_issue_owner_per_repository_survives_close_reopen_and_reassignment() {
             && String::from_utf8_lossy(&duplicate.stderr).contains("already owns issue"),
         "{duplicate:?}"
     );
+    // An alternate repository name must not bypass the live issue claim.
+    update("other", "OPEN", "alias");
+    let mut alias = start("other", "alias");
+    eventually("identity check before reporting checks", || {
+        alias.try_wait().unwrap().is_some() || rig.read("alias").contains("1 passed")
+    });
+    assert!(!rig.read("alias").contains("1 passed"));
+    let refused = alias.wait_with_output().unwrap();
+    assert!(
+        !refused.status.success()
+            && String::from_utf8_lossy(&refused.stderr).contains("already owns issue")
+    );
     update("other", "OPEN", "another");
     let mut other = start("other", "other");
     eventually("different repository", || {
@@ -1983,7 +2006,7 @@ fn one_issue_owner_per_repository_survives_close_reopen_and_reassignment() {
     eventually("previous assignment was saved", || {
         rig.read("again").contains("1 passed")
     });
-    update("someone", "OPEN", "third");
+    update("someone", "OPEN", ""); // assignee removed
     update("other", "OPEN", "replaced");
     for watch in [&mut again, &mut other] {
         assert_eq!(watch.wait().unwrap().code(), Some(3));
