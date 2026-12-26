@@ -1425,13 +1425,13 @@ fn a_waiting_run_never_calls_an_instruction_queued_that_no_file_could_keep() {
         assert_eq!(run["status"], "interrupted", "{run}");
         (run["route"].to_string(), run["error"].to_string())
     };
-    for id in [&mended, &logged, &saved] {
+    for id in [&logged, &saved] {
         let (route, error) = route(id);
         assert!(!route.contains("waits on"), "{route}");
         assert!(error.contains("not started again without them"), "{error}");
     }
-    // No instruction text survived, but the hold alone prevents restarting without it.
-    for id in [&lost, &full] {
+    // A storage hold prevents a restart even after the instruction files are repaired.
+    for id in [&lost, &full, &mended] {
         let (route, error) = route(id);
         assert!(!route.contains("waits on"), "{route}");
         assert!(error.contains("automatic restart was blocked"), "{error}");

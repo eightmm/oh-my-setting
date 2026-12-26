@@ -1388,12 +1388,11 @@ impl Manager {
         if group.status == GroupStatus::Running && !driven && !group.owner_live() {
             // A restart can have handed a parked part to a new worker.
             // Do not freeze a partial result while its replacement is live.
-            if group
-                .parts
-                .iter()
-                .filter_map(|p| p.runs.last())
-                .any(|run| self.get(run).is_ok_and(|r| r.status.is_live()))
-            {
+            if group.parts.iter().filter_map(|p| p.runs.last()).any(|run| {
+                self.get(run).is_ok_and(|r| {
+                    r.status.is_live() && r.owner.as_ref().is_some_and(crate::process::is_alive)
+                })
+            }) {
                 return Ok(self.report(group));
             }
             // Its runs were settled on their own; what finished still counts.
