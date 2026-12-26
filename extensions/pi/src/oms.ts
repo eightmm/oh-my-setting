@@ -838,9 +838,11 @@ export default function oms(pi: ExtensionAPI): void {
 	// On an already necessary next turn, show what can be reconsidered. Never
 	// request a turn, include worker text or ask for another status poll here.
 	const opened = new Set<string>();
+	let searchHits = false;
 	const mentioned = new Set<string>();
 	function reset() {
 		opened.clear();
+		searchHits = false;
 		mentioned.clear();
 	}
 	pi.on("session_tree", reset);
@@ -855,10 +857,24 @@ export default function oms(pi: ExtensionAPI): void {
 			if (call.type === "toolCall" && call.name === "read" && successful.has(call.id) && typeof call.arguments.path === "string")
 				opened.add(call.arguments.path.slice(0, 512));
 		}
+		// Native search and shell output often identify the affected files in
+		// one call. Count distinct paths only; never interpolate tool output.
+		for (const result of toolResults) {
+			if (opened.size === 3) break;
+			if (result.isError || !["grep", "find", "bash"].includes(result.toolName)) continue;
+			const part = result.content[0];
+			if (part?.type !== "text") continue;
+			for (const [, path] of part.text.slice(0, 8192).matchAll(/^(?:\.\/)?([\w./+-]{1,384}\.\w{1,16})(?::\d+:|$)/gm)) {
+				if (!path) continue;
+				searchHits = true;
+				opened.add(path);
+				if (opened.size === 3) break;
+			}
+		}
 		const running = onBranch(ctx.sessionManager.getSessionId());
 		const reason = toolResults.some((r) => r.isError && ["bash", "oms_agents", "oms_team"].includes(r.toolName)) ? "A command or agent call failed"
 			: toolResults.some((r) => r.toolName === "oms_agents" || r.toolName === "oms_team") ? "Agent update"
-			: opened.size === 3 ? "Several files inspected" : undefined;
+			: opened.size === 3 ? (searchHits ? "Several paths surfaced" : "Several files inspected") : undefined;
 		if (!reason || mentioned.has(reason)) return;
 		mentioned.add(reason);
 		const names = running.slice(0, 6).map((r) => `${r.id} ${r.action}`);

@@ -81,6 +81,7 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 	const read = (path: string): Call => ["read", { path }];
 	const { requests, close } = await model(r.home, (turn) => {
 		if (turn === 1 || turn === 5) return [read("a.txt")];
+		if (turn === 7) return [["bash", { command: "printf 'lib/a.rs:1: output\\nb.rs:2: output\\nb.rs:3: output\\nc.rs:1: output\\n'" }]];
 		if (turn === 2) return [read("b.txt"), read("c.txt")];
 		if (turn === 3) return [["oms_agents", { action: "ask", task: "FAKE=look c.txt" }]];
 		return "done";
@@ -111,6 +112,15 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		assert.ok(turns.slice(0, 4).every((row) => row.request_root === root));
 		assert.notEqual(turns[4].request_root, root);
 		assert.equal(turns[4].request_root, turns[5].request_root);
+		session.send({ type: "prompt", message: "검색해줘." });
+		await until("search settled", () => session.seen.out.split('"type":"agent_settled"').length === 4);
+		assert.equal(requests.length, 8);
+		assert.match(messages(7), /Several paths surfaced/);
+		const hints = session.seen.out.trim().split("\n").map((s) => JSON.parse(s))
+			.filter((e) => e.type === "entry_appended" && e.entry.customType === "oms-progress");
+		assert.equal(hints.length, 3);
+		assert.doesNotMatch(hints.at(-1).entry.content, /output|lib\/a/);
+		assert.equal(r.calls().length, 1);
 	} finally {
 		await session.stop();
 		close();

@@ -1061,6 +1061,9 @@ Each JSON line contains the test result, stray changes, main read repeats,
 requests, reported tokens, workers and their outcomes. `settledMs` ends at
 Pi's last settled event. `wallMs` also includes waiting for quiet and shutdown.
 Missing usage stays null. Use paired task and repeat numbers for comparisons.
+`progress` records when Pi appended an OMS reassessment hint and how many
+replies preceded it. This separates an opportunity to reconsider from a
+subsequent reply or the actual launch of a worker.
 `afterDiscovery` names a path absent from the prompt, found in an earlier
 tool result and named in a later worker task with a recorded start. It rules
 out calls issued together and unstarted requests. Confirm the actual reason

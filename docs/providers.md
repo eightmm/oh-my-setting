@@ -483,7 +483,8 @@ such hints. A citation is a starting point and does not certify a finding.
 
 Pi can ask for another agent at any step. The background command receipt
 suggests using the wait for independent work. After a command or agent call
-fails, agents report or the main model reads three distinct paths,
+fails, agents report or the main model sees three distinct paths through
+reads or searches (including file and line matches from shell commands),
 OMS adds a short update to Pi's next step. It lists up to six live run IDs
 and actions on this branch. Each kind of update appears at most once per
 request. It uses the existing tool results and Pi's turn boundary, asks for
