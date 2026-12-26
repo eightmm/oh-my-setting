@@ -8,6 +8,8 @@ use std::path::{Component, Path};
 use std::sync::LazyLock;
 use std::time::{Duration, SystemTime};
 
+const MAX_CITATIONS: usize = 8;
+
 #[derive(Clone)]
 pub(super) struct Survey {
     run: String,
@@ -154,7 +156,7 @@ impl Manager {
         let locations = run
             .evidence
             .iter()
-            .take(8)
+            .take(MAX_CITATIONS)
             .filter_map(|place| {
                 // Exclude files changed during the investigation itself.
                 let v = version(cwd, place)?;
@@ -193,7 +195,7 @@ impl Manager {
             .iter()
             .rev()
             .filter(|s| &s.request == root && &s.session == session && s.cwd == req.cwd)
-            .take(4)
+            .take(8)
             .cloned()
             .collect();
         if surveys.is_empty() {
@@ -205,6 +207,9 @@ impl Manager {
         let wanted = req
             .task
             .split(words)
+            // The citation grammar ends at an extension. Accept a sentence
+            // period or a current-directory prefix, never suffix-match paths.
+            .map(|w| w.strip_prefix("./").unwrap_or(w).trim_end_matches('.'))
             .filter(|w| w.contains('.'))
             .take(64)
             .collect::<Vec<_>>();
@@ -213,17 +218,17 @@ impl Manager {
             return None;
         }
         for survey in surveys {
-            let matching = survey
-                .locations
-                .iter()
-                .filter_map(|(place, stamp)| {
-                    let (file, _) = place.rsplit_once(':')?;
-                    ((wanted.contains(&file) || !names.is_empty())
-                        && version(cwd, place).as_ref() == Some(stamp))
-                    .then_some(place)
-                })
-                .collect::<Vec<_>>();
-            if matching.is_empty() {
+            let by_path = |place: &str| {
+                place
+                    .rsplit_once(':')
+                    .is_some_and(|(file, _)| wanted.contains(&file))
+            };
+            if names.is_empty()
+                && !survey
+                    .locations
+                    .iter()
+                    .any(|(place, _)| by_path(place) && !cited.contains(place))
+            {
                 continue;
             }
             // This decision may have changed in another session.
@@ -236,16 +241,24 @@ impl Manager {
             {
                 continue;
             }
-            for place in matching {
-                let by_path = place
-                    .rsplit_once(':')
-                    .is_some_and(|(file, _)| wanted.contains(&file));
-                let by_symbol = !names.is_empty()
-                    && run.summary.lines().any(|line| {
-                        mentions(line, &names)
-                            && super::PLACE.find_iter(line).any(|m| m.as_str() == place)
-                    });
-                if (by_path || by_symbol) && !cited.contains(place) {
+            // Scan an accepted report once, not once per citation. Check
+            // metadata only for relevant locations we haven't already kept.
+            let mut linked = [false; MAX_CITATIONS];
+            if !names.is_empty() {
+                for line in run.summary.lines().filter(|line| mentions(line, &names)) {
+                    for m in super::PLACE.find_iter(line) {
+                        if let Some(i) = survey.locations.iter().position(|(s, _)| s == m.as_str())
+                        {
+                            linked[i] = true;
+                        }
+                    }
+                }
+            }
+            for ((place, stamp), by_symbol) in survey.locations.iter().zip(linked) {
+                if (by_path(place) || by_symbol)
+                    && !cited.contains(place)
+                    && version(cwd, place).as_ref() == Some(stamp)
+                {
                     cited.push(place.clone());
                     if cited.len() == 6 {
                         break;

@@ -698,6 +698,26 @@ fn only_accepted_unchanged_locations_in_this_request_reach_a_delegate() {
     assert!(!delegate(&mut c, "review", &root, "s"));
     assert!(!delegate(&mut c, "delegate", &"b".repeat(32), "s"));
     assert!(!delegate(&mut c, "delegate", &root, "s2"));
+    let by_path = |c: &mut Client, task: &str| {
+        let run = c.finish(
+            task,
+            json!({"action":"delegate", "provider":"codex","session":"s","request_root":root}),
+        );
+        assert_eq!(run["status"], "succeeded", "{run}");
+        rig.read("task.codex").matches("a.txt:1").count()
+    };
+    assert_eq!(by_path(&mut c, "Fix ./a.txt."), 1);
+    assert_eq!(by_path(&mut c, "Fix ../a.txt or /a.txt or other/a.txt."), 0);
+    // Other reports are too new to have been accepted. They shouldn't
+    // crowd the relevant one out before we even check which file was cited.
+    fs::write(rig.repo.join("b.txt"), "b\n").unwrap();
+    for _ in 0..4 {
+        c.finish(
+            "FAKE=other",
+            json!({"provider":"codex","session":"s","request_root":root}),
+        );
+    }
+    assert_eq!(by_path(&mut c, "Fix ./a.txt and a.txt"), 1);
     std::fs::write(rig.repo.join("a.txt"), "world\n").unwrap();
     assert!(!delegate(&mut c, "delegate", &root, "s"));
 }

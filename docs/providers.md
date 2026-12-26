@@ -575,7 +575,9 @@ limits apply even when request thresholds are unset.
 
 When delegating implementation, name the relevant files in the task. In the
 same core, request, session and directory, OMS can point the new agent to up
-to six locations in those files from earlier accepted read-only reports.
+to six locations in those files from accepted read-only reports among the
+last eight indexed for that scope. `./src/file.rs` matches `src/file.rs`;
+a bare `file.rs` doesn't match files deep in the project.
 For an explicit symbol like `parse_value()` or a backtick-quoted identifier,
 it can also use citations on lines that mention that exact symbol. OMS
 keeps a short list of citations in memory and checks file identity and change
