@@ -692,6 +692,11 @@ pub(crate) struct Evidence {
     /// Quality labels only: accepted or put in, of those and the rejected.
     pub(crate) adopted: Share,
     pub(crate) partial: u32,
+    /// Explicit partial or superseded decisions among judged successes.
+    pub(crate) partial_or_replaced: Share,
+    /// The whole patch was applied and had passed its own check. This
+    /// cannot attest to CI after integration or work outside OMS.
+    pub(crate) checked_and_applied: Share,
     /// `adopted` smoothed; missing without a judgment.
     pub(crate) posterior_percent: Option<u8>,
     pub(crate) confidence_percent: u8,
@@ -703,6 +708,27 @@ pub(crate) struct Evidence {
     pub(crate) scope: Scope,
     /// `scope` is `exact`.
     pub(crate) exact: bool,
+}
+
+impl Evidence {
+    // Compare only like tasks with actual judgments. Keep coarse bands for
+    // checks and adoption, then favor less rework and shorter wall time.
+    pub(crate) fn shadow(&self, write: bool) -> Option<(u8, u8, u8, i64)> {
+        if !self.exact {
+            return None;
+        }
+        let retained = if write {
+            self.checked_and_applied.routing_band()?
+        } else {
+            0
+        };
+        Some((
+            self.adopted.routing_band()?,
+            retained,
+            self.partial_or_replaced.posterior_percent()?,
+            self.median_secs?,
+        ))
+    }
 }
 
 #[derive(Default)]
@@ -731,6 +757,16 @@ impl Observations {
                 self.elapsed.push(elapsed);
             }
             e.partial += u32::from(verdict == Some(Verdict::PartiallyAccepted));
+            if applied || verdict.is_some() {
+                e.partial_or_replaced.count(matches!(
+                    verdict,
+                    Some(Verdict::PartiallyAccepted | Verdict::Superseded)
+                ));
+                if r.patch {
+                    e.checked_and_applied
+                        .count(applied && r.verified == Some(true));
+                }
+            }
             if let Some(accepted) = adoption(r, verdict, applied) {
                 e.adopted.count(accepted);
             }

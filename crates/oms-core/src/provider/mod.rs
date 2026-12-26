@@ -173,7 +173,7 @@ pub struct Health {
 
 impl ModelInfo {
     /// Ownership is not locality: `own_hosts` may be across a network.
-    pub(crate) fn on_this_host(&self) -> bool {
+    pub fn on_this_host(&self) -> bool {
         self.billing == Some(Billing::Local)
             && self.execution_location == Some(Location::Local)
             && self.endpoint.is_some()

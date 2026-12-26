@@ -211,6 +211,29 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// In a detailed preview only, compare already tied subscription peers.
+    /// Dispatch always uses the original order, even when this one differs.
+    pub(crate) fn shadow_order(
+        &self,
+        statuses: &[Status],
+        data: &std::collections::HashMap<crate::usage::RouteKey, crate::usage::Evidence>,
+        write: bool,
+    ) -> Option<Vec<usize>> {
+        if self.peers < 2 {
+            return None;
+        }
+        let scores: Vec<_> = self.choices[..self.peers]
+            .iter()
+            .map(|c| data.get(&c.route_key(statuses))?.shadow(write))
+            .collect();
+        if scores.iter().flatten().count() < 2 {
+            return None;
+        }
+        let mut order = (0..self.peers).collect::<Vec<_>>();
+        sort_observed(&mut order, |i| scores[*i]);
+        Some(order)
+    }
+
     /// Every login looked at, with choice `at` the one that runs; the choices
     /// before it were tried, and `tried` says how each failed.
     pub fn candidates(&self, at: usize, tried: &[Attempt]) -> Vec<Candidate> {
@@ -734,7 +757,8 @@ fn lane(want: &Want<'_>) -> std::result::Result<&'static str, &'static str> {
     let bytes = want.diff_bytes.ok_or("the size of the diff is not known")?;
     if (want.profile_named && want.profile == Profile::Deep)
         || want.action == Action::Verify
-        || (!fast && (want.mode == Mode::Write || want.action == Action::Delegate))
+        || want.mode == Mode::Write
+        || (!fast && want.action == Action::Delegate)
         || (want.action == Action::Review && bytes >= LIGHT_DIFF)
     {
         return Ok("matched experience");
@@ -2327,17 +2351,16 @@ mod tests {
             ..want(Action::Delegate)
         });
         assert!(skipped(write, &s).contains("no recent patch with a passing check"));
-        assert_eq!(
-            ids(&go(
-                &Want {
-                    mode: Mode::Write,
-                    ..fast(Action::Delegate)
-                },
-                &s
-            )
-            .unwrap())[0],
-            "pi"
-        );
+        let fast_write = Want {
+            mode: Mode::Write,
+            ..fast(Action::Delegate)
+        };
+        assert!(skipped(fast_write.clone(), &s).contains("no recent patch with a passing check"));
+        let mut checked = s.clone();
+        let seen = &mut checked.last_mut().unwrap().models[1].observed;
+        seen.checked_patch = Some(crate::now());
+        seen.tools = Some(crate::now());
+        assert_eq!(ids(&go(&fast_write, &checked).unwrap())[0], "pi");
         assert!(skipped(light(want(Action::Verify)), &s).contains("no recent verification run"));
         let huge = Want {
             task_bytes: 200_000,

@@ -635,6 +635,16 @@ cannot be picked automatically even when naming it is allowed. For example, a
 successful question does not establish that the model has produced a patch
 that passed a check. `excluded` instead describes a refusal for the named route.
 
+In a detailed preview, `shadow_rank` compares subscription peers that already
+tied for first place. It never changes dispatch. It uses the same action, mode
+and exact task kind, with at least eight adoption judgments per scored route.
+Writes also need eight decided patches. First come adoption and, for writes,
+the share of decided patches both checked and applied. Lower smoothed rates
+of partial or superseded decisions and shorter median wall times break ties.
+An unscored route keeps its position. At least two peers must qualify, and
+`history = false` disables this comparison. A superseded result need not have
+required a fix. A check on a worker copy cannot establish a successful merge.
+
 `state` distinguishes discovery, reachability, prior successful execution and
 recorded adoption decisions. `quality-observed` can include rejected results:
 read the counts before inferring quality. `unavailable` means the endpoint
@@ -702,8 +712,8 @@ these hold:
   never sends a test prompt. Success does not establish tool use or quality.
   Replacing weights behind identical metadata is not detectable.
 - the work is light: a read-only `ask`, a `review` whose diff is under 20 kB unless
-  it asks for `deep`, or a subtask or write run of the `fast` profile. Other work
-  (`deep`, verification, larger reviews, non-fast delegates or writes) can also
+  it asks for `deep`, or a read-only subtask of the `fast` profile. Other work
+  (`deep`, verification, larger reviews, non-fast delegates or any writes) can also
   go unnamed to a local model under `balanced`, but only with tool use on it
   in the last 28 days. A write run also needs a patch
   with a passing check, a review an earlier review with tools, and a verification
@@ -724,11 +734,33 @@ model's billing and local configuration before dispatch.
 write with a check, a review of a planted bug and a verification, each run by name in a
 temporary repository that is removed afterwards. It prints what the model managed and
 exits 1 if anything failed. That counts as experience like any other run: a passed write,
-review or verification opens that kind of work, and any one of them opens `fast` work and
-small reviews. A wrong answer is recorded as rejected, which opens nothing; the same
+review or verification opens that kind of work, and any one of them opens
+`fast` read-only work and small reviews. Fast writes still need a recent checked patch
+and tool use. A wrong answer is recorded as rejected, which opens nothing; the same
 holds for any result you reject. These short runs are left out of the times and adoption
 rates that routes are compared by. It takes models at your own servers in Pi's own login,
 the only one that unnamed local work uses, and counts for that model at that address.
+
+Add `--skills` to this same trial for up to six more calls on the named local model.
+OMS scores Korean instruction following, log counting, file search with at least
+two tool calls, strict JSON, a marker in a 26 KiB prompt, and a checked follow-up
+on the first patch. The follow-up needs a passing write. It carries files forward
+even when the CLI cannot resume a conversation. For repeat trials save `--json`
+output, including elapsed seconds, tool count, input tokens when available and the
+local configuration fingerprint. These exercises sample specific behavior. A tool
+call count alone cannot establish which files were read or the model's context limit.
+
+For a load trial use `oms --json models --try MODEL --load` instead. It submits
+1, 2, 4 and 8 read-only questions on a loopback model, stopping after a failed
+round. The global, server and shared worker limits still apply. Each trial uses
+a disposable repository and a checked answer. Reported wall time includes
+waiting. The `before` and `after` readings show the server's cumulative queue
+and first token means in ms and generated token count. When available,
+`server_interval` uses differences in the [vLLM counters](https://docs.vllm.ai/en/latest/usage/metrics/)
+during a round. These include *all* clients on this server. Missing, ambiguous,
+or decreasing counters cannot establish throughput. Compare against a separate
+measurement with CUDA activity on a known shared GPU. OMS cannot infer shared
+hardware from a model name.
 
 By default it ranks first for `fast` work and is otherwise the fallback after the
 plans, even past `max_fallbacks` unless that is 0, so a spent or limited plan hands
@@ -749,8 +781,10 @@ the unnamed choice off.
 Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
 on loopback only, a worker about to start also checks `/metrics` without a key
 (200 ms limit). A nonempty vLLM waiting queue, running requests at or
-above `[local] workers`, or KV cache at least 95% full sends an automatic
-choice to the next eligible route. Like `workers`, requests are counted for the
+above `[local] workers`, or KV cache at least 95% full can send an automatic
+choice to the next eligible route. Before switching for queue or KV pressure,
+OMS waits 150 ms and looks once more. The worker cap still applies immediately.
+If the second look fails the positive first reading stands. Like `workers`, requests are counted for the
 whole server: all its engines and models together, told apart by vLLM's `engine`
 and `model_name` labels alone. A repeated sample, or one that differs only in
 another label such as an exporter's `pid` or a `replica`, may be the same
