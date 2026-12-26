@@ -231,6 +231,43 @@ and no live process with the original PID and start time. Separately, a real
 no failures, no overruns and no processes killed by final cleanup. Peak sampled
 RSS was 35,108 KiB. This is not an operating-system reboot test.
 
+## One request across a restart, two workers and Slurm
+
+This was a **controlled attribution test** of `255a7d74deec`, not an
+autonomous choice of resources. The controller submitted a CPU-only job,
+asked a read-only worker to explain the reference and sent the result to a
+different provider to verify. The first worker finished without reading the
+file and explicitly could not establish the result. Its work was **rejected**
+even though the CLI exited successfully. The verifier read the script and
+correctly identified the decomposition and the wall-clock limitation. That
+report was **accepted** after an independent check.
+
+| Source | Input including cache | Cache read | Cache write | Output |
+| --- | ---: | ---: | ---: | ---: |
+| Codex CLI, served model not reported | 10,350 | 9,088 | 0 | 41 |
+| Claude CLI verification | 15,272 | 10,464 | 4,804 | 1,607 |
+| Pi synthesis | 539 | 0 | 0 | 126 |
+| Request | 26,161 | 19,552 | 4,804 | 1,774 |
+
+The first controller stopped after collecting the file because the harness
+incorrectly required the served model name. A fresh controller resumed with
+the saved request and worker IDs, **without** submitting the job or workers
+again. It recorded one real synthesis turn twice with the same ID. A third
+process returned identical accounting: three token reports, 1,805 input
+outside cache, 665 tokens reported by Pi alone. Do not add verification or
+cache tokens again. No retry or compaction occurred in this trial.
+
+Slurm job `153010` used one CPU. From Slurm's timestamps it waited 29 s and
+ran 9 s. The two local commands (submit and attach) took 46 s in total and
+overlap these phases. The worker calls occurred during queueing, not during
+execution. The snapshot took 12 ms and transfer rounded to 0 ms. The file
+came by a checksum-verified manual fetch, so automatic collection time was
+unknown. Allocated GPU-seconds were also unreported. The 130,578 ms wall
+extent includes recovery, not just useful work. Each of 12 results equalled
+66,980,258,725,306: for `n=12000000`, `d=4093`, check the sum of `(i % d)²`
+for `0 ≤ i < n` against `2931 S(d) + S(3417)`, where `S(k)=k(k−1)(2k−1)/6`.
+This check establishes arithmetic agreement, not timing reproducibility.
+
 ## Repeating a CPU measurement on another machine
 
 A one-CPU Slurm submission on build `56c981c24381` and a subsequent local
