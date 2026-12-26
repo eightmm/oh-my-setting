@@ -12,6 +12,98 @@ pub(super) struct Parent {
     run: String,
     attempt: Option<i64>,
     condition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resume: Option<Resume>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(super) struct Resume {
+    checkpoint: Checkpoint,
+    count: u32,
+    pub remaining: u64,
+    pub path: String,
+    pub hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct Checkpoint {
+    resume: bool,
+    checkpoint_id: String,
+    step: u64,
+    input_fingerprint: String,
+    settings_fingerprint: String,
+}
+
+impl Resume {
+    fn from(store: &Store, prior: &Record, job: &super::Submitted, max_hours: u64) -> Result<Self> {
+        let [row] = job.rows.as_slice() else {
+            return Err(Failure::invalid("resume requires a single Slurm job"));
+        };
+        if row.task.is_some()
+            || !matches!(row.state.as_str(), "TIMEOUT" | "PREEMPTED")
+            || !matches!(prior.progress, Progress::Ended(n) if n != 0)
+        {
+            return Err(Failure::invalid(
+                "resume requires confirmed PREEMPTED or TIMEOUT",
+            ));
+        }
+        let missing =
+            || Failure::invalid("need one verified, resumable checkpoint.json in required results");
+        let (path, hash, text) = super::fetch::checkpoint(store, prior).ok_or_else(missing)?;
+        let checkpoint: Checkpoint = serde_json::from_str(&text).map_err(|_| missing())?;
+        let fields = [
+            &checkpoint.checkpoint_id,
+            &checkpoint.input_fingerprint,
+            &checkpoint.settings_fingerprint,
+        ];
+        if !checkpoint.resume
+            || fields.iter().any(|s| {
+                s.is_empty()
+                    || s.len() > 128
+                    || !s
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+                    || crate::scrub::redact(s) != s.as_str()
+            })
+        {
+            return Err(missing());
+        }
+        let mut remaining = max_hours.saturating_mul(3600);
+        let mut count = 1;
+        if let Some(before) = job.resume() {
+            if before.checkpoint.input_fingerprint != checkpoint.input_fingerprint
+                || before.checkpoint.settings_fingerprint != checkpoint.settings_fingerprint
+                || before.checkpoint.step >= checkpoint.step
+            {
+                return Err(Failure::invalid(
+                    "checkpoint inputs changed or no forward progress",
+                ));
+            }
+            remaining = remaining.min(before.remaining);
+            count = before.count.saturating_add(1);
+        }
+        let spent = prior
+            .ran_for()
+            .and_then(|s| u64::try_from(s).ok())
+            .ok_or_else(|| Failure::invalid("previous compute time unknown"))?;
+        remaining = remaining.saturating_sub(spent);
+        if count > 2 || remaining == 0 {
+            return Err(Failure::invalid("resume budget exhausted"));
+        }
+        Ok(Self {
+            checkpoint,
+            count,
+            remaining,
+            path,
+            hash,
+        })
+    }
+}
+
+impl super::Submitted {
+    pub(super) fn resume(&self) -> Option<&Resume> {
+        self.parent.as_ref()?.resume.as_ref()
+    }
 }
 
 pub(super) async fn options(
@@ -20,10 +112,11 @@ pub(super) async fn options(
     asked: &Asked<'_>,
     new: &mut Record,
 ) -> Result<String> {
-    let (condition, id) = match (asked.retry_failed, asked.after) {
-        (None, None) => return Ok(String::new()),
-        (Some(id), None) if !asked.again => ("retry", id),
-        (None, Some(value)) => value
+    let (condition, id) = match (asked.retry_failed, asked.after, asked.resume_from) {
+        (None, None, None) => return Ok(String::new()),
+        (None, None, Some(id)) if !asked.again => ("resume", id),
+        (Some(id), None, None) if !asked.again => ("retry", id),
+        (None, Some(value), None) => value
             .split_once(':')
             .filter(|(mode, _)| {
                 matches!(*mode, "afterok" | "afternotok" | "aftercorr" | "verified")
@@ -59,18 +152,26 @@ pub(super) async fn options(
         run: id.into(),
         attempt: prior.attempt(),
         condition: condition.into(),
+        resume: None,
     };
-    if condition == "retry"
+    if matches!(condition, "retry" | "resume")
         && records(store).iter().any(|r| {
             r.progress != Progress::Never
-                && r.slurm.as_ref().and_then(|s| s.parent.as_ref()) == Some(&parent)
+                && r.slurm
+                    .as_ref()
+                    .and_then(|s| s.parent.as_ref())
+                    .is_some_and(|prior| {
+                        prior.run == parent.run
+                            && prior.attempt == parent.attempt
+                            && prior.condition == parent.condition
+                    })
         })
     {
         return Err(Failure::invalid(
             "this attempt has already been retried; inspect its retry",
         ));
     }
-    job.parent = Some(parent);
+    let parent = job.parent.insert(parent);
     if condition == "verified" {
         if !prior.artifacts_verified(store) {
             return Err(Failure::invalid(
@@ -94,7 +195,7 @@ pub(super) async fn options(
             "remove the duplicate array or dependency option",
         ));
     }
-    if condition == "retry" {
+    if matches!(condition, "retry" | "resume") {
         if prior.commit.is_none()
             || prior.commit != new.commit
             || prior.inside != new.inside
@@ -104,6 +205,21 @@ pub(super) async fn options(
             return Err(Failure::invalid(
                 "retry needs the same code, directory and dataset",
             ));
+        }
+        if condition == "resume" {
+            if prior.command != asked.command
+                || prior.requirements != new.requirements
+                || prior.tree != new.tree
+                || prior.dataset.as_ref().is_some_and(|data| !data.checked)
+            {
+                return Err(Failure::invalid(
+                    "resume requires the same command, settings and verified input",
+                ));
+            }
+            let max_hours = machine.submit.as_ref().map_or(0, |limits| limits.max_hours);
+            let resume = Resume::from(store, &prior, previous, max_hours)?;
+            parent.resume = Some(resume);
+            return Ok(String::new());
         }
         let tasks = failed_tasks(&prior, previous)?;
         return Ok(format!("--array={} ", tasks.join(",")));

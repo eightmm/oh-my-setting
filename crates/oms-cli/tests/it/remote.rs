@@ -4170,3 +4170,71 @@ fn retry_only_the_two_failed_indices_and_bind_dependencies_to_the_cluster() {
     assert_eq!(calls.matches("--array=1,6 ").count(), 1, "{calls}");
     assert!(calls.contains("--dependency=afterok:102 "), "{calls}");
 }
+
+#[test]
+fn resume_after_timeout_rechecks_the_checkpoint_at_execution_and_limits_total_time() {
+    let rig = rig();
+    cluster(&rig);
+    let original = rig.read(".config/oms/config.toml");
+    let config = |hours| {
+        rig.config(&format!(
+            "{}\n[projects.repo.results]\nrequired = ['out/$OMS_RUN/checkpoint.json']",
+            original.replace("max_hours = 4", &format!("max_hours = {hours}"))
+        ))
+    };
+    config(4);
+    rig.put("far/slurm/capture", "");
+    let submit = |extra: &[&str]| {
+        rig.cli(
+            &[
+                &["on", "lab", "--submit"],
+                extra,
+                &[
+                    "--",
+                    "--time=1:00:00",
+                    "--wrap=cat \"$OMS_RESUME_CHECKPOINT\"",
+                ],
+            ]
+            .concat(),
+        )
+    };
+    let first = submit(&[]);
+    let run_id = id(&first);
+    let path = Path::new(&place(&first)).join(format!("out/{run_id}/checkpoint.json"));
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let checkpoint = json!({"resume":true, "step":8, "checkpoint_id":"ck8",
+        "input_fingerprint":"a02", "settings_fingerprint":"f00"});
+    fs::write(&path, checkpoint.to_string()).unwrap();
+    let resume = || submit(&["--resume-from", &run_id]);
+    assert!(!resume().status.success());
+    set(&rig, "101", 1, "TIMEOUT");
+    let ended = rig.cli(&["attach", &run_id]);
+    assert!(!ended.status.success());
+    config(1);
+    let over = resume();
+    assert!(
+        err(&over).contains("remaining resume budget"),
+        "{over:?} {ended:?}"
+    );
+    assert!(rig.read("far/slurm/102").starts_with("CANCELLED"));
+    config(4);
+    let next = resume();
+    assert!(next.status.success(), "{next:?}");
+    assert!(!resume().status.success());
+    let saved = run(&rig, &id(&next));
+    let progress = &saved["remote"]["slurm"]["parent"]["resume"];
+    assert_eq!(progress["checkpoint"]["step"], 8);
+    assert_eq!(progress["count"], 1);
+    let compute = || {
+        std::process::Command::new("sh")
+            .current_dir(rig.home.join("far"))
+            .arg("slurm/payload")
+            .output()
+            .unwrap()
+    };
+    let completed = compute();
+    assert_eq!(out(&completed), checkpoint.to_string(), "{completed:?}");
+    fs::write(&path, "{}").unwrap();
+    let stopped = compute();
+    assert_eq!(stopped.status.code(), Some(78), "{stopped:?}");
+}

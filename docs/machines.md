@@ -259,6 +259,23 @@ OMS supplies just the failed indices, skipping cancellations and successes.
 Requeued, uncertain or already retried attempts require inspection first.
 All new submissions still pass through the same hold and resource checks.
 
+**Resume an interrupted calculation.** A single-job program that explicitly
+supports resume can include one `out/$OMS_RUN/checkpoint.json` in the project's
+`required` results. Alongside its application state the file (up to 64 KiB)
+must contain `resume: true`, a `checkpoint_id`, an integer `step`, and short
+string fields `input_fingerprint` and `settings_fingerprint`. The program must
+validate those fingerprints against its inputs and read the state when
+`OMS_RESUME_CHECKPOINT` names a file.
+
+After `attach` confirms TIMEOUT or PREEMPTED, repeat the same submission with
+`--resume-from ID`. OMS confirms the attempt again, checks the code, dataset and
+command, and refuses unknown or requeued jobs. The batch node verifies the original
+checkpoint's content before starting. If cleanup removed it or another run
+changed it, the payload will not start. Two explicit resumptions at most are
+allowed, each requiring forward progress. Their time limits must fit the
+machine's `max_hours` after deducting prior measured execution. OMS never
+automatically resubmits on OOM, a command failure or a connection failure.
+
 For a held job on this cluster or an explicit `attach --stop`, a saved number or an
 accounting row alone does not authorize release or cancellation. OMS checks the live
 queue for the job, a submit time and a working directory within the recorded remote

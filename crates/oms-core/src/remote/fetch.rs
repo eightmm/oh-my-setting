@@ -720,6 +720,46 @@ pub fn kept(store: &Store) -> (usize, u64) {
     (files, size)
 }
 
+/// Find the exact, verified checkpoint of the last Slurm attempt. The
+/// execution node verifies the remote bytes again before handing them over.
+pub(super) fn checkpoint(store: &Store, record: &Record) -> Option<(String, String, String)> {
+    let (to, attempt) = directory(store, record);
+    let submitted = attempt?;
+    let m = manifest_at(&to)?;
+    if m.run != record.id
+        || m.project != record.place
+        || m.machine != record.machine
+        || m.attempt != attempt
+        || m.tree.is_none()
+        || m.tree != record.tree
+    {
+        return None;
+    }
+    let mut checkpoints = record
+        .required
+        .iter()
+        .filter(|p| p.ends_with("/checkpoint.json"));
+    let name = Path::new(record.inside.as_deref().unwrap_or_default()).join(checkpoints.next()?);
+    if checkpoints.next().is_some() {
+        return None;
+    }
+    let row = m.files.iter().find(|r| Path::new(&r.from) == name)?;
+    if row.level != Level::Checksum
+        || row.provisional
+        || row.size? > 65536
+        || row.modified_at? < submitted
+        || !row.intact(&to)
+    {
+        return None;
+    }
+    let text = fs::read_to_string(to.join(row.name.as_ref()?)).ok()?;
+    let path = Path::new(record.directory.as_deref()?).join(name);
+    if !row.intact(&to) {
+        return None;
+    }
+    Some((path.to_str()?.to_owned(), row.checksum.clone()?, text))
+}
+
 /// A pattern is best effort. Every explicitly required path needs a final,
 /// locally checked copy from this exact submission.
 fn required_ok(record: &Record, to: &Path, m: &Manifest) -> bool {

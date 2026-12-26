@@ -177,6 +177,9 @@ enum Command {
         /// Submit only failed array indices of this run on unchanged input.
         #[arg(long, requires = "submit", conflicts_with_all = ["after", "again"], value_name = "ID")]
         retry_failed: Option<String>,
+        /// Resume a timed-out or preempted program from a verified checkpoint.
+        #[arg(long, requires = "submit", conflicts_with_all = ["after", "again", "retry_failed"], value_name = "ID")]
+        resume_from: Option<String>,
         /// Submit although the same job waits or runs already.
         #[arg(long, requires = "submit")]
         again: bool,

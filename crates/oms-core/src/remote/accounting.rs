@@ -300,8 +300,17 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
         .jobs
         .iter()
         .filter(|j| j.live() && ours.contains(&&j.id));
+    let over = record
+        .slurm
+        .as_ref()
+        .and_then(|s| s.resume())
+        .is_some_and(|resume| {
+            rows.iter()
+                .any(|row| row.limit.is_none_or(|limit| limit > resume.remaining))
+        });
     let why = match stopping {
         true => Some("you stopped it".into()),
+        false if over => Some("time limit exceeds remaining resume budget".into()),
         false => slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>()),
     };
     if let Some(why) = why {

@@ -1,10 +1,10 @@
 use super::{Asked, Failure, Result, sh};
 
 /// Only the requested checks run, and only inside the actual allocation.
-pub(super) fn guards(asked: &Asked<'_>) -> Result<String> {
+pub(super) fn guards(asked: &Asked<'_>, resume: Option<&super::related::Resume>) -> Result<String> {
     let required = asked.requirements;
     let data = asked.data.filter(|_| asked.submit);
-    if required.is_empty() && data.is_none() {
+    if required.is_empty() && data.is_none() && resume.is_none() {
         return Ok(String::new());
     }
     if required.len() > 32 {
@@ -39,7 +39,19 @@ pub(super) fn guards(asked: &Asked<'_>) -> Result<String> {
         args.push_str(&sh(spec));
     }
     let check = sh(include_str!("preflight.sh"));
-    let guard = format!("timeout -k 2 30 bash -c {check} oms {args} || exit 78");
+    let mut guard = format!("timeout -k 2 30 bash -c {check} oms {args} || exit 78");
+    if let Some(resume) = resume {
+        guard += &format!(
+            r#"
+export OMS_RESUME_CHECKPOINT={}
+[ "$(timeout -k 2 30 git -C / hash-object --no-filters -- "$OMS_RESUME_CHECKPOINT")" = {} ] || {{
+    echo 'OMS preflight: checkpoint missing or changed' >&2
+    exit 78
+}}"#,
+            sh(&resume.path),
+            sh(&resume.hash)
+        );
+    }
     if asked.submit {
         Ok(format!(
             "{}\noms_submit {} ",

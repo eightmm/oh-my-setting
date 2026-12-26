@@ -337,6 +337,7 @@ pub struct Asked<'a> {
     pub optional_steps: &'a [u32],
     pub after: Option<&'a str>,
     pub retry_failed: Option<&'a str>,
+    pub resume_from: Option<&'a str>,
     pub requirements: &'a [String],
     /// Also when the same job waits or runs already.
     pub again: bool,
@@ -435,7 +436,6 @@ pub async fn start(
     asked: &Asked<'_>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
-    let guard = preflight::guards(asked)?;
     if asked.optional_steps.len() > 32 || (!asked.optional_steps.is_empty() && !asked.submit) {
         return Err(Failure::invalid(
             "at most 32 optional step indices, only for Slurm",
@@ -568,6 +568,7 @@ pub async fn start(
             .collect(),
     };
     let extra = related::options(store, cfg, asked, &mut record).await?;
+    let guard = preflight::guards(asked, record.slurm.as_ref().and_then(Submitted::resume))?;
     if !extra.is_empty() {
         record.command = scrub::command(&format!("{extra}{}", asked.command));
     }
