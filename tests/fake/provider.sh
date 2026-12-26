@@ -215,6 +215,14 @@ put|flaky)
         printf '%s\n' "$task" | cksum | cut -d' ' -f1 >"$at"
     done
     say "put"; end "put" ;;
+findings)
+    begin
+    text='Review done.\n- [low] cache.rs:2 duplicate claim\n- [low] a.txt:1 harmless detail\n- [low] b.txt:4 repeated wording in the documentation should use the conventional spelling\n- [low] c.txt:2 last detail in the documentation could use a shorter description\n- [medium] z.txt:3 odd input\n- [medium] z.txt:3 another issue\n- [critical] cache.rs:2 duplicate claim\n- [high] check.rs:5 must fix\nLimit: no GPU'
+    say "$text"; end "$text" ;;
+symbols)
+    begin
+    text='- [low] a.txt:1 call choose_value() here\n- [high] b.txt:1 not_choose_value()'
+    say "$text"; end "$text" ;;
 other)
     begin
     text='Risky.\n- [low] a.txt:1 wrong greeting\n- [high] b.txt:3 race'

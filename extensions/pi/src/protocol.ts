@@ -183,6 +183,7 @@ export interface Run {
 	finished_at: number | null;
 	activity: string | null;
 	summary: string;
+	focus?: { text: string; folded: number };
 	findings: { severity: string; text: string }[];
 	evidence: string[];
 	tools: number;

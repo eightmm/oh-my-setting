@@ -69,6 +69,7 @@ export class Trial {
 	readonly observations = new Map<string, { reply: number; ms: number }>();
 	readonly launches = new Map<string, { reply: number; ms: number }>();
 	readonly paths: string[];
+	readonly progress: { reply: number; ms: number }[] = [];
 	constructor(task: Task) {
 		const prompt = prompts[task.id] ?? task.prompt;
 		this.paths = Object.keys(found(task)).filter((path) => !prompt.includes(path));
@@ -77,6 +78,8 @@ export class Trial {
 	// biome-ignore lint: Only named RPC fields are inspected.
 	observe(event: any, ms: number) {
 		const { type, message, result, args, toolName } = event;
+		if (type === "entry_appended" && event.entry?.customType === "oms-progress" && this.progress.length < 64)
+			this.progress.push({ reply: this.requests, ms });
 		if (type === "message_end" && message?.role === "assistant") {
 			this.requests++;
 			this.answer = "";
@@ -250,7 +253,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
 			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
 			settledMs, wallMs, calls: t.calls, toolErrors: t.toolErrors, requests: t.requests, main, total,
-			repeatedReads: t.repeatedReads, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
+			repeatedReads: t.repeatedReads, progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 		};
 	} finally {
 		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });

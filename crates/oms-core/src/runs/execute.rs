@@ -643,6 +643,56 @@ impl Collector<'_> {
     }
 }
 
+const SEVERITIES: [&str; 4] = ["critical", "high", "medium", "low"];
+
+impl RunRecord {
+    /// The initial model-facing view only. Keep all prose and the most severe
+    /// occurrence of each distinct claim, with at most three lower-priority
+    /// details. Machine checks, status and required failures are independent
+    /// fields. Never shorten a partial report or a failed run further.
+    pub(crate) fn focused_report(&self) -> Option<(String, usize)> {
+        use crate::types::Action;
+        if !matches!(self.action, Action::Ask | Action::Review)
+            || self.status != RunStatus::Succeeded
+            || self.findings.len() < 4
+            || self.summary.contains("bytes omitted; read the full result")
+        {
+            return None;
+        }
+        let lines: Vec<_> = self.summary.lines().collect();
+        let mut claims = Vec::new();
+        for (index, line) in lines.iter().enumerate() {
+            if let Some(c) = FINDING.captures(line) {
+                let rank = SEVERITIES
+                    .iter()
+                    .position(|s| s.eq_ignore_ascii_case(&c[1]))?;
+                claims.push((rank, index, c.get(2)?.as_str().trim()));
+            }
+        }
+        claims.sort_unstable_by_key(|&(rank, index, _)| (rank, index));
+        let mut seen = std::collections::HashSet::new();
+        let mut detail = 0;
+        let mut hidden = std::collections::HashSet::new();
+        for (rank, index, claim) in claims {
+            if !seen.insert(claim) || (rank >= 2 && detail >= 3) {
+                hidden.insert(index);
+            } else if rank >= 2 {
+                detail += 1;
+            }
+        }
+        if hidden.is_empty() {
+            return None;
+        }
+        let compact = lines
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, line)| (!hidden.contains(&i)).then_some(line))
+            .collect::<Vec<_>>()
+            .join("\n");
+        (self.summary.len() > compact.len() + 72).then_some((compact, hidden.len()))
+    }
+}
+
 static FINDING: LazyLock<Regex> = LazyLock::new(|| {
     // Brackets or a list marker; plain prose may start with "High" too.
     Regex::new(
@@ -706,9 +756,8 @@ fn describe(run: &mut RunRecord, text: &str) {
         })
         .collect();
     // The worst first, otherwise as the report has them.
-    let rank = ["critical", "high", "medium", "low"];
     run.findings
-        .sort_by_key(|f| rank.iter().position(|r| *r == f.severity));
+        .sort_by_key(|f| SEVERITIES.iter().position(|r| *r == f.severity));
     run.findings.truncate(50);
     let cwd = Path::new(&run.cwd);
     run.evidence.clear();

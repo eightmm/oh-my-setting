@@ -506,17 +506,35 @@ limits apply even when request thresholds are unset.
 
 When delegating implementation, name the relevant files in the task. In the
 same core, request, session and directory, OMS can point the new agent to up
-to six locations in those files from earlier accepted read-only reports. It
+to six locations in those files from earlier accepted read-only reports.
+For an explicit symbol like `parse_value()` or a backtick-quoted identifier,
+it can also use citations on lines that mention that exact symbol. OMS
 keeps a short list of citations in memory and checks file identity and change
 time again. Links and private files are excluded. Only locations are shared.
 An independent question, review, verification, group or continuation gets no
 such hints. A citation is a starting point and does not certify a finding.
 
+In a multi-file review, OMS can point to up to six changed files where the
+diff adds a line mentioning a requested symbol. This can expose callers,
+interfaces or tests alongside a definition. The hint uses only the already
+filtered prompt diff, without indexing the tree or running Git again.
+A partial diff gives a partial view. A matching name alone does not prove
+that a call resolves to the definition under review.
+
+Long reviews and independent answers retain all prose, distinct high and
+critical findings and up to three other findings in the first message.
+OMS groups exact repetitions of the same claim under its highest severity.
+It shows how many details were folded. Read the full answer in Agent Hub
+or with `oms_agents` result and its run ID. Short, failed and truncated
+reports keep their normal presentation. This does not change severity in
+the original, command results, verification requirements or readiness to apply.
+
 ## How one is chosen
 
 Pi can ask for another agent at any step. The background command receipt
 suggests using the wait for independent work. After a command or agent call
-fails, agents report or the main model reads three distinct paths,
+fails, agents report or the main model sees three distinct paths through
+reads or searches (including file and line matches from shell commands),
 OMS adds a short update to Pi's next step. It lists up to six live run IDs
 and actions on this branch. Each kind of update appears at most once per
 request. It uses the existing tool results and Pi's turn boundary, asks for

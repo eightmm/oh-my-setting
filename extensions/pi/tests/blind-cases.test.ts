@@ -45,6 +45,8 @@ test("a trial separates a later discovery from an initial split and a queued req
 	trial.observe(response, 100);
 	trial.observe({ type: "tool_execution_end", toolName: "bash", result: { content: [{ text: path }] } }, 150);
 	trial.observe(launch("r1"), 160);
+	trial.observe({ type: "entry_appended", entry: { customType: "oms-progress", content: "omit this" } }, 180);
+	assert.deepEqual(trial.progress, [{ reply: 1, ms: 180 }]);
 	trial.observe(response, 200);
 	trial.observe(launch("r2"), 220);
 	assert.equal(worker("r1", 1).afterDiscovery, null, "planned in the same reply");

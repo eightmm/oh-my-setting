@@ -395,6 +395,9 @@ pub fn view(run: &RunRecord) -> Value {
         if let Some(note) = run.checkpoint() {
             map.insert("handoff".into(), note.into());
         }
+        if let Some((text, folded)) = run.focused_report() {
+            map.insert("focus".into(), json!({"text":text,"folded":folded}));
+        }
         map.insert("task".into(), crate::scrub::head(&run.task, 400).into());
     }
     row
