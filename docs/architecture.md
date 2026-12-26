@@ -685,6 +685,23 @@ worker actions except `--try` practice runs, and measures execution time from
 start, excluding queue time.
 A successful exit is not a review verdict or an adopted patch.
 
+[Request usage](providers.md#usage-of-one-request) is a separate reading of the
+same files. Pi assigns a `request_root` at the user or scheduled prompt. It
+passes the ID to workers, groups and local jobs. An integration turn for a
+late result uses its original owner, not whichever user spoke last. A whole
+turn cannot be split between unrelated owners. Old groups without an owner
+are not assigned one from their members. Worker attempts, retries and
+verification are views of worker usage, not extra rows to add to its total.
+An admission can reserve estimated tokens before measured usage arrives.
+It doesn't cap the main model or terminate a running worker.
+
+A remote command gets the request ID from its live local job in the same
+working directory, not from the most recent prompt. Submit-to-start and
+execution seconds come from the scheduler, not the duration of the local
+submit or attach command. A newer attempt can replace a value with unknown.
+Observed GPU allocation history is separate from the latest attempt. Neither
+is a measurement of device utilization or a bill.
+
 `usage.summary` reports cache reads (`cached_tokens`) and writes
 (`cache_write_tokens`) **within** input. Codex reports inclusive input; Claude
 and Pi separate reads and writes, and AGY separates reads. OMS normalizes them
@@ -1693,7 +1710,7 @@ type `/reload` once they have finished.
 |---|---|---|
 | `providers.list` | `refresh` | `scope` of the worker preference, `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all` |
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
-| `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run) | `run`, `duplicate`; returns at once |
+| `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run, `request_root` for request accounting) | `run`, `duplicate`; returns at once |
 | `agent.wait` | `id`, optionally `until` and `timeout_secs` for remote work | `run`, `wait` for bounded remote waits |
 | `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
@@ -1710,7 +1727,7 @@ type `/reload` once they have finished.
 | `agent.independent` | `request` (as `agent.run`, without `model`), optional `accounts` (default: two automatically chosen CLIs) | `group`, its `runs`, `comparison` once it has ended; returns at once |
 | `agent.batch` | `request` (as `agent.run`), `tasks` with `task`, `scope`, `after`, optional `retry_of` group ID | as `agent.independent` |
 | `agent.group` | `id`, `wait`, `cancel` | as `agent.independent` |
-| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, optional `goal_check` (`id`, `turn`) for an automatic check, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
+| `job.start` | `command`, `cwd`, `env` (all of it), `name`, `timeout_secs`, `session`, `shell`, optional `request_root`, `goal_check` (`id`, `turn`) for an automatic check, `sandbox` (in the OMS sandbox; it fails where that cannot be made) | `run`; returns at once |
 | `workspace.changes` | `cwd`, `since`, `job` | `tree` of the files now, `files` that differ from `since`; without `since` and `job` the start of a turn for `history.record` (the last 16 are kept) |
 | `workspace.status` | `cwd` | branch, distance to its upstream, counts of changed files and lines; reads only |
 | `github.status` | `cwd`, `refresh` | the `reading` for the commit here, in how many seconds it is worth asking again |
@@ -1723,7 +1740,8 @@ type `/reload` once they have finished.
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session`, optional `expected_tree` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
-| `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `route`, `action`) | `summary` of ended agent runs and plan readings, and `text` for a reader |
+| `usage.turn` | `request_root` and turn `id` (32 hex digits each), `started_ms`, `finished_ms`, `model`, optional `compaction` and Pi `usage` counts | `recorded`, optional `budget` for new starts. Repeated IDs in one request count once. |
+| `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `route`, `action`), optional `request_root` | `summary` of ended agent runs and plan readings, and `text` for a reader. With an ID, `summary.request` also covers the retained request independently of the group window. |
 | `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear` with `model` and `asked` when the user began the turn, `move`, `settle` with the check's `run`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
 | `memory.recall` | `cwd`, `query` (only the notes it matches) or `prefer` (those it matches first, then the rest; an older core ignores it), `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, `assessments` by returned ID (absent on older cores), and a `text` line for each that fits |
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (inherits scope, kind and key when omitted); optional `related_run` with `session` | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
