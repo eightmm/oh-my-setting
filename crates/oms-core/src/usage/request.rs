@@ -87,13 +87,42 @@ pub(crate) struct Allocation {
     pub gpu_seconds: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RemoteTimes {
+    pub gpu_seconds: Option<u64>,
+    pub execution_seconds: Option<u64>,
+    pub preparation_ms: Option<u64>,
+    pub transfer_ms: Option<u64>,
+    pub attempt: Option<i64>,
+}
+
+/// Collection can finish after the last status write. Do not replay a stale
+/// job status here, or allow a delayed receipt to replace a newer attempt.
+pub(crate) fn collected(store: &Store, id: &str, attempt: Option<i64>, collection_ms: u64) {
+    if let Ok(run) = store.load(id)
+        && run.action == Action::Remote
+        && let Some(request_root) = run.request_root
+        && validate(&request_root).is_ok()
+        && identifier(id)
+    {
+        record(
+            store,
+            &Row::Collection {
+                request_root,
+                id: id.into(),
+                attempt,
+                collection_ms,
+            },
+        );
+    }
+}
+
 /// A requeue can invalidate a previous measurement. Keep the latest, even when unknown.
 pub(crate) fn remote(
     store: &Store,
     root: &str,
     id: &str,
-    gpu_seconds: Option<u64>,
-    execution_seconds: Option<u64>,
+    times: RemoteTimes,
     allocations: Vec<Allocation>,
 ) {
     if validate(root).is_ok() && identifier(id) {
@@ -102,8 +131,7 @@ pub(crate) fn remote(
             &Row::Remote {
                 request_root: root.into(),
                 id: id.into(),
-                gpu_seconds,
-                execution_seconds,
+                times,
                 allocations,
             },
         );
@@ -180,6 +208,12 @@ pub struct Summary {
     job_execution_seconds: Option<u64>,
     jobs_missing_execution_seconds: usize,
     remote_runs: usize,
+    remote_preparation_ms: Option<u64>,
+    remote_missing_preparation_ms: usize,
+    remote_transfer_ms: Option<u64>,
+    remote_missing_transfer_ms: usize,
+    remote_collection_ms: Option<u64>,
+    remote_missing_collection_ms: usize,
     remote_execution_seconds: Option<u64>,
     remote_missing_execution_seconds: usize,
     remote_missing_gpu_seconds: usize,
@@ -238,6 +272,7 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     validate(root)?;
     let mut runs = HashMap::new();
     let mut remote = HashMap::new();
+    let mut collections = HashMap::new();
     let mut observed = HashMap::new();
     let mut turns = HashMap::new();
     let mut attempts = HashMap::new();
@@ -255,14 +290,21 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             Some(Row::Remote {
                 request_root,
                 id,
-                gpu_seconds,
-                execution_seconds,
+                times,
                 allocations,
             }) if request_root == root => {
                 for task in allocations {
                     observed.insert((id.clone(), task.task, task.submitted), task.gpu_seconds);
                 }
-                remote.insert(id, (gpu_seconds, execution_seconds));
+                remote.insert(id, times);
+            }
+            Some(Row::Collection {
+                request_root,
+                id,
+                attempt,
+                collection_ms,
+            }) if request_root == root => {
+                collections.insert((id, attempt), collection_ms);
             }
             Some(Row::Turn(t)) if t.request_root == root => {
                 turns.insert(t.id.clone(), t);
@@ -289,9 +331,19 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             _ => {}
         }
     });
-    let (remote_gpu_seconds, remote_missing_gpu_seconds) = measured(remote.values().map(|r| r.0));
+    let (remote_gpu_seconds, remote_missing_gpu_seconds) =
+        measured(remote.values().map(|r| r.gpu_seconds));
     let (remote_execution_seconds, remote_missing_execution_seconds) =
-        measured(remote.values().map(|r| r.1));
+        measured(remote.values().map(|r| r.execution_seconds));
+    let (remote_preparation_ms, remote_missing_preparation_ms) =
+        measured(remote.values().map(|r| r.preparation_ms));
+    let (remote_transfer_ms, remote_missing_transfer_ms) =
+        measured(remote.values().map(|r| r.transfer_ms));
+    let (remote_collection_ms, remote_missing_collection_ms) = measured(
+        remote
+            .iter()
+            .map(|(id, r)| collections.get(&(id.clone(), r.attempt)).copied()),
+    );
     let (remote_observed_gpu_seconds, remote_observed_tasks_missing_gpu_seconds) =
         measured(observed.values().copied());
     let jobs = runs.values().filter(|r| r.action == Action::Job);
@@ -303,6 +355,12 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         pi_total_tokens,
         pi_missing_totals,
         remote_runs: remote.len(),
+        remote_preparation_ms,
+        remote_missing_preparation_ms,
+        remote_transfer_ms,
+        remote_missing_transfer_ms,
+        remote_collection_ms,
+        remote_missing_collection_ms,
         remote_observed_gpu_seconds,
         remote_observed_tasks: observed.len(),
         remote_observed_tasks_missing_gpu_seconds,

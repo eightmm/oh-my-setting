@@ -417,7 +417,19 @@ within that call). A manual `attach --get` is not an automatic collection. The
 controller records milliseconds; `timing` shows whole seconds, so a subsecond
 operation or a commit already present can show 0. Missing measurements, including
 older runs without these fields, stay null. Queue and execution times come from
-remote observations, not the controller's clock. The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
+remote observations, not the controller's clock.
+
+`timing.history` is about that example, **not** a forecast for a new job.
+It includes the latest launch timestamp and up to eight successful runs of the
+same command, tree, subdirectory, machine, project, checked dataset (if any),
+requirements and result settings. Slurm comparisons require a single complete
+row and matching reported allocation fields. Redacted or possibly truncated
+commands are excluded. Each phase shows its own sample count; its observed
+min/max in seconds is null below three readings. Do not sum these ranges.
+A matching hostname or allocation is not proof of the same node, load,
+software environment or cache state. Missing history does not change eligibility.
+
+The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
 of this project there with how long it took; without Slurm also the room in `root` and `scratch` and the commands of
 OMS that run there now, whose GPU use may only begin. OMS estimates no waiting or running time.
 

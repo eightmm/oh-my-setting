@@ -33,10 +33,16 @@ enum Row {
     Remote {
         request_root: String,
         id: String,
-        gpu_seconds: Option<u64>,
-        execution_seconds: Option<u64>,
+        #[serde(flatten)]
+        times: request::RemoteTimes,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         allocations: Vec<request::Allocation>,
+    },
+    Collection {
+        request_root: String,
+        id: String,
+        attempt: Option<i64>,
+        collection_ms: u64,
     },
     Admission {
         request_root: String,
@@ -478,6 +484,7 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = Observation> {
                 Row::Run(_)
                 | Row::Turn(_)
                 | Row::Remote { .. }
+                | Row::Collection { .. }
                 | Row::Admission { .. }
                 | Row::Attempt { .. },
             )
