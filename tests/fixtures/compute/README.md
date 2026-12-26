@@ -30,7 +30,10 @@ The errors were set before the first run. A value that is missing, NaN or infini
 clock. What `smoke` works on fits into the cache of many GPUs: it shows that the kernels are right, not how
 fast the GPU is. The 134 MB of `benchmark`'s reduction do so on the largest too: more than the GPU's
 memory can give is the speed of its cache. `gpu_busy_before_percent` tells whether something else was using the GPU: compare only
-runs that had it to themselves, or say so. What is not known is `null`.
+runs that had it to themselves, or say so. Compare the reported `input_bytes` with
+`l2_cache_bytes`. To test larger inputs use `./run.sh dataset large 1 67108864` followed
+by `OMS_DATASET=$PWD/large ./run.sh benchmark` for 256 MiB of input. The product still
+uses two matrices of side 2048. What is not known is `null`.
 
 **A run without a GPU fails.** The program holds no other way to a result, the memory for one
 is NaN when the runs that count begin, and every launch is asked for its error. Build for the GPU at
@@ -39,5 +42,8 @@ architecture starts, launches nothing and says so only to `cudaGetLastError`.
 
 **Prepared numbers are kept** in `$OMS_SCRATCH/oms-compute` (`cache/` without it), under a hash
 of the dataset's `VERSION` and `manifest`, the program (its sources, options and compiler) and
-the settings. The numbers themselves are not hashed again; only their size is looked at. An entry gets its name only once it
-is whole and checked, so a run that fails or ends early leaves none.
+the settings. Every preparation checks the raw SHA-256 and checks both prepared files
+against the hashes in the published manifest. A mismatch fails the run. A new entry
+appears by directory rename after the CPU check. Concurrent writers verify whichever
+copy won. Each GPU run removes its previous reports before compilation and publishes
+new reports only when all four kernels pass.
