@@ -65,9 +65,12 @@ pub struct Bench {
     csv: bool,
     /// Compare two measurements of this benchmark by run ID or ID@ATTEMPT.
     #[arg(long, requires_all = ["name", "candidate"], conflicts_with_all = ["metric", "filters"])]
-    baseline: Option<String>,
+    baseline: Vec<String>,
     #[arg(long, requires = "baseline")]
-    candidate: Option<String>,
+    candidate: Vec<String>,
+    /// Require N distinct matched seeds. Repeat --baseline and --candidate for each seed.
+    #[arg(long, requires = "baseline", value_parser = clap::value_parser!(u8).range(1..=32))]
+    min_seeds: Option<u8>,
     /// Require a metric floor, ceiling, relative gain (%) or allowed absolute loss.
     #[arg(
         long,
@@ -98,8 +101,12 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         };
         rows.retain(|r| name.is_none_or(|n| n == r.name));
         bench::select(&mut rows, &args.filters)?;
-        if let (Some(base), Some(next)) = (&args.baseline, &args.candidate) {
-            let result = bench::assess(&rows, base, next, &args.target)?;
+        if !args.baseline.is_empty() {
+            let result = match (args.min_seeds, &args.baseline[..], &args.candidate[..]) {
+                (Some(n), base, next) => bench::assess_seeds(&rows, base, next, &args.target, n)?,
+                (None, [base], [next]) => bench::assess(&rows, base, next, &args.target)?,
+                _ => return Err(Failure::invalid("repeated measurements need --min-seeds")),
+            };
             if json {
                 say!("{:#}", serde_json::json!(result));
             } else {

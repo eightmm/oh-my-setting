@@ -132,6 +132,100 @@ fn measurement<'a>(rows: &'a [Record], key: &str) -> Result<BTreeMap<&'a str, &'
     Ok(seen)
 }
 
+/// A gate, not a significance test. Require every declared seed and every
+/// metric; adding a repeat of an easy seed cannot dilute an observed loss.
+pub fn assess_seeds(
+    rows: &[Record],
+    baseline: &[String],
+    candidate: &[String],
+    targets: &[String],
+    minimum: u8,
+) -> Result<Verdict> {
+    if !(1..=32).contains(&minimum) || baseline.len().max(candidate.len()) > 32 {
+        return Err(Failure::invalid("use 1 to 32 seeds per side"));
+    }
+    let withheld = |why: &str| {
+        Ok(Verdict {
+            status: "insufficient_evidence",
+            passed: false,
+            details: vec![why.into()],
+        })
+    };
+    let mut sides = [BTreeMap::new(), BTreeMap::new()];
+    for (side, ids) in sides.iter_mut().zip([baseline, candidate]) {
+        let mut reference = None;
+        for id in ids {
+            let batch = measurement(rows, id)?;
+            let first = batch.values().next().expect("nonempty measurement");
+            let Some(seed) = first.conditions.get("seed").filter(|s| super::known(s)) else {
+                return withheld("each measurement needs a known seed");
+            };
+            if side.insert(seed, id).is_some() {
+                return withheld("select one measurement per seed on each side");
+            }
+            let Some(budget) = first
+                .conditions
+                .get("evaluation_budget")
+                .filter(|s| super::known(s))
+            else {
+                return withheld("each measurement needs a known evaluation_budget");
+            };
+            if batch.values().any(|r| {
+                r.measured().is_none()
+                    || r.conditions.get("seed") != Some(seed)
+                    || r.conditions.get("evaluation_budget") != Some(budget)
+                    || r.tree.is_none()
+                    || r.tree != first.tree
+            }) {
+                return withheld(
+                    "incomplete measurement or inconsistent tree, seed or evaluation_budget",
+                );
+            }
+            let sample = reference.get_or_insert_with(|| batch.clone());
+            if sample.len() != batch.len()
+                || sample.iter().any(|(name, a)| {
+                    batch.get(name).is_none_or(|b| {
+                        a.tree != b.tree
+                            || a.kind != b.kind
+                            || super::judge(a, b).0 != Level::Comparable
+                    })
+                })
+            {
+                return withheld(
+                    "each side needs consistent code, metrics and evaluation conditions across seeds",
+                );
+            }
+        }
+    }
+    let [before, after] = sides;
+    if before.len() < usize::from(minimum) || before.keys().ne(after.keys()) {
+        return withheld("too few matched seeds or different seed sets");
+    }
+    let mut details = vec![format!(
+        "{} matched seeds; every target must hold on each",
+        before.len()
+    )];
+    let mut passed = true;
+    for (seed, base) in before {
+        let verdict = assess(rows, base, after[seed], targets)?;
+        if !matches!(verdict.status, "passed" | "failed") {
+            return Ok(verdict);
+        }
+        passed &= verdict.passed;
+        details.extend(
+            verdict
+                .details
+                .into_iter()
+                .map(|line| format!("seed {seed}: {line}")),
+        );
+    }
+    Ok(Verdict {
+        status: if passed { "passed" } else { "failed" },
+        passed,
+        details,
+    })
+}
+
 /// Each metric must be comparable, meet every goal, and stay within the
 /// allowed loss in its own units. The default permits no loss.
 pub fn assess(

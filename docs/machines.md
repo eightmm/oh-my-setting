@@ -543,6 +543,21 @@ direction. Floors (`min`), ceilings (`max`) and tolerances use the metric's unit
 The default permits no loss on any metric. A failed target, a different seed or
 an incomplete batch gives an unsuccessful exit status.
 
+To require multiple seeds, give one complete measurement per seed on each side.
+Order does not matter. For example:
+
+```bash
+oms bench training --min-seeds 2 --baseline B1 --baseline B2 --candidate C2 --candidate C1 \
+  --target execution_ms=gain:10 --target accuracy=min:0.9 --target accuracy=tolerance:0.001 --json
+```
+
+This is a strict gate, not a statistical test. Each side must use one recorded
+tree and consistent metrics and conditions. The seed sets must match exactly,
+with a known evaluation budget, and every pair must meet every target under
+the usual hardware and quality checks. Missing, duplicate or too few seeds
+withhold the verdict (`insufficient_evidence`), not a regression. At most 32
+seeds per side. Repeated trials on one seed do not count as distinct seeds.
+
 ```bash
 oms bench docking --metric auc --kind quality --meta out/results.json -- python eval.py  # out/ is ignored by Git
 oms bench speed --metric ligands_per_second --kind speed --set gpu_model=A100 \
