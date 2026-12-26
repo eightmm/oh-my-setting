@@ -4451,6 +4451,55 @@ fn required_reports_come_first_and_another_clone_has_its_own_budget() {
 }
 
 #[test]
+fn placement_reports_observed_phases_only_for_the_matching_run_and_attempt() {
+    let rig = rig();
+    results(&rig, &["out"]);
+    let started = rig.cli(&["on", "lab", "--", "mkdir out; echo ok > out/file"]);
+    assert!(started.status.success(), "{started:?}");
+    let id = id(&started);
+    let timing = || {
+        let all = rig.json(&["jobs", "--cpus", "1", "--local"]);
+        all["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "lab")
+            .unwrap()["timing"]
+            .clone()
+    };
+    let path = format!(".local/state/oms/runs/{id}/run.json");
+    let mut run: Value = serde_json::from_str(&rig.read(&path)).unwrap();
+    let log = format!(".local/state/oms/remote/files/{id}.json");
+    let mut receipt: Value = serde_json::from_str(&rig.read(&log)).unwrap();
+    let shown = timing();
+    assert_eq!(shown["example"], id, "{shown}");
+    for (key, row) in [
+        ("preparation", &run["remote"]),
+        ("transfer", &run["remote"]),
+        ("collection", &receipt),
+    ] {
+        assert_eq!(
+            shown[format!("{key}_secs")],
+            row[format!("{key}_ms")].as_u64().unwrap() / 1000
+        );
+    }
+    receipt["collection_ms"] = json!(3712);
+    rig.put(&log, &receipt.to_string());
+    assert_eq!(timing()["collection_secs"], 3);
+    receipt["attempt"] = json!(777);
+    rig.put(&log, &receipt.to_string());
+    assert!(timing()["collection_secs"].is_null());
+    // Older records with no samples remain unknown, not measured zeros.
+    let remote = run["remote"].as_object_mut().unwrap();
+    remote.remove("preparation_ms");
+    remote.remove("transfer_ms");
+    rig.put(&path, &run.to_string());
+    let old = timing();
+    assert_eq!(old["example"], id);
+    assert!(old["preparation_secs"].is_null() && old["transfer_secs"].is_null());
+}
+
+#[test]
 fn the_workstation_is_an_optional_execution_candidate_without_ssh() {
     let rig = rig();
     rig.config("");
@@ -4907,6 +4956,18 @@ fn remote_request_keys_survive_restart_and_reject_changes_or_missing_evidence() 
     let second = again("retry_key.02", command);
     assert_ne!(run_id, id(&second));
     assert_eq!(rig.read("far/starts"), "one\none\n");
+
+    // An identical command without a key is new work every time. Use the
+    // full random suffix, not a short counter that repeats under concurrency.
+    let mut seen = std::collections::HashSet::from([run_id, id(&second)]);
+    for _ in 0..2 {
+        let run = rig.cli(&["on", "lab", "--", command]);
+        assert_eq!(run.status.code(), Some(7), "{run:?}");
+        let fresh = id(&run);
+        assert_eq!(fresh.strip_prefix('m').unwrap().len(), 16);
+        assert!(seen.insert(fresh));
+    }
+    assert_eq!(rig.read("far/starts"), "one\n".repeat(4));
 }
 
 #[test]

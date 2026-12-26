@@ -30,8 +30,8 @@ mod transport;
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
 pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
-pub(crate) use fetch::required_text;
 pub use fetch::{Collected, fetch, file, kept, results};
+pub(crate) use fetch::{collection_ms, required_text};
 pub use records::{forget, load, records};
 use records::{prune, save};
 pub(crate) use transport::Contact;
@@ -73,6 +73,9 @@ pub struct Record {
     pub place: String,
     pub command: String,
     pub started_at: i64,
+    /// Break ties among runs the controller launched during the same second.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<i64>,
     /// When `progress` was last learned.
     pub seen_at: i64,
     pub progress: Progress,
@@ -122,6 +125,11 @@ pub struct Record {
     pub results: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required: Vec<String>,
+    /// Snapshot preparation and Git push on the controller's monotonic clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_ms: Option<u64>,
     /// Actual tree sent, which may differ from both HEAD and the private working tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
@@ -540,14 +548,16 @@ pub async fn start(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
         ));
     }
-    let mut id = format!("m{:x}{:04x}", crate::now(), fresh() as u16);
+    let mut preparation_ms = None;
     let code = match asked.within {
         Some(_) => None,
         None => {
+            let began = Instant::now();
             let code = snapshot(store, asked.cwd).await.map_err(|e| {
                 let hint = "--in DIRECTORY runs a command there without sending code";
                 Failure::new(e.kind, format!("{}; {hint}", e.message))
             })?;
+            preparation_ms = began.elapsed().as_millis().try_into().ok();
             if !code.left_out.is_empty() {
                 on(Event::Note(format!("stays here: {}", some(&code.left_out))));
             }
@@ -579,10 +589,8 @@ pub async fn start(
         None => ("-".into(), "none".into()),
     };
     let results = cfg.results(&project);
-    let mut claim = None;
-    let mut intent = None;
-    if let Some(key) = asked.request_id {
-        let request = fingerprint(
+    let (id, intent) = if let Some(key) = asked.request_id {
+        let (id, intent) = fingerprint(
             key,
             asked,
             machine,
@@ -592,49 +600,54 @@ pub async fn start(
             code.as_ref(),
         )
         .await?;
-        (id, intent) = (request.0, Some(request.1));
-        claim = Some(store.claim_request(&format!("remote/{id}"))?);
-        let known = store.known(&id).map_err(|_| {
-            Failure::invalid(format!(
-                "cannot read request {id}; inspect it before retrying"
-            ))
-        })?;
-        // A concurrent forget writes the marker before dropping the record.
-        // Check it last, so the two operations cannot look like a fresh key.
-        if records::retired(store, &id)? {
-            return Err(Failure::invalid(format!(
-                "request {id} was retired; inspect the earlier execution before using a new ID"
-            )));
+        (id, Some(intent))
+    } else {
+        (format!("m{:016x}", fresh()), None)
+    };
+    // Concurrent unkeyed launches used to share just 16 random bits per second.
+    // Claim any ID before checking its record; only an explicit key can replay it.
+    let claim = store.claim_request(&format!("remote/{id}"))?;
+    let known = store.known(&id).map_err(|_| {
+        Failure::invalid(format!(
+            "cannot read request {id}; inspect it before retrying"
+        ))
+    })?;
+    // A concurrent forget writes the marker before dropping the record.
+    // Check it last, so the two operations cannot look like a fresh key.
+    if records::retired(store, &id)? {
+        return Err(Failure::invalid(format!(
+            "request {id} was retired; inspect the earlier execution before using a new ID"
+        )));
+    }
+    if let Some(old) = known {
+        let mut prior = old
+            .remote
+            .filter(|r| {
+                intent.is_some()
+                    && old.action == crate::types::Action::Remote
+                    && old.id == id
+                    && r.id == id
+                    && r.intent == intent
+                    && r.machine == asked.machine
+                    && r.place == place
+            })
+            .ok_or_else(|| {
+                Failure::invalid(format!("request ID already used for different work ({id})"))
+            })?;
+        let link = Link::new(store, asked.machine, machine);
+        link.held(&prior)?;
+        on(Event::About(&prior));
+        on(Event::Note(format!(
+            "request already recorded as {id}; use oms attach {id} for output"
+        )));
+        if prior.live() && prior.slurm.is_some() {
+            // A lost submission response is resolved from the original
+            // run's files. The original hold and limits still apply.
+            settle(&link, &mut prior, SOON, _turn.take(), on).await?;
+        } else if prior.slurm.is_some() && matches!(prior.progress, Progress::Ended(_)) {
+            accounting::predecessor(&link, &mut prior).await?;
         }
-        if let Some(old) = known {
-            let mut prior = old
-                .remote
-                .filter(|r| {
-                    old.action == crate::types::Action::Remote
-                        && old.id == id
-                        && r.id == id
-                        && r.intent == intent
-                        && r.machine == asked.machine
-                        && r.place == place
-                })
-                .ok_or_else(|| {
-                    Failure::invalid(format!("request ID already used for different work ({id})"))
-                })?;
-            let link = Link::new(store, asked.machine, machine);
-            link.held(&prior)?;
-            on(Event::About(&prior));
-            on(Event::Note(format!(
-                "request already recorded as {id}; use oms attach {id} for output"
-            )));
-            if prior.live() && prior.slurm.is_some() {
-                // A lost submission response is resolved from the original
-                // run's files. The original hold and limits still apply.
-                settle(&link, &mut prior, SOON, _turn.take(), on).await?;
-            } else if prior.slurm.is_some() && matches!(prior.progress, Progress::Ended(_)) {
-                accounting::predecessor(&link, &mut prior).await?;
-            }
-            return Ok(*prior);
-        }
+        return Ok(*prior);
     }
     let expand = |p: &String| p.replace("$OMS_RUN", &id);
     let required: Vec<_> = results
@@ -665,7 +678,10 @@ pub async fn start(
         })
         .map(|r| r.id);
     let tree = code.as_ref().map(|c| c.tree.clone());
+    let started = crate::millis();
     let mut record = Record {
+        preparation_ms,
+        transfer_ms: None,
         intent,
         launcher,
         id,
@@ -673,8 +689,9 @@ pub async fn start(
         project,
         place,
         command: scrub::command(asked.command),
-        started_at: crate::now(),
-        seen_at: crate::now(),
+        started_at: started / 1000,
+        started_ms: Some(started),
+        seen_at: started / 1000,
         progress: Progress::Unknown,
         head: code.as_ref().map(|c| c.head.clone()),
         changed: code.as_ref().map_or(0, |c| c.changed),
@@ -1219,6 +1236,11 @@ async fn follow(
                 &mut |line| match word(line) {
                     Word::At(commit, changed, computer, directory) => {
                         let mut known = record.clone();
+                        // The machine already had the commit. A later attach
+                        // cannot infer whether an earlier process pushed it.
+                        if start && !sent && first.is_some_and(|f| f.code.is_some()) {
+                            known.transfer_ms = Some(0);
+                        }
                         // A submission is one only once its number is known.
                         if known.slurm.is_none() {
                             known.progress = Progress::Running;
@@ -1277,7 +1299,11 @@ async fn follow(
                 sent = true;
                 // Another start may have sent the same at the same time, and one of the
                 // two fails. Whether the code is there decides.
+                let began = Instant::now();
                 unsent = link.push(code, &repo).await.err();
+                if unsent.is_none() {
+                    record.transfer_ms = began.elapsed().as_millis().try_into().ok();
+                }
                 continue;
             }
             (Contact::Said, Some(Word::End(code))) => {
