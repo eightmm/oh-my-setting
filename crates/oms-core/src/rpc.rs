@@ -336,6 +336,12 @@ pub fn view(run: &RunRecord) -> Value {
     let mut row = serde_json::to_value(run).unwrap_or_default();
     if let Some(map) = row.as_object_mut() {
         map.remove("owner");
+        if let Some(question) = map
+            .get_mut("notes")
+            .and_then(|n| n["question"].as_object_mut())
+        {
+            question.remove("answer_key");
+        }
         map.remove("child");
         map.remove("patch_identity");
         map.remove("local_config");

@@ -26,6 +26,23 @@ run("a review can cover commits and says when there is nothing to see", async (r
 	await assert.rejects(r.tool("oms_agents", { action: "ask", task: "x", base: main }), /belongs to a review/);
 });
 
+run("a user decision is confirmed in Pi before a worker gets an answer", async (r) => {
+	const result = await r.tool("oms_agents", { action: "delegate", write: true, provider: "codex", task: "FAKE=userquestion" });
+	const { id, notes } = result.details.run;
+	assert.ok(body(result).includes(`reply_to ${notes.question.id}`));
+	let asks = 0;
+	r.ctx.ui.confirm = async (_title: string, message: string) => {
+		assert.match(message, /use A or B\?[^]*choose A/);
+		return ++asks === 2;
+	};
+	const answer = () => r.tool("oms_agents", { action: "delegate", id, task: "choose A", reply_to: notes.question.id, answer_confirmed: true });
+	await assert.rejects(answer(), /answer was not sent/);
+	const accepted = await answer();
+	assert.equal(accepted.details.run.continues, id);
+	assert.equal((await answer()).details.id, accepted.details.id);
+	assert.equal(asks, 2);
+});
+
 run("a second review of a live review sees the new diff when it starts", async (r) => {
 	const review = { action: "review", background: true };
 	const { id } = (await r.tool("oms_agents", { ...review, task: "FAKE=gate", provider: "claude" })).details;

@@ -157,6 +157,19 @@ taken it in for a turn, even while that turn still waits for its API (seen with
 2.1.352); that is when an instruction counts as `acknowledged`, which does not
 say that the work used it. A live haiku run did use one.
 
+**Worker questions.** A delegate can finish independent work and leave a
+final line such as `Question (technical): which parser?` or
+`Question (user): may I drop support for this format?`. OMS keeps the
+question with the report. The main model can reply through `oms_agents`
+using the run ID, `reply_to` and the answer as its task. Pi asks the user
+to confirm a proposed answer to a user question. This opens a follow-up
+under the usual access and cost checks. Replaying the same answer in the
+same session returns that run even after restart. Changing the answer for
+that question is refused. Ordinary follow-ups still work. Optional
+`Check:`, `Unresolved:`, `Limit:` and `Next:` lines feed bounded lists
+under `notes`. A reported check is a worker claim. Only the core can
+record a command result under `verified`.
+
 **Approaching a timeout.** For a writing worker that accepts live instructions
 on a known local or subscription route, OMS asks it once to finish with a short
 handoff, with roughly 10% of its time left (1 to 30 seconds). This uses only the

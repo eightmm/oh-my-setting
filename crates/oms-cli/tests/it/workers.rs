@@ -965,6 +965,51 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
 }
 
 #[test]
+fn a_question_takes_one_answer_and_keeps_claims_separate_from_evidence() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request = json!({"action":"delegate", "mode":"write","provider":"codex","session":"s"});
+    let run = c.finish("FAKE=userquestion", request.clone());
+    assert_eq!(run["status"], "succeeded", "{run}");
+    let notes = &run["notes"];
+    assert_eq!(notes["reported_checks"], json!(["claimed passed"]));
+    assert_eq!(notes["unresolved"], json!(["runtime"]));
+    assert_eq!(notes["limitations"], json!(["no input"]));
+    assert_eq!(notes["suggested_next_steps"], json!(["retry"]));
+    assert!(run["verified"].is_null());
+    assert_eq!(notes["question"]["needs_user"], true);
+    let mut answer = json!({"action":"delegate","continue_run":run["id"],"session":"s","reply_to":notes["question"]["id"]});
+    assert!(
+        c.try_run("choose A", answer.clone()).unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("user must confirm")
+    );
+    answer["answer_confirmed"] = json!(true);
+    let child = c.finish("choose A", answer.clone());
+    assert_eq!(child["status"], "succeeded", "{child}");
+    drop(c);
+    let mut c = rig.serve();
+    let replay = c.try_run("choose A", answer.clone()).unwrap();
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["run"]["id"], child["id"]);
+    let saved = c.call("agent.get", json!({"id":run["id"]})).unwrap();
+    let question = &saved["run"]["notes"]["question"];
+    assert_eq!(question["answered_by"], child["id"]);
+    assert!(question.get("answer_key").is_none());
+    assert!(c.try_run("choose B", answer.clone()).is_err());
+    answer["session"] = json!("another");
+    assert!(c.try_run("choose A", answer).is_err());
+    assert_eq!(rig.model_calls().len(), 2);
+
+    let other = c.finish("FAKE=question", request);
+    let technical = &other["notes"]["question"];
+    assert_eq!(technical["needs_user"], false);
+    let reply=c.finish("choose B",json!({"action":"delegate","session":"s","continue_run":other["id"],"reply_to":technical["id"]}));
+    assert_eq!(reply["status"], "succeeded");
+}
+
+#[test]
 fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
     let rig = Rig::new();
     let mut c = rig.serve();

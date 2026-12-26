@@ -69,6 +69,68 @@ impl Manager {
         let cwd = crate::directory(&req.cwd)?;
         req.cwd = cwd.display().to_string();
         self.author_of(&mut req).await?;
+        // The run name identifies a reply. Hold the question across admission
+        // until that name is persisted, including across concurrent cores.
+        let reply = if let Some(qid) = req.reply_to.as_deref() {
+            let id = req
+                .continue_run
+                .as_deref()
+                .filter(|_| member.is_none() && parked.is_none() && linked.is_none())
+                .ok_or_else(|| Failure::invalid("reply_to needs the worker's run id"))?;
+            let claim = self.store.claim_request(&format!("answer:{id}"))?;
+            let old = self.get(id)?;
+            if old.status != RunStatus::Succeeded
+                || old.session != req.session
+                || old.cwd != req.cwd
+            {
+                return Err(Failure::invalid(
+                    "reply requires a finished worker from this session and directory",
+                ));
+            }
+            let question = old
+                .notes
+                .and_then(|n| n.question)
+                .filter(|q| q.id == qid)
+                .ok_or_else(|| Failure::invalid("this run has no such question"))?;
+            let key = cache::name(
+                "reply",
+                &[&serde_json::json!([
+                    req.action,
+                    req.mode,
+                    req.task,
+                    req.model,
+                    req.provider,
+                    req.profile,
+                    req.effort,
+                    req.accounts,
+                    req.requirements,
+                    req.verify,
+                    req.timeout_secs,
+                    req.base
+                ])
+                .to_string()],
+            );
+            if let Some(answer) = question.answered_by {
+                if question.answer_key.as_deref() != Some(&key) {
+                    return Err(Failure::invalid(format!(
+                        "question already answered in {answer}"
+                    )));
+                }
+                return Ok(Started {
+                    run: self.get(&answer)?,
+                    duplicate: true,
+                });
+            }
+            if question.needs_user && !req.answer_confirmed {
+                return Err(Failure::new(
+                    FailureKind::PermissionDenied,
+                    "the user must confirm this answer",
+                ));
+            }
+            Some((id.to_owned(), key, claim))
+        } else {
+            None
+        };
         // As the caller put it, before the run it follows fills in the rest.
         let asked = req.clone();
         let named = asked.model.is_some();
@@ -119,7 +181,7 @@ impl Manager {
                 )));
             }
         }
-        let key = serde_json::json!([
+        let mut key = serde_json::json!([
             asked.session,
             asked.main_provider,
             asked.profile,
@@ -139,6 +201,9 @@ impl Manager {
             member.as_ref().map(|m| (&m.group, &m.salt))
         ])
         .to_string();
+        if let Some(qid) = &asked.reply_to {
+            key.push_str(qid);
+        }
         // Changing the diff or timeout must not reset the retry budget.
         let timeout_and_diff = (asked.timeout_secs, review);
         if lock(&self.repeats).get(&key).is_some_and(|n| *n >= 2) {
@@ -259,6 +324,25 @@ impl Manager {
         if let Err(e) = self.open_log(&mut run) {
             lock(&self.live).remove(&run.id);
             return Err(e);
+        }
+        if let Some((id, key, _claim)) = reply {
+            // No worker starts unless its receipt is durable.
+            let saved = self.decide(&id, |old| {
+                let question = old
+                    .notes
+                    .as_mut()
+                    .and_then(|n| n.question.as_mut())
+                    .filter(|q| q.answered_by.is_none() && Some(&q.id) == asked.reply_to.as_ref())
+                    .ok_or_else(|| Failure::invalid("worker question changed during admission"))?;
+                question.answered_by = Some(run.id.clone());
+                question.answer_key = Some(key);
+                Ok(())
+            });
+            if let Err(e) = saved {
+                let stopped = self.ended(run, RunStatus::Failed, Some(e.clone()));
+                self.settle(stopped, finished).await;
+                return Err(e);
+            }
         }
         if let Some(of) = &run.of {
             self.checked(of, &run.id);

@@ -944,6 +944,8 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         mode: args.write.then_some(Mode::Write),
         timeout_secs: args.timeout,
         continue_run: args.continue_run,
+        reply_to: None,
+        answer_confirmed: false,
         base: args.base,
         verify: args.verify,
         accounts: Vec::new(),

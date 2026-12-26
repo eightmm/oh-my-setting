@@ -192,6 +192,9 @@ huge)
 clean) begin; sleep 1; say "NO FINDINGS"; end "NO FINDINGS" ;;
 secret) begin; say "found $(cat "$HOME/secret")"; end "found $(cat "$HOME/secret")" ;;
 edit) begin; echo "by $me" >"made-by-$me"; echo changed >a.txt; say "edited"; end "edited" ;;
+question|userquestion) begin; audience=technical; [ "$mode" != userquestion ] || audience=user
+    text="Need a decision.\nCheck: claimed passed\nUnresolved: runtime\nLimit: no input\nNext: retry\nQuestion ($audience): use A or B?"
+    say "$text"; end "$text" ;;
 look) begin; text="a.txt: $(cat a.txt) made: $(ls made-by-* 2>/dev/null | tr '\n' ' ')"; say "$text"; end "$text" ;;
 ignored) begin; mkdir -p config; echo made >config/settings
     # A repository whose settings run a program when Git looks at it.

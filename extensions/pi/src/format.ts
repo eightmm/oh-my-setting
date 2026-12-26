@@ -240,7 +240,11 @@ export function report(run: Run): string {
 	const overview = facts(run, run.action === "job" && !PART.test(summary));
 	const known = run.handoff ? `${overview}\n${quote(run.handoff, "handoff")}` : overview;
 	if (!summary) return known;
-	const said = `${known}\n${run.error && run.exit_code === null ? "Partial output. " : ""}${quote(summary, run)}`;
+	const q = run.notes?.question;
+	const hint = q && !q.answered_by && run.status === "succeeded"
+		? `\nTo answer, use oms_agents with id ${run.id}, reply_to ${q.id} and the answer as task.${q.needs_user ? " The user must confirm it." : ""}`
+		: "";
+	const said = `${known}${hint}\n${run.error && run.exit_code === null ? "Partial output. " : ""}${quote(summary, run)}`;
 	return run.action !== "job" && CUT.test(summary) ? `${said}\nThe report is cut in the middle; all of it: oms_agents result with id ${run.id}.` : said;
 }
 

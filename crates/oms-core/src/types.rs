@@ -308,6 +308,12 @@ pub struct RunRequest {
     /// Continue the provider session of an earlier run with a follow-up task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_run: Option<String>,
+    /// Optional explicit reply to one question on that run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Set by the UI after the user has confirmed the exact proposed answer.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answer_confirmed: bool,
     /// For a review: the commit or branch to compare with, two states as `A..B`, or
     /// `A...B` for B since it parted from A, instead of only the uncommitted changes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -578,6 +584,31 @@ pub struct Verified {
     pub hint: Option<String>,
 }
 
+/// Untrusted annotations from a worker's report. Never verification or
+/// permission evidence. Raw output remains available separately.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
+pub struct WorkerNotes {
+    #[serde(default)]
+    pub reported_checks: Vec<String>,
+    #[serde(default)]
+    pub unresolved: Vec<String>,
+    #[serde(default)]
+    pub limitations: Vec<String>,
+    #[serde(default)]
+    pub suggested_next_steps: Vec<String>,
+    pub question: Option<WorkerQuestion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub struct WorkerQuestion {
+    pub id: String,
+    pub text: String,
+    pub needs_user: bool,
+    pub answered_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) answer_key: Option<String>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRecord {
     pub id: String,
@@ -616,6 +647,8 @@ pub struct RunRecord {
     pub activity: Option<String>,
     pub summary: String,
     pub findings: Vec<Finding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<WorkerNotes>,
     pub evidence: Vec<String>,
     /// Tool calls seen. A report made without any rests on the prompt alone.
     #[serde(default)]
@@ -757,6 +790,7 @@ impl RunRecord {
             activity: None,
             summary: String::new(),
             findings: vec![],
+            notes: None,
             evidence: vec![],
             tools: 0,
             changed_files: vec![],

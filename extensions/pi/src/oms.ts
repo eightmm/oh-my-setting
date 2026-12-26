@@ -5,7 +5,7 @@ import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionCont
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { changes } from "./changes.ts";
-import { type Approval, Consent, type SessionGuard } from "./consent.ts";
+import { type Approval, Consent, denied, type SessionGuard } from "./consent.ts";
 import { Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Tab, terminals } from "./hub.ts";
@@ -581,6 +581,7 @@ export default function oms(pi: ExtensionAPI): void {
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
 			id: Type.Optional(Type.String({ description: "An earlier run" })),
+			reply_to: Type.Optional(Type.String({ description: "Question ID to answer" })),
 			provider: Type.Optional(
 				Type.String({ description: "Account or omit for auto. Paid only on request" }),
 			),
@@ -626,7 +627,22 @@ export default function oms(pi: ExtensionAPI): void {
 			};
 			const leaf = ctx.sessionManager.getLeafId?.() ?? null;
 			const failed = unconfirmed(ctx, leaf);
-			const told = await tell(request, call);
+			if (params.reply_to !== undefined) {
+				if (!id || !request.continue_run) throw new Error("An answer needs the worker's run id.");
+				const current = sessionGuard(ctx.sessionManager.getSessionId(), signal);
+				const { run } = await core.call("agent.get", { id });
+				const q = run.notes?.question;
+				if (!q || q.id !== params.reply_to) throw new Error("No such question from this worker.");
+				request.reply_to = q.id;
+				if (q.needs_user && !q.answered_by) {
+					const message = `${format.quote(q.text, run)}\nProposed answer\n${format.clean(task)}`;
+					const said = await consent.confirmed(ctx, current, `Send this answer to worker ${run.id}?`, message, signal);
+					if (said !== "yes") throw new Error(denied(said, "the answer was not sent"));
+					request.answer_confirmed = true;
+				}
+				current();
+			}
+			const told = request.reply_to ? undefined : await tell(request, call);
 			if (told) return reply(told, live.get(id as string));
 			const { run: started, duplicate } = await consent.start(ctx, request, start, signal);
 			const run = ended.get(started.id) ?? live.get(started.id) ?? started;

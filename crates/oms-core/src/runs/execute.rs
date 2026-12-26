@@ -614,8 +614,45 @@ static FINDING: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static pattern")
 });
 
+/// Optional labels work across plain-text and streamed CLI replies. Keep
+/// each list bounded independently. Only the final line can open a question.
+fn notes(id: &str, text: &str) -> Option<crate::types::WorkerNotes> {
+    use crate::types::{WorkerNotes, WorkerQuestion};
+    let mut notes = WorkerNotes::default();
+    for line in text.lines().map(str::trim) {
+        let Some((label, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let items = match label {
+            "Check" => &mut notes.reported_checks,
+            "Unresolved" => &mut notes.unresolved,
+            "Limit" => &mut notes.limitations,
+            "Next" => &mut notes.suggested_next_steps,
+            _ => continue,
+        };
+        if items.len() < 4 {
+            items.push(scrub::head(value, 256).to_owned());
+        }
+    }
+    let last = text.trim().lines().next_back().unwrap_or_default().trim();
+    if let Some((kind, question)) = last.split_once(": ")
+        && matches!(kind, "Question (technical)" | "Question (user)")
+        && (1..=512).contains(&question.trim().len())
+    {
+        notes.question = Some(WorkerQuestion {
+            id: format!("{id}-q1"),
+            text: question.trim().into(),
+            needs_user: kind == "Question (user)",
+            answered_by: None,
+            answer_key: None,
+        });
+    }
+    (notes != WorkerNotes::default()).then_some(notes)
+}
+
 /// Derives the short fields from the report. The full text stays available.
 fn describe(run: &mut RunRecord, text: &str) {
+    run.notes = notes(&run.id, text);
     run.summary = if text.len() <= MAX_SUMMARY {
         text.into()
     } else {
