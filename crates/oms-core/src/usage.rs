@@ -316,11 +316,9 @@ pub fn judged(store: &Store, id: &str, verdict: Verdict) {
 /// When each login last ended a run well, also of runs whose records are gone.
 pub fn last_success(store: &Store) -> HashMap<String, i64> {
     let mut last = HashMap::new();
-    for (run, ..) in history(store, 0, |_| true) {
-        if run.status == RunStatus::Succeeded {
-            let at = last.entry(run.login).or_insert(run.finished);
-            *at = run.finished.max(*at);
-        }
+    for (run, ..) in history(store, 0, |r| r.status == RunStatus::Succeeded) {
+        let at = last.entry(run.login).or_insert(run.finished);
+        *at = run.finished.max(*at);
     }
     last
 }
@@ -913,10 +911,9 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
     let now = crate::now();
     let since = now - since_secs.clamp(60, LONGEST);
     let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
-    for (r, verdict, applied) in history(store, since, |_| true) {
-        if r.finished > now || r.status.is_live() || r.task_kind.as_deref() == Some(TRIAL) {
-            continue;
-        }
+    for (r, verdict, applied) in history(store, since, |r| {
+        r.finished <= now && !r.status.is_live() && r.task_kind.as_deref() != Some(TRIAL)
+    }) {
         let key = match by {
             By::Provider => r.provider.into(),
             By::Login => r.login,
