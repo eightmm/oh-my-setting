@@ -165,6 +165,8 @@ struct Overview {
     cwd: String,
     #[serde(default)]
     sessions: Vec<projects::Session>,
+    #[serde(default)]
+    with: Vec<std::path::PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -587,7 +589,7 @@ impl Server {
                     crate::provider::pi::panel_health(&mut providers).await;
                 }
                 let models = crate::catalog::shelves(&providers, &manager.cfg, crate::now());
-                json!({"providers": providers, "models": models})
+                json!({"providers": providers, "models": models, "scope": manager.cfg.worker_scope()})
             }
             "route.resolve" => {
                 let mut params = params;
@@ -714,8 +716,15 @@ impl Server {
             "projects.overview" => {
                 let p: Overview = parse(params)?;
                 let store = manager.store.clone();
-                let work = move || Ok(projects::overview(&store, &p.cwd, p.sessions, crate::now()));
-                json!({"projects": blocking(work).await?})
+                let projects = if p.with.is_empty() {
+                    blocking(move || {
+                        Ok(projects::overview(&store, &p.cwd, p.sessions, crate::now()))
+                    })
+                    .await?
+                } else {
+                    projects::linked(&store, &p.cwd, p.sessions, &p.with).await?
+                };
+                json!({"projects":projects})
             }
             "usage.summary" => {
                 let p: UsageAsk = parse(params)?;

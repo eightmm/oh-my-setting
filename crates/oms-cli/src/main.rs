@@ -262,7 +262,11 @@ enum Command {
     },
     /// What goes on in each project: runs, patches and goals that wait, sessions and
     /// changes. Read from files here, without Git or SSH; counts, states and run ids only.
-    Projects,
+    Projects {
+        /// Group this checkout with another for one report. Repeat up to seven times.
+        #[arg(long, value_name = "DIR")]
+        with: Vec<PathBuf>,
+    },
     /// Open a provider's own CLI as one of your accounts, for example to log in.
     Cli {
         #[command(flatten)]
@@ -606,7 +610,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Jobs(args) => return interruptible(clusters::run(args, json)).await,
         Command::Sessions => sessions(json),
         Command::Schedule { what } => return later(what).await,
-        Command::Projects => return projects(json),
+        Command::Projects { with } => return projects(json, &with).await,
         Command::Status {
             usage: true,
             by,
@@ -641,11 +645,15 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 let mut all = json!({"providers": providers, "running": views(&live),
                     "config": paths.config_file(), "state": paths.state});
                 if full {
+                    all["scope"] = json!(manager.cfg.worker_scope());
                     all["tools"] = tools.iter().map(doctor::Tool::json).collect();
                     all["compatibility"] = compat.iter().map(doctor::Compat::json).collect();
                 }
                 show(all);
                 return Ok(ExitCode::SUCCESS);
+            }
+            if full {
+                say!("{}", manager.cfg.worker_scope());
             }
             let wide = providers.iter().map(|p| p.id.len()).max().unwrap_or(0);
             let small = narrow::width().filter(|_| !full);
@@ -1404,12 +1412,16 @@ fn usage(json: bool, by: Grouping, days: u16) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn projects(json: bool) -> Result<ExitCode> {
+async fn projects(json: bool, with: &[PathBuf]) -> Result<ExitCode> {
     let store = oms_core::store::Store::open(&Paths::from_env()?.state)?;
     let here = std::env::current_dir()
         .map(|d| d.display().to_string())
         .unwrap_or_default();
-    let all = oms_core::projects::overview(&store, &here, session::sessions(), oms_core::now());
+    let all = if with.is_empty() {
+        oms_core::projects::overview(&store, &here, session::sessions(), oms_core::now())
+    } else {
+        oms_core::projects::linked(&store, &here, session::sessions(), with).await?
+    };
     if json {
         say!("{}", json!(all));
     } else if all.is_empty() {
@@ -1428,6 +1440,30 @@ fn projects(json: bool) -> Result<ExitCode> {
                     say!("    {}", narrow::cut_start(&root, width.saturating_sub(4)));
                 }
                 None => say!("{head}\n    {root}"),
+            }
+            let detail = |line: &str| {
+                let width = small.unwrap_or(512).saturating_sub(4);
+                say!(
+                    "    {}",
+                    narrow::cut(&line.escape_debug().to_string(), width)
+                )
+            };
+            if let Some(s) = &p.checkout {
+                detail(&format!(
+                    "{} @ {} · {} edited, {} staged, {} new, {} conflicts",
+                    s.branch.as_deref().unwrap_or("detached"),
+                    s.commit.as_deref().unwrap_or("unknown"),
+                    s.changed,
+                    s.staged,
+                    s.untracked,
+                    s.conflicts
+                ));
+            }
+            if let Some(reason) = &p.checkout_error {
+                detail(reason);
+            }
+            for action in &p.actions {
+                detail(&action.line);
             }
         }
     }

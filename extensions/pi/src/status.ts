@@ -145,7 +145,10 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 			(error: Error) => [`Other computers: ${orUnknown(error)}`],
 		),
 		core.call("providers.list", {}).then(
-			({ providers }) => providers.filter((p) => p.program).map((p) => `  ${plan(p)}`).join("\n") || "  no provider is installed",
+			({ providers, scope }) => [
+				providers.filter((p) => p.program).map((p) => `  ${plan(p)}`).join("\n") || "  no provider is installed",
+				scope,
+			].filter(Boolean).join("\n"),
 			(error: Error) => `  ${orUnknown(error)}`,
 		),
 	]);
@@ -401,7 +404,21 @@ function offered(pi: ExtensionAPI, loaded: Skill[] | undefined, listed: boolean)
 /** The parts add up to what Pi would send, but only Pi's total is counted. */
 function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | undefined): string {
 	const active = new Set(pi.getActiveTools());
-	const tools = pi.getAllTools().filter((t) => active.has(t.name));
+	const all = pi.getAllTools();
+	const tools = all.filter((t) => active.has(t.name));
+	// Break down only the active tool schemas already included in Pi's total.
+	const packages = new Map<string, { count: number; active: number; chars: number }>();
+	for (const { name, description, parameters, sourceInfo } of all) {
+		const source = sourceInfo?.source;
+		if (!source || source === "builtin" || (packages.size >= 24 && !packages.has(source))) continue;
+		const row = packages.get(source) ?? { count: 0, active: 0, chars: 0 };
+		row.count++;
+		if (active.has(name)) {
+			row.active++;
+			row.chars += JSON.stringify({ name, description, parameters }).length;
+		}
+		packages.set(source, row);
+	}
 	const schemas = JSON.stringify(tools.map(({ name, description, parameters }) => ({ name, description, parameters })));
 	const { messages } = ctx.sessionManager.buildSessionProjection();
 	// Pi keeps its prompt in named sections, and a later system message replaces one by name.
@@ -467,6 +484,8 @@ function context(pi: ExtensionAPI, ctx: ExtensionContext, loaded: Skill[] | unde
 		...(largest.length ? ["Largest items, same estimate:"] : []),
 		...largest.map(({ tokens, what }) => `  ${size(tokens)} ${oneLine(what, 80)}`),
 		...offered(pi, loaded, skills > 0),
+		...[...packages].map(([source, row]) =>
+			`  ${oneLine(source, 70)}  ${row.active}/${row.count} tools active, ~${size(row.chars / 4)} tokens`),
 	].join("\n");
 }
 

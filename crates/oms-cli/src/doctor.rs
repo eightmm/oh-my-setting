@@ -845,7 +845,7 @@ impl Compat {
             out.push(match self.verified.as_deref() {
                 Some(v) if v == version => format!("version {version}: runs seen working on it"),
                 Some(v) if !v.is_empty() => {
-                    format!("version {version}: runs last seen working on {v}")
+                    format!("version {version}: runs last seen working on {v}. Recheck this version with oms models --try")
                 }
                 _ => format!("version {version}: no run seen working on it yet"),
             });

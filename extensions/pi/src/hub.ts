@@ -577,11 +577,12 @@ export class Hub implements Component {
 		return [...rows, "", ...below.slice(0, Math.max(1, this.page - size - 1)).map((l) => `   ${l}`)];
 	}
 
-	/** Two lines a project: what waits and goes on, then where and who is there. Counts and states only. */
+	/** Only the selected project expands. Never include task or worker text. */
 	private overview(width: number): string[] {
 		const { theme } = this.host;
 		if (!this.projects.length) return [` ${theme.fg("dim", this.message)}`];
-		const size = Math.max(1, Math.floor(this.page / 2));
+		const next = (this.projects[this.project]?.actions ?? []).slice(0, Math.max(0, Math.min(3, this.page - 2)));
+		const size = Math.max(1, Math.floor((this.page - next.length) / 2));
 		const start = Math.min(Math.max(0, this.project - size + 1), Math.max(0, this.projects.length - size));
 		return this.projects.slice(start, start + size).flatMap((p, i) => {
 			const mark = start + i === this.project ? theme.fg("accent", "›") : " ";
@@ -590,7 +591,8 @@ export class Hub implements Component {
 			const sessions = p.sessions.map((s) => `${format.clean(s.name)}${s.terminals ? "" : " (not shown)"}`).join(", ");
 			const below = [format.clean(p.root), sessions ? `sessions: ${sessions}` : ""].filter(Boolean).join(" · ");
 			const summary = p.needs_you ? theme.fg("warning", p.summary) : theme.fg("muted", p.summary);
-			return [` ${mark} ${flag} ${name}  ${summary}`, truncateToWidth(`     ${theme.fg("dim", below)}`, width)];
+			return [` ${mark} ${flag} ${name}  ${summary}`, truncateToWidth(`     ${theme.fg("dim", below)}`, width),
+				...(start + i === this.project ? next.map((a) => truncateToWidth(`     ${format.clean(a.line)}`, width)) : [])];
 		});
 	}
 

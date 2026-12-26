@@ -46,6 +46,7 @@ Set `tmux = false` in [settings](docs/providers.md#settings) to disable this beh
 oms                  # in the project: the session that is open there, or a new one
 oms sessions         # all that are open, the last used first
 oms projects         # what runs, waits or failed in each project, and what waits for you
+oms projects --with ../api  # show only these checkouts, including local Git changes
 oms status --usage --by model  # ended runs and plan readings over the last week
 oms --session NAME   # one of them, from any directory
 oms --view           # only look; also with --session
