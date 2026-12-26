@@ -558,7 +558,7 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     for made in [far, copy.with_file_name("eval.json")] {
         fs::write(&made, r#"{"speed": 6}"#).unwrap();
         let (done, _, _) = speed(&own, made.to_str().unwrap());
-        let why = format!("is a file here that did not come from {own}: only its conditions");
+        let why = format!("not one that came from the last attempt of {own}: only its conditions");
         assert!(
             !done.status.success() && err(&done).contains(&why),
             "{done:?}"

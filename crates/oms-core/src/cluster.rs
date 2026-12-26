@@ -1089,10 +1089,13 @@ fn measure(fit: &mut Fit, f: &Facts, age: i64, want: &Want) {
 }
 
 /// Whether a card is of the kind that was asked for: `a100`, `6000ada` and `rtx3090` as
-/// Slurm would name them, against `NVIDIA RTX 6000 Ada Generation`. An A1000 is no A100.
+/// Slurm would name them, against `NVIDIA RTX 6000 Ada Generation` or a person's `RTX3090`.
+/// An A1000 is no A100.
 pub(crate) fn is_kind(card: &str, kind: &str) -> bool {
     let letters = |t: &str| t.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "");
-    let (card, kind) = (card.to_lowercase(), letters(kind));
+    let card = card.to_lowercase();
+    let card = card.replace("rtx", "rtx ").replace("gtx", "gtx ");
+    let kind = letters(kind);
     let words = card.split(|c: char| !c.is_alphanumeric());
     let words: Vec<_> = words.filter(|w| !w.is_empty()).collect();
     kind.is_empty()
@@ -1524,6 +1527,7 @@ mod tests {
             ("NVIDIA RTX 6000 Ada Generation", "6000ada", true),
             ("NVIDIA A100-PCIE-40GB", "a100", true),
             ("NVIDIA GeForce RTX 4090", "RTX", true),
+            ("RTX2080Ti", "2080ti", true),
             ("NVIDIA RTX A1000", "a100", false),
             ("NVIDIA RTX A6000", "6000", false),
         ] {

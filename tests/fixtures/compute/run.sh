@@ -74,8 +74,6 @@ gpu() {
     # As `nvidia-smi` counts them, so that both mean the same one.
     export CUDA_DEVICE_ORDER=PCI_BUS_ID
     local card=${CUDA_VISIBLE_DEVICES:-0} compute w from
-    # A report of an earlier run here is not one of this.
-    rm -f "$out"/{vector_add,reduction,bandwidth,matmul}.json
     ask() { nvidia-smi -i "${card%%,*}" --query-gpu="$1" --format=csv,noheader; }
     compute=$(ask compute_cap) || { echo "FAILED: no GPU here" >&2; exit 1; }
     DRIVER=$(ask driver_version) BUSY=$(ask utilization.gpu | tr -d ' %')
@@ -95,13 +93,12 @@ case ${1:-} in
 self-test) "$cpu" self-test ;;
 dataset) dataset "${2:?a directory}" "${3:?a version}" "${4:-33554432}" ;;
 prepare) prepare "${2:-33554432}" ;;
-smoke)
-    prepare 1048576
-    gpu smoke
-    ;;
-benchmark)
-    prepare 33554432
-    gpu benchmark
+smoke | benchmark)
+    # A report of an earlier run here is not one of this.
+    rm -f "$out"/{vector_add,reduction,bandwidth,matmul}.json
+    [ "$1" = smoke ] && n=1048576 || n=33554432
+    prepare "$n"
+    gpu "$1"
     ;;
 transfer)
     "$cpu" generate "$out/numbers.bin" 7 $((${2:-64} * 250000))

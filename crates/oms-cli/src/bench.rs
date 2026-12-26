@@ -211,7 +211,7 @@ async fn report(
             "nobody can tell that {id} wrote {shown}, as its path does not name that run ($OMS_RUN)"
         )),
         Ok(None) => Some(format!(
-            "{shown} is a file here that did not come from {id}"
+            "{shown} is a file here, not one that came from the last attempt of {id}"
         )),
         Err(e) => return Err(format!("{}: no value recorded", e.message)),
     };
