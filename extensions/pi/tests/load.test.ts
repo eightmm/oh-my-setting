@@ -84,6 +84,9 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		if (turn === 7) return [["bash", { command: "printf 'lib/a.rs:1: output\\nb.rs:2: output\\nb.rs:3: output\\nc.rs:1: output\\n'" }]];
 		if (turn === 9) return [["bash", { command: "printf 'lib/a.rs\\nlib/b.rs\\nlib/c.rs\\n'" }]];
 		if (turn === 10) return [["bash", { command: "printf 'lib/a.rs:match\\nlib/b.rs:match\\nlib/c.rs:match\\n'" }]];
+		if (turn === 12) return [read("a.txt"), read("./a.txt"), read(join(r.repo, "a.txt"))];
+		if (turn === 13) return [["bash", { command: "printf 'a.txt:match\\n./b.txt:match\\n'" }]];
+		if (turn === 14) return [read("./c.txt")];
 		if (turn === 2) return [read("b.txt"), read("c.txt")];
 		if (turn === 3) return [["oms_agents", { action: "ask", task: "FAKE=look c.txt" }]];
 		return "done";
@@ -129,6 +132,13 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		const fresh = JSON.stringify(requests[10].messages.at(-1));
 		assert.match(fresh, /Several paths surfaced[^]*oms_agents\(background:true\)[^]*continue directly/);
 		assert.doesNotMatch(fresh, /lib\/|match/);
+		session.send({ type: "prompt", message: "같은 파일은 한 번만 세어줘." });
+		await until("alias search settled", () => session.seen.out.split('"type":"agent_settled"').length === 6);
+		assert.equal(requests.length, 15);
+		for (const i of [12, 13]) {
+			assert.equal(messages(i).match(/Several (files inspected|paths surfaced)/g)?.length, 3, "aliases do not broaden the investigation");
+		}
+		assert.match(JSON.stringify(requests[14].messages.at(-1)), /Several paths surfaced/);
 		assert.equal(r.calls().length, 1);
 	} finally {
 		await session.stop();
