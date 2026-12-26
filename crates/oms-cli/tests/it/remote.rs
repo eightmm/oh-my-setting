@@ -4238,3 +4238,38 @@ fn resume_after_timeout_rechecks_the_checkpoint_at_execution_and_limits_total_ti
     let stopped = compute();
     assert_eq!(stopped.status.code(), Some(78), "{stopped:?}");
 }
+
+#[test]
+fn event_watches_share_probes_and_wait_for_confirmation() {
+    let rig = rig();
+    rig.program("far/bin/nvidia-smi", "#!/bin/sh\ncase $* in\n*query-gpu*) echo 'G2, NVIDIA A100, 40960, 0, 0, 550.1' ;;\n*compute-apps*) : ;;\n*) echo '| CUDA UMD Version: 12.4 |' ;;\nesac");
+    let mut server = rig.serve();
+    let ask = |watch: &str| json!({"session":"s1","cwd":rig.repo,"watch":watch,"remind":"look"});
+    for event in ["machine:missing", "quota:no-such-login", "gpu:lab:"] {
+        assert!(server.call("schedule.set", ask(event)).is_err());
+    }
+    for event in [
+        "machine:lab",
+        "gpu:lab:A100",
+        "gpu:lab:A1000",
+        "quota:codex",
+    ] {
+        server.call("schedule.set", ask(event)).unwrap();
+    }
+    drop(server);
+    for _ in 0..2 {
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+    }
+    let rows = rig.schedules();
+    assert_eq!(rows.len(), 4);
+    for (row, seen) in rows.iter().zip([true, true, false, true]) {
+        assert_eq!(row["fires"], 0);
+        assert_eq!(
+            keys(&row["sample"]),
+            names(&contract()["schedule_watch_sample"])
+        );
+        assert_eq!(row["sample"]["positive"].is_number(), seen, "{row}");
+    }
+    assert_eq!(connections(&rig), 1);
+    assert!(rig.model_calls().is_empty());
+}

@@ -64,6 +64,7 @@ pub struct Seen<'a> {
     pub run: &'a dyn Fn(&str) -> Result<Option<Going>>,
     /// The checks of each CI schedule that could be read, by schedule id.
     pub checks: &'a HashMap<String, CheckState>,
+    pub watched: &'a HashMap<String, Option<i64>>,
     pub confirmed: &'a HashMap<String, i64>,
     pub offset: Offset<'a>,
 }
@@ -181,6 +182,7 @@ fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
                 None
             }
         },
+        When::Watch { .. } => super::watch::due(s, seen),
         When::Ci { on, .. } => match seen.checks.get(&s.id)? {
             CheckState::Pending | CheckState::NoChecks | CheckState::Unknown => None,
             CheckState::Failed | CheckState::Cancelled => Some(now),
@@ -387,18 +389,18 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
     let mut read = HashMap::new();
     let mut away = Vec::new();
     let mut strict = std::collections::BTreeMap::new();
-    for s in all {
+    for s in &all {
         if let (State::Active, When::Ci { commit, .. }) = (s.state, &s.when)
             && let Some(state) = checks(&store, &s.cwd, commit).await
         {
-            read.insert(s.id, state);
+            read.insert(s.id.clone(), state);
         }
         if s.state == State::Active {
-            match s.when {
-                When::AfterRun { run } if run.starts_with('m') => away.push(run),
+            match &s.when {
+                When::AfterRun { run } if run.starts_with('m') => away.push(run.clone()),
                 When::AfterOutcome { run, on } if run.starts_with('m') => {
                     away.push(run.clone());
-                    *strict.entry(run).or_insert(false) |= on == RunOn::ArtifactsVerified;
+                    *strict.entry(run.clone()).or_insert(false) |= *on == RunOn::ArtifactsVerified;
                 }
                 _ => {}
             }
@@ -407,7 +409,10 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
     // Their records are only as new as the last look, and with Pi closed nobody else looks. A
     // session reads what comes later in its next pass; a tick ends after this one.
     let patience = if agents { Duration::MAX } else { remote::SOON };
-    remote::glance(&store, &manager.cfg, &away, patience).await;
+    let (_, watched) = tokio::join!(
+        remote::glance(&store, &manager.cfg, &away, patience),
+        super::watch::observe(manager, &all),
+    );
     let confirmed = remote::confirmed(&store, &manager.cfg, strict, patience).await;
     let book = if agents {
         Some(tick_lock(&store).await?)
@@ -427,6 +432,7 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
             run: &run,
             checks: &read,
             confirmed: &confirmed,
+            watched: &watched,
             offset: &local_offset,
         };
         under_lock(&kept, book, |all| {

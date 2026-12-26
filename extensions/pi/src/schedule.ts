@@ -13,7 +13,7 @@ import { ACTIONS, DAYS, RUN_CONDITIONS, type Fire, type Schedule, type ScheduleR
 
 const WHAT = ["add", "list", "pause", "resume", "cancel"] as const;
 /** What the model may say of a new schedule; where and whose come from Pi alone. */
-const ASKED = ["at", "in_minutes", "every_minutes", "daily", "days", "after_run", "after_condition", "ci", "until", "remind", "task", "provider", "model"] as const;
+const ASKED = ["at", "in_minutes", "every_minutes", "daily", "days", "after_run", "after_condition", "watch", "ci", "until", "remind", "task", "provider", "model"] as const;
 const SHOWN = "oms-schedule";
 const one = <T extends string>(values: readonly T[]) => Type.Optional(Type.Unsafe<T>({ type: "string", enum: values }));
 
@@ -42,6 +42,8 @@ export function when(s: Schedule): string {
 			return `when ${w.run} has status ${w.on.replaceAll("_", " ")}`;
 		case "after_run":
 			return `when ${w.run} ends`;
+		case "watch":
+			return `when ${w.event}`;
 		case "ci":
 			return `when CI of ${w.commit.slice(0, 8)} ${w.on === "failed" ? "fails" : "ends"}`;
 	}
@@ -97,10 +99,10 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 		description:
 			"Schedule work for later, again and again, or when something happens: a reminder to this session, or an agent (ask, review, verify, " +
 			"delegate) on the user's subscriptions, never paid. For: later, tomorrow at 9, in two hours, every N minutes, each morning, daily, " +
-			"when a run, background command or remote job ends (after_run with its id, optional after_condition for a specific outcome or verified required results), when CI ends or fails (ci). For when a usage limit resets, " +
-			"use at with the reset time oms_status shows, which is its last reading. " +
+			"when a run, background command or remote job ends (after_run with its id, optional after_condition for a specific outcome or verified required results), when CI ends or fails (ci). Reminders can watch " +
+			"machine:NAME, gpu:NAME:KIND, quota:LOGIN or regression:BENCH:METRIC for up to 7 days. " +
 			"add takes exactly one of at (YYYY-MM-DDTHH:MM, local time), in_minutes, every_minutes (5 or more), daily (HH:MM, days optional), " +
-			"after_run or ci, and remind (its words) or task. until ends it. OMS asks the user before agents or repeats. " +
+			"after_run, watch or ci, and remind (its words) or task. until ends it. OMS asks the user before agents or repeats. " +
 			"For one task that must continue after Pi closes, use in_minutes:0. list, with id its fires; pause, resume and cancel take schedule id. Stop a running worker with oms_agents cancel by run id.",
 		parameters: Type.Object({
 			action: Type.Unsafe<(typeof WHAT)[number]>({ type: "string", enum: WHAT }),
@@ -112,6 +114,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 			days: Type.Optional(Type.Array(Type.Unsafe<(typeof DAYS)[number]>({ type: "string", enum: DAYS }))),
 			after_run: Type.Optional(Type.String()),
 			after_condition: one(RUN_CONDITIONS),
+			watch: Type.Optional(Type.String()),
 			ci: one(["done", "failed"] as const),
 			until: Type.Optional(Type.String()),
 			remind: Type.Optional(Type.String()),

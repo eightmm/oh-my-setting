@@ -1521,6 +1521,10 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
 }
 
 impl Fit {
+    pub(crate) fn ready(&self) -> bool {
+        self.eligible == Some(true) && self.why.is_empty() && self.unknown.is_empty() && self.enough
+    }
+
     fn verdict(&self) -> Option<bool> {
         match (self.why.is_empty(), self.unknown.is_empty()) {
             (false, _) => Some(false),

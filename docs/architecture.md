@@ -1265,11 +1265,22 @@ and that the code, the config and the user's words win.
 the Slurm job ends run the evaluation" or "go on when the limit resets" into a schedule. The
 model fills in when (exactly one of `at`, a local time unless it has `Z` or an offset;
 `in_minutes`; `every_minutes`, 5 at least; `daily` at `HH:MM`, on some `days`; `after_run`, a
-run, background command or remote job; `ci`, `done` or `failed`, of the commit checked out)
+run, background command or remote job, `watch` for a reminder, or `ci`, `done` or `failed`, of the commit checked out)
 and what: `remind`, words for its session, or `task` with an `agent` action (`ask`, `review`,
 `verify`, `delegate`), and `until`. For a limit's reset the model uses `at` with the time
 `oms_status` shows, a reading that may be old. Pi takes the session and directory from itself,
 never from the model. There is no slash command.
+
+For a reminder, `watch` can wait for a registered host (`machine:NAME`), room
+for one GPU (`gpu:NAME:KIND`) or available subscription quota
+(`quota:LOGIN`). Each needs two fresh positive readings at least a minute
+apart within ten minutes. A failed reading resets confirmation. Active watches
+check the shared status caches at most once every two minutes and expire within
+seven days. The same book and lock keep confirmation across sessions.
+`regression:BENCH:METRIC` waits for two new measurements worse than the last
+one before registration, using the project's benchmark records. Both must have
+a known kind, the same seed if given, and comparable conditions. These events
+only send reminders. They provide no reservation or authority to start a job.
 
 For `after_run`, `after_condition` defaults to `completed` for any terminal outcome.
 Use `succeeded`, `failed` (including timeout), or `cancelled` to require that outcome.

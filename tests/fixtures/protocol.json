@@ -130,6 +130,7 @@
     "approved", "created_at", "cwd", "do", "ended_at", "fires", "history", "id", "next_due",
     "pending", "schema", "session", "state", "until", "when", "why"
   ],
+  "schedule_watch_sample": ["checked", "positive"],
   "schedule_saved_warning": ["digest", "needs_approval", "note", "schedule"],
   "schedule_fire": ["at", "count", "due", "late_secs", "note", "outcome", "run", "status"],
   "schedule_states": ["active", "paused", "done", "cancelled", "expired", "failed"],

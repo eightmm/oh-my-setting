@@ -1008,6 +1008,9 @@ impl Server {
                 .into());
             }
         }
+        if let Some(event) = &add.watch {
+            schedule::validate_watch(manager, Path::new(&add.cwd), event)?;
+        }
         if add.ci.is_some() {
             let here = github::here(Path::new(&add.cwd)).await?;
             let here = here
