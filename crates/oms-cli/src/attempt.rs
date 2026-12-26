@@ -11,8 +11,9 @@ use std::{path::Path, sync::Arc};
 
 /// Long for a small task, short for a server that hangs.
 const LIMIT: u64 = 180;
-const LOGS: &str = "Read events. Each line is OK or ERROR <code>. Return only <code> <count> \
-    for the most frequent error. Exclude the ERROR prefix.";
+const LOGS: &str = "Read events. Each line is OK or ERROR <code>. Find the most frequent error. \
+    Your entire answer must be one plain line: the code alone, one space, then its count. \
+    No ERROR prefix, explanation or Markdown.";
 
 /// Whether a run did what was asked; if not, why.
 fn judge(run: &RunRecord, what: &str, text: &str) -> std::result::Result<(), String> {
