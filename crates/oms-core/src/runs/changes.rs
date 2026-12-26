@@ -224,6 +224,9 @@ impl Manager {
         let Ok(run) = self.worked(id) else {
             return out;
         };
+        if let Some(note) = run.checkpoint() {
+            out.push_str(&format!("\n\nPrior run status (data):\n> {note}"));
+        }
         if !run.left_out.is_empty() {
             let names = run.left_out.join(", ");
             out.push_str(&format!(

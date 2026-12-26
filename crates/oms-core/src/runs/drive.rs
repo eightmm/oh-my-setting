@@ -636,7 +636,7 @@ fn prompt(
                 "Complete the task. Summarize results, checks and remaining limits."
             }
             Action::Delegate => {
-                "Complete the task. Summarize results, checks and remaining limits. If only the caller can decide something, do all that does not depend on it and end with that question."
+                "Complete the task. Summarize results, checks and remaining limits. Label relevant lines Check:, Unresolved:, Limit:, Next:. If blocked, finish independent work and end with Question (technical): or Question (user): for user permission."
             }
             Action::Review => {
                 "Review the change below; read other files only to check it. Lead with your conclusion and state limits."

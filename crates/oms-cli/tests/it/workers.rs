@@ -981,10 +981,11 @@ fn a_review_shows_no_secret_however_it_is_named_moved_or_nested() {
     assert!(prompt.contains("Subproject commit"), "{prompt}");
 }
 
-/// What a worker was given, whether it reads plain text or Claude's messages.
+/// Decode the actual prompt across plain text, Pi RPC and Claude's input stream.
 fn given(rig: &Rig, provider: &str) -> String {
     let text = rig.read(&format!("task.{provider}"));
     let text = match serde_json::from_str::<Value>(&text) {
+        Ok(row) if row["type"] == "prompt" => row["message"].as_str().unwrap().to_string(),
         Ok(row) => row["message"]["content"].as_str().unwrap().to_string(),
         Err(_) => text,
     };
@@ -1262,6 +1263,51 @@ fn read_only_and_write_runs_get_the_matching_restrictions() {
         rig.read("task.agy").contains("these exist:") && rig.read("task.agy").contains("a.txt")
     );
     assert!(!rig.home.join("planted").exists());
+}
+
+#[test]
+fn a_question_takes_one_answer_and_keeps_claims_separate_from_evidence() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request = json!({"action":"delegate", "mode":"write","provider":"codex","session":"s"});
+    let run = c.finish("FAKE=userquestion", request.clone());
+    assert_eq!(run["status"], "succeeded", "{run}");
+    let notes = &run["notes"];
+    assert_eq!(notes["reported_checks"], json!(["claimed passed"]));
+    assert_eq!(notes["unresolved"], json!(["runtime"]));
+    assert_eq!(notes["limitations"], json!(["no input"]));
+    assert_eq!(notes["suggested_next_steps"], json!(["retry"]));
+    assert!(run["verified"].is_null());
+    assert_eq!(notes["question"]["needs_user"], true);
+    let mut answer = json!({"action":"delegate","continue_run":run["id"],"session":"s","reply_to":notes["question"]["id"]});
+    assert!(
+        c.try_run("choose A", answer.clone()).unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("user must confirm")
+    );
+    answer["answer_confirmed"] = json!(true);
+    let child = c.finish("choose A", answer.clone());
+    assert_eq!(child["status"], "succeeded", "{child}");
+    drop(c);
+    let mut c = rig.serve();
+    let replay = c.try_run("choose A", answer.clone()).unwrap();
+    assert_eq!(replay["duplicate"], true);
+    assert_eq!(replay["run"]["id"], child["id"]);
+    let saved = c.call("agent.get", json!({"id":run["id"]})).unwrap();
+    let question = &saved["run"]["notes"]["question"];
+    assert_eq!(question["answered_by"], child["id"]);
+    assert!(question.get("answer_key").is_none());
+    assert!(c.try_run("choose B", answer.clone()).is_err());
+    answer["session"] = json!("another");
+    assert!(c.try_run("choose A", answer).is_err());
+    assert_eq!(rig.model_calls().len(), 2);
+
+    let other = c.finish("FAKE=question", request);
+    let technical = &other["notes"]["question"];
+    assert_eq!(technical["needs_user"], false);
+    let reply=c.finish("choose B",json!({"action":"delegate","session":"s","continue_run":other["id"],"reply_to":technical["id"]}));
+    assert_eq!(reply["status"], "succeeded");
 }
 
 #[test]
@@ -2053,6 +2099,15 @@ fn a_worker_that_ran_out_of_time_goes_on_with_its_files_and_conversation() {
         short["timeout_secs"] = json!(2);
         let first = c.finish("change it FAKE=editgate", short);
         assert_eq!(first["status"], "timed_out", "{first}");
+        let checkpoint = first["handoff"].as_str().unwrap();
+        assert!(
+            checkpoint.contains("patch kept") && checkpoint.contains("a.txt"),
+            "{first}"
+        );
+        assert_eq!(
+            first["route"].to_string().contains("handoff requested"),
+            matches!(provider, "pi" | "claude")
+        );
         assert_eq!(first["changed_files"], json!(["M\ta.txt"]));
 
         let id = first["id"].as_str().unwrap();
@@ -2060,6 +2115,11 @@ fn a_worker_that_ran_out_of_time_goes_on_with_its_files_and_conversation() {
         assert_eq!(
             (&run["status"], &run["provider"], &run["continues"]),
             (&json!("succeeded"), &json!(provider), &json!(id))
+        );
+        let prompt = given(&rig, provider);
+        assert!(
+            prompt.contains("Prior run status") && prompt.contains("patch kept"),
+            "{prompt}"
         );
         // One patch with both, against the files that the first one started from.
         assert_eq!(run["changed_files"], json!(["M\ta.txt", "A\tnew/b"]));

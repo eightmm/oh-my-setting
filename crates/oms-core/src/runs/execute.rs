@@ -2,7 +2,7 @@
 
 use super::{Call, DEPTH_ENV, Manager, Notice, PLACE, UNREAD, lock, wire_id};
 use crate::process::{End, Spec};
-use crate::provider::{Event, Job, Kind, classify};
+use crate::provider::{Billing, Event, Job, Kind, classify};
 use crate::store::Transcript;
 use crate::types::{
     Delivery, Failure, FailureKind, Finding, Mode, Result, RunRecord, RunStatus, Usage,
@@ -18,6 +18,32 @@ use tokio::sync::{mpsc, watch};
 const MAX_SUMMARY: usize = 6000;
 
 impl Manager {
+    fn request_checkpoint(&self, call: &Call<'_>) {
+        let text = "Time is nearly up. Finish now with a brief handoff: changes, checks, blockers and next step. Do not start more work.";
+        let Some(message) = call
+            .login
+            .kind
+            .message(text, &wire_id(call.id, "\0deadline"))
+        else {
+            return;
+        };
+        // This is a deadline for this attempt, never a user instruction to
+        // replay on a continuation. A full channel leaves user messages first.
+        let sent = lock(&self.live).get(call.id).is_some_and(|live| {
+            live.run.status == RunStatus::Running
+                && live
+                    .input
+                    .as_ref()
+                    .is_some_and(|tx| tx.try_send(message).is_ok())
+        });
+        if sent {
+            self.update(call.id, |r| {
+                r.route
+                    .push("handoff requested before timeout, receipt unknown".into())
+            });
+        }
+    }
+
     pub(super) async fn execute(
         &self,
         call: Call<'_>,
@@ -170,12 +196,16 @@ impl Manager {
             );
             prompt.push_str(&files.map_or(".".into(), |list| format!("; these exist:\n{list}")));
         }
-        let sandbox = call
-            .cached
-            .lock()
-            .await
-            .as_ref()
-            .and_then(|s| s.sandbox.clone());
+        let (sandbox, billing) = {
+            let status = call.cached.lock().await;
+            (
+                status.as_ref().and_then(|s| s.sandbox.clone()),
+                call.choice
+                    .model
+                    .billing
+                    .or_else(|| status.as_ref().map(|s| s.billing)),
+            )
+        };
         let limit = call
             .req
             .timeout_secs
@@ -243,6 +273,17 @@ impl Manager {
             self.feed(call.id, Some(input));
             more
         });
+        // A last instruction is useful only in the existing turn. Never start
+        // a follow-up, use a metered account or extend the deadline for it.
+        let mut warn = mode == Mode::Write
+            && call.req.paid.is_none()
+            && !call.login.account.metered
+            && matches!(billing, Some(Billing::Subscription | Billing::Local))
+            && limit >= 2
+            && more.is_some();
+        let lead = Duration::from_secs((limit / 10).clamp(1, 30));
+        let checkpoint = tokio::time::sleep(spec.timeout.saturating_sub(lead));
+        tokio::pin!(checkpoint);
         let run = process::run_fed(
             spec,
             more,
@@ -276,6 +317,12 @@ impl Manager {
             loop {
                 tokio::select! {
                     exit = &mut run => break exit,
+                    () = &mut checkpoint, if warn && !halting => {
+                        warn = false;
+                        if !self.stopping(call.id) {
+                            self.request_checkpoint(&call);
+                        }
+                    }
                     // A dropped sender means the owner is gone.
                     _ = cancelled.wait_for(|c| *c), if !halting => {
                         halting = true;
@@ -410,6 +457,7 @@ impl Collector<'_> {
             self.earlier.push_str(std::mem::take(&mut self.text).trim());
             self.earlier.push_str("\n\n");
         }
+        let declined = matches!(event, Event::Declined(_));
         match event {
             Event::Session(session) if !session.is_empty() => {
                 manager.update(id, |run| run.provider_session = Some(session));
@@ -419,12 +467,16 @@ impl Collector<'_> {
                 manager.update(id, |run| run.served_model = Some(model));
             }
             Event::Session(_) | Event::Served(_) => {}
-            Event::Received(wire) => {
+            Event::Received(wire) | Event::Declined(wire) => {
                 manager.update(id, |run| {
                     let told = run.instructions.iter_mut();
                     let mut told = told.filter(|t| wire_id(id, &t.key) == wire);
                     if let Some(told) = told.next().filter(|t| t.delivery == Delivery::Sent) {
-                        told.delivery = Delivery::Acknowledged;
+                        told.delivery = if declined {
+                            Delivery::Rejected
+                        } else {
+                            Delivery::Acknowledged
+                        };
                     }
                 });
             }
@@ -599,8 +651,45 @@ static FINDING: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static pattern")
 });
 
+/// Optional labels work across plain-text and streamed CLI replies. Keep
+/// each list bounded independently. Only the final line can open a question.
+fn notes(id: &str, text: &str) -> Option<crate::types::WorkerNotes> {
+    use crate::types::{WorkerNotes, WorkerQuestion};
+    let mut notes = WorkerNotes::default();
+    for line in text.lines().map(str::trim) {
+        let Some((label, value)) = line.split_once(": ") else {
+            continue;
+        };
+        let items = match label {
+            "Check" => &mut notes.reported_checks,
+            "Unresolved" => &mut notes.unresolved,
+            "Limit" => &mut notes.limitations,
+            "Next" => &mut notes.suggested_next_steps,
+            _ => continue,
+        };
+        if items.len() < 4 {
+            items.push(scrub::head(value, 256).to_owned());
+        }
+    }
+    let last = text.trim().lines().next_back().unwrap_or_default().trim();
+    if let Some((kind, question)) = last.split_once(": ")
+        && matches!(kind, "Question (technical)" | "Question (user)")
+        && (1..=512).contains(&question.trim().len())
+    {
+        notes.question = Some(WorkerQuestion {
+            id: format!("{id}-q1"),
+            text: question.trim().into(),
+            needs_user: kind == "Question (user)",
+            answered_by: None,
+            answer_key: None,
+        });
+    }
+    (notes != WorkerNotes::default()).then_some(notes)
+}
+
 /// Derives the short fields from the report. The full text stays available.
 fn describe(run: &mut RunRecord, text: &str) {
+    run.notes = notes(&run.id, text);
     run.summary = if text.len() <= MAX_SUMMARY {
         text.into()
     } else {

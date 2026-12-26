@@ -186,7 +186,7 @@ impl Rig {
             "claude -p",
             "agy --input-format",
             "kiro-cli chat --v3",
-            "pi --mode json",
+            "pi --mode rpc --no-approve --no-session",
         ];
         calls
             .lines()

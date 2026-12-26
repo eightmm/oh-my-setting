@@ -367,6 +367,12 @@ pub fn view(run: &RunRecord) -> Value {
     let mut row = serde_json::to_value(run).unwrap_or_default();
     if let Some(map) = row.as_object_mut() {
         map.remove("owner");
+        if let Some(question) = map
+            .get_mut("notes")
+            .and_then(|n| n["question"].as_object_mut())
+        {
+            question.remove("answer_key");
+        }
         map.remove("child");
         map.remove("patch_identity");
         if let Some(items) = map.get_mut("instructions").and_then(Value::as_array_mut) {
@@ -382,6 +388,9 @@ pub fn view(run: &RunRecord) -> Value {
         map.remove("local_config");
         map.remove("pending_verify");
         map.insert("verify_pending".into(), run.pending_verify.is_some().into());
+        if let Some(note) = run.checkpoint() {
+            map.insert("handoff".into(), note.into());
+        }
         map.insert("task".into(), crate::scrub::head(&run.task, 400).into());
     }
     row

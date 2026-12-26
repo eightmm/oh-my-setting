@@ -221,6 +221,14 @@ export interface Run {
 	verified?: { command: string; passed: boolean; exit_code: number | null; tail: string; hint?: string };
 	/** The requested check has no result. Older cores omit this. */
 	verify_pending?: boolean;
+	handoff?: string;
+	notes?: {
+		reported_checks: string[];
+		unresolved: string[];
+		limitations: string[];
+		suggested_next_steps: string[];
+		question: { id: string; text: string; needs_user: boolean; answered_by: string | null } | null;
+	};
 	/** What the caller added while it was queued or at work, and how far each got; absent from a core built before they were added, which Pi can keep over /reload. */
 	instructions?: { key: string; text: string; delivery: Delivery; at: number }[];
 	/** The `seq` of the last entry of its event log; absent from a core built before the log. */
@@ -446,6 +454,9 @@ export interface RunRequest {
 	mode?: Run["mode"];
 	timeout_secs?: number;
 	continue_run?: string;
+	reply_to?: string;
+	/** Set by a user dialog, never a tool argument. */
+	answer_confirmed?: boolean;
 	base?: string;
 	/** For a write run: a command run in its copy afterwards. */
 	verify?: string;
