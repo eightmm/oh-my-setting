@@ -320,4 +320,57 @@ move=$home/upgrade
     grep -qx other "$cfg/oms/other"
     grep -qx 'tmux = false' "$cfg/oms/config.toml"
 )
+
+# Concurrent user edits to settings.json during a failed package install/upgrade
+# must never be overwritten by rollback or claimed as OMS-owned.
+concurrent=$home/concurrent
+(
+    export HOME=$concurrent TMUX_TMPDIR=$concurrent
+    bin=$concurrent/.local/bin fake=$concurrent/fakebin
+    settings=$concurrent/.pi/agent/settings.json owned=$concurrent/.local/state/oms/packages
+    mkdir -p "$bin" "$fake" "$concurrent/.pi/agent" "$concurrent/.local/state/oms"
+    cp "$binary" "$bin/oms"
+    cat >"$fake/pi" <<'EOF'
+#!/bin/sh
+echo "pi $*" >>"$HOME/calls"
+if [ "$1" = install ] && [ "$2" = "npm:pi-mobile@0.4.0" ] && [ -f "$HOME/concurrent.json" ]; then
+    cp "$HOME/concurrent.json" "$HOME/.pi/agent/settings.json"
+    echo "npm error network request failed" >&2
+    exit 1
+fi
+exit 0
+EOF
+    chmod +x "$fake/pi"
+    PATH=$fake:$bin:$(dirname "$(command -v node)"):/usr/bin:/bin
+    user_edit='{"packages":["npm:pi-mobile@0.2.0"],"keep":"user"}'
+    # 1. Fresh install fails while the user concurrently adds their own version.
+    echo '{"packages":[]}' >"$settings"
+    printf '%s\n' "$user_edit" >"$concurrent/concurrent.json"
+    out=$(scripts/install.sh --with mobile) && exit 1
+    grep -q '^mobile: not installed (settings\.json changed concurrently; left alone): ' <<<"$out"
+    [ "$(cat "$settings")" = "$user_edit" ]
+    refute test -e "$owned"
+    refute grep -q '^pi remove' "$concurrent/calls"
+    grep -q '^mobile: not installed by this script; left alone$' < <(scripts/install.sh --without mobile)
+    [ "$(cat "$settings")" = "$user_edit" ]
+    # 2. Upgrade fails while the user concurrently edits settings.json to their own version.
+    rm -f "$concurrent/calls"
+    echo '{"packages":["npm:pi-mobile@0.3.0"]}' >"$settings"
+    echo 'npm:pi-mobile@0.3.0' >"$owned"
+    out=$(scripts/install.sh --with mobile) && exit 1
+    grep -q '^mobile: not installed (settings\.json changed concurrently; left alone): ' <<<"$out"
+    [ "$(cat "$settings")" = "$user_edit" ]
+    refute test -e "$owned"
+    refute grep -q '^pi install npm:pi-mobile@0\.3\.0' "$concurrent/calls"
+    refute grep -q '^pi remove' "$concurrent/calls"
+    # 3. Install fails while settings.json concurrently becomes invalid JSON.
+    rm -f "$concurrent/calls"
+    echo '{"packages":[]}' >"$settings"
+    echo '{broken' >"$concurrent/concurrent.json"
+    out=$(scripts/install.sh --with mobile) && exit 1
+    grep -q '^mobile: not installed (settings\.json is not valid JSON; left alone): ' <<<"$out"
+    [ "$(cat "$settings")" = '{broken' ]
+    grep -qx 'npm:pi-mobile@0.4.0' "$owned"
+    refute grep -q '^pi remove' "$concurrent/calls"
+)
 echo "install lifecycle ok"

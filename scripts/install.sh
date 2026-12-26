@@ -109,7 +109,7 @@ broken() { pi --help --offline 2>&1 >/dev/null </dev/null | grep 'Failed to load
 quiet() { NPM_CONFIG_IGNORE_SCRIPTS=true pi "$@" >/dev/null 2>&1 </dev/null || true; }
 record() { # the sources of npm:NAME that are ours, none to forget it: record npm:NAME [LINES]
     local keep new
-    mkdir -p "$state"
+    mkdir -p "${owned%/*}"
     keep=$(grep -vF -- "$1@" "$owned" 2>/dev/null || true)
     new=$(mktemp "$owned.XXXXXXXX")
     { [ -z "$keep" ] || echo "$keep"; [ -z "${2-}" ] || echo "$2"; } >"$new"
@@ -123,9 +123,21 @@ versioned() { # npm:NAME@VERSION
         if (p.name !== process.argv[2] || p.version !== process.argv[3]) process.exit(1)' \
         "$agent/npm/node_modules/${name#npm:}/package.json" "${name#npm:}" "${1##*@}" 2>/dev/null
 }
+# Read back a failed package operation before each rollback step. Pi acts by
+# name, so even an extra entry for that name must stop the rollback.
+rollback_entry() {
+    now=$(listed "$name") || {
+        echo "$label: not installed (settings.json is not valid JSON; left alone): $why"; return 1
+    }
+    case $now in
+        "" | "$src" | "$have") return 0 ;;
+    esac
+    record "$name"
+    echo "$label: not installed (settings.json changed concurrently; left alone): $why"; return 1
+}
 # Settings say what exists; $owned says what is ours.
 package() { # with|without SOURCE LABEL
-    local act=$1 src=$2 label=$3 name=${2%@*} have mine before log why
+    local act=$1 src=$2 label=$3 name=${2%@*} have mine before log why now
     mine=$(grep -F -- "$name@" "$owned" 2>/dev/null || true)
     have=$(listed "$name") || { echo "$label: settings.json is not valid JSON; left alone"; failed=1; return; }
     if [ "$act" = without ] && [ -z "$mine" ]; then echo "$label: not installed by this script; left alone"; return; fi
@@ -155,7 +167,8 @@ package() { # with|without SOURCE LABEL
     fi
     if [ "$act" = without ]; then
         quiet remove "$name" --no-approve
-        if [ -n "$(listed "$name")" ]; then echo "$label: could not remove $have"; failed=1; return; fi
+        now=$(listed "$name") || { echo "$label: settings.json is not valid JSON; left alone"; failed=1; return; }
+        if [ -n "$now" ]; then echo "$label: could not remove $have"; failed=1; return; fi
         record "$name"; echo "$label: removed ${have:-$name}"; return
     fi
     before=$(broken)
@@ -174,16 +187,21 @@ package() { # with|without SOURCE LABEL
         why=${why:-pi install failed}
     fi
     if [ -n "$why" ]; then # back to what was there
-        [ -z "$have" ] || quiet install "$have" --no-approve
+        failed=1
+        rollback_entry || return 0
+        if [ -n "$have" ]; then
+            quiet install "$have" --no-approve
+            rollback_entry || return 0
+        fi
         # Nothing to go back to, or it is gone: a Pi that starts comes first.
         # Without --no-approve Pi can load the rejected extension for project trust.
-        case $(listed "$name") in
+        case $now in
             "" | "$src") quiet remove "$name" --no-approve ;;
             "$have") versioned "$have" || quiet remove "$name" --no-approve ;;
         esac
-        have=$(listed "$name") || true
-        record "$name" "$have"
-        echo "$label: not installed${have:+, $have stays}: $why"; failed=1; return
+        rollback_entry || return 0
+        record "$name" "$now"
+        echo "$label: not installed${now:+, $now stays}: $why"; return
     fi
     record "$name" "$src"
     if [ -n "$have" ]; then echo "$label: upgraded from $have to $src"; else echo "$label: installed $src"; fi
