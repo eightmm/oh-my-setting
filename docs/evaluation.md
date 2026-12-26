@@ -1041,10 +1041,10 @@ The first GPU is of the workstation itself, reached over a private OpenSSH serve
 address; another program held half of its memory and used 0% of it. No second general GPU server
 and no second cluster was tried.
 
-On the cluster (Slurm 23.11) one job prepared the numbers on a CPU partition in 2.0 s and left them in
-`$OMS_SCRATCH`; a second one took them on a GPU node in 38 ms. Its 7 files came when it ended, with
-equal checksums, and `oms bench --from` took the four numbers from them. The first GPU job had waited
-20 minutes in the queue and ran for 28 s.
+On the cluster (Slurm 23.11) one job prepared the numbers on a CPU partition in 2.0 s and left them
+in `$OMS_SCRATCH`; a second one took them on a GPU node in 38 ms. Its 7 files came by themselves,
+with equal checksums, when it was attached after its end, and `oms bench --from` took the four
+numbers from them. The first GPU job had waited 20 minutes in the queue and ran for 28 s.
 
 Tried against the loopback server, each with what was expected:
 
@@ -1069,8 +1069,10 @@ calls of the last three rows and `--version` were repeated 10 to 40 times a roun
 | `oms machines` in a project with ten or more earlier runs | 2.4 ms | 30 ms |
 
 `oms machines` now also lists the last ten runs of the project and compares each with the files
-here, which takes about a dozen calls of Git and no connection. What `oms_machines` returns grew from 1,008 to
-1,395 characters for ten runs, and from 1,022 to 1,409 for a hundred: at most 20 are listed.
+here, which takes about a dozen calls of Git and no connection. The 30 ms are of a project with 300
+files; it is 47 ms in this repository and 84 ms with 20,000 files. The list in what `oms_machines`
+returns grew from 1,008 to 1,395 characters for ten runs, and from 1,022 to 1,409 for a hundred, as
+ten are named and the rest counted; the how-to before it grew from 867 to 1,189.
 
 ## Not measured
 

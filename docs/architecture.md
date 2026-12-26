@@ -1319,7 +1319,7 @@ What the core enforces:
   refuses waits for the reset as every queued run does; it is never paid instead. If the
   process that holds such a run ends, a core whose config could pay does not start it again:
   it ends as interrupted, and the originating session is told why. An
-  `after_run` that waits for a remote run looks at its machine at most every two minutes, with the
+  `after_run` that waits for a remote run looks at its machine at most every four minutes, with the
   reading that every session shares: with Pi closed nobody else would see its end.
 - The task is the stored words only. What an event said (check names, logs, comments) is never
   part of it. A CI event needs a pushed matching commit and a reading without a lookup error.
