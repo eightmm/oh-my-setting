@@ -4876,15 +4876,20 @@ fn a_goal_binds_remote_evidence_to_its_launcher_and_verified_report() {
     assert!(rig.model_calls().is_empty());
 }
 
-#[test]
-fn request_usage_counts_an_ssh_duration_once_and_keeps_old_gpu_rows() {
+pub(crate) fn collected_job(root: &str) -> (Rig, Value) {
     let rig = rig();
     results(&rig, &["out"]);
     symlink(env!("CARGO_BIN_EXE_oms"), rig.home.join("bin/oms")).unwrap();
-    let root = "a".repeat(32);
-    let mut server = rig.serve();
     let command = json!({"command":"oms on lab -- 'mkdir out; echo ok > out/file'", "cwd":rig.repo, "request_root":root,
         "env":{"HOME":rig.home,"PATH":format!("{}/bin:/usr/bin:/bin",rig.home.display())}});
+    (rig, command)
+}
+
+#[test]
+fn request_usage_counts_an_ssh_duration_once_and_keeps_old_gpu_rows() {
+    let root = "a".repeat(32);
+    let (rig, command) = collected_job(&root);
+    let mut server = rig.serve();
     let started = server.call("job.start", command).unwrap();
     let job = server.wait(started["run"]["id"].as_str().unwrap());
     assert_eq!(job["status"], "succeeded", "{job}");
