@@ -585,8 +585,8 @@ export default function oms(pi: ExtensionAPI): void {
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
-			id: Type.Optional(Type.String({ description: "An earlier run" })),
-			reply_to: Type.Optional(Type.String({ description: "Question ID to answer" })),
+			id: Type.Optional(Type.String({ description: "Run ID" })),
+			reply_to: Type.Optional(Type.String()),
 			provider: Type.Optional(
 				Type.String({ description: "Auto if omitted. Paid on request" }),
 			),
