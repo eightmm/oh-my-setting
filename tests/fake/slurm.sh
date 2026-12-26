@@ -8,6 +8,7 @@
 # names only jobs that wait or run, as Slurm does without -t, and with `-t all` also
 # those that ended, with their submit time, reason and directory. `sbatch --late` makes the
 # job and `--slow` does not, and both say that the answer took too long.
+# N.errors names the file of its errors when it has one of its own.
 # N.start says when it last started and
 # N.end when it ended, or what Slurm expects of both; N.lag holds the submit time and state that
 # the accounting still names, as before it has recorded a rerun.
@@ -52,7 +53,7 @@ squeue)
 		task=${id#*_} raw=$id
 		[ "$task" != "$id" ] || task=N/A
 		[ "$task" = N/A ] || raw=${id%_*}0$task
-		printf '%s\037' "${id%_*}" "$task" "$raw" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" "$submitted" "$started" "$ended" "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "a job"
+		printf '%s\037' "${id%_*}" "$task" "$raw" N/A "$state" gpu 1 0 2 "$tres" N/A N/A N/A 0:05 "$limit" "$submitted" "$started" "$ended" "$code" "$(cat account 2>/dev/null || echo acct)" "$reason" "$dir" "$dir/slurm-%j.out" "$(cat "$id.errors" 2>/dev/null || echo "$dir/slurm-%j.out")" "a job"
 		echo
 	done
 	printf 'broken\nname\n'

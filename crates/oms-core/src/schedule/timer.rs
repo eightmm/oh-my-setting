@@ -13,9 +13,7 @@ use std::{
 pub(crate) fn hand_over() -> std::io::Result<()> {
     let exe = program().ok_or_else(|| std::io::Error::other("cannot locate oms"))?;
     let mut tick = tokio::process::Command::new(exe);
-    tick.args(["schedule", "tick"])
-        .env_clear()
-        .envs(billing::unit_env(process::own_env().into_iter()));
+    tick.args(["schedule", "tick"]).env_clear().envs(tick_env());
     tick.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -23,6 +21,17 @@ pub(crate) fn hand_over() -> std::io::Result<()> {
     let mut child = tick.spawn()?;
     tokio::spawn(async move { child.wait().await });
     Ok(())
+}
+
+/// What a tick gets: also where `ssh` asks for its keys, to look at a remote run. No worker
+/// inherits that.
+fn tick_env() -> Vec<(String, String)> {
+    let own = process::own_env();
+    let agent = own.iter().find(|(name, _)| name == "SSH_AUTH_SOCK");
+    let agent = agent.cloned();
+    let mut env = billing::unit_env(own.into_iter());
+    env.extend(agent);
+    env
 }
 
 /// The transient systemd timer of this state directory, as systemd says now.
@@ -85,7 +94,7 @@ pub fn arm(store: &Store) -> Option<String> {
         return None;
     }
     let exe = program()?;
-    let mut env = billing::unit_env(process::own_env().into_iter());
+    let mut env = tick_env();
     // Proxy URLs can contain credentials. Unlike a direct handover, systemd
     // retains the values of --setenv names in the transient unit.
     env.retain(|(name, _)| !name.ends_with("_PROXY") && !name.ends_with("_proxy"));

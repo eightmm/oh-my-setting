@@ -3505,7 +3505,7 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
     ]);
     let shown = String::from_utf8(doctor.output().unwrap().stdout).unwrap();
     assert!(
-        shown.contains("min ago") && !shown.contains("not read yet"),
+        shown.contains(" s ago") && !shown.contains("not read yet"),
         "{shown}"
     );
     // `status` asks anew whatever is kept, and `doctor`, from another terminal, shows
@@ -3552,7 +3552,7 @@ fn sessions_share_what_one_of_them_read_about_the_providers() {
         .output();
     let read = String::from_utf8(doctor.unwrap().stdout).unwrap();
     assert!(
-        read.contains("min ago") && !read.contains("not read yet"),
+        read.contains(" s ago") && !read.contains("not read yet"),
         "{read}"
     );
     // Only its own look at Pi as a tool.
