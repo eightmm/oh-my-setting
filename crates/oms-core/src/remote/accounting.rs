@@ -536,6 +536,7 @@ async fn ask(
                 && job.submitted_at == row.submitted_at
                 && row.directory == job.directory
             {
+                row.allocated_gpu_seconds = job.allocated_gpu_seconds.or(row.allocated_gpu_seconds);
                 row.derived_exit = job.derived_exit;
                 row.failed_steps = job.failed_steps;
             }

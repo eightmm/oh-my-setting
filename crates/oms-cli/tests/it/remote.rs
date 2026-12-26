@@ -4673,6 +4673,71 @@ fn a_goal_binds_remote_evidence_to_its_launcher_and_verified_report() {
 }
 
 #[test]
+fn request_usage_replaces_a_slurm_allocation_after_requeue() {
+    let rig = rig();
+    cluster(&rig);
+    symlink(env!("CARGO_BIN_EXE_oms"), rig.home.join("bin/oms")).unwrap();
+    let root = "b".repeat(32);
+    let mut server = rig.serve();
+    let request = json!({"command":"oms on lab --submit -- --gpus=1 --array=0-1 --time=1:00:00 job.sh",
+        "cwd":rig.repo, "request_root":root,
+        "env":{"HOME":rig.home,"PATH":format!("{}/bin:/usr/bin:/bin",rig.home.display())}});
+    let job = server.call("job.start", request).unwrap();
+    let launch = server.wait(job["run"]["id"].as_str().unwrap());
+    assert_eq!(launch["status"], "succeeded", "{launch}");
+    drop(server);
+    let running = rig.json(&["machines"]);
+    let id = running["running"][0]["id"].as_str().unwrap();
+    let usage = || rig.json(&["status", "--usage", "--request", &root]);
+    let pending = usage();
+    assert_eq!(pending["remote_runs"], 1, "{pending}");
+    assert_eq!(pending["remote_missing_gpu_seconds"], 1);
+    assert_eq!(pending["remote_gpu_seconds"], Value::Null);
+    // The launcher can already have rotated out when the cluster reports results.
+    fs::remove_dir_all(
+        rig.home
+            .join(".local/state/oms/runs")
+            .join(launch["id"].as_str().unwrap()),
+    )
+    .unwrap();
+    let row = rig.read("far/slurm/101").replace("PENDING", "COMPLETED");
+    let submitted: i64 = row.lines().nth(7).unwrap().parse().unwrap();
+    fs::remove_file(rig.home.join("far/slurm/101")).unwrap();
+    for task in ["101_0", "101_1"] {
+        rig.put(&format!("far/slurm/{task}"), &row);
+        rig.put(&format!("far/slurm/{task}.gone"), "");
+    }
+    for _ in 0..2 {
+        assert!(rig.cli(&["attach", id]).status.success());
+    }
+    let done = usage();
+    assert_eq!(done["remote_gpu_seconds"], 10, "{done}");
+    assert_eq!(done["remote_missing_gpu_seconds"], 0);
+    assert_eq!(done["jobs"], 1);
+    assert_eq!(done["workers"], 0);
+    assert_eq!(done["main_and_workers"], pending["main_and_workers"]);
+    // A new attempt with one incomplete allocation invalidates the whole total.
+    set(&rig, "101_1", 8, &(submitted + 1).to_string());
+    rig.put("far/slurm/101_1.bare", "");
+    assert!(rig.cli(&["attach", id]).status.success());
+    let unknown = usage();
+    assert_eq!(unknown["remote_gpu_seconds"], Value::Null, "{unknown}");
+    assert_eq!(unknown["remote_missing_gpu_seconds"], 1);
+    fs::remove_file(rig.home.join("far/slurm/101_1.bare")).unwrap();
+    set(&rig, "101_1", 8, &(submitted + 2).to_string());
+    set(&rig, "101_1", 3, "0");
+    assert!(rig.cli(&["attach", id]).status.success());
+    let latest = usage();
+    assert_eq!(latest["remote_gpu_seconds"], 5, "{latest}");
+    assert_eq!(latest["remote_runs"], 1);
+    assert_eq!(
+        rig.json(&["status", "--usage", "--request", &"d".repeat(32)])["remote_runs"],
+        0
+    );
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
 fn a_goal_rejects_unfinished_and_requeued_slurm_children() {
     let rig = rig();
     cluster(&rig);

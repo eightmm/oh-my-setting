@@ -486,8 +486,17 @@ A null count is unknown. Reported sums can be partial when a provider omitted
 usage, a write failed, results are still pending or older rows rotated out.
 Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
 The wall time spans the retained events. Queue and execution times sum across
-parallel runs with one-second resolution. Commands started outside Pi, remote
-GPU time and the portion of a turn spent integrating code are not measured here.
+parallel runs with one-second resolution. The time spent integrating code within
+a turn is not measured separately.
+
+`remote_runs` counts remote commands launched from tracked Pi background jobs
+in the same directory. `remote_gpu_seconds` sums reported Slurm allocations
+(GPUs × elapsed seconds per task), not device utilization or billing. Only the
+latest observed attempt of each remote run counts. A requeue replaces the old
+reading. `remote_missing_gpu_seconds` counts runs without a usable measurement,
+including plain SSH, pending jobs and incomplete task lists. The sum is null if
+none were measured. Remote runs do not add workers, tokens or local execution
+time. A standalone `oms on` outside a tracked job has no request to charge.
 
 Optional `[limits.request]` thresholds apply before starting another worker or
 provider attempt in the same request. Every core reserves under the same ledger

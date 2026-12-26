@@ -22,6 +22,9 @@ pub struct Job {
     pub cpus: u64,
     /// Of one task. None when the cluster does not count them.
     pub gpus: Option<u64>,
+    /// Only explicit allocated GPUs and reported runtime of one ended task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allocated_gpu_seconds: Option<u64>,
     /// The kind Slurm names, as `a100`; none where it names none. Records written
     /// before it was kept have none.
     #[serde(default)]
@@ -128,6 +131,11 @@ impl Job {
         let over = began && phase != Phase::Running;
         self.started_at = started.parse().ok().filter(|_| began);
         self.ended_at = ended.parse().ok().filter(|_| over);
+        if over && self.tasks() == 1 {
+            self.allocated_gpu_seconds = self
+                .gpus
+                .and_then(|n| n.checked_mul(seconds(&self.elapsed)?));
+        }
         self
     }
     /// How many tasks one row stands for, as in `1-3,7%2`.
@@ -304,7 +312,7 @@ pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
             partition: plain(partition),
             nodes,
             cpus: cpus.parse().unwrap_or(0),
-            gpus: gpus.or((!asked).then_some(0)),
+            gpus,
             gpu_type: gpu_type(&[tres, node, whole, each]),
             memory: counted(tres, "mem").map(plain),
             elapsed: plain(elapsed),
@@ -315,6 +323,8 @@ pub fn listed(text: &str) -> Result<(Vec<Listed>, usize), String> {
             ..Job::default()
         }
         .timed(started, ended);
+        // No GPU request can count as zero for placement, not as measured usage.
+        job.gpus = job.gpus.or((!asked).then_some(0));
         if job.phase() == Phase::Waiting {
             job.reason = known(reason);
         } else if !job.live() {
@@ -870,6 +880,8 @@ mod tests {
             (wait.gpus, wait.limit, wait.tasks()),
             (Some(2), Some(93_600), 1)
         );
+        assert_eq!(wait.allocated_gpu_seconds, None);
+        assert_eq!((task.gpus, task.allocated_gpu_seconds), (Some(0), None));
         assert_eq!(wait.reason.as_deref(), Some("Resources"));
         let file = wait.output.as_deref();
         assert_eq!(file, Some("/work/logs/name with|pipe-18.out"));
