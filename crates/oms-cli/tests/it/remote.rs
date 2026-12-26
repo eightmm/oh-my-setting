@@ -4500,6 +4500,59 @@ fn placement_reports_observed_phases_only_for_the_matching_run_and_attempt() {
 }
 
 #[test]
+fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
+    let rig = rig();
+    results(&rig, &["out"]);
+    let command = "mkdir -p out; echo ok > out/file";
+    let run = |command| {
+        let started = rig.cli(&["on", "lab", "--", command]);
+        assert!(started.status.success(), "{started:?}");
+        id(&started)
+    };
+    let history = || {
+        let all = rig.json(&["jobs", "--cpus", "1", "--local"]);
+        let fit = all["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "lab")
+            .unwrap();
+        fit["timing"]["history"].clone()
+    };
+    run("true");
+    rig.put("repo/a.txt", "other version\n");
+    run(command);
+    rig.put("repo/a.txt", "measured version\n");
+    let mut ids = Vec::new();
+    for n in [3, 7, 5] {
+        let id = run(command);
+        let path = format!(".local/state/oms/runs/{id}/run.json");
+        let mut r: Value = serde_json::from_str(&rig.read(&path)).unwrap();
+        r["remote"]["transfer_ms"] = json!(n * 1000);
+        rig.put(&path, &r.to_string());
+        ids.push(id);
+        let data = history();
+        assert_eq!(data["transfer"]["samples"], ids.len(), "{data}");
+        if ids.len() < 3 {
+            assert!(data["transfer"]["range_secs"].is_null());
+        }
+    }
+    let data = history();
+    assert_eq!(data["transfer"]["range_secs"], json!([3, 7]));
+    assert_eq!(data["collection"]["samples"], 3);
+    assert!(data["latest_at"].is_number());
+    fs::remove_file(
+        rig.home
+            .join(format!(".local/state/oms/remote/files/{}.json", ids[0])),
+    )
+    .unwrap();
+    let fewer = history();
+    assert_eq!(fewer["transfer"], data["transfer"]);
+    assert_eq!(fewer["collection"]["samples"], 2);
+    assert!(fewer["collection"]["range_secs"].is_null());
+}
+
+#[test]
 fn the_workstation_is_an_optional_execution_candidate_without_ssh() {
     let rig = rig();
     rig.config("");

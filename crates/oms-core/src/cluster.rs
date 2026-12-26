@@ -704,6 +704,24 @@ pub struct Timing {
     pub execution_secs: Option<i64>,
     pub collection_secs: Option<i64>,
     pub example: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    history: Option<History>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct History {
+    latest_at: i64,
+    preparation: Range,
+    transfer: Range,
+    queue: Range,
+    execution: Range,
+    collection: Range,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct Range {
+    samples: usize,
+    range_secs: Option<[i64; 2]>,
 }
 
 impl Timing {
@@ -732,6 +750,82 @@ impl Timing {
             }
         }
         timing
+    }
+
+    /// Evidence about the example, not a prediction for an unspecified task.
+    /// `there` already selects one machine and repository, newest first.
+    fn history<'a>(
+        &self,
+        store: &Store,
+        last: &remote::Record,
+        there: impl Iterator<Item = &'a remote::Record>,
+    ) -> Option<History> {
+        if self.example.is_none()
+            || last.tree.is_none()
+            || last.computer.is_none()
+            || last.command.len() >= scrub::COMMAND_BYTES - 3
+            || last.command.contains(scrub::MARK)
+            || last.dataset.as_ref().is_some_and(|d| !d.checked)
+            || last
+                .slurm
+                .as_ref()
+                .is_some_and(|s| !s.complete_rows() || s.rows.len() != 1)
+        {
+            return None;
+        }
+        let matches = |r: &&remote::Record| {
+            r.progress == Progress::Ended(0)
+                && r.tree == last.tree
+                && r.command == last.command
+                && r.device == last.device
+                && r.computer == last.computer
+                && r.inside == last.inside
+                && r.dataset == last.dataset
+                && r.requirements == last.requirements
+                && r.results == last.results
+                && r.required == last.required
+                && r.results_max_mb == last.results_max_mb
+                && match (&last.slurm, &r.slurm) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) if b.complete_rows() && b.rows.len() == 1 => {
+                        let (a, b) = (&a.rows[0], &b.rows[0]);
+                        a.partition == b.partition
+                            && a.cpus == b.cpus
+                            && a.nodes == b.nodes
+                            && a.gpus == b.gpus
+                            && a.gpu_type == b.gpu_type
+                            && a.memory == b.memory
+                            && a.limit == b.limit
+                    }
+                    _ => false,
+                }
+        };
+        let previous: Vec<_> = there
+            .filter(matches)
+            .take(7)
+            .map(|r| Self::remote(store, r.slurm.is_some(), Some(r)))
+            .collect();
+        let range = |phase: fn(&Self) -> Option<i64>| {
+            let values: Vec<_> = std::iter::once(self)
+                .chain(&previous)
+                .filter_map(phase)
+                .collect();
+            let samples = values.len();
+            let range_secs = (samples >= 3)
+                .then(|| [*values.iter().min().unwrap(), *values.iter().max().unwrap()]);
+            Range {
+                samples,
+                range_secs,
+            }
+        };
+        Some(History {
+            latest_at: last.started_at,
+            preparation: range(|t| t.preparation_secs),
+            transfer: range(|t| t.transfer_secs),
+            queue: range(|t| t.queue_secs),
+            execution: range(|t| t.execution_secs),
+            collection: range(|t| t.collection_secs),
+        })
     }
 }
 
@@ -854,6 +948,9 @@ fn earlier(store: &Store, fit: &mut Fit, place: &str, records: &[remote::Record]
     });
     if let Some(timing) = &mut fit.timing {
         *timing = Timing::remote(store, timing.queue_secs.is_none(), ended.map(|(r, _)| r));
+        if let Some((r, 0)) = ended {
+            timing.history = timing.history(store, r, there);
+        }
     }
     let Some((r, code)) = ended else { return };
     let took = match r.ran_for() {
