@@ -1,6 +1,8 @@
 //! A measured number tied to the code that gave it, and what it is compared with.
 //! One file of records per project, in the state directory.
 use crate::{
+    cluster::is_kind,
+    projects::ago,
     remote, scrub, slurm,
     store::{Store, write_atomic},
     types::{Failure, Result},
@@ -401,11 +403,13 @@ fn mark_not_finite(text: &str) -> String {
     out
 }
 
-/// Extract the references and the metric from a single read of the same report.
+/// Extract the references and the metric from a single read of the same report. `own`
+/// is whether the run itself wrote it.
 pub fn meta(
     path: &Path,
     record: &mut Record,
     picks: &[(String, String)],
+    own: bool,
 ) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
     let shown = path.display();
     let text = std::fs::read_to_string(path)
@@ -413,8 +417,8 @@ pub fn meta(
     let invalid = |why: String| format!("{shown} {why}: no value recorded");
     let json = parse_meta(&text).map_err(invalid)?;
     let fields = read_fields(&json, &record.metric, picks).map_err(invalid)?;
-    // With --from, a local file is not proof of a remote run's identity.
-    if record.from.is_none() {
+    // A file of elsewhere is not proof of a remote run's identity.
+    if own {
         let id = |key: &str| {
             json[key]
                 .as_str()
@@ -442,11 +446,15 @@ pub fn stamp(path: &Path) -> Option<(i64, i64, u64, u64)> {
     Some((m.mtime(), m.mtime_nsec(), m.size(), m.ino()))
 }
 
-/// The tree of a commit that is here, so that code here and elsewhere compares.
-pub async fn tree_of(cwd: &Path, commit: &str) -> Option<String> {
-    workspace::tree(&workspace::root(cwd).await?, commit)
-        .await
-        .ok()
+/// The trees of commits, none for one that is not here, so that code here and elsewhere
+/// compares.
+pub async fn trees(cwd: &Path, commits: &[&str]) -> Vec<Option<String>> {
+    let names: String = commits.iter().map(|c| format!("{c}^{{tree}}\n")).collect();
+    let args = ["cat-file", "--batch-check=%(objectname)"];
+    let said = workspace::git_with(cwd, &args, &[], names.into_bytes()).await;
+    let said = said.unwrap_or_default();
+    let mut said = said.lines().map(|l| (!l.contains(' ')).then(|| l.into()));
+    commits.iter().map(|_| said.next().flatten()).collect()
 }
 
 /// The project's name and the key of its file, the same as for its copies elsewhere.
@@ -607,7 +615,7 @@ pub fn disagreements(r: &Record) -> Vec<String> {
         ));
     }
     if let (Some(kind), Some(said)) = (&r.gpu_type, given("gpu_model"))
-        && !said.eq_ignore_ascii_case(kind)
+        && !is_kind(said, kind)
     {
         out.push(format!(
             "gpu_model {said} was given; Slurm gave the job {kind}"
@@ -1100,7 +1108,13 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
             }
         }
         if lines.is_empty() {
-            lines.push(head);
+            // It is the first: whatever it lacks now, no later run can compare with it.
+            let (level, why) = judge(now, now);
+            let why = why.join(", ").replace(" for both", "");
+            lines.push(match level {
+                Unknown => format!("{head}: no later run will compare with it: {why}; `--set KEY=VALUE` adds what is known"),
+                _ => head,
+            });
         }
         return lines.join("\n") + &tradeoff;
     };
@@ -1261,16 +1275,6 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
     )
 }
 
-/// `90s`, `5min`, `3h`, `2d`.
-pub fn ago(secs: i64) -> String {
-    match secs.max(0) {
-        s if s < 120 => format!("{s}s"),
-        s if s < 7200 => format!("{}min", s / 60),
-        s if s < 172_800 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86_400),
-    }
-}
-
 /// One record for a reader.
 pub fn line(r: &Record, now: i64) -> String {
     let value = match r.value {
@@ -1285,7 +1289,8 @@ pub fn line(r: &Record, now: i64) -> String {
         ),
     };
     let command = scrub::head(r.command.lines().next().unwrap_or_default(), 60);
-    let place = format!("{} {}s", r.machine, r.secs);
+    let from = r.from.as_ref().map(|id| format!(" {id}"));
+    let place = format!("{}{} {}s", r.machine, from.unwrap_or_default(), r.secs);
     let kind = r.kind.map(|k| format!("{k:?} ").to_lowercase());
     let given = r.conditions.iter().map(|(k, v)| format!("{k}={v} "));
     let given: String = kind.into_iter().chain(given).collect();
@@ -2303,8 +2308,16 @@ mod tests {
             disagreements(&given),
             ["gpu_model H100 was given; Slurm gave the job a100"]
         );
-        given.conditions.insert("gpu_model".into(), "A100".into());
-        assert!(disagreements(&given).is_empty());
+        for (slurm, said, same) in [
+            ("a100", "NVIDIA A100-SXM4-40GB", true),
+            ("2080ti", "NVIDIA GeForce RTX 2080 Ti", true),
+            ("a10", "NVIDIA A100-SXM4-40GB", false),
+            ("l4", "L40S", false),
+        ] {
+            given.gpu_type = Some(slurm.into());
+            given.conditions.insert("gpu_model".into(), said.into());
+            assert_eq!(disagreements(&given).is_empty(), same, "{slurm} {said}");
+        }
         // A version that nobody checked compares as unknown.
         let id = "casf@2016".to_string();
         let mut dataset = remote::Dataset { id, checked: true };

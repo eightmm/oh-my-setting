@@ -6,7 +6,7 @@
 use super::{Collected, Contact, Link, Progress, Record, fetch::collected, place, records};
 use crate::{
     config::Config,
-    machines,
+    machines, slurm,
     store::Store,
     types::{Failure, Result},
 };
@@ -364,16 +364,9 @@ fn stage(record: Option<&Record>, there: &str, read: bool, dropped: bool) -> Sta
     // What Slurm says now counts more than what was last learned here: a job may
     // have been requeued.
     let queued = there.strip_prefix("slurm-");
-    let working = [
-        "RUNNING",
-        "COMPLETING",
-        "CONFIGURING",
-        "SUSPENDED",
-        "STAGE_OUT",
-    ];
     match record.map(|r| local(r, read)) {
         _ if there == "run" => Stage::Running,
-        _ if queued.is_some_and(|s| working.contains(&s)) => Stage::Running,
+        _ if queued.is_some_and(|s| slurm::phase(s) == slurm::Phase::Running) => Stage::Running,
         _ if queued.is_some() => Stage::Pending,
         _ if there == "job?" => Stage::Unknown,
         None if dropped && read && ended => Stage::Read,

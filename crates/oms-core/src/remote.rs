@@ -25,9 +25,10 @@ mod records;
 pub mod storage;
 mod transport;
 
+pub(crate) use accounting::glance;
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
 use fetch::collect;
-pub use fetch::{Collected, fetch, kept};
+pub use fetch::{Collected, fetch, file, kept, results};
 pub use records::{forget, load, records};
 use records::{prune, save};
 pub(crate) use transport::Contact;
@@ -43,7 +44,7 @@ const TRIES: u32 = 3;
 /// Seconds between two looks at what lives on a machine.
 const PACE: i64 = 120;
 /// How long a display waits for an answer.
-const SOON: Duration = Duration::from_secs(8);
+pub(crate) const SOON: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state", content = "code")]
@@ -221,10 +222,23 @@ impl Record {
     /// How long it ran, by one clock: that machine's, or, where nobody could read
     /// that, this one's until somebody looked.
     pub fn secs(&self) -> i64 {
-        let there = self.ended_at.zip(self.began_at);
-        let there = there.map(|(end, start)| end - start);
-        there.unwrap_or(self.seen_at - self.started_at).max(0)
+        let least = (self.seen_at - self.started_at).max(0);
+        self.ran_for().unwrap_or(least)
     }
+
+    /// The same where it is known, by the clock there or Slurm's: a job's time in the queue
+    /// is no part of it. None before its end, and of one that nobody saw end.
+    pub fn ran_for(&self) -> Option<i64> {
+        if !matches!(self.progress, Progress::Ended(_)) {
+            return None;
+        }
+        let there = self.ended_at.zip(self.began_at);
+        let there = there.map(|(end, start)| (end - start).max(0));
+        let rows = self.slurm.iter().flat_map(|s| &s.rows);
+        let slurm = rows.filter_map(|j| slurm::seconds(&j.elapsed)).max();
+        there.or(slurm.and_then(|s| s.try_into().ok()))
+    }
+
     /// An end before the start is no end.
     fn ran(&mut self, (began, ended): Span) {
         self.began_at = began;
@@ -329,6 +343,14 @@ pub fn sh(text: &str) -> String {
         return text.into();
     }
     format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The words of a command as one line for a shell: a single one is taken as it is.
+pub fn line(words: &[String]) -> String {
+    match words {
+        [line] => line.clone(),
+        words => words.iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "),
+    }
 }
 
 pub struct Link<'a> {
@@ -494,14 +516,22 @@ pub async fn start(
     let twin = twin
         .into_iter()
         .find(|r| same(r) == same(&record) && there(r));
-    if let Some(twin) = twin.filter(|_| asked.submit) {
-        if !asked.again {
+    if let Some(twin) = twin {
+        if !asked.submit {
+            // What is known of it may be old, so this is no reason to refuse.
+            on(Event::Note(format!(
+                "{0} started the same there and was not seen to end; `oms attach {0}` follows \
+                 it, --stop ends it",
+                twin.id
+            )));
+        } else if !asked.again {
             return Err(Failure::invalid(format!(
                 "the same job was submitted as {} and has not ended; --again submits another",
                 twin.id
             )));
+        } else {
+            record.again_of = Some(twin.id);
         }
-        record.again_of = Some(twin.id);
     }
     let setup = machine.setup.as_deref().unwrap_or_default();
     let command = match &machine.submit {
@@ -708,39 +738,45 @@ async fn outlast(
     }
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
-    let Some(file) = bad.chain(rows).find_map(|r| r.output.clone()) else {
+    // Why it failed may be in a file of its own.
+    let errors = bad.clone().find_map(|r| r.errors.clone());
+    let files = [bad.chain(rows).find_map(|r| r.output.clone()), errors];
+    if files[0].is_none() {
         let why = "Slurm names the file of its output no more: it is in the directory of the job";
         on(Event::Note(why.into()));
-        return Ok(true);
-    };
-    let vars = [
-        ("DO", "tail"),
-        ("PROJECT", &*record.place),
-        ("ID", &*record.id),
-        ("FILE", &file),
-        ("MOST", "8000"),
-    ];
-    // The result is known; the output is an extra.
-    let mut named = false;
-    let mut bytes = |b: &[u8]| {
-        if !std::mem::replace(&mut named, true) {
-            on(Event::Note(format!("the end of {file}")));
-        }
-        on(Event::Output(b));
-        true
-    };
-    let mut why = None;
-    let mut said = |line: &str| {
-        if let Word::No(text) = word(line) {
-            why = Some(text);
-        }
-    };
-    let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
-    // On a compute node's own disk, nobody can read it later either.
-    if let Some(why) = why {
-        on(Event::Note(format!("its output cannot be shown: {why}")));
     }
-    Ok(matches!(contact, Ok(Contact::Said)))
+    let mut all = true;
+    for file in files.into_iter().flatten() {
+        let vars = [
+            ("DO", "tail"),
+            ("PROJECT", &*record.place),
+            ("ID", &*record.id),
+            ("FILE", &file),
+            ("MOST", "8000"),
+        ];
+        // The result is known; the output is an extra.
+        let mut named = false;
+        let mut bytes = |b: &[u8]| {
+            if !std::mem::replace(&mut named, true) {
+                on(Event::Note(format!("the end of {file}")));
+            }
+            on(Event::Output(b));
+            true
+        };
+        let mut why = None;
+        let mut said = |line: &str| {
+            if let Word::No(text) = word(line) {
+                why = Some(text);
+            }
+        };
+        let contact = link.contact(&vars, &[], &mut said, &mut bytes).await;
+        // On a compute node's own disk, nobody can read it later either.
+        if let Some(why) = why {
+            on(Event::Note(format!("its output cannot be shown: {why}")));
+        }
+        all &= matches!(contact, Ok(Contact::Said));
+    }
+    Ok(all)
 }
 
 /// Its output, or the end of a job's, and its named results reached the user here: what
@@ -784,6 +820,15 @@ pub async fn attach(
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
     let mut record = load(store, id)?;
+    // Said before anything connects: its machine may be away, or gone from the settings.
+    let here = fetch::brought(store, &record).filter(|_| !record.live());
+    let ended = record.seen_at;
+    let ended = matches!(record.progress, Progress::Ended(_)).then_some(ended);
+    here.iter().for_each(|text| on(Event::Note(text.clone())));
+    let on = &mut |event: Event<'_>| match &event {
+        Event::Note(text) if Some(text) == here.as_ref() => {}
+        _ => on(event),
+    };
     let name = record.machine.clone();
     let machine = machines::known(cfg, &name)?;
     let link = Link::new(store, &name, machine);
@@ -791,6 +836,8 @@ pub async fn attach(
     link.held(&record)?;
     let Some(slurm) = &record.slurm else {
         let done = follow(&link, &mut record, None, PATIENCE, on).await;
+        // One read again is no newer for it.
+        record.seen_at = ended.unwrap_or(record.seen_at);
         save(store, &record)?;
         done?;
         finish(&link, &record, true, true, on).await;
@@ -800,6 +847,7 @@ pub async fn attach(
         settle(&link, &mut record, PATIENCE, None, on).await?;
     }
     let sure = again(&link, &mut record, on).await?;
+    on(Event::About(&record));
     let shown = outlast(&link, &mut record, every, on).await?;
     finish(&link, &record, shown, sure, on).await;
     Ok(record)
