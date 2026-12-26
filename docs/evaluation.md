@@ -1055,8 +1055,9 @@ parent uses the existing hidden graders after Pi exits.
 
 Select cases by comma-separated IDs. The pilot groups above keep their original
 holdouts. `--cases` also accepts the other `t01` through `t60` fixtures; these
-use their fixture family and `heldOut: null`. `v01` through `v03` are separate
-natural prompts. The order rotates across `--repeats` (1 to 3) between native
+use their fixture family and `heldOut: null`. `v01` through `v04` are separate
+natural prompts. `v04` asks in Korean for three independent fixes without
+naming an agent. It reuses `v02`'s fixture and grader, not a new holdout. The order rotates across `--repeats` (1 to 3) between native
 Pi, baseline and candidate. The entire selection is checked before launch.
 At most 60 case-repeats are allowed per invocation. One repeat of all 60 `t`
 fixtures schedules 180 live trials, **not** 180 fresh holdouts. The offline
@@ -1070,15 +1071,50 @@ application alone is not a positive or negative verdict. `verified` is true or
 false for a reported check, null otherwise. Patch text, check commands and
 output are not part of the worker row. `settledMs` ends at
 Pi's last settled event. `wallMs` also includes waiting for quiet and shutdown.
-Missing usage stays null. Use paired task and repeat numbers for comparisons.
+`firstInput` counts only the first reported main request, including cache
+reads and writes. `tools` counts calls by name, not their arguments. Missing
+usage stays null; so does `total` on a retry, since individual attempts may
+not have reported. Pi workers use the arm's own extension in an isolated
+data directory. The shell sees the fixture's Git metadata read-only.
 `progress` records when Pi appended an OMS reassessment hint and how many
 replies preceded it. This separates an opportunity to reconsider from a
 subsequent reply or the actual launch of a worker.
 `afterDiscovery` names a path absent from the prompt, found in an earlier
 tool result and named in a later worker task with a recorded start. It rules
-out calls issued together and unstarted requests. Confirm the actual reason
-and usefulness separately. A second agent by itself earns no credit. The
-CI test covers this distinction with synthetic events only.
+out calls issued together and unstarted requests, but a listing can suffice.
+`afterIncident` additionally requires a complete public converter error line
+from the discovery fixture before a later request naming the affected file.
+`requestedMs` is the tool call start, not its return. Worker start and finish
+are rounded to seconds. `appliedMs` requires an observed successful apply
+and a run marked applied. None establishes why the model chose the worker.
+
+### Small paired pilot (2026-12-26)
+
+Linux, Pi 1.12.0, same subscription model and defaults in each arm, one
+repeat per comparison. The baseline is `4d903e069`. The first candidate used
+200-line worker reads and could hint on a directory listing. The revision
+uses 400 lines and requires reads or search matches. Cells show **total
+reported input including caches and workers / wall seconds**, not a bill.
+
+| Task | Native Pi | Baseline | Candidate |
+| --- | ---: | ---: | ---: |
+| t01, first | 3,981 / 15.1 | 6,036 / 12.8 | 5,967 / 12.9 |
+| v04, first | 17,578 / 45.3 | 25,483 / 45.7 | 23,227 / 47.3 |
+| v03, first | 25,620 / 61.1 | 28,100 / 53.8 | 203,518 / 72.9 |
+| t01, revised | 3,976 / 12.0 | 6,037 / 12.0 | 5,976 / 19.3 |
+| v03, revised | 20,025 / 57.1 | 28,232 / 52.1 | 27,770 / 52.2 |
+
+All 15 passed the functional checks. Only t01 passed the strict file check:
+every natural trial added a test. Only the first v03 candidate launched
+workers. After seeing paths at 3.27 s it requested two writes at 19.14 s.
+Both patches were applied. Their input was 64,431 and 72,833 tokens, on top
+of 66,254 main input. This was **slower**, not a productivity win. That pilot
+predated `afterIncident`; it did not establish when an error was understood.
+The revised t01 still cost 50% more input than native. In three separate
+controlled local template captures, overhead fell from 936 to 912 tokens;
+those are not subscription token counts. No speed or quality trend follows
+from single trials with fixed arm order and variable background load.
+
 ## Work on other computers (2026-12-26)
 
 What ran is `tests/fixtures/compute`: numbers prepared and checked by several CPU threads, then

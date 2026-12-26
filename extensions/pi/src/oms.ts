@@ -577,18 +577,17 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Agents see only task: give paths and constraints, check claims. review: since base or uncommitted. " +
-			"background reports back. cancel stops jobs. Remote result: timeout_minutes waits for change.",
+			"Agents see only task: give paths and limits. Check results. Review defaults to uncommitted. Cancel stops jobs. Remote result: timeout_minutes waits for change.",
 		promptGuidelines: [
-			"Do small or sequential work yourself. For larger tasks, consider oms_agents for independent work as it emerges. Work in parallel with background agents. Omit provider unless named.",
+			"Do small or sequential work directly. For independent work as it emerges, oms_agents background:true reports back. Omit provider unless named.",
 		],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
-			id: Type.Optional(Type.String({ description: "Run ID" })),
+			id: Type.Optional(Type.String()),
 			reply_to: Type.Optional(Type.String()),
 			provider: Type.Optional(
-				Type.String({ description: "Auto if omitted. Paid on request" }),
+				Type.String({ description: "Paid only on request" }),
 			),
 			model: Type.Optional(Type.String({ description: "Needs provider" })),
 			effort: Type.Optional(Type.String()),
@@ -902,28 +901,34 @@ export default function oms(pi: ExtensionAPI): void {
 		// one call. Count distinct paths only; never interpolate tool output.
 		for (const result of toolResults) {
 			if (opened.size === 3) break;
-			if (result.isError || !["grep", "find", "bash"].includes(result.toolName)) continue;
+			if (result.isError || !["grep", "bash"].includes(result.toolName)) continue;
 			const part = result.content[0];
 			if (part?.type !== "text") continue;
-			for (const [, path] of part.text.slice(0, 8192).matchAll(/^(?:\.\/)?([\w./+-]{1,384}\.\w{1,16})(?::\d+:|$)/gm)) {
+			// A directory listing alone says nothing about the work. rg piped
+			// to a non-terminal usually omits line numbers but still gives path:match.
+			for (const [, path] of part.text.slice(0, 8192).matchAll(/^(?:\.\/)?([\w./+-]{1,384}\.\w{1,16}):(?=.)/gm)) {
 				if (!path) continue;
 				searchHits = true;
 				opened.add(path);
 				if (opened.size === 3) break;
 			}
 		}
-		const running = onBranch(ctx.sessionManager.getSessionId());
 		const reason = toolResults.some((r) => r.isError && ["bash", "oms_agents", "oms_team"].includes(r.toolName)) ? "A command or agent call failed"
 			: toolResults.some((r) => r.toolName === "oms_agents" || r.toolName === "oms_team") ? "Agent update"
 			: opened.size === 3 ? (searchHits ? "Several paths surfaced" : "Several files inspected") : undefined;
 		if (!reason || mentioned.has(reason)) return;
 		mentioned.add(reason);
+		const running = onBranch(ctx.sessionManager.getSessionId());
+		const budget = usage.budget();
+		if (reason === "Agent update" && !budget && !running.length) return;
 		const names = running.slice(0, 6).map((r) => `${r.id} ${r.action}`);
 		const active = names.length ? ` Running here: ${names.join(", ")}${running.length > names.length ? "…" : ""}.` : "";
 		return {
 			entries: [...entries, {
 				type: "custom_message", customType: "oms-progress", display: false,
-				content: `${reason}.${active}${usage.budget() ? " " + usage.budget() : ""} Reassess any new independent work. Continue directly or delegate it while you proceed. Redirect or cancel work if the scope changed.`,
+				content: `${reason}.${active}${budget ? " " + budget : ""}` + (running.length
+					? " Avoid duplicate work. Redirect or cancel if scope changed."
+					: reason === "Agent update" ? "" : " For substantial independent work, oms_agents(background:true) can investigate while you work. If a quick fix beats setup and review, continue directly."),
 			}],
 		};
 	});

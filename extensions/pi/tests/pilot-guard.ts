@@ -26,7 +26,8 @@ export default function pilot(pi: ExtensionAPI) {
 			const args = ["bwrap", "--die-with-parent", "--unshare-all", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
 				"--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
 				"--symlink", "usr/lib64", "/lib64", "--ro-bind", process.env.OMS_PILOT_NODE!, "/usr/bin/node",
-				"--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", ctx.cwd, "/work", "--chdir", "/work",
+				"--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", ctx.cwd, "/work",
+				"--ro-bind", resolve(ctx.cwd, ".git"), "/work/.git", "--chdir", "/work",
 				"bash", "-c", input.command];
 			input.command = `exec ${args.map(quote).join(" ")}`;
 			return;

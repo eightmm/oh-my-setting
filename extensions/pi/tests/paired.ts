@@ -2,7 +2,7 @@
 // The parent grades a disposable repository only after Pi and its workers exit.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -13,7 +13,7 @@ import { isLive, type Run } from "../src/protocol.ts";
 const arms = ["native", "baseline", "candidate"] as const;
 const groups = {
 	simple: ["v01", "t01", "t02", "t04", "t09"],
-	parallel: ["v02","t32", "t33", "t34", "t35"],
+	parallel: ["v02", "v04", "t32", "t33", "t34", "t35"],
 	serial: ["t36", "t38", "t39", "t40"],
 	discovery: ["v03","t31", "t41", "t48", "t49"],
 };
@@ -58,6 +58,8 @@ export class Trial {
 	requests = 0;
 	reported = 0;
 	input = 0;
+	firstInput: number | null = null;
+	readonly tools = new Map<string, number>();
 	cached = 0;
 	write = 0;
 	output = 0;
@@ -68,11 +70,24 @@ export class Trial {
 	firstResultMs: number | undefined;
 	readonly observations = new Map<string, { reply: number; ms: number }>();
 	readonly launches = new Map<string, { reply: number; ms: number }>();
+	private readonly pending = new Map<string, { reply: number; ms: number }>();
 	readonly paths: string[];
+	private readonly logEvidence = new Map<string, string>();
+	private readonly seenFailure = new Map<string, { reply: number; ms: number }>();
+	private readonly applied = new Map<string, number>();
 	readonly progress: { reply: number; ms: number }[] = [];
 	constructor(task: Task) {
 		const prompt = prompts[task.id] ?? task.prompt;
-		this.paths = Object.keys(found(task)).filter((path) => !prompt.includes(path));
+		const input = found(task);
+		this.paths = Object.keys(input).filter((path) => !prompt.includes(path));
+		// Match the public incident line, not a directory listing or an oracle.
+		for (const [name, body] of Object.entries(input)) {
+			if (!name.startsWith("logs/")) continue;
+			for (const line of body.split("\n")) {
+				const path = /^\d{3} \S+ converter (\S+) /.exec(line)?.[1];
+				if (path && this.paths.includes(path) && !prompt.includes(line)) this.logEvidence.set(path, line);
+			}
+		}
 	}
 	// Pi RPC wire events. The event stream is discarded as it arrives.
 	// biome-ignore lint: Only named RPC fields are inspected.
@@ -88,6 +103,7 @@ export class Trial {
 			if (usage?.input + usage?.output + usage?.cacheRead + usage?.cacheWrite > 0) {
 				this.reported++;
 				this.input += usage.input + usage.cacheRead + usage.cacheWrite;
+				if (this.requests === 1) this.firstInput = this.input;
 				this.cached += usage.cacheRead;
 				this.write += usage.cacheWrite;
 				this.output += usage.output;
@@ -95,6 +111,11 @@ export class Trial {
 		}
 		if (type === "tool_execution_start") {
 			assert.ok(++this.calls <= 512, "tool limit reached");
+			if (typeof toolName === "string" && /^[a-z_]{1,48}$/.test(toolName))
+				this.tools.set(toolName, (this.tools.get(toolName) ?? 0) + 1);
+			if (typeof event.toolCallId === "string" && (toolName === "oms_agents" || toolName === "oms_team") &&
+				args?.action && !["result", "cancel"].includes(args.action))
+				this.pending.set(event.toolCallId, { reply: this.requests, ms });
 			if (toolName === "read" && args?.path) {
 				if (this.reads.has(args.path)) this.repeatedReads++;
 				this.reads.add(args.path);
@@ -103,8 +124,11 @@ export class Trial {
 		if (type === "tool_execution_end") {
 			if (event.isError) this.toolErrors++;
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
-			if (id && !event.isError && ["oms_agents", "oms_team"].includes(toolName) && !this.launches.has(id))
-				this.launches.set(id, { reply: this.requests, ms });
+			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
+				this.applied.set(id, ms);
+			const launch = this.pending.get(event.toolCallId);
+			this.pending.delete(event.toolCallId);
+			if (launch && id && !event.isError && !this.launches.has(id)) this.launches.set(id, launch);
 		}
 		const parts = type === "tool_execution_end" && !event.isError ? result?.content
 			: type === "message_end" && message?.customType === "oms-result" ? message.content : undefined;
@@ -113,19 +137,31 @@ export class Trial {
 		const text = typeof parts === "string" ? parts : JSON.stringify(parts);
 		for (const path of this.paths)
 			if (!this.observations.has(path) && text.includes(path)) this.observations.set(path, { reply: this.requests, ms });
+		if (type === "tool_execution_end" && ["bash", "read", "grep"].includes(toolName)) {
+			for (const [path, line] of this.logEvidence)
+				if (!this.seenFailure.has(path) && text.includes(line)) this.seenFailure.set(path, { reply: this.requests, ms });
+		}
 	}
 	worker(run: Run, start: number) {
 		const launch = this.launches.get(run.group ?? run.id);
-		const path = this.paths.find((p) => run.task.includes(p) && (this.observations.get(p)?.reply ?? Infinity) < (launch?.reply ?? 0));
 		const began = run.started_at === null ? null : Math.max(0, run.started_at * 1000 - start);
+		const earlier = (facts: typeof this.observations) => {
+			if (!launch || began === null || run.continues || run.of) return null;
+			for (const [path, seen] of facts)
+				if (seen.reply < launch.reply && seen.ms <= launch.ms && seen.ms < began + 1000 && run.task.includes(path))
+					return { path, ...seen };
+			return null;
+		};
 		const usage = run.usage;
 		return {
 			id: run.id, action: run.action, provider: run.provider, model: run.served_model ?? run.model,
 			status: run.status, verdict: run.verdict, applied: run.applied_at != null, retries: run.attempts.length,
 			// Only the fact of each, never its text: no patch, no verify command, no output tail.
 			hasPatch: run.patch != null, partiallyApplied: !!run.partially_applied, verified: run.verified?.passed ?? null,
-			startMsRounded: began, reply: launch?.reply,
-			afterDiscovery: path && began !== null && !run.continues && !run.of ? { path, ...this.observations.get(path) } : null,
+			requestedMs: launch?.ms, startMsRounded: began, reply: launch?.reply,
+			finishMsRounded: run.finished_at == null ? null : Math.max(0, run.finished_at * 1000 - start),
+			afterDiscovery: earlier(this.observations), afterIncident: earlier(this.seenFailure),
+			appliedMs: run.applied_at == null ? null : this.applied.get(run.id) ?? null,
 			usage: usage && (usage.input_tokens || usage.output_tokens) ? usage : null,
 		};
 	}
@@ -156,12 +192,18 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			"--no-skills", "--no-prompt-templates", "--no-context-files", "--model", model,
 			"-e", "builtin:tool-search", "-e", join(import.meta.dirname, "pilot-guard.ts")];
 		const revision = arm === "native" ? null : execFileSync(oms, ["--version"], setup).toString().trim();
-		if (revision) args.push("-e", join(root, "extensions/pi/src/oms.ts"));
+		const data = join(dir, "data");
+		if (revision) {
+			// Pi workers find worker.ts under the data root, not via the main's -e flag.
+			mkdirSync(join(data, "oms"), { recursive: true });
+			symlinkSync(join(root, "extensions/pi"), join(data, "oms/pi"), "dir");
+			args.push("-e", join(root, "extensions/pi/src/oms.ts"));
+		}
 		const t = new Trial(task);
 		const start = Date.now();
 		const child = spawn("pi", args, { cwd: repo, env: {
 			...process.env, OMS_BIN: oms, OMS_PILOT_MODEL: model, OMS_PILOT_NODE: process.execPath,
-			XDG_STATE_HOME: state, XDG_CONFIG_HOME: config,
+			XDG_STATE_HOME: state, XDG_CONFIG_HOME: config, XDG_DATA_HOME: data,
 		} });
 		const send = (request: object) => child.stdin.write(JSON.stringify(request) + "\n");
 		child.stdin.on("error", () => {});
@@ -247,14 +289,16 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
 		const main = t.reported === t.requests && t.requests > 0 ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
-		const total = main && workers.every((w) => w.usage) ? {
+		// Run totals sum reported attempts, which need not include every retry.
+		const total = main && workers.every((w) => w.usage && !w.retries) ? {
 			input: main.input + workers.reduce((sum, w) => sum + w.usage!.input_tokens, 0),
 			output: main.output + workers.reduce((sum, w) => sum + w.usage!.output_tokens, 0),
 		} : null;
 		return {
 			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
 			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
-			settledMs, wallMs, calls: t.calls, toolErrors: t.toolErrors, requests: t.requests, main, total,
+			settledMs, wallMs, calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
+			requests: t.requests, firstInput: t.firstInput, main, total,
 			repeatedReads: t.repeatedReads, progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 		};
 	} finally {

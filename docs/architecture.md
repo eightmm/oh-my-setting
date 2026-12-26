@@ -81,7 +81,9 @@ hold the same for other clients: of `oms_agents` the `id`, `state`, `next_action
 (`state`, or the `about` read). Long output stays behind an offset: `result`
 pages a report by 24,000 characters and a transcript by the core's byte offsets.
 
-A worker gets the assigned question, not the main conversation. Asks and
+A worker gets the assigned question, not the main conversation. Pi workers
+stream text through Pi's range reader, defaulting to 400 lines. Explicit
+ranges, continuation offsets and image handling remain Pi's. Asks and
 reviews request findings by location so independent answers can be compared.
 A delegate instead reports results, checks and limits; a verifier tests the
 claim, including relevant boundary cases, without repairing it. Neither a
