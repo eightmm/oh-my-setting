@@ -502,6 +502,14 @@ clones have independent histories. Use repeated `--where KEY=VALUE` for `project
 includes the local result manifest path when available. CSV writes matching
 measurements to stdout.
 
+After moving or recloning a repository, use `oms bench training --history-from /old/path/to/repo --json`
+with the former absolute root (the directory that contained the main `.git` directory, not a linked
+worktree). It need not still exist. For this query only, OMS includes measurements recorded there
+whose commit objects are present here. This does not establish identical files: check the recorded
+`tree`, `source` and conditions. A shallow clone may omit rows. Nothing is imported, no remote
+checkout or job changes owner, and no name or origin URL automatically links projects. Use the
+same flag with filters, CSV or an explicit comparison, never with a recording command.
+
 For an explicit comparison use the run identifiers printed by `oms bench NAME`.
 Append `@ATTEMPT` for a requeued job. Every metric must be present, comparable
 and measured under matching seeds. A gain is a percentage in the metric's preferred

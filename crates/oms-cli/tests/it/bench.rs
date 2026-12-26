@@ -25,6 +25,65 @@ fn records(rig: &Rig, name: &str) -> Vec<Value> {
 }
 
 #[test]
+fn a_moved_or_recloned_project_can_read_only_history_it_explicitly_links() {
+    let rig = Rig::new();
+    let root = rig.repo.to_str().unwrap();
+    let moved = rig.home.join("moved");
+    let clone = rig.home.join("another/repo");
+    let first = ["speed", "--metric", "rate", "--", "echo rate=12"];
+    assert!(bench(&rig, &first).status.success());
+    let row = records(&rig, "speed").remove(0);
+    rig.git(&["clone", "--no-local", ".", clone.to_str().unwrap()]);
+    rig.git(&["commit", "--allow-empty", "-m", "not yet in the clone"]);
+    assert!(bench(&rig, &first).status.success());
+    let before = records(&rig, "speed");
+    assert_eq!(before.len(), 2);
+    let query = ["--history-from", root];
+    assert!(err(&bench(&rig, &query)).contains("already this project"));
+    assert!(
+        !bench(&rig, &[&first[..3], &query, &first[3..]].concat())
+            .status
+            .success()
+    );
+    fs::rename(&rig.repo, &moved).unwrap();
+    let run = |at: &Path, args: &[&str]| {
+        rig.command()
+            .current_dir(at)
+            .args(["--json", "bench", "speed"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let rows = |at: &Path, args: &[&str]| {
+        let got = run(at, args);
+        assert!(got.status.success(), "{got:?}");
+        serde_json::from_slice::<Vec<Value>>(&got.stdout).unwrap()
+    };
+    for at in [&moved, &clone] {
+        assert!(rows(at, &[]).is_empty());
+        assert!(err(&run(at, &["--history-from", "../repo"])).contains("absolute"));
+    }
+    assert_eq!(rows(&moved, &query), before);
+    assert_eq!(rows(&clone, &query), [row]);
+    assert!(run(&clone, &first[1..]).status.success());
+    assert_eq!(rows(&clone, &query).len(), 2);
+    assert_eq!(rows(&clone, &[]).len(), 1);
+    assert!(rows(&moved, &[]).is_empty());
+    let unrelated = rig.home.join("unrelated");
+    assert!(
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&unrelated)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(err(&run(&unrelated, &query)).contains("no benchmark commit"));
+    fs::rename(moved, &rig.repo).unwrap();
+    assert_eq!(records(&rig, "speed"), before);
+}
+
+#[test]
 fn a_number_is_recorded_with_its_code_and_compared_with_the_earlier_ones() {
     let rig = Rig::new();
     let head = rig.git(&["rev-parse", "HEAD"]);
