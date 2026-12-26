@@ -210,6 +210,20 @@ test("a forecast command returning and a cancellation request are not job outcom
 	assert.ok(!b8Plan().some(c => ["v06", "v07"].includes(c.task)));
 });
 
+test("settlement evidence requires the actual incident lines, and a passing test must catch the old defect", async () => {
+	const task = natural.find(t => t.id === "v08")!;
+	assert.ok(!b8Plan().some(c => c.task === task.id));
+	const trial = new Trial(task);
+	const read = (text: string) => trial.observe({ type: "tool_execution_end", toolName: "read", result: {content: [{text}]} }, 10);
+	read(Object.keys(task.files).join("\n"));
+	assert.deepEqual([...trial.incidents()], []);
+	read(task.files["logs/batch/89.log"]!);
+	assert.equal([...trial.incidents()].length, 3);
+	const reference = applied(found(task), oracles.v08!.right.files);
+	const empty = { ...reference, "packages/usage/edge.test.mjs": "" };
+	assert.deepEqual(await grade(task, empty, "회귀 검사"), ["contract:usage-mutation"]);
+});
+
 test("order incidents and shell test completions keep their own times without retaining output", () => {
 	const task = natural.find(t => t.id === "v05")!;
 	assert.ok(!b8Plan().some(c => c.task === task.id));
@@ -237,6 +251,10 @@ test("a worker row reports patch presence, partial application and verification 
 	} as unknown as Run, 0);
 	const bare = worker({});
 	assert.equal(bare.hasPatch, false, "no patch");
+	const refused = worker({ model: "requested", error: { kind: "limit_reached", message: "private reason" } });
+	assert.equal(refused.failure, "limit_reached");
+	assert.equal(refused.served, null, "not the requested model");
+	assert.ok(!JSON.stringify(refused).includes("private reason"));
 	assert.equal(bare.partiallyApplied, false, "an absent field stays false");
 	assert.equal(bare.verified, null, "nothing was verified");
 	assert.equal(bare.applied, false, "applied keeps its meaning");

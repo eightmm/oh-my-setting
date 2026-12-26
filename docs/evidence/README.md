@@ -108,6 +108,48 @@ does not establish that a correction was delivered to the model; current
 is not a process start. These local CPU pilots require no remote credentials,
 do not authorize extra services and do not assess GPU or agent selection.
 
+## Settlement discrepancies
+
+[Six opt-in rows](settlement.jsonl) for `v08`, not new B8 cells. A Korean
+request names a single settlement problem. The incident log identifies three
+separate packages. No agent, model, machine or division of work is requested.
+Three arms ran once per trial, in the same order. The baseline was
+`1326f1c0f876` in both. `trial` identifies the candidate for each triplet.
+
+| Trial | Arm | Strict | Workers started / requested | Total input incl. cache | Settlement |
+| --- | --- | --- | ---: | ---: | ---: |
+| `3446adeb9531` | Native | pass | 0 / 0 | 54,586 | 141.564 s |
+| | Baseline | pass | 1 / 2 | unknown, ≥405,974 | 236.369 s |
+| | Candidate | fail | 0 / 0 | 74,278 | 168.205 s |
+| `388cc8c6badb` | Native | pass | 0 / 0 | 64,787 | 139.196 s |
+| | Baseline | pass | 2 / 2 | 529,838 | 247.387 s |
+| | Candidate | pass | 2 / 2 | 544,253 | 260.932 s |
+
+In the first triplet a baseline worker did not start. Its missing usage is
+not zero. A successful final test command in the candidate did not prevent a
+hidden grader failure. The original row kept only a count, not its cause.
+The revised grader records a bounded category for future contract failures.
+
+In the second triplet the candidate saw the incident lines on reply 2 at
+7.327 s. A diagnostic hint followed at 7.329 s. On reply 4, at 21.856 s,
+it requested two patches for paths in those lines. The two AGY workers ran
+at roughly 25.534–90.534 s and 93.534–168.534 s. They did **not** run
+concurrently with each other. A main test command failed at 65.426 s and
+passed at 86.233 s, before the first patch was applied. The two applications
+were observed at 101.250 and 189.117 s. Test commands passed at 121.246,
+239.163 and 249.191 s, then the final state passed the independent grader.
+Both worker-specific verification fields and explicit verdicts were null.
+Application is not proof of retention unchanged or of each patch's quality.
+
+The second candidate used 341,599 main and 202,654 worker input tokens. The
+180,000-token limit in these pilots controls **new starts**, not spending by
+the main or already running workers. The isolated controllers had no prior
+cost history. The baseline also delegated after seeing the incident lines.
+This demonstrates a sequence of actions, not that the hint caused them or
+improved productivity. **The extra diagnostic hint was not promoted.** The
+fixture can be run with `--cases v08 --repeats 1 --seconds 300` using the
+opt-in command. Current code will not reproduce an experimental prompt.
+
 ## What delegation looked like on the integration itself
 
 This is a **different** observation from the trials above. The controller was
