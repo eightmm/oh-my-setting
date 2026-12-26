@@ -37,7 +37,8 @@ pub struct Bench {
     /// A JSON file the command writes, read when it has ended: the metric, and
     /// conditions such as dataset.name, dataset.split, hardware.gpu_model,
     /// runtime.precision or configuration.seed. A file the run did not write is not read.
-    /// With --from, a result of that run by its path there, fetched if it is not here.
+    /// With --from, a result of that run by its path there, fetched if it is not here: its
+    /// number counts if the path names the run, as in out/$OMS_RUN/metrics.json.
     #[arg(long, value_name = "FILE", requires = "metric")]
     meta: Option<std::path::PathBuf>,
     /// A condition at a dotted path of the --meta file, such as `data=eval.set.name`.
@@ -211,7 +212,8 @@ async fn report(
     };
     if !own {
         notes.push(format!(
-            "nobody can tell that {id} wrote {shown}: only its conditions are taken"
+            "nobody can tell that {id} wrote {shown}, as its path does not name that run ($OMS_RUN): \
+             only its conditions are taken"
         ));
     }
     Ok((file, own))
@@ -331,7 +333,7 @@ async fn elsewhere(
         )));
     }
     let cfg = Config::load(paths)?;
-    if remote::now(store, &cfg, id, 0).await?.live() {
+    if remote::now(store, &cfg, id).await?.live() {
         return Err(Failure::invalid(format!(
             "{id} has not ended; `oms attach {id}` waits for it"
         )));

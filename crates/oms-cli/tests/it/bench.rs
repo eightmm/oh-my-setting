@@ -517,8 +517,8 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         err(&unknown).contains("no command `mnothing` was started"),
         "{unknown:?}"
     );
-    // A result of the run itself also has the number, by its path there or here; one that
-    // a later run in the same copy may have written has not.
+    // A result of the run itself also has the number, by its path there or here; one whose
+    // path does not name the run has not: others write there too.
     let write = |to: &str, speed: u32| {
         let json = format!(r#"{{"speed": {speed}, "hardware": {{"gpu_model": "A100"}}}}"#);
         let command = format!("mkdir -p out/$OMS_RUN && echo '{json}' >{to}");
@@ -541,28 +541,30 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         (json!(7.0), &json!("A100")),
         "{done:?}"
     );
-    let (old, new) = (
-        write("out/a.json", 8),
-        write("$(sleep 1; echo out/a.json)", 9),
-    );
-    let (done, value, _) = speed(&new, "./out/a.json");
-    assert_eq!(value, json!(9.0), "{done:?}");
-    let (done, _, _) = speed(&old, "out/a.json");
-    assert!(
-        !done.status.success() && err(&done).contains(&format!("nobody can tell that {old} wrote")),
-        "{done:?}"
-    );
-    // Nor has one that found the file there and wrote none.
-    let idle = write("/dev/null", 0);
-    let (done, _, _) = speed(&idle, "out/a.json");
-    let why = format!("nobody can tell that {idle} wrote");
+    let shared = write("./out/a.json", 8);
+    let (done, _, _) = speed(&shared, "out/a.json");
+    let why = format!("nobody can tell that {shared} wrote");
     assert!(
         !done.status.success() && err(&done).contains(&why),
         "{done:?}"
     );
+    // The copy here by its own path; a file here that did not come of the run is nobody's.
     let got = out(&rig.cli(&["attach", &own, "--get", "out/$OMS_RUN/a.json"]));
-    let (done, value, _) = speed(&own, "out/$OMS_RUN/a.json");
+    let copy = format!(".local/state/oms/remote/files/{own}/out/{own}/a.json");
+    let copy = rig.home.join(copy);
+    let (done, value, _) = speed(&own, copy.to_str().unwrap());
     assert_eq!(value, json!(7.0), "{done:?} {got}");
+    let far = rig.home.join("far").join(format!("{own}.json"));
+    fs::write(&far, r#"{"speed": 6}"#).unwrap();
+    let (done, _, _) = speed(&own, far.to_str().unwrap());
+    assert!(err(&done).contains("nobody can tell that"), "{done:?}");
+    // What was changed here is not what the run wrote.
+    fs::write(&copy, r#"{"speed": 70}"#).unwrap();
+    let (done, _, _) = speed(&own, "out/$OMS_RUN/a.json");
+    assert!(
+        !done.status.success() && err(&done).contains("not the one that was fetched"),
+        "{done:?}"
+    );
     let (done, _, _) = speed(&own, "out/none.json");
     assert!(
         !done.status.success() && err(&done).contains("nothing there matches out/none.json"),

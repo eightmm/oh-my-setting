@@ -84,6 +84,19 @@ pub struct Row {
     pub provisional: bool,
 }
 
+impl Row {
+    /// Whether the file in `to` is still the one that came.
+    fn intact(&self, to: &Path) -> bool {
+        let file = self.name.as_ref().map(|name| to.join(name));
+        file.and_then(|f| f.symlink_metadata().ok())
+            .is_some_and(|m| {
+                m.is_file()
+                    && Some(m.len()) == self.size
+                    && (Some(m.mtime()), m.mtime_nsec()) == (self.modified_at, 0)
+            })
+    }
+}
+
 /// What came of a run, kept beside the directory.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
@@ -251,15 +264,7 @@ impl Files {
 
     /// Whether the file here is still the one that came.
     fn intact(&self, from: &str) -> bool {
-        let row = self.rows.get(from);
-        let Some((row, name)) = row.and_then(|r| Some((r, r.name.as_ref()?))) else {
-            return false;
-        };
-        self.to.join(name).symlink_metadata().is_ok_and(|m| {
-            m.is_file()
-                && Some(m.len()) == row.size
-                && (Some(m.mtime()), m.mtime_nsec()) == (row.modified_at, 0)
-        })
+        self.rows.get(from).is_some_and(|row| row.intact(&self.to))
     }
 
     /// What need not be sent: `SIZE TIME BYTES NAME`, and `-` for a file that is whole
@@ -697,16 +702,27 @@ pub(super) async fn collect(
     whole
 }
 
-/// Where the files are that came of a run, while they are there.
-pub fn results(store: &Store, record: &Record) -> Option<PathBuf> {
+/// Where the files are that came of a run, while they are there, and whether some of its
+/// named results did not, or are too large to.
+pub fn results(store: &Store, record: &Record) -> Option<(PathBuf, bool)> {
     let to = directory(store, record).0;
-    (to.is_dir() && manifest_at(&to).is_some()).then_some(to)
+    let manifest = manifest_at(&to).filter(|_| to.is_dir())?;
+    let stay = |r: &Row| r.level == Level::RemoteOnly;
+    let some = manifest.collected == Collected::Partial || manifest.files.iter().any(stay);
+    Some((to, some))
 }
 
 /// Where all of it is that came before, as when nobody was there to be told.
 pub(super) fn brought(store: &Store, record: &Record) -> Option<String> {
     let to = directory(store, record).0;
-    let rows = manifest_at(&to)?.files;
+    let Manifest {
+        files: rows,
+        collected,
+        ..
+    } = manifest_at(&to)?;
+    if rows.is_empty() {
+        return None;
+    }
     if !to.is_dir() && rows.iter().any(|r| r.name.is_some()) {
         return Some(format!(
             "results: they came to {} and are not there any more; `oms attach {} --get PATH` \
@@ -721,6 +737,9 @@ pub(super) fn brought(store: &Store, record: &Record) -> Option<String> {
     if !stay.is_empty() {
         text += &format!("; {} too large, only there", stay.len());
         text += &few(stay.into_iter());
+    }
+    if collected == Collected::Partial {
+        text += "; not all of them came";
     }
     Some(text)
 }
@@ -848,7 +867,8 @@ async fn get(
 }
 
 /// The file of a run that `path` names as `attach --get` would, fetched now if it has not
-/// come, and whether only that run can have written it. None for a file of elsewhere here.
+/// come, and whether only that run can have written it: other runs use the directory too,
+/// as may the user, so its path has to name the run. None for a file of elsewhere here.
 pub async fn file(
     store: &Store,
     cfg: &Config,
@@ -859,34 +879,34 @@ pub async fn file(
     let record = load(store, id)?;
     let to = directory(store, &record).0;
     let whole = |path: &Path| path.canonicalize().unwrap_or(path.into());
-    let named = match whole(path).strip_prefix(whole(&to)) {
-        Ok(within) => within.display().to_string(),
-        Err(_) if path.is_absolute() => return Ok(None),
-        Err(_) => path.display().to_string().replace("$OMS_RUN", id),
-    };
+    let came = whole(path).strip_prefix(whole(&to)).ok().map(PathBuf::from);
+    if came.is_none() && path.is_absolute() && path.exists() {
+        return Ok(None);
+    }
+    let named = path.display().to_string().replace("$OMS_RUN", id);
     let named = named.trim_start_matches("./");
     // From where it ran, then from the top, as there.
     let inside = record.inside.as_deref().unwrap_or_default();
-    let names = [format!("{inside}/{named}"), named.into()];
-    let here = |manifest: &Manifest| {
-        let row = |name| manifest.files.iter().find(|r| r.from == name);
-        let row = names.iter().find_map(|n| row(n.trim_start_matches('/')))?;
+    let below = format!("{inside}/{named}");
+    let here = |manifest: &Manifest, last: bool| {
+        let find = |is: &dyn Fn(&Row) -> bool| manifest.files.iter().find(|r| is(r));
+        let row = match &came {
+            Some(name) => find(&|r| r.name.as_deref().map(Path::new) == Some(name)),
+            None => {
+                let below = find(&|r| r.from == below.trim_start_matches('/'));
+                below.or_else(|| find(&|r| r.from == named))
+            }
+        }?;
         let file = to.join(row.name.as_ref()?);
-        // In a directory that others use too, only a name of its own tells, or that it was
-        // written since this run began and before any other did.
-        let since = row
-            .modified_at
-            .zip(record.began_at)
-            .is_some_and(|(at, began)| at > began);
-        let alone = row.from.contains(id) || (since && manifest.later_runs.is_empty());
-        file.is_file().then_some((file, alone))
+        let same = row.intact(&to) && (last || !row.provisional);
+        same.then(|| (file, row.from.contains(id)))
     };
-    if let Some(found) = manifest_at(&to).as_ref().and_then(here) {
+    if let Some(found) = manifest_at(&to).as_ref().and_then(|m| here(m, false)) {
         return Ok(Some(found));
     }
     let got = fetch(store, cfg, id, &[named.into()], on).await?;
-    here(&got.manifest).map(Some).ok_or_else(|| {
-        let missing = got.missing.unwrap_or_else(|| "it is no single file".into());
+    here(&got.manifest, true).map(Some).ok_or_else(|| {
+        let missing = (got.missing).unwrap_or_else(|| "it is no single file".into());
         Failure::invalid(format!("{named} did not come: {missing}"))
     })
 }
