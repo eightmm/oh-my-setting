@@ -468,8 +468,12 @@ queue() {
 	# the queue. One bounded query for those and the jobs it has forgotten.
 	[ -n "$JOBS" ] || return 0
 	gone=$(awk -F '\037' -v ids="$JOBS" '
-		$1 ~ /^[0-9]+$/ && $5 != "COMPLETED" { busy[$1] = 1 }
-		END { n=split(ids, a, " "); for (i=1;i<=n;i++) if (!busy[a[i]]) printf ",%s",a[i] }' <<<"$rows")
+		$1 ~ /^[0-9]+$/ {
+			listed[$1] = 1
+			if ($5 == "COMPLETED") done[$1] = 1
+			else if ($5 !~ /^(FAILED|TIMEOUT|OUT_OF_MEMORY|DEADLINE|REVOKED|NODE_FAIL|PREEMPTED|BOOT_FAIL|CANCELLED)$/) busy[$1] = 1
+		}
+		END { n=split(ids, a, " "); for (i=1;i<=n;i++) if (!listed[a[i]] || (done[a[i]] && !busy[a[i]])) printf ",%s",a[i] }' <<<"$rows")
 	[ -n "$gone" ] || return 0
 	if rows=$(quiet sacct -D -n -P --delimiter=$'\x1f' -j "${gone#,}" \
 		-o JobID,State,Partition,NNodes,AllocCPUS,AllocTRES,Elapsed,Timelimit,Submit,Start,End,ExitCode,WorkDir,JobName,DerivedExitCode); then

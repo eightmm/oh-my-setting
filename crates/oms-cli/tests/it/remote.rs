@@ -4096,3 +4096,73 @@ fn the_workstation_is_an_optional_execution_candidate_without_ssh() {
     assert!(!rig.home.join("ssh-calls").exists());
     assert!(!rig.home.join("gpu-asked").exists());
 }
+
+#[test]
+fn retry_only_the_two_failed_indices_and_bind_dependencies_to_the_cluster() {
+    let rig = rig();
+    cluster(&rig);
+    rig.config(
+        &rig.read(".config/oms/config.toml")
+            .replace("max_hours = 4", "max_hours = 4\nmax_jobs = 8"),
+    );
+    let launch = |extra: &[&str], args: &[&str]| {
+        rig.cli(
+            &[
+                &["on", "lab", "--submit"],
+                extra,
+                &["--", "--time=1:00:00"],
+                args,
+            ]
+            .concat(),
+        )
+    };
+    let sent = launch(&[], &["--array=0-7", "job.sh"]);
+    assert!(sent.status.success(), "{sent:?}");
+    let parent = id(&sent);
+    let row = rig.read("far/slurm/101");
+    fs::remove_file(rig.home.join("far/slurm/101")).unwrap();
+    // Another unrelated job keeps the fake cluster's next number distinct.
+    rig.put("far/slurm/90", &row.replace("PENDING", "COMPLETED"));
+    for index in 0..8 {
+        let status = if [1, 6].contains(&index) {
+            "FAILED"
+        } else {
+            "COMPLETED"
+        };
+        rig.put(
+            &format!("far/slurm/101_{index}"),
+            &row.replace("PENDING", status),
+        );
+    }
+    let failed = rig.cli(&["attach", &parent]);
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let retry = || launch(&["--retry-failed", &parent], &["job.sh"]);
+    fs::write(rig.repo.join("other"), "new code").unwrap();
+    let changed = retry();
+    assert!(err(&changed).contains("same code"), "{changed:?}");
+    fs::remove_file(rig.repo.join("other")).unwrap();
+    let old = row.lines().nth(7).unwrap().parse::<i64>().unwrap();
+    set(&rig, "101_6", 8, &(old + 1).to_string());
+    let changed = retry();
+    assert!(
+        err(&changed).contains("confirm the current Slurm attempt"),
+        "{changed:?}"
+    );
+    set(&rig, "101_6", 8, &old.to_string());
+    let retried = retry();
+    assert!(retried.status.success(), "{retried:?}");
+    let next = id(&retried);
+    assert_eq!(run(&rig, &next)["remote"]["slurm"]["parent"]["run"], parent);
+    let twice = retry();
+    assert!(err(&twice).contains("already been retried"), "{twice:?}");
+    let after =
+        |how: &str, id: &str| launch(&["--after", &format!("{how}:{id}")], &["evaluate.sh"]);
+    let rejected = after("afterok", &parent);
+    assert!(err(&rejected).contains("did not meet"), "{rejected:?}");
+    let dependent = after("afterok", &next);
+    assert!(dependent.status.success(), "{dependent:?}");
+    let calls = rig.read("far/slurm/calls");
+    assert_eq!(calls.matches("sbatch ").count(), 3, "{calls}");
+    assert_eq!(calls.matches("--array=1,6 ").count(), 1, "{calls}");
+    assert!(calls.contains("--dependency=afterok:102 "), "{calls}");
+}

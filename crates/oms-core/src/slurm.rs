@@ -76,6 +76,40 @@ pub fn phase(state: &str) -> Phase {
 }
 
 impl Job {
+    /// A successful batch may still contain a failed srun step. A nonzero
+    /// aggregate can only be excused by evidence of the optional step.
+    pub(crate) fn step_failure(
+        &self,
+        optional: &[u32],
+    ) -> Result<Option<(i32, String)>, &'static str> {
+        let derived = self
+            .derived_exit
+            .filter(|_| self.exit.is_some())
+            .ok_or("step accounting unknown")?;
+        let required = self
+            .failed_steps
+            .iter()
+            .find(|(step, _, _)| !step.parse::<u32>().is_ok_and(|id| optional.contains(&id)));
+        if let Some((step, state, (code, signal))) = required {
+            return Ok(Some((
+                *code,
+                format!("step {step} {state} ({code}:{signal})"),
+            )));
+        }
+        if derived != (0, 0)
+            && !self
+                .failed_steps
+                .iter()
+                .any(|(_, _, code)| *code == derived)
+        {
+            return Ok(Some((
+                derived.0,
+                format!("DerivedExitCode {}:{}", derived.0, derived.1),
+            )));
+        }
+        Ok(None)
+    }
+
     pub fn phase(&self) -> Phase {
         phase(&self.state)
     }

@@ -240,6 +240,25 @@ the first one waits or runs, unless you add `--again`; nor while `sbatch` gave n
 nobody can tell whether Slurm has the job. That takes three looks at a queue without it, the first
 no sooner than five minutes after the submission.
 
+Use OMS run IDs to bind an explicitly submitted successor to a predecessor.
+
+```bash
+oms on hpc --submit --after afterok:"$prepare" -- --time=00:10:00 train.sh
+oms on hpc --submit --after aftercorr:"$train" -- --array=0-7 --time=00:02:00 evaluate.sh
+oms on hpc --submit --retry-failed "$train" -- --time=00:10:00 train.sh
+oms on second --submit --after verified:"$train" -- --time=00:02:00 summarize.sh
+```
+
+On one cluster `afterok`, `afternotok` and `aftercorr` use native Slurm dependencies.
+These follow Slurm's batch exit rules. To require successful step accounting and
+verified results, use `verified` once the required files have arrived. This check also
+works between machines. It does not transfer data to the successor.
+`--retry-failed` requires the same project, code and dataset and a completed failed
+array with full task records (at most 20 retained rows). Omit the array option.
+OMS supplies just the failed indices, skipping cancellations and successes.
+Requeued, uncertain or already retried attempts require inspection first.
+All new submissions still pass through the same hold and resource checks.
+
 For a held job on this cluster or an explicit `attach --stop`, a saved number or an
 accounting row alone does not authorize release or cancellation. OMS checks the live
 queue for the job, a submit time and a working directory within the recorded remote

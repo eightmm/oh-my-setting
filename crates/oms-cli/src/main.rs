@@ -170,6 +170,13 @@ enum Command {
         /// gpu, gpus, vram_mb, scratch_mb or results_mb.
         #[arg(long, value_name = "KEY=VALUE")]
         require: Vec<String>,
+        /// A preceding OMS run. Same cluster: afterok, afternotok or aftercorr.
+        /// Across machines: verified (after required files are verified locally).
+        #[arg(long, requires = "submit", value_name = "CONDITION:ID")]
+        after: Option<String>,
+        /// Submit only failed array indices of this run on unchanged input.
+        #[arg(long, requires = "submit", conflicts_with_all = ["after", "again"], value_name = "ID")]
+        retry_failed: Option<String>,
         /// Submit although the same job waits or runs already.
         #[arg(long, requires = "submit")]
         again: bool,

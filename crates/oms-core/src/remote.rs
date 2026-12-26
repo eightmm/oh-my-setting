@@ -23,6 +23,7 @@ pub mod facts;
 mod fetch;
 mod preflight;
 mod records;
+mod related;
 pub mod storage;
 mod transport;
 
@@ -160,6 +161,8 @@ pub struct Submitted {
     pub job: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     optional_steps: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parent: Option<related::Parent>,
     /// Not released yet: nobody has compared it with the user's limits.
     pub held: bool,
     /// Slurm's words, such as `RUNNING` or, for an array, `2 RUNNING, 1 PENDING`.
@@ -332,6 +335,8 @@ pub struct Asked<'a> {
     /// The command is what `sbatch` gets.
     pub submit: bool,
     pub optional_steps: &'a [u32],
+    pub after: Option<&'a str>,
+    pub retry_failed: Option<&'a str>,
     pub requirements: &'a [String],
     /// Also when the same job waits or runs already.
     pub again: bool,
@@ -562,6 +567,10 @@ pub async fn start(
             .map(|r| scrub::redact(r).into_owned())
             .collect(),
     };
+    let extra = related::options(store, cfg, asked, &mut record).await?;
+    if !extra.is_empty() {
+        record.command = scrub::command(&format!("{extra}{}", asked.command));
+    }
     // What was asked for: without code of here, `commit` is what was found there.
     fn same(r: &Record) -> impl PartialEq {
         let commit = r.commit.clone().filter(|_| r.head.is_some());
@@ -600,7 +609,7 @@ pub async fn start(
             let account = account.map(|a| format!("--account={} ", sh(a)));
             let account = account.unwrap_or_default();
             format!(
-                "printf '\\036'; {}--parsable --hold {account}{}",
+                "printf '\\036'; {}--parsable --hold {account}{extra}{}",
                 if guard.is_empty() { "sbatch " } else { &guard },
                 asked.command
             )
