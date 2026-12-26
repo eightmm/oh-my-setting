@@ -1059,6 +1059,12 @@ Tried against the loopback server, each with what was expected:
   result is told from that of the files here now.
 - Two preparations of the same key at once: one whole result.
 
+Two endurance runs side by side passed without a failure. `scripts/soak.py` went for 70 minutes: 140
+cycles, 3 restarts, at most 18.4 MB. A second one sent 258 commands over the loopback server in 65
+minutes, with 25 connections cut and 26 controllers killed: each started once, each end was told
+once, and no process of theirs was left there. They ran the build before the last corrections, which
+are in `oms bench --from`, the comparison of GPU names and the fixture.
+
 Asked in plain Korean to review this benchmark and to use other models for what is independent,
 gpt-6.3-astra gave the kernels to codex and the scripts to Claude, ran the benchmark and put faults
 in itself. It found three gaps of the fixture, which are closed: the warm-up's result, prepared
