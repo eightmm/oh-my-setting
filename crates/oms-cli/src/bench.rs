@@ -205,17 +205,18 @@ async fn report(
         Ok(cfg) => remote::file(store, &cfg, id, path, &mut on).await,
         Err(e) => Err(e),
     };
-    let (file, own) = match found {
-        Ok(found) => found.unwrap_or_else(|| (path.to_owned(), false)),
+    let why = match &found {
+        Ok(Some((_, true))) => None,
+        Ok(Some(_)) => Some(format!(
+            "nobody can tell that {id} wrote {shown}, as its path does not name that run ($OMS_RUN)"
+        )),
+        Ok(None) => Some(format!(
+            "{shown} is a file here that did not come from {id}"
+        )),
         Err(e) => return Err(format!("{}: no value recorded", e.message)),
     };
-    if !own {
-        notes.push(format!(
-            "nobody can tell that {id} wrote {shown}, as its path does not name that run ($OMS_RUN): \
-             only its conditions are taken"
-        ));
-    }
-    Ok((file, own))
+    notes.extend(why.map(|why| why + ": only its conditions are taken"));
+    Ok(found.ok().flatten().unwrap_or((path.to_owned(), false)))
 }
 
 /// `here` is the tree of the files as they are now.

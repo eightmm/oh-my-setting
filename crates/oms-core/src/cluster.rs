@@ -1090,7 +1090,7 @@ fn measure(fit: &mut Fit, f: &Facts, age: i64, want: &Want) {
 
 /// Whether a card is of the kind that was asked for: `a100`, `6000ada` and `rtx3090` as
 /// Slurm would name them, against `NVIDIA RTX 6000 Ada Generation`. An A1000 is no A100.
-fn is_kind(card: &str, kind: &str) -> bool {
+pub(crate) fn is_kind(card: &str, kind: &str) -> bool {
     let letters = |t: &str| t.to_lowercase().replace(|c: char| !c.is_alphanumeric(), "");
     let (card, kind) = (card.to_lowercase(), letters(kind));
     let words = card.split(|c: char| !c.is_alphanumeric());

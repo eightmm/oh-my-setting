@@ -881,15 +881,16 @@ pub async fn file(
     let to = directory(store, &record).0;
     let whole = |path: &Path| path.canonicalize().unwrap_or(path.into());
     let came = whole(path).strip_prefix(whole(&to)).ok().map(PathBuf::from);
-    let elsewhere = came.is_none() && path.is_file();
-    if elsewhere && path.is_absolute() {
-        return Ok(None);
-    }
     let kept = manifest_at(&to);
     let copy = kept.as_ref().zip(came).and_then(|(kept, name)| {
         let is = |r: &&Row| r.name.as_deref().map(Path::new) == Some(&name);
         Some(kept.files.iter().find(is)?.from.clone())
     });
+    // Also one that somebody put among the results here.
+    let elsewhere = copy.is_none() && path.is_file();
+    if elsewhere && path.is_absolute() {
+        return Ok(None);
+    }
     let named = copy.unwrap_or_else(|| path.display().to_string().replace("$OMS_RUN", id));
     let named = named.trim_start_matches("./");
     // From where it ran, then from the top, as there.
@@ -905,7 +906,9 @@ pub async fn file(
         return Ok(Some(found));
     }
     let got = fetch(store, cfg, id, &[named.into()], on).await;
-    match got.as_ref().ok().and_then(|got| here(&got.manifest, true)) {
+    // One that did not come now leaves the copy of while it ran, which is not its last.
+    let came = got.as_ref().ok().filter(|got| got.missing.is_none());
+    match came.and_then(|got| here(&got.manifest, true)) {
         None if !elsewhere => {
             let missing = got?.missing;
             let missing = missing.unwrap_or_else(|| "it is no single file".into());

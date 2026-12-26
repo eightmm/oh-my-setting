@@ -1,6 +1,7 @@
 //! A measured number tied to the code that gave it, and what it is compared with.
 //! One file of records per project, in the state directory.
 use crate::{
+    cluster::is_kind,
     projects::ago,
     remote, scrub, slurm,
     store::{Store, write_atomic},
@@ -613,13 +614,8 @@ pub fn disagreements(r: &Record) -> Vec<String> {
             "gpu_count {said} was given; Slurm gave {n} for one task of the job"
         ));
     }
-    // `NVIDIA GeForce RTX 2080 Ti` is what a cluster calls `2080ti`.
-    let plain = |s: &str| -> String {
-        let kept = s.chars().filter(char::is_ascii_alphanumeric);
-        kept.map(|c| c.to_ascii_lowercase()).collect()
-    };
     if let (Some(kind), Some(said)) = (&r.gpu_type, given("gpu_model"))
-        && !plain(said).contains(&plain(kind))
+        && !is_kind(said, kind)
     {
         out.push(format!(
             "gpu_model {said} was given; Slurm gave the job {kind}"
@@ -2312,9 +2308,16 @@ mod tests {
             disagreements(&given),
             ["gpu_model H100 was given; Slurm gave the job a100"]
         );
-        let named = "NVIDIA A100-SXM4-40GB";
-        given.conditions.insert("gpu_model".into(), named.into());
-        assert!(disagreements(&given).is_empty());
+        for (slurm, said, same) in [
+            ("a100", "NVIDIA A100-SXM4-40GB", true),
+            ("2080ti", "NVIDIA GeForce RTX 2080 Ti", true),
+            ("a10", "NVIDIA A100-SXM4-40GB", false),
+            ("l4", "L40S", false),
+        ] {
+            given.gpu_type = Some(slurm.into());
+            given.conditions.insert("gpu_model".into(), said.into());
+            assert_eq!(disagreements(&given).is_empty(), same, "{slurm} {said}");
+        }
         // A version that nobody checked compares as unknown.
         let id = "casf@2016".to_string();
         let mut dataset = remote::Dataset { id, checked: true };

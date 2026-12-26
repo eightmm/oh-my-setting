@@ -555,9 +555,15 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     let (done, value, _) = speed(&own, copy.to_str().unwrap());
     assert_eq!(value, json!(7.0), "{done:?} {got}");
     let far = rig.home.join("far").join(format!("{own}.json"));
-    fs::write(&far, r#"{"speed": 6}"#).unwrap();
-    let (done, _, _) = speed(&own, far.to_str().unwrap());
-    assert!(err(&done).contains("nobody can tell that"), "{done:?}");
+    for made in [far, copy.with_file_name("eval.json")] {
+        fs::write(&made, r#"{"speed": 6}"#).unwrap();
+        let (done, _, _) = speed(&own, made.to_str().unwrap());
+        let why = format!("is a file here that did not come from {own}: only its conditions");
+        assert!(
+            !done.status.success() && err(&done).contains(&why),
+            "{done:?}"
+        );
+    }
     // What was changed here is not what the run wrote.
     fs::write(&copy, r#"{"speed": 70}"#).unwrap();
     let (done, _, _) = speed(&own, "out/$OMS_RUN/a.json");

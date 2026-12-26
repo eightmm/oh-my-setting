@@ -703,14 +703,28 @@ fn a_fetched_result_is_never_replaced_by_that_of_another_run() {
     let (_, all) = get(&["out"]);
     let copy = Path::new(all["path"].as_str().unwrap()).join("out/m.json");
     let result = r#"{"acc": 0.9}"#;
+    // One that is on the node itself, and gone with the job.
+    let (node, link) = (rig.home.join("node.json"), format!("out/{first}.json"));
+    fs::write(&node, r#"{"acc": 0.1}"#).unwrap();
+    symlink(&node, there.join(format!("{first}.json"))).unwrap();
+    assert_eq!(file(&get(&[&link]).1, &link)["provisional"], true);
+    fs::remove_file(&node).unwrap();
     write("m.json", result);
     set(&rig, "101", 1, "COMPLETED");
     assert!(rig.cli(&["attach", &first]).status.success());
     let copy = copy.to_str().unwrap();
-    let read = [
-        "bench", "acc", "--metric", "acc", "--from", &first, "--meta", copy,
-    ];
-    let read = rig.cli(&read);
+    let read = |file: &str| {
+        rig.cli(&[
+            "bench", "acc", "--metric", "acc", "--from", &first, "--meta", file,
+        ])
+    };
+    let gone = read(&link);
+    assert!(
+        !gone.status.success() && err(&gone).contains("a link that leads nowhere"),
+        "{gone:?}"
+    );
+    fs::remove_file(there.join(format!("{first}.json"))).unwrap();
+    let read = read(copy);
     assert!(err(&read).contains("nobody can tell that"), "{read:?}");
     assert_eq!(fs::read_to_string(copy).unwrap(), result);
     let (_, all) = get(&["out"]);
