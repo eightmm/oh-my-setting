@@ -20,7 +20,15 @@ started. Do not infer a zero cost of a successful delegation from this sample.
   `settledMs` ends at Pi settlement and `wallMs` includes process overhead.
   `extra_paths` is a count, not a list of filenames. There is no prompt, model
   output, private path or endpoint in this file.
-- To audit completeness without invoking a model:
+
+The trial used more input than Native in **48 of 48** matched cases. Compared
+with the OMS baseline, it used less in 25, the same in one and more in 22.
+The larger increases outweighed the savings: +46.71% total input vs Native,
++2.09% vs baseline. Settlement was faster in 19 and 24 cases respectively,
+but total time to settlement rose 7.38% and 1.96%. This is a paired
+observation, not evidence of a productivity gain.
+
+To audit completeness and paired counts without invoking a model:
 
 ```bash
 python3 - <<'PY'
@@ -32,6 +40,13 @@ assert Counter(r['arm'] for r in rows if r['strict']) == dict(native=45,baseline
 for arm in ['native','baseline','candidate']:
     group = [r for r in rows if r['arm'] == arm]
     print(arm, sum(r['all_input'] for r in group), sum(r['settledMs'] for r in group))
+index = {(r['task'],r['repeat'],r['arm']): r for r in rows}
+trial = [r for r in rows if r['arm'] == 'candidate']
+for ref in ['native','baseline']:
+    for metric in ['all_input','settledMs']:
+        delta = [r[metric] - index[r['task'],r['repeat'],ref][metric] for r in trial]
+        print(ref, metric, 'fewer/equal/more', sum(d < 0 for d in delta),
+              delta.count(0), sum(d > 0 for d in delta))
 PY
 ```
 
@@ -215,7 +230,9 @@ prompt and read that path. Search output can also contain code. A reference
 is **not** evidence of less exploration. This trial supports correcting the
 evidence list and measuring what was sent, not a speed or token claim. A
 separate wording probe still produced a search and a read on both sides;
-that prompt change was dropped.
+that prompt change was dropped. The final policy keeps the checked display
+and count receipt but **does not expand prompt reuse to `./` citations**.
+The measured trial revision did; do not attribute its behavior to main.
 
 ## History and routing costs
 
@@ -441,6 +458,36 @@ measure --meta out/local/report.json -- ./measure.sh
 oms --json bench reproduction --baseline "$ID" --candidate "$LOCAL" --target exact=min:1
 ```
 
+## Refused work and checkout boundaries
+
+With `OMS_DEPTH=1` and the default depth limit, requesting two independent
+answers **without naming accounts** used to probe the provider CLIs before
+refusing. Ten alternating pairs on fresh `oms serve` processes
+(`1326f1c0f876` / `15ff17da9dee`) used the disposable `scripts/soak.py`
+fixture, no real logins. The total number of probes dropped from 90 to 0.
+Both made zero model calls. Median request-to-refusal time was 59.567 vs
+0.123 ms (largest of ten 89.972 vs 0.185 ms). This is not a measurement of
+real login latency or successful worker throughput. Named accounts still
+get their individual outcomes. To test the boundary without a model:
+
+```sh
+cargo test --locked --offline -p oms-cli --test it a_group_refused_for_its_request_reads_no_login
+```
+
+A separate `19bcad1faa1a` test used real Git with fake workers in a repository,
+a linked worktree and a same-named clone. Two project-specific denials ran
+no worker. After an OMS restart the three patch IDs stayed with their own
+checkouts; all six cross-checkout application previews were refused. A
+conflicting local edit survived, the other two patches applied separately,
+and cancelling one later worker did not stop its peer. This exercised an
+explicit report, not a persistent project link.
+
+On GitHub itself, two owner watches in a temporary state directory linked
+different open PRs to the same already closed issue. The first announced a
+pause; the second was refused. The first reached its one-minute timeout as
+intended. No issue, assignment or comment was changed. Reopening and
+reassignment remain fixture tests.
+
 ## Code and rollback boundaries
 
 From `1326f1c0f876` through `bab5dc0fd87b`, Rust under `crates/*/src` grew
@@ -449,12 +496,29 @@ from 62,497 to 63,659 newline characters across 93 files, and TypeScript under
 and comments. Overall diff: 55 files, +3,179/−384, including tests and docs.
 No Cargo or npm manifest/lockfile changed. This is net growth, not a size win.
 
+A later count through `3691b5c12865` uses the **same** baseline and includes
+inline tests. Rust core grew from 57,146 to 58,396 lines, Rust CLI from 5,351
+to 5,368, Pi TypeScript from 8,784 to 8,830. File counts stayed at 82, 11
+and 23 respectively. Across the repository: 83 files, +5,256/−584 at that
+revision, still no manifest or lockfile change. `git diff --shortstat
+1326f1c0f876..3691b5c12865` includes tests and docs, not just runtime code.
+
+To check for copied logic, we compared windows of six consecutive nonblank
+source lines, trimming surrounding whitespace and skipping `//` lines.
+We counted distinct windows of at least 144 characters including separators
+that occurred in different files of the same language. Five became two;
+the remaining overlapping windows are imports in `memory.ts` and
+`schedule.ts`. These are not counts of functions, and the test cannot detect
+semantically equivalent code written differently.
+
 | Removed duplication | Common rule | Deliberately retained |
 | --- | --- | --- |
 | Independent eligibility checks in displays and regression alerts | `Record::measured`, `judge` and `judge_pair` reject incomplete measurements; `assess_seeds` calls the existing comparison | Old single metrics remain readable. Incomplete groups cannot be promoted. |
 | Per-row eviction and partial reimports | `batches` validates and evicts a complete run/attempt group under the file lock | Unknown legacy group width does not establish completeness. |
 | Re-resolving a sent tree via a disposable commit | Reuse the recorded tree when the remote checkout was clean | Lookup remains for old jobs and directories without a recorded tree. |
 | A second scan of the report for each cited symbol location | One pass over each accepted report, then revalidate relevant file identities | No citation reuse across sessions, independent reviews or verifications. |
+| Per-path nested worker checks and separate terminal outcome mappings | `check_depth` runs before automatic account selection; `RunStatus::outcome` covers jobs and workers | Explicit accounts still get individual refusals. |
+| Redundant clean history tree lookup | Resolve the tree and recheck HEAD together when it is the sole displayed commit | Other commits and uncertain working trees still take the full comparison path. |
 | Separate project and user TOML source excerpts | `toml_error` reports the location without echoing the source line | Both project policy filenames remain effective. |
 
 To roll back code, first finish or reattach live work. Preserve the current

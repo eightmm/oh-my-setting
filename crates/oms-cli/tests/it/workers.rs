@@ -483,8 +483,8 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
 
 #[test]
 fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
-    let rig = Rig::new();
     let root = "a".repeat(32);
+    let (rig, command) = crate::remote::collected_job(&root);
     let mut c = rig.serve();
     let turn = json!({"request_root":root,"id":"b".repeat(32),"started_ms":100,"finished_ms":400,"model":"pi/test",
         "usage":{"input":7,"output":5,"cacheRead":11,"cacheWrite":3,"totalTokens":29,"cost":{"total":1.0},"secret":"do not save this"}});
@@ -531,29 +531,20 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
         json!({"request_root":root,"provider":"claude","action":"verify","of":second["id"]}),
     );
     assert_eq!(verify["status"], "succeeded", "{verify}");
-    let job = c
-        .call(
-            "job.start",
-            json!({"command":"true","cwd":rig.repo,"env":{},"request_root":root}),
-        )
-        .unwrap();
-    c.wait(job["run"]["id"].as_str().unwrap());
+    let job = c.call("job.start", command).unwrap();
+    let done = c.wait(job["run"]["id"].as_str().unwrap());
+    assert_eq!(done["status"], "succeeded", "{done}");
     // Neither an unrelated run nor a credit-only worker can turn into known tokens.
     c.finish(
         "unrelated",
         json!({"provider":"codex","request_root":"b".repeat(32)}),
     );
     c.finish("credits", json!({"provider":"kiro","request_root":root}));
-    let retry_root = "c".repeat(32);
-    let retried = c.finish("FAKE=quota@codex", json!({"request_root":retry_root}));
+    let retried = c.finish("FAKE=quota@codex", json!({"request_root":root}));
     assert_eq!(retried["provider"], "claude", "{retried}");
-    let summary = c
-        .call("usage.summary", json!({"request_root":retry_root}))
-        .unwrap();
-    let retry = &summary["summary"]["request"];
-    assert_eq!(retry["attempts"], 2, "{retry}");
-    assert_eq!(retry["retry"]["input"], 10);
-    assert_eq!(retry["main_and_workers"]["input"], 10);
+    let before = view(&mut c);
+    assert_eq!(before["retry"]["input"], 10);
+    assert_eq!(before["main_and_workers"]["input"], 82);
     let mut compact = turn;
     compact["id"] = json!("d".repeat(32));
     compact["compaction"] = json!(true);
@@ -562,12 +553,21 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     drop(c);
     let mut c = rig.serve();
     let all = view(&mut c);
-    assert_eq!(all["workers"], 4, "{all}");
+    assert_eq!(all["workers"], 5, "{all}");
     assert_eq!(all["jobs"], 1);
-    assert_eq!(all["attempts"], 4);
+    assert_eq!(all["remote_runs"], 1);
+    for phase in ["preparation", "transfer", "collection"] {
+        let key = format!("remote_{phase}_ms");
+        assert!(all[&key].is_u64());
+        assert_eq!(all[&key], before[&key]);
+    }
+    assert_eq!(all["attempts"], 6);
     assert_eq!(all["continuations"], 1);
-    assert_eq!(all["worker"]["input"], 30);
+    assert_eq!(all["worker"]["input"], 40);
+    // The credit-only run lacks tokens. So does the first quota-denied
+    // attempt, but its retry makes the final run a reporting worker.
     assert_eq!(all["worker"]["missing"], 1);
+    assert_eq!(all["attempts_missing_tokens"], 2, "{all}");
     assert_eq!(all["verification"]["input"], 10);
     assert_eq!(all["compaction"]["input"], 21);
     assert_eq!(all["pi_total_tokens"], 58);
@@ -577,10 +577,10 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     assert_eq!(all["main"]["input"], 42);
     assert_eq!(all["integration"]["input"], 21);
     assert_eq!(all["integration"]["reports"], 1);
-    assert_eq!(all["main_and_workers"]["input"], 93);
-    assert_eq!(all["main_and_workers"]["output"], 30);
+    assert_eq!(all["main_and_workers"]["input"], 103);
+    assert_eq!(all["main_and_workers"]["output"], 35);
     assert_eq!(all["main_and_workers"]["credits"], 0.5);
-    assert!(all["retry"]["input"].is_null());
+    assert_eq!(all["retry"]["input"], 10);
     assert!(
         !rig.read(".local/state/oms/usage/runs.jsonl")
             .contains("do not save this")
@@ -764,6 +764,7 @@ fn only_normal_checkout_files_count_as_report_evidence() {
     fs::write(rig.repo.join("fixture.key"), "synthetic").unwrap();
     fs::create_dir(rig.repo.join(".docker")).unwrap();
     fs::write(rig.repo.join(".docker/config.json"), "{}").unwrap();
+    fs::write(rig.repo.join("alias.txt"), "example").unwrap();
     fs::write(rig.repo.join(".git/note.txt"), "synthetic").unwrap();
     fs::create_dir(rig.repo.join("../other")).unwrap();
     fs::write(rig.repo.join("../other/file.txt"), "synthetic").unwrap();
@@ -773,7 +774,7 @@ fn only_normal_checkout_files_count_as_report_evidence() {
         "FAKE=citations",
         json!({"session":"z","provider":"codex","request_root":root}),
     );
-    assert_eq!(survey["evidence"], json!(["a.txt:1"]));
+    assert_eq!(survey["evidence"], json!(["a.txt:1", "alias.txt:1"]));
     assert!(survey["summary"].as_str().unwrap().contains("./a.txt:1"));
     c.call(
         "agent.verdict",
@@ -784,15 +785,25 @@ fn only_normal_checkout_files_count_as_report_evidence() {
         "change `choose_value`",
         json!({"action":"delegate","provider":"codex","request_root":root,"session":"z"}),
     );
-    assert!(
+    let cited = |run: &Value| {
         run["route"]
             .to_string()
-            .contains("accepted locations in the worker prompt: 1"),
-        "{run}"
+            .contains("accepted locations in the worker prompt: 1")
+    };
+    // Display normalization does not promote an alias on the symbol line
+    // to a new prompt hint. The same file is cited canonically elsewhere.
+    assert!(!cited(&run), "{run}");
+    let sent = rig.read("task.codex");
+    assert!(!sent.contains("unchanged locations") && !sent.contains("linked/"));
+    let file = c.finish(
+        "change a.txt and alias.txt",
+        json!({"action":"delegate","provider":"codex","request_root":root,"session":"z"}),
     );
+    assert!(cited(&file), "{file}");
     let sent = rig.read("task.codex");
     assert!(sent.contains("unchanged locations: a.txt:1."), "{sent}");
     assert!(!sent.contains("linked/") && !sent.contains("call choose_value"));
+    assert!(!sent.contains("alias.txt:1"));
 }
 
 #[test]
@@ -4455,7 +4466,21 @@ fn a_group_refused_for_its_request_reads_no_login() {
     }
     // A worker's own core starts nothing, and asks no CLI to find that out.
     rig.env.push(("OMS_DEPTH".into(), "1".into()));
-    refused(&rig, &mut rig.serve(), nested, "max_nested_depth");
+    let mut automatic = nested.clone();
+    automatic["accounts"] = json!([]);
+    let mut worker = rig.serve();
+    refused(&rig, &mut worker, nested, "max_nested_depth");
+    // Without account names even choosing two labels would probe logins.
+    let result = worker.call("agent.independent", automatic);
+    assert_eq!(rig.read("calls"), "", "routing must not start any CLI");
+    let error = result.unwrap_err();
+    assert_eq!(error["data"]["kind"], "limit_reached");
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("max_nested_depth")
+    );
 }
 
 #[test]

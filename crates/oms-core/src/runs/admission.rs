@@ -53,6 +53,16 @@ impl Manager {
         Ok(started.run)
     }
 
+    pub(super) fn check_depth(&self) -> Result<()> {
+        if self.depth >= self.cfg.limits.max_nested_depth {
+            return Err(Failure::new(
+                FailureKind::LimitReached,
+                "workers may not start further workers (max_nested_depth)",
+            ));
+        }
+        Ok(())
+    }
+
     /// Recovery carries both the waiting budget and the constraints on this run.
     pub(super) async fn launch(
         self: &Arc<Self>,
@@ -61,12 +71,7 @@ impl Manager {
         restart: Option<Restart>,
         linked: Option<oneshot::Receiver<()>>,
     ) -> Result<Started> {
-        if self.depth >= self.cfg.limits.max_nested_depth {
-            return Err(Failure::new(
-                FailureKind::LimitReached,
-                "workers may not start further workers (max_nested_depth)",
-            ));
-        }
+        self.check_depth()?;
         if req.task.trim().is_empty() || req.task.len() > MAX_TASK {
             return Err(Failure::invalid(format!(
                 "task must be 1 to {MAX_TASK} bytes"

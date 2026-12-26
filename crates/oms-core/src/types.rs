@@ -182,6 +182,15 @@ pub enum RunStatus {
 }
 
 impl RunStatus {
+    pub(crate) fn outcome(failure: Option<&Failure>) -> Self {
+        match failure.map(|f| f.kind) {
+            None => Self::Succeeded,
+            Some(FailureKind::Cancelled) => Self::Cancelled,
+            Some(FailureKind::Timeout) => Self::TimedOut,
+            Some(_) => Self::Failed,
+        }
+    }
+
     pub fn is_live(self) -> bool {
         matches!(
             self,

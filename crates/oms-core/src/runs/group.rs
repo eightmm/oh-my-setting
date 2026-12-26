@@ -621,6 +621,9 @@ impl Manager {
     /// from plans and the user's own computers. Each keeps the model and effort
     /// the route chose, so a later reading cannot pick others.
     async fn two_routes(&self, req: &RunRequest) -> Result<[(Choice, String); 2]> {
+        // Named accounts get individual launch errors. Without names,
+        // reject before even probing logins to choose the two accounts.
+        self.check_depth()?;
         let (req, size) = self.preview(req).await?;
         let (plan, statuses, _) = self.route_over(&req, size, false).await?;
         let mut picked = Vec::new();
@@ -889,12 +892,7 @@ impl Manager {
         let after: Vec<_> = tasks.iter().map(|t| t.after.as_slice()).collect();
         let order = order(&after)?;
         self.admit_group(&mut req)?;
-        if self.depth >= self.cfg.limits.max_nested_depth {
-            return Err(Failure::new(
-                FailureKind::LimitReached,
-                "workers may not start further workers (max_nested_depth)",
-            ));
-        }
+        self.check_depth()?;
         let cwd = PathBuf::from(&req.cwd);
         let repo = workspace::root(&cwd).await.ok_or_else(|| {
             Failure::invalid("a batch needs a git repository to isolate its parts in")

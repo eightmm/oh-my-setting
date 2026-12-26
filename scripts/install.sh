@@ -4,9 +4,9 @@ set -euo pipefail
 
 impact() { # measured request deltas and caveats in docs/extensions.md
     case $1 in
-    charts) echo 'charts: Unicode charts; no tools, short UI prompt (+71 sample tokens).' ;;
+    charts) echo 'charts: Unicode charts; no tools, +0 schema characters, short UI prompt (+71 sample tokens); no service.' ;;
     lsp) echo 'lsp: 10 tools, +7304 schema characters (+1746 sample tokens including instructions); no server until configured.' ;;
-    mobile) echo 'mobile: no added tools or prompt tokens in the sample. One-user machines only. /remote persists and starts tailscale serve unless tailscale is false in ~/.pi/agent/pi-mobile/config.json. Removal does not stop that service.' ;;
+    mobile) echo 'mobile: no added tools, schema characters or prompt tokens in the sample. One-user machines only. /remote persists and starts tailscale serve unless tailscale is false in ~/.pi/agent/pi-mobile/config.json. Removal does not stop that service.' ;;
     esac
 }
 
@@ -146,7 +146,15 @@ package() { # with|without SOURCE LABEL
     mine=$(grep -F -- "$name@" "$owned" 2>/dev/null || true)
     have=$(listed "$name") || { echo "$label: settings.json is not valid JSON; left alone"; failed=1; return; }
     if [ "$act" = without ] && [ -z "$mine" ]; then echo "$label: not installed by this script; left alone"; return; fi
-    if [ -n "$have" ] && ! grep -qxF -- "$have" <<<"$mine"; then echo "$label: $have is yours; left alone"; return; fi
+    if [ -n "$have" ] && ! grep -qxF -- "$have" <<<"$mine"; then
+        if [ "$preview" = 1 ]; then
+            echo "$label: yours; left alone. Actual cost unknown. Services not checked, not stopped."
+            if [ "$have" = "$src" ]; then impact "$label"; fi
+        else
+            echo "$label: $have is yours; left alone"
+        fi
+        return
+    fi
     # One line of ours satisfies grep, but Pi replaces the first entry of a name and removes them all.
     if [[ $have = *$'\n'* ]]; then
         echo "$label: more than one entry in $agent/settings.json" \
@@ -155,6 +163,7 @@ package() { # with|without SOURCE LABEL
     fi
     if [ "$preview" = 1 ]; then
         local target=absent
+        if [ -n "$have" ]; then echo "$label: registered by OMS"; fi
         if [ "$act" = with ]; then target=$src; fi
         printf '%s (%s) %s -> %s\n' "$agent/settings.json" "$label" "${have:-absent}" "$target"
         if [ "$act" = with ]; then impact "$label"; fi

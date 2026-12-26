@@ -73,6 +73,8 @@ grep -q 'absent -> npm:@ian-pascoe/pi-lsp' <<<"$out"
 grep -q 'lsp: 10 tools.*schema characters' <<<"$out"
 grep -q 'charts: Unicode charts; no tools' <<<"$out"
 refute grep -q 'starts tailscale serve' <<<"$out" # already owned by the user
+grep -q 'mobile:.*yours.*cost unknown.*not stopped' <<<"$out"
+grep -q 'charts:.*0 schema characters' <<<"$out"
 refute test -e "$owned"
 out=$(scripts/install.sh --with lsp --with mobile)
 grep -q '^lsp: installed npm:@ian-pascoe/pi-lsp@0.15.6$' <<<"$out"
@@ -80,6 +82,9 @@ grep -q '^mobile: npm:pi-mobile@0.3.0 is yours; left alone$' <<<"$out"
 [ "$(cat "$owned")" = npm:@ian-pascoe/pi-lsp@0.15.6 ]
 grep -q '"keep": "me"' "$settings"
 n=$(installs)
+out=$(scripts/install.sh --dry-run --with lsp --with mobile)
+grep -q 'lsp: registered by OMS' <<<"$out"
+grep -q 'mobile:.*yours.*cost unknown' <<<"$out"
 grep -q '^lsp: already installed' < <(scripts/install.sh --with lsp)
 [ "$(installs)" = "$n" ]
 grep -q 'not installed by this script' < <(scripts/install.sh --without mobile)
