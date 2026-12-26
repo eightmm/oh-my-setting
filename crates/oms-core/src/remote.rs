@@ -117,6 +117,11 @@ pub struct Record {
     /// is not about this run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub results: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
+    /// Actual tree sent, which may differ from both HEAD and the private working tree.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree: Option<String>,
     #[serde(default, skip_serializing_if = "none")]
     pub results_max_mb: u64,
 }
@@ -466,8 +471,22 @@ pub async fn start(
         None => ("-".into(), "none".into()),
     };
     let results = cfg.results(&project);
-    let patterns = results.iter().flat_map(|r| &r.files);
-    let patterns = patterns.map(|p| p.replace("$OMS_RUN", &id)).collect();
+    let expand = |p: &String| p.replace("$OMS_RUN", &id);
+    let required: Vec<_> = results
+        .iter()
+        .flat_map(|r| &r.required)
+        .map(expand)
+        .collect();
+    let patterns = results
+        .iter()
+        .flat_map(|r| &r.files)
+        .map(expand)
+        .chain(required.iter().cloned())
+        .collect();
+    let tree = match &code {
+        Some(c) if results.is_some() => Some(workspace::tree(&c.repo, &c.commit).await?),
+        _ => None,
+    };
     let mut record = Record {
         id,
         machine: asked.machine.into(),
@@ -500,6 +519,8 @@ pub async fn start(
             checked: false,
         }),
         results: patterns,
+        required,
+        tree,
         results_max_mb: results.map_or(0, |r| r.max_mb),
     };
     // What was asked for: without code of here, `commit` is what was found there.

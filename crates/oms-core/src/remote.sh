@@ -1085,22 +1085,19 @@ get)
 		need=$((need + ${now% *} - offset))
 	done
 	[ "$need" -le "$ROOM" ] || no "$(((need >> 20) + 1)) MB are to come, and the disk here has room for $((ROOM >> 20)) MB"
-	hash=() sums=()
+	sums=()
 	for at in "${!send[@]}"; do
 		one=${send[at]} offset=${offsets[at]}
 		size=${sent[$one]% *}
 		say file ${sent[$one]} "$offset" "$one"
 		[ "$offset" -ge "$size" ] || tail -c "+$((offset + 1))" -- "$one" | head -c "$((size - offset))"
-		# A large file is read a second time only where two connections made it.
-		[ "$size" -gt $((200 << 20)) ] && [ "$offset" = 0 ] || hash+=("$at")
 	done
 	# From `/`, where no setting of a repository counts.
 	at=0
 	while IFS= read -r one; do
-		sums[hash[at]]=$one
+		sums[at]=$one
 		at=$((at + 1))
-	done < <(for at in "${hash[@]}"; do
-		one=${send[at]}
+	done < <(for one in "${send[@]}"; do
 		[ "${one:0:1}" = / ] || one=$PWD/$one
 		printf '%s\n' "$one"
 	done | git -C / hash-object --no-filters --stdin-paths 2>/dev/null)

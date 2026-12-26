@@ -1949,6 +1949,64 @@ fn manifest(rig: &Rig, name: &str) -> Value {
 }
 
 #[test]
+#[ignore = "moves 800 MiB over fake SSH and verifies all bytes with Git"]
+fn checksums_cover_both_sides_of_the_old_limit_and_a_large_resume() {
+    let rig = rig();
+    let script = "truncate -s 209715199 left; truncate -s 209715201 right; truncate -s 400M large";
+    let id = id(&rig.cli(&["on", "lab", "--", script]));
+    for name in ["left", "right", "large"] {
+        if name == "large" {
+            rig.put("far.cut", "10000000");
+        }
+        let (got, all) = fetched(&rig, &id, &[name]);
+        assert!(got.status.success(), "{got:?}");
+        assert_eq!(file(&all, name)["level"], "checksum");
+        assert_eq!(err(&got).contains("connecting again"), name == "large");
+    }
+}
+
+#[test]
+fn a_required_result_has_to_be_here_from_this_run_with_its_original_content() {
+    let rig = rig();
+    let text = rig.read(".config/oms/config.toml");
+    rig.config(&format!(
+        "{text}\n[projects.repo.results]\nrequired = [\"out/$OMS_RUN/result.json\"]\nmax_mb = 1"
+    ));
+    let start = |script: &str| {
+        let done = rig.cli(&["on", "lab", "--", script]);
+        assert!(done.status.success(), "{done:?}");
+        (id(&done), err(&done))
+    };
+    let (absent, note) = start("true");
+    assert!(
+        note.contains("required results missing or unverified"),
+        "{note}"
+    );
+    assert_eq!(manifest(&rig, &absent)["collected"], "partial");
+    let (large, _) = start("mkdir -p out/$OMS_RUN; truncate -s 2M out/$OMS_RUN/result.json");
+    assert_eq!(manifest(&rig, &large)["collected"], "partial");
+    let (one, _) = start("mkdir -p out/$OMS_RUN; echo 123 > out/$OMS_RUN/result.json");
+    let all = manifest(&rig, &one);
+    assert_eq!(all["collected"], "complete", "{all}");
+    assert!(all["tree"].is_string());
+    let path = format!("out/{one}/result.json");
+    let kept = Path::new(all["path"].as_str().unwrap()).join(&path);
+    let date = kept.metadata().unwrap().modified().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    fs::write(&kept, "456\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&kept)
+        .unwrap()
+        .set_modified(date)
+        .unwrap();
+    let (bad, all) = fetched(&rig, &one, &[&path]);
+    assert!(!bad.status.success(), "{bad:?}");
+    assert_eq!(file(&all, &path)["level"], "failed");
+    assert_eq!(came(&all, &path), "456\n");
+}
+
+#[test]
 fn named_results_come_back_and_their_copy_waits() {
     let rig = rig();
     let run_file = rig.home.join("far/scratch/$OMS_RUN.json");

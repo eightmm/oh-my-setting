@@ -132,8 +132,8 @@ example is [`tests/fixtures/compute`](../tests/fixtures/compute/README.md).
 **Results come here once.** `attach ID --get PATTERN` fetches files of a run into
 `~/.local/state/oms/remote/files/`, in a directory for each run (and for each time Slurm ran it), and prints that
 directory. `oms machines`, `attach ID` and the agent say where they are, also without the machine. A transfer that breaks goes on where it stopped, a file gets its name only when it is whole, and
-where Git is here its checksum must be that of the file there (of one above 200 MB that came over one connection
-the size, as `level` in the manifest says). A file that came is not sent again and never
+where Git is available at both ends its checksum must be that of the file there, including
+files larger than 200 MiB. A size-only transfer stays labelled as such. A file that came is not sent again and never
 replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
 directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
 the files that match come by themselves once a run has ended: when `on` or `attach` follows it, and also when an open Pi
@@ -141,6 +141,14 @@ or the agent looks and finds it ended. What did not come then is tried again for
 Files that were there before the run got its copy do not come. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
 nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. More than 10 GB
 of fetched files here stop this, not `--get`. OMS deletes none of them; `oms storage` says how many there are.
+Use `required = ["out/$OMS_RUN/metrics.json"]` alongside or in place of `files` for
+exact paths relative to the command. Each must include the run ID variable and come
+back with a matching checksum. Missing, changed, oversized or provisional files leave
+collection partial. The manifest records the sent code tree, project, submission, remote
+timestamps and local file identity. OMS checks that identity including change time
+before trusting a previous digest, even if the file size and modification time match.
+Old manifests without that information require a fresh hash.
+
 What you delete after the output was read does not come back by itself; `attach ID --get PATTERN` fetches it.
 
 Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has

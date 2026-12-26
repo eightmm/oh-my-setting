@@ -507,7 +507,11 @@ pub enum Use {
 pub struct Results {
     /// Patterns from the directory the command ran in, which may name `$OMS_RUN`. One
     /// that starts with `!` leaves files out, and the last that matches counts.
+    #[serde(default)]
     pub files: Vec<String>,
+    /// Exact result paths, relative to the command, which must come back verified.
+    #[serde(default)]
+    pub required: Vec<String>,
     /// For all of them and the log of one run; a file beyond that stays there.
     #[serde(default = "twenty")]
     pub max_mb: u64,
@@ -522,8 +526,19 @@ impl Results {
         if !(1..=1024).contains(&self.max_mb) {
             return Err("max_mb: 1 to 1024".into());
         }
-        if !(1..=50).contains(&self.files.len()) {
-            return Err("files: 1 to 50 patterns".into());
+        if !(1..=50).contains(&(self.files.len() + self.required.len())) {
+            return Err("files: 1 to 50 patterns and required files together".into());
+        }
+        for path in &self.required {
+            if path.len() > 500
+                || path.contains(char::is_control)
+                || path.contains(['*', '?', '[', ']'])
+                || path.starts_with('!')
+                || path.split('/').any(|s| matches!(s, "" | "." | ".."))
+                || !path.contains("$OMS_RUN")
+            {
+                return Err("required: use exact relative paths containing $OMS_RUN".into());
+            }
         }
         let odd = |p: &&String| {
             let empty = p.strip_prefix('!').unwrap_or(p).is_empty();
@@ -532,7 +547,7 @@ impl Results {
         if let Some(odd) = self.files.iter().find(odd) {
             return Err(format!("files: `{}` is no pattern", odd.escape_debug()));
         }
-        match self.files.iter().all(|p| p.starts_with('!')) {
+        match self.required.is_empty() && self.files.iter().all(|p| p.starts_with('!')) {
             true => Err("files: every pattern leaves files out".into()),
             false => Ok(()),
         }
