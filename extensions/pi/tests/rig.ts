@@ -185,9 +185,9 @@ export function rig(options: { bin?: string } = {}): Rig {
 }
 
 /** The deadline only ends a wait that failed, so it leaves room for a busy two-CPU CI runner. */
-export async function until(what: string, test: () => boolean): Promise<void> {
+export async function until(what: string, test: () => boolean | Promise<boolean>): Promise<void> {
 	const end = Date.now() + 60_000;
-	while (!test()) {
+	while (!(await test())) {
 		if (Date.now() > end) throw new Error(`timed out: ${what}`);
 		await new Promise((r) => setTimeout(r, 20));
 	}

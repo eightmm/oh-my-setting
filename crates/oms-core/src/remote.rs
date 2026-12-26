@@ -912,17 +912,28 @@ pub async fn work(
 async fn outlast(
     link: &Link<'_>,
     record: &mut Record,
-    every: i64,
+    every: Option<i64>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<bool> {
     let (mut told, mut trouble) = (String::new(), None::<Instant>);
     let (mut first, mut error) = (true, None);
+    let normal = every.unwrap_or(60).clamp(1, 3600);
+    let mut pause = normal;
     let mut said = String::new();
     loop {
         // Nothing changes any more about one that has ended.
         if record.live() {
             // Somebody asked just now: that also ends the pause after a failure.
-            error = look(link, std::mem::take(&mut first), every).await?.error;
+            error = look(link, first, pause).await?.error;
+            // Give a short job one earlier follow-up. The shared cache must
+            // use the interval we actually waited, not the next one.
+            let fresh = (0..60).contains(&crate::now().saturating_sub(record.started_at));
+            pause = if first && fresh && every.is_none() && error.is_none() {
+                15
+            } else {
+                normal
+            };
+            first = false;
             *record = load(link.store, &record.id)?;
             link.held(record)?;
         }
@@ -951,7 +962,7 @@ async fn outlast(
                 }
             }
         }
-        tokio::time::sleep(Duration::from_secs(every as u64)).await;
+        tokio::time::sleep(Duration::from_secs(pause as u64)).await;
     }
     let rows = record.slurm.iter().flat_map(|s| &s.rows);
     let bad = rows.clone().filter(|r| r.phase() != Phase::Done);
@@ -1033,7 +1044,7 @@ pub async fn attach(
     store: &Store,
     cfg: &Config,
     id: &str,
-    every: i64,
+    every: impl Into<Option<i64>>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
     let mut record = load(store, id)?;
@@ -1065,7 +1076,7 @@ pub async fn attach(
     }
     let sure = again(&link, &mut record, on).await?;
     on(Event::About(&record));
-    let shown = outlast(&link, &mut record, every, on).await?;
+    let shown = outlast(&link, &mut record, every.into(), on).await?;
     finish(&link, &record, shown, sure, on).await;
     Ok(record)
 }
