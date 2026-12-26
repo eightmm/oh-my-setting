@@ -453,13 +453,27 @@ impl Manager {
     /// Publishes a group, with what stops it, before any of its runs starts. Its
     /// driver holds the lock until its last save attempt. The file persists so
     /// a reader can distinguish a departed driver from one in another live core.
-    fn publish(&self, group: &Group) -> Result<(File, watch::Receiver<bool>)> {
+    fn publish(
+        &self,
+        group: &Group,
+        receipt: Option<crate::delivery::Receipt>,
+    ) -> Result<(File, watch::Receiver<bool>)> {
         let id = &group.id;
         let driver = self
             .store
             .lock(&format!("groups/{id}/driver.lock"))?
             .ok_or_else(|| Failure::invalid(format!("group {id} already has a driver")))?;
         self.save_group(group)?;
+        if let Some(receipt) = receipt
+            && let Err(e) = receipt.bind(&self.store, id)
+        {
+            let mut refused = group.clone();
+            refused.status = GroupStatus::Interrupted;
+            refused.finished_at = Some(crate::now());
+            refused.notes.push(e.to_string());
+            self.save_group(&refused)?;
+            return Err(e);
+        }
         let (stop, stopped) = watch::channel(false);
         lock(&self.groups).insert(id.clone(), stop);
         Ok((driver, stopped))
@@ -518,6 +532,24 @@ impl Manager {
         let text = std::fs::read(self.store.group_file(id)?)?;
         serde_json::from_slice(&text)
             .map_err(|e| Failure::new(FailureKind::Unknown, format!("group {id}: {e}")))
+    }
+
+    /// Record the next attempt before the provider can start. Only the part
+    /// which owned the original request can take its replacement.
+    pub(super) fn relink(&self, id: &str, old: &str, new: &str) -> Result<()> {
+        let mut group = self.load_group(id)?;
+        let part = group
+            .parts
+            .iter_mut()
+            .find(|p| p.runs.last().is_some_and(|r| r == old))
+            .ok_or_else(|| Failure::invalid("its group no longer holds this attempt"))?;
+        if group.status != GroupStatus::Running || self.told_to_stop(id) || part.runs.len() >= 8 {
+            return Err(Failure::invalid(
+                "its group stopped or reached the attempt limit",
+            ));
+        }
+        part.runs.push(new.into());
+        self.save_group(&group)
     }
 
     fn new_group(&self, kind: GroupKind, req: &RunRequest, parts: Vec<Part>) -> Result<Group> {
@@ -674,6 +706,7 @@ impl Manager {
                 c.effort.as_deref().unwrap_or("default")
             ));
         }
+        let receipt = req.receipt.take();
         let mut asks = vec![req.clone(); accounts.len()];
         for (at, one) in asks.iter_mut().enumerate() {
             one.provider = Some(accounts[at].clone());
@@ -686,7 +719,7 @@ impl Manager {
                 one.accounts.clear();
             }
         }
-        let (driver, mut stopped) = self.publish(&group)?;
+        let (driver, mut stopped) = self.publish(&group, receipt)?;
         let id = group.id.clone();
         let starts = async {
             for (at, one) in asks.iter().enumerate() {
@@ -904,7 +937,7 @@ impl Manager {
                 }
             }
         }
-        let (driver, stopped) = self.publish(&group)?;
+        let (driver, stopped) = self.publish(&group, req.receipt.take())?;
         let report = self.report(group.clone());
         tokio::spawn(self.clone().drive_batch(group, driver, req, order, stopped));
         Ok(report)
@@ -1353,6 +1386,15 @@ impl Manager {
         let mut group = self.load_group(id)?;
         let driven = lock(&self.groups).contains_key(id);
         if group.status == GroupStatus::Running && !driven && !group.owner_live() {
+            // A restart can have handed a parked part to a new worker.
+            // Do not freeze a partial result while its replacement is live.
+            if group.parts.iter().filter_map(|p| p.runs.last()).any(|run| {
+                self.get(run).is_ok_and(|r| {
+                    r.status.is_live() && r.owner.as_ref().is_some_and(crate::process::is_alive)
+                })
+            }) {
+                return Ok(self.report(group));
+            }
             // Its runs were settled on their own; what finished still counts.
             settle(&mut group.parts, |id| self.get(id).ok());
             if group.kind == GroupKind::Batch {
@@ -1407,10 +1449,12 @@ impl Manager {
                 if report.group.status != GroupStatus::Running {
                     return Ok(report);
                 }
-                return Err(Failure::new(
-                    FailureKind::Unknown,
-                    format!("group {id}: driver ended without saving its final record"),
-                ));
+                if !report.runs.iter().any(|r| r.status.is_live()) {
+                    return Err(Failure::new(
+                        FailureKind::Unknown,
+                        format!("group {id}: driver ended without saving its final record"),
+                    ));
+                }
             }
             let interval = Duration::from_millis(250);
             if let Some(mut stop) = local {

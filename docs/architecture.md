@@ -152,12 +152,15 @@ wait only the plans that refused are read again. The request of a waiting run is
 in its directory, with its waits so far: a core that ends meanwhile leaves the run
 `interrupted`, and the next one starts it anew as a run of its own (its route says
 which), without the consent to pay, if the reset is still within 24 h; the 3 waits
-count across these restarts. One of a group keeps its `group`, and a part of a batch the files
-it was to start from, but the interrupted group does not take in its result.
-One whose record or log holds an instruction
-(`agent.steer`), however far that got, is not started anew: the kept request lacks it, the
-record keeps only its first 200 bytes, and the rest may be what limits the run. It stays
-`interrupted`, and its error asks for a new run with the task and all of its instructions.
+count across these restarts. A restarted part keeps its group, its base and its place in the part's attempt list.
+An interrupted batch can show that result. Its driver does not start new dependent
+work or repeat the integration check.
+
+A queued instruction follows the replacement in order when the complete text
+(at most 8 KiB) was safe to store, its digest matches and every queued key agrees
+with the journal. The RPC still shows only 200 bytes. An already sent, redacted,
+cut or missing instruction leaves the run interrupted and asks for a new request.
+No permission to pay carries over.
 
 A cancel of a waiting run is noted in its directory (`cancel`) before it is answered, by
 its own core too. The next core ends such a run `cancelled` instead of starting it anew,
@@ -548,7 +551,21 @@ OMS records the Pi entry when a background job, agent or group is requested,
 not when the core replies with its ID. Moving to a branch that lacks that entry
 before or after the start reply suppresses automatic
 result delivery; the run ID still works for an explicit lookup. A reload of the
-live extension keeps the pending batch; quitting Pi is not a durable message queue.
+live extension keeps the pending batch. In a saved Pi session, the tool call ID,
+session, directory and branch entry also identify the request across restarts.
+The core records a fingerprint and the admitted run or group ID in a private
+atomic index before releasing work. The same request returns that ID, even after
+completion. Different work under the same ID is refused. If a retained ID's
+result has expired the lookup fails, so a deliberate retry needs a new call ID.
+
+The index holds 2,048 receipts. Unacknowledged background results and their
+records are protected for seven days. At capacity, an acknowledged or expired
+receipt makes room first. On resume the extension checks the last 4,096 entries
+of this branch and offers up to 32 short completion messages without calling a
+model. Pi's recorded message confirms delivery, even across a crash before the
+core received the acknowledgement. No-session runs keep their in-memory delivery.
+This covers the agent, group and background command tools. Standalone CLI
+submissions to other machines have no Pi branch to receive a message.
 Local background commands retain up to 16 MiB of redacted output before
 rotating the tail in two 512 KiB parts. Set `[limits] job_head_mib = 3` for the
 old prefix size, or 128 for a 100 MiB log (range 3–1024 MiB). This is per job,
@@ -1481,6 +1498,8 @@ type `/reload` once they have finished.
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
 | `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
+| `delivery.pending` | `session`, `cwd`, branch `leaves` | outstanding run and group IDs |
+| `delivery.ack` | same and up to 128 `ids` recorded in Pi | newly acknowledged IDs |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `agent.independent` | `request` (as `agent.run`, without `model`), optional `accounts` (default: two automatically chosen CLIs) | `group`, its `runs`, `comparison` once it has ended; returns at once |

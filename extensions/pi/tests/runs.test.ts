@@ -1560,3 +1560,38 @@ run("the OMS footer comes back after a reload, until Pi's own is chosen", async 
 	await r.command("footer pi");
 	assert.deepEqual(set.map((factory) => typeof factory), ["function", "function", "undefined"]);
 });
+
+run("resuming a saved branch delivers a missed completion once and never starts a worker", async (r) => {
+	const saved = (path: string[], shown?: unknown) => Object.assign(r.ctx.sessionManager, {
+		getSessionFile: () => join(r.home, "saved.jsonl"),
+		getLeafId: () => path.at(-1),
+		getBranch: () => [...path.map((id) => ({ id })), ...(shown ? [{ id: "result", type: "custom_message", customType: "oms-result", details: shown }] : [])],
+	});
+	saved(["root", "asked"]);
+	const ask = { action: "ask", task: "FAKE=ok", background: true };
+	const started = await r.tool("oms_agents", ask);
+	const id = started.details.run.id;
+	await until("the first message", () => r.messages.some(({ message }) => message.customType === "oms-result"));
+	const index = join(r.home, ".local/state/oms/requests.json");
+	const pending = () => JSON.parse(readFileSync(index, "utf8"))[0].pending;
+	assert.ok(pending());
+	r.messages.length = 0; // Pi stopped before it appended the message.
+	await r.replace("resume", "session-1");
+	saved(["root", "sibling"]);
+	await r.emit("session_tree");
+	await r.emit("agent_settled");
+	assert.ok(pending());
+	saved(["root", "asked"]);
+	await r.emit("session_tree");
+	await until("the saved result", () => r.messages.length === 1);
+	const { message, options } = r.messages[0]!;
+	assert.equal(message.details.runs[0].id, id);
+	assert.equal(options.triggerTurn, false);
+	// The session file was appended, but the process died before the ACK.
+	await r.replace("resume", "session-1");
+	saved(["root", "asked"], message.details);
+	await r.emit("session_tree");
+	await until("the receipt", () => !pending());
+	assert.equal(r.messages.length, 1);
+	assert.equal(r.calls().length, 1);
+});

@@ -246,7 +246,16 @@ impl Store {
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .collect();
         ids.sort_unstable_by(|a, b| b.cmp(a));
+        if ids.len() <= keep {
+            return;
+        }
+        let Ok(pending) = crate::delivery::protected(self) else {
+            return;
+        };
         for id in ids.iter().skip(keep) {
+            if pending.contains(id) {
+                continue;
+            }
             // Between allocation and the first save there may not be a lock yet.
             if !self.group_dir(id).join("group.json").is_file() || self.keep_group(id) {
                 continue;
@@ -525,6 +534,9 @@ impl Store {
     pub(crate) fn usage(&self) -> PathBuf {
         self.root.join("usage")
     }
+    pub(crate) fn requests(&self) -> PathBuf {
+        self.root.join("requests.json")
+    }
     /// Where `history` keeps what it knows about repositories.
     pub fn history(&self) -> PathBuf {
         self.root.join("history")
@@ -778,13 +790,18 @@ impl Store {
         }
         // A completed part may still be needed for a dependency or for
         // combination. Probe once per group, only on the pruning path.
+        let Ok(pending) = crate::delivery::protected(self) else {
+            return;
+        };
         let mut keep_groups = std::collections::HashMap::new();
         runs.retain(|r| {
-            !r.group.as_ref().is_some_and(|id| {
-                *keep_groups
-                    .entry(id.clone())
-                    .or_insert_with(|| self.keep_group(id))
-            })
+            !pending.contains(&r.id)
+                && !r.group.as_ref().is_some_and(|id| {
+                    pending.contains(id)
+                        || *keep_groups
+                            .entry(id.clone())
+                            .or_insert_with(|| self.keep_group(id))
+                })
         });
         // The records count in seconds, in which many short runs can end.
         runs.sort_by_cached_key(|r| {

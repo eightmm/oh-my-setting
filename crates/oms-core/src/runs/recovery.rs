@@ -3,7 +3,8 @@
 use super::journal::{Seen, happened};
 use super::{Manager, Member, PARK_LIMIT};
 use crate::types::{
-    Action, Failure, FailureKind, Happened, Result, RunRecord, RunRequest, RunStatus,
+    Action, Delivery, Failure, FailureKind, Happened, Instruction, Result, RunRecord, RunRequest,
+    RunStatus,
 };
 use crate::workspace::{Base, Checkout};
 use crate::{process, scrub, store};
@@ -105,7 +106,7 @@ impl Manager {
                     }
                 }
                 Happened::Recovered { .. } => logged.recovered = true,
-                Happened::Instruction { .. } => logged.told = true,
+                Happened::Instruction { key, delivery } => logged.told.push((key, delivery)),
                 _ => {}
             }
         }
@@ -213,7 +214,22 @@ impl Manager {
                         "the process that ran this worker ended before it finished".to_string();
                     if let Some(at) = run.resume_at {
                         why = "the last saved record says it waited for its plan to reset".into();
-                        let told = logged.told || !run.instructions.is_empty();
+                        // Require an intact record and exactly the logged sequence. A sent
+                        // instruction might already have changed the provider conversation.
+                        let complete = run.instructions.len() <= super::MAX_ADDED
+                            && run.instructions.iter().all(|i| {
+                                i.replayable
+                                    && i.text.len() <= 8192
+                                    && i.delivery == Delivery::Queued
+                                    && !i.text.contains(scrub::MARK)
+                                    && Instruction::digest(&i.text) == i.digest
+                            })
+                            && run
+                                .instructions
+                                .iter()
+                                .map(|i| (&i.key, i.delivery))
+                                .eq(logged.told.iter().map(|(k, d)| (k, *d)));
+                        let told = complete.then(|| run.instructions.clone());
                         // Retire the old request before starting a replacement. Orphaned may
                         // be left by an earlier recovery and says nothing about today's writes.
                         run.resume_at = None;
@@ -312,9 +328,8 @@ impl Manager {
     /// Starts a run that waited for a reset when its core ended once more, as it was
     /// asked, if that reset is still within [`PARK_LIMIT`]; returns the new id. It
     /// carries no consent to pay, which belonged to its first start. A schedule's, held
-    /// where nothing may be paid, is never started again by a core that may pay. Nor is
-    /// one that was `told` more, however far that got: its request lacks it, its record
-    /// keeps only the beginning, and the rest may be what limits the run.
+    /// where nothing may be paid, is never started again by a core that may pay. A queued
+    /// instruction follows the request only when it is intact and still unsent.
     /// The error says why nothing was started, for the record to keep: it is short and
     /// quotes neither the task nor a secret.
     async fn repark(
@@ -322,13 +337,13 @@ impl Manager {
         id: &str,
         group: Option<String>,
         at: i64,
-        told: bool,
+        told: Option<Vec<Instruction>>,
     ) -> std::result::Result<String, String> {
-        if told {
+        let Some(instructions) = told else {
             return Err(
-                "it was given further instructions, of which its record keeps only the beginning, so it was not started again without them; start a new run with the task and all of them".into(),
+                "further instructions are incomplete, redacted or already sent, so it was not started again without them; start a new run with the task and all of them".into(),
             );
-        }
+        };
         if self.store.restart_held(id).map_err(|e| e.message)? {
             return Err("automatic restart was blocked after a storage failure; a worker may have started since that record. Check the transcript, task and restrictions before retrying".into());
         }
@@ -397,7 +412,16 @@ impl Manager {
             from,
         });
         let started = self
-            .launch(request, member, Some((since, parks)), None)
+            .launch(
+                request,
+                member,
+                Some(super::admission::Restart {
+                    previous: id.into(),
+                    parked: (since, parks),
+                    instructions,
+                }),
+                None,
+            )
             .await;
         started.map(|r| r.run.id).map_err(|e| {
             // Keep the diagnostic, not the source lines a parser may quote below it.
@@ -423,7 +447,7 @@ struct Logged {
     /// A recovery was logged after the last live status.
     recovered: bool,
     /// It was given an instruction, which its record can lack.
-    told: bool,
+    told: Vec<(String, Delivery)>,
 }
 
 impl Logged {

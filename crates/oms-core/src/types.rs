@@ -291,6 +291,8 @@ pub struct RunRequest {
     /// Opaque identity shared by the main turns and workers of one user request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_root: Option<String>,
+    #[serde(skip)]
+    pub receipt: Option<crate::delivery::Receipt>,
     #[serde(default, skip_serializing_if = "Requirements::empty")]
     pub requirements: Requirements,
     pub action: Action,
@@ -378,6 +380,8 @@ pub struct JobRequest {
     /// Opaque identity shared by the main turns and workers of one user request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request_root: Option<String>,
+    #[serde(skip)]
+    pub receipt: Option<crate::delivery::Receipt>,
     pub command: String,
     /// Only the automatic, once-per-turn check. Ordinary jobs remain repeatable.
     pub goal_check: Option<crate::goal::CheckTurn>,
@@ -825,11 +829,13 @@ pub enum Delivery {
 pub struct Instruction {
     /// The caller's key, or OMS's own: the same key is delivered once.
     pub key: String,
-    /// The beginning of the text.
+    /// Bounded display text. A complete queued instruction can resume after a reset.
     pub text: String,
     /// Tells the whole text apart from another under the same key.
     #[serde(default)]
     pub digest: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replayable: bool,
     pub delivery: Delivery,
     pub at: i64,
 }

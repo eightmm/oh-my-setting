@@ -5034,6 +5034,11 @@ fn a_part_that_waits_for_a_reset_keeps_its_group_and_files_with_the_next_core() 
     assert_eq!((&next["status"], &next["group"]), (&json!("succeeded"), id));
     // The first part made this file, so here it is only changed.
     assert_eq!(next["changed_files"], json!(["M\tone", "A\ttwo"]));
+    let recovered = c.call("agent.group", json!({"id":id})).unwrap();
+    let part = &recovered["group"]["parts"][2];
+    assert_eq!(part["runs"], json!([old["id"], next["id"]]));
+    assert_eq!(part["state"], "succeeded", "{part}");
+    assert_eq!(recovered["group"]["status"], "interrupted");
 }
 
 #[test]
@@ -5403,4 +5408,91 @@ fn memory_prompt_rechecks() {
         assert_eq!(left["superseded_by"], next["id"]);
         id = next["id"].as_str().unwrap().into();
     }
+}
+
+#[test]
+fn receipts_survive_restart_and_belong_to_one_project_session_and_branch() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let request =
+        json!({"session":"one","receipt":{"request_id":"tool_1","leaf":"left","notify":true}});
+    let task = "inspect the boundary";
+    let id = c.run(task, request.clone());
+    assert_eq!(c.wait(&id)["status"], "succeeded");
+    let job = json!({"command":"echo once >>count","env":{},"session":"one","cwd":rig.repo,
+        "receipt":{"request_id":"tool_2","leaf":"left","notify":true}});
+    let job_id = c.call("job.start", job.clone()).unwrap()["run"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(c.wait(&job_id)["status"], "succeeded");
+    let batch = json!({"request":{"action":"delegate","task":"FAKE=put","session":"one","cwd":rig.repo},
+        "tasks":[{"task":"PUT=x"},{"task":"PUT=y"}],
+        "receipt":{"request_id":"tool_3","leaf":"left","notify":true}});
+    let group = c.call("agent.batch", batch.clone()).unwrap()["group"]["id"].clone();
+    c.call("agent.group", json!({"id":group,"wait":true}))
+        .unwrap();
+    drop(c);
+    let before = rig.model_calls().len();
+    let mut c = rig.serve();
+    let again = c.try_run(task, request.clone()).unwrap();
+    assert_eq!(again["duplicate"], true);
+    assert_eq!(again["run"]["id"], id);
+    assert_eq!(c.call("job.start", job).unwrap()["run"]["id"], job_id);
+    assert_eq!(c.call("agent.batch", batch).unwrap()["group"]["id"], group);
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("count")).unwrap(),
+        "once\n"
+    );
+    assert_eq!(rig.model_calls().len(), before);
+    assert!(
+        c.try_run("another task", request.clone())
+            .unwrap_err()
+            .to_string()
+            .contains("different work")
+    );
+    let branch = json!({"session":"one","cwd":rig.repo,"leaves":["root","left"]});
+    let expected = json!([id, job_id, group]);
+    for (field, wrong) in [
+        ("session", json!("two")),
+        ("leaves", json!(["root", "right"])),
+        ("cwd", json!(rig.home)),
+    ] {
+        let mut ask = branch.clone();
+        ask[field] = wrong;
+        assert_eq!(
+            c.call("delivery.pending", ask.clone()).unwrap()["events"],
+            json!([])
+        );
+        ask["ids"] = expected.clone();
+        assert_eq!(
+            c.call("delivery.ack", ask).unwrap()["acknowledged"],
+            json!([])
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(
+            c.call("delivery.pending", branch.clone()).unwrap()["events"],
+            expected
+        );
+    }
+    let mut ack = branch.clone();
+    ack["ids"] = json!([id, group]);
+    assert_eq!(
+        c.call("delivery.ack", ack.clone()).unwrap()["acknowledged"],
+        ack["ids"]
+    );
+    assert_eq!(
+        c.call("delivery.ack", ack).unwrap()["acknowledged"],
+        json!([])
+    );
+    drop(c);
+    let mut c = rig.serve();
+    assert_eq!(
+        c.call("delivery.pending", branch).unwrap()["events"],
+        json!([job_id])
+    );
+    let mut new = request;
+    new["receipt"]["request_id"] = json!("new");
+    assert_ne!(c.run(task, new), id);
 }

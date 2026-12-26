@@ -18,7 +18,7 @@ import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
 import { meter } from "./usage.ts";
 import { memory } from "./memory.ts";
-import { type Deferred, nextPrompt, waits } from "./notify.ts";
+import { type Deferred, deliveries, nextPrompt, ticket, waits } from "./notify.ts";
 import { schedules } from "./schedule.ts";
 import { bridge, later, status } from "./status.ts";
 
@@ -176,6 +176,7 @@ export default function oms(pi: ExtensionAPI): void {
 	};
 	const core = kept?.core ?? new Core(listener);
 	const usage = meter(pi, core);
+	const inbox = deliveries(pi, core, (id) => background.has(id) || groups.has(id) || ready.has(id) || reports.some((r) => r.details.group.id === id));
 	let told = false;
 	// A core of another protocol, kept over /reload, only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
@@ -632,7 +633,8 @@ export default function oms(pi: ExtensionAPI): void {
 			const failed = unconfirmed(ctx, leaf);
 			const told = await tell(request, call);
 			if (told) return reply(told, live.get(id as string));
-			const { run: started, duplicate } = await consent.start(ctx, request, start, signal);
+			const receipt = await ticket(core, ctx, call, leaf, !!detached);
+			const { run: started, duplicate } = await consent.start(ctx, request, (req) => start({ ...req, ...receipt }), signal);
 			const run = ended.get(started.id) ?? live.get(started.id) ?? started;
 			if (!isLive(run) && (!detached || duplicate)) {
 				known(run);
@@ -731,7 +733,7 @@ export default function oms(pi: ExtensionAPI): void {
 		executionMode: "parallel",
 		async execute(_call, params, signal, _onUpdate, ctx) {
 			const { action, id } = params;
-			if (action === "independent" || action === "batch") return together(ctx, { ...params, action }, signal);
+			if (action === "independent" || action === "batch") return together(ctx, _call, { ...params, action }, signal);
 			if (!id?.startsWith("g")) throw new Error(`${action} needs id, a group's g… id; single runs go through oms_agents.`);
 			return gathered(id, action === "cancel" ? { cancel: true } : {});
 		},
@@ -740,6 +742,7 @@ export default function oms(pi: ExtensionAPI): void {
 	/** Several runs from one call: independent answers, or the parts of a batch. */
 	async function together(
 		ctx: ExtensionContext,
+		call: string,
 		{ action, task, accounts: named, review, parts, provider, verify, profile, effort, requirements, base: since, timeout_minutes, background: detached }: { action: "independent" | "batch"; verify?: string; task?: string; accounts?: string[]; review?: boolean; parts?: { task: string; scope?: string[]; after?: number[] }[]; provider?: string; profile?: RunRequest["profile"]; effort?: string; requirements?: RouteRequirements; base?: string; timeout_minutes?: number; background?: boolean },
 		signal?: AbortSignal,
 	) {
@@ -762,10 +765,11 @@ export default function oms(pi: ExtensionAPI): void {
 		if (stray.length) throw new Error(`${action} takes no ${stray.join(", ")}.`);
 		const leaf = ctx.sessionManager.getLeafId?.() ?? null;
 		const failed = unconfirmed(ctx, leaf);
+		const receipt = await ticket(core, ctx, call, leaf, !!detached);
 		const started =
 			action === "independent"
-				? await core.call("agent.independent", { request: { ...request, action: review ? "review" : "ask", base: since }, accounts: named ?? [] })
-				: await core.call("agent.batch", { request: { ...request, action: "delegate", mode: "write", provider, verify }, tasks: parts ?? [] });
+				? await core.call("agent.independent", { ...receipt, request: { ...request, action: review ? "review" : "ask", base: since }, accounts: named ?? [] })
+				: await core.call("agent.batch", { ...receipt, request: { ...request, action: "delegate", mode: "write", provider, verify }, tasks: parts ?? [] });
 		const { id } = started.group;
 		for (const run of started.runs) track(run);
 		if (detached) {
@@ -1047,7 +1051,10 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 
 	bridge(pi, core, (session) => core.started && !stale ? onBranch(session) : undefined);
-	pi.on("session_tree", (_event, ctx) => branch(ctx));
+	pi.on("session_tree", (_event, ctx) => {
+		branch(ctx);
+		inbox(ctx);
+	});
 	pi.on("session_start", async (event, ctx) => {
 		context = ctx;
 		departing = false;
@@ -1055,6 +1062,7 @@ export default function oms(pi: ExtensionAPI): void {
 		arrange();
 		await gate();
 		scheduling.arrive(ctx);
+		if (!stale && !kept) inbox(ctx);
 		const gone = consent.arrive();
 		if (gone.length) ctx.ui.notify(`Your yes to pay for every run on ${gone.join(", ")} stayed with the earlier session; OMS asks again here.`, "warning");
 		if (skew) warn(skew);

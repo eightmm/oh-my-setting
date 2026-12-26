@@ -112,6 +112,7 @@ export class Core {
 	/** The commit of the core, as it said; an older core does not. */
 	revision: string | undefined;
 	private skewed = false;
+	receipts = false;
 
 	constructor(options: CoreOptions) {
 		this.options = options;
@@ -244,6 +245,7 @@ export class Core {
 				protocol_version?: number;
 				revision?: string;
 			};
+			this.receipts = (reply as { methods?: string[] }).methods?.includes("delivery.pending") ?? false;
 			[this.protocol, this.revision] = [protocol_version, revision];
 			this.requestUsage = methods?.includes("usage.turn") ?? false;
 			const ours = this.options.revision ?? REVISION;

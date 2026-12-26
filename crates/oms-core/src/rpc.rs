@@ -23,6 +23,8 @@ pub const METHODS: &[&str] = &[
     "providers.list",
     "route.resolve",
     "agent.run",
+    "delivery.pending",
+    "delivery.ack",
     "agent.wait",
     "agent.list",
     "agent.get",
@@ -340,6 +342,16 @@ pub fn view(run: &RunRecord) -> Value {
         map.remove("owner");
         map.remove("child");
         map.remove("patch_identity");
+        if let Some(items) = map.get_mut("instructions").and_then(Value::as_array_mut) {
+            for i in items {
+                if let Some(o) = i.as_object_mut() {
+                    o.remove("replayable");
+                }
+                if let Some(text) = i["text"].as_str().filter(|s| s.len() > 200) {
+                    i["text"] = json!(crate::scrub::head(text, 200));
+                }
+            }
+        }
         map.remove("local_config");
         map.remove("pending_verify");
         map.insert("verify_pending".into(), run.pending_verify.is_some().into());
@@ -578,9 +590,41 @@ impl Server {
         }))
     }
 
-    async fn call(&self, method: &str, params: Value) -> std::result::Result<Value, Fault> {
+    async fn call(&self, method: &str, mut params: Value) -> std::result::Result<Value, Fault> {
         let manager = self.manager.as_ref().map_err(Clone::clone)?;
+        let claimed = if matches!(
+            method,
+            "agent.run" | "agent.independent" | "agent.batch" | "job.start"
+        ) && let Some(ticket) =
+            params.as_object_mut().and_then(|p| p.remove("receipt"))
+        {
+            Some(parse::<crate::delivery::Ticket>(ticket)?.claim(
+                &manager.store,
+                method,
+                &params,
+            )?)
+        } else {
+            None
+        };
+        let (_guard, receipt) = claimed.unzip();
+        if let Some(id) = receipt.as_ref().and_then(|r| r.previous()) {
+            return Ok(match method {
+                "agent.batch" | "agent.independent" => report(&manager.group(id).await?),
+                "job.start" => json!({"run":view(&manager.get(id)?)}),
+                _ => json!({"run":view(&manager.get(id)?),"duplicate":true}),
+            });
+        }
         Ok(match method {
+            "delivery.pending" | "delivery.ack" => {
+                let branch = parse::<crate::delivery::Branch>(params)?;
+                let ack = method == "delivery.ack";
+                let ids = branch.events(&manager.store, ack)?;
+                if ack {
+                    json!({"acknowledged":ids})
+                } else {
+                    json!({"events":ids})
+                }
+            }
             "providers.list" => {
                 let p: Providers = parse(params)?;
                 if p.refresh {
@@ -609,8 +653,15 @@ impl Server {
                 }
             }
             "agent.run" => {
-                let req: RunRequest = parse(params)?;
+                let mut req: RunRequest = parse(params)?;
+                req.receipt = receipt.clone();
                 let started = manager.start(req).await?;
+                if started.duplicate
+                    && let Some(mut alias) = receipt
+                {
+                    alias.silent();
+                    alias.bind(&manager.store, &started.run.id)?;
+                }
                 json!({"run": view(&started.run), "duplicate": started.duplicate})
             }
             "agent.wait" => {
@@ -700,11 +751,13 @@ impl Server {
                 json!({"run": view(&manager.judge(&p.id, p.verdict)?)})
             }
             "agent.independent" => {
-                let p: Independent = parse(params)?;
+                let mut p: Independent = parse(params)?;
+                p.request.receipt = receipt;
                 report(&manager.independent(p.request, p.accounts).await?)
             }
             "agent.batch" => {
-                let p: Batch = parse(params)?;
+                let mut p: Batch = parse(params)?;
+                p.request.receipt = receipt;
                 report(&manager.batch(p.request, p.tasks).await?)
             }
             "agent.group" => {
@@ -740,7 +793,8 @@ impl Server {
                 .await?
             }
             "job.start" => {
-                let p: JobRequest = parse(params)?;
+                let mut p: JobRequest = parse(params)?;
+                p.receipt = receipt;
                 json!({"run": view(&manager.start_job(p)?)})
             }
             "workspace.changes" => {
