@@ -4541,3 +4541,122 @@ fn a_goal_rejects_unfinished_and_requeued_slurm_children() {
     assert_eq!(run(&rig, &id)["status"], "running");
     assert_eq!(rig.read("far/slurm/calls").matches("sbatch").count(), 1);
 }
+
+#[test]
+fn remote_request_keys_survive_restart_and_reject_changes_or_missing_evidence() {
+    let rig = rig();
+    let key = "retry_key.01";
+    let again =
+        |key: &str, command: &str| rig.cli(&["on", "lab", "--request-id", key, "--", command]);
+    let command = "echo one >>~/starts; exit 7";
+    let first = again(key, command);
+    assert_eq!(first.status.code(), Some(7), "{first:?}");
+    let run_id = id(&first);
+    let calls = connections(&rig);
+    let same = again(key, command);
+    assert_eq!(same.status.code(), Some(7), "{same:?}");
+    assert_eq!(id(&same), run_id);
+    assert!(err(&same).contains("already recorded"));
+    assert!(err(&again(key, "true")).contains("different work"));
+    rig.git(&["branch", "other"]);
+    rig.git(&["checkout", "-q", "other"]);
+    assert!(err(&again(key, command)).contains("different work"));
+    rig.git(&["checkout", "-q", "-"]);
+    rig.put("repo/a.txt", "changed");
+    assert!(err(&again(key, command)).contains("different work"));
+    rig.git(&["restore", "a.txt"]);
+    let path = format!(".local/state/oms/runs/{run_id}/run.json");
+    let old = rig.read(&path);
+    assert!(!old.contains(key));
+    rig.put(&path, "{");
+    assert!(!again(key, command).status.success());
+    rig.put(&path, &old);
+    assert!(rig.cli(&["attach", &run_id, "--forget"]).status.success());
+    assert!(err(&again(key, command)).contains("retired"));
+    assert!(!again("../bogus", "true").status.success());
+    assert_eq!(calls, connections(&rig));
+    let second = again("retry_key.02", command);
+    assert_ne!(run_id, id(&second));
+    assert_eq!(rig.read("far/starts"), "one\none\n");
+}
+
+#[test]
+fn remote_request_keys_reconcile_a_lost_submission_once_and_still_check_the_hold() {
+    let rig = rig();
+    cluster(&rig);
+    let words = [
+        "on",
+        "lab",
+        "--submit",
+        "--request-id",
+        "test01",
+        "--",
+        "--late",
+        "--time=1:00:00",
+        "a.sh",
+    ];
+    rig.put("far/slurm/fail.squeue", "no answer\n");
+    let first = rig.cli(&words);
+    assert!(!first.status.success(), "{first:?}");
+    let run_id = id(&first);
+    fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    let next = rig.cli(&words);
+    assert!(next.status.success(), "{next:?}");
+    assert_eq!(id(&next), run_id);
+    assert!(out(&next).starts_with("job 101 on lab;"), "{next:?}");
+    let replay = rig.cli(&words);
+    assert_eq!(id(&replay), run_id);
+    assert_eq!(out(&replay), out(&next));
+    let mut changed = words;
+    changed[8] = "b.sh";
+    assert!(err(&rig.cli(&changed)).contains("different work"));
+    let calls = || rig.read("far/slurm/calls");
+    assert_eq!(calls().matches("sbatch").count(), 1);
+    assert_eq!(calls().matches("scontrol release 101").count(), 1);
+
+    let mut over = words;
+    over[4] = "test02";
+    over[7] = "--time=5:00:00";
+    rig.put("far/slurm/fail.squeue", "no answer\n");
+    assert!(!rig.cli(&over).status.success());
+    fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    let denied = rig.cli(&over);
+    assert!(!denied.status.success(), "{denied:?}");
+    assert!(err(&denied).contains("max_hours"), "{denied:?}");
+    assert!(!rig.cli(&over).status.success());
+    assert_eq!(calls().matches("sbatch").count(), 2);
+    assert_eq!(calls().matches("scancel 102").count(), 1);
+    assert!(!calls().contains("release 102"));
+}
+
+#[test]
+fn remote_request_keys_never_repeat_a_live_command_even_after_controller_death() {
+    let rig = rig();
+    let words = [
+        "on",
+        "lab",
+        "--request-id",
+        "running",
+        "--",
+        "echo x >>~/starts; n=0; while [ ! -f ~/finish ] && [ $n -lt 200 ]; do sleep 0.1; n=$((n+1)); done",
+    ];
+    let mut controller = rig.command().args(words).spawn().unwrap();
+    eventually("the first execution started", || {
+        rig.read("far/starts") == "x\n"
+    });
+    let while_running = rig.cli(&words);
+    assert!(!while_running.status.success(), "{while_running:?}");
+    let run_id = id(&while_running);
+    controller.kill().unwrap();
+    controller.wait().unwrap();
+    let replay = rig.cli(&words);
+    assert!(!replay.status.success(), "{replay:?}");
+    assert_eq!(id(&replay), run_id);
+    rig.put("far/finish", "");
+    let done = rig.cli(&["attach", &run_id]);
+    assert!(done.status.success(), "{done:?}");
+    let replay = rig.cli(&words);
+    assert!(replay.status.success(), "{replay:?}");
+    assert_eq!(id(&replay), run_id);
+    assert_eq!(rig.read("far/starts"), "x\n");
+}
