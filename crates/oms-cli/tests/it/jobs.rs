@@ -245,6 +245,19 @@ fn a_job_can_record_the_git_tree_at_both_ends() {
     }
     let recalled = c.call("memory.recall", json!({"cwd":rig.repo})).unwrap();
     assert_eq!(recalled["entries"].as_array().unwrap().len(), 4);
+    let id = entry["id"].as_str().unwrap();
+    assert_eq!(recalled["assessments"][id]["confidence"], "recheck");
+    let prompt = c
+        .call(
+            "memory.recall",
+            json!({"cwd":rig.repo,"prefer":"unrelated"}),
+        )
+        .unwrap();
+    assert!(prompt["assessments"].get(id).is_none(), "{prompt}");
+    let matched = c
+        .call("memory.recall", json!({"cwd":rig.repo,"prefer":"baseline"}))
+        .unwrap();
+    assert_eq!(matched["assessments"][id]["confidence"], "recheck");
     assert!(
         recalled["text"]
             .as_str()

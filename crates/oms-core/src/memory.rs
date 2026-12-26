@@ -80,6 +80,9 @@ pub struct Entry {
     pub related_run: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub related_commit: Option<String>,
+    /// A recall-time warning only. The note keeps its original source and date.
+    #[serde(skip)]
+    changed_since: bool,
     /// The Git common directory, so that every worktree shares the notes, or the
     /// directory itself outside Git. Set for project, task and experiment notes.
     pub project: Option<String>,
@@ -124,23 +127,21 @@ impl Place {
 /// repository's directory does not get that repository's notes.
 async fn project(cwd: &Path) -> PathBuf {
     let real = |p: &Path| std::fs::canonicalize(p).ok();
-    let ask = |what: &'static str| async move {
-        let args = ["rev-parse", "--path-format=absolute", what];
-        let out = workspace::git(cwd, &args, &[]).await.ok()?;
-        real(Path::new(out.trim_end()))
-    };
-    let top = ask("--show-toplevel").await;
-    let fallback = || {
-        top.clone()
-            .or_else(|| real(cwd))
-            .unwrap_or_else(|| cwd.into())
-    };
-    let (Some(common), Some(dir), Some(top)) = (
-        workspace::project(cwd).await.and_then(|(_, c)| real(&c)),
-        ask("--git-dir").await,
-        top.clone(),
-    ) else {
-        return fallback();
+    // Ask Git once so a directory move between lookups cannot mix worktrees.
+    // Refuse ambiguous paths (including embedded newlines) instead of guessing a scope.
+    let args = [
+        "rev-parse",
+        "--path-format=absolute",
+        "--show-toplevel",
+        "--git-common-dir",
+        "--git-dir",
+    ];
+    let paths = workspace::git(cwd, &args, &[]).await.unwrap_or_default();
+    let mut paths = paths.lines().map(|p| real(Path::new(p)));
+    let (Some(Some(top)), Some(Some(common)), Some(Some(dir)), None) =
+        (paths.next(), paths.next(), paths.next(), paths.next())
+    else {
+        return real(cwd).unwrap_or_else(|| cwd.into());
     };
     let vouched = if dir == common {
         // The main worktree: its `.git` is the common directory.
@@ -151,7 +152,7 @@ async fn project(cwd: &Path) -> PathBuf {
         dir.starts_with(common.join("worktrees"))
             && real(Path::new(back.trim_end())) == real(&top.join(".git"))
     };
-    if vouched { common } else { fallback() }
+    if vouched { common } else { top }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -638,6 +639,7 @@ pub(crate) fn save_with_run(
             last_verified: now,
             related_run: run.map(|r| r.id.clone()),
             related_commit: run.and_then(recorded_commit),
+            changed_since: false,
             project: matches!(scope, Scope::Project | Scope::Task | Scope::Experiment)
                 .then(|| place.project.clone()),
             machine: (scope == Scope::Machine).then(|| place.machine.clone()),
@@ -680,13 +682,49 @@ pub(crate) fn save_with_run(
     })
 }
 
-/// Words of at least `least` letters or digits, lower case, each once, sorted.
+/// Keep the original token too. A particle can be part of a noun, and a
+/// search expansion must never be used to merge two notes or change a key.
 fn words(text: &str, least: usize) -> Vec<String> {
-    let mut all: Vec<String> = text
+    let mut all = Vec::new();
+    for token in text
         .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.chars().count() >= least)
-        .map(str::to_lowercase)
-        .collect();
+        .filter(|s| !s.is_empty())
+    {
+        let word = token.to_lowercase();
+        let stem = [
+            "에서는",
+            "에서도",
+            "에서",
+            "으로",
+            "에는",
+            "은",
+            "는",
+            "이",
+            "가",
+            "을",
+            "를",
+            "로",
+            "에",
+            "의",
+            "와",
+            "과",
+            "도",
+        ]
+        .iter()
+        .find_map(|suffix| word.strip_suffix(suffix))
+        .filter(|w| w.chars().count() >= 2)
+        .unwrap_or(&word);
+        if stem == "슬럼" {
+            all.push("slurm".to_owned());
+        } else {
+            if stem != word && stem.chars().count() >= least {
+                all.push(stem.to_owned());
+            }
+            if word.chars().count() >= least {
+                all.push(word);
+            }
+        }
+    }
     all.sort_unstable();
     all.dedup();
     all
@@ -694,7 +732,7 @@ fn words(text: &str, least: usize) -> Vec<String> {
 
 /// The notes seen from here, the closest first: active ones, or all with `obsolete`.
 /// With a query only those that share a word with it, the most shared words first, and
-/// with `fill` the rest after them. Words match whole; `fill` is for a prompt, whose words
+/// with `fill` the rest after them. Korean particles also match the stem. `fill` is for a prompt, whose words
 /// of one or two letters (in, is, to) would match most notes, so they do not count.
 /// Automatic suggestions omit unverified environment guesses needing a recheck
 /// unless the prompt matches. A secret in the query is redacted before matching.
@@ -753,6 +791,34 @@ pub(crate) fn ranked(
     Ok(found)
 }
 
+/// Only guesses backed by an observation of clean code can be checked against
+/// today's checkout. No Git status on a recall without any such evidence.
+pub(crate) async fn recheck(cwd: &Path, notes: &mut Vec<(Option<usize>, Entry)>, fill: bool) {
+    let cited = |e: &Entry| {
+        e.source == Source::Inferred && e.status == Status::Active && e.related_commit.is_some()
+    };
+    if !notes.iter().any(|(_, e)| cited(e)) {
+        return;
+    }
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--branch",
+        "--no-ahead-behind",
+        "--ignore-submodules=none",
+        "--untracked-files=normal",
+    ];
+    let status = workspace::git(cwd, &args, &[]).await.ok();
+    let clean = status
+        .as_deref()
+        .filter(|s| s.lines().all(|l| l.starts_with("# ")))
+        .and_then(|s| s.lines().find_map(|l| l.strip_prefix("# branch.oid ")));
+    notes.retain_mut(|(score, note)| {
+        note.changed_since = cited(note) && note.related_commit.as_deref() != clean;
+        !(fill && note.changed_since && score.unwrap_or_default() == 0)
+    });
+}
+
 /// Up to three active notes of the same scope, seen from here, that share at least
 /// half of the words of `note`, the most first: perhaps it was kept already in other words.
 pub fn similar(store: &Store, place: &Place, note: &Entry) -> Result<Vec<Entry>> {
@@ -796,7 +862,8 @@ impl Entry {
     pub(crate) fn confidence(&self, now: i64) -> &'static str {
         if self.status == Status::Obsolete {
             "obsolete"
-        } else if self.last_verified > now
+        } else if self.changed_since
+            || self.last_verified > now
             || (self.kind == Kind::Environment
                 && now.saturating_sub(self.last_verified) > 30 * 86_400)
         {
@@ -1270,6 +1337,7 @@ mod tests {
                 updated_at: None,
                 related_run: None,
                 related_commit: None,
+                changed_since: false,
                 last_verified: n as i64,
                 project: Some("/a/.git".into()),
                 machine: None,

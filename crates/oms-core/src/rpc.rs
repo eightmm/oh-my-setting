@@ -868,8 +868,9 @@ impl Server {
                 let query = p.prefer.or(p.query);
                 let work =
                     move || memory::ranked(&store, &place, query.as_deref(), p.obsolete, fill);
-                let (scores, mut found): (Vec<_>, Vec<_>) =
-                    blocking(work).await?.into_iter().unzip();
+                let mut notes = blocking(work).await?;
+                memory::recheck(Path::new(&p.cwd), &mut notes, fill && !p.obsolete).await;
+                let (scores, mut found): (Vec<_>, Vec<_>) = notes.into_iter().unzip();
                 let most = p.limit.unwrap_or(200);
                 let now = crate::now();
                 let text = memory::lines_at(&found, most, NOTES, now);
