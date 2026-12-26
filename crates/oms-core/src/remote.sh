@@ -218,6 +218,8 @@ enter() {
 		[ -z "$version" ] || [ "${version#v}" = "${wanted#v}" ] ||
 			no "$SET_PATH there says it is version $version, not $SET"
 		export OMS_DATASET=$SET_PATH OMS_DATASET_ID=$SET
+		export OMS_DATASET_CHECK=unchecked
+		[ -z "$version" ] || export OMS_DATASET_CHECK=checked
 	fi
 	prepare
 	claim || no "this run was given up before it started"

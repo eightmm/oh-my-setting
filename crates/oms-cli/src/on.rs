@@ -39,6 +39,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             within,
             submit,
             optional_step,
+            require,
             again,
             data,
             command,
@@ -55,6 +56,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 within: within.as_deref(),
                 submit,
                 optional_steps: &optional_step,
+                requirements: &require,
                 again,
                 data: data.as_deref(),
             };

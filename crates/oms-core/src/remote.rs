@@ -21,6 +21,7 @@ use tokio::time::Instant;
 mod accounting;
 pub mod facts;
 mod fetch;
+mod preflight;
 mod records;
 pub mod storage;
 mod transport;
@@ -126,6 +127,8 @@ pub struct Record {
     pub results_max_mb: u64,
     #[serde(default)]
     pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requirements: Vec<String>,
 }
 
 /// The dataset of a run.
@@ -329,6 +332,7 @@ pub struct Asked<'a> {
     /// The command is what `sbatch` gets.
     pub submit: bool,
     pub optional_steps: &'a [u32],
+    pub requirements: &'a [String],
     /// Also when the same job waits or runs already.
     pub again: bool,
     /// `SET@VERSION`, registered there.
@@ -426,6 +430,7 @@ pub async fn start(
     asked: &Asked<'_>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
+    let guard = preflight::guards(asked)?;
     if asked.optional_steps.len() > 32 || (!asked.optional_steps.is_empty() && !asked.submit) {
         return Err(Failure::invalid(
             "at most 32 optional step indices, only for Slurm",
@@ -551,6 +556,11 @@ pub async fn start(
         tree,
         results_max_mb: results.map_or(0, |r| r.max_mb),
         cancelled: false,
+        requirements: asked
+            .requirements
+            .iter()
+            .map(|r| scrub::redact(r).into_owned())
+            .collect(),
     };
     // What was asked for: without code of here, `commit` is what was found there.
     fn same(r: &Record) -> impl PartialEq {
@@ -590,11 +600,12 @@ pub async fn start(
             let account = account.map(|a| format!("--account={} ", sh(a)));
             let account = account.unwrap_or_default();
             format!(
-                "printf '\\036'; sbatch --parsable --hold {account}{}",
+                "printf '\\036'; {}--parsable --hold {account}{}",
+                if guard.is_empty() { "sbatch " } else { &guard },
                 asked.command
             )
         }
-        _ => asked.command.into(),
+        _ => format!("{guard}{}", asked.command),
     };
     let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());

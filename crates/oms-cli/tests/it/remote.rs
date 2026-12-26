@@ -3495,6 +3495,7 @@ fn work_goes_where_its_data_and_room_are() {
     assert_eq!(connections(&rig), before);
     // The same job on other data is another job.
     rig.put("far-hpc/casf/x", "1");
+    fs::write(rig.repo.join("job.sh"), "#!/bin/sh\ntrue\n").unwrap();
     let submit = |data: &[&str]| {
         let job = ["--submit", "--", "--gpus=1", "--time=1:00:00", "job.sh"];
         on(&[&["hpc"], data, &job].concat())
@@ -3971,4 +3972,96 @@ fn a_remote_job_is_a_run_that_no_model_stops_and_no_core_takes_for_its_own() {
     // One that the user forgot is no run any more.
     assert!(rig.cli(&["attach", &m2, "--forget"]).status.success());
     assert!(c.call("agent.get", json!({"id": m2})).is_err());
+}
+
+#[test]
+fn preflight_runs_on_the_compute_node_before_the_payload() {
+    let rig = rig();
+    cluster(&rig);
+    rig.config(
+        "[machines.lab]\nscheduler = \"slurm\"\ndatasets = { \"samples@1\" = \"~/samples\" }\n\
+         [machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4",
+    );
+    rig.put("far/samples/VERSION", "v1\n");
+    rig.put("far/samples/x", "1");
+    rig.put("far/slurm/capture", "");
+    let header = "#!/bin/bash\n#SBATCH --cpus-per-task=1\n\n";
+    fs::write(rig.repo.join("job.sh"), format!("{header}echo ran $1\n")).unwrap();
+    let submit = |words: &[&str]| {
+        let sent = rig.cli(&[&["on", "lab", "--submit"], words].concat());
+        assert!(sent.status.success(), "{sent:?}");
+    };
+    submit(&[
+        "--data",
+        "samples@1",
+        "--require",
+        "program=bash",
+        "--require",
+        "dataset=x",
+        "--require",
+        "results_mb=1",
+        "--",
+        "--time=1:00:00",
+        "job.sh",
+        "test",
+    ]);
+    assert!(rig.read("far/slurm/payload").starts_with(header));
+    let compute = |path: &str| {
+        std::process::Command::new("bash")
+            .current_dir(rig.home.join("far"))
+            .args(["slurm/payload", "test"])
+            .env("OMS_DATASET_ID", "samples@1")
+            .env("OMS_DATASET", path)
+            .env("OMS_DATASET_CHECK", "checked")
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .output()
+            .unwrap()
+    };
+    let blocked = |path: &str, reason: &str| {
+        let result = compute(path);
+        assert_eq!(result.status.code(), Some(78), "{result:?}");
+        assert!(err(&result).contains(reason), "{result:?}");
+        assert!(!out(&result).contains("ran"));
+    };
+    blocked("inaccessible", "accessible");
+    blocked("other", "accessible");
+    rig.put("far/other/VERSION", "2");
+    blocked("other", "VERSION");
+    rig.put("far/other/VERSION", "1");
+    blocked("other", "readable file");
+    rig.put(
+        "far/other/x",
+        "version https://git-lfs.github.com/spec/v1\noid sha256:abc",
+    );
+    blocked("other", "Git LFS");
+    assert_eq!(out(&compute("samples")), "ran test\n");
+    submit(&[
+        "--require",
+        "gpus=1",
+        "--",
+        "--time=1:00:00",
+        "--wrap=echo ran",
+    ]);
+    blocked("samples", "CUDA device");
+    submit(&[
+        "--require",
+        "program=oms-not-installed",
+        "--",
+        "--time=1:00:00",
+        "--wrap=echo ran 2",
+    ]);
+    blocked("samples", "load or install");
+    submit(&[
+        "--require",
+        "dir=empty",
+        "--",
+        "--time=1:00:00",
+        "--wrap=echo ran 3",
+    ]);
+    fs::create_dir(rig.home.join("far/empty")).unwrap();
+    blocked("samples", "submodules");
+    let bad = rig.cli(&["on", "lab", "--require", "gpus=0", "--", "true"]);
+    assert!(!bad.status.success());
+    let good = rig.cli(&["on", "lab", "--require", "file=a.txt", "--", "echo ran"]);
+    assert_eq!(out(&good), "101\nran\n", "{good:?}");
 }

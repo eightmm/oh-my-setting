@@ -24,6 +24,12 @@ row() {
 }
 case ${0##*/} in
 sbatch)
+	if [ -f capture ]; then
+		for a; do case $a in
+		--wrap=*) printf '%s\n' "${a#*=}" >payload ;;
+		/*) [ ! -f "$a" ] || cp -- "$a" payload ;;
+		esac done
+	fi
 	gpus=0 limit=UNLIMITED where= late=
 	for a; do case $a in --gpus=*) gpus=${a#*=} ;; --time=*) limit=${a#*=} ;; --clusters=*) where=";${a#*=}" ;; --slow | --late) late=$a ;; --broken) echo "sbatch: error: no such partition" >&2; exit 1 ;; esac done
 	id=$(($(ls | grep -c '^[0-9]*$') + 101))

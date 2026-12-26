@@ -108,9 +108,32 @@ anew, it begins without earlier runs and with a new copy there.
 machine, looks before anything begins whether it can be read there, and puts its place into `$OMS_DATASET` and
 its name into `$OMS_DATASET_ID`. When the dataset has a file `VERSION`, its first line must be the version you
 asked for, or nothing starts; an empty or unreadable one starts nothing either. Without that file the run is recorded as `version not checked`. For a Slurm job
-the login node looks, so the path must be the same on the compute nodes. Records and
+the login node checks first and the batch node checks again before running the payload.
+The same path and the OMS dataset variables must reach the batch node. Records and
 benchmarks keep the name. Runs of the same commit with another dataset or version get another copy of the
 code, so what a project prepares beside its code from one is not taken for the other.
+
+**Check the execution environment.** Repeat `--require KEY=VALUE` to check the
+command host or the allocated Slurm batch node before the work starts.
+
+```bash
+oms on lab --require program=g++ --require file=config.toml --require dir=vendor/pkg -- make
+oms on hpc --submit --data samples@1 --require dataset=x --require results_mb=100 \
+  --require gpus=1 --require vram_mb=8192 -- --gpus=1 --time=00:10:00 train.sh
+```
+
+`file` and `dataset` reject missing files and LFS pointers. `dir` expects a nonempty
+directory. `scratch_mb` checks free MiB on `$OMS_SCRATCH` (otherwise `$TMPDIR` or
+`/tmp`), `results_mb` on the current directory. Only GPU checks (`gpu=MODEL`,
+`gpus=COUNT`, `vram_mb=FREE`) need Python 3 and a loadable CUDA driver and runtime.
+They check the first COUNT visible devices (one by default) through the runtime.
+A failed check exits 78 before the payload starts. The checks share a 30 second limit.
+
+For Slurm these checks, including `--data`, run before the first command of a
+sh/bash script (up to 1 MiB), or before a final `--wrap` command. Use `--option=value`
+for batch options and load required modules in the machine setup so they reach the
+batch environment. Script arguments and leading `#SBATCH` directives are preserved.
+A multi-node job must still check the other nodes in its own steps.
 
 **What a run prepares** can serve the next one. OMS keeps no such cache; a project does, in a directory that
 outlives the copy of the code, such as `$OMS_SCRATCH`:

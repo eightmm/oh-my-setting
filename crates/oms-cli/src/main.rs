@@ -166,6 +166,10 @@ enum Command {
         /// An srun step index allowed to fail, as in 2 for JOB.2. Repeat for several.
         #[arg(long, requires = "submit", value_name = "INDEX")]
         optional_step: Vec<u32>,
+        /// Check on the execution node first. Repeat for program, file, dir, dataset,
+        /// gpu, gpus, vram_mb, scratch_mb or results_mb.
+        #[arg(long, value_name = "KEY=VALUE")]
+        require: Vec<String>,
         /// Submit although the same job waits or runs already.
         #[arg(long, requires = "submit")]
         again: bool,
