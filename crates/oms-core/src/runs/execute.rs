@@ -373,6 +373,7 @@ impl Collector<'_> {
             self.earlier.push_str(std::mem::take(&mut self.text).trim());
             self.earlier.push_str("\n\n");
         }
+        let declined = matches!(event, Event::Declined(_));
         match event {
             Event::Session(session) if !session.is_empty() => {
                 manager.update(id, |run| run.provider_session = Some(session));
@@ -382,12 +383,16 @@ impl Collector<'_> {
                 manager.update(id, |run| run.served_model = Some(model));
             }
             Event::Session(_) | Event::Served(_) => {}
-            Event::Received(wire) => {
+            Event::Received(wire) | Event::Declined(wire) => {
                 manager.update(id, |run| {
                     let told = run.instructions.iter_mut();
                     let mut told = told.filter(|t| wire_id(id, &t.key) == wire);
                     if let Some(told) = told.next().filter(|t| t.delivery == Delivery::Sent) {
-                        told.delivery = Delivery::Acknowledged;
+                        told.delivery = if declined {
+                            Delivery::Rejected
+                        } else {
+                            Delivery::Acknowledged
+                        };
                     }
                 });
             }

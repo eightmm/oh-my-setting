@@ -963,6 +963,48 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 	}
 });
 
+test("a controlled Pi RPC worker takes steering during the same run, with only read tools", async () => {
+	const r = rig();
+	const ready = Promise.withResolvers<void>();
+	const { requests, close } = await model(r.home, async (turn) => {
+		if (turn > 1) return "clean result";
+		await ready.promise;
+		return [["read_file", {path: "a.txt"}]] as Call[];
+	});
+	try {
+		const path = join(r.home, "bin/pi");
+		rmSync(path);
+		writeFileSync(path, `#!/bin/sh\nexec "${process.execPath}" "${pi}" --offline "$@"\n`, {mode: 0o700});
+		const worker = join(r.home, ".local/share/oms/pi/src");
+		mkdirSync(worker, {recursive: true});
+		symlinkSync(join(import.meta.dirname, "../src/worker.ts"), join(worker, "worker.ts"));
+		const ask = {action: "ask", background: true};
+		const started = await r.tool("oms_agents", {...ask, task: "inspect a.txt", provider: "pi", model: "local/local", requirements: {preference: "local-only"}});
+		await until("Pi starts generation", () => requests.length > 0 || r.messages.length > 0);
+		assert.equal(requests.length, 1, JSON.stringify(r.messages).slice(0, 400));
+		const {id} = started.details;
+		const reply = await r.tool("oms_agents", {...ask, id, task: "only the greeting"});
+		assert.match(reply.content[0].text, /acknowledged/);
+		ready.resolve();
+		await until("the original answer", () => r.messages.length > 0);
+		assert.equal(r.messages.length, 1);
+		const result = r.messages[0]?.message.details.runs[0];
+		assert.equal(result.id, id);
+		assert.equal(result.status, "succeeded", JSON.stringify(result.error));
+		assert.equal(result.instructions[0].delivery, "acknowledged");
+		assert.equal(requests.length, 2);
+		assert.match(JSON.stringify(requests[1].messages), /only the greeting/);
+		for (const req of requests) {
+			const tools = req.tools.map((t: {function: {name: string}}) => t.function.name).sort();
+			assert.deepEqual(tools, ["find_files", "grep_files", "list_dir", "read_file"]);
+		}
+	} finally {
+		ready.resolve();
+		await r.close();
+		close();
+	}
+});
+
 test("OMS's probe can tell that Pi loads the worker extension, without a model", async () => {
 	const r = rig();
 	try {

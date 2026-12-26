@@ -70,9 +70,9 @@ pub fn worker_env(
 pub fn command(job: &Job<'_>) -> Command {
     let mut args: Vec<OsString> = [
         "--mode",
-        "json",
-        "--no-session",
+        "rpc",
         "--no-approve",
+        "--no-session",
         "--no-extensions",
         "--no-skills",
         "--no-prompt-templates",
@@ -107,9 +107,14 @@ pub fn command(job: &Job<'_>) -> Command {
     }
     Command {
         args,
-        stdin: job.prompt.as_bytes().to_vec(),
+        stdin: message("prompt", job.prompt, "start"),
         env,
     }
+}
+
+pub(super) fn message(command: &str, body: &str, id: &str) -> Vec<u8> {
+    let row = serde_json::json!({"id":id, "type":command, "message":body});
+    format!("{row}\n").into_bytes()
 }
 
 fn tokens(usage: &Value) -> Usage {
@@ -129,6 +134,25 @@ fn tokens(usage: &Value) -> Usage {
 
 pub fn events(row: &Value) -> Vec<Event> {
     match text(row, "type") {
+        "response" if text(row, "command") == "steer" => {
+            let wire = text(row, "id").into();
+            if row["success"] == true && row["data"]["disposition"] == "queued" {
+                vec![Event::Received(wire)]
+            } else {
+                vec![Event::Declined(wire)]
+            }
+        }
+        "response" if row["success"] == false => {
+            vec![Event::Error(classify(text(row, "error"), 1))]
+        }
+        "response"
+            if text(row, "command") == "prompt" && row["data"]["disposition"] == "handled" =>
+        {
+            vec![Event::Error(Failure::new(
+                FailureKind::MalformedOutput,
+                "Pi handled the prompt without starting a worker",
+            ))]
+        }
         "session" => vec![Event::Session(text(row, "id").into())],
         "tool_execution_start" => vec![Event::Tool {
             name: text(row, "toolName").into(),
@@ -169,9 +193,11 @@ pub fn events(row: &Value) -> Vec<Event> {
             }
             out
         }
-        "agent_settled" if row.get("aborted") != Some(&Value::Bool(true)) => {
-            vec![Event::Done(None)]
-        }
+        "agent_settled" if row["aborted"] == true => vec![Event::Error(Failure::new(
+            FailureKind::Cancelled,
+            "Pi aborted the worker",
+        ))],
+        "agent_settled" => vec![Event::Done(None)],
         _ => vec![],
     }
 }
@@ -974,6 +1000,26 @@ fn efforts(row: &Value) -> Vec<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_pi_receipt_requires_the_command_id_and_a_queued_disposition() {
+        let wire = message("steer", "first\nsecond", "x");
+        assert_eq!(wire.iter().filter(|c| **c == b'\n').count(), 1);
+        let mut row: Value = serde_json::from_slice(&wire).unwrap();
+        assert_eq!(row["message"], "first\nsecond");
+        row = json!({"type":"response","command":"steer","success":true,"id":"x","data":{"disposition":"handled"}});
+        assert!(matches!(&events(&row)[..], [Event::Declined(id)] if id == "x"));
+        row["data"]["disposition"] = json!("queued");
+        assert!(matches!(&events(&row)[..], [Event::Received(id)] if id == "x"));
+        row["success"] = json!(false);
+        assert!(matches!(&events(&row)[..], [Event::Declined(_)]));
+        row["command"] = json!("prompt");
+        assert!(matches!(&events(&row)[..], [Event::Error(_)]));
+        assert!(matches!(
+            &events(&json!({"type":"agent_settled","aborted":true}))[..],
+            [Event::Error(_)]
+        ));
+    }
 
     #[test]
     fn the_plans_are_those_of_the_extension() {

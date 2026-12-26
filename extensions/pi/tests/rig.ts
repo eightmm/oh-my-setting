@@ -117,7 +117,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 		calls() {
 			try {
 				const lines = readFileSync(join(home, "calls"), "utf8").split("\n");
-				return lines.filter((l) => /^(codex exec|claude -p|agy --input|kiro-cli chat --v3|pi --mode json)/.test(l));
+				return lines.filter((l) => /^(codex exec|claude -p|agy --input|kiro-cli chat --v3|pi --mode rpc --no-approve --no-session)/.test(l));
 			} catch {
 				return [];
 			}
@@ -207,6 +207,10 @@ export type Request = any;
 export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Error | Promise<string | Call[] | Error>, ids: Record<string, string[]> = { local: ["local"] }) {
 	const requests: Request[] = [];
 	const listen = async (request: IncomingMessage, response: ServerResponse) => {
+		if (request.method === "GET") {
+			response.writeHead(200, {"content-type": "application/json"});
+			return void response.end(request.url === "/v1/models" ? JSON.stringify({data: Object.values(ids).flat().map((id) => ({id}))}) : "");
+		}
 		let body = "";
 		for await (const chunk of request) body += chunk;
 		const sent = JSON.parse(body);

@@ -59,6 +59,7 @@ case "$me $*" in
     echo '{"status":"not_ready"}'
     exit 1 ;;
 "pi auth check"*) answer "pi.auth.$4" '{"status":"not_ready"}'; [ -f "$HOME/pi.auth.$4" ] || exit 1; exit ;;
+"pi --mode rpc --no-approve --no-session"*) ;;
 "pi --mode rpc"*" -e "*)
     # Lists the command of the worker extension, unless it is missing or broken.
     read -r _
@@ -78,8 +79,8 @@ case "$me $*" in
 esac
 
 env >"$HOME/env.$me"
-# claude reads messages until its input ends; the others read one task.
-if [ "$me" = claude ]; then IFS= read -r task; else task=$(cat); fi
+# claude and pi read one message per line; the others read one task.
+if [ "$me" = claude ] || [ "$me" = pi ]; then IFS= read -r task; else task=$(cat); fi
 printf '%s\n' "$task" >"$HOME/task.$me"
 
 # SERVED=model in the task: what agy says it served.

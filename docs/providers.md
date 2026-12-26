@@ -13,7 +13,7 @@ the run while its shell tool was working and looked for survivors.
 | Read-only by | OS sandbox | no write or shell tool | deny rules | denied approvals | read tools only, kept to an allowlist |
 | Apps, plugins, MCP, hooks closed by | feature switches | tool list, empty settings | deny rule | untrusted workspace, denied approvals | start options |
 | Write run | yes | yes | yes | no | where bwrap works |
-| Instruction during a run | no | yes | no | no | no |
+| Instruction during a run | no | yes | no | no | yes (RPC) |
 | Models from | `debug models` | control stream | `models` | `--list-models` | RPC `get_available_models` |
 | Limits from | app server | control stream, no prompt; else the last run | `usage` | `/usage` | nowhere |
 | Live: read-only | yes | yes | yes | yes | yes |
@@ -139,9 +139,15 @@ for the worker.
   already, is deleted. A `.git` at the top leads nowhere, so Git there stops
   instead. If a move or either step fails, the copy stays and is named instead.
 
-**Instructions during a run.** Only Claude's headless input takes one that the
-running turn reads. `codex app-server` has `turn/steer` and Pi's RPC mode has
-`steer`, but OMS starts `codex exec` and `pi --mode json`, which read one task.
+**Instructions during a run.** Claude takes headless input. Pi workers now use
+[`--mode rpc`](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/rpc-commands.md)
+with steering. OMS keeps the same isolated tool list, disabled MCP and resource
+loading, explicitly loaded worker extension and `--no-session`. It closes stdin
+at `agent_settled`. A successful `steer` with disposition `queued` confirms Pi
+accepted the instruction. It cannot establish that the worker used it. A
+controlled test with Pi 1.10.0 delivered it to the next turn of the same
+read-only run on a loopback stand-in. The live table above predates RPC.
+Codex still runs through `codex exec`, which reads one task.
 agy's stream input runs a turn per message, no more than a follow-up; its ACP
 server has no steering either. For Kiro it is unknown. For these the instruction
 is `unsupported`, and Pi's extension starts it as a follow-up that waits for the
@@ -192,8 +198,11 @@ adapters keep, so OMS does not use them yet:
   user's own settings. It becomes usable once ACP takes settings, or at least a
   credits switch and permission rules per session.
 
-Until then live steering is Claude's only, and codex, agy and kiro take a
-follow-up that waits for the run (`queued_followup`).
+Installed CLI help rechecked on 2026-12-26 for Codex 0.178.0, agy 1.6.4,
+Claude 2.1.358 and Pi 1.10.0. The [Codex App Server](https://developers.openai.com/codex/app-server/)
+and agy ACP still lack the isolation switches described above. Codex, agy and
+Kiro take a follow-up that waits for the run (`queued_followup`). Neither
+persistent worker sessions nor pause and fork are enabled for Pi.
 
 ## Billing
 
