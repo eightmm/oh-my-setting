@@ -561,18 +561,45 @@ impl Manager {
         // Before the new entry, which can push the oldest one out.
         let moved = history.patch_of(&ask.id, ask.forward);
         let done = history.revert(step, ask).await?;
-        if done.entry.is_some()
-            && let Some((of, forward, least)) = moved
-        {
-            self.note_applied(&of, forward, least, ask.files.is_empty());
+        if let (Some(entry), Some((of, forward, least))) = (&done.entry, moved) {
+            self.note_applied(
+                &of,
+                forward,
+                least,
+                ask.files.is_empty(),
+                Some((&history, entry)),
+            )
+            .await;
         }
         Ok(done)
     }
 
+    async fn fully_removed(&self, history: &History, id: &str) -> bool {
+        let Ok(step) = self.step(history, id).await else {
+            return false;
+        };
+        let look = history::Request {
+            id: id.into(),
+            dry_run: true,
+            ..Default::default()
+        };
+        history
+            .revert(step, &look)
+            .await
+            .is_ok_and(|seen| seen.already)
+    }
+
     /// An agent's patch put in counts as taken, whatever verdict comes later, until it
-    /// is taken out again. `all`: no files were picked; some of them alone change
-    /// nothing about whether the patch still waits.
-    pub(crate) fn note_applied(&self, of: &str, forward: bool, least: usize, all: bool) {
+    /// is taken out again. A selection leaves the patch open. The undo of
+    /// the selection clears that state only when nothing remains in place.
+    pub(crate) async fn note_applied(
+        &self,
+        of: &str,
+        forward: bool,
+        least: usize,
+        all: bool,
+        receipt: Option<(&History, &history::Entry)>,
+    ) {
         let runs = match of.starts_with('g') {
             true => self.load_group(of).map_or(Vec::new(), |group| {
                 let held = group.combined.map_or(Vec::new(), |c| c.parts);
@@ -582,20 +609,35 @@ impl Manager {
             }),
             false => vec![of.to_string()],
         };
-        let paths = |run: &RunRecord| -> Vec<String> {
-            let path = |f: &String| f.rsplit('\t').next().unwrap_or_default().to_string();
-            run.changed_files.iter().map(path).collect()
-        };
         let touched: std::collections::HashSet<String> = runs
             .iter()
             .filter_map(|id| self.store.load(id).ok())
-            .flat_map(|run| paths(&run))
+            .flat_map(|run| crate::patches::paths(&run.changed_files))
             .collect();
+        let selection = receipt.filter(|(_, entry)| {
+            least < touched.len()
+                || !all
+                    && touched
+                        .iter()
+                        .any(|path| !entry.files.iter().any(|f| &f.path == path))
+        });
         for id in runs {
-            if !all || (forward && least < touched.len()) {
-                continue;
-            }
-            if forward {
+            let mut partial = false;
+            if let Some((history, entry)) = selection {
+                let Ok(run) = self.store.load(&id) else {
+                    continue;
+                };
+                let paths = crate::patches::paths(&run.changed_files);
+                if entry.total == entry.files.len()
+                    && !entry.files.iter().any(|f| paths.contains(&f.path))
+                {
+                    continue;
+                }
+                partial = forward || !self.fully_removed(history, &id).await;
+                if run.applied_at.is_some() {
+                    crate::usage::undone(&self.store, &id);
+                }
+            } else if forward {
                 crate::usage::applied(&self.store, &id);
             } else {
                 crate::usage::undone(&self.store, &id);
@@ -603,7 +645,8 @@ impl Manager {
             // The files are written already; a record that cannot say so only leaves
             // the patch among those that wait.
             let noted = self.decide(&id, |run| {
-                run.applied_at = forward.then(crate::now);
+                run.applied_at = (forward && !partial).then(crate::now);
+                run.partially_applied = partial;
                 Ok(())
             });
             if let Err(e) = noted {

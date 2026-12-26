@@ -28,6 +28,8 @@ pub struct Patch {
     pub text: String,
     /// Bytes at the end that are not in `text`.
     pub cut: u64,
+    /// Binds a selection in the Hub to the original worker output.
+    pub tree: Option<String>,
 }
 
 async fn read(patch: &Path) -> Result<Patch> {
@@ -49,6 +51,7 @@ async fn read(patch: &Path) -> Result<Patch> {
         files,
         text: String::from_utf8_lossy(&bytes).into_owned(),
         cut,
+        tree: None,
     })
 }
 
@@ -117,7 +120,9 @@ impl Manager {
                 "run {id} has no patch"
             )));
         }
-        read(&self.store.patch(id)).await
+        let mut patch = read(&self.store.patch(id)).await?;
+        patch.tree = run.patch_identity.map(|identity| identity.tree);
+        Ok(patch)
     }
 
     /// A main often puts a patch in with Git itself. After a turn, notes which of the
@@ -161,7 +166,8 @@ impl Manager {
                 ..Default::default()
             };
             if self.revert(&look).await.is_ok_and(|seen| seen.already) {
-                self.note_applied(&run.id, forward, usize::MAX, true);
+                self.note_applied(&run.id, forward, usize::MAX, true, None)
+                    .await;
             }
         }
     }

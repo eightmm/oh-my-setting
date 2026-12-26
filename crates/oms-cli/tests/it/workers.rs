@@ -2745,9 +2745,20 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     };
     // Some of its files alone leave the rest to decide on.
     let some = json!({"cwd": rig.repo, "id": quick_id, "forward": true, "files": ["a.txt"]});
+    let mut stale = some.clone();
+    stale["expected_tree"] = json!("different");
+    assert!(c.call("history.undo", stale).is_err());
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
+        "hello\n"
+    );
+    let mut some = some;
+    assert!(reply["tree"].is_string());
+    some["expected_tree"] = reply["tree"].clone();
     let some = c.call("history.undo", some).unwrap()["entry"]["id"].take();
     let part = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(part["applied_at"].is_null(), "{part}");
+    assert_eq!(part["partially_applied"], true, "{part}");
     let adopted = |c: &mut Client| {
         let reply = c.call("usage.summary", json!({"by": "provider"})).unwrap();
         let groups = reply["summary"]["groups"].as_array().unwrap().clone();
@@ -2756,6 +2767,8 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
     };
     assert_eq!(adopted(&mut c), json!({"of": 0, "yes": 0}));
     put(&mut c, some.as_str().unwrap(), false);
+    let back = c.call("agent.get", json!({"id":quick_id})).unwrap();
+    assert!(back["run"]["partially_applied"].is_null(), "{back}");
     let entry = put(&mut c, quick_id, true);
     let applied = c.call("agent.get", json!({"id": quick_id})).unwrap()["run"].take();
     assert!(applied["applied_at"].is_i64() && applied["verdict"].is_null());

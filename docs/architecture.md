@@ -504,6 +504,13 @@ not require the pre-apply workspace or HEAD. If that proof is unavailable, undo
 the recorded application entry instead. Ignored build products are not
 inputs; this does not lock out external editors or check external dependencies.
 
+In a worker diff, `n` and `p` select the next or previous file. `f` asks the
+core to preview applying just that file. Confirm with `y`. The preview and
+the write both check the tree that was displayed. A new history entry undoes
+exactly this selection. A worker with `partially_applied` still has an open
+patch. Its original verification covers the full change only. Undo of the
+selection checks for remaining edits before clearing this state.
+
 ## A background command
 
 The extension gives Pi's own `bash` one more parameter, `background`,
@@ -1502,7 +1509,7 @@ type `/reload` once they have finished.
 | `agent.result` | `id`, optional `files` page starting at 1 | `run`, full `text` or the review file page with optional `next_page`, `checked_by`, the verifies that named it with `of` and how independent each was |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |
 | `agent.events` | `id`, `after`, `limit` | its log's `events` after `after` (`seq`), oldest first; `seq` now |
-| `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it |
+| `agent.patch` | `id` | `files` with line counts, `text`, `cut` bytes missing from it, recorded result `tree` |
 | `agent.steer` | `id`, `text`, `key`, `session` | `run`, `delivery`, `why` it was not delivered, `duplicate` for a repeated `key` |
 | `agent.verdict` | `id`, `verdict` | `run` |
 | `agent.independent` | `request` (as `agent.run`, without `model`), optional `accounts` (default: two automatically chosen CLIs) | `group`, its `runs`, `comparison` once it has ended; returns at once |
@@ -1518,7 +1525,7 @@ type `/reload` once they have finished.
 | `history.list` | `cwd` | `root`, `entries`, newest first |
 | `history.record` | `cwd`, `since`, `label`, `session`, `by_tool` | the new `entry` or null, and what `workspace.changes` returns |
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
-| `history.undo` | as `history.show`, `forward`, `dry_run`, `session` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
+| `history.undo` | as `history.show`, `forward`, `dry_run`, `session`, optional `expected_tree` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
 | `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `route`, `action`) | `summary` of ended agent runs and plan readings, and `text` for a reader |
 | `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear` with `model` and `asked` when the user began the turn, `move`, `settle` with the check's `run`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |

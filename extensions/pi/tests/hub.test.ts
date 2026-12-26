@@ -985,3 +985,23 @@ test("an unreadable transcript preserves captured text and does not stop Hub ref
 	await h.press("t");
 	assert.match(h.text(), /available again/);
 });
+
+test("a file selected in the diff gets a preview and a separate confirmation bound to its tree", async (t) => {
+	const tree = "f".repeat(40);
+	const preview = { files: [{ path: "z.ts" }], total: 1, conflicts: [], entry: { id: "c71" } };
+	const h = open([written], { "agent.patch": { ...patch, tree }, "history.undo": preview });
+	t.after(() => h.hub.dispose());
+	await h.settle();
+	await h.press("d");
+	h.text();
+	await h.press("n", "n", "n", "f");
+	assert.match(h.text(), /Apply only z.ts from w1/);
+	const selection = { cwd: "/w", id: "w1", forward: true, expected_tree: tree, files: ["z.ts"] };
+	const calls = () => h.calls.filter(([method]) => method === "history.undo").map(([, params]) => params);
+	assert.deepEqual(calls(), [{ ...selection, dry_run: true }]);
+	await h.press("n");
+	assert.equal(calls().length, 1);
+	await h.press("f", "y");
+	assert.deepEqual(calls().at(-1), selection);
+	assert.match(h.text(), /Applied as c71/);
+});

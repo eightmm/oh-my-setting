@@ -104,6 +104,14 @@ export class Diff {
 		return found ?? top;
 	}
 
+	/** A position is valid only for this exact patch. */
+	selection(top: number): { path: string; tree: string } | undefined {
+		const index = this.files.findLastIndex((row) => row <= top);
+		const file = this.patch.files[index];
+		if (!file || !this.patch.tree || (this.patch.cut && index === this.files.length - 1)) return;
+		return { path: file.path, tree: this.patch.tree };
+	}
+
 	/** Such as `file 2/5`. */
 	place(top: number): string {
 		return `file ${Math.max(1, this.files.filter((row) => row <= top).length)}/${this.patch.files.length}`;
@@ -127,7 +135,7 @@ export function detail(run: Run, patch?: Patch, other?: Run): string {
 	const out = [format.facts(run.patch ? { ...run, patch: null, mode: "read_only" } : run)];
 	const { usage } = run;
 	const spent = usage && format.spent(usage);
-	const verdict = run.verdict?.replace("_", " ") ?? (run.applied_at ? "none, patch applied" : run.patch ? "not judged yet" : undefined);
+	const verdict = run.verdict?.replace("_", " ") ?? (run.partially_applied ? "partially applied, recheck the selection" : run.applied_at ? "none, patch applied" : run.patch ? "not judged yet" : undefined);
 	const line = [spent, verdict && `verdict: ${verdict}`].filter(Boolean).join(" · ");
 	if (line) out.push(line);
 	if (run.patch) {
