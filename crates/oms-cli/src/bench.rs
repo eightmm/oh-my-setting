@@ -52,6 +52,25 @@ pub struct Bench {
         conflicts_with = "command"
     )]
     from: Option<String>,
+    /// Filter current-project measurements by run, attempt, experiment, commit, tree,
+    /// machine, dataset, dataset_version, seed, date (UTC) or metric. Repeat to narrow.
+    #[arg(long = "where", value_name = "KEY=VALUE", conflicts_with = "metric")]
+    filters: Vec<String>,
+    /// Export measurement rows instead of the summary. No external connection.
+    #[arg(long, conflicts_with_all = ["metric", "json", "baseline"])]
+    csv: bool,
+    /// Compare two measurements of this benchmark by run ID or ID@ATTEMPT.
+    #[arg(long, requires_all = ["name", "candidate"], conflicts_with_all = ["metric", "filters"])]
+    baseline: Option<String>,
+    #[arg(long, requires = "baseline")]
+    candidate: Option<String>,
+    /// Require a metric floor, ceiling, relative gain (%) or allowed absolute loss.
+    #[arg(
+        long,
+        requires = "baseline",
+        value_name = "METRIC=min|max|gain|tolerance:VALUE"
+    )]
+    target: Vec<String>,
     /// Run this here and record; one argument is a line for the shell.
     #[arg(last = true, requires = "metric")]
     command: Vec<String>,
@@ -68,14 +87,44 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
     let store = Store::open(&paths.state)?;
     let cwd = std::env::current_dir()?;
     let (project, key) = bench::project(&cwd).await?;
-    let listed = async |name| {
+    let listed = async |name: Option<&str>| {
+        let mut rows = bench::load(&store, &key);
+        rows.retain(|r| name.is_none_or(|n| n == r.name));
+        bench::select(&mut rows, &args.filters)?;
+        if let (Some(base), Some(next)) = (&args.baseline, &args.candidate) {
+            let result = bench::assess(&rows, base, next, &args.target)?;
+            if json {
+                say!("{:#}", serde_json::json!(result));
+            } else {
+                for line in result.details {
+                    say!("{line}");
+                }
+            }
+            return Ok(if result.passed {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
+        if args.csv {
+            say!("{}", bench::CSV);
+            for row in &rows {
+                say!("{}", bench::csv(row));
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
         // The JSON holds the tree of each run; the reader compares.
         let here = match json {
             true => None,
             false => bench::identify(&cwd, &store).await.ok(),
         };
         let here = here.map(|(.., tree)| tree);
-        list(&bench::load(&store, &key), name, here.as_deref(), json)
+        list(
+            &rows,
+            name.is_some() || !args.filters.is_empty(),
+            here.as_deref(),
+            json,
+        )
     };
     let Some(name) = args.name.clone() else {
         return listed(None).await;
@@ -116,6 +165,7 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         None => here(&cwd, &store, &args, &name).await?,
     };
     record.repository = Some(project);
+    record.source = Some(cwd);
     record.from = args.from.clone();
     let report = match args.meta.as_deref().filter(|_| record.exit == 0) {
         None => None,
@@ -218,14 +268,13 @@ async fn report(
 }
 
 /// `here` is the tree of the files as they are now.
-fn list(all: &[Record], name: Option<&str>, here: Option<&str>, json: bool) -> Result<ExitCode> {
+fn list(all: &[Record], individual: bool, here: Option<&str>, json: bool) -> Result<ExitCode> {
     let now = oms_core::now();
     let line = |r: &Record| match here.is_some() && r.tree.as_deref() == here {
         true => bench::line(r, now) + "  (the files here now)",
         false => bench::line(r, now),
     };
-    if let Some(name) = name {
-        let all: Vec<_> = all.iter().filter(|r| r.name == name).collect();
+    if individual {
         match json {
             true => say!("{:#}", serde_json::json!(all)),
             false => all.iter().for_each(|r| say!("{}", line(r))),

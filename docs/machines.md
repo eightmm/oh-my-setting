@@ -396,6 +396,28 @@ report once and saves the batch atomically. A missing value marks the batch
 The optional `mlflow_run_id` is a reference only and makes no network request.
 
 ```bash
+oms bench training --where experiment=trial-2 --where seed=7 --json
+oms bench --where machine=lab --where metric=execution_ms --csv >runs.csv
+oms bench training --baseline "$before" --candidate "$after" \
+  --target execution_ms=gain:10 --target accuracy=min:0.9 --target accuracy=tolerance:0.001
+```
+
+The current repository limits every search. Linked worktrees share its history and
+`source` identifies the directory that requested a measurement or import. Separate
+clones have independent histories. Use repeated `--where KEY=VALUE` for `project`,
+`source`, `run`, `attempt`, `experiment`, `commit` or `tree` prefix, `machine`,
+`dataset`, `dataset_version`, `seed`, UTC `date` (YYYY-MM-DD) or `metric`. JSON
+includes the local result manifest path when available. CSV writes matching
+measurements to stdout.
+
+For an explicit comparison use the run identifiers printed by `oms bench NAME`.
+Append `@ATTEMPT` for a requeued job. Every metric must be present, comparable
+and measured under matching seeds. A gain is a percentage in the metric's preferred
+direction. Floors (`min`), ceilings (`max`) and tolerances use the metric's units.
+The default permits no loss on any metric. A failed target, a different seed or
+an incomplete batch gives an unsuccessful exit status.
+
+```bash
 oms bench docking --metric auc --kind quality --meta out/results.json -- python eval.py  # out/ is ignored by Git
 oms bench speed --metric ligands_per_second --kind speed --set gpu_model=A100 \
   --set gpu_count=1 --set precision=bf16 -- make bench

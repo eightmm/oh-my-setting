@@ -822,3 +822,96 @@ fn a_report_records_multiple_metrics_from_one_execution_and_marks_partial_batche
     assert_eq!(rows[2]["value"], 6.0);
     assert_eq!(rig.read("calls"), "x\nx\n");
 }
+
+#[test]
+fn comparison_requires_every_metric_and_export_keeps_the_scope_of_the_query() {
+    let rig = Rig::new();
+    let measure = |ms: i32, accuracy: f64, seed: u32| {
+        rig.put(
+            "input.json",
+            &json!({"metrics":{"ms":ms,"accuracy":accuracy},
+            "experiment_id":"x","configuration":{"seed":seed}})
+            .to_string(),
+        );
+        let read = bench(
+            &rig,
+            &[
+                "train",
+                "--metric",
+                "ms:lower:ms",
+                "--metric",
+                "accuracy:higher",
+                "--meta",
+                "../report.json",
+                "--",
+                "cp ../input.json ../report.json",
+            ],
+        );
+        assert!(read.status.success(), "{read:?}");
+        records(&rig, "train").pop().unwrap()["local_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let baseline = measure(100, 0.8, 1);
+    let faster = measure(80, 0.79, 1);
+    let better = measure(80, 0.81, 1);
+    let other = measure(80, 0.9, 2);
+    let compare = |candidate: &str, more: &[&str]| {
+        bench(
+            &rig,
+            &[
+                &[
+                    "train",
+                    "--baseline",
+                    &baseline,
+                    "--candidate",
+                    candidate,
+                    "--target",
+                    "ms=gain:15",
+                    "--target",
+                    "accuracy=min:0.78",
+                ],
+                more,
+            ]
+            .concat(),
+        )
+    };
+    assert!(!compare(&faster, &[]).status.success());
+    let allowed = compare(&faster, &["--target", "accuracy=tolerance:0.011"]);
+    assert!(allowed.status.success(), "{allowed:?}");
+    assert!(compare(&better, &[]).status.success());
+    assert!(!compare(&other, &[]).status.success());
+    assert!(
+        !compare(&better, &["--target", "missing=min:0"])
+            .status
+            .success()
+    );
+    assert!(
+        !compare(&better, &["--target", "ms=max:75"])
+            .status
+            .success()
+    );
+    let find = [
+        "--where",
+        "metric=ms",
+        "--where",
+        "experiment=x",
+        "--where",
+        "seed=2",
+    ];
+    let selected = rig.json(&[&["bench"], &find[..]].concat());
+    assert_eq!(selected.as_array().unwrap().len(), 1);
+    assert_eq!(selected[0]["local_id"], other);
+    let export = bench(&rig, &[&["--csv"], &find[..]].concat());
+    let text = out(&export);
+    assert!(
+        export.status.success() && text.contains(&other) && !text.contains(&faster),
+        "{export:?}"
+    );
+    assert_eq!(text.lines().count(), 2);
+    let odd = bench(&rig, &["=1+2", "--metric", "a", "--", "echo a=2"]);
+    assert!(odd.status.success(), "{odd:?}");
+    let csv = out(&bench(&rig, &["--csv"]));
+    assert!(csv.contains("\"'=1+2\""), "{csv}");
+}

@@ -18,7 +18,9 @@ use std::{
     sync::LazyLock,
 };
 
+mod query;
 mod report;
+pub use query::{CSV, assess, csv, select};
 pub use report::{Report, metrics};
 
 const MOST_RECORDS: usize = 1000;
@@ -87,6 +89,9 @@ pub struct Record {
     pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_id: Option<String>,
+    /// Where the local measurement or import was requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<std::path::PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1288,7 +1293,10 @@ pub fn line(r: &Record, now: i64) -> String {
         ),
     };
     let command = scrub::head(r.command.lines().next().unwrap_or_default(), 60);
-    let from = r.from.as_ref().map(|id| format!(" {id}"));
+    let from = r.id().map(|id| match r.attempt {
+        Some(at) => format!(" {id}@{at}"),
+        None => format!(" {id}"),
+    });
     let place = format!("{}{} {}s", r.machine, from.unwrap_or_default(), r.secs);
     let kind = r.kind.map(|k| format!("{k:?} ").to_lowercase());
     let given = r.conditions.iter().map(|(k, v)| format!("{k}={v} "));
