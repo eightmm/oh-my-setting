@@ -1066,6 +1066,74 @@ tool result and named in a later worker task with a recorded start. It rules
 out calls issued together and unstarted requests. Confirm the actual reason
 and usefulness separately. A second agent by itself earns no credit. The
 CI test covers this distinction with synthetic events only.
+## Work on other computers (2026-12-26)
+
+What ran is `tests/fixtures/compute`: numbers prepared and checked by several CPU threads, then
+CUDA kernels whose results are compared with a reference that the CPU computes. A computer
+without a GPU ends with exit code 1; nothing falls back to the CPU. All of it is synthetic, and
+no model is called. Each kernel ran 20 times after 3 to warm up. All values were compared, none was
+NaN or infinite, and the bound of the error is set before the run.
+
+| Kernel | Input | RTX PRO 6000 Max-Q, 3 runs | RTX 2080 Ti, a Slurm job | Largest relative error, bound |
+| --- | --- | --- | --- | --- |
+| Vector addition | 2^24 numbers | 160.8–162.1 Gelem/s | 46.0 | 0, equal |
+| Reduction | 2^25 numbers | 1,207–1,219 Gelem/s | 131.1 | 3.9e-8, 1e-5 |
+| Memory copy | 2^25 numbers | 1,491–1,501 GB/s | 542.0 | 0, equal |
+| Matrix product | 2048 × 2048 | 8,784–8,806 GFLOP/s | 1,959 | 3.0e-6, 1.2e-4 |
+
+The first GPU is of the workstation itself, reached over a private OpenSSH server on its loopback
+address; another program held half of its memory and used 0% of it. No second general GPU server
+and no second cluster was tried.
+
+The reduction's 134 MB fit in the first GPU's cache: 4.8 TB/s is more than its memory can give, and
+with twice the numbers it was 388 Gelem/s. The cluster's job ran before the fixture cleared the
+result after the warm-up: a kernel that failed only when it counted would not have shown there.
+
+On the cluster (Slurm 23.11) one job prepared the numbers on a CPU partition in 2.0 s and left them
+in `$OMS_SCRATCH`; a second one took them on a GPU node in 38 ms. Its 7 files came by themselves,
+with equal checksums, when it was attached after its end, and `oms bench --from` took the four
+numbers from them. The first GPU job had waited 20 minutes in the queue and ran for 28 s.
+
+Tried against the loopback server, each with what was expected:
+
+- A connection cut while a command ran, a controller killed, and two sessions following the same
+  run: it started once, no line came twice, and all of them got its exit code.
+- 400 MB cut after 41 MB: the rest came, and the checksum was equal. Asked again, nothing was sent twice.
+- Six runs of two projects at once, and an edit during a run: each has its own files, and the older
+  result is told from that of the files here now.
+- Two preparations of the same key at once: one whole result.
+
+Two endurance runs side by side passed without a failure. `scripts/soak.py` went for 70 minutes: 140
+cycles, 3 restarts, at most 18.4 MB. A second one sent 258 commands over the loopback server in 65
+minutes, with 25 connections cut and 26 controllers killed: each started once, each end was told
+once, and no process of theirs was left there. They ran the build before the last corrections, which
+are in `oms bench --from`, the comparison of GPU names and the fixture.
+
+Asked in plain Korean to review this benchmark and to use other models for what is independent,
+gpt-6.3-astra gave the kernels to codex and the scripts to Claude, ran the benchmark and put faults
+in itself. It found three gaps of the fixture, which are closed: the warm-up's result, prepared
+numbers cut in half, and a report left from an earlier run. That took 16 requests and 211 s. Asked
+to run only the check on the processor, it ran it here, with no worker and nothing sent elsewhere: 4
+requests, 12 s. Each is one run.
+
+The build before this change and after it over the same server, the mean of two rounds in turn; the
+calls of the last three rows and `--version` were repeated 10 to 40 times a round, for their median:
+
+| | Before | After |
+| --- | --- | --- |
+| `oms --version` | 1.0 ms | 1.0 ms |
+| First snapshot of 3 MB; the same again; one file changed | 1,187; 788; 1,146 ms | 1,183; 775; 1,140 ms |
+| Sent for these | 3,096; 37; 88 kB | 3,097; 37; 88 kB |
+| First collection of 20 MB; the same again | 378; 213 ms | 377; 209 ms |
+| `oms on NAME -- true` | 769 ms | 768 ms |
+| `oms machines NAME`, nothing kept; again | 394; 1.3 ms | 380; 1.3 ms |
+| `oms machines` in a project with ten or more earlier runs | 2.4 ms | 30 ms |
+
+`oms machines` now also lists the last ten runs of the project and compares each with the files
+here, which takes about a dozen calls of Git and no connection. The 30 ms are of a project with 300
+files; it is 47 ms in this repository and 84 ms with 20,000 files. The list in what `oms_machines`
+returns grew from 1,008 to 1,395 characters for ten runs, and from 1,022 to 1,409 for a hundred, as
+ten are named and the rest counted; the how-to before it grew from 867 to 1,189.
 
 ## Not measured
 

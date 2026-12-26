@@ -589,6 +589,8 @@ export interface Work {
 		held: boolean;
 		/** Slurm's words, such as `RUNNING` or, for an array, `2 RUNNING, 1 PENDING`. */
 		state: string;
+		/** When it said so, by the cluster's clock, as `began_at` is. */
+		asked_at?: number | null;
 		rows: { reason: string | null; gpus: number | null; gpu_type?: string | null; output: string | null }[];
 	} | null;
 	/** What `--data` gave it; `checked` when the dataset itself names that version. */

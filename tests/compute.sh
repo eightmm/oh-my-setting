@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# The compute fixture (tests/fixtures/compute): its references, its cache and what it
+# does without a GPU. With one, and with nvcc in PATH, its kernels run too.
+set -euo pipefail
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")/fixtures/compute" && pwd)
+command -v g++ >/dev/null || { echo "compute: SKIP, no g++ here"; exit 0; }
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+cp "$here"/{data.h,cpu.cpp,gpu.cu,run.sh} "$tmp"
+cd "$tmp"
+unset OMS_DATASET SLURM_SUBMIT_DIR
+export OMS_SCRATCH=$tmp/scratch OMS_RUN=t
+fail() { echo "compute: FAILED: $*" >&2; exit 1; }
+says() { # WORDS COMMAND...
+    "${@:2}" >said 2>&1 && grep -q -- "$1" said || { cat said >&2; fail "${*:2}: no '$1'"; }
+}
+
+./run.sh self-test
+says ': made' ./run.sh prepare 100000
+sha256sum --quiet -c <<S || fail "other numbers than on other computers"
+51316613e621efc34846517225b35ecca87fe7e8c6756ddaa1daea25a79b44d1  $(echo scratch/oms-compute/synthetic-1-100000/raw.f32)
+12c4f5b347ea546610abb4d6a4b929fa7fcab384a14bab73e1682d691c88df06  $(echo scratch/oms-compute/prepared/*/numbers.f32)
+be3d740e7c8e6ea5bbc53545fa64d5d92a997ad9e62b97243d05c5fefd459aa7  out/t/groups.csv
+S
+says ': reused' ./run.sh prepare 100000
+says ': made' env PARTS=8 ./run.sh prepare 100000
+./run.sh dataset "$tmp/one" 1 100000
+./run.sh dataset "$tmp/two" 2 100000
+says ': made' env OMS_DATASET="$tmp/two" ./run.sh prepare
+grep -q '^version=2$' out/t/manifest || fail "the report names another version"
+says ': reused' env OMS_DATASET="$tmp/one" ./run.sh prepare
+echo '// changed' >>cpu.cpp
+says ': made' env OMS_DATASET="$tmp/one" ./run.sh prepare
+
+says 'numbers.bin' ./run.sh transfer 1
+(cd out/t && sha256sum --quiet -c SHA256SUMS && [ "$(wc -l <table.csv)" = 1000 ] && [ -s transfer.json ]) ||
+    fail "files to fetch"
+
+# What fails or is cut off is never an entry.
+kept=$(ls "$OMS_SCRATCH/oms-compute/prepared")
+sed -i 's/raw\[i\] - low/raw[i] - low + 1/' cpu.cpp
+! env OMS_DATASET="$tmp/one" ./run.sh prepare 2>/dev/null || fail "wrong numbers were accepted"
+cp "$here/cpu.cpp" cpu.cpp
+says ': reused' env OMS_DATASET="$tmp/one" ./run.sh prepare
+truncate -s -4 "$OMS_SCRATCH/oms-compute/prepared/$(sed -n 's/^prepared numbers \(.*\): .*/\1/p' said)/numbers.f32"
+! env OMS_DATASET="$tmp/one" ./run.sh prepare 2>/dev/null || fail "cut-off numbers were reused"
+truncate -s -4 two/raw.f32
+! env OMS_DATASET="$tmp/two" ./run.sh prepare 2>/dev/null || fail "a cut-off dataset was accepted"
+[ "$kept" = "$(ls -A "$OMS_SCRATCH/oms-compute/prepared")" ] || fail "a failed run left an entry"
+
+# Without a GPU there is no result, and nothing else takes its place.
+mkdir bin
+printf '#!/bin/sh\nexit 9\n' >bin/nvidia-smi
+chmod +x bin/nvidia-smi
+touch out/t/matmul.json
+! PATH=$tmp/bin:$PATH ./run.sh smoke >/dev/null 2>&1 || fail "it passed without a GPU"
+[ ! -e out/t/matmul.json ] || fail "a report without a GPU, or an earlier one"
+if command -v nvcc >/dev/null && nvidia-smi -L >/dev/null 2>&1; then
+    says 'matmul_gflops = ' ./run.sh smoke
+    grep -q '"backend": "cuda"' out/t/matmul.json && grep -q '"validated": true' out/t/matmul.json || fail "no valid report"
+    echo "compute: ok, on the GPU too"
+else
+    echo "compute: ok; SKIP the kernels, no GPU with nvcc here"
+fi

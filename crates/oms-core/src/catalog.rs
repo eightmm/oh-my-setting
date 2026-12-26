@@ -1,8 +1,8 @@
 //! One catalog for routing and display. Drop superseded releases on each login
 //! before picking profile defaults. The compact view can still group variants.
 use crate::{
-    bench::ago,
     config::{Config, Project},
+    projects::ago,
     provider::{Auth, Billing, Location, ModelInfo, State, Status},
     routing::{self, Want},
     types::{Action, Mode, Profile},

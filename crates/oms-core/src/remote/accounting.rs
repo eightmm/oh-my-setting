@@ -13,7 +13,7 @@ use crate::{
     types::{Failure, FailureKind, Result},
 };
 use serde::{Deserialize, Serialize};
-use std::{fs::File, path::Path, time::Duration};
+use std::{collections::BTreeSet, fs::File, path::Path, time::Duration};
 use tokio::time::Instant;
 
 /// Looks that have to agree before something uncertain counts.
@@ -21,6 +21,8 @@ pub(super) const SURE: u32 = 3;
 /// How long a submission waits for another. What a display's look settles takes less.
 const TURN: Duration = Duration::from_secs(30);
 const BRIEF: Duration = Duration::from_secs(20);
+/// More than a slow cluster takes for its login files, its queue and its accounting.
+const LONG: Duration = Duration::from_secs(150);
 /// Seconds after which a start nobody heard of is given up.
 const GIVEN_UP: i64 = 2 * 3600;
 
@@ -112,6 +114,34 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
         Err(_) => Failure::new(FailureKind::Timeout, "no answer in time"),
     };
     cache::gave_up::<Found>(store, &shared(&link), error);
+}
+
+/// Looks for the schedules that wait for the end of these runs, at each machine once and side
+/// by side, where no session looked lately. Waits for them as long as `patience`: one that
+/// hangs must not hold the other schedules. A look that takes longer goes on by itself.
+pub(crate) async fn glance(store: &Store, cfg: &Config, runs: &[String], patience: Duration) {
+    let live = runs.iter().filter_map(|id| load(store, id).ok());
+    let names = live.filter(Record::live).map(|r| r.machine);
+    let looks = names
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|name| {
+            let machine = machines::known(cfg, &name).ok().filter(|m| m.enabled)?;
+            let (store, machine) = (store.clone(), machine.clone());
+            Some(tokio::spawn(async move {
+                let link = Link::new(&store, &name, &machine);
+                let look = look(&link, false, 2 * super::PACE);
+                if tokio::time::timeout(LONG, look).await.is_err() {
+                    let error = Failure::new(FailureKind::Timeout, "no answer in time");
+                    cache::gave_up::<Found>(&store, &shared(&link), error);
+                }
+            }))
+        });
+    let looks: Vec<_> = looks.collect();
+    let until = Instant::now() + patience.min(LONG);
+    for look in looks {
+        let _ = tokio::time::timeout_at(until, look).await;
+    }
 }
 
 /// The name of the reading of a machine that every session shares.
@@ -476,7 +506,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
         slurm.unsure = 0;
     }
     // Only the queue names the file of the output, and it forgets a job in minutes.
-    let named = |row: &Job| before.iter().find(|b| b.task == row.task)?.output.clone();
+    let named = |row: &Job| before.iter().find(|b| b.task == row.task);
     let rows = rows.into_iter().map(|row| newer(row).unwrap_or(row));
     // Of all tasks, not only of the rows that are kept.
     let began = rows.clone().filter_map(|r| r.started_at).min();
@@ -484,9 +514,9 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     slurm.rows = rows
         .take(MOST_ROWS)
         .map(|row| Job {
-            output: row.output.clone().or_else(|| named(row)),
-            gpu_type: (row.gpu_type.clone())
-                .or_else(|| before.iter().find(|b| b.task == row.task)?.gpu_type.clone()),
+            output: (row.output.clone()).or_else(|| named(row)?.output.clone()),
+            errors: (row.errors.clone()).or_else(|| named(row)?.errors.clone()),
+            gpu_type: (row.gpu_type.clone()).or_else(|| named(row)?.gpu_type.clone()),
             ..row.clone()
         })
         .collect();
