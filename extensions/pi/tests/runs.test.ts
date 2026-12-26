@@ -1151,8 +1151,17 @@ run("a goal the model started goes on after each turn until its check passes", a
 	// It stays through the user's next request, for the Agent Hub, and goes after it.
 	await r.emit("before_agent_start", { prompt: "something else", messageType: "user" });
 	await r.emit("agent_settled", { aborted: false });
-	await new Promise((resolve) => setTimeout(resolve, 100));
-	await assert.rejects(r.tool("oms_goal", { action: "status" }), /This session has no goal/);
+	// agent_settled starts asynchronous cleanup; wait for that transition,
+	// not for an assumed upper bound on an RPC round trip.
+	await until("the stopped goal to clear", async () => {
+		try {
+			await r.tool("oms_goal", { action: "status" });
+			return false;
+		} catch (error) {
+			assert.match(String(error), /This session has no goal/);
+			return true;
+		}
+	});
 	// A limit that says when to try again pauses it, even when it names credits; a billing error ends it.
 	const never = { action: "set", objective: "never", check: "grep -q never a.txt" };
 	await userTurn(r, "until never", never);
