@@ -7,6 +7,9 @@ worker batch). RSS and FD peaks are sampled for the OMS process only, including
 idle samples before/after RPC calls; short-lived peaks may be missed. Cold means
 new processes, with no attempt to flush OS caches. Worker time includes the
 fake provider's one-second delay. Synthetic ledgers bypass normal rotation.
+Use --ledger many-kinds for 1 ask : 4 reviews, or mixed for one each of
+ask, review, admission, remote and collection per five rows. Reordered has
+those same rows with request_root before the tag on request-only rows.
 """
 
 import argparse
@@ -201,7 +204,7 @@ def process(binary, args, repo, env):
         proc.close()
 
 
-def seed(home, count, now):
+def seed(home, count, now, ledger_kind="plain"):
     ledger = home / ".local/state/oms/usage/runs.jsonl"
     ledger.parent.mkdir(parents=True, exist_ok=True)
     ledger.with_suffix(".jsonl.1").unlink(missing_ok=True)
@@ -210,9 +213,25 @@ def seed(home, count, now):
                created=now-3, started=now-2, finished=now-1, fallbacks=0,
                verified=None, patch=False, input_tokens=10, output_tokens=5,
                cached_tokens=4, credits=None)
+    review = dict(row, action="review")
+    if ledger_kind in ("mixed", "reordered"):
+        def event(tag, **fields):
+            root = "a" * 32
+            if ledger_kind == "reordered":
+                return dict(request_root=root, row=tag, **fields)
+            return dict(row=tag, request_root=root, **fields)
+
+        rows = (row, review,
+                event("admission", number=0, created=now-1, estimated_tokens=8000),
+                event("remote", gpu_seconds=0, execution_seconds=8, attempt=now-30,
+                      preparation_ms=50, transfer_ms=1, allocations=[
+                          dict(task=i, submitted=now-30, gpu_seconds=0) for i in range(3)]),
+                event("collection", attempt=now-30, collection_ms=120))
+    else:
+        rows = (row,) if ledger_kind == "plain" else (row, review, review, review, review)
     with ledger.open("wb") as out:
         for index in range(count):
-            out.write(encode(dict(row, id=f"synthetic-{index}")))
+            out.write(encode(dict(rows[index % len(rows)], id=f"synthetic-{index}")))
     return ledger.stat().st_size
 
 
@@ -306,7 +325,8 @@ def run(args):
                     route_ok(proc.call("route.resolve", request(side, "After workers")))
                 now = int(time.time())
                 for count in (1000, 10000, 100000):
-                    sizes = {side: seed(homes[side], count, now) for side in order}
+                    sizes = {side: seed(homes[side], count, now, args.ledger) for side in order}
+                    expected = count * 2 // 5 if args.ledger in ("mixed", "reordered") else count
                     for case in ("route.resolve", "route.details", "usage.summary"):
                         for side in order:
                             proc = servers[side]
@@ -314,11 +334,13 @@ def run(args):
                             if case == "usage.summary":
                                 result = proc.call(case, {"by": "provider"})
                                 groups = result["summary"]["groups"]
-                                require(sum(g["runs"] for g in groups) == count, "synthetic ledger count mismatch")
+                                for field, factor in (("runs", 1), ("input_tokens", 10), ("output_tokens", 5)):
+                                    require(sum(g[field] for g in groups) == expected * factor,
+                                            f"synthetic ledger {field} mismatch")
                             else:
                                 details = case == "route.details"
                                 route_ok(proc.call("route.resolve", dict(request(side, "Ledger route"), details=details)), details)
-                            emit(side, case, proc, ledger_rows=count, ledger_bytes=sizes[side])
+                            emit(side, case, proc, ledger_rows=count, ledger_bytes=sizes[side], ledger=args.ledger)
 
                 for side in order:
                     proc = servers[side]
@@ -332,6 +354,7 @@ def main():
     parser.add_argument("--baseline", required=True)
     parser.add_argument("--candidate", required=True)
     parser.add_argument("--repeats", type=int, default=10)
+    parser.add_argument("--ledger", choices=("plain", "many-kinds", "mixed", "reordered"), default="plain")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 100:
         parser.error("--repeats must be between 1 and 100")

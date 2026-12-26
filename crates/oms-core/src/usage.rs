@@ -316,11 +316,9 @@ pub fn judged(store: &Store, id: &str, verdict: Verdict) {
 /// When each login last ended a run well, also of runs whose records are gone.
 pub fn last_success(store: &Store) -> HashMap<String, i64> {
     let mut last = HashMap::new();
-    for (run, ..) in history(store, 0) {
-        if run.status == RunStatus::Succeeded {
-            let at = last.entry(run.login).or_insert(run.finished);
-            *at = run.finished.max(*at);
-        }
+    for (run, ..) in history(store, 0, |r| r.status == RunStatus::Succeeded) {
+        let at = last.entry(run.login).or_insert(run.finished);
+        *at = run.finished.max(*at);
     }
     last
 }
@@ -463,15 +461,27 @@ pub struct Summary {
 // history then grows a vector of pointers and labels, not another arena of runs.
 type Observation = (Box<Ran>, Option<Verdict>, bool);
 
-fn history(store: &Store, since: i64) -> impl Iterator<Item = Observation> {
+fn history(
+    store: &Store,
+    since: i64,
+    keep: impl Fn(&Ran) -> bool,
+) -> impl Iterator<Item = Observation> {
     // Keep large records out of the hash buckets. During growth both old and
     // new tables coexist, even though each ID needs only one current record.
     let mut runs: HashMap<String, Box<Ran>> = HashMap::new();
     let mut verdicts: HashMap<String, Verdict> = HashMap::new();
     let mut applied: HashSet<String> = HashSet::new();
     lines(&place(store, "runs.jsonl"), |text| {
-        // Main turns and attempts never enter worker route history.
-        if text.starts_with(r#"{"row":"turn","#) || text.starts_with(r#"{"row":"attempt","#) {
+        // Skip canonical request-only rows. Old spellings and reordered fields
+        // still go through the general reader.
+        if let Some((tag, _)) = text
+            .strip_prefix(r#"{"row":""#)
+            .and_then(|s| s.split_once('"'))
+            && matches!(
+                tag,
+                "turn" | "attempt" | "admission" | "remote" | "collection"
+            )
+        {
             return;
         }
         match Row::parse(text) {
@@ -480,7 +490,13 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = Observation> {
             Some(Row::Run(mut r))
                 if r.finished >= since && r.action != Action::Job && !r.login.is_empty() =>
             {
-                runs.insert(std::mem::take(&mut r.id), Box::new(r));
+                // Keep only the requested scope in memory, without reviving
+                // an earlier version when the last observation is out of scope.
+                if keep(&r) {
+                    runs.insert(std::mem::take(&mut r.id), Box::new(r));
+                } else {
+                    runs.remove(&r.id);
+                }
             }
             Some(
                 Row::Run(_)
@@ -649,17 +665,16 @@ impl Recent {
     fn runs(&self) -> &[Observation] {
         self.runs.get_or_init(|| {
             let now = crate::now();
-            history(&self.store, now - 4 * WEEK)
-                .filter(|(r, _, _)| {
-                    r.action == self.action
-                        && r.mode == self.mode
-                        && !r.status.is_live()
-                        && r.created >= 0
-                        && r.created <= r.finished
-                        && r.finished <= now
-                        && r.task_kind.as_deref() != Some(TRIAL)
-                })
-                .collect()
+            history(&self.store, now - 4 * WEEK, |r| {
+                r.action == self.action
+                    && r.mode == self.mode
+                    && !r.status.is_live()
+                    && r.created >= 0
+                    && r.created <= r.finished
+                    && r.finished <= now
+                    && r.task_kind.as_deref() != Some(TRIAL)
+            })
+            .collect()
         })
     }
 
@@ -896,10 +911,9 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
     let now = crate::now();
     let since = now - since_secs.clamp(60, LONGEST);
     let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
-    for (r, verdict, applied) in history(store, since) {
-        if r.finished > now || r.status.is_live() || r.task_kind.as_deref() == Some(TRIAL) {
-            continue;
-        }
+    for (r, verdict, applied) in history(store, since, |r| {
+        r.finished <= now && !r.status.is_live() && r.task_kind.as_deref() != Some(TRIAL)
+    }) {
         let key = match by {
             By::Provider => r.provider.into(),
             By::Login => r.login,
@@ -1366,6 +1380,13 @@ mod tests {
         add(&run, "broad", "bugfix", yes);
         add(&run, "broad", "bug-report", no);
         add(&run, "broad", TRIAL, no); // practice, not work
+        // A newer observation outside the route's scope still supersedes
+        // the earlier one, including when it had an explicit verdict.
+        let mut practice = run.clone();
+        practice.id = add(&run, "broad", "bugfix", no);
+        practice.provider = Some("broad".into());
+        practice.task_kind = Some(TRIAL.into());
+        ran(&store, &practice, "provider");
         // Invalid timestamps cannot influence the default tie-break while
         // being absent from the detailed evidence for the same route.
         let mut reversed = run.clone();

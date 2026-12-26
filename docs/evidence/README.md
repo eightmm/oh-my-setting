@@ -181,6 +181,38 @@ python3 -I scripts/route-bench.py --baseline "$OLD" --candidate "$NEW" \
   --repeats 10 > route.jsonl
 ```
 
+### Filtering before retaining route history
+
+[history.csv](history.csv) compares two later release builds, `7b0b65595265`
+and `14c0b41508ae`, not the V06 pair above. The newer reader skips canonical
+request-only rows for route and group summaries. A run outside the caller's
+scope no longer occupies a slot, but still supersedes an older eligible row
+with the same ID. This does not filter the separate request-budget ledger.
+
+| 100k synthetic rows | Route ms, p50 | Detailed ms, p50 | Usage ms, p50 | Route peak MiB, p50 |
+| --- | ---: | ---: | ---: | ---: |
+| All asks | 126.26 → 128.74 | 123.07 → 123.65 | 94.17 → 91.09 | 66.25 → 67.54 |
+| One ask to four reviews | 106.34 → 60.91 | 103.86 → 60.63 | 92.75 → 105.43 | 66.26 → 29.40 |
+| Mixed, canonical | 74.07 → 34.96 | 73.45 → 35.27 | 68.82 → 43.72 | 35.33 → 26.63 |
+| Mixed, tag not first | 76.58 → 64.09 | 73.28 → 64.21 | 70.65 → 72.65 | 36.71 → 26.44 |
+
+Mixed repeats one ask, review, admission, remote update and collection.
+The reordered fixture must use the general parser. All-ask routing did not
+improve consistently. With four reviews per ask, the summary still needs
+all five rows and got **slower**. Summary follows both routes in the same
+process; retained memory and allocator reuse may differ across arms. We did
+not isolate the cause. Do not extrapolate 100k timings to ordinary rotating
+ledgers. Each cell has ten alternating pairs; p95 is the largest observation.
+The median paired ratio is not the ratio of the two medians. The benchmark
+checks run and input/output totals in addition to successful routing.
+
+```bash
+for kind in plain many-kinds mixed reordered; do
+  python3 -I scripts/route-bench.py --baseline "$OLD" --candidate "$NEW" \
+    --repeats 10 --ledger "$kind" > "history-$kind.jsonl"
+done
+```
+
 ## GPU contention and remote recovery
 
 [contention.csv](contention.csv) records 24 local rounds (1, 2, 4 or 8 requests,
