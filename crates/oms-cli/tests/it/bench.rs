@@ -782,6 +782,7 @@ fn a_report_records_multiple_metrics_from_one_execution_and_marks_partial_batche
         bench(
             &rig,
             &[
+                "--json",
                 "train",
                 "--metric",
                 "ms:lower:ms:speed",
@@ -799,6 +800,11 @@ fn a_report_records_multiple_metrics_from_one_execution_and_marks_partial_batche
     );
     assert!(complete.status.success(), "{complete:?}");
     let rows = records(&rig, "train");
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&complete.stdout).unwrap(),
+        rows
+    );
+    assert!(err(&complete).contains("auc=1"));
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["unit"], " ms");
     assert_eq!(rows[0]["lower"], true);
@@ -813,6 +819,10 @@ fn a_report_records_multiple_metrics_from_one_execution_and_marks_partial_batche
     let incomplete = read(r#"{"metrics":{"ms":6}}"#);
     assert!(!incomplete.status.success() && err(&incomplete).contains("partial batch"));
     let rows = records(&rig, "train");
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&incomplete.stdout).unwrap(),
+        &rows[2..]
+    );
     assert_eq!(rows.len(), 4);
     assert!(rows[2]["partial"] == true && rows[3]["partial"] == true);
     assert!(

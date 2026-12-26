@@ -390,6 +390,10 @@ oms bench training --metric execution_ms:lower:ms:speed --metric accuracy:higher
   --meta out/report.json -- make bench
 ```
 
+When recording with `--json`, stdout contains an array of the measurements
+just attempted, including partial rows. Both command streams and diagnostics
+go to stderr. Check the exit code before accepting a measurement.
+
 All rows share a local measurement ID or a remote run and attempt. OMS reads the
 report once and saves the batch atomically. A missing value marks the batch
 `partial` and exits unsuccessfully. Printed output cannot fill a missing batch value.
