@@ -253,6 +253,28 @@ python3 -I scripts/route-bench.py --baseline "$OLD" --candidate "$NEW" \
   --repeats 10 > route.jsonl
 ```
 
+### Current-commit history
+
+[A separate run](clean-head.csv) of the same Git command above compared
+`19bcad1faa1a` and `5fd3d16ea14b`, release binaries, fixture `1326f1c0f876`.
+When all displayed commits are HEAD and the checkout is clean, `machines`
+now resolves the tree and checks HEAD again in the same Git invocation. A
+changed HEAD withholds the label. Other commits still need the batch tree
+comparison. This is for display, not authorization to run or apply anything.
+
+* 53 conditions, each with a trace and eight alternating timed pairs.
+  No SSH calls. `opens` and `reads` count syscalls on the separate trace;
+  RSS is peak KiB per invocation and p95 is the largest of eight.
+* Nonempty clean histories: four Git processes became three. In 118 of 160
+  timed pairs the candidate finished sooner. The median paired time ratio
+  was 0.918. With one record, p50 fell from 17.313 to 14.845 ms at 20,000
+  files and from 45.032 to 42.728 ms at 100,000. The 20,000-file p95 **rose**
+  from 19.753 to 24.030 ms.
+* Untracked files still took three Git processes; 80 of 160 pairs were
+  faster, median ratio 1.000. Linked and detached checkouts saved one
+  Git process but median times went up by 0.533 and 0.366 ms respectively.
+  Absolute timings are not comparable with the earlier run above.
+
 ### Filtering before retaining route history
 
 [history.csv](history.csv) compares two later release builds, `7b0b65595265`
