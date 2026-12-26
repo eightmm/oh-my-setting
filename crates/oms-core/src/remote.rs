@@ -540,7 +540,6 @@ pub async fn start(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
         ));
     }
-    let mut id = format!("m{:x}{:04x}", crate::now(), fresh() as u16);
     let code = match asked.within {
         Some(_) => None,
         None => {
@@ -579,10 +578,8 @@ pub async fn start(
         None => ("-".into(), "none".into()),
     };
     let results = cfg.results(&project);
-    let mut claim = None;
-    let mut intent = None;
-    if let Some(key) = asked.request_id {
-        let request = fingerprint(
+    let (id, intent) = if let Some(key) = asked.request_id {
+        let (id, intent) = fingerprint(
             key,
             asked,
             machine,
@@ -592,49 +589,54 @@ pub async fn start(
             code.as_ref(),
         )
         .await?;
-        (id, intent) = (request.0, Some(request.1));
-        claim = Some(store.claim_request(&format!("remote/{id}"))?);
-        let known = store.known(&id).map_err(|_| {
-            Failure::invalid(format!(
-                "cannot read request {id}; inspect it before retrying"
-            ))
-        })?;
-        // A concurrent forget writes the marker before dropping the record.
-        // Check it last, so the two operations cannot look like a fresh key.
-        if records::retired(store, &id)? {
-            return Err(Failure::invalid(format!(
-                "request {id} was retired; inspect the earlier execution before using a new ID"
-            )));
+        (id, Some(intent))
+    } else {
+        (format!("m{:016x}", fresh()), None)
+    };
+    // Concurrent unkeyed launches used to share just 16 random bits per second.
+    // Claim any ID before checking its record; only an explicit key can replay it.
+    let claim = store.claim_request(&format!("remote/{id}"))?;
+    let known = store.known(&id).map_err(|_| {
+        Failure::invalid(format!(
+            "cannot read request {id}; inspect it before retrying"
+        ))
+    })?;
+    // A concurrent forget writes the marker before dropping the record.
+    // Check it last, so the two operations cannot look like a fresh key.
+    if records::retired(store, &id)? {
+        return Err(Failure::invalid(format!(
+            "request {id} was retired; inspect the earlier execution before using a new ID"
+        )));
+    }
+    if let Some(old) = known {
+        let mut prior = old
+            .remote
+            .filter(|r| {
+                intent.is_some()
+                    && old.action == crate::types::Action::Remote
+                    && old.id == id
+                    && r.id == id
+                    && r.intent == intent
+                    && r.machine == asked.machine
+                    && r.place == place
+            })
+            .ok_or_else(|| {
+                Failure::invalid(format!("request ID already used for different work ({id})"))
+            })?;
+        let link = Link::new(store, asked.machine, machine);
+        link.held(&prior)?;
+        on(Event::About(&prior));
+        on(Event::Note(format!(
+            "request already recorded as {id}; use oms attach {id} for output"
+        )));
+        if prior.live() && prior.slurm.is_some() {
+            // A lost submission response is resolved from the original
+            // run's files. The original hold and limits still apply.
+            settle(&link, &mut prior, SOON, _turn.take(), on).await?;
+        } else if prior.slurm.is_some() && matches!(prior.progress, Progress::Ended(_)) {
+            accounting::predecessor(&link, &mut prior).await?;
         }
-        if let Some(old) = known {
-            let mut prior = old
-                .remote
-                .filter(|r| {
-                    old.action == crate::types::Action::Remote
-                        && old.id == id
-                        && r.id == id
-                        && r.intent == intent
-                        && r.machine == asked.machine
-                        && r.place == place
-                })
-                .ok_or_else(|| {
-                    Failure::invalid(format!("request ID already used for different work ({id})"))
-                })?;
-            let link = Link::new(store, asked.machine, machine);
-            link.held(&prior)?;
-            on(Event::About(&prior));
-            on(Event::Note(format!(
-                "request already recorded as {id}; use oms attach {id} for output"
-            )));
-            if prior.live() && prior.slurm.is_some() {
-                // A lost submission response is resolved from the original
-                // run's files. The original hold and limits still apply.
-                settle(&link, &mut prior, SOON, _turn.take(), on).await?;
-            } else if prior.slurm.is_some() && matches!(prior.progress, Progress::Ended(_)) {
-                accounting::predecessor(&link, &mut prior).await?;
-            }
-            return Ok(*prior);
-        }
+        return Ok(*prior);
     }
     let expand = |p: &String| p.replace("$OMS_RUN", &id);
     let required: Vec<_> = results

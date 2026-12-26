@@ -4907,6 +4907,18 @@ fn remote_request_keys_survive_restart_and_reject_changes_or_missing_evidence() 
     let second = again("retry_key.02", command);
     assert_ne!(run_id, id(&second));
     assert_eq!(rig.read("far/starts"), "one\none\n");
+
+    // An identical command without a key is new work every time. Use the
+    // full random suffix, not a short counter that repeats under concurrency.
+    let mut seen = std::collections::HashSet::from([run_id, id(&second)]);
+    for _ in 0..2 {
+        let run = rig.cli(&["on", "lab", "--", command]);
+        assert_eq!(run.status.code(), Some(7), "{run:?}");
+        let fresh = id(&run);
+        assert_eq!(fresh.strip_prefix('m').unwrap().len(), 16);
+        assert!(seen.insert(fresh));
+    }
+    assert_eq!(rig.read("far/starts"), "one\n".repeat(4));
 }
 
 #[test]
