@@ -120,6 +120,78 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
 /// by side, where no session looked lately. Waits for them as long as `patience`: one that
 /// hangs must not hold the other schedules. A look that takes longer goes on by itself.
 pub(crate) async fn glance(store: &Store, cfg: &Config, runs: &[String], patience: Duration) {
+    refresh(store, cfg, runs, patience, 2 * super::PACE).await
+}
+
+/// Await a new observation or a terminal record. Dropping the future only
+/// stops the reader. The device-wide cache outlives any individual waiter.
+pub(crate) async fn wait(
+    store: &Store,
+    cfg: &Config,
+    id: String,
+    until_end: bool,
+    secs: u64,
+) -> Result<&'static str> {
+    if !(1..=300).contains(&secs) {
+        return Err(Failure::invalid("remote wait takes 1 to 300 seconds"));
+    }
+    let first = load(store, &id)?;
+    if !first.live() {
+        return Ok("ended");
+    }
+    let machine = machines::known(cfg, &first.machine)?;
+    if !machine.enabled || !Link::new(store, &first.machine, machine).holds(&first) {
+        return Err(Failure::invalid(
+            "the original machine is no longer available",
+        ));
+    }
+    let state = |record: &Record| {
+        record
+            .slurm
+            .as_ref()
+            .map(|s| (s.job.clone(), s.state.clone(), s.held, record.attempt()))
+    };
+    let initial = state(&first);
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut next = Instant::now();
+    loop {
+        let now = Instant::now();
+        if now >= next && now < deadline {
+            let left = deadline.saturating_duration_since(now);
+            refresh(
+                store,
+                cfg,
+                std::slice::from_ref(&id),
+                left.min(super::SOON),
+                super::PACE / 6,
+            )
+            .await;
+            next = now + BRIEF;
+        }
+        let current = load(store, &id)?;
+        if current.machine != first.machine
+            || current.place != first.place
+            || current.commit != first.commit
+        {
+            return Err(Failure::invalid(
+                "remote run identity changed while waiting",
+            ));
+        }
+        if !current.live() {
+            return Ok("ended");
+        }
+        if !until_end && (current.progress != first.progress || state(&current) != initial) {
+            return Ok("changed");
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok("timeout");
+        }
+        tokio::time::sleep_until(deadline.min(now + Duration::from_secs(1))).await;
+    }
+}
+
+async fn refresh(store: &Store, cfg: &Config, runs: &[String], patience: Duration, age: i64) {
     let live = runs.iter().filter_map(|id| load(store, id).ok());
     let names = live.filter(Record::live).map(|r| r.machine);
     let looks = names
@@ -130,7 +202,7 @@ pub(crate) async fn glance(store: &Store, cfg: &Config, runs: &[String], patienc
             let (store, machine) = (store.clone(), machine.clone());
             Some(tokio::spawn(async move {
                 let link = Link::new(&store, &name, &machine);
-                let look = look(&link, false, 2 * super::PACE);
+                let look = look(&link, false, age);
                 if tokio::time::timeout(LONG, look).await.is_err() {
                     let error = Failure::new(FailureKind::Timeout, "no answer in time");
                     cache::gave_up::<Found>(&store, &shared(&link), error);

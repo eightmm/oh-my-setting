@@ -693,7 +693,7 @@ export interface Methods {
 	/** A dry run: who would run, and why, with no model asked. */
 	"route.resolve": [RunRequest & { details?: boolean }, { candidates: Candidate[]; parallel_peers?: string[]; routes?: RouteRow[]; refusal?: string; total?: number }];
 	"agent.run": [RunRequest & Receipt, { run: Run; duplicate: boolean }];
-	"agent.wait": [{ id: string }, { run: Run }];
+	"agent.wait": [{ id: string; timeout_secs?: number; until?: "end" | "change" }, { run: Run; wait?: "changed" | "ended" | "timeout" }];
 	"agent.get": [{ id: string }, { run: Run }];
 	/** `cwd`: only runs of the project that holds it, with its worktrees. */
 	"agent.list": [{ session?: string; cwd?: string; limit?: number }, { runs: Run[] }];

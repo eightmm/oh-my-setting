@@ -201,6 +201,21 @@ struct Id {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct Wait {
+    id: String,
+    timeout_secs: Option<u64>,
+    until: Option<Until>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Until {
+    Change,
+    End,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Independent {
     request: RunRequest,
     #[serde(default)]
@@ -675,8 +690,20 @@ impl Server {
                 json!({"run": view(&started.run), "duplicate": started.duplicate})
             }
             "agent.wait" => {
-                let p: Id = parse(params)?;
-                json!({"run": view(&manager.wait(&p.id).await?)})
+                let p: Wait = parse(params)?;
+                if p.timeout_secs.is_some() || p.until.is_some() {
+                    let outcome = remote::wait(
+                        &manager.store,
+                        &manager.cfg,
+                        p.id.clone(),
+                        matches!(p.until, Some(Until::End)),
+                        p.timeout_secs.unwrap_or(60),
+                    )
+                    .await?;
+                    json!({"run":view(&manager.get(&p.id)?),"wait":outcome})
+                } else {
+                    json!({"run": view(&manager.wait(&p.id).await?)})
+                }
             }
             "agent.list" => {
                 let p: List = parse(params)?;

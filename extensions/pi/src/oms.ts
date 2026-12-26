@@ -577,8 +577,8 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Other agents. They see only task: give goal, paths, constraints; check their claims. review: changes since base or uncommitted. " +
-			"background: a message brings the result. cancel also stops jobs.",
+			"Agents see only task: give paths and constraints, check claims. review: since base or uncommitted. " +
+			"background reports back. cancel stops jobs. Remote result: timeout_minutes waits for change.",
 		promptGuidelines: [
 			"Do small or sequential work yourself. For larger tasks, consider oms_agents for independent work as it emerges. Work in parallel with background agents. Omit provider unless named.",
 		],
@@ -613,6 +613,20 @@ export default function oms(pi: ExtensionAPI): void {
 			if (action === "result" || action === "cancel") {
 				if (!id) throw new Error(`${action} needs id, the run's id from an earlier call or from oms_status.`);
 				if (action === "cancel") return cancel(id);
+				if (id.startsWith("m") && timeout_minutes !== undefined) {
+					const waiting = core.call("agent.wait", { id, until: "change", timeout_secs: Math.round(timeout_minutes * 60) });
+					// Stopping this tool never asks the remote device to stop work.
+					const { promise, reject } = Promise.withResolvers<never>();
+					const stop = () => reject(signal?.reason);
+					signal?.addEventListener("abort", stop, { once: true });
+					try {
+						const { run, wait } = await Promise.race([waiting, promise]);
+						if (!wait) throw new Error("Update OMS for remote waits.");
+						if (wait !== "ended") return reply(`Remote wait ${wait}. ${format.line(run)}`, run);
+					} finally {
+						signal?.removeEventListener("abort", stop);
+					}
+				}
 				return result(id, params);
 			}
 			if (!task) throw new Error(`${action} needs task: the goal, paths, constraints and what to report.`);

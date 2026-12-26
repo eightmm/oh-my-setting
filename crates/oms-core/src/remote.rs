@@ -27,7 +27,7 @@ pub mod storage;
 mod transport;
 
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
-pub(crate) use accounting::{confirmed, glance};
+pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
 pub use fetch::{Collected, fetch, file, kept, results};
 pub use records::{forget, load, records};

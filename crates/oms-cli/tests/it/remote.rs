@@ -1621,6 +1621,52 @@ fn the_next_oms_settles_what_a_dead_one_left() {
 }
 
 #[test]
+fn waiting_for_a_remote_change_neither_cancels_nor_duplicates_the_job() {
+    let rig = rig();
+    cluster(&rig);
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    let id = id(&sent);
+    let (mut a, mut b) = (rig.serve(), rig.serve());
+    let ask = json!({"id":id,"timeout_secs":1,"until":"change"});
+    let original = a.call("agent.wait", json!({"id":id})).unwrap();
+    assert!(original.get("wait").is_none());
+    assert!(
+        a.call("agent.wait", json!({"id":id,"timeout_secs":301}))
+            .is_err()
+    );
+    let timed = a.call("agent.wait", ask.clone()).unwrap();
+    assert_eq!(timed["wait"], "timeout", "{timed}");
+    let fresh = || {
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        for kept in fs::read_dir(rig.home.join(".local/state/oms/cache"))
+            .unwrap()
+            .flatten()
+        {
+            if kept.path().extension().is_some_and(|s| s == "json") {
+                fs::remove_file(kept.path()).unwrap();
+            }
+        }
+    };
+    set(&rig, "101", 1, "RUNNING");
+    fresh();
+    let read = a
+        .call("agent.wait", json!({"id":id,"timeout_secs":4}))
+        .unwrap();
+    assert_eq!(read["wait"], "changed", "{read}");
+    set(&rig, "101", 1, "COMPLETED");
+    fresh();
+    let before = connections(&rig);
+    let ask = json!({"id":id,"until":"end","timeout_secs":6});
+    let one = a.send("agent.wait", ask.clone());
+    let two = b.call("agent.wait", ask).unwrap();
+    assert_eq!(a.reply(one.into())["result"]["wait"], "ended");
+    assert_eq!(two["wait"], "ended");
+    assert_eq!(two["run"]["status"], "succeeded");
+    assert_eq!(connections(&rig), before + 1);
+    assert!(!rig.read("far/slurm/calls").contains("scancel"));
+}
+
+#[test]
 fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let rig = rig();
     cluster(&rig);
