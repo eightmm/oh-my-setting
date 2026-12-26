@@ -1064,6 +1064,65 @@ fixtures schedules 180 live trials, **not** 180 fresh holdouts. The offline
 test checks the plan, not model performance. No trial uses a remote machine;
 the autonomous remote workload still needs a separate evaluation.
 
+For the separate B8 comparison, preview its complete matrix **offline** from
+`extensions/pi`. Do not add rows from the older 60-case pilot. Four families
+have three selected fixtures plus one reserved fixture each. The fixtures are
+known to the harness, not fresh blind samples. The fifth family needs a real
+remote fixture with equal permissions in all arms. Its 36 cells are blocked,
+not simulated. `--b8` alone prints the 180 planned cells, not measurements.
+
+```bash
+node tests/paired.ts --b8
+# Only with a permitted model and a budget for live calls:
+node tests/paired.ts --b8 --live --baseline "$BASELINE" --model "$PI_MODEL" \
+  --ledger "$PRIVATE_DIR/comparison.json" --limit 3
+```
+
+Use two clean checkouts with matching `target/debug/oms` binaries. Keep the
+ledger outside both in a private directory. Each invocation attempts up to
+`--limit` new cells (default 3, maximum 18). Review quota and results before
+continuing. Repeat the same command to fill gaps. The checkpoint verifies the
+plan, revisions, model, runtime versions and timeout, not provider-side cache
+state or account identity. A failed or interrupted attempt counts and is not
+silently retried. If the process was killed, confirm the controller and workers
+have exited before removing a stale `.lock` directory beside the ledger.
+An interrupted reservation does not prove that inference started.
+
+### B8: 144 live trials, 36 blocked
+
+On December 26–27, 2026 KST, we ran four families with Pi 1.12.0,
+`openai-codex/gpt-6.3-astra`, baseline `1326f1c0f876` and trial build
+`1c59798ba579`, 300 s per trial. That experimental build tested additional
+mid-turn hints and predates the pre-launch reservation above. **No evidence
+for promotion:** all arms scored 45/48 under strict grading, including 12/12
+reserved runs. The candidate used more total input and took longer in total.
+Neither OMS arm started a worker, so there is no adoption rate or measured
+parallel speedup. The 36 remote cells were excluded, not counted as failures
+or successes. The [per-family CSV](paired-144.csv) uses milliseconds and
+nearest-rank p95, with only 12 observations per arm per family.
+
+| Arm | Replies | Input incl. cache | Cached | Output | Settlement p50 / p95 (s) | Total settlement (s) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Native | 223 | 386,691 | 285,999 | 22,868 | 20.62 / 41.20 | 1,010.26 |
+| Baseline | 229 | 555,676 | 423,511 | 23,306 | 22.63 / 41.57 | 1,063.94 |
+| Candidate | 232 | 567,314 | 435,521 | 23,856 | 22.43 / 49.76 | 1,084.79 |
+
+All nine failures were `t31`. Seven had one scope violation each: a test file
+not on the allowed list (2 native, 2 baseline, 3 candidate). The other two
+had one non-scope issue each; the pilot retained counts, not the detailed
+reason. We did not relax the grader after seeing the results. No timeout or
+cancel was recorded. Settlement is not the first correct result or the total
+harness wall time. Neither a progress hint nor seeing a path establishes
+that the model diagnosed an incident.
+
+All simple cases passed. The median of matched candidate/native input ratios
+was **1.514**, above the 1.10 target. In the first `t01` comparison the same
+two tools and three replies cost 666 extra input tokens per request. Over the
+other three families, candidate input was 472,210 versus baseline 465,096.
+Fewer replies on sequential cases did not offset increases on independent and
+discovery cases. The sampled prompts, provider cache state and small repeat
+count do not support a causal claim about the hints.
+
 Each JSON line contains the test result, stray changes, main read repeats,
 requests, reported tokens, workers and their outcomes. Worker rows distinguish
 `hasPatch`, `partiallyApplied`, `applied` and the recorded `verdict`. A partial
@@ -1087,6 +1146,34 @@ from the discovery fixture before a later request naming the affected file.
 `requestedMs` is the tool call start, not its return. Worker start and finish
 are rounded to seconds. `appliedMs` requires an observed successful apply
 and a run marked applied. None establishes why the model chose the worker.
+
+### Separate prompt-cost experiment (2026-12-27)
+
+We repeated **only** the 12 simple pairs with a different candidate
+(`4253ef1ef1c9`, shorter discovery text on top of the hint experiment),
+using a new ledger, the same model, Pi, baseline and timeout. These 36 runs
+are not the blocked remote cells. All passed strict grading and none used a
+worker. In native / baseline / candidate order:
+
+| Measure | Native | Baseline | Candidate |
+| --- | ---: | ---: | ---: |
+| Total input including cache | 62,587 | 94,697 | 84,587 |
+| Cache reads | 44,293 | 73,463 | 59,302 |
+| Output | 1,935 | 2,024 | 1,898 |
+| Replies | 45 | 46 | 43 |
+| Median settlement (s) | 10.85 | 16.17 | 11.06 |
+| Median paired input / native | 1.000 | 1.499 | 1.442 |
+
+The candidate missed the 1.10 target. On `t01`, with three replies in each
+arm, the first input still grew from 1,228 to about 1,817 tokens. Shortening
+instructions did not remove the recurring tool schemas. Differences in reply
+count elsewhere also affect totals. This is not an isolated estimate of the
+cost of one prompt change, and cached input is not a second charge to add.
+
+A separate one-pass Korean check (`--cases v01,v03,v04 --repeats 1`) passed
+9/9 behavioural checks, 2/9 strict: seven added test files. The candidate
+settled in 18.69, 51.38 and 44.07 seconds respectively. No arm launched a
+worker. This did not establish independent mid-task delegation.
 
 ### Small paired pilot (2026-12-26)
 

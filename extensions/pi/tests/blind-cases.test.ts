@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { plan, Trial } from "./paired.ts";
+import { b8Plan, plan, runB8, Trial } from "./paired.ts";
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
 import { applied, grade, oracles } from "./blind-oracles.ts";
@@ -31,6 +35,91 @@ test("all 60 fixtures have three distinct arms without inventing holdouts or lau
 	for (const bad of [[], ["t01", "t01"], ["t01", "t61"]]) assert.throws(() => plan(bad, 1));
 	assert.throws(() => plan(ids, 2));
 	assert.throws(() => plan(["t01"], 4));
+});
+
+test("B8 rotates three arms for each fixed case and holdout, reserving real remote work", () => {
+	const cells = b8Plan();
+	assert.deepEqual(cells, b8Plan());
+	assert.equal(cells.length, 180);
+	assert.equal(cells.filter(c => c.blocked).length, 36);
+	const groups = Object.groupBy(cells, c => c.family);
+	assert.deepEqual(Object.keys(groups), ["simple", "independent", "sequential", "discovery", "real remote"]);
+	for (const [family, group] of Object.entries(groups)) {
+		assert.ok(group);
+		assert.equal(group.length, 36);
+		assert.ok(group.every(c => c.blocked === (family === "real remote")));
+		const cases = Object.values(Object.groupBy(group, c => c.task));
+		assert.equal(cases.length, 4);
+		for (const [i, rows] of cases.entries()) {
+			assert.ok(rows);
+			assert.ok(rows.every(c => c.heldOut === (i === 3)));
+			assert.deepEqual(rows.map(c => [c.repeat, c.arm]), [
+				[0, "native"], [0, "baseline"], [0, "candidate"],
+				[1, "baseline"], [1, "candidate"], [1, "native"],
+				[2, "candidate"], [2, "native"], [2, "baseline"],
+			]);
+		}
+	}
+	assert.deepEqual(cells.filter(c => !c.blocked && c.heldOut && c.repeat === 0 && c.arm === "native").map(c => c.task),
+		["t09", "t35", "t40", "t49"]);
+	assert.ok(cells.filter(c => c.blocked).every(c => "reason" in c && !("passed" in c)));
+});
+
+test("B8 checkpoints failures, resumes every missing cell and refuses mismatches before attempting work", async t => {
+	const dir = mkdtempSync(join(tmpdir(), "oms-b8-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const path = join(dir, "ledger");
+	const config = { model: "provider/model", baseline: "base", candidate: "head", seconds: 300, fingerprint: "settings" };
+	const attempts: string[] = [];
+	const blocked: object[] = [];
+	const run = (options = config, limit?: number) => runB8(path, options, async cell => {
+		assert.equal(cell.blocked, false);
+		const id = `${cell.task}/${cell.arm}/${cell.repeat}`;
+		const inFlight = JSON.parse(readFileSync(path, "utf8"));
+		assert.equal(inFlight.rows[id].error, "interrupted before result");
+		attempts.push(id);
+		if (attempts.length === 1) return { passed: false };
+		if (attempts.length === 3) return { passed: false, error: "deadline" };
+		return { passed: true };
+	}, row => { if ("blocked" in row && row.blocked) blocked.push(row); }, limit);
+	await assert.rejects(run(config, 0), /attempt limit/);
+	await run(config, 2);
+	assert.equal(attempts.length, 2);
+	await assert.rejects(run(), /deadline/);
+	const saved = JSON.parse(readFileSync(path, "utf8"));
+	assert.equal(saved.rows[attempts[0]!].passed, false);
+	assert.equal(saved.rows[attempts[2]!].error, "deadline");
+	for (const change of [{ model: "provider/other" }, { baseline: "other" }, { candidate: "other" },
+		{ seconds: 301 }, { fingerprint: "other" }]) {
+		await assert.rejects(run({ ...config, ...change }), /ledger mismatch/);
+	}
+	assert.equal(attempts.length, 3);
+	// A valid sparse checkpoint must fill the gap before the later recorded failure.
+	saved.rows[attempts[0]!].error = "interrupted before result";
+	delete saved.rows[attempts[1]!];
+	saved.checksum = createHash("sha256").update(JSON.stringify([saved.fingerprint, saved.rows])).digest("hex");
+	writeFileSync(path, JSON.stringify(saved));
+	await run();
+	assert.equal(attempts[3], attempts[1]);
+	assert.equal(attempts.length, 145);
+	assert.equal(new Set(attempts).size, 144);
+	assert.deepEqual(blocked, b8Plan().filter(c => c.blocked));
+	await run();
+	assert.equal(attempts.length, 145);
+	const complete = JSON.parse(readFileSync(path, "utf8"));
+	assert.equal(Object.keys(complete.rows).length, 144);
+	assert.equal(complete.rows[attempts[2]!].error, "deadline");
+	assert.equal(complete.rows[attempts[0]!].error, "interrupted before result");
+	complete.rows[attempts[0]!].passed = true;
+	writeFileSync(path, JSON.stringify(complete));
+	await assert.rejects(run(), /damaged B8 ledger/);
+	writeFileSync(path, "{");
+	await assert.rejects(run(), SyntaxError);
+	truncateSync(path, 40 << 20);
+	await assert.rejects(run(), /invalid B8 ledger size/);
+	mkdirSync(path + ".lock");
+	await assert.rejects(run(), { code: "EEXIST" });
+	assert.equal(attempts.length, 145);
 });
 
 // Only trusted, checked-in controls. Never run a live worker's patch in this test process.
