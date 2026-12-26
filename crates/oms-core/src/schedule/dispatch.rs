@@ -174,11 +174,11 @@ fn due(s: &mut Schedule, seen: &Seen) -> Option<i64> {
             // Nor can a record that cannot be read now; `until` ends the wait.
             Err(_) => None,
             Ok(None) => {
-                s.end(
-                    State::Failed,
-                    format!("run {run} is not known any more"),
-                    now,
-                );
+                // Its session hears the loss once, before the schedule ends.
+                let why = format!("run {run} is not known any more");
+                s.record(Fire::new(now, now, Outcome::Lost, Some(why.clone())));
+                s.tell(now);
+                s.end(State::Failed, why, now);
                 None
             }
         },

@@ -986,6 +986,64 @@ fn a_used_up_plan_holds_scheduled_work_until_its_reset_and_nothing_is_paid() {
 }
 
 #[test]
+fn a_task_behind_a_missing_run_is_told_lost_once_and_survives_a_restart() {
+    let rig = Rig::new();
+    rig.put("no-systemd", "");
+    let mut c = rig.serve();
+    let here = json!({"session": "s1", "cwd": cwd(&rig)});
+    // A run that ends, then is pruned before any look at what waited for it.
+    let source = c.run("note what changed", json!({"provider": "codex"}));
+    assert_eq!(c.wait(&source)["status"], "succeeded");
+    let ask = json!({"session": "s1", "cwd": cwd(&rig), "after_run": source,
+        "task": "check what it found", "provider": "codex"});
+    let id = c.approved(&ask)["id"].as_str().unwrap().to_string();
+    std::fs::remove_dir_all(rig.home.join(".local/state/oms/runs").join(&source)).unwrap();
+    let launched = || rig.model_calls().len();
+    let before = launched();
+
+    // The first tick tells the session of the loss once and ends the schedule.
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    let s = &rig.schedules()[0];
+    assert_eq!(s["state"], "failed", "{s}");
+    assert_eq!(s["fires"], 0, "{s}");
+    let fires = s["history"].as_array().unwrap();
+    assert_eq!(fires.len(), 1, "{s}");
+    assert_eq!(fires[0]["outcome"], "lost", "{s}");
+    let why = fires[0]["note"].as_str().unwrap();
+    assert!(
+        why.contains("not known any more") && why.contains(&source),
+        "{why}"
+    );
+    let due = fires[0]["due"].as_i64().unwrap();
+    assert_eq!(s["pending"], json!([due]), "{s}");
+    assert_eq!(launched(), before, "a missing run starts no task");
+
+    // A restart and a second tick leave that one lost fire and its notice alone.
+    c.call("shutdown", json!({})).unwrap();
+    assert!(c.child.wait().unwrap().success());
+    let mut c = rig.serve();
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    let s = &rig.schedules()[0];
+    assert_eq!(s["state"], "failed", "{s}");
+    assert_eq!(s["history"].as_array().unwrap().len(), 1, "{s}");
+    assert_eq!(s["pending"], json!([due]), "{s}");
+    assert_eq!(launched(), before);
+
+    // Its session hears the loss, and acknowledging the notice clears the pending.
+    c.call("schedule.list", here).unwrap();
+    let told = c.until(|n| n["method"] == "schedule.fired");
+    assert_eq!(told["params"]["schedule"]["id"], id);
+    assert_eq!(told["params"]["fire"]["outcome"], "lost");
+    assert_eq!(told["params"]["fire"]["due"], json!(due));
+    c.call(
+        "schedule.set",
+        json!({"id": id, "op": "delivered", "due": due}),
+    )
+    .unwrap();
+    assert_eq!(rig.schedules()[0]["pending"], json!([]));
+}
+
+#[test]
 fn startup_only_rearms_the_same_store_and_leaves_foreign_files_alone() {
     let rig = Rig::new();
     let install = || rig.json(&["schedule", "startup"]);
