@@ -53,6 +53,14 @@ A copy you add yourself with `pi install` is yours: OMS neither replaces nor
 removes it, and does not limit what its tools reach. `local-only` covers workers,
 which load neither package, not the tools of your main session.
 
+## Tool discovery
+
+`oms_agents` and `oms_status` stay directly available. With Pi's native
+`tool_search`, less frequent tools such as schedules and patch management
+load on demand. The machine tool is hidden without configured machines.
+[Measure the added context](evaluation.md#what-each-request-carries) before
+changing exposure: a smaller request can still cost an extra round trip.
+
 ## Pi Code Mode
 
 With Pi's built-in `codemode` enabled, the same read-only `oms_machines`
