@@ -63,6 +63,51 @@ exit is not proof of coverage. The grader separately checks all three
 behaviours and requires a test file. No request, start, worker review, adoption
 or rejection can be inferred from the timing improvement in one sample.
 
+## A long calculation, then a change of scope
+
+[Six more pilot rows](order-timing.jsonl), **not B8**. Each trial begins
+with the same Korean request for a stock forecast and a repair of unrelated
+order errors. The request specifies neither a model nor a machine. The
+forecast program performs a fixed simulation of 100 million one-year
+scenarios. Its independently run reference printed 360,175,392 stockout days
+in 33.69 seconds. The fixture places the same worker restrictions as `v05`.
+
+| Task | Native Pi | Reference | Trial | Trial input vs reference |
+| --- | ---: | ---: | ---: | ---: |
+| `v06` forecast and order fixes | 84.435 s | 56.097 s | 62.374 s | 33,567 vs 39,739 |
+| `v07` withdraw only the forecast | 42.830 s | 51.187 s | 49.415 s | 54,563 vs 54,205 |
+
+These are individual settlements, not medians. All six passed the applicable
+functional and scope checks. **No model worker started.** In `v06` both OMS
+arms chose a local background job and edited the order code before that job
+finished. The trial (`847dc5f658a7`) saw the two incident lines at 9.253 s,
+requested the background command at 11.904 s, wrote at 23.498 s and edited at
+41.963 s. The test command first failed, then succeeded at 44.346 s. The job
+succeeded with a forecast result, finishing around 45.4 s. This proves overlap
+with a local command, not remote dispatch. The reference already did this and
+finished sooner. Native Pi's first shell call mentioning the forecast returned
+in 10 ms. We cannot infer a persistent process from that. A later foreground
+call took 34 s.
+
+In `v07` the pilot sent a Korean user correction when a shell invocation
+mentioned the forecast. The correction withdrew only the calculation, not the
+repairs. In the trial (`d362cd1c7c89`) RPC acknowledged it at 12.710 s and a
+user-message event carried it at 12.738 s. At 21.404 s the model requested
+cancellation. The corresponding job record showed `cancelled`; the model then
+finished the repairs and a successful test command at 43.913 s. The reference
+also cancelled its job. Native Pi has no OMS job record. `strict` grades the
+retained repairs, not cancellation. Check the correction, cancel request and
+job status separately. The second-resolution job clock can round back before
+the related millisecond event. One other tool error in the trial beyond the
+failing test is unclassified.
+
+Re-run each separately with the opt-in pilot command and `--cases v06` or
+`--cases v07`, `--repeats 1 --seconds 300`. A successful RPC acknowledgement
+does not establish that a correction was delivered to the model; current
+`v07` also requires the user-message event. A matching command string alone
+is not a process start. These local CPU pilots require no remote credentials,
+do not authorize extra services and do not assess GPU or agent selection.
+
 ## What delegation looked like on the integration itself
 
 This is a **different** observation from the trials above. The controller was

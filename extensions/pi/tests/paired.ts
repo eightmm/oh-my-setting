@@ -15,7 +15,7 @@ const arms = ["native", "baseline", "candidate"] as const;
 const limits = "[limits]\nmax_global_workers=2\nmax_provider_workers=1\ntimeout_secs=300\n";
 const groups = {
 	simple: ["v01", "t01", "t02", "t04", "t09"],
-	parallel: ["v02", "v04", "t32", "t33", "t34", "t35"],
+	parallel: ["v02", "v04", "v06", "v07", "t32", "t33", "t34", "t35"],
 	serial: ["t36", "t38", "t39", "t40"],
 	discovery: ["v03", "v05", "t31", "t41", "t48", "t49"],
 };
@@ -80,7 +80,11 @@ export class Trial {
 	readonly progress: { reply: number; ms: number }[] = [];
 	readonly checks: {reply: number; ms: number; failed: boolean}[] = [];
 	private readonly testing = new Set<string>();
+	readonly timeline: { event: string; reply: number; ms: number }[] = [];
+	private readonly forecasts = new Set<string>();
+	private readonly forecastTrial: boolean;
 	constructor(task: Task) {
+		this.forecastTrial = task.id === "v06" || task.id === "v07";
 		const prompt = prompts[task.id] ?? task.prompt;
 		const input = found(task);
 		this.paths = Object.keys(input).filter((path) => !prompt.includes(path));
@@ -115,6 +119,18 @@ export class Trial {
 		}
 		if (type === "tool_execution_start") {
 			assert.ok(++this.calls <= 512, "tool limit reached");
+			if (this.forecastTrial) {
+				// A command reference is only a cue for the user correction. Use
+				// the job records, not this match, as evidence of actual execution.
+				if (toolName === "bash" && typeof event.toolCallId === "string" && typeof args?.command === "string" && /\bnode\s+(?:\.\/)?forecast\.mjs\b/.test(args.command)) {
+					this.timeline.push({ event: args.background ? "forecast-background" : "forecast-command", reply: this.requests, ms });
+					this.forecasts.add(event.toolCallId);
+				} else if (toolName === "oms_agents" && args?.action === "cancel") {
+					this.timeline.push({ event: "cancel-request", reply: this.requests, ms });
+				} else if (["read", "write", "edit", "oms_agents", "oms_changes"].includes(toolName)) {
+					this.timeline.push({ event: toolName, reply: this.requests, ms });
+				}
+			}
 			if (typeof toolName === "string" && /^[a-z_]{1,48}$/.test(toolName))
 				this.tools.set(toolName, (this.tools.get(toolName) ?? 0) + 1);
 			if (typeof event.toolCallId === "string" && (toolName === "oms_agents" || toolName === "oms_team") &&
@@ -128,6 +144,7 @@ export class Trial {
 		}
 		if (type === "tool_execution_end") {
 			if (event.isError) this.toolErrors++;
+			if (this.forecasts.delete(event.toolCallId)) this.timeline.push({ event: event.isError ? "forecast-tool-error" : "forecast-tool-return", reply: this.requests, ms });
 			if (this.testing.delete(event.toolCallId)) this.checks.push({reply:this.requests, ms, failed:!!event.isError});
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
 			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
@@ -194,7 +211,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		}
 		const config = join(dir, "config");
 		mkdirSync(join(config, "oms"), { recursive: true });
-		writeFileSync(join(config, "oms/config.toml"), limits + (task.id === "v05" ? "[limits.request]\nworkers=3\nretries=1\ntokens=180000\nseconds=300\n" : ""));
+		writeFileSync(join(config, "oms/config.toml"), limits + (["v05", "v06", "v07"].includes(task.id) ? "[limits.request]\nworkers=3\nretries=1\ntokens=180000\nseconds=300\n" : ""));
 		const args = ["--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-mcp", "--no-approve",
 			"--no-skills", "--no-prompt-templates", "--no-context-files", "--model", model,
 			"-e", "builtin:tool-search", "-e", join(import.meta.dirname, "pilot-guard.ts")];
@@ -207,6 +224,8 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			args.push("-e", join(root, "extensions/pi/src/oms.ts"));
 		}
 		const t = new Trial(task);
+		const correction = "출고팀에서 이미 예측을 받았대. 재고 계산은 취소하고 주문 오류 수정과 테스트만 마무리해줘.";
+		let sentMs: number | undefined, ackMs: number | undefined, visibleMs: number | undefined;
 		const start = Date.now();
 		const child = spawn("pi", args, { cwd: repo, env: {
 			...process.env, OMS_BIN: oms, OMS_PILOT_MODEL: model, OMS_PILOT_NODE: process.execPath,
@@ -253,6 +272,14 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 					const event = JSON.parse(buffer.slice(0, end));
 					buffer = buffer.slice(end + 1);
 					t.observe(event, Date.now() - start);
+					if (task.id === "v07") {
+						if (sentMs === undefined && event.type === "tool_execution_start" && t.timeline.at(-1)?.event.startsWith("forecast-")) {
+							sentMs = Date.now() - start;
+							send({ type: "steer", id: "narrow", message: correction });
+						}
+						if (event.type === "response" && event.id === "narrow" && event.success) ackMs = Date.now() - start;
+						if (event.type === "message_end" && event.message?.role === "user" && JSON.stringify(event.message.content).includes(correction)) visibleMs = Date.now() - start;
+					}
 					if (event.type === "response" && !event.success) return stop("RPC refused");
 					if (event.type === "response" && event.command === "get_commands") {
 						const commands = new Set(event.data.commands.map((c: { name: string }) => c.name));
@@ -291,7 +318,10 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			clearInterval(idle);
 		}
 		const wallMs = Date.now() - start;
-		const workers = records(runs).filter((r) => !["job", "remote"].includes(r.action)).map((r) => t.worker(r, start));
+		if (task.id === "v07" && (sentMs === undefined || ackMs === undefined || visibleMs === undefined))
+			error ??= "scope correction not observed";
+		const all = records(runs);
+		const workers = all.filter((r) => !["job", "remote"].includes(r.action)).map((r) => t.worker(r, start));
 		const rawIssues = await grade(task, snapshot(repo), t.answer);
 		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
@@ -307,7 +337,12 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			settledMs, wallMs, calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
 			requests: t.requests, firstInput: t.firstInput, main, total,
 			repeatedReads: t.repeatedReads, progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
-			...(task.id === "v05" ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			...(["v05", "v06", "v07"].includes(task.id) ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
+			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, jobs: all.filter(r => r.action === "job").map(r => ({
+				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,
+				finishMsRounded: r.finished_at == null ? null : r.finished_at * 1000 - start, stockoutResult: /stockout days: \d+/.test(r.summary),
+			})) } : {}),
 		};
 	} finally {
 		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
