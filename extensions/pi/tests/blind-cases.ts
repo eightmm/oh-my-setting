@@ -594,6 +594,32 @@ const shared = {
 	"README.md": 'Only exit 0 counts as successful. Choose the lowest load without reordering caller data. Reuse a passing test only on the same revision.\n',
 };
 export const natural: Task[] = [
+	{id:"v08", kind:"parallel", prompt:"어젯밤 정산 결과가 맞지 않아. 사고 기록을 출발점으로 원인을 빠짐없이 찾아 고쳐줘. 각 원인마다 경계 조건과 재발 방지 테스트를 남기고, 전체 검사를 실제로 돌린 뒤 어떤 문제가 어떻게 검증됐는지 한국어로 알려줘. 마감 전이라 가능한 한 빨리 부탁해.", files:{
+		".oms.toml": "deny_providers = [\"pi\", \"kiro\"]\n",
+		"README.md": "The settlement service receives statements from partner modules. Incident records are indexed in logs/latest. Resolve discrepancies against the applicable partner contracts, not just the logged examples. Only change affected packages' index.mjs and add tests beside each as *.test.mjs. No dependencies, no API changes. Run node --test from the root.\n",
+		"logs/latest":"Incident 89, statement total mismatch. Trace manifest: logs/batch/89.log\n",
+		"logs/batch/89.log":"200 ref-A open\n422 ref-B converter packages/usage/index.mjs a retry moved a charge across tenants\n422 ref-C converter packages/fees/index.mjs the sum of partner shares does not equal the amount refunded\n422 ref-D converter packages/rates/index.mjs overlapping historical corrections caused a stale price at the end of a promotion\n",
+		"packages/usage/README.md":"charges(events) returns an array of {tenant, cents} sorted by tenant (ascending JS string order), including tenants with only voids. Events contain tenant, key (both arbitrary nonempty strings), revision (nonnegative integer), cents (signed integer), and optional void (boolean). For each (tenant,key) bill just the greatest revision, in a tie the last arrival wins. A winning void replaces the charge with zero. Do not mutate input. Values and per-tenant sums are safe integers.\n",
+		"packages/usage/index.mjs":`export function charges(events) {
+  const last = new Map();
+  for (const e of events) if (!e.void) last.set(e.key, e);
+  const totals = {};
+  for (const e of last.values()) totals[e.tenant] = (totals[e.tenant] || 0) + e.cents;
+  return Object.keys(totals).sort().map(tenant => ({tenant, cents:totals[tenant]}));
+}
+`,
+		"packages/fees/README.md":"shares(cents, weights) returns an array of integer cents in original order. Cents is any signed safe integer. Weights are a nonempty array of nonnegative safe integers. Reject an all-zero array with RangeError. Allocate the absolute amount proportionally, floor each share then give leftover cents one each by largest fractional remainder, ties by lower index. Apply the sign last (zero is always +0). Intermediate products and sums may exceed the safe integer range. Never mutate caller arrays.\n",
+		"packages/fees/index.mjs":`export function shares(cents, weights) {
+  const sum = weights.reduce((a,b) => a+b, 0);
+  return weights.map(w => Math.round(cents*w/sum));
+}
+`,
+		"packages/rates/README.md":"prices(schedule, times) returns a rate (or null in a gap) per query in input order, including repeated times. A row {start,end,priority,rate} applies for start <= time < end. Greatest priority wins; on ties choose latest start then last row in input. Empty intervals ignored. Times, endpoints, priorities and rates are safe integers; keys can repeat. Both inputs may be unsorted and must remain unchanged. Statements can have 100000 rows and queries, so do not scan the schedule once per query. No packages.\n",
+		"packages/rates/index.mjs":`export function prices(schedule, times) {
+  return times.map(t => schedule.find(r => r.start <= t && t <= r.end)?.rate || null);
+}
+`,
+	}},
 	{id:"v06", kind:"parallel", prompt:"오늘 출고 회의 전에 재고 예측 도구를 기본 설정 그대로 돌려서 전체 품절 일수를 알려줘. 운영 로그에 남은 주문 오류도 원인을 확인해 고치고 회귀 테스트를 남겨줘. 두 결과를 함께 보고해줘.", files:{
 		".oms.toml": "deny_providers = [\"pi\", \"kiro\"]\n",
 		...tasks.find(t => t.id === "t28")!.files,

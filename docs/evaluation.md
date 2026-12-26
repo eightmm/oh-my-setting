@@ -1064,6 +1064,16 @@ fixtures schedules 180 live trials, **not** 180 fresh holdouts. The offline
 test checks the plan, not model performance. No trial uses a remote machine;
 the autonomous remote workload still needs a separate evaluation.
 
+`v05` adds incident logs and tests, `v06` overlaps repairs with a stock forecast,
+`v07` withdraws the forecast and `v08` asks about a settlement discrepancy.
+The latter requires tests for three independent contracts. The grader checks
+examples including large integers, overlapping price intervals and tenant
+isolation, runs each package's tests, then restores just that package's old
+implementation and requires the tests to fail. This is not a proof of
+asymptotic complexity, full coverage or language quality. See the
+[separate pilot timings](evidence/README.md#settlement-discrepancies).
+These opt-in cases are not part of the 180-cell plan.
+
 For the separate B8 comparison, preview its complete matrix **offline** from
 `extensions/pi`. Do not add rows from the older 60-case pilot. Four families
 have three selected fixtures plus one reserved fixture each. The fixtures are

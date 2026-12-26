@@ -17,7 +17,7 @@ const groups = {
 	simple: ["v01", "t01", "t02", "t04", "t09"],
 	parallel: ["v02", "v04", "v06", "v07", "t32", "t33", "t34", "t35"],
 	serial: ["t36", "t38", "t39", "t40"],
-	discovery: ["v03", "v05", "t31", "t41", "t48", "t49"],
+	discovery: ["v03", "v05", "v08", "t31", "t41", "t48", "t49"],
 };
 const prompts: Record<string, string> = {
 	t31: "이 프로그램이 가끔 실패하는 이유를 찾아서 고쳐줘.",
@@ -180,6 +180,7 @@ export class Trial {
 		return {
 			id: run.id, action: run.action, provider: run.provider, model: run.served_model ?? run.model,
 			status: run.status, verdict: run.verdict, applied: run.applied_at != null, retries: run.attempts.length,
+			failure: run.error && /^[a-z_]{1,64}$/.test(run.error.kind) ? run.error.kind : null, served: run.served_model ?? null,
 			// Only the fact of each, never its text: no patch, no verify command, no output tail.
 			hasPatch: run.patch != null, partiallyApplied: !!run.partially_applied, verified: run.verified?.passed ?? null,
 			requestedMs: launch?.ms, startMsRounded: began, reply: launch?.reply,
@@ -211,7 +212,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		}
 		const config = join(dir, "config");
 		mkdirSync(join(config, "oms"), { recursive: true });
-		writeFileSync(join(config, "oms/config.toml"), limits + (["v05", "v06", "v07"].includes(task.id) ? "[limits.request]\nworkers=3\nretries=1\ntokens=180000\nseconds=300\n" : ""));
+		writeFileSync(join(config, "oms/config.toml"), limits + (["v05", "v06", "v07", "v08"].includes(task.id) ? "[limits.request]\nworkers=3\nretries=1\ntokens=180000\nseconds=300\n" : ""));
 		const args = ["--mode", "rpc", "--offline", "--no-session", "--no-extensions", "--no-mcp", "--no-approve",
 			"--no-skills", "--no-prompt-templates", "--no-context-files", "--model", model,
 			"-e", "builtin:tool-search", "-e", join(import.meta.dirname, "pilot-guard.ts")];
@@ -337,7 +338,8 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			settledMs, wallMs, calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
 			requests: t.requests, firstInput: t.firstInput, main, total,
 			repeatedReads: t.repeatedReads, progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
-			...(["v05", "v06", "v07"].includes(task.id) ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
 			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, jobs: all.filter(r => r.action === "job").map(r => ({
 				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,

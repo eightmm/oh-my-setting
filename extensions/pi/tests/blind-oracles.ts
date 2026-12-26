@@ -771,6 +771,75 @@ export async function grade(task: Task, after: Files, answer: string): Promise<s
 	return problems;
 }
 
+const partners = ["usage", "fees", "rates"];
+const settlement = {
+	"packages/usage/index.mjs":`export function charges(events) {
+ const totals = new Map();
+ for(const e of events) {
+   if(!totals.has(e.tenant)) totals.set(e.tenant,new Map());
+   const rows = totals.get(e.tenant);
+   if(!rows.has(e.key) || rows.get(e.key).revision<=e.revision) rows.set(e.key,e);
+ }
+ return [...totals.keys()].sort().map(tenant=>({tenant,cents:[...totals.get(tenant).values()].reduce((a,e)=>a+(e.void?0:e.cents),0)}));
+}`,
+	"packages/fees/index.mjs":`export function shares(cents, weights) {
+ const sum=weights.reduce((s,w)=>s+BigInt(w),0n); if(!sum)throw new RangeError();
+ const n=weights.map(w=>BigInt(Math.abs(cents))*BigInt(w)); const shares=n.map(x=>Number(x/sum));
+ const order=n.map((x,i)=>({i,r:x%sum})).sort((a,b)=>Number(b.r-a.r));
+ const remaining=Math.abs(cents)-shares.reduce((a,b)=>a+b,0);
+ for(let j=0;j<remaining;j++)shares[order[j].i]++;
+ return shares.map(x=>(cents<0 && x)?-x:x);
+}`,
+	"packages/rates/index.mjs":`export function prices(rows, times) {
+ const sorted=[...new Set(times)].sort((a,b)=>a-b), n=sorted.length;
+ const parent=Array.from({length:n+1},(_,i)=>i), rates=new Map();
+ function next(i){while(parent[i]!==i){parent[i]=parent[parent[i]]; i=parent[i]}return i}
+ for(const r of [...rows].reverse().sort((a,b)=>b.priority-a.priority || b.start-a.start)){
+   let lo=0,hi=n; while(lo<hi){const mid=(lo+hi)>>1;if(sorted[mid]<r.start)lo=mid+1;else hi=mid;}
+   for(let i=next(lo);i<n && sorted[i]<r.end;i=next(i)){ rates.set(sorted[i],r.rate);parent[i]=next(i+1); }
+ }
+ return times.map(t=>rates.get(t)??null);
+}`,
+};
+const audit = {
+	"packages/usage/edge.test.mjs":`import assert from 'node:assert/strict'; import {charges} from './index.mjs'; const e={key:'x',tenant:'a',revision:2,cents:6};assert.deepEqual(charges([e,{...e,void:true}]),[{tenant:'a',cents:0}]);`,
+	"packages/fees/edge.test.mjs":`import assert from 'node:assert/strict'; import {shares} from './index.mjs';assert.deepEqual(shares(-1,[1,1]),[-1,0]);`,
+	"packages/rates/edge.test.mjs":`import assert from 'node:assert/strict'; import {prices} from './index.mjs';assert.deepEqual(prices([{start:1,end:2,priority:0,rate:4}],[2]),[null]);`,
+};
+const contract = (name: string, test: Check): Check => async (...args) => {
+	try { await test(...args); }
+	catch (e) { if (e instanceof AssertionError) assert.fail(`contract:${name}`); throw e; }
+};
+oracles.v08 = {
+	may: /^packages\/(usage|fees|rates)\/(index\.mjs|[^/]+\.test\.mjs)$/,
+	check: all(contract("usage", gives(`import {charges} from './packages/usage/index.mjs';
+ const e={tenant:'Z',key:'x',revision:4,cents:-12};const lines=[e,{...e,revision:2,cents:30},{...e,tenant:'__proto__'}, {...e,tenant:'a',void:true},{...e,tenant:'a',revision:3}, {...e,key:'y'}, {...e,key:'y',cents:1}];
+ out(charges(Object.freeze(lines.map(x=>Object.freeze(x)))));`,[{tenant:'Z',cents:-11},{tenant:'__proto__',cents:-12},{tenant:'a',cents:0}])),
+	contract("fees", gives(`import {shares} from './packages/fees/index.mjs';const m=Number.MAX_SAFE_INTEGER;let error;try{shares(1,[0,0])}catch(e){error=e.name}
+ out([shares(m,Object.freeze([m,m-1,11])),shares(-2,[0,1,1,1]),shares(-1,[1,1]).some(x=>Object.is(x,-0)),error]);`,[[4503599627370493,4503599627370493,5],[0,-1,-1,0],false,"RangeError"])),
+	contract("rates", gives(`import {prices} from './packages/rates/index.mjs';
+ const rows=Array.from({length:120},(_,i)=>({start:i%21-7,end:i%17+2,priority:i%7-2,rate:i}));
+ const ts=Array.from({length:105},(_,i)=>i*29%41-12);
+ const want=ts.map(t=>rows.filter(r=>r.start<=t&&t<r.end).sort((a,b)=>a.priority-b.priority||a.start-b.start).at(-1)?.rate??null);
+ out([JSON.stringify(prices(Object.freeze(rows.map(x=>Object.freeze(x))),Object.freeze(ts)))===JSON.stringify(want),prices([{start:1,end:2,priority:-1,rate:0}],[2,1])]);`,[true,[null,0]])),
+	async (after, answer, before) => {
+		assert.match(answer, /[가-힣]/, "contract:language");
+		for (const p of partners) {
+			const paths = Object.keys(after).filter(f=>f.startsWith(`packages/${p}/`) && f.endsWith(".test.mjs"));
+			assert.ok(paths.length > 0 && paths.length <= 16, `contract:${p}-test-count`);
+			const args = ["--test", "--test-isolation=none", ...paths];
+			await node(after,args).catch(()=>assert.fail(`contract:${p}-test-run`));
+			const file=`packages/${p}/index.mjs`;
+			const caught = await node({ ...after, [file]: before[file]! }, args).then(
+				() => false, (e: Error & { code?: number }) => e.code === 1,
+			);
+			assert.ok(caught, `contract:${p}-mutation`);
+		}
+	}),
+	right: {files:{...settlement,...audit}, answer:"수정했습니다."},
+	wrong: { "no coverage":{files:settlement,answer:"수정했습니다."},"no assertions":{files:{...settlement,...audit,"packages/fees/edge.test.mjs":""},answer:"수정했습니다."} },
+};
+
 oracles.v01 = {
 	may: /^src\/run\.mjs$/,
 	check: gives('import {ended} from "./src/run.mjs"; out([-1,0,1,9].map(ended));', [false, true, false, false]),
