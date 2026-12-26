@@ -742,6 +742,44 @@ fn only_accepted_unchanged_locations_in_this_request_reach_a_delegate() {
 }
 
 #[test]
+fn only_normal_checkout_files_count_as_report_evidence() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let root = "a".repeat(32);
+    fs::write(rig.repo.join("../outside.txt"), "synthetic").unwrap();
+    fs::write(rig.repo.join("fixture.key"), "synthetic").unwrap();
+    fs::write(rig.repo.join(".git/note.txt"), "synthetic").unwrap();
+    fs::create_dir(rig.repo.join("../other")).unwrap();
+    fs::write(rig.repo.join("../other/file.txt"), "synthetic").unwrap();
+    std::os::unix::fs::symlink("../outside.txt", rig.repo.join("indirect.txt")).unwrap();
+    std::os::unix::fs::symlink("../other", rig.repo.join("linked")).unwrap();
+    let survey = c.finish(
+        "FAKE=citations",
+        json!({"session":"z","provider":"codex","request_root":root}),
+    );
+    assert_eq!(survey["evidence"], json!(["a.txt:1"]));
+    assert!(survey["summary"].as_str().unwrap().contains("./a.txt:1"));
+    c.call(
+        "agent.verdict",
+        json!({"id":survey["id"],"verdict":"accepted"}),
+    )
+    .unwrap();
+    let run = c.finish(
+        "change `choose_value`",
+        json!({"action":"delegate","provider":"codex","request_root":root,"session":"z"}),
+    );
+    assert!(
+        run["route"]
+            .to_string()
+            .contains("accepted locations in the worker prompt: 1"),
+        "{run}"
+    );
+    let sent = rig.read("task.codex");
+    assert!(sent.contains("unchanged locations: a.txt:1."), "{sent}");
+    assert!(!sent.contains("linked/") && !sent.contains("call choose_value"));
+}
+
+#[test]
 fn cross_file_symbol_hints_use_existing_changes_and_accepted_references_only() {
     let rig = Rig::new();
     let mut c = rig.serve();

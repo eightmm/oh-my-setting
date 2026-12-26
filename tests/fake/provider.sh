@@ -228,6 +228,10 @@ mixedclaims)
     text='- [critical]\nCheck: passed\nLimit: no hardware\n'
     text="$text$(awk 'BEGIN { for (i=0; i<60; i++) printf "- [low] note %d\\n", i }')- [high] last finding"
     say "$text"; end "$text" ;;
+citations)
+    begin
+    text='../outside.txt:1 fixture.key:2 indirect.txt:1 linked/file.txt:2 .git/note.txt:1 a.txt:0\n./a.txt:1 call choose_value() here\na.txt:1 repeated'
+    say "$text"; end "$text" ;;
 symbols)
     begin
     text='- [low] a.txt:1 call choose_value() here\n- [high] b.txt:1 not_choose_value()'
