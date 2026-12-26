@@ -35,6 +35,34 @@ for arm in ['native','baseline','candidate']:
 PY
 ```
 
+## Following a discovery, without requiring a delegation
+
+`v05` is a separate Korean exercise, not an additional B8 cell. It starts
+with an intermittent order incident and reveals cart, billing and rendering
+failures in three logs. The user names no model, tool, machine or package.
+The ordinary three-arm pilot command in [evaluation](../evaluation.md) can
+be used with `--cases v05 --repeats 1`. Use a fresh disposable environment,
+explicit live opt-in and the intended eligible subscription. This fixture
+excludes Pi **workers** and Kiro in its project policy to keep the busy local
+GPU and credit paths out of this trial. It permits at most three workers and
+one retry under a 300 s, 180,000 reported-token request threshold. This does
+not establish local-model or hardware selection, or an exact spending cap.
+
+| Build | First tool result | 3 incident lines visible | Failed / successful test command | Settlement | Worker starts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `62364cb5cf56` | 5.46 s | 16.17 s | 40.29 / 55.62 s | 63.27 s | 0 |
+| `9b2484ca0e06` | 4.42 s | 15.06 s | 34.93 / 48.12 s | 55.77 s | 0 |
+
+One triplet per build, not repeated samples of the same comparison. All six
+passed strict checks. For the second triplet the native, reference and trial
+inputs were 27,355 / 34,216 / 32,126. The additional hint appeared at 15.07 s
+on the third reply, after the actual log lines. It did not elicit a worker.
+The change to production hints was not adopted. Seeing the log lines is not
+proof of understanding; a shell call mentioning `node --test` with a successful
+exit is not proof of coverage. The grader separately checks all three
+behaviours and requires a test file. No request, start, worker review, adoption
+or rejection can be inferred from the timing improvement in one sample.
+
 ## History and routing costs
 
 [v06-git.csv](v06-git.csv) and [v06-route.csv](v06-route.csv) compare release
