@@ -408,7 +408,15 @@ fn records_are_private_redacted_bounded_and_survive_two_processes() {
         .next()
         .unwrap()
         .to_string();
-    fs::write(&file, (old.clone() + "\n").repeat(1000)).unwrap();
+    // Distinct launches, even when all 1,000 share the same timestamp.
+    let mut row: Value = serde_json::from_str(&old).unwrap();
+    let mut history = String::new();
+    for i in 0..1000 {
+        row["local_id"] = json!(format!("b{i}"));
+        history.push_str(&row.to_string());
+        history.push('\n');
+    }
+    fs::write(&file, history).unwrap();
     bench(&rig, &["par", "--metric", "x", "--", "echo x: 2"]);
     let text = fs::read_to_string(&file).unwrap();
     assert_eq!(text.lines().count(), 1000);
@@ -890,6 +898,107 @@ fn a_report_records_multiple_metrics_from_one_execution_and_marks_partial_batche
     );
     assert_eq!(rows[2]["value"], 6.0);
     assert_eq!(rig.read("calls"), "x\nx\n");
+}
+
+#[test]
+fn a_regression_requires_complete_measurements_and_fires_once_across_restarts() {
+    let rig = Rig::new();
+    let measure = |rate: u32, complete: bool| {
+        let mut input = json!({"metrics":{"rate":rate}});
+        if complete {
+            input["metrics"]["accuracy"] = json!(0.95);
+        }
+        rig.put("input.json", &input.to_string());
+        let read = bench(
+            &rig,
+            &[
+                "train",
+                "--metric",
+                "rate:higher:items:speed",
+                "--metric",
+                "accuracy:higher",
+                "--set",
+                "gpu_count=1",
+                "--set",
+                "gpu_model=A100",
+                "--set",
+                "precision=fp32",
+                "--set",
+                "seed=7",
+                "--meta",
+                "../report.json",
+                "--",
+                "cp ../input.json ../report.json",
+            ],
+        );
+        assert_eq!(read.status.success(), complete, "{read:?}");
+        if !complete {
+            let said = err(&read);
+            assert!(
+                said.contains("comparison withheld")
+                    && !said.contains("worse")
+                    && !said.contains("best so far"),
+                "{said}"
+            );
+        }
+        records(&rig, "train").pop().unwrap()["local_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let baseline = measure(100, true);
+    let mut server = rig.serve();
+    server.call("schedule.set", json!({"session":"bench", "cwd":rig.repo, "watch":"regression:train:rate", "remind":"check rate"})).unwrap();
+    drop(server);
+    let partial = measure(85, false);
+    measure(80, false);
+    let compare = |a: &str, b: &str| {
+        let got = bench(
+            &rig,
+            &["--json", "train", "--baseline", a, "--candidate", b],
+        );
+        assert!(!got.status.success());
+        serde_json::from_slice::<Value>(&got.stdout).unwrap()["status"].clone()
+    };
+    assert_eq!(compare(&baseline, &partial), "insufficient_evidence");
+    assert_eq!(compare(&partial, &baseline), "insufficient_evidence");
+    let dir = rig.home.join(".local/state/oms/bench");
+    let path = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .map(|p| p.path())
+        .find(|p| p.extension().is_some_and(|ext| ext == "jsonl"))
+        .unwrap();
+    let book = ".local/state/oms/schedules/book.json";
+    let since = rig.schedules()[0]["created_at"].as_i64().unwrap() - 20;
+    // The serving core has exited. Give the fixture distinct seconds without a wall-clock wait.
+    let tick = |fires: u64| {
+        let mut history = String::new();
+        for (i, mut row) in records(&rig, "train").into_iter().enumerate() {
+            row["started_at"] = json!(since + (i / 2) as i64);
+            history.push_str(&row.to_string());
+            history.push('\n');
+        }
+        fs::write(&path, history).unwrap();
+        let mut data: Value = serde_json::from_str(&rig.read(book)).unwrap();
+        data["schedules"][0]["created_at"] = json!(since);
+        data["schedules"][0]["sample"] = Value::Null;
+        rig.put(book, &data.to_string());
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+        let state = rig.schedules();
+        assert_eq!(state[0]["fires"], fires, "{state:?}");
+    };
+    tick(0);
+    measure(75, true);
+    tick(0);
+    let worse = measure(70, true);
+    assert_eq!(compare(&baseline, &worse), "failed");
+    tick(1);
+    for _ in 0..2 {
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+        assert_eq!(rig.schedules()[0]["fires"], 1);
+    }
+    assert!(rig.model_calls().is_empty());
 }
 
 #[test]

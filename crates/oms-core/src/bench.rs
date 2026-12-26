@@ -100,11 +100,26 @@ pub struct Record {
     pub mlflow_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub partial: bool,
+    /// Repeated on each member so the loss of even the first row is detectable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expected_metrics: Vec<String>,
 }
 
 impl Record {
     pub fn id(&self) -> Option<&str> {
         self.from.as_deref().or(self.local_id.as_deref())
+    }
+
+    /// The raw value remains readable even if its execution did not finish.
+    fn measured(&self) -> Option<f64> {
+        self.value
+            .filter(|v| v.is_finite() && !self.partial && self.exit == 0 && self.failure.is_none())
+    }
+
+    /// A damaged batch still occupies its place in the time series even when
+    /// the missing sibling was the metric being monitored.
+    pub(crate) fn covers(&self, metric: &str) -> bool {
+        self.metric == metric || self.partial && self.expected_metrics.iter().any(|m| m == metric)
     }
 
     pub fn local_id() -> String {
@@ -570,12 +585,53 @@ fn file(store: &Store, key: &str) -> std::path::PathBuf {
     store.bench().join(format!("{key}.jsonl"))
 }
 
-/// Oldest first. A line that cannot be read is skipped.
+/// The file scopes a project. Timestamps are not identifiers: two measurements
+/// may start in one second. Older rows without run IDs predate batch recording.
+fn batches(rows: &[Record]) -> Vec<Vec<usize>> {
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut index = BTreeMap::new();
+    for (i, r) in rows.iter().enumerate() {
+        let next = groups.len();
+        let at = match r.id() {
+            Some(id) => *index.entry((&r.name, id, r.attempt)).or_insert(next),
+            None => next,
+        };
+        if at == next {
+            groups.push(Vec::new());
+        }
+        groups[at].push(i);
+    }
+    groups
+}
+
+/// Check the full set *before* a query filters it down to one metric. Never
+/// discard a readable raw value merely because a sibling is absent or damaged.
 pub fn load(store: &Store, key: &str) -> Vec<Record> {
     let text = std::fs::read_to_string(file(store, key)).unwrap_or_default();
-    text.lines()
+    let mut rows: Vec<Record> = text
+        .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
-        .collect()
+        .collect();
+    for group in batches(&rows) {
+        let first = &rows[group[0]];
+        if first.expected_metrics.is_empty() && first.id().is_none() && group.len() == 1 {
+            continue;
+        }
+        let names: BTreeSet<_> = group.iter().map(|&i| &rows[i].metric).collect();
+        if group.len() != names.len()
+            || !names.into_iter().eq(&first.expected_metrics)
+            || group.iter().any(|&i| {
+                let r = &rows[i];
+                r.expected_metrics != first.expected_metrics
+                    || group.len() > 1 && r.measured().is_none()
+            })
+        {
+            for i in group {
+                rows[i].partial = true;
+            }
+        }
+    }
+    rows
 }
 
 /// Read a former checkout's measurements without changing either project's identity.
@@ -679,38 +735,89 @@ pub fn same_reading(a: &Record, b: &Record) -> bool {
 
 /// Publish a batch under one lock. A failed re-read of the same remote
 /// attempt cannot erase a useful measurement. Unknown old fields survive.
-pub fn save(store: &Store, key: &str, records: &[Record]) -> Result<bool> {
+pub fn save(store: &Store, key: &str, records: &mut [Record]) -> Result<bool> {
+    if records.is_empty()
+        || records.len() > 32
+        || records[0].id().is_none()
+        || batches(records).len() != 1
+    {
+        return Err(Failure::invalid(
+            "expected one identified benchmark measurement",
+        ));
+    }
+    let mut expected: Vec<_> = records.iter().map(|r| r.metric.clone()).collect();
+    expected.sort();
+    expected.dedup();
+    if expected.len() != records.len() {
+        return Err(Failure::invalid("duplicate benchmark metric"));
+    }
+    let incomplete = records.iter().any(|r| r.measured().is_none());
+    let multi = records.len() > 1;
+    for row in records.iter_mut() {
+        row.expected_metrics.clone_from(&expected);
+        row.partial |= multi && incomplete;
+    }
     let _turn = store.hold(&format!("bench/{key}.lock"), "is writing the bench records")?;
     let old = match std::fs::read_to_string(file(store, key)) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
-    let mut retained = BTreeSet::new();
-    let remote = records.iter().any(|r| r.from.is_some());
-    let mut lines = Vec::new();
-    for raw in old.lines() {
-        if remote
-            && let Ok(earlier) = serde_json::from_str::<Record>(raw)
-            && let Some(record) = records.iter().find(|r| same_reading(&earlier, r))
-        {
-            if record.value.is_some() || earlier.value.is_none() {
-                continue;
-            }
-            retained.insert(&record.metric);
+    let raw: Vec<_> = old.lines().collect();
+    let prior = raw
+        .iter()
+        .map(|line| serde_json::from_str::<Record>(line))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| Failure::invalid(format!("cannot update damaged benchmark history: {e}")))?;
+    let mut groups = batches(&prior);
+    let first = &records[0];
+    if let Some(index) = groups.iter().position(|g| {
+        let r = &prior[g[0]];
+        r.id() == first.id() && r.name == first.name && r.attempt == first.attempt
+    }) {
+        if first.from.is_none() {
+            return Err(Failure::invalid("local measurement ID already in use"));
         }
-        lines.push(raw);
+        // An incomplete retry or a request for a subset must not splice new
+        // values into the other metrics of an older, successful observation.
+        let previous = groups.remove(index);
+        if incomplete && previous.iter().any(|&i| prior[i].value.is_some()) {
+            return Ok(false);
+        }
+        if previous.iter().any(|&i| {
+            let r = &prior[i];
+            !expected.contains(&r.metric)
+                || r.expected_metrics.iter().any(|m| !expected.contains(m))
+        }) {
+            return Err(Failure::invalid(
+                "repeat all metrics of that measurement; its earlier values stay",
+            ));
+        }
     }
+    let mut remaining = MOST_RECORDS - records.len();
+    let mut keep = vec![false; prior.len()];
+    for group in groups.iter().rev() {
+        if group.len() > remaining {
+            break;
+        }
+        remaining -= group.len();
+        for &i in group {
+            keep[i] = true;
+        }
+    }
+    let mut lines: Vec<_> = raw
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(line, keep)| keep.then_some(line))
+        .collect();
     let added = records
         .iter()
-        .filter(|r| !retained.contains(&r.metric))
         .map(serde_json::to_string)
         .collect::<std::result::Result<Vec<_>, _>>()
         .map_err(|e| Failure::invalid(e.to_string()))?;
     lines.extend(added.iter().map(String::as_str));
-    let text = lines[lines.len().saturating_sub(MOST_RECORDS)..].join("\n") + "\n";
-    write_atomic(&file(store, key), text.as_bytes())?;
-    Ok(retained.is_empty())
+    write_atomic(&file(store, key), (lines.join("\n") + "\n").as_bytes())?;
+    Ok(true)
 }
 
 /// `3f2a91bc+2 files`
@@ -812,7 +919,15 @@ impl Judged {
 /// what one side lacks is unknown, never the same. Seeds are for groups of runs.
 pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
     use Level::*;
+    if then.measured().is_none() || now.measured().is_none() {
+        return (Unknown, vec!["incomplete measurement".into()]);
+    }
     let mut j = Judged(Comparable, Vec::new());
+    for row in [then, now] {
+        for reason in disagreements(row) {
+            j.say(Unknown, reason);
+        }
+    }
     if then.metric != now.metric {
         j.say(Incomparable, format!("other metric ({})", then.metric));
     }
@@ -921,6 +1036,18 @@ pub fn judge(then: &Record, now: &Record) -> (Level, Vec<String>) {
 }
 
 /// `at`, with the tree when files had changed: two such runs on one commit differ.
+/// Explicit comparisons and regression alerts compare one pair, not a
+/// distribution with several seeds. The automatic summary pairs by seed later.
+pub(crate) fn judge_pair(a: &Record, b: &Record) -> (Level, Vec<String>) {
+    let (level, why) = judge(a, b);
+    if level == Level::Comparable
+        && (a.kind != b.kind || a.conditions.get("seed") != b.conditions.get("seed"))
+    {
+        return (Level::Unknown, vec!["different kinds or seeds".into()]);
+    }
+    (level, why)
+}
+
 fn which(r: &Record) -> String {
     match (&r.tree, r.changed) {
         (Some(tree), 1..) => format!("{}, tree {}", at(r), scrub::head(tree, 8)),
@@ -1213,17 +1340,29 @@ fn frontier<'a>(
 /// pooled mean.
 pub fn compare(earlier: &[Record], now: &Record) -> String {
     use Level::*;
-    let valid = |r: &Record| {
-        r.value
-            .filter(|v| r.exit == 0 && r.failure.is_none() && v.is_finite())
-    };
-    let Some(value) = valid(now) else {
+    if now.partial && now.value.is_some() {
+        return format!(
+            "{} {}: incomplete measurement; comparison withheld",
+            now.name, now.metric
+        );
+    }
+    let Some(value) = now.measured() else {
         return format!("{}: no value recorded, exit code {}", now.name, now.exit);
     };
     let head = format!("{} {value} at {}", now.name, at(now));
     let seen = earlier.iter().filter(|r| r.name == now.name);
+    if let Some(last) = seen.clone().rev().find(|r| r.covers(&now.metric))
+        && last.measured().is_none()
+    {
+        let reason = if last.metric == now.metric && last.lower != now.lower {
+            " (other direction)"
+        } else {
+            ""
+        };
+        return format!("{head}: latest measurement incomplete{reason}; comparison withheld");
+    }
     let seen: Vec<_> = seen
-        .filter_map(|r| Some((valid(r)?, r, judge(r, now))))
+        .filter_map(|r| Some((r.measured()?, r, judge(r, now))))
         .collect();
     let tradeoff = frontier(
         now,
@@ -1642,6 +1781,120 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_measurements_cannot_win_or_disappear_behind_an_older_result() {
+        let baseline = rec(100., "old");
+        let mut partial = rec(80., "middle");
+        partial.partial = true;
+        let complete = rec(120., "new");
+        for (prior, next) in [
+            (vec![baseline.clone()], &partial),
+            (vec![partial.clone()], &complete),
+            (vec![baseline, partial.clone()], &complete),
+        ] {
+            let text = compare(&prior, next);
+            assert!(
+                text.contains("incomplete")
+                    && !text.contains("best")
+                    && !text.contains("worse")
+                    && !text.contains("Pareto"),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_retention_never_slices_an_old_measurement_in_three() {
+        let dir = std::env::temp_dir().join(format!("oms-batches-{}", Record::local_id()));
+        let store = Store::open(&dir).unwrap();
+        let batch = |i: usize| {
+            ["a", "b", "c"].map(|metric| Record {
+                local_id: Some(format!("b{i}")),
+                expected_metrics: ["a", "b", "c"].map(String::from).to_vec(),
+                metric: metric.into(),
+                ..rec(i as f64, "same")
+            })
+        };
+        let mut raw = String::new();
+        for row in (0..333).flat_map(batch) {
+            raw.push_str(&serde_json::to_string(&row).unwrap());
+            raw.push('\n');
+        }
+        write_atomic(&file(&store, "sample"), raw.as_bytes()).unwrap();
+        save(&store, "sample", &mut batch(333)).unwrap();
+        let rows = load(&store, "sample");
+        assert_eq!(rows.len(), 999);
+        assert!(rows.iter().all(|r| !r.partial));
+        save(&store, "sample", &mut batch(334)[..1]).unwrap();
+        assert_eq!(load(&store, "sample").len(), 1000);
+        save(&store, "sample", &mut batch(335)[..1]).unwrap();
+        let mixed = load(&store, "sample");
+        assert_eq!(mixed.len(), 998);
+        assert!(mixed.iter().all(|r| !r.partial && r.id() != Some("b1")));
+        std::fs::remove_dir_all(dir).unwrap();
+        for (i, group) in rows.chunks(3).enumerate() {
+            assert_eq!(
+                group.iter().map(|r| r.metric.as_str()).collect::<Vec<_>>(),
+                ["a", "b", "c"]
+            );
+            assert!(
+                group
+                    .iter()
+                    .all(|r| r.local_id == Some(format!("b{}", i + 1)))
+            );
+        }
+    }
+
+    #[test]
+    fn reimport_is_atomic_per_attempt_and_damaged_history_is_read_only_evidence() {
+        let dir = std::env::temp_dir().join(format!("oms-reimport-{}", Record::local_id()));
+        let store = Store::open(&dir).unwrap();
+        let run = |at| {
+            ["rate", "accuracy"].map(|metric| Record {
+                from: Some("m1".into()),
+                attempt: Some(at),
+                metric: metric.into(),
+                ..rec(1., "same")
+            })
+        };
+        for at in [1, 1, 2] {
+            assert!(save(&store, "p", &mut run(at)).unwrap());
+        }
+        let path = file(&store, "p");
+        let good = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(good.lines().count(), 4);
+        let mut retry = run(1);
+        retry[0].value = Some(900.);
+        retry[1].value = None;
+        assert!(!save(&store, "p", &mut retry).unwrap());
+        assert!(save(&store, "p", &mut run(2)[..1]).is_err());
+        let duplicate = run(1)[0].clone();
+        assert!(save(&store, "p", &mut [duplicate.clone(), duplicate]).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), good);
+        // One missing member cannot be supplied by the other attempt.
+        let cut = good.split_once('\n').unwrap().1;
+        write_atomic(&path, cut.as_bytes()).unwrap();
+        let rows = load(&store, "p");
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].partial && rows[0].value == Some(1.));
+        assert!(rows[1..].iter().all(|r| !r.partial));
+        assert!(save(&store, "p", &mut run(1)).unwrap());
+        let restored = load(&store, "p");
+        assert_eq!(restored.len(), 4);
+        assert!(restored.iter().all(|r| !r.partial));
+        // Unversioned multi-metric imports cannot prove their original width.
+        let old = run(1)
+            .map(|row| serde_json::to_string(&row).unwrap())
+            .join("\n");
+        write_atomic(&path, old.as_bytes()).unwrap();
+        assert!(
+            load(&store, "p")
+                .iter()
+                .all(|r| r.partial && r.measured().is_none())
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_verdict_needs_the_same_conditions_and_says_no_more_than_better_or_worse() {
         let before = [
             rec(1200.0, "77aa01cd11"),
@@ -1780,6 +2033,8 @@ mod tests {
             exit: 3,
             ..sample(8., 1)
         });
+        assert!(compare(&earlier, &now).contains("comparison withheld"));
+        earlier.swap(0, 6);
         let text = compare(&earlier, &now);
         assert!(
             text.ends_with(
@@ -2277,7 +2532,7 @@ mod tests {
             )
         };
         let many: Vec<_> = (0..MOST_RECORDS)
-            .map(|i| match i % 4 {
+            .map(|i| match (i + 1) % 4 {
                 0 => quality("aaaaaaaa", "1", "100"),
                 1 => quality("bbbbbbbb", "2", "100"),
                 2 => quality("aaaaaaaa", "3", "200"),

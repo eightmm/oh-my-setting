@@ -217,13 +217,10 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         .unwrap_or(0);
     if batch && exit != 0 {
         notes.push("partial batch: not all requested metrics were recorded".into());
-        for row in &mut rows {
-            row.partial = true;
-        }
     }
     let mut earlier = bench::load(&store, &key);
     earlier.retain(|r| !rows.iter().any(|row| bench::same_reading(r, row)));
-    if !bench::save(&store, &key, &rows)? {
+    if !bench::save(&store, &key, &mut rows)? {
         notes.push(format!(
             "the earlier reading of {} has a value and stays",
             record.from.as_deref().unwrap_or_default()
