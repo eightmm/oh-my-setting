@@ -341,6 +341,9 @@ pub fn view(run: &RunRecord) -> Value {
         map.remove("child");
         map.remove("patch_identity");
         map.remove("local_config");
+        if let Some((text, folded)) = run.focused_report() {
+            map.insert("focus".into(), json!({"text":text,"folded":folded}));
+        }
         map.insert("task".into(), crate::scrub::head(&run.task, 400).into());
     }
     row

@@ -488,6 +488,14 @@ filtered prompt diff, without indexing the tree or running Git again.
 A partial diff gives a partial view. A matching name alone does not prove
 that a call resolves to the definition under review.
 
+Long reviews and independent answers retain all prose, distinct high and
+critical findings and up to three other findings in the first message.
+OMS groups exact repetitions of the same claim under its highest severity.
+It shows how many details were folded. Read the full answer in Agent Hub
+or with `oms_agents` result and its run ID. Short, failed and truncated
+reports keep their normal presentation. This does not change severity in
+the original, command results, verification requirements or readiness to apply.
+
 ## How one is chosen
 
 Pi can ask for another agent at any step. The background command receipt

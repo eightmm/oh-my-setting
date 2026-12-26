@@ -9,6 +9,20 @@ import { clock } from "../src/format.ts";
 import type { Methods } from "../src/protocol.ts";
 import { binary, body, inHub, onCluster, onGitHub, type Rig, rig, run, until } from "./rig.ts";
 
+run("a review folds repeated and minor details only in the first report", async (r) => {
+	const first = await r.tool("oms_agents", { action: "review", task: "FAKE=findings", provider: "codex" });
+	const { id, findings, summary, focus } = first.details.run;
+	assert.equal(findings.length, 8);
+	assert.equal(focus.folded, 3);
+	assert.equal(body(first).match(/duplicate claim/g)?.length, 1);
+	assert.match(body(first), /odd input[^]*another issue[^]*critical[^]*must fix[^]*Limit: no GPU[^]*3 details folded/);
+	assert.doesNotMatch(body(first), /last detail/);
+	assert.match(summary, /last detail/);
+	const full = await r.tool("oms_agents", { action: "result", id });
+	assert.match(body(full), /last detail/);
+	assert.equal(body(full).match(/duplicate claim/g)?.length, 2);
+});
+
 run("a review can cover commits and says when there is nothing to see", async (r) => {
 	const git = (...args: string[]) =>
 		execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.invalid", ...args], { cwd: r.repo });

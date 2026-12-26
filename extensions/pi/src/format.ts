@@ -226,10 +226,11 @@ const CUT = /\[… \d+ bytes omitted; read the full result …\]/;
 
 /** What the main model sees of a finished run. The full report stays in the core. */
 export function report(run: Run): string {
-	const { summary } = run;
+	const summary = run.focus?.text ?? run.summary;
 	const known = facts(run, run.action === "job" && !PART.test(summary));
 	if (!summary) return known;
 	const said = `${known}\n${run.error && run.exit_code === null ? "Partial output. " : ""}${quote(summary, run)}`;
+	if (run.focus) return `${said}\n${run.focus.folded} details folded. Read all via oms_agents result with id ${run.id}.`;
 	return run.action !== "job" && CUT.test(summary) ? `${said}\nThe report is cut in the middle; all of it: oms_agents result with id ${run.id}.` : said;
 }
 
