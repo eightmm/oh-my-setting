@@ -147,9 +147,19 @@ at `agent_settled`. A successful `steer` with disposition `queued` confirms Pi
 accepted the instruction. It cannot establish that the worker used it. A
 controlled test with Pi 1.10.0 delivered it to the next turn of the same
 read-only run on a loopback stand-in. The live table above predates RPC.
-Codex still runs through `codex exec`, which reads one task.
-agy's stream input runs a turn per message, no more than a follow-up; its ACP
-server has no steering either. For Kiro it is unknown. For these the instruction
+Before sending new live text OMS rechecks the project's restrictions against
+the receiving provider and model. A new denial or invalid policy stops the
+instruction, not the already running process. Looking up an acknowledged key
+doesn't send its text again. This is not a new login or quota probe.
+
+Codex still runs through `codex exec`, which reads one task. The 0.178.0
+App Server schema advertises `turn/steer`, `turn/interrupt` and `thread/resume`;
+that is a different transport and not evidence of equivalent worker isolation,
+permissions or billing. agy's stream input runs a turn per message, no more than
+a follow-up. In a network-isolated `initialize` check, agy 1.6.4 ACP
+advertised `loadSession` and session resume, not mid-turn steering. Codex
+App Server initialized too. Neither probe authenticated or ran a model.
+For Kiro it is unknown. For these the instruction
 is `unsupported`, and Pi's extension starts it as a follow-up that waits for the
 run. Claude
 reports `command_lifecycle` `queued` for a message with a `uuid` once it has
@@ -1124,6 +1134,8 @@ deny_providers = ["agy", "kiro"]    # or one login of Pi: "pi/xai"
 Files in nested directories add to it and cannot take anything back. `codex` and
 `agy` also cover the same vendor's login in Pi. An unknown name or a file that
 cannot be read refuses every run there, so a typo does not open the project.
+Use regular files of at most 64 KiB. Symbolic links (including broken links)
+are refused: replace a linked policy with a reviewed copy in the checkout.
 
 `oms doctor` and the Pi status report describe the configured worker preference.
 `local-only` concerns worker routing. Check Pi's main provider separately.

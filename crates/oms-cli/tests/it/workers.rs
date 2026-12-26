@@ -2915,7 +2915,17 @@ fn a_run_takes_only_so_many_instructions_each_once_and_from_its_session() {
     let long = steer(&mut c, &"k".repeat(129), Some("s1"), "more");
     assert_eq!(long.unwrap_err()["data"]["kind"], "invalid_request");
     let first = tell(&mut c, "k");
+    // Acknowledgement can be looked up after a restriction changes, but
+    // no new content may go to the running child under its old permission.
+    let policy = rig.repo.join(".oms.toml");
+    fs::write(&policy, "deny_providers=['claude']\n").unwrap();
     let again = tell(&mut c, "k");
+    let denied = steer(&mut c, "k1", Some("s1"), "not for this provider").unwrap_err();
+    assert_eq!(denied["data"]["kind"], "permission_denied", "{denied}");
+    fs::write(&policy, "deny_providers=\n").unwrap();
+    let invalid = steer(&mut c, "k1", Some("s1"), "invalid policy").unwrap_err();
+    assert_eq!(invalid["data"]["kind"], "invalid_request", "{invalid}");
+    fs::remove_file(&policy).unwrap();
     assert_eq!(
         (&first["delivery"], &first["duplicate"]),
         (&json!("acknowledged"), &json!(false))

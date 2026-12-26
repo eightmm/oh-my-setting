@@ -648,14 +648,9 @@ impl Config {
     /// especially for inline tables. Advice never changes what we accept.
     fn parse(text: &str) -> std::result::Result<Self, String> {
         toml::from_str::<Self>(text).map_err(|e| {
+            let mut why = toml_error(text, &e);
             let Some((key, expected)) = e.message().strip_prefix("unknown field `")
-                .and_then(|s| s.rsplit_once("`, expected ")) else { return e.to_string() };
-            let Some(before) = e.span().and_then(|span| text.get(..span.start)) else {
-                return e.message().to_owned();
-            };
-            let line = before.bytes().filter(|c| *c == b'\n').count() + 1;
-            let col = before.rsplit('\n').next().unwrap_or_default().chars().count() + 1;
-            let mut why = format!("TOML parse error at line {line}, column {col}\n{}", e.message());
+                .and_then(|s| s.rsplit_once("`, expected ")) else { return why };
             if key == "notify" && text.parse::<toml::Table>().is_ok_and(|t| t.contains_key(key)) {
                 why.push_str("\nOMS no longer has desktop notices: delete the `[notify]` table and its entries (no replacement).\n- [notify]");
             } else if key.len() <= 80 && key.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
@@ -965,6 +960,25 @@ fn settle(home: &mut PathBuf) -> std::result::Result<(), String> {
     }
 }
 
+// TOML's Display repeats the source line, including unrelated values.
+fn toml_error(text: &str, e: &toml::de::Error) -> String {
+    let Some(before) = e.span().and_then(|span| text.get(..span.start)) else {
+        return e.message().to_owned();
+    };
+    let line = before.bytes().filter(|c| *c == b'\n').count() + 1;
+    let col = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    format!(
+        "TOML parse error at line {line}, column {col}\n{}",
+        e.message()
+    )
+}
+
 /// `.oms.toml` in a repository. It comes with the code, so it may only narrow
 /// what the user allowed, for example to keep a sensitive project off a provider.
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -976,6 +990,25 @@ pub struct Project {
 }
 
 impl Project {
+    // A policy comes from the checkout. Never block on a pipe or follow a
+    // link into a different directory, even when the target doesn't exist.
+    fn read(path: &Path) -> std::io::Result<String> {
+        use rustix::fs::{Mode, OFlags};
+        use std::io::{Error, Read};
+        const LIMIT: u64 = 64 << 10;
+        let flags =
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let file = std::fs::File::from(rustix::fs::open(path, flags, Mode::empty())?);
+        if !file.metadata()?.is_file() {
+            return Err(Error::other("expected a regular project policy file"));
+        }
+        let mut text = String::new();
+        if file.take(LIMIT + 1).read_to_string(&mut text)? as u64 > LIMIT {
+            return Err(Error::other("project policy exceeds 64 KiB"));
+        }
+        Ok(text)
+    }
+
     /// Every file up to the repository root counts, so a nested one cannot lift
     /// what an outer one denies. One that cannot be used is an error: a typo must
     /// not open the project.
@@ -986,10 +1019,10 @@ impl Project {
             for name in [".oms.toml", ".oms-v2.toml"] {
                 let file = dir.join(name);
                 let wrong = |e: String| Failure::invalid(format!("{}: {e}", file.display()));
-                match std::fs::read_to_string(&file) {
+                match Self::read(&file) {
                     Ok(text) => {
                         let found: Self =
-                            toml::from_str(&text).map_err(|e| wrong(e.to_string()))?;
+                            toml::from_str(&text).map_err(|e| wrong(toml_error(&text, &e)))?;
                         for name in &found.deny_providers {
                             let pi = name.strip_prefix("pi/").is_some_and(|p| !p.is_empty());
                             if !pi && Kind::parse(name).is_none() {
