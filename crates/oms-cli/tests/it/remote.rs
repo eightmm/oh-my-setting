@@ -2030,6 +2030,11 @@ fn a_schedule_needs_the_requested_outcome_and_a_current_verified_artifact() {
     let all = manifest(&rig, &edited);
     let file = Path::new(all["path"].as_str().unwrap()).join(format!("out/{edited}/result.json"));
     fs::write(file, "no\n").unwrap();
+    let mixed = start("mkdir -p out/$OMS_RUN; echo ok > out/$OMS_RUN/result.json");
+    let manifest_name = format!(".local/state/oms/remote/files/{mixed}.json");
+    let mut wrong: Value = serde_json::from_str(&rig.read(&manifest_name)).unwrap();
+    wrong["project"] = json!("another checkout");
+    rig.put(&manifest_name, &wrong.to_string());
     let mut server = rig.serve();
     for (id, on) in [
         (&good, "artifacts_verified"),
@@ -2039,6 +2044,7 @@ fn a_schedule_needs_the_requested_outcome_and_a_current_verified_artifact() {
         (&failed, "succeeded"),
         (&good, "cancelled"),
         (&edited, "artifacts_verified"),
+        (&mixed, "artifacts_verified"),
     ] {
         let ask = json!({"session":"s1","cwd":rig.repo,"after_run":id,"after_condition":on,"remind":"read the report"});
         server.call("schedule.set", ask).unwrap();
@@ -2048,11 +2054,20 @@ fn a_schedule_needs_the_requested_outcome_and_a_current_verified_artifact() {
         assert!(rig.cli(&["schedule", "tick"]).status.success());
     }
     let rows = rig.schedules();
-    for (row, times) in rows.iter().zip([1, 0, 1, 1, 0, 0, 0]) {
+    assert_eq!(rows.len(), 8);
+    for (row, times) in rows.iter().zip([1, 0, 1, 1, 0, 0, 0, 0]) {
         assert_eq!(row["fires"], times, "{row}");
     }
     assert_eq!(rows[1]["state"], "active");
     assert_eq!(rows[4]["history"][0]["outcome"], "not_needed");
+    let refused = rig.cli(&[
+        "attach",
+        &mixed,
+        "--get",
+        &format!("out/{mixed}/result.json"),
+    ]);
+    assert!(!refused.status.success(), "{refused:?}");
+    assert_eq!(rig.read(&manifest_name), wrong.to_string());
     assert!(rig.model_calls().is_empty());
 }
 
@@ -4388,15 +4403,10 @@ fn event_watches_share_probes_and_wait_for_confirmation() {
     rig.program("far/bin/nvidia-smi", "#!/bin/sh\ncase $* in\n*query-gpu*) echo 'G2, NVIDIA A100, 40960, 0, 0, 550.1' ;;\n*compute-apps*) : ;;\n*) echo '| CUDA UMD Version: 12.4 |' ;;\nesac");
     let mut server = rig.serve();
     let ask = |watch: &str| json!({"session":"s1","cwd":rig.repo,"watch":watch,"remind":"look"});
-    for event in ["machine:missing", "quota:no-such-login", "gpu:lab:"] {
+    for event in ["online:missing", "quota:no-such-login", "gpu:lab:"] {
         assert!(server.call("schedule.set", ask(event)).is_err());
     }
-    for event in [
-        "machine:lab",
-        "gpu:lab:A100",
-        "gpu:lab:A1000",
-        "quota:codex",
-    ] {
+    for event in ["online:lab", "gpu:lab:A100", "gpu:lab:A1000", "quota:codex"] {
         server.call("schedule.set", ask(event)).unwrap();
     }
     drop(server);

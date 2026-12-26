@@ -593,7 +593,7 @@ fn a_watch_needs_distinct_recent_positive_readings_across_passes_and_sessions() 
     let now = 1_800_000_000;
     let watch = || Add {
         cwd: std::env::temp_dir().display().to_string(),
-        watch: Some("machine:lab".into()),
+        watch: Some("online:lab".into()),
         remind: Some("look".into()),
         ..Add::default()
     };
@@ -603,7 +603,7 @@ fn a_watch_needs_distinct_recent_positive_readings_across_passes_and_sessions() 
             ..watch()
         },
         Add {
-            watch: Some("machine:lab:".into()),
+            watch: Some("online:lab:".into()),
             ..watch()
         },
         Add {

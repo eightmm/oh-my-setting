@@ -1421,7 +1421,7 @@ and what: `remind`, words for its session, or `task` with an `agent` action (`as
 `oms_status` shows, a reading that may be old. Pi takes the session and directory from itself,
 never from the model. There is no slash command.
 
-For a reminder, `watch` can wait for a registered host (`machine:NAME`), room
+For a reminder, `watch` can wait for a registered host (`online:NAME`), room
 for one GPU (`gpu:NAME:KIND`) or available subscription quota
 (`quota:LOGIN`). Each needs two fresh positive readings at least a minute
 apart within ten minutes. A failed reading resets confirmation. Active watches

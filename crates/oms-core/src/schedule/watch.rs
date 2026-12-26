@@ -37,7 +37,7 @@ pub(super) fn parse(event: &str) -> Result<Event<'_>> {
     }
     let parts: Vec<_> = event.splitn(4, ':').map(str::trim).collect();
     match parts.as_slice() {
-        ["machine", name] if !name.is_empty() => Ok(Event::Machine(name)),
+        ["online", name] if !name.is_empty() => Ok(Event::Machine(name)),
         ["gpu", name, kind]
             if !name.is_empty()
                 && kind.chars().any(char::is_alphanumeric)
@@ -50,7 +50,7 @@ pub(super) fn parse(event: &str) -> Result<Event<'_>> {
             Ok(Event::Regression(bench, metric))
         }
         _ => Err(Failure::invalid(
-            "watch machine:NAME, gpu:NAME:KIND, quota:LOGIN or regression:BENCH:METRIC",
+            "watch online:NAME, gpu:NAME:KIND, quota:LOGIN or regression:BENCH:METRIC",
         )),
     }
 }

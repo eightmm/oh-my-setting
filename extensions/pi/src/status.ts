@@ -666,7 +666,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		label: "OMS machines",
 		description:
 			"Read only. machines: other computers, project runs and how to submit or benchmark. " +
-			"clusters: user's Slurm jobs (machine, failed, since_hours) or fit (local includes this computer) by GPU, CPU, RAM, hours, data (SET@VERSION).",
+			"clusters: user's Slurm jobs (machine, failed, since_hours) or fit (local includes this computer) by GPU (comma preferences), CPU, RAM, hours, data (SET@VERSION).",
 		outputSchema: Type.Object({
 			text: Type.String(),
 			machines: Type.Array(Type.Unknown()),
