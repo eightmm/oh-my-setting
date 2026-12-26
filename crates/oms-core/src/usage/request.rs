@@ -1,12 +1,13 @@
 //! Per-user-request reading of the rotating usage ledger. Main turns have
 //! separate IDs. A worker's attempts are already included in its final row.
-use super::{Row, identifier, lines, place, record};
+use super::{Row, append, identifier, lines, place, record};
 use crate::{
+    config::RequestLimits,
     store::Store,
-    types::{Action, Failure, Result, RunRecord, RunStatus, Usage},
+    types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus, Usage},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) fn validate(id: &str) -> Result<()> {
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -41,7 +42,11 @@ pub(super) struct Turn {
     usage: Option<Usage>,
 }
 
-pub(crate) fn turn(store: &Store, input: Observation) -> Result<bool> {
+pub(crate) fn turn(
+    store: &Store,
+    input: Observation,
+    limits: RequestLimits,
+) -> Result<serde_json::Value> {
     validate(&input.request_root)?;
     validate(&input.id)?;
     if input.started_ms <= 0 || input.finished_ms < input.started_ms {
@@ -57,7 +62,14 @@ pub(crate) fn turn(store: &Store, input: Observation) -> Result<bool> {
         // Same normalization as a Pi worker. Its price table is an estimate.
         usage: input.usage.as_ref().map(crate::provider::pi::tokens),
     };
-    Ok(record(store, &Row::Turn(row)))
+    let root = row.request_root.clone();
+    let recorded = record(store, &Row::Turn(row));
+    let mut response = serde_json::json!({"recorded":recorded});
+    if recorded && limits != RequestLimits::default() {
+        let summary = read(store, &root)?;
+        response["budget"] = serde_json::json!(summary.remaining(limits).text());
+    }
+    Ok(response)
 }
 
 pub(crate) fn attempt(store: &Store, root: &str, run: &RunRecord, usage: Option<&Usage>) {
@@ -135,6 +147,16 @@ pub struct Summary {
     execution_sum_secs: i64,
     /// Wall clock extent of the retained rows. Parallel time counts once.
     wall_ms: Option<i64>,
+    /// Actual worker admissions, including in-flight runs where a request
+    /// budget reserved a place before starting. No labels or task data.
+    admitted_workers: usize,
+    admitted_retries: usize,
+    #[serde(skip)]
+    first_ms: Option<i64>,
+    #[serde(skip)]
+    tokens: u64,
+    #[serde(skip)]
+    admitted: HashSet<String>,
 }
 
 pub fn read(store: &Store, root: &str) -> Result<Summary> {
@@ -142,6 +164,8 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     let mut runs = HashMap::new();
     let mut turns = HashMap::new();
     let mut attempts = HashMap::new();
+    let mut admissions = HashSet::new();
+    let mut begin = i64::MAX;
     // Bounded by the two rotating ledger files. Keep the last observation per ID.
     lines(&place(store, "runs.jsonl"), |line| {
         if !line.contains(root) {
@@ -153,6 +177,15 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             }
             Some(Row::Turn(t)) if t.request_root == root => {
                 turns.insert(t.id.clone(), t);
+            }
+            Some(Row::Admission {
+                request_root,
+                id,
+                number,
+                created,
+            }) if request_root == root => {
+                begin = begin.min(created.saturating_mul(1000));
+                admissions.insert((id, number));
             }
             Some(Row::Attempt {
                 request_root,
@@ -171,7 +204,7 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         attempts: attempts.len(),
         ..Summary::default()
     };
-    let (mut begin, mut end) = (i64::MAX, 0);
+    let mut end = 0;
     for t in turns.values() {
         begin = begin.min(t.started_ms);
         end = end.max(t.finished_ms);
@@ -215,17 +248,43 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             summary.verification.add(Some(&usage));
         }
     }
-    for ((_, number), usage) in attempts {
+    let reported = &summary.main_and_workers;
+    summary.tokens = reported
+        .input
+        .unwrap_or_default()
+        .saturating_add(reported.output.unwrap_or_default());
+    let mut first = HashMap::new();
+    admissions.extend(attempts.keys().cloned());
+    for (id, number) in &admissions {
+        first
+            .entry(id)
+            .and_modify(|n: &mut usize| *n = (*n).min(*number))
+            .or_insert(*number);
+    }
+    summary.admitted_workers = first.len();
+    summary.admitted_retries = admissions.len().saturating_sub(first.len());
+    for ((id, number), usage) in attempts {
+        if !runs.contains_key(&id)
+            && let Some(usage) = &usage
+        {
+            // A failed attempt can consume tokens before its run finishes.
+            summary.tokens = summary
+                .tokens
+                .saturating_add(usage.input_tokens)
+                .saturating_add(usage.output_tokens);
+        }
         if usage
             .as_ref()
             .is_none_or(|u| u.input_tokens == 0 && u.output_tokens == 0)
         {
             summary.attempts_missing_tokens += 1;
         }
-        if number > 0 {
+        if number > first[&id] {
             summary.retry.add(usage.as_ref());
         }
     }
+    summary.admitted = admissions.into_iter().map(|(id, _)| id).collect();
+    summary.first_ms = (begin != i64::MAX).then_some(begin);
     summary.wall_ms = (begin <= end).then(|| end.saturating_sub(begin));
     Ok(summary)
 }
@@ -252,4 +311,80 @@ impl Summary {
             used.missing
         )
     }
+
+    fn remaining(&self, limits: RequestLimits) -> RequestLimits {
+        let elapsed = self.first_ms.map_or(0, |at| {
+            crate::millis().saturating_sub(at).max(0) as u64 / 1000
+        });
+        RequestLimits {
+            workers: limits
+                .workers
+                .map(|n| n.saturating_sub(self.admitted_workers as u64)),
+            retries: limits
+                .retries
+                .map(|n| n.saturating_sub(self.admitted_retries as u64)),
+            tokens: limits.tokens.map(|n| n.saturating_sub(self.tokens)),
+            seconds: limits.seconds.map(|n| n.saturating_sub(elapsed)),
+        }
+    }
+}
+
+impl RequestLimits {
+    fn text(self) -> String {
+        let values = [
+            (self.workers, "workers"),
+            (self.retries, "retries"),
+            (self.tokens, "tokens"),
+            (self.seconds, "seconds"),
+        ];
+        let items = values
+            .into_iter()
+            .filter_map(|(n, label)| Some(format!("{} {label}", n?)))
+            .collect::<Vec<_>>();
+        format!(
+            "Remaining before new starts (reported usage): {}.",
+            items.join(", ")
+        )
+    }
+}
+
+/// Count and reserve in a single ledger transaction shared by all cores.
+/// A cancelled reservation is not refunded. In-flight work keeps its result.
+pub(crate) async fn reserve(store: Store, limits: RequestLimits, run: RunRecord) -> Result<()> {
+    let Some(root) = run.request_root else {
+        return Ok(());
+    };
+    crate::blocking(move || {
+        let _guard = store.hold("usage-runs.lock", "is recording usage")?;
+        let mut summary = read(&store, &root)?;
+        summary
+            .first_ms
+            .get_or_insert(run.created_at.saturating_mul(1000));
+        let remaining = summary.remaining(limits);
+        let retry = summary.admitted.contains(&run.id);
+        if remaining.seconds == Some(0)
+            || remaining.tokens == Some(0)
+            || if retry {
+                remaining.retries == Some(0)
+            } else {
+                remaining.workers == Some(0)
+            }
+        {
+            return Err(Failure::new(
+                FailureKind::LimitReached,
+                format!("request budget reached. {}", remaining.text()),
+            ));
+        }
+        let row = Row::Admission {
+            request_root: root,
+            id: run.id,
+            number: run.attempts.len(),
+            created: run.created_at,
+        };
+        if !append(&place(&store, "runs.jsonl"), &row) {
+            return Err(Failure::invalid("could not reserve the request budget"));
+        }
+        Ok(())
+    })
+    .await
 }

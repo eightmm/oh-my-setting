@@ -75,6 +75,8 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 
 test("a broad investigation gets one opportunity to reconsider, with no extra model turn", async () => {
 	const r = rig();
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\nworkers = 1\n");
 	for (const path of ["b.txt", "c.txt"]) writeFileSync(join(r.repo, path), "independent issue");
 	const read = (path: string): Call => ["read", { path }];
 	const { requests, close } = await model(r.home, (turn) => {
@@ -92,7 +94,7 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		assert.doesNotMatch(messages(1), /Several files inspected/);
 		assert.match(messages(2), /independent issue[^]*Several files inspected/);
 		assert.equal(messages(3).match(/Several files inspected/g)?.length, 1);
-		assert.match(messages(3), /Agent update/);
+		assert.match(messages(3), /Agent update[^]*Remaining before new starts[^]*0 workers/);
 		assert.equal(r.calls().length, 1);
 		session.send({ type: "prompt", message: "a.txt만 읽어줘." });
 		await until("second request settled", () => session.seen.out.split('"type":"agent_settled"').length === 3);

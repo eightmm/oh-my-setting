@@ -12,9 +12,11 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let started: number | undefined;
 	let compact: number | undefined;
 	let warned = false;
+	let budget: string | undefined;
 	const root = () => core.requestUsage ? current : undefined;
 	pi.on("session_tree", () => { current = previous = undefined; });
 	pi.on("before_agent_start", (event) => {
+		budget = undefined;
 		if (event.messageType === "user") {
 			previous = current;
 			current = randomUUID().replaceAll("-", "");
@@ -36,6 +38,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 			request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms,
 			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite },
 		}));
+		if (root() === request_root) budget = saved?.budget;
 		if (!saved?.recorded && !warned) {
 			warned = true;
 			ctx.ui.notify("OMS could not confirm the request's usage record. Totals may be incomplete.", "warning");
@@ -51,6 +54,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	});
 	return {
 		root,
+		budget: () => budget,
 		recent: () => core.requestUsage ? previous ?? current : undefined,
 		inherit: (id: string) => { current = id; },
 	};

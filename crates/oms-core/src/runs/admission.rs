@@ -394,7 +394,7 @@ impl Manager {
         me: Option<&str>,
     ) -> Result<Resume> {
         let mut old = self.get(id)?;
-        if req.request_root.is_none() {
+        if old.request_root.is_some() {
             req.request_root.clone_from(&old.request_root);
         }
         req.requirements.inherit_locality(&old)?;

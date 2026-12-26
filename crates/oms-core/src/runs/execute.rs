@@ -29,6 +29,7 @@ impl Manager {
                 "local-only: refused a non-local worker",
             ));
         }
+        let began = std::time::SystemTime::now();
         let log = self.store.open_transcript(call.id)?;
         // The caller's subdirectory may be a symlink or absent at the target.
         let pinned = match call.review {
@@ -121,6 +122,9 @@ impl Manager {
             None => call.req.cwd.clone().into(),
         };
         let mut prompt = call.prompt.to_string();
+        if let Some(locations) = self.relevant_locations(&call) {
+            prompt.push_str(&locations);
+        }
         if mode == Mode::Write && goes_on.is_some() {
             prompt.push_str(&format!("\n\n{left}."));
         }
@@ -302,6 +306,9 @@ impl Manager {
         }
         run.child = None;
         describe(&mut run, &text);
+        if outcome.is_ok() && call.req.base.is_none() {
+            self.remember_locations(&run, began);
+        }
         // Worker-written code runs only inside the OMS sandbox, in the copy.
         let verify = match (&call.req.verify, &checkout) {
             (Some(command), Some(copy)) if outcome.is_ok() => {

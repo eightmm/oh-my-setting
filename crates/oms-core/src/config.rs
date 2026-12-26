@@ -118,10 +118,21 @@ pub struct Limits {
     pub max_provider_workers: usize,
     pub max_nested_depth: u32,
     pub max_fallbacks: usize,
+    /// Optional cumulative admission limits for one Pi request.
+    pub request: RequestLimits,
     pub timeout_secs: u64,
     pub keep_runs: usize,
     /// Per command, plus up to 1 MiB of rotating tail after this prefix fills.
     pub job_head_mib: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RequestLimits {
+    pub workers: Option<u64>,
+    pub retries: Option<u64>,
+    pub tokens: Option<u64>,
+    pub seconds: Option<u64>,
 }
 
 impl Default for Limits {
@@ -132,6 +143,7 @@ impl Default for Limits {
             max_provider_workers: 3,
             max_nested_depth: 1,
             max_fallbacks: 2,
+            request: RequestLimits::default(),
             timeout_secs: 1800,
             keep_runs: 200,
             job_head_mib: 16,

@@ -318,6 +318,14 @@ impl Manager {
                         continue;
                     }
                 }
+                let budget = self.cfg.limits.request;
+                if budget != crate::config::RequestLimits::default()
+                    && req.request_root.is_some()
+                    && let Err(e) =
+                        crate::usage::request::reserve(self.store.clone(), budget, snapshot()).await
+                {
+                    return finish(snapshot(), RunStatus::Failed, Some(e));
+                }
                 let program = status.and_then(|s| s.program.clone()).unwrap_or_default();
                 let began = self.begin(id, &req, |run| {
                     run.enter(RunStatus::Starting);

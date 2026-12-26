@@ -891,7 +891,7 @@ export default function oms(pi: ExtensionAPI): void {
 		return {
 			entries: [...entries, {
 				type: "custom_message", customType: "oms-progress", display: false,
-				content: `${reason}.${active} Reassess any new independent work. Continue directly or delegate it while you proceed. Redirect or cancel work if the scope changed.`,
+				content: `${reason}.${active}${usage.budget() ? " " + usage.budget() : ""} Reassess any new independent work. Continue directly or delegate it while you proceed. Redirect or cancel work if the scope changed.`,
 			}],
 		};
 	});
