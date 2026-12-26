@@ -515,7 +515,19 @@ pub async fn matching<'a>(
         return matches;
     };
     let changed = || status.lines().filter(|s| !s.starts_with("# "));
+    let only_head = commits.iter().all(|c| *c == head);
     if changed().next().is_none() {
+        if only_head {
+            // Resolve the tree and recheck HEAD together. There is no other
+            // revision to compare, even when several jobs used this commit.
+            let args = ["rev-parse", "HEAD^{tree}", "HEAD"];
+            if let Ok(seen) = workspace::git(cwd, &args, &[]).await
+                && seen.lines().nth(1) == Some(head)
+            {
+                matches.insert(commits[0]);
+            }
+            return matches;
+        }
         let mut revisions = Vec::with_capacity(commits.len() + 1);
         revisions.push(head);
         revisions.extend_from_slice(commits);
@@ -538,7 +550,7 @@ pub async fn matching<'a>(
     // With only this HEAD to compare, one changed tracked file is conclusive
     // unless the working tree can have undone a staged change. A new private
     // file, unlike an edit to a tracked one, stays out of the shared tree.
-    if commits.iter().all(|c| *c == head)
+    if only_head
         && changed().any(|s| {
             s.starts_with("1 .M N... ")
                 || s.starts_with("1 M. N... ")
@@ -549,7 +561,7 @@ pub async fn matching<'a>(
     }
     // An ordinary new file also rules out HEAD. Check paths relative to the
     // repository root and defer private files and large skipped inputs to identify.
-    if commits.iter().all(|c| *c == head)
+    if only_head
         && changed().all(|s| s.starts_with("? "))
         && let Some(root) = workspace::root(cwd).await
         && changed().filter_map(|s| s.strip_prefix("? ")).any(|name| {
