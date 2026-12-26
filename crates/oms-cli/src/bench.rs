@@ -4,7 +4,7 @@ use oms_core::{
     bench::{self, Kind, Record, Tail},
     config::{Config, Paths},
     remote::{self, Event, Progress},
-    scrub, slurm,
+    scrub,
     store::Store,
     types::{Failure, Result},
 };
@@ -255,14 +255,7 @@ async fn here(
     name: &str,
     metric: &str,
 ) -> Result<(Record, Tail)> {
-    let line = match &args.command[..] {
-        [line] => line.clone(),
-        words => words
-            .iter()
-            .map(|w| remote::sh(w))
-            .collect::<Vec<_>>()
-            .join(" "),
-    };
+    let line = remote::line(&args.command);
     let (head, changed, tree) = bench::identify(cwd, store).await?;
     let (started_at, clock) = (oms_core::now(), std::time::Instant::now());
     let mut child = tokio::process::Command::new("sh");
@@ -338,7 +331,7 @@ async fn elsewhere(
         )));
     }
     let cfg = Config::load(paths)?;
-    if remote::now(store, &cfg, id).await?.live() {
+    if remote::now(store, &cfg, id, 0).await?.live() {
         return Err(Failure::invalid(format!(
             "{id} has not ended; `oms attach {id}` waits for it"
         )));
@@ -390,12 +383,9 @@ async fn elsewhere(
 
 /// What a command that was started elsewhere left, as far as it is known.
 fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: i32) -> Record {
-    let rows = || r.slurm.iter().flat_map(|s| &s.rows);
-    // A job's time in the queue is no time of the benchmark.
-    let ran = rows().find_map(|j| slurm::seconds(&j.elapsed));
-    let secs = ran.map_or(r.secs(), |s| s as i64);
+    let rows = r.slurm.iter().flat_map(|s| &s.rows);
     // What the job had on its compute nodes, not what the login node has.
-    let rows: Vec<_> = rows().cloned().collect();
+    let rows: Vec<_> = rows.cloned().collect();
     let (gpus, gpu_type) = bench::allocated(&rows);
     Record {
         name: name.into(),
@@ -419,7 +409,7 @@ fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: 
         changed: r.changed + r.changed_there,
         tree: r.commit.clone().filter(|_| r.changed_there == 0),
         started_at: r.started_at,
-        secs: secs.max(0),
+        secs: r.secs(),
         exit,
         workspace: r.directory.clone(),
         ..Record::default()

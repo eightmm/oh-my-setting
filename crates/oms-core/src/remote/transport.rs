@@ -113,12 +113,7 @@ pub(crate) enum Contact {
 
 /// The last words before the remote shell had a say are `ssh`'s own.
 fn refused(stderr: &str) -> Option<State> {
-    let mut lines = stderr.lines().rev().map(str::trim).filter(|l| !l.is_empty());
-    let line = lines.next()?;
-    // Its jump host answers, and does not reach it.
-    if line.starts_with("Connection closed by ") && lines.next() == Some("stdio forwarding failed") {
-        return Some(State::Unreachable);
-    }
+    let line = stderr.lines().rfind(|l| !l.trim().is_empty())?.trim();
     // `user@host: Permission denied (publickey).`, with the name the server goes by.
     let after_host = line.split_once(": ").filter(|(who, _)| who.contains('@'));
     let denied = after_host.is_some_and(|(_, said)| said.starts_with("Permission denied ("));
@@ -127,6 +122,8 @@ fn refused(stderr: &str) -> Option<State> {
         Some(State::LoginRequired)
     } else if line.starts_with("ssh: connect to host ")
         || line.starts_with("ssh: Could not resolve hostname ")
+        // Its jump host answers, and does not reach it.
+        || line == "stdio forwarding failed"
     {
         Some(State::Unreachable)
     } else if line == EATEN {
@@ -265,9 +262,9 @@ impl<'a> Link<'a> {
         }
         let heard = heard.load(Relaxed);
         if !heard && let Some(state) = refused(&words) {
-            let line = words.lines().last().unwrap_or_default().to_string();
-            machines::met(self.store, self.name, state, Some(line.clone()));
-            return Ok(Contact::Refused(state, line));
+            let why = scrub::tail(&words, 300).to_string();
+            machines::met(self.store, self.name, state, Some(why.clone()));
+            return Ok(Contact::Refused(state, why));
         }
         let why = match exit.end {
             End::Cancelled => "it connects but does not answer".into(),

@@ -466,10 +466,8 @@ graphics() {
 		while IFS= read -r one; do
 			case $one in *', Enabled') fact divided "${one%%,*}" ;; esac
 		done < <(printf '%s' "$rows" | head -n 64)
-		smi --query-gpu=uuid,compute_cap --format=csv,noheader
-		[ $code != 0 ] || while IFS= read -r one; do fact capability "$one"; done < <(printf '%s' "$rows" | head -n 64)
 		smi
-		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA \(UMD \)\{0,1\}Version: *\([0-9.]*\).*/\2/p' | head -n 1)"
+		fact cuda "$(printf '%s' "$rows" | sed -n 's/.*CUDA [UMD ]*Version: *\([0-9.]*\).*/\1/p' | head -n 1)"
 		return
 		;;
 	*'No devices were found'*) fact gpus none '' && return ;;
@@ -637,7 +635,7 @@ how() {
 		# One that ended is listed for a while too: it counts as gone.
 		state=$(printf '%s\n' "$jobs_now" | awk -v id="$id" \
 			'$2 ~ /^(BOOT_FAIL|CANCELLED|COMPLETED|DEADLINE|FAILED|NODE_FAIL|OUT_OF_MEMORY|PREEMPTED|REVOKED|TIMEOUT)$/ { next }
-			$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { print $2; exit }')
+			$1 == id || index($1, id "_") == 1 || index($1, id "+") == 1 { s = $2; if (s != "PENDING") exit } END { print s }')
 		if [ -z "$jobs_known" ]; then
 			echo 'job?'
 		elif [ -n "$state" ]; then

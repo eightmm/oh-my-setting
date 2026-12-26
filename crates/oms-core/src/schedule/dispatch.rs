@@ -7,7 +7,7 @@ use super::{
 use crate::{
     blocking,
     github::{self, CheckState},
-    process,
+    process, remote,
     runs::Manager,
     scrub,
     store::Store,
@@ -350,6 +350,12 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
             && let Some(state) = checks(&store, &s.cwd, commit).await
         {
             read.insert(s.id, state);
+        }
+        // Its record is only as new as the last look, and with Pi closed nobody else looks.
+        if let (State::Active, When::AfterRun { run }) = (s.state, &s.when)
+            && run.starts_with('m')
+        {
+            let _ = remote::now(&store, &manager.cfg, run, remote::PACE).await;
         }
     }
     let book = if agents {

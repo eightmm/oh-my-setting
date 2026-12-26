@@ -449,7 +449,7 @@ function away(work: Work, machines: Machine[], theme: Paint, now: number, width?
 	const ending = progress.state === "ended" ? `exit ${progress.code}` : progress.state === "lost" ? "result unknown" : progress.state === "never" ? "never started" : progress.state;
 	const said = slurm && progress.state !== "never" ? flat(`${slurm.held ? "on hold" : slurm.state.toLowerCase()}${work.phase === "queued" && reason ? ` (${reason})` : ""}`) : failed ? ending : "";
 	const gpus = slurm?.rows.length === 1 && slurm.rows[0]?.gpus ? `${slurm.rows[0].gpus} GPU` : "";
-	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span((lives(work) ? now : work.seen_at) - work.started_at);
+	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span((lives(work) ? now : (work.ended_at ?? work.seen_at)) - (work.began_at ?? work.started_at));
 	const prefix = `${theme.fg(color, icon)} ${middle(flat(work.machine), 16)}`;
 	const tail = [gpus, theme.fg(quiet ? "warning" : "muted", age)].filter(Boolean).join(" ");
 	const job = slurm ? `job ${flat(slurm.job ?? "?")}` : "";

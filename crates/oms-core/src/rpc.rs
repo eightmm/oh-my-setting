@@ -566,6 +566,7 @@ impl Server {
             "hud_height": manager.cfg.hud.height,
             "hud_mouse": manager.cfg.hud.mouse,
             "bash": manager.cfg.bash,
+            "machines": !manager.cfg.machines.is_empty(),
             "goal_check_sandbox": manager.check_sandbox().await,
             // An extension not yet reloaded refuses a checked batch without it; goes with protocol 7.
             "batch_verify": true,
@@ -774,7 +775,7 @@ impl Server {
                 if let Some(name) = one {
                     all.retain(|m| m.name == name);
                 }
-                let rows: Vec<_> = work.iter().map(|r| machines::row(r, &all)).collect();
+                let rows: Vec<_> = work.iter().map(|r| machines::row(store, r, &all)).collect();
                 let here = machines::here(cfg, &project).filter(|_| one.is_none());
                 let text = machines::text(&all, &detail, &rows, here);
                 json!({"machines": all, "work": rows, "text": text, "again_secs": again})

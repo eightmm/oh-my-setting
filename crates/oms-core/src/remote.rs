@@ -27,7 +27,7 @@ mod transport;
 
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
 use fetch::collect;
-pub use fetch::{Collected, fetch, file, kept};
+pub use fetch::{Collected, fetch, file, kept, results};
 pub use records::{forget, load, records};
 use records::{prune, save};
 pub(crate) use transport::Contact;
@@ -41,7 +41,7 @@ const MOST_TEXT: usize = 4 << 20;
 /// Logins in a row that lead nowhere. More of them can lock an address out.
 const TRIES: u32 = 3;
 /// Seconds between two looks at what lives on a machine.
-const PACE: i64 = 120;
+pub(crate) const PACE: i64 = 120;
 /// How long a display waits for an answer.
 const SOON: Duration = Duration::from_secs(8);
 
@@ -221,10 +221,20 @@ impl Record {
     /// How long it ran, by one clock: that machine's, or, where nobody could read
     /// that, this one's until somebody looked.
     pub fn secs(&self) -> i64 {
-        let there = self.ended_at.zip(self.began_at);
-        let there = there.map(|(end, start)| end - start);
-        there.unwrap_or(self.seen_at - self.started_at).max(0)
+        let least = (self.seen_at - self.started_at).max(0);
+        self.ran_for().unwrap_or(least)
     }
+
+    /// The same where it is known, by Slurm or the clock there: a job's time in the queue
+    /// is no part of it.
+    pub fn ran_for(&self) -> Option<i64> {
+        let rows = self.slurm.iter().flat_map(|s| &s.rows);
+        let slurm = rows.filter_map(|j| slurm::seconds(&j.elapsed)).max();
+        let there = self.ended_at.zip(self.began_at);
+        let there = there.map(|(end, start)| (end - start).max(0));
+        slurm.and_then(|s| s.try_into().ok()).or(there)
+    }
+
     /// An end before the start is no end.
     fn ran(&mut self, (began, ended): Span) {
         self.began_at = began;
@@ -329,6 +339,14 @@ pub fn sh(text: &str) -> String {
         return text.into();
     }
     format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+/// The words of a command as one line for a shell: a single one is taken as it is.
+pub fn line(words: &[String]) -> String {
+    match words {
+        [line] => line.clone(),
+        words => words.iter().map(|w| sh(w)).collect::<Vec<_>>().join(" "),
+    }
 }
 
 pub struct Link<'a> {
@@ -494,14 +512,22 @@ pub async fn start(
     let twin = twin
         .into_iter()
         .find(|r| same(r) == same(&record) && there(r));
-    if let Some(twin) = twin.filter(|_| asked.submit) {
-        if !asked.again {
+    if let Some(twin) = twin {
+        if !asked.submit {
+            // What is known of it may be old, so this is no reason to refuse.
+            on(Event::Note(format!(
+                "{0} started the same there and was not seen to end; `oms attach {0}` follows \
+                 it, --stop ends it",
+                twin.id
+            )));
+        } else if !asked.again {
             return Err(Failure::invalid(format!(
                 "the same job was submitted as {} and has not ended; --again submits another",
                 twin.id
             )));
+        } else {
+            record.again_of = Some(twin.id);
         }
-        record.again_of = Some(twin.id);
     }
     let setup = machine.setup.as_deref().unwrap_or_default();
     let command = match &machine.submit {
@@ -761,12 +787,13 @@ fn seen(store: &Store, record: &Record) {
     );
 }
 
-/// The record as it stands now: one look if it may still run.
-pub async fn now(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
+/// The record as it stands: if it may still run by one look, or one of at most `age`
+/// seconds ago.
+pub async fn now(store: &Store, cfg: &Config, id: &str, age: i64) -> Result<Record> {
     let record = load(store, id)?;
     if record.live() {
         let machine = machines::known(cfg, &record.machine)?;
-        let reading = look(&Link::new(store, &record.machine, machine), true, 0).await?;
+        let reading = look(&Link::new(store, &record.machine, machine), age == 0, age).await?;
         if let Some(error) = reading.error {
             return Err(error);
         }
@@ -784,6 +811,15 @@ pub async fn attach(
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
     let mut record = load(store, id)?;
+    // Said before anything connects: its machine may be away, or gone from the settings.
+    let here = fetch::brought(store, &record).filter(|_| !record.live());
+    let ended = record.seen_at;
+    let ended = matches!(record.progress, Progress::Ended(_)).then_some(ended);
+    here.iter().for_each(|text| on(Event::Note(text.clone())));
+    let on = &mut |event: Event<'_>| match &event {
+        Event::Note(text) if Some(text) == here.as_ref() => {}
+        _ => on(event),
+    };
     let name = record.machine.clone();
     let machine = machines::known(cfg, &name)?;
     let link = Link::new(store, &name, machine);
@@ -791,6 +827,8 @@ pub async fn attach(
     link.held(&record)?;
     let Some(slurm) = &record.slurm else {
         let done = follow(&link, &mut record, None, PATIENCE, on).await;
+        // One read again is no newer for it.
+        record.seen_at = ended.unwrap_or(record.seen_at);
         save(store, &record)?;
         done?;
         finish(&link, &record, true, true, on).await;
@@ -800,6 +838,7 @@ pub async fn attach(
         settle(&link, &mut record, PATIENCE, None, on).await?;
     }
     let sure = again(&link, &mut record, on).await?;
+    on(Event::About(&record));
     let shown = outlast(&link, &mut record, every, on).await?;
     finish(&link, &record, shown, sure, on).await;
     Ok(record)

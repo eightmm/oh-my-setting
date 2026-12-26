@@ -126,6 +126,11 @@ fn a_number_is_recorded_with_its_code_and_compared_with_the_earlier_ones() {
     let names = out(&bench(&rig, &[]));
     assert!(names.starts_with("speed  9 runs, last "), "{names}");
     assert_eq!(rig.json(&["bench"])[0]["runs"], 9);
+    // What a kind needs is asked for while it can still be told.
+    let kind = ["fast", "--metric", "rate", "--kind", "speed", "--", CAT];
+    let text = err(&bench(&rig, &kind));
+    let lacks = "no later run will compare with it: gpu_count unknown, gpu_model unknown";
+    assert!(text.contains(lacks), "{text}");
 }
 
 fn head_of(rig: &Rig) -> String {
@@ -536,12 +541,23 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         (json!(7.0), &json!("A100")),
         "{done:?}"
     );
-    let (old, new) = (write("out/a.json", 8), write("out/a.json", 9));
+    let (old, new) = (
+        write("out/a.json", 8),
+        write("$(sleep 1; echo out/a.json)", 9),
+    );
     let (done, value, _) = speed(&new, "./out/a.json");
     assert_eq!(value, json!(9.0), "{done:?}");
     let (done, _, _) = speed(&old, "out/a.json");
     assert!(
         !done.status.success() && err(&done).contains(&format!("nobody can tell that {old} wrote")),
+        "{done:?}"
+    );
+    // Nor has one that found the file there and wrote none.
+    let idle = write("/dev/null", 0);
+    let (done, _, _) = speed(&idle, "out/a.json");
+    let why = format!("nobody can tell that {idle} wrote");
+    assert!(
+        !done.status.success() && err(&done).contains(&why),
         "{done:?}"
     );
     let got = out(&rig.cli(&["attach", &own, "--get", "out/$OMS_RUN/a.json"]));

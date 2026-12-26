@@ -788,18 +788,17 @@ fn found(fit: &mut Fit, machine: &Machine, data: &str, seen: Option<(&Facts, i64
 
 /// How long the last run of this project there took, if one ended.
 fn earlier(fit: &mut Fit, place: &str, records: &[remote::Record]) {
+    // One without code of here, such as a look around there, is no run of the project.
     let mut there = records
         .iter()
-        .filter(|r| r.machine == fit.name && r.place == place);
+        .filter(|r| r.machine == fit.name && r.place == place && r.head.is_some());
     let ended = there.find_map(|r| match r.progress {
         Progress::Ended(code) => Some((r, code)),
         _ => None,
     });
     let Some((r, code)) = ended else { return };
-    let rows = r.slurm.iter().flat_map(|s| &s.rows);
-    let took = match rows.filter_map(|j| slurm::seconds(&j.elapsed)).max() {
-        Some(secs) => span(secs as i64),
-        None if r.ended_at.is_some() && r.began_at.is_some() => span(r.secs()),
+    let took = match r.ran_for() {
+        Some(secs) => span(secs),
         // Its end was only seen by then.
         None => format!("at most {}", span(r.secs())),
     };
@@ -808,8 +807,9 @@ fn earlier(fit: &mut Fit, place: &str, records: &[remote::Record]) {
         n => format!(", with exit code {n}"),
     };
     let ago = facts::ago(crate::now() - r.started_at);
+    let command = scrub::head(r.command.lines().next().unwrap_or_default(), 60);
     fit.notes.push(format!(
-        "this project last ran here {ago}, for {took}{code}"
+        "this project last ran `{command}` here {ago}, for {took}{code}"
     ));
 }
 
@@ -880,8 +880,7 @@ pub async fn fit(
         machines::known(cfg, name)?;
     }
     let project = Project::load(cwd)?;
-    let place = workspace::project(cwd).await;
-    let place = place.map(|(name, objects)| remote::place(&name, &objects));
+    let here = workspace::project(cwd).await;
     let records = remote::records(store);
     let names = cfg.machines.keys();
     let names = names.filter(|name| ask.machine.is_none_or(|m| m == *name));
@@ -918,6 +917,18 @@ pub async fn fit(
             let detail = scrub::tail(&error.message, 300).to_string();
             silent(fit, status(&error), Some(detail));
         }
+        // Of any project: it may not hold yet what it will take.
+        let live = records.iter().filter(|r| r.live() && r.machine == name);
+        let live: Vec<_> = live.map(|r| r.seen_at).collect();
+        if let Some(seen) = live.iter().max() {
+            let ago = facts::ago(crate::now() - seen);
+            let of = if live.len() == 1 { "" } else { "s" };
+            let note = format!(
+                "OMS has {} command{of} running there, seen {ago}",
+                live.len()
+            );
+            fit.notes.push(note);
+        }
         if let Some((facts, at)) = &kept {
             fit.observed_at = Some(*at);
             measure(fit, facts, crate::now() - at, want);
@@ -932,9 +943,19 @@ pub async fn fit(
             _ => None,
         };
     }
-    if let Some(place) = place {
-        let open = all.iter_mut().filter(|f| f.why.is_empty());
-        open.for_each(|fit| earlier(fit, &place, &records));
+    for fit in all.iter_mut().filter(|f| f.why.is_empty()) {
+        if let Some((project, objects)) = &here {
+            earlier(fit, &remote::place(project, objects), &records);
+            let uses = cfg.uses(project).filter(|(_, m)| *m == &fit.name);
+            let uses: Vec<_> = uses.map(|(what, _)| what.as_str()).collect();
+            if !uses.is_empty() {
+                let note = format!("the user has it for this project's {}", uses.join(", "));
+                fit.notes.push(note);
+            }
+        }
+        let notes = cfg.machines[&fit.name].notes.as_deref();
+        fit.notes
+            .extend(notes.map(|text| machines::one_line(text, 160)));
     }
     rank(&mut all);
     Ok(all)
@@ -1048,9 +1069,9 @@ fn measure(fit: &mut Fit, f: &Facts, age: i64, want: &Want) {
             ("read_only", what @ ("root" | "scratch"), _) => {
                 fit.notes.push(format!("{what} is read-only"));
             }
-            ("writable", "scratch", Some(free)) => {
+            ("writable", what @ ("root" | "scratch"), Some(free)) => {
                 fit.notes
-                    .push(format!("scratch has {} free", facts::gb(free)));
+                    .push(format!("{what} has {} free", facts::gb(free)));
             }
             _ => {}
         }
@@ -1103,7 +1124,11 @@ fn graphics(fit: &mut Fit, f: &Facts, now: bool, want: &Want) {
             .push(format!("{n} of its {all} GPUs have {size} GB"));
     } else if short(big.len() - used) {
         let all = big.len();
-        fit.why.push(format!("{used} of {all} GPUs are in use now"));
+        let how = big.iter().filter(|c| free(c) == Some(false));
+        let how: Vec<_> = how.map(|c| c.usage()).collect();
+        let how = remote::some(&how);
+        fit.why
+            .push(format!("{used} of {all} GPUs are in use now ({how})"));
     } else {
         let mut kinds = BTreeMap::new();
         for card in &big {
@@ -1369,10 +1394,10 @@ pub fn verdicts(want: &Want, all: &[Fit]) -> Vec<String> {
     let job = want.job();
     let mut out = vec![match all.iter().all(|f| f.eligible == Some(false)) {
         true => format!(
-            "No registered machine fits {job}, for the reasons below. This computer is not listed and may do:"
+            "No registered machine fits {job}, for the reasons below. This computer was not looked at:"
         ),
         false => format!(
-            "Where {job} could go. Eligibility is potential capacity within OMS limits. What is free now does not guarantee an allocation or a start, and nothing is reserved. This computer is not listed and may do as well:"
+            "Where {job} could go. Eligibility is potential capacity within OMS limits. What is free now does not guarantee an allocation or a start, and nothing is reserved. This computer was not looked at:"
         ),
     }];
     if all.is_empty() {

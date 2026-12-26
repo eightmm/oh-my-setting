@@ -294,12 +294,8 @@ fn a_broken_connection_is_taken_up_again_and_nothing_runs_twice() {
 
     // This side ends; the command goes on, and can be found and followed again.
     let mut here = rig.command();
-    here.args([
-        "on",
-        "lab",
-        "--",
-        "echo $$ > ~/pid; until [ -e ~/go ]; do sleep 0.1; done; echo done",
-    ]);
+    let wait = "echo $$ > ~/pid; until [ -e ~/go ]; do sleep 0.1; done; echo done";
+    here.args(["on", "lab", "--", wait]);
     let mut here = here.spawn().unwrap();
     eventually("it runs", || !rig.read("far/pid").is_empty());
     let live = || rig.json(&["machines"])["running"].clone();
@@ -310,6 +306,26 @@ fn a_broken_connection_is_taken_up_again_and_nothing_runs_twice() {
     here.kill().unwrap();
     here.wait().unwrap();
     assert!(alive(rig.read("far/pid").trim()));
+    // The same again starts, and hears that the first was not seen to end.
+    let mut twin = rig.command();
+    twin.args(["on", "lab", "--", wait]);
+    let twin = twin.stderr(std::process::Stdio::piped()).spawn().unwrap();
+    let two = || {
+        let all = live().as_array().unwrap().clone();
+        let running = |r: &Value| r["progress"]["state"] == "running";
+        let other = all.iter().find(|r| r["id"] != *id && running(r))?;
+        Some(other["id"].as_str().unwrap().to_string())
+    };
+    eventually("both run", || two().is_some());
+    assert!(
+        rig.cli(&["attach", &two().unwrap(), "--stop"])
+            .status
+            .success()
+            || two().is_none()
+    );
+    let twin = twin.wait_with_output().unwrap();
+    let said = format!("[{id} started the same there and was not seen to end; ");
+    assert!(err(&twin).contains(&said), "{twin:?}");
     let place = live()[0]["place"].as_str().unwrap().to_string();
     // Another computer answers by its name: that one cannot say that it never ran.
     let [far, away] = ["far", "far.away"].map(|name| rig.home.join(name));
@@ -906,9 +922,8 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
     smi(
         "far",
         "case $* in\n\
-         *compute_cap*) printf 'G1, 8.9\\nG2, 8.0\\n' ;;\n\
          *query-gpu*) printf 'G1, RTX 6000, 49152, 9000, 50, 550.1\\nG2, NVIDIA A100, 40960, 0, 0, 550.1\\n' ;;\n\
-         *compute-apps*) echo G1 ;;\n*) echo '| CUDA Version: 12.4 |' ;;\nesac",
+         *compute-apps*) echo G1 ;;\n*) echo '| CUDA UMD Version: 12.4 |' ;;\nesac",
     );
     rig.program(
         "far/bin/nvcc",
@@ -929,7 +944,7 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
     );
     // Which card it is, as they are not all the same.
     let text = both["description"].to_string();
-    let cards = "0 RTX 6000: in use, 8.8 GB used, 50% busy | 1 NVIDIA A100: free, ";
+    let cards = "RTX 6000: in use, 8.8 GB used, 50% busy | NVIDIA A100: free, ";
     assert!(
         text.contains(cards) && !text.contains("newer than"),
         "{text}"
@@ -940,11 +955,8 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
         "#!/bin/sh\necho 'tools, release 13.2, V13.2.1'",
     );
     let newer = rig.json(&["machines", "lab", "--refresh"])["description"].to_string();
-    let said = "CUDA toolkit 13.2, newer than the driver runs";
-    assert!(
-        newer.contains(said) && newer.contains("capability 8.0 and 8.9"),
-        "{newer}"
-    );
+    let said = "CUDA toolkit 13.2, newer than this driver runs: ";
+    assert!(newer.contains(said), "{newer}");
     assert_eq!(connections(&rig), 3);
     // No tool there says so as well: it is unknown or none, and never a number.
     smi("far", "exit 127");
@@ -1049,7 +1061,7 @@ fn only_machines_that_may_be_used_are_reached() {
             "unreachable",
         ),
         (
-            "stdio forwarding failed\nConnection closed by UNKNOWN port 65535",
+            "channel 0: open failed: connect failed: No route to host\nstdio forwarding failed",
             "unreachable",
         ),
     ] {
@@ -1093,7 +1105,7 @@ fn only_machines_that_may_be_used_are_reached() {
     let all = out(&rig.cli(&["machines"]));
     assert!(all.contains("for benchmark"), "{all}");
     assert!(
-        all.ends_with("this project's train: this computer\n"),
+        all.contains("\nthis project's train: this computer\nEarlier runs"),
         "{all}"
     );
 
@@ -1637,7 +1649,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     assert_eq!(work["phase"], "running");
     let text = shown["text"].as_str().unwrap();
     assert!(
-        text.starts_with("  lab: worked 0 min ago; ")
+        text.starts_with("  lab: worked now; ")
             && text.contains("\nStarted there, what lives first:\n  m"),
         "{text}"
     );
@@ -1923,8 +1935,41 @@ fn named_results_come_back_and_their_copy_waits() {
     );
     // All of it is settled: following it again fetches nothing, and its copy is free.
     let before = connections(&rig);
-    assert_eq!(rig.cli(&["attach", &one]).status.code(), Some(3));
+    let again = rig.cli(&["attach", &one]);
+    let here = rig.home.join(".local/state/oms/remote/files").join(&one);
+    let here = format!("results: in {}", here.display());
+    assert_eq!(again.status.code(), Some(3));
+    assert_eq!(err(&again).matches(&here).count(), 1, "{again:?}");
     assert_eq!(connections(&rig), before + 1);
+    // The list of runs says so too, and shows none of another project.
+    let list = out(&rig.cli(&["machines"]));
+    let (_, earlier) = list.split_once("Earlier runs of this project").unwrap();
+    assert!(
+        earlier.contains(&format!("{one} on lab: ended, exit 3, "))
+            && earlier.contains(&here.replace("results:", "results")),
+        "{list}"
+    );
+    // And which of them had the files that are here now.
+    let current = || out(&rig.cli(&["machines"])).contains("(the files here now)");
+    assert!(current());
+    fs::write(rig.repo.join("edited"), "since\n").unwrap();
+    assert!(!current());
+    fs::remove_file(rig.repo.join("edited")).unwrap();
+    let other = rig.home.join("other");
+    rig.git(&["init", "-q", other.to_str().unwrap()]);
+    let list = rig.command().arg("machines").current_dir(&other).output();
+    assert!(!out(&list.unwrap()).contains("Earlier"));
+    // Without its machine what came is still found.
+    let config = rig.read(".config/oms/config.toml");
+    rig.config("");
+    for words in [&["attach", &one][..], &["attach", &one, "--get", "x"]] {
+        let away = rig.cli(words);
+        assert!(
+            !away.status.success() && err(&away).contains(&here),
+            "{away:?}"
+        );
+    }
+    rig.config(&config);
 
     // The machine goes away before the results came. The run is what it was.
     let away = "echo 'ssh: connect to host lab.invalid port 22: Connection timed out' > ~/../far.fail; exit 3";
@@ -1976,6 +2021,12 @@ fn named_results_come_back_and_their_copy_waits() {
     let (got, all) = fetched(&rig, &one, &["out/big"]);
     assert!(got.status.success(), "{got:?}");
     assert_eq!(all["collected"], "complete");
+    fs::remove_dir_all(rig.home.join(".local/state/oms/remote/files").join(&one)).unwrap();
+    let gone = rig.cli(&["attach", &one]);
+    assert!(
+        err(&gone).contains("are not there any more; `oms attach"),
+        "{gone:?}"
+    );
 }
 
 #[test]
@@ -2103,6 +2154,21 @@ fn a_look_brings_the_results_of_a_job_that_nobody_followed() {
     // Nobody has seen its output, so its copy stays.
     let read = rig.home.join(format!(".local/state/oms/remote/{job}.read"));
     assert!(!read.exists());
+    // What waits for a job looks at it: with Pi closed nobody else does, and seldom.
+    let after = json!({"session": "s1", "cwd": rig.repo, "after_run": id(&next), "remind": "x"});
+    server.call("schedule.set", after).unwrap();
+    drop(server);
+    set(&rig, "102", 1, "COMPLETED");
+    let before = connections(&rig);
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    assert_eq!(connections(&rig), before);
+    assert_eq!(rig.schedules()[0]["state"], "active");
+    fs::remove_dir_all(rig.home.join(".local/state/oms/cache")).unwrap();
+    // A look counts only when it is later than what the record last learned.
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    assert_eq!(connections(&rig), before + 1);
+    assert_eq!(run(&rig, &id(&next))["status"], "succeeded");
 }
 
 #[test]
@@ -2982,7 +3048,8 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
 fn work_goes_where_its_data_and_room_are() {
     let rig = rig();
     rig.config(
-        "[machines.a]\ndata = \"~/data\"\n\
+        "[projects.repo]\ntrain = \"a\"\n\
+         [machines.a]\ndata = \"~/data\"\nnotes = \"ask Kim at night\"\n\
          datasets = { \"casf@2016\" = \"casf\", \"bare@1\" = \"~/bare\", \"gone@1\" = \"gone\" }\n\
          [machines.b]\ndatasets = { \"casf@2020\" = \"/casf\" }\n[machines.c]\n\
          [machines.hpc]\nscheduler = \"slurm\"\ndatasets = { \"casf@2016\" = \"~/casf\" }\n\
@@ -3048,7 +3115,7 @@ fn work_goes_where_its_data_and_room_are() {
     let text = ask(&["--data", "casf@2016"]);
     assert!(
         text.starts_with("Where a job without GPUs on casf@2016 could go.")
-            && text.contains("This computer is not listed"),
+            && text.contains("This computer was not looked at"),
         "{text}"
     );
     for (name, part) in [
@@ -3104,8 +3171,13 @@ fn work_goes_where_its_data_and_room_are() {
     ] {
         assert!(line(&large, name).contains(part), "{part}\n{large}");
     }
+    let own = "; the user has it for this project's train; ask Kim at night; ";
+    assert!(line(&large, "a").contains(own), "{large}");
     let two = ask(&["--gpus", "2", "--machine", "a"]);
-    assert!(two.contains("1 of 2 GPUs are in use now"), "{two}");
+    assert!(
+        two.contains("1 of 2 GPUs are in use now (in use, "),
+        "{two}"
+    );
 
     // Processors and memory: the partition that has them on one node.
     let cpus = ask(&["--cpus", "8", "--memory-gb", "100", "--machine", "hpc"]);
@@ -3158,7 +3230,25 @@ fn work_goes_where_its_data_and_room_are() {
     );
     assert!(err(&ran).contains(", with casf@2016, in "), "{ran:?}");
     let again = ask(&["--data", "casf@2016", "--machine", "a"]);
-    assert!(again.contains("this project last ran here "), "{again}");
+    assert!(
+        again.contains("this project last ran `echo $OMS_DATA "),
+        "{again}"
+    );
+    // What still runs there may not hold yet what it will take; a look is no run.
+    let mut live = rig.command();
+    let wait = "until [ -e ~/go ]; do sleep 0.1; done";
+    let mut live = live
+        .args(["on", "a", "--in", "~", "--", wait])
+        .spawn()
+        .unwrap();
+    let place_of = || ask(&["--gpus", "1", "--machine", "a"]);
+    let busy = "OMS has 1 command running there, seen ";
+    eventually("it is told", || place_of().contains(busy));
+    rig.put("far-a/go", "");
+    assert!(live.wait().unwrap().success());
+    let after = place_of();
+    let last = "last ran `echo $OMS_DATA ";
+    assert!(after.contains(last) && !after.contains(busy), "{after}");
     let bare = on(&["a", "--data", "bare@1", "--", "true"]);
     let unsure = "with bare@1 (version not checked), in ";
     assert!(err(&bare).contains(unsure), "{bare:?}");

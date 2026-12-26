@@ -1,6 +1,7 @@
 //! A measured number tied to the code that gave it, and what it is compared with.
 //! One file of records per project, in the state directory.
 use crate::{
+    projects::ago,
     remote, scrub, slurm,
     store::{Store, write_atomic},
     types::{Failure, Result},
@@ -1102,7 +1103,13 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
             }
         }
         if lines.is_empty() {
-            lines.push(head);
+            // It is the first: whatever it lacks now, no later run can compare with it.
+            let (level, why) = judge(now, now);
+            let why = why.join(", ").replace(" for both", "");
+            lines.push(match level {
+                Unknown => format!("{head}: no later run will compare with it: {why}; `--set KEY=VALUE` adds what is known"),
+                _ => head,
+            });
         }
         return lines.join("\n") + &tradeoff;
     };
@@ -1263,16 +1270,6 @@ pub fn compare(earlier: &[Record], now: &Record) -> String {
     )
 }
 
-/// `90s`, `5min`, `3h`, `2d`.
-pub fn ago(secs: i64) -> String {
-    match secs.max(0) {
-        s if s < 120 => format!("{s}s"),
-        s if s < 7200 => format!("{}min", s / 60),
-        s if s < 172_800 => format!("{}h", s / 3600),
-        s => format!("{}d", s / 86_400),
-    }
-}
-
 /// One record for a reader.
 pub fn line(r: &Record, now: i64) -> String {
     let value = match r.value {
@@ -1287,7 +1284,8 @@ pub fn line(r: &Record, now: i64) -> String {
         ),
     };
     let command = scrub::head(r.command.lines().next().unwrap_or_default(), 60);
-    let place = format!("{} {}s", r.machine, r.secs);
+    let from = r.from.as_ref().map(|id| format!(" {id}"));
+    let place = format!("{}{} {}s", r.machine, from.unwrap_or_default(), r.secs);
     let kind = r.kind.map(|k| format!("{k:?} ").to_lowercase());
     let given = r.conditions.iter().map(|(k, v)| format!("{k}={v} "));
     let given: String = kind.into_iter().chain(given).collect();

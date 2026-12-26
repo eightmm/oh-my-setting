@@ -85,7 +85,14 @@ pub fn arm(store: &Store) -> Option<String> {
         return None;
     }
     let exe = program()?;
-    let mut env = billing::unit_env(process::own_env().into_iter());
+    let own = process::own_env();
+    // Where `ssh` asks for its keys: without it a tick could not look at a remote job.
+    let agent = own
+        .iter()
+        .find(|(name, _)| name == "SSH_AUTH_SOCK")
+        .cloned();
+    let mut env = billing::unit_env(own.into_iter());
+    env.extend(agent);
     // Proxy URLs can contain credentials. Unlike a direct handover, systemd
     // retains the values of --setenv names in the transient unit.
     env.retain(|(name, _)| !name.ends_with("_PROXY") && !name.ends_with("_proxy"));

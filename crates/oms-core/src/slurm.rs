@@ -53,19 +53,24 @@ pub enum Phase {
     Unknown,
 }
 
+/// What one of Slurm's words for the state of a job says.
+pub fn phase(state: &str) -> Phase {
+    match state {
+        "RUNNING" | "COMPLETING" | "CONFIGURING" | "SUSPENDED" | "STOPPED" | "SIGNALING"
+        | "STAGE_OUT" | "RESIZING" | "EXPEDITING" => Phase::Running,
+        "PENDING" | "REQUEUED" | "REQUEUE_HOLD" | "REQUEUE_FED" | "SPECIAL_EXIT"
+        | "RESV_DEL_HOLD" => Phase::Waiting,
+        "COMPLETED" => Phase::Done,
+        "CANCELLED" => Phase::Cancelled,
+        "NODE_FAIL" | "PREEMPTED" | "BOOT_FAIL" => Phase::Broken,
+        "FAILED" | "TIMEOUT" | "OUT_OF_MEMORY" | "DEADLINE" | "REVOKED" => Phase::Failed,
+        _ => Phase::Unknown,
+    }
+}
+
 impl Job {
     pub fn phase(&self) -> Phase {
-        match self.state.as_str() {
-            "RUNNING" | "COMPLETING" | "CONFIGURING" | "SUSPENDED" | "STOPPED" | "SIGNALING"
-            | "STAGE_OUT" | "RESIZING" | "EXPEDITING" => Phase::Running,
-            "PENDING" | "REQUEUED" | "REQUEUE_HOLD" | "REQUEUE_FED" | "SPECIAL_EXIT"
-            | "RESV_DEL_HOLD" => Phase::Waiting,
-            "COMPLETED" => Phase::Done,
-            "CANCELLED" => Phase::Cancelled,
-            "NODE_FAIL" | "PREEMPTED" | "BOOT_FAIL" => Phase::Broken,
-            "FAILED" | "TIMEOUT" | "OUT_OF_MEMORY" | "DEADLINE" | "REVOKED" => Phase::Failed,
-            _ => Phase::Unknown,
-        }
+        phase(&self.state)
     }
     /// Whether it still waits for whoever submitted it on hold.
     pub fn held(&self) -> bool {

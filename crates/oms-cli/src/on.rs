@@ -1,6 +1,7 @@
 //! `oms on`, `attach` and `machines`: work on the user's other computers.
 use crate::Command;
 use oms_core::{
+    bench,
     config::{Config, Paths, Project},
     machines,
     remote::{self, Asked, Event, Progress, Record, facts},
@@ -43,12 +44,8 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
         } => {
             let line = match &command[..] {
                 // `sbatch` gets words, never a line that could hold another command.
-                [line] if !submit => line.clone(),
-                words => words
-                    .iter()
-                    .map(|w| remote::sh(w))
-                    .collect::<Vec<_>>()
-                    .join(" "),
+                [word] if submit => remote::sh(word),
+                words => remote::line(words),
             };
             let asked = Asked {
                 cwd: &cwd,
@@ -298,17 +295,42 @@ async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// Earlier runs that a list shows.
+const EARLIER: usize = 10;
+
 async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
-    let project = workspace::project(cwd).await.map(|(name, _)| name);
+    let here = workspace::project(cwd).await;
+    let place = here
+        .as_ref()
+        .map(|(name, objects)| remote::place(name, objects));
+    let project = here.map(|(name, _)| name);
     let records = remote::records(store);
     let started: BTreeSet<_> = records.iter().map(|r| r.machine.clone()).collect();
     let all = machines::list(store, cfg, project.as_deref(), &started, cwd).await;
-    let live = records.iter().filter(|r| r.live());
-    let live: Vec<_> = live.map(|r| machines::row(r, &all)).collect();
+    let own = |r: &Record| Some(&r.place) == place.as_ref();
+    let (live, ended): (Vec<_>, Vec<_>) = records.iter().partition(|r| r.live());
+    let ended: Vec<_> = ended.into_iter().filter(|r| own(r)).collect();
+    let (running, more) = (live.len(), ended.len().saturating_sub(EARLIER));
+    let rows = live.into_iter().chain(ended.into_iter().take(EARLIER));
+    let mut rows: Vec<_> = rows.map(|r| machines::row(store, r, &all)).collect();
+    // As with a benchmark: whether it is of the files that are here now.
+    if rows.iter().any(|r| own(r.record))
+        && let Ok((.., now)) = bench::identify(cwd, store).await
+    {
+        for row in rows.iter_mut().filter(|r| own(r.record)) {
+            let clean = row.record.changed_there == 0;
+            if let Some(commit) = row.record.commit.as_ref().filter(|_| clean)
+                && bench::tree_of(cwd, commit).await.as_ref() == Some(&now)
+            {
+                row.line += "  (the files here now)";
+            }
+        }
+    }
+    let (live, ended) = rows.split_at(running);
     if json {
         say!(
             "{:#}",
-            serde_json::json!({"machines": all, "running": live})
+            serde_json::json!({"machines": all, "running": live, "ended": ended})
         );
         return;
     }
@@ -323,6 +345,16 @@ async fn list(store: &Store, cfg: &Config, cwd: &Path, json: bool) {
         say!("{here}");
     }
     for r in live {
-        say!("{}", r.line);
+        match own(r.record) {
+            true => say!("{}", r.line),
+            false => say!("[{}] {}", r.record.project, r.line),
+        }
+    }
+    if !ended.is_empty() {
+        say!("Earlier runs of this project, the last one first:");
+        ended.iter().for_each(|r| say!("{}", r.line));
+    }
+    if more > 0 {
+        say!("and {more} more");
     }
 }
