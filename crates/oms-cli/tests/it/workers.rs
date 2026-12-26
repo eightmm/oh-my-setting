@@ -619,7 +619,7 @@ fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
     assert_eq!(next["request_root"], root);
     assert_eq!(next["error"]["kind"], "limit_reached", "{next}");
     let now = oms_core::millis();
-    let turn = |n: &str, start, count| {
+    let turn = |n: &str, start, count: u64| {
         json!({"request_root":n.repeat(32), "id":"d".repeat(32),
         "started_ms":start, "finished_ms":now, "model":"pi/test", "usage":{"input":count,"output":2}})
     };
@@ -631,11 +631,25 @@ fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
             .contains("0 workers, 0 retries, 73 tokens"),
         "{remaining}"
     );
-    for (id, stale) in [("b", turn("b", 100, 1)), ("c", turn("c", now, 98))] {
+    // A second receipt must not replenish the budget if the total overflows.
+    let mut huge = turn("d", now, u64::MAX);
+    huge["id"] = json!("e".repeat(32));
+    c.call("usage.turn", huge).unwrap();
+    for (id, stale) in [
+        ("b", turn("b", 100, 1)),
+        ("c", turn("c", now, 98)),
+        ("d", turn("d", now, 1)),
+    ] {
         c.call("usage.turn", stale).unwrap();
         let denied = c.finish("over", json!({"request_root":id.repeat(32)}));
         assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
     }
+    let overflow = c
+        .call("usage.summary", json!({"request_root":"d".repeat(32)}))
+        .unwrap();
+    let used = &overflow["summary"]["request"]["main_and_workers"];
+    assert!(used["input"].is_null());
+    assert_eq!(used["output"], 4);
     assert_eq!(rig.model_calls().len(), 1);
     let retry = c.finish("FAKE=quota@codex", json!({"request_root":"e".repeat(32)}));
     assert_eq!(retry["error"]["kind"], "limit_reached", "{retry}");

@@ -585,6 +585,8 @@ retires the estimate; a missing terminal record can keep a reservation in
 place until ledger rotation. Whole-run history may include past retries.
 
 These are thresholds on retained observations, not a spending guarantee.
+If adding reported input or output would overflow the counter, that sum
+is unknown and a configured token limit blocks new starts for the request.
 An unreported, unconfirmed or rotated record cannot be counted. In-flight
 workers may finish above a token or time threshold. OMS never stops Pi's main
 model or cancels other work to honor these thresholds. They do not apply to

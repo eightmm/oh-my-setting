@@ -1182,10 +1182,36 @@ instructions did not remove the recurring tool schemas. Differences in reply
 count elsewhere also affect totals. This is not an isolated estimate of the
 cost of one prompt change, and cached input is not a second charge to add.
 
+The [36 rows](evidence/shorter-simple.csv) separate the first input, reply
+count, tool counts and cache reads. Matching by task and repeat, nine of
+12 candidate/native pairs had identical reply counts and counts of each
+tool. Their median input ratio was still 1.442. Of the remaining three,
+one took more replies and two took fewer. Across all 12, the first inputs
+alone accounted for 7,065 of the 22,000 extra input tokens. After subtracting
+reported reads, input was 18,294 / 21,234 / 25,285; cache writes were zero.
+So the shorter variant **increased** input outside cache even relative to
+baseline. Cache hits were not controlled.
+
+A separate Qwen chat-template capture on the same candidate added 837 tokens:
+149 system, 17 bash, 379 `oms_agents`, 130 `oms_status` and 162 `tool_search`.
+These are not Astra token counts. Deferring direct tools could add a discovery
+turn; no such savings are assumed.
+
 A separate one-pass Korean check (`--cases v01,v03,v04 --repeats 1`) passed
 9/9 behavioural checks, 2/9 strict: seven added test files. The candidate
 settled in 18.69, 51.38 and 44.07 seconds respectively. No arm launched a
 worker. This did not establish independent mid-task delegation.
+
+### What compaction removes
+
+On two private session copies, the change in `7415d69ee` preserved the text
+before Pi's file lists. Local CPU tokenization of the previous-summary field
+alone (Qwen compatibility tokenizer `96ea0a8503ca`, no special tokens) gave
+86,113 → 26,356 and 24,838 → 23,008 tokens. The retained bodies accounted
+for 26,237 and 22,889 tokens respectively. The second session had much less
+redundant file context. The 25 offline hook runs per session were not model
+calls. Neither the full provider input nor a change in the earlier 379 s and
+449 s end-to-end compaction times can be inferred from these counts.
 
 ### Small paired pilot (2026-12-26)
 

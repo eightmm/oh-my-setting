@@ -463,10 +463,13 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         }
     }
     let reported = &summary.main_and_workers;
-    summary.tokens = reported
-        .input
-        .unwrap_or_default()
-        .saturating_add(reported.output.unwrap_or_default());
+    // Once we have a token report, a missing sum means checked addition
+    // overflowed. Don't turn it back into a fresh allowance for new work.
+    summary.tokens = match (reported.input, reported.output) {
+        (Some(input), Some(output)) => input.saturating_add(output),
+        _ if reported.reports == 0 => 0,
+        _ => u64::MAX,
+    };
     let mut first = HashMap::new();
     admissions.extend(attempts.keys().cloned().map(|key| (key, None)));
     for (key @ (id, number), estimate) in &admissions {
