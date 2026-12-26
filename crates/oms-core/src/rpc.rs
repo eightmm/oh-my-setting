@@ -721,8 +721,8 @@ impl Server {
             "usage.turn" => {
                 let p = parse(params)?;
                 let store = manager.store.clone();
-                let saved = blocking(move || crate::usage::request::turn(&store, p)).await?;
-                json!({"recorded": saved})
+                let limits = manager.cfg.limits.request;
+                blocking(move || crate::usage::request::turn(&store, p, limits)).await?
             }
             "usage.summary" => {
                 let p: UsageAsk = parse(params)?;

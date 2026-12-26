@@ -443,8 +443,8 @@ or the current request when there was no earlier one. Its opaque ID also works
 with `oms status --usage --request ID --json`. The same rotating ledger now
 groups main turns, compactions, worker runs, provider attempts, verifications
 and background commands. The ID goes along with an accepted session handoff.
-A follow-up outside Pi inherits the earlier worker's ID when available. A new
-user prompt in Pi starts a new request.
+A new prompt starts a new request. A worker continuing a previous run keeps
+the original request ID when available, even across a later prompt.
 
 `main_and_workers` includes main, compaction and ended worker reports. Retry and
 verification counts are subsets. Pi cache reads and writes are already included
@@ -455,6 +455,21 @@ Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
 The wall time spans the retained events. Queue and execution times sum across
 parallel runs with one-second resolution. Commands started outside Pi, remote
 GPU time and the portion of a turn spent integrating code are not measured here.
+
+Optional `[limits.request]` thresholds apply before starting another worker or
+provider attempt in the same request. Every core reserves under the same ledger
+lock. A cancellation keeps the place spent and any usage reported. A worker
+limit counts distinct admitted runs. A retry limit counts additional attempts
+on the same run, excluding providers skipped before starting. Main and worker
+tokens include cached input. The clock starts at the earliest recorded turn
+or admission. Progress updates show the remaining allowance.
+
+These are thresholds on retained observations, not a spending guarantee.
+An unreported, unconfirmed or rotated record cannot be counted. In-flight
+workers may finish above a token or time threshold. OMS never stops Pi's main
+model or cancels other work to honor these thresholds. They do not apply to
+commands or calls outside a tracked request. All existing provider and billing
+limits apply even when request thresholds are unset.
 
 ## How one is chosen
 
@@ -910,6 +925,12 @@ max_fallbacks = 2
 timeout_secs = 1800                 # an agent run, a verify command, a goal's check
 keep_runs = 200                     # of agent runs, and as many of local commands
 job_head_mib = 16                  # local command log prefix (3–1024), plus up to 1 MiB tail
+
+[limits.request]                    # optional, all unset by default
+# workers = 8
+# retries = 2
+# tokens = 200000
+# seconds = 1800
 
 [goal]
 check_sandbox = true                # a goal's check: no network, an empty home

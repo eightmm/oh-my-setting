@@ -559,6 +559,61 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
 }
 
 #[test]
+fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\nworkers = 1\nretries = 0\ntokens = 100\nseconds = 300\n");
+    let root = "a".repeat(32);
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let params = json!({"request_root":root,"provider":"codex"});
+    let first = a.run("FAKE=slow", params.clone());
+    let other = b.run("also start", params);
+    let (first, other) = (a.wait(&first), b.wait(&other));
+    let (one, denied) = if first["status"] == "succeeded" {
+        (first, other)
+    } else {
+        (other, first)
+    };
+    assert_eq!(one["status"], "succeeded", "{one}");
+    assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert_eq!(rig.model_calls().len(), 1);
+    drop(a);
+    drop(b);
+    let mut c = rig.serve();
+    let next = c.finish(
+        "continue",
+        json!({"continue_run":one["id"],"request_root":"b".repeat(32)}),
+    );
+    assert_eq!(next["request_root"], root);
+    assert_eq!(next["error"]["kind"], "limit_reached", "{next}");
+    let now = oms_core::millis();
+    let turn = |n: &str, start, count| {
+        json!({"request_root":n.repeat(32), "id":"d".repeat(32),
+        "started_ms":start, "finished_ms":now, "model":"pi/test", "usage":{"input":count,"output":2}})
+    };
+    let remaining = c.call("usage.turn", turn("a", now, 10)).unwrap();
+    assert!(
+        remaining["budget"]
+            .as_str()
+            .unwrap()
+            .contains("0 workers, 0 retries, 73 tokens"),
+        "{remaining}"
+    );
+    for (id, stale) in [("b", turn("b", 100, 1)), ("c", turn("c", now, 98))] {
+        c.call("usage.turn", stale).unwrap();
+        let denied = c.finish("over", json!({"request_root":id.repeat(32)}));
+        assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    }
+    assert_eq!(rig.model_calls().len(), 1);
+    let retry = c.finish("FAKE=quota@codex", json!({"request_root":"e".repeat(32)}));
+    assert_eq!(retry["error"]["kind"], "limit_reached", "{retry}");
+    assert_eq!(rig.model_calls().len(), 2);
+    let fresh = c.finish("different", json!({"request_root":"f".repeat(32)}));
+    assert_eq!(fresh["status"], "succeeded", "{fresh}");
+    assert_eq!(rig.model_calls().len(), 3);
+}
+
+#[test]
 fn a_result_carries_summary_findings_evidence_and_usage() {
     let rig = Rig::new();
     let mut c = rig.serve();

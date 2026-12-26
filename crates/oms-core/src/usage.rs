@@ -30,6 +30,12 @@ pub const WEEK: i64 = 7 * 86_400;
 enum Row {
     Run(Ran),
     Turn(request::Turn),
+    Admission {
+        request_root: String,
+        id: String,
+        number: usize,
+        created: i64,
+    },
     Attempt {
         request_root: String,
         id: String,
@@ -452,7 +458,8 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdi
             {
                 runs.insert(std::mem::take(&mut r.id), r);
             }
-            Some(Row::Run(_) | Row::Turn(_) | Row::Attempt { .. }) | None => {}
+            Some(Row::Run(_) | Row::Turn(_) | Row::Admission { .. } | Row::Attempt { .. })
+            | None => {}
             Some(Row::Verdict { id, verdict, .. }) => {
                 verdicts.insert(id, verdict);
             }

@@ -763,7 +763,7 @@ export interface Methods {
 	"usage.turn": [
 		{ request_root: string; id: string; started_ms: number; finished_ms: number; model: string; compaction: boolean;
 			usage?: { input: number; output: number; cacheRead: number; cacheWrite: number } },
-		{ recorded: boolean },
+		{ recorded: boolean; budget?: string },
 	];
 	"usage.summary": [{ request_root?: string; since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
 	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
