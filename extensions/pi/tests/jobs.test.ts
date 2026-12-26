@@ -255,12 +255,16 @@ run("what was cancelled or already read is not told again", async (r) => {
 	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /Still working.*do not ask again/);
 	await assert.rejects(r.tool("oms_agents", { action: "ask", task: "why?", id }), /is a command, no agent/);
 	assert.match(body(await r.tool("oms_agents", { action: "cancel", id })), /Cancelling/);
+	// Simulate a real tool call in an active turn. An idle Pi could already
+	// have displayed the completion before a busy test process reads it.
+	await r.emit("agent_start");
 	const second = await start(r, "echo no; exit 1");
 	let read = "";
 	await until("its end", () => {
 		void r.tool("oms_agents", { action: "result", id: second }).then((result) => (read = body(result)));
 		return /exit code 1\]/.test(read);
 	});
+	await r.emit("agent_settled", { aborted: false });
 	await quiet();
 	assert.deepEqual(r.messages, []);
 });
