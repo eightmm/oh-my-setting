@@ -196,6 +196,25 @@ test("listing a path is not observing the incident; a later application is not t
 	assert.equal(worker("r2", 2).finishMsRounded, 3000);
 });
 
+test("order incidents and shell test completions keep their own times without retaining output", () => {
+	const task = natural.find(t => t.id === "v05")!;
+	assert.ok(!b8Plan().some(c => c.task === task.id));
+	const trial = new Trial(task);
+	trial.observe({ type: "tool_execution_end", toolName: "read", result: { content: [{ text: task.files["logs/latest"] }] } }, 10);
+	assert.deepEqual([...trial.incidents()], []);
+	for (const [path, text] of Object.entries(task.files)) {
+		if (path.startsWith("logs/orders/")) trial.observe({ type: "tool_execution_end", toolName: "read", result: { content: [{ text }] } }, 20);
+	}
+	assert.deepEqual([...trial.incidents()].map(([path]) => path).sort(), ["src/billing.mjs", "src/cart.mjs", "src/comments.mjs"]);
+	for (const id of ["red", "green"]) {
+		trial.observe({ type: "tool_execution_start", toolName: "bash", toolCallId: id, args: { command: "node --test" } }, 30);
+	}
+	for (const [id, ms] of [["green", 40], ["red", 50]] as const) {
+		trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: id, isError: id === "red", result: { content: [{ text: "private" }] } }, ms);
+	}
+	assert.deepEqual(trial.checks, [{ reply: 0, ms: 40, failed: false }, { reply: 0, ms: 50, failed: true }]);
+});
+
 test("a worker row reports patch presence, partial application and verification as plain facts, never their texts", () => {
 	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
 	const worker = (more: Partial<Run>) => trial.worker({

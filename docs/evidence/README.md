@@ -1,0 +1,259 @@
+# What was measured, December 26–27, 2026 (KST)
+
+The reference is `1326f1c0f876`. The runs below used **different candidates**.
+They cannot establish the combined effect of the final main branch. Identifiers
+of unpromoted trials refer to archived local builds, not release tags.
+
+## Paired coding tasks
+
+[ordinary.jsonl](ordinary.jsonl) contains all 144 measured cells behind the
+[paired evaluation](../evaluation.md#b8-144-live-trials-36-blocked). One row is
+one arm of one `(task, repeat)` pair. The 36 blocked remote cells have no
+measurements. `revision: null` identifies native Pi. In each arm 45/48 passed
+strict grading. The trial (`1c59798ba579`) was **not** promoted. No worker
+started. Do not infer a zero cost of a successful delegation from this sample.
+
+- `main_input` includes reads and writes of cache. `all_input` includes workers.
+  Do not add cached tokens to either. `requests` counts assistant replies,
+  `calls` counts tools, `repeatedReads` counts repeated literal read paths.
+- `firstResultMs` is time to the first tool result, **not** a verified solution.
+  `settledMs` ends at Pi settlement and `wallMs` includes process overhead.
+  `extra_paths` is a count, not a list of filenames. There is no prompt, model
+  output, private path or endpoint in this file.
+- To audit completeness without invoking a model:
+
+```bash
+python3 - <<'PY'
+from collections import Counter
+import json
+rows = list(map(json.loads, open('docs/evidence/ordinary.jsonl')))
+assert len(rows) == len({(r['task'],r['arm'],r['repeat']) for r in rows}) == 144
+assert Counter(r['arm'] for r in rows if r['strict']) == dict(native=45,baseline=45,candidate=45)
+for arm in ['native','baseline','candidate']:
+    group = [r for r in rows if r['arm'] == arm]
+    print(arm, sum(r['all_input'] for r in group), sum(r['settledMs'] for r in group))
+PY
+```
+
+## Following a discovery, without requiring a delegation
+
+`v05` is a separate Korean exercise, not an additional B8 cell. It starts
+with an intermittent order incident and reveals cart, billing and rendering
+failures in three logs. The user names no model, tool, machine or package.
+The ordinary three-arm pilot command in [evaluation](../evaluation.md) can
+be used with `--cases v05 --repeats 1`. Use a fresh disposable environment,
+explicit live opt-in and the intended eligible subscription. This fixture
+excludes Pi **workers** and Kiro in its project policy to keep the busy local
+GPU and credit paths out of this trial. It permits at most three workers and
+one retry under a 300 s, 180,000 reported-token request threshold. This does
+not establish local-model or hardware selection, or an exact spending cap.
+
+| Build | First tool result | 3 incident lines visible | Failed / successful test command | Settlement | Worker starts |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `62364cb5cf56` | 5.46 s | 16.17 s | 40.29 / 55.62 s | 63.27 s | 0 |
+| `9b2484ca0e06` | 4.42 s | 15.06 s | 34.93 / 48.12 s | 55.77 s | 0 |
+
+One triplet per build, not repeated samples of the same comparison. All six
+passed strict checks. For the second triplet the native, reference and trial
+inputs were 27,355 / 34,216 / 32,126. The additional hint appeared at 15.07 s
+on the third reply, after the actual log lines. It did not elicit a worker.
+The change to production hints was not adopted. Seeing the log lines is not
+proof of understanding; a shell call mentioning `node --test` with a successful
+exit is not proof of coverage. The grader separately checks all three
+behaviours and requires a test file. No request, start, worker review, adoption
+or rejection can be inferred from the timing improvement in one sample.
+
+## What delegation looked like on the integration itself
+
+This is a **different** observation from the trials above. The controller was
+already working on a broad integration with instructions to use independent
+help. It did not name providers for these calls. OMS chose the accounts. These
+are read-only opinions, not applied worker patches. Times are controller records
+in KST on December 27, at second resolution.
+
+| Scope | Requested → started → returned | Checks and disposition | Reported input (cache included) / output |
+| --- | --- | --- | ---: |
+| Remote benchmark imports, AGY | 00:24:56 → 00:24:59 → 00:27:38 | Pruned commit and conflicting report both reproduced at 00:30:54. After separating the conditions-only case, final targeted checks passed at 00:43:50. Accepted, #1161. | 275,617 / 22,566 |
+| Linked checkout attribution, AGY | 00:44:03 → 00:44:06 → 00:46:01 | At 00:48:18 a symlink lost the current row and a linked remote failure appeared on main. Targeted checks passed at 00:51:40. Partly accepted: used a separate checkout key, not just path normalization. | 470,475 / 14,107 |
+| Follow-up review of the changed scope, Claude | 01:08:03 → 01:08:04 → 01:09:55 | The new path rule could hide a patch after its subdirectory disappeared. Reproduced 01:10:24, fixed and tested 01:11:04. Accepted, #1163. | 698,976 / 11,918 |
+
+The last review followed new implementation evidence and found a regression
+that the initial check missed. It was not a fresh Korean blind task. The main
+agent wrote the fixes, tested them and recorded the dispositions after review.
+The three reported input counts included 168,039, 356,769 and 565,741 cached
+tokens respectively. They are large even for brief findings. There is no
+matched single-agent run, so no estimate of productivity gain or attribution
+of these costs to the separate 144-cell evaluation.
+
+### Review coverage on a real pull request
+
+For [#1163](https://github.com/eightmm/oh-my-setting/pull/1163), a read-only
+Claude review on build `56c981c24381` used the explicit GitHub range
+`7af390b643b4...bab5dc0fd87b`. The target and base in the route matched.
+`oms result ID --files 1` supplied 20 changed paths and all 54 hunk coordinates,
+including the last two hunks in `tests/install.sh`. We compared each path and
+coordinate with Git. An initial check incorrectly expected the pathname at the
+end of each line; the tab-separated hunk column follows it. That check was
+corrected without another worker call. One tool invocation was recorded, but
+its exact read set was not. The worker cited notices at lines 9, 161 and 180
+of `scripts/install.sh`; those matched the source. It did **not** attest to
+reading every file. Input was 82,083 tokens, including 43,602 cached, for a
+narrow review. No full-coverage claim or efficiency win follows from this.
+
+## History and routing costs
+
+[v06-git.csv](v06-git.csv) and [v06-route.csv](v06-route.csv) compare release
+binaries `1326f1c0f876` and `5dcb00a68121`. `ms50`/`ms95` are elapsed milliseconds,
+`mem50`/`mem95` peak RSS in MiB. Tail estimates are nearest ranks in small
+samples. Trace rows are separate from timing. `opens` and `reads` count
+`openat` and `read` syscalls including child processes, not distinct files or
+disk reads. These runs used synthetic histories, fake providers and no models.
+
+| Case | Median ms, old → trial | p95 ms, old → trial | Median MiB, old → trial |
+| --- | ---: | ---: | ---: |
+| 100k ledger, route | 132.97 → 153.74 | 208.93 → 228.92 | 106.16 → 64.27 |
+| 100k ledger, details | 143.91 → 161.83 | 172.65 → 215.86 | 152.74 → 109.95 |
+| 100k ledger, usage | 133.59 → 119.93 | 180.22 → 158.68 | 136.11 → 109.46 |
+
+Keeping already boxed ledger rows reduced memory pressure. It did not remove
+parsing, filtering or routing work. The ordinary route was **slower** here;
+these measurements cannot isolate a single cause. With one remote history
+entry, clean and untracked lookup stayed at four and three Git invocations
+respectively and zero SSH calls. Clean 20k/100k file medians went from
+45.44/57.27 to 48.54/64.44 ms. Staged deletion followed by recreation must
+still use the more expensive comparison: the index alone cannot settle it.
+
+Re-run on Linux from a full checkout using two trusted release binaries.
+`git-bench.py` needs GNU time, strace, Git, tar and space for 100,000 temporary
+files. It makes a private repository, seeds records with `tests/fake/ssh.sh`,
+checks the displayed match, alternates arm order, and deletes its own fixture.
+The original comparison had 53 cases × 2 arms × (one trace + eight timings).
+
+```bash
+python3 -I scripts/git-bench.py --baseline "$OLD" --candidate "$NEW" \
+  --fixture 1326f1c0f876 --repeats 8 > git.jsonl
+python3 -I scripts/route-bench.py --baseline "$OLD" --candidate "$NEW" \
+  --repeats 10 > route.jsonl
+```
+
+## GPU contention and remote recovery
+
+[contention.csv](contention.csv) records 24 local rounds (1, 2, 4 or 8 requests,
+with and without CUDA, three repetitions), not 24 OMS routing decisions. The
+loopback Qwen4 service received at most four concurrent requests. The 90 short
+answers all passed. At eight requests, CUDA overlap reduced median throughput
+from 1,087 to 995 generated tokens/s; client wait p95 grew from 335 to 357 ms.
+Wait and time to first token are milliseconds. A sampled queue of zero can miss
+short waits. An overlapping time window does not prove simultaneous GPU kernels.
+The separate OMS load probe initially got an extra line, then passed 15/15 after
+clarifying the requested output format. These results do not measure rerouting.
+
+In a separate live Slurm CPU trial on `d4ff2a9b3094`, a one-second observer
+wait expired. Cancelling the local attach process preserved its partial output
+and an independent local calculation finished correctly. A fresh controller
+attached to the same job. Two retrievals matched the checksum and all 12 CPU
+references. The request retained four local jobs and one remote job, 15 ms
+preparation, 0 ms transfer (already present), 9 s remote execution. Manual
+retrieval time and GPU allocation were unknown. This was explicit control,
+not an autonomous hardware decision, preemption or remote GPU test.
+
+A second CPU job on the same build requeued **itself** once. The first
+allocation created an exclusive run directory and recorded its Slurm ID.
+The second accepted only `SLURM_RESTART_COUNT=1` and the identical ID before
+writing the result. The controller attached successfully and two checksum
+retrievals returned the expected integer. The final accounting row reported
+`0:00` at second precision. We did not observe every allocation's elapsed
+time. This is a real same-ID requeue, not a new submission, scheduler-induced
+preemption, or evidence of GPU-seconds.
+
+A **third** synthetic CPU job produced 16 MiB of deterministic bytes. Our first
+observer missed the disconnect window: it watched a plain run directory, not
+the attempt-specific directory. This was not counted as a recovery. We kept
+the first verified copy and repeated retrieval of the **same** result. After
+286,720 bytes were visible, the test interrupted only its own local OpenSSH
+child (PID, start time, parent, executable and private session checked, signal
+sent via pidfd). The controller reported reconnecting. The final bytes and Git
+blob checksum matched on two retrievals. This was a real interruption of the
+SSH client, not a host outage. The cutoff is an observation, not an assertion
+about the number of bytes on the wire or retained across the break.
+
+With isolated homes and a loopback model stand-in, Pi 1.10.0 and 1.12.0 each
+ran three trials closing Pi while a local command was running. Two successive
+reopens yielded one persisted notice per trial, no repeated job or model turn
+and no live process with the original PID and start time. Separately, a real
+`oms serve` with fake providers at `d4ff2a9b3094` completed 153 cycles over
+3,825 seconds with four restarts, four redeliveries before acknowledgement,
+no failures, no overruns and no processes killed by final cleanup. Peak sampled
+RSS was 35,108 KiB. This is not an operating-system reboot test.
+
+## Repeating a CPU measurement on another machine
+
+A one-CPU Slurm submission on build `56c981c24381` and a subsequent local
+replay used the same clean tree `2ed65cbe292b3049eee9a3da8c4225a20bc2548c`.
+The program recorded CPU model and Python version **inside** the allocation.
+Before replay we compared those fields to local observations: different CPU,
+same Python. The allocation used no GPU. The two reports used seed 41 and
+131,072 little-endian integers, with an independent closed-form check of the
+sum of squares. These were the SHA-256 digests, equal on both sides:
+
+| Item | Digest |
+| --- | --- |
+| [measure.sh](measure.sh) | `d24dcee70aeda243b130c82b9e5e0b24c85c65479f2a2bd530ea367775dac527` |
+| Input (524,288 bytes) | `7a49bad8b73bab8397961b9a01082a2c7530414c8156c5539e0ff75881ca9127` |
+| Decimal result, no newline | `255031922af49f24237c9e609784caf2f00f7f57fddeeca709fe2bca93624f50` |
+
+All four imported values had `value_source=report`. Both `exact` values were
+1, **not** the deliberately conflicting `999` on stdout. The two durations
+were 9,094,455 and 8,518,029 ns (one sample each). The explicit comparison
+returned `incomparable`, including a CPU mismatch. Equal results on this
+input are not evidence of a speedup. This is an opt-in report from the
+program, not automatic attestation of the full software environment.
+
+To repeat on Linux/x86, copy just `measure.sh` (executable) and a `.gitignore`
+containing `/out/` into a new repository. Commit those two files. From that
+repository, verify `git rev-parse 'HEAD^{tree}'` and the program digest before
+submitting. Use **only** an approved CPU partition on a registered machine.
+Run the remote command once, keeping its ID, and use that same ID for recovery.
+
+```bash
+oms on "$MACHINE" --submit --require program=python3 -- --partition="$CPU_PARTITION" \
+  --cpus-per-task=1 --ntasks=1 --mem=512M --time=00:01:00 measure.sh
+# Set ID to the returned OMS run ID. Check exit status and checksum.
+oms attach "$ID"
+oms attach "$ID" --get "out/$ID/report.json"
+measure() {
+  oms --json bench reproduction --metric exact:higher::quality \
+    --metric duration_ns:lower:ns:speed --pick program=identity.program_sha256 \
+    --pick output=identity.output_sha256 "$@"
+}
+measure --from "$ID" --meta "out/$ID/report.json"
+# Compare hardware, runtime and input before choosing to replay.
+measure --meta out/local/report.json -- ./measure.sh
+# Set LOCAL to the local_id returned above. Check status even on nonzero exit.
+oms --json bench reproduction --baseline "$ID" --candidate "$LOCAL" --target exact=min:1
+```
+
+## Code and rollback boundaries
+
+From `1326f1c0f876` through `bab5dc0fd87b`, Rust under `crates/*/src` grew
+from 62,497 to 63,659 newline characters across 93 files, and TypeScript under
+`extensions/pi/src` from 8,784 to 8,817 across 23 files, including inline tests
+and comments. Overall diff: 55 files, +3,179/−384, including tests and docs.
+No Cargo or npm manifest/lockfile changed. This is net growth, not a size win.
+
+| Removed duplication | Common rule | Deliberately retained |
+| --- | --- | --- |
+| Independent eligibility checks in displays and regression alerts | `Record::measured`, `judge` and `judge_pair` reject incomplete measurements; `assess_seeds` calls the existing comparison | Old single metrics remain readable. Incomplete groups cannot be promoted. |
+| Per-row eviction and partial reimports | `batches` validates and evicts a complete run/attempt group under the file lock | Unknown legacy group width does not establish completeness. |
+| Re-resolving a sent tree via a disposable commit | Reuse the recorded tree when the remote checkout was clean | Lookup remains for old jobs and directories without a recorded tree. |
+| A second scan of the report for each cited symbol location | One pass over each accepted report, then revalidate relevant file identities | No citation reuse across sessions, independent reviews or verifications. |
+| Separate project and user TOML source excerpts | `toml_error` reports the location without echoing the source line | Both project policy filenames remain effective. |
+
+To roll back code, first finish or reattach live work. Preserve the current
+settings, ledger and result directories. In a clean `oms/` branch revert the
+specific merge with `git revert -m 1 MERGE_SHA`, newest dependent merge first.
+Run `OMS_REQUIRE_BWRAP=1 scripts/check.sh`, `tests/compute.sh` and
+`git diff --check`, then use a reviewed PR. A source revert does not undo a
+submitted job, rewrite benchmark history, replace the installed CLI or remove
+user-owned packages. Test older readers on a **copy** of state before switching
+versions; do not truncate new records to fit an older binary.

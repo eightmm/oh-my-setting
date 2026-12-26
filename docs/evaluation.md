@@ -1100,6 +1100,8 @@ Neither OMS arm started a worker, so there is no adoption rate or measured
 parallel speedup. The 36 remote cells were excluded, not counted as failures
 or successes. The [per-family CSV](paired-144.csv) uses milliseconds and
 nearest-rank p95, with only 12 observations per arm per family.
+The [evidence directory](evidence/README.md) includes the sanitized individual
+rows, separate Git, routing and GPU trials, audit commands and rollback notes.
 
 | Arm | Replies | Input incl. cache | Cached | Output | Settlement p50 / p95 (s) | Total settlement (s) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

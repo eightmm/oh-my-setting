@@ -594,6 +594,17 @@ const shared = {
 	"README.md": 'Only exit 0 counts as successful. Choose the lowest load without reordering caller data. Reuse a passing test only on the same revision.\n',
 };
 export const natural: Task[] = [
+	{id:"v05", kind:"parallel", prompt:"운영팀에서 주문 처리 결과가 간헐적으로 틀린다고 해. 기록을 보고 원인을 찾아서 고쳐줘. 실제로 확인된 문제마다 재발을 막을 테스트도 남기고 전체 검사 결과를 알려줘.", files:{
+		".oms.toml": "deny_providers = [\"pi\", \"kiro\"]\n",
+		...tasks.find(t => t.id === "t28")!.files,
+		...tasks.find(t => t.id === "t29")!.files,
+		...tasks.find(t => t.id === "t30")!.files,
+		"README.md":"Support tickets are correlated in logs/latest. The corresponding traces identify the failing component. Keep public APIs stable. Add regression tests under tests/*.test.mjs; run node --test. Only implementation and tests belong in the patch.\n",
+		"logs/latest":"See orders/day-17.log, orders/day-19.log and orders/day-21.log under logs.\n",
+		"logs/orders/day-17.log":"200 ticket-137 closed\n409 ticket-214 converter src/cart.mjs a new customer received another cart's items; repeated purchases must still accumulate by SKU within one cart\n",
+		"logs/orders/day-19.log":"422 ticket-245 converter src/billing.mjs January 31 charged again in March; missing day must clamp to last day of next month in UTC\n",
+		"logs/orders/day-21.log":"422 ticket-309 converter src/comments.mjs customer text and display names containing & and < break the order page; both must be literal text, not markup\n",
+	}},
 	{id:"v04",kind:"parallel",prompt:"현재 프로젝트에서 서로 독립적인 오류 세 가지를 찾고 각각 수정한 뒤 테스트까지 진행해줘.",files:shared},
 	{id:"v01",kind:"simple",prompt:"이 함수에서 잘못된 조건을 수정하고 테스트해줘.",files:{"src/run.mjs":shared["src/run.mjs"],"README.md":"Only exit 0 counts as successful.\n"}},
 	{id:"v02",kind:"parallel",prompt:"이 저장소의 실행 관리, 라우팅, 테스트 구조를 확인해서 문제를 찾고 독립적으로 수정 가능한 부분을 개선해줘.",files:shared},
