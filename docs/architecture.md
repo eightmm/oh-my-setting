@@ -606,7 +606,7 @@ patches and paid approvals that wait for the user, and the last record of each b
 The full recap is on demand. After a successful Pi compaction, a local checkpoint
 of up to 4,000 UTF-8 bytes can accompany the projected summary: goal, stop rule,
 progress, open criteria and up to three checked criteria with run IDs, workspace,
-and up to ten live runs of this branch (including Slurm IDs where known). It
+and up to ten live runs of this branch. It
 also names up to five pending patches. Only results on this branch nominate
 patches; the core must still list each in this session, neither judged nor applied
 (`applied_at`; undoing the patch clears it). A patch put in with
@@ -1112,7 +1112,8 @@ look per machine (`cache.rs`).
 
 `~/.local/state/oms/runs/<id>/` holds `run.json` (atomic), `events.jsonl`
 (appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay, and
-apart from them the last 200 commands started elsewhere (none that still runs is dropped). For four
+apart from them the last 200 commands started elsewhere (none that still runs is dropped, and one whose named
+results are still to come only when 1,000 are kept). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless
 rejected. `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` what a start
@@ -1324,9 +1325,9 @@ What the core enforces:
   is refused, not taken for a subscription). A run that a used-up plan
   refuses waits for the reset as every queued run does; it is never paid instead. If the
   process that holds such a run ends, a core whose config could pay does not start it again:
-  it ends as interrupted, and the originating session is told why. A
-  remote job is only read from its record, which the existing follows update: a fire opens no
-  connection of its own.
+  it ends as interrupted, and the originating session is told why. An
+  `after_run` that waits for a remote run looks at its machine at most every four minutes, with the
+  reading that every session shares: with Pi closed nobody else would see its end.
 - The task is the stored words only. What an event said (check names, logs, comments) is never
   part of it. A CI event needs a pushed matching commit and a reading without a lookup error.
   A previous result kept for display during an outage cannot start work.
@@ -1363,7 +1364,8 @@ Who looks:
   `--collect`, which runs the tick 30 seconds after the last one ended. Nothing is installed:
   systemd forgets it at a reboot, and at logout unless the user lingers; the next core arms it
   again, and what fell due meanwhile fires once, late. OMS passes `systemd-run` the worker
-  base (`billing::unit_env`) without proxy settings, which can carry credentials. It passes
+  base (`billing::unit_env`) without proxy settings, which can carry credentials, and
+  `SSH_AUTH_SOCK`, so that a tick can look at a remote run. It passes
   no `pass_env`, login, metered key or `BASH_ENV`. This does not change the user manager's
   own environment or the proxy settings for direct handovers. One tick owns dispatch.
   It keeps waiting through a wake-up even if a worker's terminal status is already

@@ -99,6 +99,23 @@ fn a_run_took_as_long_as_one_clock_says() {
     assert_eq!(times(&record), (Some(895), Some(900), 5));
     record.ran((Some(5000), Some(4000)));
     assert_eq!(record.ended_at, None);
+    // Of an array from its first task to its last, else as long as Slurm says; what it last
+    // said of a job that got lost, or that still runs, is no end.
+    let elapsed = |text: &str| crate::slurm::Job {
+        elapsed: text.into(),
+        ..Default::default()
+    };
+    record.slurm = Some(Submitted {
+        rows: vec![elapsed("0:05"), elapsed("0:07")],
+        ..Submitted::default()
+    });
+    assert_eq!(record.ran_for(), Some(7));
+    record.ran((Some(5000), Some(5060)));
+    assert_eq!(record.ran_for(), Some(60));
+    for open in [Progress::Lost, Progress::Running] {
+        record.progress = open;
+        assert_eq!(record.ran_for(), None);
+    }
 }
 
 #[test]

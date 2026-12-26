@@ -449,7 +449,11 @@ function away(work: Work, machines: Machine[], theme: Paint, now: number, width?
 	const ending = progress.state === "ended" ? `exit ${progress.code}` : progress.state === "lost" ? "result unknown" : progress.state === "never" ? "never started" : progress.state;
 	const said = slurm && progress.state !== "never" ? flat(`${slurm.held ? "on hold" : slurm.state.toLowerCase()}${work.phase === "queued" && reason ? ` (${reason})` : ""}`) : failed ? ending : "";
 	const gpus = slurm?.rows.length === 1 && slurm.rows[0]?.gpus ? `${slurm.rows[0].gpus} GPU` : "";
-	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span((lives(work) ? now : work.seen_at) - work.started_at);
+	// By one clock: that machine's, without the time in a queue, where it said when that was.
+	const until = lives(work) ? slurm?.asked_at : work.ended_at;
+	const since = lives(work) ? now - work.seen_at : 0;
+	const took = until && work.began_at ? until - work.began_at + since : work.seen_at - work.started_at + since;
+	const age = quiet ? `${quiet}, seen ${span(now - work.seen_at)} ago` : span(took);
 	const prefix = `${theme.fg(color, icon)} ${middle(flat(work.machine), 16)}`;
 	const tail = [gpus, theme.fg(quiet ? "warning" : "muted", age)].filter(Boolean).join(" ");
 	const job = slurm ? `job ${flat(slurm.job ?? "?")}` : "";

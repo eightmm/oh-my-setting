@@ -1,7 +1,7 @@
 //! `oms storage` and `oms cleanup`: the copies of projects on the user's machines.
 use oms_core::{
-    bench::ago,
     config::{Config, Paths},
+    projects::ago,
     remote::{
         self, Collected,
         storage::{self, Asked, Copy, Place, Stage},

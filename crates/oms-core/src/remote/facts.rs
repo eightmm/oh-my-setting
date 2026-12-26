@@ -4,6 +4,7 @@
 use super::{Link, settled, word};
 use crate::{
     cache::{self, Reading},
+    cluster::span,
     config::Machine,
     scrub,
     slurm::{self, Gpus, Partition},
@@ -51,6 +52,21 @@ pub struct Card {
     pub memory_mb: Option<u64>,
     pub used_mb: Option<u64>,
     pub busy_percent: Option<u64>,
+}
+
+impl Card {
+    /// Its use, and by how much.
+    pub fn usage(&self) -> String {
+        let state = match self.free {
+            _ if self.divided => "divided into smaller ones (MIG)",
+            Some(true) => "free",
+            Some(false) => "in use",
+            None => "use unknown",
+        };
+        let memory = self.used_mb.map(|mb| format!(", {} used", gb(mb << 10)));
+        let busy = self.busy_percent.map(|p| format!(", {p}% busy"));
+        state.to_owned() + &memory.unwrap_or_default() + &busy.unwrap_or_default()
+    }
 }
 
 /// Whether so many kilobytes are `size` GB as memory is sold: a card of 24 GB says
@@ -264,6 +280,25 @@ impl Facts {
         all.into_iter().map(line).collect()
     }
 
+    /// What to know before building with a toolkit that is newer than the driver there: by
+    /// default it leaves kernels for a new GPU to the driver, which refuses them at launch.
+    fn too_new(&self, toolkit: &str) -> &'static str {
+        let version = |text: &str| {
+            let mut parts = text.split(['.', ' ']).map(|n| n.parse::<u32>().ok());
+            Some((parts.next()??, parts.next()??))
+        };
+        let runs = self.driver_cuda.as_deref().and_then(version);
+        match version(toolkit).zip(runs) {
+            Some((kit, runs)) if kit.0 > runs.0 => {
+                ", for a newer driver than this one: what it builds does not run on these GPUs"
+            }
+            Some((kit, runs)) if kit > runs => {
+                ", newer than this driver runs: build on that GPU with `nvcc -arch=native`, as PTX is refused"
+            }
+            _ => "",
+        }
+    }
+
     /// The machine in a few words, of what seldom changes.
     pub fn brief(&self) -> String {
         let mut out = Vec::new();
@@ -315,24 +350,18 @@ impl Facts {
         let detail = self.gpu_detail.as_deref().unwrap_or("no reason given");
         out.push(match self.gpu {
             GpuState::Works => {
+                let kinds = self.kinds();
+                // Its name where another kind begins.
+                let mut last = self.cards.first().filter(|_| kinds.len() < 2);
                 let used = self.cards.iter().map(|c| {
-                    let state = match c.free {
-                        _ if c.divided => "divided into smaller ones (MIG)",
-                        Some(true) => "free",
-                        Some(false) => "in use",
-                        None => "use unknown",
-                    };
-                    let memory = c.used_mb.map(|mb| format!(", {} used", gb(mb << 10)));
-                    let busy = c.busy_percent.map(|p| format!(", {p}% busy"));
-                    format!(
-                        "{state}{}{}",
-                        memory.unwrap_or_default(),
-                        busy.unwrap_or_default()
-                    )
+                    let same = last.replace(c).is_some_and(|l| l.name == c.name);
+                    let name = if same { "" } else { &c.name };
+                    let colon = if same { "" } else { ": " };
+                    format!("{name}{colon}{}", c.usage())
                 });
                 format!(
                     "GPU {}, driver {} (runs CUDA up to {}); {}{}",
-                    self.kinds().join(", "),
+                    kinds.join(", "),
                     self.driver.clone().unwrap_or_else(unknown),
                     self.driver_cuda.clone().unwrap_or_else(unknown),
                     used.collect::<Vec<_>>().join(" | "),
@@ -348,7 +377,10 @@ impl Facts {
             None => out.push("its programs are unknown".into()),
             Some(tools) => {
                 out.push(match tools.get("nvcc") {
-                    Some(v) => format!("CUDA toolkit {}", v.clone().unwrap_or_else(unknown)),
+                    Some(v) => {
+                        let v = v.clone().unwrap_or_else(unknown);
+                        format!("CUDA toolkit {v}{}", self.too_new(&v))
+                    }
                     None => "no CUDA toolkit found".into(),
                 });
                 let tools = tools.iter().filter(|(name, _)| *name != "nvcc");
@@ -421,10 +453,7 @@ impl Facts {
 pub fn ago(secs: i64) -> String {
     match secs {
         ..=1 => "now".into(),
-        2..=119 => format!("{secs} s ago"),
-        120..=7199 => format!("{} min ago", secs / 60),
-        7200..=172_799 => format!("{} h ago", secs / 3600),
-        _ => format!("{} days ago", secs / 86_400),
+        _ => format!("{} ago", span(secs)),
     }
 }
 
@@ -593,7 +622,7 @@ mod tests {
         for part in [
             "CPU unknown: unknown cores, 8 threads, load unknown",
             "memory unknown, available unknown",
-            "driver 550.1 (runs CUDA up to 12.4); in use, 1.0 GB used, 7% busy | free, 0.0 GB used | free, 0.0 GB used, 0% busy | use unknown, 22 GB used, 0% busy",
+            "driver 550.1 (runs CUDA up to 12.4); NVIDIA A100: in use, 1.0 GB used, 7% busy | free, 0.0 GB used | RTX 6000: free, 0.0 GB used, 0% busy | use unknown, 22 GB used, 0% busy",
             "no CUDA toolkit found",
             "data is not there",
             "datasets: a@1 says it is version v1; b@2 is there, version not checked; c@3 cannot be read; d@4: its VERSION names none",
