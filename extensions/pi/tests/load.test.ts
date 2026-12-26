@@ -743,6 +743,51 @@ test("a background command goes through the same gate as any bash call and repor
 	}
 });
 
+test("after Pi closes, a fresh Pi recovers one job notice without restarting it or the model", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, turn => turn === 1
+		? [["bash", { command: "echo $$ >> started; echo partial; exec sleep 45", background: true }]] : "done");
+	const dir = join(r.home, "sessions");
+	const launch = (...more: string[]) => start(r.repo, "--model", "local/local", "--session-dir", dir, ...more);
+	let session = launch();
+	try {
+		session.send({ id: "1", type: "prompt", message: "start the long local job" });
+		await session.until(/"type":"agent_settled"/);
+		const started = join(r.repo, "started");
+		await until("job to start", () => existsSync(started) && !!readFileSync(started, "utf8").trim());
+		const pid = readFileSync(started, "utf8").trim();
+		assert.match(pid, /^\d+$/);
+		const jobStart = () => {
+			try {
+				const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)?.split(" ");
+				return fields?.[0] === "Z" ? undefined : fields?.[19];
+			} catch { return undefined; }
+		};
+		const birth = jobStart();
+		if (process.platform === "linux") assert.ok(birth);
+		const saved = join(dir, readdirSync(dir)[0]!);
+		const receipts = () => readFileSync(saved, "utf8").trim().split("\n").map(l => JSON.parse(l)).filter(e => e.type === "custom_message" && e.customType === "oms-result");
+		const pending = () => JSON.parse(readFileSync(join(r.home, ".local/state/oms/requests.json"), "utf8"))[0].pending;
+		assert.equal(receipts().length, 0);
+		await session.stop();
+		const count = requests.length;
+		session = launch("--session", saved);
+		await until("one interrupted job result on reopening", () => receipts().length > 0);
+		assert.match(receipts()[0].details.runs[0].status, /^(interrupted|cancelled)$/);
+		await session.stop();
+		session = launch("--session", saved);
+		await until("reopened Pi acknowledges the existing receipt", () => !pending());
+		if (birth) await until("no surviving command", () => jobStart() !== birth);
+		assert.equal(receipts().length, 1);
+		assert.equal(readFileSync(started, "utf8").trim(), pid);
+		assert.equal(requests.length, count);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("a first reminder reaches real Pi without listing schedules and is acknowledged from the session", async () => {
 	const r = rig();
 	const { requests, close } = await model(r.home, (turn) => {
