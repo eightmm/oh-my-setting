@@ -67,7 +67,9 @@ age, and load, free memory and free GPUs as they were `then`; the command then e
 exit code 1. `fresh` in the JSON says which part still counts: hardware for a day, programs
 for 6 hours, room for 5 minutes, the rest for a minute. `oms machines` alone never connects.
 
-`oms --json machines` lists registrations and running jobs, `oms --json machines lab`
+`oms machines` also lists the last ten runs of the project you are in: machine, how it ended, age,
+the code (`the files here now` when nothing changed since) and where its results are here.
+`oms --json machines` has them as `ended`, beside registrations and `running`; `oms --json machines lab`
 returns `facts` with one field for each thing above, and `description` with the lines of the text.
 
 A project keeps its code off some or all of them in `.oms.toml`. Denials in
@@ -77,7 +79,7 @@ A project keeps its code off some or all of them in `.oms.toml`. Denials in
 ## Running something there
 
 ```bash
-oms machines                        # what is registered, its state, what runs there
+oms machines                        # what is registered, what runs there, this project's earlier runs
 oms machines lab                    # connects: hardware, programs, room, free GPUs by partition
 oms machines --discover             # the devices of your Tailscale network, none of them contacted
 oms on lab -- make test             # runs there, output and exit code come back
@@ -99,18 +101,37 @@ New files Git does not ignore go along; those that look private, such as `.env`,
 named. So does your edit of a tracked `.env` (also `.env.sh`) or key file: its committed text goes. Data,
 environments and everything ignored stay where they are: use `$OMS_DATA`.
 Submodules arrive empty and Git LFS files as pointers. The code goes over SSH to your machine only,
-never through a hosting service.
+never through a hosting service. A project is known by the path of its Git directory: moved or cloned
+anew, it begins without earlier runs and with a new copy there.
 
 **Data stays where it is.** OMS copies none. `--data SET@VERSION` takes a dataset registered for that
 machine, looks before anything begins whether it can be read there, and puts its place into `$OMS_DATASET` and
 its name into `$OMS_DATASET_ID`. When the dataset has a file `VERSION`, its first line must be the version you
 asked for, or nothing starts; an empty or unreadable one starts nothing either. Without that file the run is recorded as `version not checked`. For a Slurm job
 the login node looks, so the path must be the same on the compute nodes. Records and
-benchmarks keep the name.
+benchmarks keep the name. Runs of the same commit with another dataset or version get another copy of the
+code, so what a project prepares beside its code from one is not taken for the other.
+
+**What a run prepares** can serve the next one. OMS keeps no such cache; a project does, in a directory that
+outlives the copy of the code, such as `$OMS_SCRATCH`:
+
+```bash
+key=$({ cat "$OMS_DATASET/VERSION" prepare.py; echo "$SETTINGS"; } | sha256sum | cut -c1-16)
+kept=${OMS_SCRATCH:?}/my-repo/$key
+[ -d "$kept" ] || {             # whole or not there: a run that breaks leaves only its own .part
+    part=$kept.part.$OMS_RUN; mkdir -p "$part"
+    python prepare.py "$OMS_DATASET" "$part" || exit
+    mv -T "$part" "$kept" 2>/dev/null || [ -d "$kept" ] || exit     # another run may have been first
+}
+python train.py "$kept"
+```
+
+The key holds all that changes the result: the dataset's version, the program and its settings. A tried
+example is [`tests/fixtures/compute`](../tests/fixtures/compute/README.md).
 
 **Results come here once.** `attach ID --get PATTERN` fetches files of a run into
 `~/.local/state/oms/remote/files/`, in a directory for each run (and for each time Slurm ran it), and prints that
-directory. A transfer that breaks goes on where it stopped, a file gets its name only when it is whole, and
+directory. `oms machines`, `attach ID` and the agent say where they are, also without the machine. A transfer that breaks goes on where it stopped, a file gets its name only when it is whole, and
 where Git is here its checksum must be that of the file there. A file that came is not sent again and never
 replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
 directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
@@ -119,6 +140,7 @@ or the agent looks and finds it ended. What did not come then is tried again for
 Files that were there before the run got its copy do not come. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
 nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. More than 10 GB
 of fetched files here stop this, not `--get`. OMS deletes none of them; `oms storage` says how many there are.
+What you delete after the output was read does not come back by itself; `attach ID --get PATTERN` fetches it.
 
 Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
 not finished with, whose output was not read here yet, whose named results are not
@@ -200,7 +222,8 @@ OMS looks at its jobs with one connection and one `squeue` per cluster, at most 
 while any of them lives, once for all sessions, and not at all otherwise. A submission that got no answer
 takes a connection of its own to settle. A job `squeue`
 has forgotten is looked up in the accounting; without accounting it ends as `lost`, not as
-failed, and while the accounting is out of reach it stays open. For an array, OMS
+failed, and while the accounting is out of reach it stays open. Of a failed job `attach` shows the end of its
+log and of its error file, when `--error` gave it one. For an array, OMS
 remembers observed task indices across restarts, even when the display retains only
 20 rows. A new or duplicate task cannot stand in for a missing one. Even a failed
 task cannot establish that its missing siblings ended. While `squeue` still lists
@@ -253,7 +276,10 @@ different models on one node as the same GPU. On a machine without Slurm, what i
 not count, as nothing queues there, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
 then exclusions. Within a tier it prefers enough free now, then a machine
 whose data was checked, then one where it is only registered, then more free GPUs (or processors)
-and finally the machine name. A busy partition may still fit later. This computer is not listed.
+and finally the machine name. A busy partition may still fit later. This computer is not listed, which the
+answer says. Each line also has what you and OMS know of the machine: your `notes`, the project's use of it, room
+in `root` and `scratch`, the commands of OMS that run there now, whose GPU use may only begin, and the last run
+of this project there with how long it took. OMS estimates no waiting or running time.
 
 `--gpu-type` is the name Slurm gives it, or words of the card's name elsewhere: `a100`, `rtx3090`.
 
@@ -303,8 +329,9 @@ since a metric at the top may share a condition's name: `dataset.name`, `dataset
 `configuration.batch_size` and `configuration.evaluation_budget`. `--pick KEY=a.b.c` takes any
 other field. Values are compared as text, with case ignored. A file that is empty or cut off, has
 `NaN` in the metric or a condition, or that the run did not write (its time, size and inode are
-as before), gives no value, no conditions and exit code 1. With `--from`, fetch the file first with
-`attach ID --get PATH`; only its conditions count then, since OMS cannot tell which run wrote it.
+as before), gives no value, no conditions and exit code 1. With `--from ID`, FILE is what came
+of that run, by itself or with `attach ID --get FILE`, named as it is there. Its number counts when no other
+run can have written it, as in `out/$OMS_RUN/`; otherwise only its conditions do, and OMS says so.
 Reading the same run again replaces its record.
 
 ```bash

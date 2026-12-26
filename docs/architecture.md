@@ -606,7 +606,7 @@ patches and paid approvals that wait for the user, and the last record of each b
 The full recap is on demand. After a successful Pi compaction, a local checkpoint
 of up to 4,000 UTF-8 bytes can accompany the projected summary: goal, stop rule,
 progress, open criteria and up to three checked criteria with run IDs, workspace,
-and up to ten live runs of this branch (including Slurm IDs where known). It
+and up to ten live runs of this branch. It
 also names up to five pending patches. Only results on this branch nominate
 patches; the core must still list each in this session, neither judged nor applied
 (`applied_at`; undoing the patch clears it). A patch put in with
@@ -1317,9 +1317,9 @@ What the core enforces:
   is refused, not taken for a subscription). A run that a used-up plan
   refuses waits for the reset as every queued run does; it is never paid instead. If the
   process that holds such a run ends, a core whose config could pay does not start it again:
-  it ends as interrupted, and the originating session is told why. A
-  remote job is only read from its record, which the existing follows update: a fire opens no
-  connection of its own.
+  it ends as interrupted, and the originating session is told why. An
+  `after_run` that waits for a remote run looks at its machine at most every two minutes, with the
+  reading that every session shares: with Pi closed nobody else would see its end.
 - The task is the stored words only. What an event said (check names, logs, comments) is never
   part of it. A CI event needs a pushed matching commit and a reading without a lookup error.
   A previous result kept for display during an outage cannot start work.

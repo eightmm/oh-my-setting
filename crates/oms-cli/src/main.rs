@@ -201,7 +201,7 @@ enum Command {
     /// runs compare. `bench NAME` lists the records, `bench` the benchmarks. It ends with
     /// the command's exit code, or 1 if it gave no number.
     Bench(bench::Bench),
-    /// Your other machines, and the commands that run there.
+    /// Your other machines, what runs there, and the last runs of this project with where their results are.
     Machines {
         /// Connect to this one and say what it has: processors, memory, GPUs, programs,
         /// room and, with Slurm, its partitions. What it said in the last minute will do.
