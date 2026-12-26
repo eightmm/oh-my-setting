@@ -85,6 +85,21 @@ tokens respectively. They are large even for brief findings. There is no
 matched single-agent run, so no estimate of productivity gain or attribution
 of these costs to the separate 144-cell evaluation.
 
+### Review coverage on a real pull request
+
+For [#1163](https://github.com/eightmm/oh-my-setting/pull/1163), a read-only
+Claude review on build `56c981c24381` used the explicit GitHub range
+`7af390b643b4...bab5dc0fd87b`. The target and base in the route matched.
+`oms result ID --files 1` supplied 20 changed paths and all 54 hunk coordinates,
+including the last two hunks in `tests/install.sh`. We compared each path and
+coordinate with Git. An initial check incorrectly expected the pathname at the
+end of each line; the tab-separated hunk column follows it. That check was
+corrected without another worker call. One tool invocation was recorded, but
+its exact read set was not. The worker cited notices at lines 9, 161 and 180
+of `scripts/install.sh`; those matched the source. It did **not** attest to
+reading every file. Input was 82,083 tokens, including 43,602 cached, for a
+narrow review. No full-coverage claim or efficiency win follows from this.
+
 ## History and routing costs
 
 [v06-git.csv](v06-git.csv) and [v06-route.csv](v06-route.csv) compare release
@@ -161,6 +176,15 @@ sent via pidfd). The controller reported reconnecting. The final bytes and Git
 blob checksum matched on two retrievals. This was a real interruption of the
 SSH client, not a host outage. The cutoff is an observation, not an assertion
 about the number of bytes on the wire or retained across the break.
+
+With isolated homes and a loopback model stand-in, Pi 1.10.0 and 1.12.0 each
+ran three trials closing Pi while a local command was running. Two successive
+reopens yielded one persisted notice per trial, no repeated job or model turn
+and no live process with the original PID and start time. Separately, a real
+`oms serve` with fake providers at `d4ff2a9b3094` completed 153 cycles over
+3,825 seconds with four restarts, four redeliveries before acknowledgement,
+no failures, no overruns and no processes killed by final cleanup. Peak sampled
+RSS was 35,108 KiB. This is not an operating-system reboot test.
 
 ## Code and rollback boundaries
 
