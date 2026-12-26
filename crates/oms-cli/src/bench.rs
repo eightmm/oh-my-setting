@@ -162,7 +162,7 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
                 "--metric needs a command after -- or --from ID",
             ));
         }
-        None => here(&cwd, &store, &args, &name).await?,
+        None => here(&cwd, &store, &args, &name, json).await?,
     };
     record.repository = Some(project);
     record.source = Some(cwd);
@@ -230,6 +230,9 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
         for line in bench::compare(&earlier, row).lines() {
             eprintln!("[{line}]");
         }
+    }
+    if json {
+        say!("{:#}", serde_json::json!(rows));
     }
     Ok(ExitCode::from(u8::try_from(exit).unwrap_or(1)))
 }
@@ -302,6 +305,7 @@ async fn here(
     store: &Store,
     args: &Bench,
     name: &str,
+    json: bool,
 ) -> Result<(Record, Tail)> {
     let line = remote::line(&args.command);
     let (head, changed, tree) = bench::identify(cwd, store).await?;
@@ -316,9 +320,16 @@ async fn here(
         return Err(Failure::invalid("the command's output cannot be read"));
     };
     let tail = RefCell::new(Tail::default());
+    // Reserve stdout for the measured rows in JSON mode. Tail still knows
+    // which stream each byte came from when parsing a single metric.
+    let output: &mut dyn Write = if json {
+        &mut std::io::stderr()
+    } else {
+        &mut std::io::stdout()
+    };
     let (status, ..) = tokio::join!(
         child.wait(),
-        pump(out, std::io::stdout(), &tail, false),
+        pump(out, output, &tail, false),
         pump(err, std::io::stderr(), &tail, true)
     );
     let status = status?;
