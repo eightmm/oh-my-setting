@@ -512,7 +512,12 @@ fn a_command_is_ended_when_asked_and_its_files_are_brought() {
 /// Notes what is read of a file there, and with ~/hang stops in the middle of it.
 const TAIL: &str = "#!/bin/sh
 echo \"$*\" >>\"$HOME/tails\"
-[ ! -e \"$HOME/hang\" ] || { /usr/bin/tail \"$@\" | head -c 294912; exec sleep 600; }
+[ ! -e \"$HOME/hang\" ] || {
+  /usr/bin/tail \"$@\" | head -c 280003
+  n=0
+  while [ -e \"$HOME/hang\" ] && [ $n -lt 90 ]; do sleep 1; n=$((n+1)); done
+  exit 1
+}
 exec /usr/bin/tail \"$@\"
 ";
 fn fetched(rig: &Rig, id: &str, paths: &[&str]) -> (Output, Value) {
@@ -602,9 +607,12 @@ fn a_fetch_goes_on_where_it_was_cut_and_checks_what_came() {
     let mut here = rig.command();
     here.args(["attach", &id, "--get", "other"]);
     let mut here = here.spawn().unwrap();
-    let half = || fs::read(kept(".part/1")).map_or(0, |b| b.len());
-    // The end of a line may be the start of a word for this side, and waits.
-    eventually("some of it came", || half() == 294_911);
+    let partial = kept(".part/1");
+    // Pipes, head and the transport can all hold back bytes. Kill only
+    // after a meaningful prefix arrived; the durable offset is checked below.
+    eventually("some of it came", || {
+        fs::metadata(&partial).is_ok_and(|m| m.len() >= 128 * 1024)
+    });
     let second = rig.cli(&["attach", &id, "--get", "crlf"]);
     assert!(
         err(&second).contains("another fetch") && !second.status.success(),
@@ -613,10 +621,15 @@ fn a_fetch_goes_on_where_it_was_cut_and_checks_what_came() {
     here.kill().unwrap();
     here.wait().unwrap();
     assert!(!kept("/other").exists());
+    let prefix = fs::read(&partial).unwrap();
+    assert!((128 * 1024..=280_003).contains(&prefix.len()));
+    assert!(whole.as_bytes()[12..].starts_with(&prefix));
     fs::remove_file(rig.home.join("far/hang")).unwrap();
     let (got, all) = fetched(&rig, &id, &["other"]);
     assert!(got.status.success(), "{got:?}");
-    assert!(tails().ends_with("-c +294912 -- other\n"), "{}", tails());
+    let resume = format!("-c +{} -- other\n", prefix.len() + 1);
+    assert!(tails().ends_with(&resume), "{}", tails());
+    assert_eq!(file(&all, "other")["level"], "checksum");
     assert!(came(&all, "other") == whole[12..]);
 
     // What came is not what Git there names: once more, and then it is no file here.
