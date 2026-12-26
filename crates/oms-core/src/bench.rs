@@ -523,7 +523,7 @@ pub async fn matching<'a>(
     // An ordinary new file also rules out HEAD. Check paths relative to the
     // repository root and defer private files and large skipped inputs to identify.
     if commits.iter().all(|c| *c == head)
-        && changed().any(|s| s.starts_with("? "))
+        && changed().all(|s| s.starts_with("? "))
         && let Some(root) = workspace::root(cwd).await
         && changed().filter_map(|s| s.strip_prefix("? ")).any(|name| {
             !workspace::private(name)

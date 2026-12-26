@@ -2018,6 +2018,9 @@ fn named_results_come_back_and_their_copy_waits() {
     assert!(current(), "an edit undid the staged change");
     assert_eq!(rig.git(&["write-tree"]), index);
     rig.git(&["add", "a.txt"]);
+    rig.git(&["rm", "--cached", "a.txt"]);
+    assert!(current(), "removed from the index but still on disk");
+    rig.git(&["add", "a.txt"]);
     let linked = rig.home.join("linked");
     rig.git(&[
         "worktree",
