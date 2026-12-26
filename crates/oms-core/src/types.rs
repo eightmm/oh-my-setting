@@ -288,6 +288,9 @@ impl Requirements {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunRequest {
+    /// Opaque identity shared by the main turns and workers of one user request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_root: Option<String>,
     #[serde(default, skip_serializing_if = "Requirements::empty")]
     pub requirements: Requirements,
     pub action: Action,
@@ -372,6 +375,9 @@ impl RunRequest {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct JobRequest {
+    /// Opaque identity shared by the main turns and workers of one user request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_root: Option<String>,
     pub command: String,
     /// Only the automatic, once-per-turn check. Ordinary jobs remain repeatable.
     pub goal_check: Option<crate::goal::CheckTurn>,
@@ -580,6 +586,9 @@ pub struct Verified {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RunRecord {
+    /// Opaque identity shared by the main turns and workers of one user request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_root: Option<String>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_kind: Option<String>,
@@ -701,6 +710,7 @@ impl RunRecord {
     /// A record that has only begun: queued, with nothing learned yet.
     pub fn new(id: String, action: Action, mode: Mode, task: String, cwd: String) -> Self {
         Self {
+            request_root: None,
             id,
             action,
             mode,

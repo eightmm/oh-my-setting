@@ -1,7 +1,8 @@
-//! What runs and plan readings were, kept apart from the runs themselves, which go after
-//! `keep_runs`: one line per ended run and per verdict, and one per reading of a plan
-//! that changed. Ids, names of logins and models, kinds, counts and times only: no task,
+//! The usage ledger outlives `keep_runs`. One line per completed run, verdict,
+//! main turn, measured attempt and changed plan reading. Ids, names of logins and models, kinds, counts and times only: no task,
 //! report, path, account or provider message, so nothing a secret could hide in.
+pub mod request;
+
 use crate::{
     quota::Quota,
     store::Store,
@@ -28,6 +29,14 @@ pub const WEEK: i64 = 7 * 86_400;
 #[serde(tag = "row", rename_all = "snake_case")]
 enum Row {
     Run(Ran),
+    Turn(request::Turn),
+    Attempt {
+        request_root: String,
+        id: String,
+        number: usize,
+        provider: Option<String>,
+        usage: Option<Usage>,
+    },
     Verdict {
         id: String,
         at: i64,
@@ -56,6 +65,12 @@ struct Ran {
     #[serde(flatten, skip_serializing)]
     _extensions: serde::de::IgnoredAny,
     id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_root: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    continues: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    of: Option<String>,
     /// The login's name in OMS, such as `codex-work`; never the account behind it.
     login: String,
     provider: Box<str>,
@@ -98,10 +113,11 @@ fn place(store: &Store, name: &str) -> PathBuf {
 }
 
 /// Hold the same lock through rotation and append, including across Pi sessions.
-fn record(store: &Store, row: &Row) {
-    if let Ok(_guard) = store.hold("usage-runs.lock", "is recording usage") {
-        append(&place(store, "runs.jsonl"), row);
-    }
+fn record(store: &Store, row: &Row) -> bool {
+    let Ok(_guard) = store.hold("usage-runs.lock", "is recording usage") else {
+        return false;
+    };
+    append(&place(store, "runs.jsonl"), row)
 }
 
 fn append(file: &Path, row: &impl Serialize) -> bool {
@@ -211,10 +227,14 @@ fn family(kind: &str) -> String {
 
 /// An agent's run that ended, by the login and provider that ran it last.
 pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
-    let (Some(login), Some(finished)) = (&run.provider, run.finished_at) else {
+    let Some(finished) = run.finished_at else {
         return;
     };
-    if matches!(run.action, Action::Job | Action::Remote) || run.status.is_live() {
+    if run.status.is_live() || run.action == Action::Remote {
+        return;
+    }
+    // Keep jobs in a request's history only. They consume no model tokens.
+    if run.request_root.is_none() && (run.action == Action::Job || run.provider.is_none()) {
         return;
     }
     let usage = run.usage.clone().unwrap_or_default();
@@ -222,7 +242,10 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         _tag: serde::de::IgnoredAny,
         _extensions: serde::de::IgnoredAny,
         id: run.id.clone(),
-        login: login.clone(),
+        request_root: run.request_root.clone(),
+        continues: run.continues.clone(),
+        of: run.of.clone(),
+        login: run.provider.clone().unwrap_or_default(),
         provider: provider.into(),
         // Names only: a provider's own text could carry anything.
         model: [&run.served_model, &run.model]
@@ -402,6 +425,8 @@ pub struct Trend {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct Summary {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub request: Option<request::Summary>,
     pub since: i64,
     pub by: By,
     /// Counted from OMS's own records of runs that ended.
@@ -414,21 +439,29 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdi
     let mut runs: HashMap<String, Ran> = HashMap::new();
     let mut verdicts: HashMap<String, Verdict> = HashMap::new();
     let mut applied: HashSet<String> = HashSet::new();
-    lines(&place(store, "runs.jsonl"), |text| match Row::parse(text) {
-        // A run settled twice, as after a recovery, counts once, as it was last.
-        // Its ID is only the key until every row is read.
-        Some(Row::Run(mut r)) if r.finished >= since => {
-            runs.insert(std::mem::take(&mut r.id), r);
+    lines(&place(store, "runs.jsonl"), |text| {
+        // Main turns and attempts never enter worker route history.
+        if text.starts_with(r#"{"row":"turn","#) || text.starts_with(r#"{"row":"attempt","#) {
+            return;
         }
-        Some(Row::Run(_)) | None => {}
-        Some(Row::Verdict { id, verdict, .. }) => {
-            verdicts.insert(id, verdict);
-        }
-        Some(Row::Applied { id, .. }) => {
-            applied.insert(id);
-        }
-        Some(Row::Undone { id, .. }) => {
-            applied.remove(&id);
+        match Row::parse(text) {
+            // A run settled twice, as after a recovery, counts once, as it was last.
+            // Its ID is only the key until every row is read.
+            Some(Row::Run(mut r))
+                if r.finished >= since && r.action != Action::Job && !r.login.is_empty() =>
+            {
+                runs.insert(std::mem::take(&mut r.id), r);
+            }
+            Some(Row::Run(_) | Row::Turn(_) | Row::Attempt { .. }) | None => {}
+            Some(Row::Verdict { id, verdict, .. }) => {
+                verdicts.insert(id, verdict);
+            }
+            Some(Row::Applied { id, .. }) => {
+                applied.insert(id);
+            }
+            Some(Row::Undone { id, .. }) => {
+                applied.remove(&id);
+            }
         }
     });
     runs.into_iter().map(move |(id, mut r)| {
@@ -885,6 +918,7 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
         }
     });
     Summary {
+        request: None,
         since,
         by,
         groups,
@@ -900,6 +934,9 @@ pub fn text(s: &Summary) -> String {
     let by = serde_json::to_value(s.by).ok();
     let by = by.as_ref().and_then(|v| v.as_str()).unwrap_or("provider");
     let mut out = Vec::new();
+    if let Some(summary) = &s.request {
+        out.push(summary.text());
+    }
     if s.groups.is_empty() {
         out.push(format!("No agent runs ended in the last {days} days."));
     } else {

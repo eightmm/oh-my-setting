@@ -345,6 +345,9 @@ impl Manager {
         me: Option<&str>,
     ) -> Result<Resume> {
         let mut old = self.get(id)?;
+        if req.request_root.is_none() {
+            req.request_root.clone_from(&old.request_root);
+        }
         req.requirements.inherit_locality(&old)?;
         if old.action == Action::Job {
             return Err(Failure::invalid(format!("run {id} is a command, no agent")));
@@ -496,7 +499,11 @@ impl Manager {
         }
         let task = scrub::redact(&req.task).into_owned();
         let (id, cwd) = (self.store.new_id()?, req.cwd.clone());
+        if let Some(root) = req.request_root.as_deref() {
+            crate::usage::request::validate(root)?;
+        }
         Ok(RunRecord {
+            request_root: req.request_root.clone(),
             session: req.session.clone(),
             owner: self.me.clone(),
             of: req.of.clone(),

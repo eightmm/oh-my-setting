@@ -16,6 +16,7 @@ import { Hud, type HudHeight, type HudMode } from "./hud.ts";
 import { installFooter } from "./footer.ts";
 import { allowed, describe, guard, inspect } from "./main.ts";
 import { handoff } from "./handoff.ts";
+import { meter } from "./usage.ts";
 import { memory } from "./memory.ts";
 import { type Deferred, nextPrompt, waits } from "./notify.ts";
 import { schedules } from "./schedule.ts";
@@ -174,6 +175,7 @@ export default function oms(pi: ExtensionAPI): void {
 			context?.ui.notify(`${count} agent run(s) of an earlier session were interrupted; /oms agents lists them.`, "warning"),
 	};
 	const core = kept?.core ?? new Core(listener);
+	const usage = meter(pi, core);
 	let told = false;
 	// A core of another protocol, kept over /reload, only finishes what it has.
 	const stale = !!kept && kept.protocol !== PROTOCOL_VERSION;
@@ -402,6 +404,7 @@ export default function oms(pi: ExtensionAPI): void {
 			announce(run.id, leaf);
 		},
 		() => [...live.values()].filter((run) => run.action === "job" && isLive(run)),
+		usage.root,
 	);
 
 	/** Files of a job's repository that changed while it ran, by it or by other work. */
@@ -552,6 +555,7 @@ export default function oms(pi: ExtensionAPI): void {
 	}
 
 	const base = (ctx: ExtensionContext) => ({
+		request_root: usage.root(),
 		cwd: ctx.cwd,
 		session: ctx.sessionManager.getSessionId(),
 		accounts: Object.values(accounts),
@@ -575,7 +579,7 @@ export default function oms(pi: ExtensionAPI): void {
 			"Other agents. They see only task: give goal, paths, constraints; check their claims. review: changes since base or uncommitted. " +
 			"background: a message brings the result. cancel also stops jobs.",
 		promptGuidelines: [
-			"Do small or sequential work yourself. In a larger task, also unasked, give parts that stand alone (exploring, another module, a second review) to oms_agents in the background and work on the rest meanwhile. Omit provider unless the user names one.",
+			"Do small or sequential work yourself. For larger tasks, consider oms_agents for independent work as it emerges. Work in parallel with background agents. Omit provider unless named.",
 		],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
@@ -789,7 +793,7 @@ export default function oms(pi: ExtensionAPI): void {
 		return { ...text(format.group(report)), details: { id, state: report.group.status, next_actions: steps } };
 	}
 
-	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh });
+	const { status: statusTool, machines: machinesTool } = status(pi, { core, owner, paid: consent, base, fresh, recent: usage.recent });
 
 	async function result(id: string, { transcript, offset, verdict }: { transcript?: boolean; offset?: number; verdict?: Verdict }) {
 		if (verdict) await core.call("agent.verdict", { id, verdict });
@@ -832,6 +836,42 @@ export default function oms(pi: ExtensionAPI): void {
 		return [...live.values()].filter((r) => owner(r) === session && !away.has(r.id));
 	}
 
+	// On an already necessary next turn, show what can be reconsidered. Never
+	// request a turn, include worker text or ask for another status poll here.
+	const opened = new Set<string>();
+	const mentioned = new Set<string>();
+	function reset() {
+		opened.clear();
+		mentioned.clear();
+	}
+	pi.on("session_tree", reset);
+	pi.on("before_agent_start", ({ messageType }) => {
+		if (messageType === "user") reset();
+	});
+	pi.on("turn_end", ({ message, toolResults, entries, outcome }, ctx) => {
+		if (outcome !== "completed" || !toolResults?.length || message.role !== "assistant" || ctx.signal?.aborted) return;
+		const successful = new Set(toolResults.filter((r) => !r.isError).map((r) => r.toolCallId));
+		for (const call of message.content) {
+			if (opened.size === 3) break;
+			if (call.type === "toolCall" && call.name === "read" && successful.has(call.id) && typeof call.arguments.path === "string")
+				opened.add(call.arguments.path.slice(0, 512));
+		}
+		const running = onBranch(ctx.sessionManager.getSessionId());
+		const reason = toolResults.some((r) => r.isError && ["bash", "oms_agents", "oms_team"].includes(r.toolName)) ? "A command or agent call failed"
+			: toolResults.some((r) => r.toolName === "oms_agents" || r.toolName === "oms_team") ? "Agent update"
+			: opened.size === 3 ? "Several files inspected" : undefined;
+		if (!reason || mentioned.has(reason)) return;
+		mentioned.add(reason);
+		const names = running.slice(0, 6).map((r) => `${r.id} ${r.action}`);
+		const active = names.length ? ` Running here: ${names.join(", ")}${running.length > names.length ? "…" : ""}.` : "";
+		return {
+			entries: [...entries, {
+				type: "custom_message", customType: "oms-progress", display: false,
+				content: `${reason}.${active} Reassess any new independent work. Continue directly or delegate it while you proceed. Redirect or cancel work if the scope changed.`,
+			}],
+		};
+	});
+
 	// At session_start Pi has not written the brief yet. Bind incoming work
 	// to that user entry once it exists, before tree navigation resumes.
 	const incoming: string[] = [];
@@ -843,7 +883,7 @@ export default function oms(pi: ExtensionAPI): void {
 		}
 	});
 	const passing = handoff(pi, {
-		core, sessionGuard, onBranch, background, hold, release,
+		core, sessionGuard, onBranch, background, hold, release, usage,
 		give: (run, to) => {
 			anchors.delete(run);
 			away.delete(run);
@@ -854,7 +894,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	const goal = goals(pi, {
 		core, sessionGuard, unconfirmed, known,
-		command: (ctx, line, expected, timeout) => command(pi, core, ctx, line, expected, timeout),
+		command: (ctx, line, expected, timeout) => command(pi, core, ctx, line, expected, timeout, usage.root()),
 		waiting: () =>
 			ready.size > 0 || reports.length > 0 ||
 			[...background].some((id) => {

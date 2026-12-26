@@ -38,6 +38,7 @@ pub const METHODS: &[&str] = &[
     "agent.batch",
     "agent.group",
     "projects.overview",
+    "usage.turn",
     "usage.summary",
     "job.start",
     "workspace.changes",
@@ -170,6 +171,7 @@ struct Overview {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UsageAsk {
+    request_root: Option<String>,
     #[serde(default = "week")]
     since_secs: i64,
     #[serde(default)]
@@ -719,15 +721,23 @@ impl Server {
                 let work = move || Ok(projects::overview(&store, &p.cwd, p.sessions, crate::now()));
                 json!({"projects": blocking(work).await?})
             }
+            "usage.turn" => {
+                let p = parse(params)?;
+                let store = manager.store.clone();
+                let saved = blocking(move || crate::usage::request::turn(&store, p)).await?;
+                json!({"recorded": saved})
+            }
             "usage.summary" => {
                 let p: UsageAsk = parse(params)?;
                 let store = manager.store.clone();
-                let work = move || {
-                    let summary = crate::usage::summary(&store, p.since_secs, p.by);
-                    Ok((crate::usage::text(&summary), summary))
-                };
-                let (text, summary) = blocking(work).await?;
-                json!({"summary": summary, "text": text})
+                blocking(move || {
+                    let mut summary = crate::usage::summary(&store, p.since_secs, p.by);
+                    if let Some(id) = p.request_root {
+                        summary.request = Some(crate::usage::request::read(&store, &id)?);
+                    }
+                    Ok(json!({"summary": summary, "text": crate::usage::text(&summary)}))
+                })
+                .await?
             }
             "job.start" => {
                 let p: JobRequest = parse(params)?;

@@ -73,6 +73,49 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 	}
 });
 
+test("a broad investigation gets one opportunity to reconsider, with no extra model turn", async () => {
+	const r = rig();
+	for (const path of ["b.txt", "c.txt"]) writeFileSync(join(r.repo, path), "independent issue");
+	const read = (path: string): Call => ["read", { path }];
+	const { requests, close } = await model(r.home, (turn) => {
+		if (turn === 1 || turn === 5) return [read("a.txt")];
+		if (turn === 2) return [read("b.txt"), read("c.txt")];
+		if (turn === 3) return [["oms_agents", { action: "ask", task: "FAKE=look c.txt" }]];
+		return "done";
+	});
+	const session = start(r.repo, "--model", "local/local");
+	try {
+		session.send({ type: "prompt", message: "이 프로그램이 가끔 실패하는 이유를 찾아서 고쳐줘." });
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(requests.length, 4);
+		const messages = (i: number) => JSON.stringify(requests[i].messages);
+		assert.doesNotMatch(messages(1), /Several files inspected/);
+		assert.match(messages(2), /independent issue[^]*Several files inspected/);
+		assert.equal(messages(3).match(/Several files inspected/g)?.length, 1);
+		assert.match(messages(3), /Agent update/);
+		assert.equal(r.calls().length, 1);
+		session.send({ type: "prompt", message: "a.txt만 읽어줘." });
+		await until("second request settled", () => session.seen.out.split('"type":"agent_settled"').length === 3);
+		assert.equal(requests.length, 6);
+		assert.equal(messages(5).match(/Several files inspected/g)?.length, 1);
+		assert.equal(r.calls().length, 1);
+		const ledger = readFileSync(join(r.home, ".local/state/oms/usage/runs.jsonl"), "utf8");
+		assert.doesNotMatch(ledger, /FAKE=|a.txt|실패하는|independent issue/);
+		const rows = ledger.trim().split("\n").map((line) => JSON.parse(line));
+		const turns = rows.filter((row) => row.row === "turn");
+		assert.equal(turns.length, 6);
+		const root = rows.find((row) => row.row === "run")?.request_root;
+		assert.match(root, /^[a-f0-9]{32}$/);
+		assert.ok(turns.slice(0, 4).every((row) => row.request_root === root));
+		assert.notEqual(turns[4].request_root, root);
+		assert.equal(turns[4].request_root, turns[5].request_root);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("Pi's tool_search finds the tools that wait for it, and OMS's part of each request stays small", async () => {
 	const r = rig();
 	const search = (query: string): Call => ["tool_search", { query }];

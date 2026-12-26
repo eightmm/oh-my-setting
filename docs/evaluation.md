@@ -1022,6 +1022,50 @@ at most 18.4 MB. It ran a build from just before these changes. Within a core's 
 memory grew by 0.7 to 1.8 MB after the first ten cycles, less towards the end; that is too short to
 rule out a slow leak.
 
+### Measuring later decisions
+
+This opt-in Linux pilot **calls real models** through the user's Pi login and
+the official worker CLIs. Build each checkout separately with `cargo build
+--locked` and install its extension dependencies. Check each binary's revision.
+Start with one small pilot and check the actual plan usage before expanding it.
+From the candidate's `extensions/pi` directory run
+
+```sh
+node tests/paired.ts --live --baseline "$BASELINE" --model "$PI_MODEL" --cases t01
+```
+
+`PI_MODEL` is a full provider/model ID in the installed Pi catalog. The same
+guard in all arms requires a local endpoint or a verified plan and refuses a
+different model. It disables compaction, limits a trial to 64 main requests,
+eight requested agent slots and five minutes by default, restricts file tools
+to the fixture, and runs main shell commands under bubblewrap. The trial uses
+isolated OMS config and state, with subscription defaults, no paid approvals,
+two concurrent workers and no existing routing history or registered machines.
+Run only on a quiet host since the temporary state has its own slot locks.
+As in normal use, external providers themselves enforce worker access.
+Each arm receives only the public fixture in a fresh Git repository. The
+parent uses the existing hidden graders after Pi exits.
+
+| Family | Fixed cases | Held out |
+|---|---|---|
+| Small | t01,t02,t04 | t09 |
+| Independent | t32,t33,t34 | t35 |
+| Sequential | t36,t38,t39 | t40 |
+| Discovery | t31,t41,t48 | t49 |
+
+Select cases by comma-separated IDs. The order rotates across `--repeats`
+(1 to 3) between native Pi, baseline and candidate. The remote workload is
+separate. This pilot alone cannot measure the full 180-trial target.
+
+Each JSON line contains the test result, stray changes, main read repeats,
+requests, reported tokens, workers and their outcomes. `settledMs` ends at
+Pi's last settled event. `wallMs` also includes waiting for quiet and shutdown.
+Missing usage stays null. Use paired task and repeat numbers for comparisons.
+`afterDiscovery` names a path absent from the prompt, found in an earlier
+tool result and named in a later worker task with a recorded start. It rules
+out calls issued together and unstarted requests. Confirm the actual reason
+and usefulness separately. A second agent by itself earns no credit. The
+CI test covers this distinction with synthetic events only.
 ## Work on other computers (2026-12-26)
 
 What ran is `tests/fixtures/compute`: numbers prepared and checked by several CPU threads, then
