@@ -84,6 +84,9 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		if (turn === 7) return [["bash", { command: "printf 'lib/a.rs:1: output\\nb.rs:2: output\\nb.rs:3: output\\nc.rs:1: output\\n'" }]];
 		if (turn === 9) return [["bash", { command: "printf 'lib/a.rs\\nlib/b.rs\\nlib/c.rs\\n'" }]];
 		if (turn === 10) return [["bash", { command: "printf 'lib/a.rs:match\\nlib/b.rs:match\\nlib/c.rs:match\\n'" }]];
+		if (turn === 12) return [read("a.txt"), read("./a.txt"), read(join(r.repo, "a.txt"))];
+		if (turn === 13) return [["bash", { command: "printf 'a.txt:match\\n./b.txt:match\\n'" }]];
+		if (turn === 14) return [read("./c.txt")];
 		if (turn === 2) return [read("b.txt"), read("c.txt")];
 		if (turn === 3) return [["oms_agents", { action: "ask", task: "FAKE=look c.txt" }]];
 		return "done";
@@ -129,6 +132,13 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		const fresh = JSON.stringify(requests[10].messages.at(-1));
 		assert.match(fresh, /Several paths surfaced[^]*oms_agents\(background:true\)[^]*continue directly/);
 		assert.doesNotMatch(fresh, /lib\/|match/);
+		session.send({ type: "prompt", message: "같은 파일은 한 번만 세어줘." });
+		await until("alias search settled", () => session.seen.out.split('"type":"agent_settled"').length === 6);
+		assert.equal(requests.length, 15);
+		for (const i of [12, 13]) {
+			assert.equal(messages(i).match(/Several (files inspected|paths surfaced)/g)?.length, 3, "aliases do not broaden the investigation");
+		}
+		assert.match(JSON.stringify(requests[14].messages.at(-1)), /Several paths surfaced/);
 		assert.equal(r.calls().length, 1);
 	} finally {
 		await session.stop();
@@ -726,6 +736,51 @@ test("a background command goes through the same gate as any bash call and repor
 		const step = requests[before + 1].messages as { role: string }[];
 		assert.match(JSON.stringify(step.filter((m) => m.role === "tool")), /Started in the background[^]*long step/);
 		assert.match(JSON.stringify(step.at(-1)), /early end · succeeded/);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("after Pi closes, a fresh Pi recovers one job notice without restarting it or the model", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, turn => turn === 1
+		? [["bash", { command: "echo $$ >> started; echo partial; exec sleep 45", background: true }]] : "done");
+	const dir = join(r.home, "sessions");
+	const launch = (...more: string[]) => start(r.repo, "--model", "local/local", "--session-dir", dir, ...more);
+	let session = launch();
+	try {
+		session.send({ id: "1", type: "prompt", message: "start the long local job" });
+		await session.until(/"type":"agent_settled"/);
+		const started = join(r.repo, "started");
+		await until("job to start", () => existsSync(started) && !!readFileSync(started, "utf8").trim());
+		const pid = readFileSync(started, "utf8").trim();
+		assert.match(pid, /^\d+$/);
+		const jobStart = () => {
+			try {
+				const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)?.split(" ");
+				return fields?.[0] === "Z" ? undefined : fields?.[19];
+			} catch { return undefined; }
+		};
+		const birth = jobStart();
+		if (process.platform === "linux") assert.ok(birth);
+		const saved = join(dir, readdirSync(dir)[0]!);
+		const receipts = () => readFileSync(saved, "utf8").trim().split("\n").map(l => JSON.parse(l)).filter(e => e.type === "custom_message" && e.customType === "oms-result");
+		const pending = () => JSON.parse(readFileSync(join(r.home, ".local/state/oms/requests.json"), "utf8"))[0].pending;
+		assert.equal(receipts().length, 0);
+		await session.stop();
+		const count = requests.length;
+		session = launch("--session", saved);
+		await until("one interrupted job result on reopening", () => receipts().length > 0);
+		assert.match(receipts()[0].details.runs[0].status, /^(interrupted|cancelled)$/);
+		await session.stop();
+		session = launch("--session", saved);
+		await until("reopened Pi acknowledges the existing receipt", () => !pending());
+		if (birth) await until("no surviving command", () => jobStart() !== birth);
+		assert.equal(receipts().length, 1);
+		assert.equal(readFileSync(started, "utf8").trim(), pid);
+		assert.equal(requests.length, count);
 	} finally {
 		await session.stop();
 		close();

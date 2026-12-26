@@ -1,6 +1,7 @@
 // Pi tools, commands and status for the OMS core. Nothing runs until a tool
 // or command needs it, and no policy is decided here.
 import { createHash } from "node:crypto";
+import { resolve } from "node:path";
 import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -894,8 +895,10 @@ export default function oms(pi: ExtensionAPI): void {
 		const successful = new Set(toolResults.filter((r) => !r.isError).map((r) => r.toolCallId));
 		for (const call of message.content) {
 			if (opened.size === 3) break;
-			if (call.type === "toolCall" && call.name === "read" && successful.has(call.id) && typeof call.arguments.path === "string")
-				opened.add(call.arguments.path.slice(0, 512));
+			if (call.type !== "toolCall" || call.name !== "read" || !successful.has(call.id)) continue;
+			const path = call.arguments.path;
+			// Lexical aliases across read and search are not new evidence.
+			if (typeof path === "string" && path.length <= 512) opened.add(resolve(ctx.cwd, path));
 		}
 		// Native search and shell output often identify the affected files in
 		// one call. Count distinct paths only; never interpolate tool output.
@@ -909,7 +912,7 @@ export default function oms(pi: ExtensionAPI): void {
 			for (const [, path] of part.text.slice(0, 8192).matchAll(/^(?:\.\/)?([\w./+-]{1,384}\.\w{1,16}):(?=.)/gm)) {
 				if (!path) continue;
 				searchHits = true;
-				opened.add(path);
+				opened.add(resolve(ctx.cwd, path));
 				if (opened.size === 3) break;
 			}
 		}
