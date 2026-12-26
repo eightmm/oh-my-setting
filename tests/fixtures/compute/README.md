@@ -27,7 +27,8 @@ the same numbers, as `matmul_gflops = 8780 GFLOP/s`.
 
 The errors were set before the first run. A value that is missing, NaN or infinite fails too.
 `kernel_ms` is the median by CUDA events, `wall_ms` all counted iterations by the processor's
-clock. `gpu_busy_before_percent` tells whether something else was using the GPU: compare only
+clock. What `smoke` works on fits into the cache of many GPUs: it shows that the kernels are right, not how
+fast the GPU is. `gpu_busy_before_percent` tells whether something else was using the GPU: compare only
 runs that had it to themselves, or say so. What is not known is `null`.
 
 **A run without a GPU fails.** The program holds no other way to a result, the memory for one

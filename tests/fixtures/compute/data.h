@@ -14,7 +14,7 @@
     std::exit(1);
 }
 
-// Splits [0, n) among the processors this process may use.
+// Splits [0, n) among as many threads as the computer has processors, 32 at most.
 template <class F> void parallel(size_t n, F each) {
     size_t most = std::max(1u, std::thread::hardware_concurrency());
     size_t k = std::max<size_t>(1, std::min({most, n, size_t(32)}));
@@ -90,6 +90,7 @@ template <class R> Errors compare(const std::vector<float> &got, R expected) {
     Errors e;
     for (size_t i = 0; i < got.size(); i++) {
         double want = expected(i), d = std::fabs(got[i] - want);
+        if (!std::isfinite(want)) fail("a reference is no number");
         e.count++;
         if (std::isnan(got[i])) e.nan++;
         else if (std::isinf(got[i])) e.inf++;

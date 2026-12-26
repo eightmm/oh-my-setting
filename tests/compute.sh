@@ -40,10 +40,10 @@ says 'numbers.bin' ./run.sh transfer 1
 kept=$(ls "$OMS_SCRATCH/oms-compute/prepared")
 sed -i 's/raw\[i\] - low/raw[i] - low + 1/' cpu.cpp
 ! env OMS_DATASET="$tmp/one" ./run.sh prepare 2>/dev/null || fail "wrong numbers were accepted"
+cp "$here/cpu.cpp" cpu.cpp
 truncate -s -4 two/raw.f32
 ! env OMS_DATASET="$tmp/two" ./run.sh prepare 2>/dev/null || fail "a cut-off dataset was accepted"
 [ "$kept" = "$(ls -A "$OMS_SCRATCH/oms-compute/prepared")" ] || fail "a failed run left an entry"
-cp "$here/cpu.cpp" cpu.cpp
 
 # Without a GPU there is no result, and nothing else takes its place.
 mkdir bin

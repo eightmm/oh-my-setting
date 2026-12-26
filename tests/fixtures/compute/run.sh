@@ -70,6 +70,8 @@ prepare() {
 }
 
 gpu() {
+    # As `nvidia-smi` counts them, so that both mean the same one.
+    export CUDA_DEVICE_ORDER=PCI_BUS_ID
     local card=${CUDA_VISIBLE_DEVICES:-0} compute w from
     ask() { nvidia-smi -i "${card%%,*}" --query-gpu="$1" --format=csv,noheader; }
     compute=$(ask compute_cap) || { echo "FAILED: no GPU here" >&2; exit 1; }

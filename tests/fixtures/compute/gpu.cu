@@ -74,9 +74,13 @@ static float *room(size_t n) {
     allocated += bytes;
     return p;
 }
+static double upload_ms = 0; // with the memory for it
 static float *upload(const float *from, size_t n) {
+    const auto t = Clock::now();
     float *p = room(n);
     OK(cudaMemcpy(p, from, n * sizeof(float), cudaMemcpyHostToDevice));
+    OK(cudaDeviceSynchronize());
+    upload_ms += since(t);
     return p;
 }
 
@@ -148,6 +152,7 @@ int main(int argc, char **argv) {
     const auto started = Clock::now();
     const auto numbers = read_floats(argv[3]);
     const double read_ms = since(started);
+    if (numbers.empty() || numbers.size() % 2) fail("the numbers are not two halves of one length");
 
     auto t = Clock::now();
     int visible = 0, runs = 0;
@@ -167,7 +172,6 @@ int main(int argc, char **argv) {
     float *out = nullptr;
     std::function<void()> launch;
     std::function<double(size_t)> want;
-    t = Clock::now();
     if (workload == "vector_add") {
         float *x = upload(a, n), *y = upload(b, n);
         out = room(n);
@@ -216,8 +220,6 @@ int main(int argc, char **argv) {
         // What is read and what is written, in 10^9 bytes.
         metric = "bandwidth_gb_s", unit = "GB/s", work = 2.0 * double(n) * sizeof(float) / 1e9;
     } else fail("no such workload: " + workload);
-    OK(cudaDeviceSynchronize());
-    const double upload_ms = since(t);
 
     const Times times = repeat(warmup, iterations, launch);
     OK(cudaDeviceSynchronize());
