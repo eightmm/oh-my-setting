@@ -1118,6 +1118,20 @@ run("a goal the model started goes on after each turn until its check passes", a
 	assert.match(said().at(-1) ?? "", /^goal stopped after [^(]*\(sleep 30; touch late: timed_out\)/);
 });
 
+run("remote criteria need an approved launcher and show the threshold to the user", async (r) => {
+	r.ctx.mode = "rpc";
+	await r.emit("resources_discover", {});
+	const remote = { benchmark: { report: "out/$OMS_RUN/result.json", metric: "time_ms", max: 10 } };
+	const set = (command?: string) => r.tool("oms_goal", { action: "set", objective: "timing", criteria: [{ text: "measure", remote, command }] });
+	await assert.rejects(set(), /remote evidence needs an approved command/);
+	r.ctx.hasUI = true;
+	const asked: string[] = [];
+	r.ctx.ui.confirm = async (_title: string, text: string) => (asked.push(text), true);
+	await set("oms on lab -- make");
+	assert.match(asked[0] ?? "", /remote evidence .*time_ms.*"max":10.*oms on lab -- make/);
+	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 1, evidence: "done" }), /remote evidence needs the background command run ID/);
+});
+
 run("a goal with criteria is met only by runs of the commands the user approved for them, and the model clears it while it runs", async (r) => {
 	r.ctx.hasPendingMessages = () => false;
 	mkdirSync(join(r.home, ".config/oms"), { recursive: true });

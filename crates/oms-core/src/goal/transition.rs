@@ -28,7 +28,7 @@ const BEHIND: &str = "goal-behind";
 
 /// A command as the user approved it: the core stores and runs it unchanged.
 /// It is shown to the user as one line, so nothing in it may hide or reorder text.
-fn exact(what: &str, value: &str) -> Result<String> {
+pub(super) fn exact(what: &str, value: &str) -> Result<String> {
     if text(what, value)? != value {
         return Err(Failure::invalid(format!(
             "{what} must be given exactly as it runs, without spaces around it or secrets in it"
@@ -134,7 +134,17 @@ pub(super) fn apply(
                 ));
             }
             let items = criteria.iter().map(|c| {
+                if let Some(remote) = &c.remote {
+                    if c.command.is_none() {
+                        return Err(Failure::invalid(
+                            "remote evidence needs an approved command",
+                        ));
+                    }
+                    remote.validate()?;
+                }
                 Ok(Item {
+                    remote: c.remote.clone(),
+                    proof: None,
                     text: text("a criterion", &c.text)?,
                     worker: c.worker.clone(),
                     command: c
@@ -443,15 +453,7 @@ pub(super) fn apply(
                 goal.progress = Some(text("progress", &progress)?);
             }
             if let Some(item) = item {
-                tick(
-                    manager,
-                    session,
-                    &mut goal,
-                    item,
-                    evidence,
-                    run,
-                    seen.point.as_ref(),
-                )?;
+                tick(manager, session, &mut goal, item, evidence, run, &seen)?;
             }
             Some(goal)
         }
@@ -516,7 +518,7 @@ pub(super) fn apply(
             }
             // One current observation for the entire set, including evidence from
             // earlier turns. A lost record or an old boolean is not proof.
-            recheck(manager, &mut goal, seen.point.as_ref());
+            recheck(manager, &mut goal, Some(&seen));
             // Only a failed run of the check can show either. CI, and a client that
             // names no run, are judged by the signature alone.
             let (mut again, mut progress) = (false, false);

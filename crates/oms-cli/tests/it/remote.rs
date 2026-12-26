@@ -4291,3 +4291,118 @@ fn event_watches_share_probes_and_wait_for_confirmation() {
     assert_eq!(connections(&rig), 1);
     assert!(rig.model_calls().is_empty());
 }
+
+fn launch_goal(rig: &Rig, server: &mut crate::rig::Client, cmd: &str) -> Value {
+    let request = json!({"command":cmd,"cwd":rig.repo,"session":"proof","env":{"HOME":rig.home,"PATH":format!("{}/bin:/usr/bin:/bin",rig.home.display())}});
+    let id = server.call("job.start", request).unwrap()["run"]["id"].take();
+    let run = server.wait(id.as_str().unwrap());
+    assert_eq!(run["status"], "succeeded", "{run}");
+    run
+}
+
+#[test]
+fn a_goal_binds_remote_evidence_to_its_launcher_and_verified_report() {
+    let rig = rig();
+    symlink(env!("CARGO_BIN_EXE_oms"), rig.home.join("bin/oms")).unwrap();
+    let config = rig.read(".config/oms/config.toml");
+    rig.config(&format!(
+        "{config}\n[projects.repo.results]\nrequired = [\"out/$OMS_RUN/result.json\"]"
+    ));
+    let command =
+        r#"oms on lab -- 'mkdir -p out/$OMS_RUN; echo "{\"time\":5}" >out/$OMS_RUN/result.json'"#;
+    let start = |max: u64| {
+        json!({"op":"start","session":"proof","cwd":rig.repo,"objective":"measure","approved":true,
+        "criteria":[
+            {"text":"local test","command":"true"},
+            {"text":"remote success","command":command,"remote":{}},
+            {"text":"within budget","command":command,"remote":{"benchmark":{"report":"out/$OMS_RUN/result.json","metric":"time","max":max}}}
+        ]})
+    };
+    let mut server = rig.serve();
+    let run =
+        |server: &mut crate::rig::Client, cmd: &str| launch_goal(&rig, server, cmd)["id"].take();
+    let tick = |item: u64, id: &Value| json!({"op":"update","session":"proof","item":item,"evidence":"checked","run":id});
+    let settle = || json!({"op":"settle","session":"proof","tools":1,"tokens":1});
+    server.call("goal.update", start(4)).unwrap();
+    let too_slow = run(&mut server, command);
+    let refused = server.call("goal.update", tick(3, &too_slow)).unwrap_err();
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap()
+            .contains("Failed remote evidence"),
+        "{refused}"
+    );
+    server
+        .call("goal.update", json!({"session":"proof","op":"clear"}))
+        .unwrap();
+    server.call("goal.update", start(5)).unwrap();
+    assert!(server.call("goal.update", tick(3, &too_slow)).is_err());
+    let local = run(&mut server, "true");
+    server.call("goal.update", tick(1, &local)).unwrap();
+    assert!(server.call("goal.update", tick(2, &local)).is_err());
+    let child = run(&mut server, command);
+    server.call("goal.update", tick(2, &child)).unwrap();
+    let checked = server.call("goal.update", tick(3, &child)).unwrap();
+    let proof = &checked["goal"]["items"][2]["proof"];
+    assert_eq!(keys(proof), names(&contract()["goal_remote_proof"]));
+    assert_eq!(proof["value"], 5.0);
+    let id = proof["run"].as_str().unwrap();
+    let m = manifest(&rig, id);
+    let report = Path::new(m["path"].as_str().unwrap()).join(format!("out/{id}/result.json"));
+    fs::write(report, "{\"time\":1}\n").unwrap();
+    drop(server);
+    let mut server = rig.serve();
+    let stale = server.call("goal.update", settle()).unwrap();
+    assert_eq!(stale["next"], "continue");
+    let items = &stale["goal"]["items"];
+    for (n, ok) in [true, true, false].into_iter().enumerate() {
+        assert_eq!(items[n]["verified"], ok, "{items}");
+    }
+    let again = run(&mut server, command);
+    server.call("goal.update", tick(3, &again)).unwrap();
+    assert_eq!(server.call("goal.update", settle()).unwrap()["next"], "met");
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn a_goal_rejects_unfinished_and_requeued_slurm_children() {
+    let rig = rig();
+    cluster(&rig);
+    symlink(env!("CARGO_BIN_EXE_oms"), rig.home.join("bin/oms")).unwrap();
+    let mut server = rig.serve();
+    let command = "oms on lab --submit -- --time=1:00:00 job.sh";
+    let start = json!({"op":"start","session":"proof","cwd":rig.repo,"objective":"slurm","approved":true,
+        "criteria":[{"text":"simulation","command":command,"remote":{}}]});
+    server.call("goal.update", start).unwrap();
+    let launched = launch_goal(&rig, &mut server, command);
+    let tick =
+        || json!({"op":"update","session":"proof","item":1,"evidence":"run","run":launched["id"]});
+    let child = launched["summary"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("[m")?.split_once(' '))
+        .unwrap()
+        .0;
+    let id = format!("m{child}");
+    assert!(server.call("goal.update", tick()).is_err());
+    set(&rig, "101", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &id]).status.success());
+    let first = rig.read("far/slurm/101");
+    let submit = first.lines().nth(7).unwrap().parse::<i64>().unwrap();
+    let result = server.call("goal.update", tick()).unwrap();
+    assert_eq!(result["goal"]["items"][0]["proof"]["attempt"], submit);
+    set(&rig, "101", 1, "RUNNING");
+    set(&rig, "101", 8, &(submit + 1).to_string());
+    let next = server
+        .call(
+            "goal.update",
+            json!({"op":"settle","session":"proof","tools":1,"tokens":1}),
+        )
+        .unwrap();
+    assert_eq!(next["next"], "continue");
+    assert_eq!(next["goal"]["items"][0]["verified"], false);
+    assert_eq!(run(&rig, &id)["status"], "running");
+    assert_eq!(rig.read("far/slurm/calls").matches("sbatch").count(), 1);
+}

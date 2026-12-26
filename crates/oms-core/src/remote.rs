@@ -30,6 +30,7 @@ mod transport;
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
 pub(crate) use accounting::{confirmed, glance};
 use fetch::collect;
+pub(crate) use fetch::required_text;
 pub use fetch::{Collected, fetch, file, kept, results};
 pub use records::{forget, load, records};
 use records::{prune, save};
@@ -130,6 +131,9 @@ pub struct Record {
     pub cancelled: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<String>,
+    /// A goal's background shell that launched this exact remote command.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher: Option<String>,
 }
 
 /// The dataset of a run.
@@ -518,11 +522,22 @@ pub async fn start(
         .map(expand)
         .chain(required.iter().cloned())
         .collect();
+    let launcher = std::env::var(crate::process::RUN_ENV).ok().filter(|id| {
+        store.load(id).is_ok_and(|r| {
+            r.action == crate::types::Action::Job
+                && r.status.is_live()
+                && r.workspace_observation.is_some_and(|w| w.goal_id.is_some())
+                && std::fs::canonicalize(asked.cwd).is_ok_and(|cwd| cwd == Path::new(&r.cwd))
+        })
+    });
     let tree = match &code {
-        Some(c) if results.is_some() => Some(workspace::tree(&c.repo, &c.commit).await?),
+        Some(c) if results.is_some() || launcher.is_some() => {
+            Some(workspace::tree(&c.repo, &c.commit).await?)
+        }
         _ => None,
     };
     let mut record = Record {
+        launcher,
         id,
         machine: asked.machine.into(),
         project,

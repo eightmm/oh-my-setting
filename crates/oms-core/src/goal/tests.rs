@@ -6,6 +6,8 @@ fn goal(items: usize) -> Goal {
         text: format!("part {n}"),
         command: None,
         worker: None,
+        remote: None,
+        proof: None,
         done: false,
         evidence: None,
         verified: false,

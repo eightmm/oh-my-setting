@@ -299,13 +299,18 @@ type Verification = "unverified" | "valid" | "stale" | "inconclusive" | "failed"
 
 export interface CheckTurn { id: string; turn: number }
 
+export interface RemoteCheck {
+	artifacts_verified?: boolean;
+	benchmark?: { report: string; metric: string; min?: number | null; max?: number | null };
+}
+
 export interface Goal {
 	id?: string;
 	check_run?: string;
 	objective: string;
 	check: string | null;
 	ci: boolean;
-	items: { text: string; command: string | null; worker?: string; done: boolean; evidence: string | null; verified: boolean; run?: string | null; verification?: Verification }[];
+	items: { text: string; command: string | null; worker?: string; remote?: RemoteCheck; proof?: { run: string; attempt: number | null; head: string; tree: string; value: number | null; checksum: string | null }; done: boolean; evidence: string | null; verified: boolean; run?: string | null; verification?: Verification }[];
 	stop_when: string | null;
 	cwd: string;
 	state: "active" | "paused" | "met" | "stopped";
@@ -335,7 +340,7 @@ export type GoalOp =
 			check?: string;
 			ci?: boolean;
 			/** A criterion with a command is verified by a run of it; without one it can only be claimed. */
-			criteria?: { text: string; command?: string; worker?: string }[];
+			criteria?: { text: string; command?: string; worker?: string; remote?: RemoteCheck }[];
 			stop_when?: string;
 			turns?: number;
 			tokens?: number;
@@ -565,6 +570,8 @@ export interface Machine {
 /** A command or Slurm job of this project on another computer. */
 export interface Work {
 	id: string;
+	/** The approved background command that launched this run, for goal evidence. */
+	launcher?: string;
 	machine: string;
 	command: string;
 	started_at: number;

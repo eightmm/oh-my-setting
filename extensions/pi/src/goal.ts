@@ -51,7 +51,7 @@ export function report(goal: Goal, progress = true): string {
 		const mark = item.done ? (item.verified ? "[x]" : "[~]") : "[ ]";
 		const label = item.verified ? "verified" : item.run ? (item.verification ?? "unverified") : "claimed";
 		const by = item.evidence ? ` (${label}: ${item.evidence})` : "";
-		return `  ${mark} ${at + 1}. ${item.text}${item.command ? ` (run: ${item.command})` : ""}${item.worker ? ` (worker: ${item.worker})` : ""}${by}`;
+		return `  ${mark} ${at + 1}. ${item.text}${item.command ? ` (run: ${item.command})` : ""}${item.worker ? ` (worker: ${item.worker})` : ""}${item.remote ? ` (remote: ${JSON.stringify(item.remote)})` : ""}${by}${item.proof?.value != null ? ` measured ${item.proof.value}` : ""}`;
 	});
 	const limits = [
 		`turn ${goal.turns}/${goal.max_turns}`,
@@ -349,6 +349,15 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				text: Type.String(),
 				command: Type.Optional(Type.String()),
 				worker: Type.Optional(Type.String({ description: "Required existing worker id: run the command after it succeeds and its patch is integrated" })),
+				remote: Type.Optional(Type.Object({
+					artifacts_verified: Type.Optional(Type.Boolean()),
+					benchmark: Type.Optional(Type.Object({
+						report: Type.String({ description: "Required JSON path including $OMS_RUN" }),
+						metric: Type.String(),
+						min: Type.Optional(Type.Number()),
+						max: Type.Optional(Type.Number()),
+					})),
+				}, { description: "Also require one successful oms on child of the background command. Tick with its launcher ID." })),
 			}), { description: "Parts to tick" })),
 			stop_when: Type.Optional(Type.String()),
 			turns: Type.Optional(Type.Number()),
@@ -376,8 +385,8 @@ export function goals(pi: ExtensionAPI, host: GoalHost, limited = false) {
 				const ci = check?.trim().toLowerCase() === "ci";
 				// The user approves each command as it will run.
 				// An empty command is none.
-				const items = criteria?.map((c) => (c.command || c.worker ? c : { text: c.text }));
-				const commands = [...(check && !ci ? [`after every turn: ${check}`] : []), ...(items ?? []).flatMap((c) => (c.command ? [`for "${c.text}"${c.worker ? ` after worker ${c.worker}` : ""}: ${c.command}`] : []))];
+				const items = criteria?.map((c) => (c.command || c.worker || c.remote ? c : { text: c.text }));
+				const commands = [...(check && !ci ? [`after every turn: ${check}`] : []), ...(items ?? []).flatMap((c) => (c.command ? [`for "${c.text}"${c.worker ? ` after worker ${c.worker}` : ""}${c.remote ? ` with remote evidence ${JSON.stringify(c.remote)}` : ""}: ${c.command}`] : []))];
 				if (commands.length && !(background && pi.getActiveTools().includes("bash"))) {
 					throw new Error("A goal's commands need OMS's background bash, which is off here (another extension provides bash, or bash = false); check ci, or give criteria without commands.");
 				}

@@ -302,6 +302,12 @@ fn scalar(value: &Value) -> Option<String> {
     }
 }
 
+/// Numeric evidence from an already verified JSON report, using the same
+/// finality and finiteness rules as an ordinary benchmark import.
+pub(crate) fn report_number(text: &str, metric: &str) -> Option<f64> {
+    read_fields(&parse_meta(text).ok()?, metric, &[]).ok()?.1
+}
+
 fn parse_meta(text: &str) -> std::result::Result<Value, String> {
     serde_json::from_str(text).or_else(|e| {
         // Python writes NaN where JSON has none; only the fields read must be finite.
