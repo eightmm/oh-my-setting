@@ -56,9 +56,12 @@ S
 says ': reused' ./run.sh prepare 100000
 entry=$OMS_SCRATCH/oms-compute/prepared/$(sed -n 's/^prepared numbers \(.*\): .*/\1/p' said)
 for f in "$entry/numbers.f32" "$entry/groups.csv" "$entry/manifest" "$OMS_SCRATCH/oms-compute/synthetic-1-100000/raw.f32"; do
-    cp "$f" saved
+    cp -p "$f" saved
     truncate -s 0 "$f"
     truncate -s "$(stat -c %s saved)" "$f"
+    touch -r saved "$f"
+    [ "$(stat -c '%s %y' saved)" = "$(stat -c '%s %y' "$f")" ] || fail "changed size or mtime"
+    if [[ $f == */numbers.f32 ]]; then [ "$(stat -c %s "$f")" = 400000 ] || fail "unexpected input size"; fi
     ! ./run.sh prepare 100000 >said 2>&1 || fail "reused changed $f"
     mv saved "$f"
 done
@@ -107,7 +110,9 @@ touch out/t/matmul.json
 [ ! -e out/t/matmul.json ] || fail "a report without a GPU, or an earlier one"
 if command -v nvcc >/dev/null && nvidia-smi -L >/dev/null 2>&1; then
     says 'matmul_gflops = ' ./run.sh smoke
-    grep -q '"backend": "cuda"' out/t/matmul.json && grep -q '"validated": true' out/t/matmul.json || fail "no valid report"
+    for report in out/t/{vector_add,reduction,bandwidth,matmul}.json; do
+        grep -q '"backend": "cuda"' "$report" && grep -q '"validated": true' "$report" || fail "invalid $report"
+    done
     echo "compute: ok, on the GPU too"
 else
     echo "compute: ok; SKIP the kernels, no GPU with nvcc here"
