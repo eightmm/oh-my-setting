@@ -489,8 +489,15 @@ other field. Values are compared as text, with case ignored. A file that is empt
 as before), gives no value, no conditions and exit code 1. With `--from ID`, FILE is what came
 of that run, by itself or with `attach ID --get FILE`, named as it is there, or by its path here. Its
 number counts when the path there names the run, as in `out/$OMS_RUN/`: another run, or you, may have
-written any other file. Otherwise only its conditions count, and OMS says so. A file that changed here
-since it came is not read.
+written any other file. An owned report's number takes precedence over a printed
+number for both single and multiple metrics. `value_source` in JSON and CSV
+identifies the accepted number as `report` or `output`; old rows and missing
+values have no source. For a report without ownership only its conditions count,
+and OMS says so. A file that changed here since it came is not read.
+When importing a clean remote checkout, OMS uses the stored sent tree even if
+Git has pruned the temporary snapshot commit locally. Without a recorded tree
+or locally resolvable commit, the tree is unknown. Older imported rows may
+contain the commit ID instead; reimport them before comparing by tree.
 Reading the same run, attempt and metric again replaces its record. Requeued
 attempts retain separate measurements.
 

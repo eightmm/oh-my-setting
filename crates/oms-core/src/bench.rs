@@ -33,6 +33,9 @@ pub struct Record {
     pub metric: String,
     /// None for a command that failed, or gave no number that can be compared.
     pub value: Option<f64>,
+    /// Absent for older readings and for a rejected value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_source: Option<ValueSource>,
     /// What was printed after the number: `%` on it, ` ms` behind a space, empty for
     /// nothing. None in records made before it, and without a value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,8 +59,8 @@ pub struct Record {
     /// The commit that was checked out, and the files that differed from it.
     pub commit: Option<String>,
     pub changed: usize,
-    /// The exact files: a tree; the commit made of them for what ran elsewhere when
-    /// that commit is not here. None when it ran on files that differ from it.
+    /// The exact files, as a tree. None when unknown or changed there.
+    /// Earlier imports could store the commit ID if no tree was available.
     pub tree: Option<String>,
     pub started_at: i64,
     pub secs: i64,
@@ -134,6 +137,13 @@ pub enum Kind {
     Speed,
     /// Accuracy, loss: the data and the evaluation decide it, not the GPU.
     Quality,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ValueSource {
+    Output,
+    Report,
 }
 
 /// How far two runs can be compared; worst first.
