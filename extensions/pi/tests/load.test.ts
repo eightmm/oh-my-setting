@@ -1045,11 +1045,16 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		assert.ok(!existsSync(left));
 		assert.deepEqual(names(requests[0]), ["edit_file", "find_files", "grep_files", "list_dir", "read_file", "shell", "write_file"]);
 		const said = answers(requests[1]);
-		assert.equal(said.split("is outside what this worker may read").length - 1, refusedReads.length - 3, said);
-		// grep reports a path outside the view as one that does not exist; without
-		// ripgrep it cannot search at all.
-		assert.match(said, /Path not found|could not be downloaded/);
-		assert.equal(said.split("No files found matching pattern").length - 1, 2, said);
+		// Check the reply to each call. Pi 1.12 surfaces the read boundary
+		// on grep; earlier versions reported a missing path or unavailable rg.
+		const replies: { tool_call_id: string; content: string }[] = JSON.parse(said);
+		for (const [i, [tool, args]] of refusedReads.entries()) {
+			const reply = replies.find(r => r.tool_call_id === `call-1-${i}`);
+			assert.ok(reply, `${tool} ${i} did not reply`);
+			if (tool === "grep_files") assert.match(reply.content, /Path not found|could not be downloaded|is outside what this worker may read/);
+			else if (tool === "find_files" && !("path" in args)) assert.match(reply.content, /No files found matching pattern/);
+			else assert.match(reply.content, /is outside what this worker may read/);
+		}
 		assert.doesNotMatch(said, /PRIVATE-|id_named_privately|BEFORE-THE-SWAP|socket-shown|SECRET_TOKEN|PI_/, said);
 		assert.equal(said.split("is outside your copy or in its .git").length - 1, refusedWrites.length, said);
 		assert.match(said, /hello/);
