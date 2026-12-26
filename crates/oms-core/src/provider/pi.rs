@@ -67,6 +67,11 @@ pub fn worker_env(
     env
 }
 
+pub(super) fn message(command: &str, body: &str, id: &str) -> Vec<u8> {
+    let row = serde_json::json!({"id":id, "type":command, "message":body});
+    format!("{row}\n").into_bytes()
+}
+
 pub fn command(job: &Job<'_>) -> Command {
     let mut args: Vec<OsString> = [
         "--mode",
@@ -110,11 +115,6 @@ pub fn command(job: &Job<'_>) -> Command {
         stdin: message("prompt", job.prompt, "start"),
         env,
     }
-}
-
-pub(super) fn message(command: &str, body: &str, id: &str) -> Vec<u8> {
-    let row = serde_json::json!({"id":id, "type":command, "message":body});
-    format!("{row}\n").into_bytes()
 }
 
 fn tokens(usage: &Value) -> Usage {

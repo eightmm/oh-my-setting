@@ -572,16 +572,16 @@ export default function oms(pi: ExtensionAPI): void {
 		name: "oms_agents",
 		label: "OMS agents",
 		description:
-			"Other agents. They see only task: give goal, paths, constraints; check their claims. review: changes since base or uncommitted. " +
-			"background: a message brings the result. cancel also stops jobs.",
+			"Other agents. Only task is shared. Give goal, paths, limits. Check claims. review: since base or uncommitted. " +
+			"background: result by message. cancel also stops jobs.",
 		promptGuidelines: [
 			"Do small or sequential work yourself. In a larger task, also unasked, give parts that stand alone (exploring, another module, a second review) to oms_agents in the background and work on the rest meanwhile. Omit provider unless the user names one.",
 		],
 		parameters: Type.Object({
 			action: choice(AGENT_ACTIONS),
 			task: Type.Optional(Type.String()),
-			id: Type.Optional(Type.String({ description: "An earlier run" })),
-			reply_to: Type.Optional(Type.String({ description: "Question ID to answer" })),
+			id: Type.Optional(Type.String({ description: "Run ID" })),
+			reply_to: Type.Optional(Type.String()),
 			provider: Type.Optional(
 				Type.String({ description: "Account or omit for auto. Paid only on request" }),
 			),
