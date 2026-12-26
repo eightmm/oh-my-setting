@@ -472,6 +472,15 @@ not authentication of the local state directory.
 Parts whose check failed or could not run are omitted, as are their dependents. A failed
 or unavailable integration check withholds the combined patch without discarding
 individual changes. Without `verify`, fitting together does not mean tests passed.
+`oms result ID --recheck COMMAND` rebuilds a recorded worker or batch patch
+from its verified tree pair and checks it against a fresh snapshot. Add
+`--after ID` for each earlier candidate in order, up to 16 candidates in
+all. `--base REF` starts from a named local commit instead of working files.
+The check runs once, in the same offline sandbox as batch integration.
+A conflict stops before the check. A moving base leaves the result stale
+even when the command passed. This separate test keeps the original
+integration requirement intact and applies nothing.
+
 Cancel reaches every member and the integration check. A group whose core ended
 while it ran is shown `interrupted`, its unfinished parts `interrupted` too. Parts
 that finished can still be combined unless a required check was interrupted:

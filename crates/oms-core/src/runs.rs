@@ -28,7 +28,9 @@ mod execute;
 mod group;
 mod job;
 mod journal;
+mod recheck;
 mod recovery;
+pub use recheck::Rechecked;
 
 pub use group::{Group, Report, Task};
 use journal::{Seen, Writer, happened};

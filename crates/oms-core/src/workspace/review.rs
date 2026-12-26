@@ -209,14 +209,7 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
         };
     };
     let mut input = Review::default();
-    let commit = async |name: &str| {
-        let wanted = format!("{name}^{{commit}}");
-        let args = ["rev-parse", "--verify", "-q", "--end-of-options", &wanted];
-        let found = git(&root, &args, &[])
-            .await
-            .map_err(|_| Failure::invalid(format!("base `{name}` is not a commit or branch here")));
-        found.map(|c| c.trim().to_string())
-    };
+    let commit = async |name: &str| super::commit(&root, name).await;
     let parted = async |a: &str, b: &str, named_a: &str, named_b: &str| {
         let found = git(&root, &["merge-base", a, b], &[]).await;
         let none = || {

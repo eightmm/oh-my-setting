@@ -107,6 +107,15 @@ enum Command {
     /// Print a finished run's full report.
     Result {
         id: String,
+        /// Check this patch or batch on a fresh copy using an offline command.
+        #[arg(long,value_name="COMMAND", conflicts_with_all=["files","patch","transcript"])]
+        recheck: Option<String>,
+        /// With --recheck, start at this local ref instead of the current working files.
+        #[arg(long, requires = "recheck")]
+        base: Option<String>,
+        /// Patches or batches to put on the copy first, in order.
+        #[arg(long, requires = "recheck", value_delimiter = ',', value_name = "ID")]
+        after: Vec<String>,
         /// Print this page of a review's file list, starting at 1.
         #[arg(long,conflicts_with_all=["patch","transcript"])]
         files: Option<usize>,
@@ -795,6 +804,64 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             }
         }
         Command::Watch { id } => watch(&open_manager(None).await?.0, id).await?,
+        Command::Result {
+            id,
+            recheck: Some(command),
+            base,
+            mut after,
+            ..
+        } => {
+            let (manager, _) = open_manager(None).await?;
+            let cwd = std::env::current_dir()?;
+            after.push(id);
+            let (cancel, stop) = tokio::sync::watch::channel(false);
+            let check = manager.recheck(&cwd, after, base.as_deref(), &command, stop);
+            tokio::pin!(check);
+            let result = tokio::select! {
+                done = &mut check => done?,
+                () = stop_signal() => {
+                    cancel.send_replace(true);
+                    // Let checkout cleanup finish even when the check is cancelled.
+                    let _ = check.await;
+                    return Ok(ExitCode::from(130));
+                }
+            };
+            let good = result.verified.passed && result.current;
+            if json {
+                show(json!(result));
+            } else {
+                say!(
+                    "{} on {} (tree {}) produced tree {}",
+                    result.ids.join(" + "),
+                    result.head,
+                    result.base_tree,
+                    result.result_tree
+                );
+                if !result.changed_base.is_empty() {
+                    say!("Changed base for {}", result.changed_base.join(", "));
+                }
+                if !result.current {
+                    say!("The base changed during the check. The result is stale.");
+                }
+                let state = if result.verified.passed {
+                    "passed"
+                } else {
+                    "failed"
+                };
+                say!(
+                    "Isolated check {state}. No files applied.\n{}",
+                    scrub::visible(&result.verified.tail, true)
+                );
+                if let Some(hint) = result.verified.hint {
+                    say!("{}", scrub::visible(&hint, false));
+                }
+            }
+            return Ok(if good {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            });
+        }
         Command::Result {
             id,
             transcript: true,

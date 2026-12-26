@@ -1283,7 +1283,18 @@ impl Manager {
                         .into(),
                 ),
                 Some((command, stop)) => {
-                    match self.check_stack(group, &integrated, command, stop).await {
+                    let at = dir.join("integration");
+                    match self
+                        .check_stack(
+                            Path::new(&group.cwd),
+                            &at,
+                            &integrated,
+                            command,
+                            stop,
+                            Some(&group.id),
+                        )
+                        .await
+                    {
                         Ok(result) => {
                             if result.passed {
                                 out.checked_commit = Some(integrated.commit.clone());
@@ -1311,22 +1322,21 @@ impl Manager {
     }
 
     /// Test the exact stack that produced the patch, never the user's tree.
-    async fn check_stack(
+    pub(super) async fn check_stack(
         &self,
-        group: &Group,
+        cwd: &Path,
+        at: &Path,
         base: &Base,
         command: &str,
         stop: watch::Receiver<bool>,
+        group: Option<&str>,
     ) -> Result<Verified> {
-        let dir = self.store.group_dir(&group.id);
-        let at = dir.join("integration");
-        let cwd = Path::new(&group.cwd);
-        let cancelled = || self.told_to_stop(&group.id);
+        let cancelled = || group.is_some_and(|id| self.told_to_stop(id));
         if cancelled() {
             return Err(Failure::invalid("cancelled"));
         }
         let checked = async {
-            let copy = workspace::Checkout::create(cwd, &at, Some(base)).await?;
+            let copy = workspace::Checkout::create(cwd, at, Some(base)).await?;
             let spec = self
                 .boundary(&copy.path, &copy.cwd, copy.repo.as_deref(), command)
                 .await
@@ -1338,12 +1348,12 @@ impl Manager {
             };
             tokio::select! {
                 biased;
-                () = watch_cancel => Err(Failure::invalid("cancelled")),
+                () = watch_cancel, if group.is_some() => Err(Failure::invalid("cancelled")),
                 result = self.verified(&copy, spec, stop.clone()) => Ok(result),
             }
         }
         .await;
-        workspace::Checkout::discard(cwd, &at).await;
+        workspace::Checkout::discard(cwd, at).await;
         checked
     }
 

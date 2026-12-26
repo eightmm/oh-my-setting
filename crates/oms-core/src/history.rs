@@ -152,7 +152,7 @@ pub struct Request {
 pub struct Step {
     pub label: String,
     pub(crate) check: Integration,
-    before: String,
+    pub(crate) before: String,
     pub(crate) after: String,
     by_tool: HashSet<String>,
     left_out: Vec<String>,
@@ -710,19 +710,37 @@ impl History {
             .collect()
     }
 
-    pub async fn show(&self, mut step: Step, files: &[String]) -> Result<Shown> {
-        let rows = self.select(&mut step, files).await?;
-        let (before, after) = self.trees(&rows.iter().collect::<Vec<_>>()).await?;
+    // Rebuild from the immutable pair validated by patched(). Never reopen a
+    // candidate patch path between validation and integration.
+    pub(crate) async fn candidate(&self, step: &Step) -> Result<Temp> {
+        if !self.still_checked(step, false).await {
+            return Err(Failure::invalid(
+                "the original checked patch no longer matches",
+            ));
+        }
+        self.diff(&step.before, &step.after, true).await
+    }
+
+    async fn diff(&self, before: &str, after: &str, binary: bool) -> Result<Temp> {
         // Git writes the file itself: the bytes must arrive unchanged.
         let patch = Temp::new(&self.dir);
         let output = format!("--output={}", patch.0.display());
+        let format = if binary { &["--binary"][..] } else { &[] };
         let args = [
             &PLAIN_NAMES[..],
             &["diff", "--no-renames", &output],
+            format,
             &PATCH[..],
-            &[&before, &after],
+            &[before, after],
         ];
         git(&self.root, &args.concat(), &[]).await?;
+        Ok(patch)
+    }
+
+    pub async fn show(&self, mut step: Step, files: &[String]) -> Result<Shown> {
+        let rows = self.select(&mut step, files).await?;
+        let (before, after) = self.trees(&rows.iter().collect::<Vec<_>>()).await?;
+        let patch = self.diff(&before, &after, false).await?;
         let mut bytes = Vec::new();
         let file = fs::File::open(&patch.0)?;
         let size = file.metadata()?.len();
@@ -806,7 +824,7 @@ impl History {
             return Ok(outcome);
         }
         if request.forward && !self.still_checked(&step, true).await {
-            let why = "the integration check does not cover this base and patch; review and check the change again";
+            let why = "the integration check does not cover this base and patch; review and check the change again. Use `oms result ID --recheck COMMAND` for a separate test on a fresh copy";
             if !request.dry_run {
                 return Err(Failure::invalid(why));
             }

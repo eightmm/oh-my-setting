@@ -265,12 +265,21 @@ fn secret_note(names: &[&str]) -> String {
 }
 
 pub(crate) async fn tree(root: &Path, name: &str) -> Result<String> {
-    let wanted = format!("{name}^{{tree}}");
-    let args = ["rev-parse", "--verify", "-q", "--end-of-options", &wanted];
-    let found = git(root, &args, &[]).await;
-    found
-        .map(|id| id.trim().to_string())
+    resolve(root, name, "tree")
+        .await
         .map_err(|_| Failure::invalid(format!("`{name}` is not a commit, branch or tree here")))
+}
+
+pub(crate) async fn commit(root: &Path, name: &str) -> Result<String> {
+    resolve(root, name, "commit")
+        .await
+        .map_err(|_| Failure::invalid(format!("base `{name}` is not a commit or branch here")))
+}
+
+async fn resolve(root: &Path, name: &str, kind: &str) -> Result<String> {
+    let wanted = format!("{name}^{{{kind}}}");
+    let args = ["rev-parse", "--verify", "-q", "--end-of-options", &wanted];
+    git(root, &args, &[]).await.map(|id| id.trim().to_string())
 }
 
 /// Writes the files as they are now into the object store and returns the tree,
