@@ -95,8 +95,21 @@ need, model, mb = sys.argv[1:]
 if count.value < int(need):
     sys.exit(f"need {need} CUDA devices, found {count.value}")
 
-def name(s):
-    return "".join(s.lower().split()).removeprefix("nvidia")
+# Match whole adjacent words, as cluster::is_kind does during placement.
+# Spaces and punctuation in an alias are optional, not its leading letters.
+def matches(card, kind):
+    card = card.lower().replace("rtx", "rtx ").replace("gtx", "gtx ")
+    words = re.findall(r"[^\W_]+", card)
+    key = "".join(c for c in kind.lower() if c.isalnum())
+    for i in range(len(words)):
+        value = ""
+        for word in words[i:]:
+            value += word
+            if value == key:
+                return True
+            if not key.startswith(value):
+                break
+    return False
 
 for index in range(int(need)):
     check(runtime.cudaSetDevice, index)
@@ -105,7 +118,7 @@ for index in range(int(need)):
     free, total = c.c_size_t(), c.c_size_t()
     check(runtime.cudaMemGetInfo, c.byref(free), c.byref(total))
     gpu = label.value.decode(errors="replace")
-    if model and not re.search(re.escape(name(model)) + r"(?![a-z0-9])", name(gpu)):
+    if model and not matches(gpu, model):
         sys.exit(f"device {index} is {gpu}, need {model}")
     if free.value < int(mb) * (1 << 20):
         sys.exit(f"device {index} has {free.value >> 20} MiB free, need {mb}")

@@ -1762,16 +1762,10 @@ mod tests {
         let many = candidate(&want, "many", &many, &[]).line();
         assert!(many.contains("p08") && !many.contains("p00"), "{many}");
         assert!(many.contains("and 20 more"), "{many}");
-        for (card, kind, is) in [
-            ("NVIDIA GeForce RTX 3090", "rtx3090", true),
-            ("NVIDIA RTX 6000 Ada Generation", "6000ada", true),
-            ("NVIDIA A100-PCIE-40GB", "a100", true),
-            ("NVIDIA GeForce RTX 4090", "RTX", true),
-            ("RTX2080Ti", "2080ti", true),
-            ("NVIDIA RTX A1000", "a100", false),
-            ("NVIDIA RTX A6000", "6000", false),
-        ] {
-            assert_eq!(is_kind(card, kind), is, "{card} {kind}");
+        for row in include_str!("../../../tests/fixtures/gpu-kinds.tsv").lines() {
+            let (card, rest) = row.split_once('\t').unwrap();
+            let (kind, expected) = rest.split_once('\t').unwrap();
+            assert_eq!(is_kind(card, kind), expected == "yes", "{card} {kind}");
         }
         rank(&mut all);
         assert_eq!(
