@@ -69,8 +69,15 @@ fn answer(rig: &Rig, mut object: Value, pulls: &[Value]) {
     let asked = open.first().or(pulls.first()).cloned().unwrap_or_default();
     let repo = json!({"nameWithOwner": "someone/thing", "ref": linked, "object": object, "pullRequest": asked});
     let reply = json!({"data": {"viewer": {"login": "me"}, "repository": repo}});
-    rig.put("gh.json.new", &reply.to_string());
-    fs::rename(rig.home.join("gh.json.new"), rig.home.join("gh.json")).unwrap();
+    publish(rig, "gh.json", &reply);
+}
+
+// A running watch can be reading the previous response. Truncating a live
+// fixture briefly serves empty JSON, making a successful poll look broken.
+fn publish(rig: &Rig, name: &str, value: &Value) {
+    let temp = format!("{name}.new");
+    rig.put(&temp, &value.to_string());
+    fs::rename(rig.home.join(temp), rig.home.join(name)).unwrap();
 }
 fn ask(c: &mut Client, rig: &Rig, refresh: bool) -> Value {
     let params = json!({"cwd": rig.repo.display().to_string(), "refresh": refresh});
@@ -664,7 +671,7 @@ fn every_review_page_counts_for_the_same_head() {
         }
         let threads: Vec<_> = open.iter().map(|n|json!({"id":format!("t{n}"),"isResolved":false, "path":format!("file-{n}"),"last":{"pageInfo":{"hasPreviousPage":false},"nodes":[{"body":"fix this","author":{"login":"other"}}]}})).collect();
         let detail = json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"headRefOid":head,"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"comments":{"nodes":[],"pageInfo":{"hasNextPage":false}}}},"nodes":threads}});
-        rig.put("gh-reviews.json", &detail.to_string());
+        publish(&rig, "gh-reviews.json", &detail);
     };
     for count in [0_usize, 1, 99, 100, 101, 201] {
         for open in [None, Some(0), Some(count / 2), count.checked_sub(1)]
@@ -747,7 +754,7 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         let late = said(day + 1, &late);
         let found = json!({"headRefOid": rig.git(&["rev-parse", "HEAD"]).trim(), "reviews": {"pageInfo":{"hasNextPage":false},"nodes": [said(day, &format!("day {day}"))]}, "comments": {"pageInfo":{"hasNextPage":false},"nodes": [late]}});
         let found = json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": found}, "nodes":[thread,answered]}});
-        rig.put("gh-reviews.json", &found.to_string());
+        publish(&rig, "gh-reviews.json", &found);
     };
     let wait = || {
         rig.command()
@@ -829,15 +836,23 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         "{text}"
     );
     std::thread::scope(|s| {
+        let seen = calls(&rig);
         let waits = s.spawn(wait);
-        let seen = calls(&rig);
-        eventually("it looks", || calls(&rig) >= seen + 2);
+        eventually("it looks", || {
+            waits.is_finished() || calls(&rig) >= seen + 2
+        });
         assert!(!waits.is_finished(), "what it was told wakes it no more");
-        // Repeating the same input produces no new event.
-        reviewed(1);
+        // A second poll of identical input must produce no event.
         let seen = calls(&rig);
-        eventually("it looks on", || calls(&rig) >= seen + 2);
-        assert!(!waits.is_finished());
+        eventually("it looks on", || {
+            waits.is_finished() || calls(&rig) >= seen + 2
+        });
+        if waits.is_finished() {
+            panic!(
+                "unexpected end on repeated review: {:?}",
+                waits.join().unwrap()
+            );
+        }
         reviewed(3);
         let text = said(&waits.join().unwrap());
         assert!(text.contains("> day 3"), "{text}");
@@ -851,7 +866,7 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         let mut p = pull(9, "OPEN", "@HERE@");
         p["comments"] = json!({"nodes": remarked});
         let detail = json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"headRefOid":head.trim(),"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"comments":{"nodes":remarked,"pageInfo":{"hasNextPage":false}}}}}});
-        rig.put("gh-reviews.json", &detail.to_string());
+        publish(&rig, "gh-reviews.json", &detail);
         answer(&rig, found, &[p]);
     };
     rig.put("gh.log", "");
@@ -1418,7 +1433,7 @@ fn a_watch_whose_job_cannot_be_verified_ends_at_once_and_one_outside_of_a_job_go
     let five = [pull(5, "OPEN", "@HERE@")];
     answer(&rig, on(&[done("a", "SUCCESS")]), &five);
     let none = json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": {"headRefOid":rig.git(&["rev-parse", "HEAD"]).trim(),"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"comments":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}});
-    rig.put("gh-reviews.json", &none.to_string());
+    publish(&rig, "gh-reviews.json", &none);
     let store = Store::open(&rig.home.join(".local/state/oms")).unwrap();
     let record = |id: &str| store.dir(id).join("run.json");
     let mut c = rig.serve();
@@ -1758,7 +1773,7 @@ fn review_receipts_distinguish_edits_simultaneous_comments_and_thread_replies() 
         let replies = json!({"pageInfo":{"hasPreviousPage":true,"startCursor":"back"},"nodes":[said_by("i","another reply")]});
         let t = json!({"id":"t","path":"work.rs","isResolved":false,"last":replies});
         let one = json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":found},"nodes":[t]}});
-        rig.put("gh-reviews.json", &one.to_string());
+        publish(&rig, "gh-reviews.json", &one);
         let comments = json!({"pageInfo":{"hasNextPage":false},"nodes":[said_by("25",body),said_by("26","same time")]});
         let two =
             json!({"data":{"repository":{"pullRequest":{"headRefOid":sha,"comments":comments}}}});
@@ -1835,9 +1850,10 @@ fn following_a_pr_rechecks_each_head_and_keeps_independent_review_separate() {
     let comments = json!({"nodes":[{"id":"c","body":"please fix this","createdAt":START,"author":{"login":"reader"}}],"pageInfo":{"hasNextPage":false}});
     current["comments"] = comments.clone();
     let details = json!({"headRefOid":OTHER,"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"comments":comments});
-    rig.put(
+    publish(
+        &rig,
         "gh-reviews.json",
-        &json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":details}}}).to_string(),
+        &json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":details}}}),
     );
     rig.put("gh.log", "untrusted log");
     answer(
