@@ -35,6 +35,8 @@ enum Row {
         id: String,
         gpu_seconds: Option<u64>,
         execution_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        allocations: Vec<request::Allocation>,
     },
     Admission {
         request_root: String,

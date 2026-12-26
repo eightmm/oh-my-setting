@@ -88,7 +88,11 @@ pub(super) fn save_with_request(
     // A new attempt can replace an ended one without an intervening live observation.
     let usage = run.request_root.as_deref().and_then(|root| {
         let times = record.reported_seconds();
-        (before.as_deref().map(Record::reported_seconds) != Some(times)).then_some((root, times))
+        let allocations = record.allocations();
+        let changed = before
+            .as_ref()
+            .is_none_or(|old| old.reported_seconds() != times || old.allocations() != allocations);
+        changed.then_some((root, times, allocations))
     });
     // Whoever saves a record that it read before the user's stop does not undo that.
     let before = before.and_then(|r| r.slurm);
@@ -105,8 +109,8 @@ pub(super) fn save_with_request(
     });
     store.log(&run.id, &mut run.seq, what.into_iter().collect())?;
     store.save(&run)?;
-    if let Some((root, (gpu, elapsed))) = usage {
-        crate::usage::request::remote(store, root, &run.id, gpu, elapsed);
+    if let Some((root, (gpu, elapsed), allocations)) = usage {
+        crate::usage::request::remote(store, root, &run.id, gpu, elapsed, allocations);
     }
     Ok(())
 }
@@ -184,6 +188,28 @@ pub fn records(store: &Store) -> Vec<Record> {
 }
 
 impl Record {
+    /// The bounded display rows can establish individual observations even when
+    /// the array as a whole is incomplete. Never guess the identity of an attempt.
+    fn allocations(&self) -> Vec<crate::usage::request::Allocation> {
+        self.slurm
+            .iter()
+            .flat_map(|s| &s.rows)
+            .take(super::MOST_ROWS)
+            .filter_map(|row| {
+                row.task_seconds()?;
+                let task = match row.task.as_deref() {
+                    Some(index) => Some(crate::slurm::indices(index).next()?),
+                    None => None,
+                };
+                Some(crate::usage::request::Allocation {
+                    task,
+                    submitted: row.submitted_at.filter(|at| *at > 0)?,
+                    gpu_seconds: row.allocated_gpu_seconds,
+                })
+            })
+            .collect()
+    }
+
     /// GPU allocation and elapsed task time. Never substitute time until collection.
     fn reported_seconds(&self) -> (Option<u64>, Option<u64>) {
         let Some(slurm) = self.slurm.as_ref() else {

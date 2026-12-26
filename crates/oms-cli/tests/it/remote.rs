@@ -4785,6 +4785,8 @@ fn request_usage_counts_an_ssh_duration_once_and_keeps_old_gpu_rows() {
     assert_eq!(all["remote_execution_seconds"], seconds);
     assert_eq!(all["remote_missing_execution_seconds"], 1);
     assert_eq!(all["remote_gpu_seconds"], 0);
+    assert_eq!(all["remote_observed_gpu_seconds"], Value::Null);
+    assert_eq!(all["remote_observed_tasks"], 0);
     assert_eq!(all["remote_missing_gpu_seconds"], 1);
 }
 
@@ -4836,6 +4838,8 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     }
     let done = usage();
     assert_eq!(done["remote_gpu_seconds"], 10, "{done}");
+    assert_eq!(done["remote_observed_gpu_seconds"], 10);
+    assert_eq!(done["remote_observed_tasks"], 2);
     assert_eq!(
         done["remote_execution_seconds"], 10,
         "two five-second tasks"
@@ -4856,6 +4860,9 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     let unknown = usage();
     assert_eq!(unknown["remote_gpu_seconds"], Value::Null, "{unknown}");
     assert_eq!(unknown["remote_missing_gpu_seconds"], 1);
+    assert_eq!(unknown["remote_observed_gpu_seconds"], 10);
+    assert_eq!(unknown["remote_observed_tasks"], 3);
+    assert_eq!(unknown["remote_observed_tasks_missing_gpu_seconds"], 1);
     assert_eq!(
         unknown["remote_execution_seconds"], 10,
         "GPU count not needed for task time"
@@ -4866,6 +4873,19 @@ fn request_usage_replaces_a_slurm_allocation_after_requeue() {
     assert!(rig.cli(&["attach", id]).status.success());
     let latest = usage();
     assert_eq!(latest["remote_gpu_seconds"], 5, "{latest}");
+    assert_eq!(latest["remote_observed_gpu_seconds"], 10);
+    assert_eq!(latest["remote_observed_tasks"], 4);
+    assert_eq!(latest["remote_observed_tasks_missing_gpu_seconds"], 1);
+    // New submit time, identical aggregate and task durations. Count just the
+    // requeued GPU task, not the unchanged CPU sibling or another attach.
+    set(&rig, "101_0", 8, &(submitted + 3).to_string());
+    for _ in 0..2 {
+        assert!(rig.cli(&["attach", id]).status.success());
+        let rerun = usage();
+        assert_eq!(rerun["remote_gpu_seconds"], 5);
+        assert_eq!(rerun["remote_observed_gpu_seconds"], 15);
+        assert_eq!(rerun["remote_observed_tasks"], 5);
+    }
     assert_eq!(
         latest["remote_execution_seconds"], 10,
         "the CPU-only task still ran"

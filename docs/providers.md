@@ -504,6 +504,16 @@ for them. `remote_missing_execution_seconds` includes older records without a
 reading. Remote runs do not add workers, tokens or local execution time.
 A standalone `oms on` outside a tracked job has no request to charge.
 
+`remote_observed_gpu_seconds` is a different view, **not** an amount to add
+on top. It sums known allocations from retained terminal tasks, including
+previous attempts. Each remote ID, array index and Slurm submit time counts
+once. `remote_observed_tasks` includes the ones with missing GPU counts;
+`remote_observed_tasks_missing_gpu_seconds` counts that subset. If no usable
+allocation was seen the sum is null. Only individual retained task rows with
+a submit time qualify. A requeue between observations, an indistinguishable
+same-second submission, truncated arrays, earlier ledger versions or rotation
+can leave gaps. This is not a complete lifetime cost.
+
 Optional `[limits.request]` thresholds apply before starting another worker or
 provider attempt in the same request. Every core reserves under the same ledger
 lock. A cancellation keeps the place spent and any usage reported. A worker

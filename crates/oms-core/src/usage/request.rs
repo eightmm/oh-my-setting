@@ -72,6 +72,14 @@ pub(crate) fn turn(
     Ok(response)
 }
 
+/// A single terminal Slurm task; a requeued array member gets a new submit time.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Allocation {
+    pub task: Option<u32>,
+    pub submitted: i64,
+    pub gpu_seconds: Option<u64>,
+}
+
 /// A requeue can invalidate a previous measurement. Keep the latest, even when unknown.
 pub(crate) fn remote(
     store: &Store,
@@ -79,6 +87,7 @@ pub(crate) fn remote(
     id: &str,
     gpu_seconds: Option<u64>,
     execution_seconds: Option<u64>,
+    allocations: Vec<Allocation>,
 ) {
     if validate(root).is_ok() && identifier(id) {
         record(
@@ -88,6 +97,7 @@ pub(crate) fn remote(
                 id: id.into(),
                 gpu_seconds,
                 execution_seconds,
+                allocations,
             },
         );
     }
@@ -160,6 +170,10 @@ pub struct Summary {
     remote_missing_execution_seconds: usize,
     remote_missing_gpu_seconds: usize,
     remote_gpu_seconds: Option<u64>,
+    /// Includes earlier attempts actually observed, never inferred from a requeue.
+    remote_observed_gpu_seconds: Option<u64>,
+    remote_observed_tasks: usize,
+    remote_observed_tasks_missing_gpu_seconds: usize,
     attempts: usize,
     attempts_missing_tokens: usize,
     cancellations: usize,
@@ -207,6 +221,7 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     validate(root)?;
     let mut runs = HashMap::new();
     let mut remote = HashMap::new();
+    let mut observed = HashMap::new();
     let mut turns = HashMap::new();
     let mut attempts = HashMap::new();
     let mut admissions = HashSet::new();
@@ -225,7 +240,11 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
                 id,
                 gpu_seconds,
                 execution_seconds,
+                allocations,
             }) if request_root == root => {
+                for task in allocations {
+                    observed.insert((id.clone(), task.task, task.submitted), task.gpu_seconds);
+                }
                 remote.insert(id, (gpu_seconds, execution_seconds));
             }
             Some(Row::Turn(t)) if t.request_root == root => {
@@ -255,12 +274,17 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     let (remote_gpu_seconds, remote_missing_gpu_seconds) = measured(remote.values().map(|r| r.0));
     let (remote_execution_seconds, remote_missing_execution_seconds) =
         measured(remote.values().map(|r| r.1));
+    let (remote_observed_gpu_seconds, remote_observed_tasks_missing_gpu_seconds) =
+        measured(observed.values().copied());
     let jobs = runs.values().filter(|r| r.action == Action::Job);
     let (job_execution_seconds, jobs_missing_execution_seconds) =
         measured(jobs.map(|r| r.finished.checked_sub(r.started?)?.try_into().ok()));
     let mut summary = Summary {
         request_root: root.into(),
         remote_runs: remote.len(),
+        remote_observed_gpu_seconds,
+        remote_observed_tasks: observed.len(),
+        remote_observed_tasks_missing_gpu_seconds,
         remote_missing_gpu_seconds,
         remote_gpu_seconds,
         remote_execution_seconds,
