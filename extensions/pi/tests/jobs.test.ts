@@ -65,8 +65,11 @@ run("ten actionable completions reach a busy turn together", async (r) => {
 	ids.push(later);
 	await r.emit("turn_end", { message: { role: "assistant", stopReason: "error" } });
 	assert.equal(r.messages.length, 0, "Pi reads no queue after an error");
-	await r.emit("turn_end", { message: { role: "assistant", stopReason: "toolUse" } });
-	await until("the batch", () => r.messages.length > 0);
+	// What OMS still looks at when a step ends goes in with the end of a later one.
+	await until("the batch", () => {
+		void r.emit("turn_end", { message: { role: "assistant", stopReason: "toolUse" } });
+		return r.messages.length > 0;
+	});
 	await quiet();
 	assert.equal(r.messages.length, 1);
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
