@@ -6405,22 +6405,8 @@ fn different_paths_warn_advisory_when_pending_patches_touch_common_api() {
         "pub fn unrelated_helper(x: i32) -> i32 { x }\n",
     )
     .unwrap();
-    let git = |args: &[&str]| {
-        let out = Command::new("git")
-            .current_dir(&rig.repo)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{args:?}: {out:?}");
-    };
-    git(&[
-        "add",
-        "api.rs",
-        "caller.rs",
-        "other_caller.rs",
-        "api_extra.rs",
-    ]);
-    git(&["commit", "-q", "-m", "seed api files"]);
+    rig.git(&["add", "*.rs"]);
+    rig.git(&["commit", "-q", "-m", "seed api files"]);
 
     let write = || json!({"action":"delegate","provider":"codex","mode":"write"});
 
