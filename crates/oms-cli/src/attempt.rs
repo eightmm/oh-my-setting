@@ -36,9 +36,10 @@ fn judge(run: &RunRecord, what: &str, text: &str) -> std::result::Result<(), Str
             return exact(text, "iris-79");
         }
         "json" => {
-            let result = serde_json::from_str::<Value>(text.trim()).ok();
-            if result != Some(json!({"ok": 2, "errors": 4})) {
-                return Err("expected a JSON object with both counts".into());
+            let result = serde_json::from_str::<Value>(text.trim())
+                .map_err(|_| "expected raw JSON without surrounding text or Markdown")?;
+            if result != json!({"ok": 2, "errors": 4}) {
+                return Err("the JSON object differed from the requested counts".into());
             }
         }
         _ => {}
@@ -62,8 +63,10 @@ fn judge(run: &RunRecord, what: &str, text: &str) -> std::result::Result<(), Str
 fn exact(text: &str, expected: &str) -> std::result::Result<(), String> {
     if text.trim() == expected {
         Ok(())
+    } else if text.contains(expected) {
+        Err("the expected value appeared with extra text".into())
     } else {
-        Err("the answer differed from the requested value or format".into())
+        Err("the requested value was missing".into())
     }
 }
 

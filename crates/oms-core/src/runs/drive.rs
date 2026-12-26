@@ -590,6 +590,9 @@ fn prompt(
     grouped: bool,
     story: &str,
 ) -> String {
+    // Trial questions have exact answer formats. Generic requests for extra
+    // evidence or issue lists contradict their grading contract.
+    let trial = req.requirements.task_kind.as_deref() == Some(crate::usage::TRIAL);
     // The lead also keeps a CLI from reading a task as one of its slash commands.
     let mut out = if follow_up {
         String::from("Follow-up from the calling agent:\n\n")
@@ -601,6 +604,9 @@ fn prompt(
             }
         };
         let role = match req.action {
+            Action::Ask if trial => {
+                "Use the requested output format exactly, with no commentary or Markdown."
+            }
             Action::Ask => "Answer independently with evidence and limits.",
             // Nobody answers a part of a batch, and other parts build on it.
             Action::Delegate if grouped => {
@@ -625,7 +631,7 @@ fn prompt(
         out.push_str("Re-review the current change. Say of each earlier finding whether it is fixed or still present, then list new ones. State limits.\n");
     }
     // Independent answers are compared by the locations of their findings.
-    if req.action == Action::Review || (!follow_up && req.action == Action::Ask) {
+    if req.action == Action::Review || (!follow_up && !trial && req.action == Action::Ask) {
         out.push_str(
             "Defects, one per line: `- [high|medium|low] path:line what is wrong and why`.\n\n",
         );

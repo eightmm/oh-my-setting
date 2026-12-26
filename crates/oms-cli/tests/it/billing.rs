@@ -3968,5 +3968,9 @@ fn a_local_model_earns_unnamed_work_in_a_throwaway_repository() {
     assert!(rows[6]["config"].is_string());
     assert!(rows[6]["input_tokens"].is_null());
     assert_eq!(rows[8]["why"], "no checked change to continue");
+    let prompt = rig.read("task.pi");
+    assert!(prompt.contains("Use the requested output format exactly"));
+    assert!(!prompt.contains("Defects, one per line"));
+    assert!(!prompt.contains("with evidence and limits"));
     assert_eq!(rig.git(&["status", "--porcelain"]), "");
 }
