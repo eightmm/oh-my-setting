@@ -15,7 +15,7 @@ pub(super) fn save(store: &Store, record: &Record) -> Result<()> {
     store.make_dir(&record.id)?;
     let _turn = turn_of(store, &record.id)?;
     // Forgotten while this look was under way: it does not come back.
-    if gone(store, &record.id) {
+    if retired(store, &record.id)? {
         let _ = std::fs::remove_dir_all(store.dir(&record.id));
         return Ok(());
     }
@@ -110,8 +110,8 @@ fn tombstone(store: &Store, id: &str) -> PathBuf {
     store.remote().join(format!("{id}.gone"))
 }
 
-fn gone(store: &Store, id: &str) -> bool {
-    tombstone(store, id).exists()
+pub(super) fn retired(store: &Store, id: &str) -> Result<bool> {
+    Ok(tombstone(store, id).try_exists()?)
 }
 
 /// A remote job's status by what its computer said last.

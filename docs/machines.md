@@ -94,6 +94,21 @@ oms attach m6b1f… --forget          # drops only the record here, and gives up
 
 In Pi you just say so; the agent finds the machines, limits and commands in `oms_machines`.
 
+**Retry a request after losing its reply.** Add `--request-id ID` to the
+original `oms on` command before `--`, including for `--submit`. Use a fresh
+non-secret token of 1 to 128 ASCII letters, digits, dots, underscores or hyphens.
+Repeat the same invocation in the same directory. OMS returns the retained
+run ID and outcome. Use `oms attach ID` with that run ID to recover output.
+An uncertain Slurm submission is checked under the existing limits before any
+held job is released. No retry submits a second job.
+
+The key identifies one execution across projects in this OMS state directory.
+A different command or destination with that key is refused. When sending
+local code, the branch and snapshot must match as well.
+The receipt lasts as long as the run record. Forgotten and pruned run IDs stay
+blocked for seven more days. For an intentional new run use a new key. Existing
+`--again` rules for simultaneous Slurm submissions still apply.
+
 **The code is the code here, as it is now.** Uncommitted changes are put into a commit of
 their own, which no branch sees, and sent straight to the machine with Git. It runs in a clean copy of
 that commit, so nobody's working tree there is touched and the record says which code ran.

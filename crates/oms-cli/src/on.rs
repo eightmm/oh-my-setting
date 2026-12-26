@@ -36,6 +36,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
     let record = match command {
         Command::On {
             machine,
+            request_id,
             within,
             submit,
             optional_step,
@@ -53,6 +54,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 words => remote::line(words),
             };
             let asked = Asked {
+                request_id: request_id.as_deref(),
                 cwd: &cwd,
                 machine: &machine,
                 command: &line,
@@ -67,13 +69,27 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 data: data.as_deref(),
             };
             let record = remote::start(&store, &cfg, &asked, &mut tell).await?;
-            if let Some(slurm) = &record.slurm {
-                let job = slurm.job.as_deref().unwrap_or("?");
-                say!(
-                    "submitted to {machine} as job {job}; `oms attach {}` waits for its end",
-                    record.id
-                );
+            if let Some(slurm) = &record.slurm
+                && record.progress == Progress::Running
+                && !slurm.held
+            {
+                let job = slurm
+                    .job
+                    .as_deref()
+                    .ok_or_else(|| Failure::invalid("submission not confirmed"))?;
+                let status = if request_id.is_some() {
+                    format!("job {job} on {machine}")
+                } else {
+                    format!("submitted to {machine} as job {job}")
+                };
+                say!("{status}; `oms attach {}` waits for its end", record.id);
                 return Ok(ExitCode::SUCCESS);
+            }
+            if record.live() {
+                return Err(Failure::invalid(format!(
+                    "{} has no confirmed outcome yet; use oms attach {}",
+                    record.id, record.id
+                )));
             }
             record
         }

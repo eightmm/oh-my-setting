@@ -134,6 +134,10 @@ pub struct Record {
     /// A goal's background shell that launched this exact remote command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher: Option<String>,
+    /// Digest of the requested execution. The run ID is derived from the
+    /// caller's retry key, which never goes on disk or to the other machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intent: Option<String>,
 }
 
 /// The dataset of a run.
@@ -330,7 +334,9 @@ impl Record {
     }
 }
 
+#[derive(Serialize)]
 pub struct Asked<'a> {
+    pub request_id: Option<&'a str>,
     pub cwd: &'a Path,
     pub machine: &'a str,
     pub command: &'a str,
@@ -433,6 +439,54 @@ fn located(cfg: &Config, name: &str, machine: &Machine, data: &str) -> Result<St
     })
 }
 
+/// Reuse the existing run record as the receipt. Its stable name lets
+/// callers find even an unreadable record rather than launching again.
+/// Neither the raw retry key nor additional command text is written.
+async fn fingerprint(
+    key: &str,
+    asked: &Asked<'_>,
+    machine: &Machine,
+    set_path: &str,
+    results: Option<&config::Results>,
+    place: &str,
+    code: Option<&Sendable>,
+) -> Result<(String, String)> {
+    use crate::types::Instruction;
+    if !(1..=128).contains(&key.len())
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        || scrub::redact(key) != key
+    {
+        return Err(Failure::invalid(
+            "request ID needs 1 to 128 non-secret letters, digits, dots, underscores or hyphens",
+        ));
+    }
+    let id = format!("m{}", Instruction::digest(&format!("remote/request/{key}")));
+    let snapshot = match code {
+        Some(c) => {
+            let branch =
+                workspace::git(&c.repo, &["rev-parse", "--symbolic-full-name", "HEAD"], &[])
+                    .await?;
+            Some((&c.head, &c.commit, branch))
+        }
+        None => None,
+    };
+    let config = (
+        machine.host(asked.machine),
+        &machine.root,
+        &machine.tailscale,
+        &machine.data,
+        &machine.scratch,
+        &machine.setup,
+        &set_path,
+        machine.submit.as_ref().and_then(|s| s.account.as_ref()),
+    );
+    let spec = serde_json::to_string(&(asked, &place, snapshot, config, results))
+        .map_err(|_| Failure::invalid("cannot identify the requested execution"))?;
+    Ok((id, Instruction::digest(&spec)))
+}
+
 /// Starts a command there and follows it to its end.
 pub async fn start(
     store: &Store,
@@ -468,7 +522,8 @@ pub async fn start(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
         ));
     }
-    let id = format!("m{:x}{:04x}", crate::now(), fresh() as u16);
+    // Each caller needs its own temporary index, even when they share a key.
+    let mut id = format!("m{:x}{:04x}", crate::now(), fresh() as u16);
     let code = match asked.within {
         Some(_) => None,
         None => {
@@ -510,6 +565,63 @@ pub async fn start(
         None => ("-".into(), "none".into()),
     };
     let results = cfg.results(&project);
+    let mut claim = None;
+    let mut intent = None;
+    if let Some(key) = asked.request_id {
+        let request = fingerprint(
+            key,
+            asked,
+            machine,
+            &set_path,
+            results,
+            &place,
+            code.as_ref(),
+        )
+        .await?;
+        (id, intent) = (request.0, Some(request.1));
+        claim = Some(store.claim_request(&format!("remote/{id}"))?);
+        let known = store.known(&id).map_err(|_| {
+            Failure::invalid(format!(
+                "cannot read request {id}; inspect it before retrying"
+            ))
+        })?;
+        // A concurrent forget writes the marker before dropping the record.
+        // Check it last, so the two operations cannot look like a fresh key.
+        if records::retired(store, &id)? {
+            return Err(Failure::invalid(format!(
+                "request {id} was retired; inspect the earlier execution before using a new ID"
+            )));
+        }
+        if let Some(old) = known {
+            let mut prior = old
+                .remote
+                .filter(|r| {
+                    old.action == crate::types::Action::Remote
+                        && old.id == id
+                        && r.id == id
+                        && r.intent == intent
+                        && r.machine == asked.machine
+                        && r.place == place
+                })
+                .ok_or_else(|| {
+                    Failure::invalid(format!("request ID already used for different work ({id})"))
+                })?;
+            let link = Link::new(store, asked.machine, machine);
+            link.held(&prior)?;
+            on(Event::About(&prior));
+            on(Event::Note(format!(
+                "request already recorded as {id}; use oms attach {id} for output"
+            )));
+            if prior.live() && prior.slurm.is_some() {
+                // A lost submission response is resolved from the original
+                // run's files. The original hold and limits still apply.
+                settle(&link, &mut prior, SOON, _turn.take(), on).await?;
+            } else if prior.slurm.is_some() && matches!(prior.progress, Progress::Ended(_)) {
+                accounting::predecessor(&link, &mut prior).await?;
+            }
+            return Ok(*prior);
+        }
+    }
     let expand = |p: &String| p.replace("$OMS_RUN", &id);
     let required: Vec<_> = results
         .iter()
@@ -537,6 +649,7 @@ pub async fn start(
         _ => None,
     };
     let mut record = Record {
+        intent,
         launcher,
         id,
         machine: asked.machine.into(),
@@ -649,6 +762,7 @@ pub async fn start(
         ("SET_PATH", &set_path),
     ];
     save(store, &record)?;
+    drop(claim);
     prune(store);
     let link = Link::new(store, asked.machine, machine);
     let done = follow(

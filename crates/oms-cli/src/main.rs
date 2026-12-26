@@ -160,6 +160,9 @@ enum Command {
         /// Run in this directory there, as it is, instead of on a copy of this project.
         #[arg(long = "in", value_name = "DIRECTORY")]
         within: Option<String>,
+        /// Retry key for the same execution. Reuse after a lost reply, never to start another.
+        #[arg(long, value_name = "ID")]
+        request_id: Option<String>,
         /// Submit it as a Slurm job: what follows is what `sbatch` gets. `attach` waits for it.
         #[arg(long)]
         submit: bool,

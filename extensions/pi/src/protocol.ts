@@ -572,6 +572,7 @@ export interface Work {
 	id: string;
 	/** The approved background command that launched this run, for goal evidence. */
 	launcher?: string;
+	intent?: string;
 	machine: string;
 	command: string;
 	started_at: number;
