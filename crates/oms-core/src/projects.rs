@@ -367,13 +367,20 @@ pub fn overview(store: &Store, cwd: &str, sessions: Vec<Session>, now: i64) -> V
 
 // Use the same filesystem identity for the selection and its evidence. A
 // missing selection stays a separate row rather than joining its parent.
-fn checkout(path: &Path) -> PathBuf {
-    let real = path.canonicalize().unwrap_or_else(|_| clean(path));
-    if !real.is_dir() {
-        return real;
+fn checkout(path: &Path, selection: bool) -> PathBuf {
+    let real = path.canonicalize();
+    if selection && !real.as_ref().is_ok_and(|p| p.is_dir()) {
+        return real.unwrap_or_else(|_| clean(path));
     }
-    let (main, linked) = find(&real);
-    linked.unwrap_or(main)
+    // Evidence can outlive its subdirectory. Find the owning checkout
+    // through an existing ancestor, including a symlink to a worktree.
+    let (main, linked) = find(real.as_deref().unwrap_or(path));
+    let root = linked.unwrap_or(main);
+    if real.is_ok() {
+        root
+    } else {
+        root.canonicalize().unwrap_or_else(|_| clean(&root))
+    }
 }
 
 /// A request-scoped set. Git is queried only for explicitly linked checkouts.
@@ -390,7 +397,7 @@ pub async fn linked(
     let here = Path::new(cwd);
     let mut roots = BTreeSet::new();
     for path in std::iter::once(here).chain(paths.iter().map(PathBuf::as_path)) {
-        roots.insert(checkout(&here.join(path)));
+        roots.insert(checkout(&here.join(path), true));
     }
     let work = store.clone();
     let cwd = cwd.to_string();
@@ -416,7 +423,7 @@ fn gather(
     let separate = !roots.is_empty();
     let scope = |path: &Path| {
         if separate && path.is_absolute() {
-            checkout(path)
+            checkout(path, false)
         } else {
             place(path).0
         }

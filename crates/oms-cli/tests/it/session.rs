@@ -615,11 +615,17 @@ fn a_pane_without_a_socket_fails_at_once() {
 fn project_actions_stay_with_their_checkout_when_linked() {
     let rig = Rig::new();
     let mut c = rig.serve();
+    let sub = rig.repo.join("pkg");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("a.txt"), "hello\n").unwrap();
     let result = c.finish(
         "FAKE=edit",
-        serde_json::json!({"action":"delegate","mode":"write","provider":"codex"}),
+        serde_json::json!({"action":"delegate","mode":"write","provider":"codex","cwd":sub}),
     );
     assert_eq!(result["status"], "succeeded", "{result}");
+    // A branch change can remove a nested directory while a patch is pending.
+    fs::remove_file(sub.join("a.txt")).unwrap();
+    fs::remove_dir(&sub).unwrap();
     let sibling = rig.home.join("other/repo");
     let tree = rig.home.join("tree");
     let s = sibling.to_str().unwrap();
