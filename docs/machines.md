@@ -69,6 +69,8 @@ for 6 hours, room for 5 minutes, the rest for a minute. `oms machines` alone nev
 
 `oms machines` also lists the last ten runs of the project you are in: machine, how it ended, age,
 the code (`the files here now` when nothing changed since) and where its results are here.
+This comparison reads local Git metadata, falling back to a fresh snapshot for
+ambiguous changes. It does not contact the machine or certify its current files.
 `oms --json machines` has them as `ended`, beside registrations and `running`; `oms --json machines lab`
 returns `facts` with one field for each thing above, and `description` with the lines of the text.
 

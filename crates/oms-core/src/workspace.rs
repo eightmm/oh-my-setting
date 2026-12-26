@@ -29,7 +29,7 @@ pub(crate) const LFS: &[u8] = b"version https://git-lfs";
 
 /// An untracked file above this size stays out of a copy: Git would store it in
 /// the repository for every run.
-const MAX_FILE: u64 = 20 << 20;
+pub(crate) const MAX_FILE: u64 = 20 << 20;
 const MAX_UNTRACKED: u64 = 200 << 20;
 
 /// Options that keep a user's settings from making a patch `git apply` refuses.
@@ -379,7 +379,7 @@ pub struct Sendable {
 }
 
 /// `is_private` for a name as Git prints it, quoted or not.
-fn private(name: &str) -> bool {
+pub(crate) fn private(name: &str) -> bool {
     is_private(&unquote(name).to_string_lossy())
 }
 
