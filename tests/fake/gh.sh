@@ -22,6 +22,7 @@ case "$*" in
 *'query Threads('*)
     test -e "$HOME/page-$cursor.json" || { echo "no such page" >&2; exit 1; }
     cat "$HOME/page-$cursor.json" ;;
+*'query Conversation('*|*'query Replies('*) cat "$HOME/remarks-$cursor.json" ;;
 *pullRequest\(number*) cat "$HOME/gh-reviews.json" ;;
 *graphql*) printf '%s\n' "$reply" ;;
 *) echo "unexpected: $*" >&2; exit 1 ;;

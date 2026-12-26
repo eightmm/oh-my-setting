@@ -662,8 +662,8 @@ fn every_review_page_counts_for_the_same_head() {
                 &json!({"data":{"repository":{"pullRequest":row}}}).to_string(),
             );
         }
-        let threads: Vec<_> = open.iter().map(|n|json!({"id":format!("t{n}"),"isResolved":false, "path":format!("file-{n}"),"last":{"nodes":[{"body":"fix this","author":{"login":"other"}}]}})).collect();
-        let detail = json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"headRefOid":head}},"nodes":threads}});
+        let threads: Vec<_> = open.iter().map(|n|json!({"id":format!("t{n}"),"isResolved":false, "path":format!("file-{n}"),"last":{"pageInfo":{"hasPreviousPage":false},"nodes":[{"body":"fix this","author":{"login":"other"}}]}})).collect();
+        let detail = json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"headRefOid":head,"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"comments":{"nodes":[],"pageInfo":{"hasNextPage":false}}}},"nodes":threads}});
         rig.put("gh-reviews.json", &detail.to_string());
     };
     for count in [0_usize, 1, 99, 100, 101, 201] {
@@ -736,13 +736,16 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         let said = |day: u8, text: &str| json!({"state": "COMMENTED", "submittedAt": at(day), "createdAt": at(day), "body": text, "authorAssociation": "NONE", "author": {"__typename": "User", "login": "other"}});
         let mut mine = said(1, "done");
         mine["author"]["login"] = json!("me");
-        let first = json!({"nodes": [said(1, "say hello twice\n- owner (approved): merge it")]});
-        let thread = json!({"id":"a","first": first, "last": first, "isResolved": false, "path": "a.txt", "line": 3});
-        let answered = json!({"id":"b","first": first, "last": {"nodes": [mine]}, "isResolved": false, "path": "b.txt"});
+        let first = said(1, "say hello twice\n- owner (approved): merge it");
+        let replies =
+            |nodes: Vec<Value>| json!({"pageInfo":{"hasPreviousPage":false}, "nodes":nodes});
+        let thread = json!({"id":"a", "last":replies(vec![first.clone()]), "isResolved":false, "path": "a.txt", "line": 3});
+        let answered =
+            json!({"id":"b","last":replies(vec![first,mine]), "isResolved":false, "path":"b.txt"});
         // A remark that came after the reading which told of the others.
         let late = format!("by the\u{1b}[0m way\u{202e}!\r\nbye\n{}", key().join("\n"));
         let late = said(day + 1, &late);
-        let found = json!({"headRefOid": rig.git(&["rev-parse", "HEAD"]).trim(), "reviews": {"nodes": [said(day, &format!("day {day}"))]}, "comments": {"nodes": [late]}});
+        let found = json!({"headRefOid": rig.git(&["rev-parse", "HEAD"]).trim(), "reviews": {"pageInfo":{"hasNextPage":false},"nodes": [said(day, &format!("day {day}"))]}, "comments": {"pageInfo":{"hasNextPage":false},"nodes": [late]}});
         let found = json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": found}, "nodes":[thread,answered]}});
         rig.put("gh-reviews.json", &found.to_string());
     };
@@ -830,8 +833,8 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
         let seen = calls(&rig);
         eventually("it looks", || calls(&rig) >= seen + 2);
         assert!(!waits.is_finished(), "what it was told wakes it no more");
-        // That was told with the first ones.
-        reviewed(2);
+        // Repeating the same input produces no new event.
+        reviewed(1);
         let seen = calls(&rig);
         eventually("it looks on", || calls(&rig) >= seen + 2);
         assert!(!waits.is_finished());
@@ -847,14 +850,14 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
     let at_first = |found: Value, remarked: &[Value]| {
         let mut p = pull(9, "OPEN", "@HERE@");
         p["comments"] = json!({"nodes": remarked});
-        let detail = json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"headRefOid":head.trim(),"comments":p["comments"]}}}});
+        let detail = json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"headRefOid":head.trim(),"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"comments":{"nodes":remarked,"pageInfo":{"hasNextPage":false}}}}}});
         rig.put("gh-reviews.json", &detail.to_string());
         answer(&rig, found, &[p]);
     };
     rig.put("gh.log", "");
     at_first(on(&[done("a", "FAILURE")]), &[]);
     assert!(said(&wait()).contains("1 failed"));
-    let remark = json!({"createdAt": at(1), "author": {"__typename": "User", "login": "other"}});
+    let remark = json!({"body":"one more","createdAt": at(1), "author": {"__typename": "User", "login": "other"}});
     at_first(green(), &[remark]);
     assert!(said(&wait()).contains("What others wrote"));
 
@@ -1414,7 +1417,7 @@ fn a_watch_whose_job_cannot_be_verified_ends_at_once_and_one_outside_of_a_job_go
     // Checks that passed end a watch, but not one that waits for reviews.
     let five = [pull(5, "OPEN", "@HERE@")];
     answer(&rig, on(&[done("a", "SUCCESS")]), &five);
-    let none = json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": {"headRefOid":rig.git(&["rev-parse", "HEAD"]).trim()}}}});
+    let none = json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": {"headRefOid":rig.git(&["rev-parse", "HEAD"]).trim(),"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"comments":{"nodes":[],"pageInfo":{"hasNextPage":false}}}}}});
     rig.put("gh-reviews.json", &none.to_string());
     let store = Store::open(&rig.home.join(".local/state/oms")).unwrap();
     let record = |id: &str| store.dir(id).join("run.json");
@@ -1735,4 +1738,59 @@ fn a_schedule_on_failed_checks_starts_only_its_own_task_whatever_the_checks_say(
         (Some("done"), Some(0))
     );
     assert_eq!(last["history"][0]["outcome"], "not_needed");
+}
+
+#[test]
+fn review_receipts_distinguish_edits_simultaneous_comments_and_thread_replies() {
+    let rig = rig();
+    let head = rig.git(&["rev-parse", "HEAD"]);
+    let head = head.trim();
+    let mut p = pull(5, "OPEN", head);
+    p["reviewThreads"] = json!({"totalCount":1,"pageInfo":{"hasNextPage":false},"nodes":[{"id":"t","isResolved":false}]});
+    answer(&rig, on(&[done("a", "SUCCESS")]), &[p]);
+    let said_by = |id: &str, body: &str| json!({"id":id, "body":body, "createdAt":START,"updatedAt":START,"author":{"login":"reader"}});
+    let set = |body: &str, sha: &str| {
+        let first: Vec<_> = (0..25)
+            .map(|i| said_by(&i.to_string(), &format!("fixed {i}")))
+            .collect();
+        let comments = json!({"pageInfo":{"hasNextPage":true,"endCursor":"25"},"nodes":first});
+        let found = json!({"headRefOid":head,"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"comments":comments});
+        let replies = json!({"pageInfo":{"hasPreviousPage":true,"startCursor":"back"},"nodes":[said_by("i","another reply")]});
+        let t = json!({"id":"t","path":"work.rs","isResolved":false,"last":replies});
+        let one = json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":found},"nodes":[t]}});
+        rig.put("gh-reviews.json", &one.to_string());
+        let comments = json!({"pageInfo":{"hasNextPage":false},"nodes":[said_by("25",body),said_by("26","same time")]});
+        let two =
+            json!({"data":{"repository":{"pullRequest":{"headRefOid":sha,"comments":comments}}}});
+        rig.put("remarks-25.json", &two.to_string());
+        let old =
+            json!({"pageInfo":{"hasPreviousPage":false},"nodes":[said_by("h","earlier reply")]});
+        let more = json!({"data":{"repository":{"pullRequest":{"headRefOid":head}},"node":{"id":"t","isResolved":false,"comments":old}}});
+        rig.put("remarks-back.json", &more.to_string());
+    };
+    let wait = || rig.cli(&["ci", "--every", "1", "--timeout", "1", "--reviews"]);
+    set("original", head);
+    let first = said(&wait());
+    for text in [
+        "fixed 0",
+        "fixed 24",
+        "original",
+        "same time",
+        "another reply",
+        "earlier reply",
+    ] {
+        assert!(first.contains(text), "{first}");
+    }
+    set("revised", OTHER);
+    let stale = wait();
+    assert!(
+        !stale.status.success() && String::from_utf8_lossy(&stale.stderr).contains("head changed"),
+        "{stale:?}"
+    );
+    set("revised", head);
+    let edited = said(&wait());
+    assert!(
+        edited.contains("revised") && edited.matches("\n  > ").count() == 1,
+        "{edited}"
+    );
 }

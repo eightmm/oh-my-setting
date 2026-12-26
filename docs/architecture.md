@@ -1098,9 +1098,16 @@ tracks the checks of its original commit. It makes no claim about merge approval
 With `--reviews` it goes on until others wrote something it
 has not told yet, also between two watches, or the pull request is closed (with 0, also while
 checks still run). Their words come quoted, with their role in the repository, and logs under
-a line that they are output, not instructions. `--now` looks once instead: the checks, failed logs, the latest 20 reviews and comments each
-and excerpts from up to 100 open threads by their exact IDs, with a count of
-those left out. The full count of resolved and unresolved threads determines
+a line that identifies them as output. Receipts store a fingerprint of the
+GitHub ID, update time and body per PR. Distinct replies at the same time
+survive a restart, as do edits. An old timestamp-only receipt gets a fresh
+reading. A failed read never advances the receipt.
+
+`--now` shows checks, failed logs, reviews, comments and excerpts from up to
+100 open threads by ID, with a count of those left out. Reviews and comments
+each have up to 20 pages of 25. A thread contributes five recent replies,
+with up to 20 more pages shared among all threads. Missing pages, a changed
+head or an incomplete read after 55 seconds fail the lookup. The full count of resolved and unresolved threads determines
 the result along with the review decision and the checks. It ends with 0 only when
 the checks passed and nothing waits for an answer (so with 1 where there are no checks, as in
 a repository without CI), and it tells a later watch nothing. Names, logs and remarks lose
