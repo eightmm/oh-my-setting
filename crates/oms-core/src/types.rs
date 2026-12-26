@@ -670,6 +670,9 @@ pub struct RunRecord {
     /// How the `verify` command of a write run ended in its copy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verified: Option<Verified>,
+    /// A requested check until it has a result. Only its presence goes on the wire.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_verify: Option<String>,
     pub owner: Option<ProcessId>,
     pub child: Option<ProcessId>,
     /// What the caller added while the run was queued or at work, and how far
@@ -752,6 +755,7 @@ impl RunRecord {
             seq: 0,
             resume_at: None,
             verified: None,
+            pending_verify: None,
             remote: None,
         }
     }
@@ -759,6 +763,11 @@ impl RunRecord {
     /// Someone decided on what it wrote: by a verdict, or by putting its patch in.
     pub fn decided(&self) -> bool {
         self.verdict.is_some() || self.applied_at.is_some()
+    }
+
+    /// Either no check was requested, or the check ran and passed.
+    pub fn check_satisfied(&self) -> bool {
+        self.pending_verify.is_none() && self.verified.as_ref().is_none_or(|v| v.passed)
     }
 
     /// Moves to `next` if [`RunStatus::allows`] it, and says whether it did.

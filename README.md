@@ -218,7 +218,9 @@ oms bench NAME --metric M -- make bench          # records M with the code, comp
 
 A write run works in a disposable copy and returns a patch. Nothing is applied
 for you. `--continue` goes on with one that ran out of time or failed its check, also with
-another `--provider`. Skills in `~/.agents/skills` serve Pi and the claude, codex and agy
+another `--provider`. It keeps the original check even if the worker stopped before
+running it. Use `--verify` to replace the check or supply one that was redacted.
+Skills in `~/.agents/skills` serve Pi and the claude, codex and agy
 workers alike. A review is handed `git status --short` and the diff, cut after 60 kB with
 every changed file still named. Files that look like secrets (`.env`, keys) are named
 but left out.

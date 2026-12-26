@@ -372,6 +372,14 @@ run("delegate rejects a verify it cannot run instead of dropping it", async (r) 
 	assert.deepEqual(r.calls(), []);
 });
 
+run("a writer that stops before its check keeps the patch behind a warning", async (r) => {
+	const result = await r.tool("oms_agents", { action: "delegate", task: "FAKE=editquota", provider: "codex", write: true, verify: "exit 6" });
+	assert.equal(result.details.run.verify_pending, true);
+	assert.match(body(result), /verify command did not run[^]*not offered for applying/);
+	await assert.rejects(r.tool("oms_changes", { id: result.details.id, action: "apply" }), /verify command .* did not run/);
+	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+});
+
 // A verify runs only in the OMS sandbox.
 for (const [outcome, verify] of [["failed", "exit 6"], ["passed", "grep -q changed a.txt"]] as const) {
 	test(`a patch whose verify ${outcome} is not offered for application before inspection`, { skip: spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status !== 0 }, async () => {

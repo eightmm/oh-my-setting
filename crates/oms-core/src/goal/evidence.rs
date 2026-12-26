@@ -182,7 +182,7 @@ pub(super) fn finished_before(worker: &RunRecord, job: &RunRecord) -> bool {
 fn worker_ready(worker: &RunRecord) -> bool {
     worker.status == RunStatus::Succeeded
         && worker.finished_at.is_some()
-        && worker.verified.as_ref().is_none_or(|check| check.passed)
+        && worker.check_satisfied()
         && !matches!(
             worker.verdict,
             Some(crate::types::Verdict::Rejected | crate::types::Verdict::Superseded)

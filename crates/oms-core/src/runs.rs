@@ -291,13 +291,24 @@ impl Manager {
         cwd: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunRecord>> {
-        let mine = |r: &RunRecord| session.is_none() || r.session.as_deref() == session;
-        let mut runs = self.store.matching(mine)?;
+        self.matching(cwd, limit, |r| {
+            session.is_none() || r.session.as_deref() == session
+        })
+    }
+
+    /// Match on fields fixed at admission before applying the display limit.
+    fn matching(
+        &self,
+        cwd: Option<&str>,
+        limit: usize,
+        keep: impl Fn(&RunRecord) -> bool,
+    ) -> Result<Vec<RunRecord>> {
+        let mut runs = self.store.matching(&keep)?;
         // A failed final save may leave no readable record to overlay. Only
         // the owner has these results, even if an older record reappears.
         let retained: Vec<_> = lock(&self.live)
             .values()
-            .filter(|l| *l.done.borrow() && mine(&l.run))
+            .filter(|l| *l.done.borrow() && keep(&l.run))
             .map(|l| l.run.clone())
             .collect();
         if !retained.is_empty() {
@@ -704,6 +715,10 @@ impl Manager {
     }
 
     pub fn judge(&self, id: &str, verdict: Verdict) -> Result<RunRecord> {
+        self.record_verdict(id, verdict, false)
+    }
+
+    fn record_verdict(&self, id: &str, verdict: Verdict, automatic: bool) -> Result<RunRecord> {
         let run = self.decide(id, |run| {
             if run.action == Action::Remote {
                 return Err(Failure::invalid(format!(
@@ -712,6 +727,10 @@ impl Manager {
             }
             if run.status.is_live() {
                 return Err(Failure::invalid("the run has no result to judge yet"));
+            }
+            // A user may have applied or judged the patch since the follow-up read it.
+            if automatic && run.decided() {
+                return Err(Failure::invalid("the patch already has a decision"));
             }
             run.verdict = Some(verdict);
             Ok(())

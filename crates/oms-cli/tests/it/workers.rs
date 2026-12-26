@@ -1914,6 +1914,217 @@ fn another_provider_goes_on_with_the_files_and_what_was_asked() {
 }
 
 #[test]
+fn unrelated_runs_do_not_make_an_old_conversation_reusable() {
+    let rig = Rig::new();
+    rig.config("[limits]\nkeep_runs = 250\n");
+    let mut c = rig.serve();
+    let first = c.finish("FAKE=edit", json!({"provider":"codex","mode":"write"}));
+    let next = json!({"continue_run":first["id"]});
+    let child = c.finish("FAKE=look", next.clone());
+    assert!(rig.model_calls()[1].contains("resume s-codex"));
+    // Fill the usual list without starting hundreds of processes.
+    let mut other = c.finish("unrelated", json!({"provider":"claude"}));
+    other["created_at"] = json!(child["created_at"].as_i64().unwrap() + 1);
+    for n in 0..200 {
+        other["id"] = json!(format!("rnew{n}"));
+        rig.put(
+            &format!(".local/state/oms/runs/rnew{n}/run.json"),
+            &other.to_string(),
+        );
+    }
+    let fork = c.finish("try again FAKE=look", next);
+    assert_eq!(fork["status"], "succeeded");
+    assert!(!rig.model_calls()[3].contains("resume s-codex"));
+    assert!(given(&rig, "codex").contains("FAKE=edit"));
+}
+
+#[test]
+fn a_verify_cannot_claim_independence_after_an_author_was_pruned() {
+    let rig = Rig::new();
+    rig.config("[limits]\nkeep_runs = 1\n");
+    let mut c = rig.serve();
+    let first = c.finish("FAKE=edit", json!({"provider":"codex","mode":"write"}));
+    let more = c.finish(
+        "FAKE=look",
+        json!({"continue_run":first["id"],"provider":"claude"}),
+    );
+    eventually("first author was pruned", || {
+        c.call("agent.get", json!({"id":first["id"]})).is_err()
+    });
+    let check = c.finish(
+        "check",
+        json!({"action":"verify", "of":more["id"],"provider":"codex"}),
+    );
+    assert!(
+        check["route"]
+            .to_string()
+            .contains("unknown: an earlier author"),
+        "{check}"
+    );
+}
+
+#[test]
+fn undoing_the_whole_patch_is_a_change_even_when_the_combined_diff_is_empty() {
+    for quota in [true, false] {
+        let rig = Rig::new();
+        let mut c = rig.serve();
+        let first = c.finish(
+            "FAKE=put PUT=a.txt",
+            json!({"provider":"codex","mode":"write"}),
+        );
+        let pending = json!({"continue_run": first["id"]});
+        let task = if quota { "FAKE=gatequota" } else { "FAKE=gate" };
+        let id = c.run(task, pending);
+        eventually("the next worker is in its copy", || {
+            rig.model_calls().len() == 2
+        });
+        rig.put(&format!(".local/state/oms/worktrees/{id}/a.txt"), "hello\n");
+        if quota {
+            let limits = json!({"id":3,"result":{"rateLimits":{
+                "primary":{"usedPercent":100,"windowDurationMins":300,"resetsAt":oms_core::now() + 3600},
+                "credits":{"hasCredits":false}}}});
+            rig.put("codex.limits", &limits.to_string());
+        }
+        rig.put("open", "");
+        c.until(|n| {
+            n["params"]["run"]["id"] == *id && n["method"] == "agent.finished"
+                || n["params"]["id"] == *id && n["params"]["resume_at"].is_number()
+        });
+        let run = c.call("agent.get", json!({"id":id})).unwrap()["run"].take();
+        let expected = if quota { "failed" } else { "succeeded" };
+        assert_eq!(run["status"], expected, "{run}");
+        assert!(run["patch"].is_null());
+        assert!(run["route"].to_string().contains("undid"), "{run}");
+        let old = c.call("agent.get", json!({"id":first["id"]})).unwrap();
+        assert_eq!(
+            old["run"]["verdict"],
+            if quota {
+                Value::Null
+            } else {
+                json!("superseded")
+            }
+        );
+        assert_eq!(rig.model_calls().len(), 2);
+        if !quota {
+            // Losing the empty copy's base must not resurrect the original edits.
+            fs::remove_file(rig.home.join(format!(".local/state/oms/runs/{id}/base"))).unwrap();
+            let error = c
+                .try_run("FAKE=look", json!({"continue_run":id}))
+                .unwrap_err();
+            assert!(error["message"].to_string().contains("no longer kept"));
+        }
+    }
+}
+
+#[test]
+fn a_follow_up_never_skips_a_lost_snapshot() {
+    let rig = Rig::new();
+    rig.config("[limits]\nmax_parallel_workers = 1\n");
+    let mut c = rig.serve();
+    let write = json!({"provider":"codex", "action":"delegate", "mode":"write"});
+    let first = c.finish("FAKE=edit", write);
+    let second = c.finish("FAKE=put PUT=new/b", json!({"continue_run": first["id"]}));
+    let id = second["id"].as_str().unwrap();
+    assert!(second["changed_files"].to_string().contains("new/b"));
+    let blocker = c.run("FAKE=gate", json!({"provider":"claude"}));
+    eventually("the only slot is taken", || rig.model_calls().len() == 3);
+    let next = json!({"continue_run": id});
+    let queued = c.run("FAKE=look", next.clone());
+    fs::remove_file(rig.home.join(format!(".local/state/oms/runs/{id}/base"))).unwrap();
+    rig.put("open", "");
+    c.wait(&blocker);
+    let failed = c.wait(&queued);
+    let why = format!("the files run {id} started from are no longer kept");
+    assert_eq!(failed["error"]["message"], why, "{failed}");
+    assert_eq!(c.try_run("FAKE=look", next).unwrap_err()["message"], why);
+    let preview = rig.cli(&["run", "--dry-run", "--continue", id, "look"]);
+    assert!(!preview.status.success() && String::from_utf8_lossy(&preview.stderr).contains(&why));
+    assert_eq!(rig.model_calls().len(), 3);
+}
+
+#[test]
+fn a_follow_up_keeps_the_requested_check_even_when_it_never_ran() {
+    if !boundary() {
+        return;
+    }
+    let rig = Rig::new();
+    let write = json!({"provider":"codex", "action":"delegate", "mode":"write", "verify":"echo failed; exit 3"});
+    let first = rig.serve().finish("FAKE=editquota", write);
+    assert_eq!(kind(&first), "quota_exhausted");
+    assert!(first["verified"].is_null());
+    assert_eq!(first["verify_pending"], true);
+    assert!(first.get("pending_verify").is_none());
+    let mut c = rig.serve();
+    let next = json!({"continue_run":first["id"]});
+    let second = c.finish("FAKE=look", next);
+    assert_eq!(second["verified"]["exit_code"], 3, "{second}");
+    let get = |c: &mut Client, run: &Value| {
+        c.call("agent.get", json!({"id":run["id"]})).unwrap()["run"]["verdict"].take()
+    };
+    assert_eq!(get(&mut c, &first), Value::Null);
+
+    rig.break_bwrap();
+    let third = c.finish("FAKE=look", json!({"continue_run":second["id"]}));
+    assert!(
+        third["verified"].is_null() && third["route"].to_string().contains("verify did not run")
+    );
+    assert_eq!(get(&mut c, &second), Value::Null);
+    let out = rig.cli(&["result", third["id"].as_str().unwrap()]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("verify did not run: ") && !text.contains("apply:"),
+        "{text}"
+    );
+    fs::remove_file(rig.home.join("bin/bwrap")).unwrap();
+    let again = c.finish("FAKE=look", json!({"continue_run":third["id"]}));
+    assert_eq!(again["verified"]["exit_code"], 3);
+    let fixed = c.finish(
+        "FAKE=look",
+        json!({"continue_run":again["id"], "verify":"true"}),
+    );
+    assert_eq!(fixed["verified"]["passed"], true);
+    assert_eq!(get(&mut c, &first), "superseded");
+
+    // Before OMS saved unrun commands, only the sandbox refusal survived.
+    let id = third["id"].as_str().unwrap();
+    let path = format!(".local/state/oms/runs/{id}/run.json");
+    let mut old: Value = serde_json::from_str(&rig.read(&path)).unwrap();
+    old.as_object_mut().unwrap().remove("pending_verify");
+    rig.put(&path, &old.to_string());
+    let refused = c
+        .try_run("FAKE=look", json!({"continue_run":id}))
+        .unwrap_err();
+    assert!(refused["message"].to_string().contains("supply"));
+}
+
+#[test]
+fn a_follow_up_never_executes_redacted_display_text() {
+    if !boundary() {
+        return;
+    }
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    // Redacting the two different arguments would turn a failure into a pass.
+    let check = "test 'password=example3' = 'password=example4'";
+    let write = json!({"provider":"codex", "action":"delegate", "mode":"write", "verify":check});
+    let first = c.finish("FAKE=edit", write);
+    assert_eq!(first["verified"]["passed"], false);
+    let id = first["id"].as_str().unwrap();
+    let record = rig.read(&format!(".local/state/oms/runs/{id}/run.json"));
+    assert!(!record.contains("example3") && record.contains("[redacted]"));
+    let refused = c
+        .try_run("FAKE=look", json!({"continue_run": id}))
+        .unwrap_err();
+    assert!(
+        refused["message"].to_string().contains("supply"),
+        "{refused}"
+    );
+    assert_eq!(rig.model_calls().len(), 1);
+    let again = c.finish("FAKE=look", json!({"continue_run":id, "verify":"false"}));
+    assert_eq!(again["verified"]["passed"], false);
+}
+
+#[test]
 fn a_follow_up_goes_on_from_the_run_that_worked_and_is_told_what_happened() {
     let rig = Rig::new();
     let mut c = rig.serve();
@@ -2003,6 +2214,23 @@ fn a_follow_up_goes_on_from_the_run_that_worked_and_is_told_what_happened() {
         made["id"].as_str().unwrap()
     );
     assert!(route.contains(&said), "{route}");
+
+    // A different vendor from the latest author does not settle an earlier unknown.
+    let opaque = c.finish("FAKE=edit", write("agy"));
+    let more = c.finish(
+        "more FAKE=look",
+        json!({"continue_run": opaque["id"], "provider": "claude"}),
+    );
+    let check = json!({"action": "verify", "of": more["id"], "provider": "codex"});
+    let checked = c.finish("check it", check);
+    let result = c.call("agent.result", json!({"id": more["id"]})).unwrap();
+    let of = opaque["id"].as_str().unwrap();
+    let said = format!("independence from {of} unknown: a vendor is not known");
+    assert!(
+        checked["route"].as_array().unwrap().contains(&json!(said)),
+        "{checked}"
+    );
+    assert_eq!(result["checked_by"][0]["independence"], said);
 
     // One that left nothing has no part in it.
     let none = c.finish("FAKE=ok", write("codex"));

@@ -364,11 +364,8 @@ impl Manager {
                 if ran.status != RunStatus::Starting
                     && let Some(author) = &author
                 {
-                    // A patch that others went on with is theirs too: the closest tells.
-                    let row = self.held(author);
-                    let mut notes = row.iter().map(|a| crate::verify::independence(a, &ran));
-                    let not = notes.find(|n| n.starts_with("not independent"));
-                    let note = not.unwrap_or_else(|| crate::verify::independence(author, &ran));
+                    let (earlier, complete) = self.earlier_patches(author);
+                    let note = crate::verify::independence(author, &earlier, complete, &ran);
                     self.update(id, |run| run.route.push(note));
                 }
                 let mut mismatch = false;
@@ -423,12 +420,11 @@ impl Manager {
                     status.checked_at = 0;
                 }
                 let mut run = snapshot();
+                let unchanged = self.finish_changes(&mut run, failure.is_none());
                 let Some(mut e) = failure else {
-                    self.replaces(&mut run);
                     return finish(run, status, None);
                 };
-                let unmoved = self.unmoved(&run);
-                let untouched = run.kept.is_none() && (run.changed_files.is_empty() || unmoved);
+                let untouched = run.kept.is_none() && unchanged;
                 let spent = e.kind == FailureKind::QuotaExhausted;
                 if e.kind.allows_fallback()
                     && !(stay && spent)
@@ -448,10 +444,11 @@ impl Manager {
                     return finish(run, status, Some(e));
                 }
                 drop((_slots, permit));
-                if unmoved {
+                if run.patch.is_some() {
                     // Only what the run before it left; it stays with that one.
                     self.store.uncopied(id);
                     self.update(id, |run| {
+                        run.root = None;
                         (run.patch, run.patch_identity) = (None, None);
                         run.changed_files.clear();
                     });

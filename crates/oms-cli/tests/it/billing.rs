@@ -1062,10 +1062,20 @@ fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_
     let late = waits("look at three", &rig.repo);
     let invalid = waits("bad reset time", &rig.repo);
     let barred = waits("look at four", &sub);
+    let private = c.run(
+        "write later",
+        json!({
+            "provider":"codex", "mode":"write", "verify":format!("test api_key={secret}")
+        }),
+    );
+    c.until(|n| n["params"]["id"] == *private && !n["params"]["resume_at"].is_null());
     killed(c);
 
     let read = |id: &str, name: &str| fs::read_to_string(runs.join(id).join(name)).unwrap();
     let load = |id: &str, name: &str| -> Value { serde_json::from_str(&read(id, name)).unwrap() };
+    for file in ["request.json", "run.json"] {
+        assert!(!read(&private, file).contains(&secret));
+    }
     fs::remove_file(runs.join(&gone).join("request.json")).unwrap();
     // The parser's own words would quote the task, which this file keeps as it was given.
     let mut kept = load(&broken, "request.json");
@@ -1107,6 +1117,7 @@ fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_
         ),
         (&invalid, "the saved reset time is invalid"),
         (&barred, "it could not be started again: invalid_request: "),
+        (&private, "the saved verify command was redacted"),
     ];
     let mut next = String::new();
     // The core that recovers them, and one that finds them settled.
@@ -1146,12 +1157,12 @@ fn a_waiting_run_that_is_not_started_again_says_why_and_quotes_neither_task_nor_
         let route = run["route"].to_string();
         next = route.split("for the reset as ").nth(1).expect(&route)[..17].to_string();
         assert_eq!(c.wait(&next)["status"], "succeeded");
-        assert_eq!((listed(&mut c).len(), rig.model_calls().len()), (7, 1));
+        assert_eq!((listed(&mut c).len(), rig.model_calls().len()), (8, 1));
         killed(c);
     }
     // The command that lists them gives each its line.
     let out = String::from_utf8(rig.cli(&["agents"]).stdout).unwrap();
-    assert_eq!(out.lines().count(), 7, "{out}");
+    assert_eq!(out.lines().count(), 8, "{out}");
     let row = |id: &str| out.lines().find(|l| l.starts_with(id)).unwrap();
     for (id, cause) in causes {
         assert!(row(id).contains(cause), "{out}");

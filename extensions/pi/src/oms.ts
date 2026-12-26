@@ -415,12 +415,13 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** Hands a follow-up to its run if that still works and takes instructions; otherwise it starts as a run of its own. */
 	async function tell(
-		{ continue_run: id, task, mode, provider, model, effort, profile, requirements, base, verify, timeout_secs, session }: Partial<RunRequest>,
+		{ continue_run: id, action, task, mode, provider, model, effort, profile, requirements, base, verify, timeout_secs, session }: RunRequest,
 		call: string,
 	): Promise<string | undefined> {
 		const target = live.get(id ?? "");
-		// A core of an older protocol does not know these fields; the run starts as a follow-up, or is refused.
-		if (stale || !target || target.action === "job" || !task || (mode && mode !== target.mode) || provider || model || effort || profile || requirements !== undefined || base || verify !== undefined || timeout_secs !== undefined) return undefined;
+		// Steering carries text only. A review needs a fresh diff, even when the first run was a review too.
+		if (stale || !target || action !== target.action || action === "review" || (mode && mode !== target.mode)) return undefined;
+		if ([provider, model, effort, profile, requirements, base, verify, timeout_secs].some((value) => value !== undefined)) return undefined;
 		// Pi's id of a call can be longer than a key may be, and two can differ in their last characters only.
 		const key = createHash("sha256").update(call).digest("hex");
 		const { run, delivery } = await core.call("agent.steer", { id: target.id, text: task, key, session });
