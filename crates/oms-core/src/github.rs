@@ -12,7 +12,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -28,7 +28,7 @@ const MOST_NAMED: usize = 10;
 
 /// GitHub itself links pull requests to a branch and to a commit, also those of a
 /// fork and those whose branch is gone; a name alone would fit other people's too.
-const QUERY: &str = "query($owner:String!,$name:String!,$ref:String!,$oid:GitObjectID!){
+const QUERY: &str = "query($owner:String!,$name:String!,$ref:String!,$cursor:String,$oid:GitObjectID!){
 viewer{login} repository(owner:$owner,name:$name){nameWithOwner
 ref(qualifiedName:$ref){...required associatedPullRequests(first:5,states:OPEN,orderBy:{field:UPDATED_AT,direction:DESC}){nodes{...pull}}}
 object(oid:$oid){...on Commit{...checks associatedPullRequests(first:5){nodes{...pull}}}}}}
@@ -37,7 +37,7 @@ fragment pull on PullRequest{
 baseRef{...required}
 number title url state isDraft baseRefName headRefOid reviewDecision mergeStateStatus
 repository{nameWithOwner} mergeCommit{oid} commits(last:1){nodes{commit{oid ...checks}}}
-reviewThreads(first:100){nodes{isResolved}}
+...threads
 reviews(last:20){nodes{submittedAt author{login}}} comments(last:20){nodes{createdAt author{__typename login}}}}
 fragment checks on Commit{
 checkSuites(first:50){totalCount nodes{status conclusion createdAt workflowRun{event url workflow{name}}}}
@@ -99,8 +99,12 @@ pub struct Pull {
     pub checks: CheckState,
     /// `approved`, `changes_requested` or `review_required`.
     pub review: Option<String>,
-    /// Review threads nobody has resolved, of the first hundred.
+    /// Counted across every page at this head.
+    pub threads: usize,
     pub unresolved: usize,
+    /// IDs for the CLI to read the same threads, never their text in the cache.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) open_threads: Vec<String>,
     /// When somebody else last reviewed, or a person commented.
     pub remarked_at: Option<String>,
     /// GitHub's word for it, such as `clean`, `blocked`, `behind` or `dirty`.
@@ -351,12 +355,17 @@ impl<'a> Watch<'a> {
         Self { store, here, due }
     }
     /// As `status`, but where another session's answer is not enough it asks `gh` itself. One
-    /// look is one question at most.
+    /// look includes the remaining review pages of the chosen pull request.
     pub async fn look(&mut self, refresh: bool) -> Result<Reading<Hosted>> {
         let usable = |seen: &Hosted, age| seen.fresh(age) && !self.due.asks_more_than(seen);
         let (mut reading, reply) = read(self.store, self.here, refresh, usable).await?;
-        if let Some(reply) = reply {
-            reading.value = parse(&reply, self.here, reading.value, &mut self.due);
+        if let (Some(reply), Some(seen)) = (reply, &mut reading.value)
+            && let Some((adjusted, _)) = parse(&reply, self.here, Some(seen), &mut self.due)
+        {
+            seen.checks = adjusted.checks;
+            if let (Some(p), Some(other)) = (&mut seen.pull, adjusted.pull) {
+                p.checks = other.checks;
+            }
         }
         Ok(reading)
     }
@@ -399,21 +408,171 @@ async fn read(
                 );
             more.extend(["-F", pr]);
         }
+        query.push_str(THREADS);
         let reply = graphql(here, &query, repo, &more).await?;
-        let seen = parse(&reply, here, before, &mut Due::default()).ok_or_else(|| {
-            let text = "gh answered without a repository";
-            Failure::new(FailureKind::MalformedOutput, text)
-        })?;
+        let (mut seen, row) = parse(&reply, here, before.as_ref(), &mut Due::default())
+            .ok_or_else(|| {
+                let text = "gh answered without a repository";
+                Failure::new(FailureKind::MalformedOutput, text)
+            })?;
+        if let Some(row) = row {
+            let pull = seen
+                .pull
+                .as_mut()
+                .ok_or_else(|| incomplete("missing pull request fields"))?;
+            // Bound the whole pagination pass as well as each gh process.
+            tokio::time::timeout(Duration::from_secs(25), threads(here, pull, row))
+                .await
+                .map_err(|_| incomplete("timed out"))??;
+        } else if here.number.is_some() {
+            return Err(incomplete("pull request disappeared"));
+        }
         said = Some(reply);
         Ok(seen)
     };
-    let reading = cache::shared(store, &name, refresh, fresh, ask).await?;
+    let mut reading = cache::shared(store, &name, refresh, fresh, ask).await?;
+    // The HUD can never take an old zero count for a current reading.
+    if reading.error.is_some()
+        && reading
+            .value
+            .as_ref()
+            .is_some_and(|seen| seen.pull.is_some())
+    {
+        reading.value = None;
+    }
     Ok((reading, said))
+}
+
+const THREADS: &str = "
+fragment threads on PullRequest {
+ reviewThreads(first:100,after:$cursor){totalCount pageInfo{hasNextPage endCursor} nodes{id isResolved}}
+}";
+const PAGES: usize = 10;
+const EXCERPTS: usize = 100;
+
+fn incomplete(why: &str) -> Failure {
+    Failure::new(
+        FailureKind::MalformedOutput,
+        format!("review threads incomplete: {why}"),
+    )
+}
+
+/// The initial query can name several pull requests. Only read on for the one
+/// selected, in its own repository even for a fork. Never count a prefix.
+async fn threads(here: &Here, pull: &mut Pull, row: &Value) -> Result<()> {
+    let (owner, name) = pull.repo.split_once('/').unwrap_or_default();
+    let number = format!("pr={}", pull.number);
+    let query = String::from(
+        "query Threads($owner:String!,$name:String!,$pr:Int!,$cursor:String!){
+        repository(owner:$owner,name:$name){pullRequest(number:$pr){headRefOid ...threads}}}",
+    ) + THREADS;
+    let mut ids = BTreeSet::new();
+    let mut cursors = BTreeSet::new();
+    let malformed = || incomplete("missing or invalid page data");
+    let mut page = &row["reviewThreads"];
+    let mut next;
+    for n in 0..PAGES {
+        let count = page["totalCount"].as_u64().ok_or_else(malformed)?;
+        if count > (PAGES * 100) as u64 {
+            return Err(incomplete("more than 1000 threads"));
+        }
+        if n > 0 && pull.threads as u64 != count {
+            return Err(incomplete("thread count changed"));
+        }
+        pull.threads = count as usize;
+        let nodes = page["nodes"]
+            .as_array()
+            .filter(|r| r.len() <= 100)
+            .ok_or_else(malformed)?;
+        for node in nodes {
+            let id = words(node, "/id")
+                .filter(|s| s.len() <= 256)
+                .ok_or_else(malformed)?;
+            if !ids.insert(id.to_owned()) {
+                return Err(incomplete("duplicate thread"));
+            }
+            if !node["isResolved"].as_bool().ok_or_else(malformed)? {
+                pull.unresolved += 1;
+                if pull.open_threads.len() < EXCERPTS {
+                    pull.open_threads.push(id.into());
+                }
+            }
+        }
+        let info = &page["pageInfo"];
+        if !info["hasNextPage"].as_bool().ok_or_else(malformed)? {
+            return if ids.len() == pull.threads {
+                Ok(())
+            } else {
+                Err(incomplete("thread count mismatch"))
+            };
+        }
+        let cursor = words(info, "/endCursor")
+            .filter(|c| c.len() <= 1024)
+            .ok_or_else(malformed)?;
+        if !cursors.insert(cursor.to_owned()) || n + 1 == PAGES || nodes.is_empty() {
+            return Err(incomplete("page limit or stalled cursor"));
+        }
+        let after = format!("cursor={cursor}");
+        next = graphql(here, &query, [owner, name], &["-F", &number, "-f", &after])
+            .await
+            .map_err(|mut e| {
+                e.message = format!("review threads incomplete: {}", e.message);
+                e
+            })?;
+        let pr = &next["data"]["repository"]["pullRequest"];
+        if words(pr, "/headRefOid") != Some(&pull.commit) {
+            return Err(incomplete("pull request head changed"));
+        }
+        page = &pr["reviewThreads"];
+    }
+    unreachable!()
+}
+
+/// Fetch text only on demand, by IDs from the same count the HUD saw.
+pub async fn remarks(here: &Here, pull: &Pull) -> Result<Value> {
+    let number = format!("pr={}", pull.number);
+    let (owner, name) = pull.repo.split_once('/').unwrap_or_default();
+    let ids: Vec<_> = pull
+        .open_threads
+        .iter()
+        .map(|id| format!("ids[]={id}"))
+        .collect();
+    let mut args: Vec<&str> = vec!["-F", &number];
+    let (var, nodes) = if ids.is_empty() {
+        ("", "")
+    } else {
+        args.extend(ids.iter().flat_map(|id| ["-f", id.as_str()]));
+        (",$ids:[ID!]!", "nodes(ids:$ids){...on PullRequestReviewThread{
+          id isResolved path line first:comments(first:1){nodes{...said}} last:comments(last:1){nodes{...said}}
+        }}")
+    };
+    let query = [
+        "query($owner:String!,$name:String!,$pr:Int!",
+        var,
+        "){
+        viewer{login} repository(owner:$owner,name:$name){pullRequest(number:$pr){
+        headRefOid reviews(last:20){nodes{state submittedAt ...said}}
+        comments(last:20){nodes{createdAt ...said}}}}",
+        nodes,
+        "}
+        fragment said on Comment{body authorAssociation author{__typename login}}",
+    ]
+    .concat();
+    let reply = graphql(here, &query, [owner, name], &args).await?;
+    if words(&reply, "/data/repository/pullRequest/headRefOid") != Some(&pull.commit) {
+        return Err(incomplete("pull request head changed"));
+    }
+    let shown = rows(&reply, "/data/nodes")
+        .map(|row| words(row, "/id").filter(|_| row["isResolved"] == false));
+    if !shown.eq(pull.open_threads.iter().map(|id| Some(id.as_str()))) {
+        return Err(incomplete("open threads changed"));
+    }
+    Ok(reply)
 }
 
 /// One question to the host of `here`. Values go as `-f`: `gh` would take some for
 /// numbers, file names or placeholders otherwise.
-pub async fn graphql(here: &Here, query: &str, repo: [&str; 2], more: &[&str]) -> Result<Value> {
+async fn graphql(here: &Here, query: &str, repo: [&str; 2], more: &[&str]) -> Result<Value> {
     let [owner, name] = repo;
     let (owner, name) = (format!("owner={owner}"), format!("name={name}"));
     let query = format!("query={query}");
@@ -421,8 +580,16 @@ pub async fn graphql(here: &Here, query: &str, repo: [&str; 2], more: &[&str]) -
     args.extend(["-f", &owner, "-f", &name, "-f", &query]);
     args.extend(more);
     let text = gh(&here.worktree, &args).await?;
-    serde_json::from_str(&text)
-        .map_err(|e| Failure::new(FailureKind::MalformedOutput, format!("gh: {e}")))
+    let reply: Value = serde_json::from_str(&text)
+        .map_err(|e| Failure::new(FailureKind::MalformedOutput, format!("gh: {e}")))?;
+    if let Some(error) = rows(&reply, "/errors").next() {
+        let reason = words(error, "/message").unwrap_or("GraphQL error");
+        return Err(Failure::new(
+            FailureKind::CommandFailed,
+            format!("gh: {}", scrub::head(&scrub::redact(reason), 200)),
+        ));
+    }
+    Ok(reply)
 }
 
 /// Runs the user's own `gh`, which never asks anything here.
@@ -479,7 +646,12 @@ fn rows<'a>(row: &'a Value, path: &str) -> impl Iterator<Item = &'a Value> {
 }
 
 /// `due` is what was known to be required before, and then what is required now.
-fn parse(reply: &Value, here: &Here, before: Option<Hosted>, due: &mut Due) -> Option<Hosted> {
+fn parse<'a>(
+    reply: &'a Value,
+    here: &Here,
+    before: Option<&Hosted>,
+    due: &mut Due,
+) -> Option<(Hosted, Option<&'a Value>)> {
     let repo = reply
         .pointer("/data/repository")
         .filter(|r| r.is_object())?;
@@ -545,7 +717,7 @@ fn parse(reply: &Value, here: &Here, before: Option<Hosted>, due: &mut Due) -> O
         }
         out.pull = Some(pull);
     }
-    Some(out)
+    Some((out, pulls.first().copied()))
 }
 
 /// The last commit of a pull request.
@@ -557,7 +729,6 @@ fn head(pull: &Value) -> Option<&Value> {
 fn pull(row: &Value, here: &Here, me: Option<&str>) -> Option<Pull> {
     let lower = |path: &str| words(row, path).map(str::to_lowercase);
     let commit = words(row, "/headRefOid")?;
-    let open = |t: &&Value| t.get("isResolved") == Some(&Value::Bool(false));
     let others = |r: &&Value| words(r, "/author/login") != me;
     let person = |r: &&Value| words(r, "/author/__typename") != Some("Bot");
     let comments = rows(row, "/comments/nodes").filter(person).filter(others);
@@ -581,7 +752,9 @@ fn pull(row: &Value, here: &Here, me: Option<&str>) -> Option<Pull> {
         review: lower("/reviewDecision"),
         // One format and one time zone, so the order of the letters is that of time.
         remarked_at: said.max().map(Into::into),
-        unresolved: rows(row, "/reviewThreads/nodes").filter(open).count(),
+        threads: 0,
+        unresolved: 0,
+        open_threads: Vec::new(),
         merge: lower("/mergeStateStatus").filter(|m| m != "unknown"),
         merged_as: words(row, "/mergeCommit/oid").map(Into::into),
     })

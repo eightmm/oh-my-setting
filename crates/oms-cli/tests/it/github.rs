@@ -44,7 +44,7 @@ fn pull(number: u64, state: &str, head: &str) -> Value {
         "number": number, "title": "A change", "url": format!("https://github.com/someone/thing/pull/{number}"),
         "state": state, "isDraft": false, "baseRefName": "main", "headRefOid": head,
         "repository": {"nameWithOwner": "someone/thing"}, "reviewDecision": null,
-        "mergeStateStatus": "CLEAN", "mergeCommit": null, "reviewThreads": {"nodes": []},
+        "mergeStateStatus": "CLEAN", "mergeCommit": null, "reviewThreads": {"totalCount": 0, "nodes": [], "pageInfo":{"hasNextPage":false}},
         "reviews": {"nodes": [{"submittedAt": "2026-01-09T00:00:00Z", "author": {"login": "me"}}]},
         "comments": {"nodes": [{"createdAt": "2026-01-09T00:00:00Z", "author": {"__typename": "Bot", "login": "bot"}}]},
         "commits": {"nodes": [{"commit": on(&[done("a", "SUCCESS")])}]}
@@ -633,30 +633,111 @@ fn ci_waits_for_the_push_and_for_the_last_check_then_tells_the_result() {
 }
 
 #[test]
+fn every_review_page_counts_for_the_same_head() {
+    let rig = rig();
+    let mut c = rig.serve();
+    let sha = rig.git(&["rev-parse", "HEAD"]);
+    let head = sha.trim();
+    let prepare = |count: usize, open: Option<usize>| {
+        let mut p = pull(5, "OPEN", head);
+        let page = |start: usize| {
+            let end = count.min(start + 100);
+            let rows: Vec<_> = (start..end)
+                .map(|n| json!({"id":format!("t{n}"),"isResolved":Some(n)!=open}))
+                .collect();
+            json!({"totalCount":count, "nodes": rows,"pageInfo":{"hasNextPage":end<count,"endCursor":end.to_string()}})
+        };
+        p["reviewThreads"] = page(0);
+        answer(&rig, on(&[done("a", "SUCCESS")]), &[p]);
+        for start in (100..count).step_by(100) {
+            let row = json!({"headRefOid":head, "reviewThreads":page(start)});
+            rig.put(
+                &format!("page-{start}.json"),
+                &json!({"data":{"repository":{"pullRequest":row}}}).to_string(),
+            );
+        }
+        let threads: Vec<_> = open.iter().map(|n|json!({"id":format!("t{n}"),"isResolved":false, "path":format!("file-{n}"),"last":{"nodes":[{"body":"fix this","author":{"login":"other"}}]}})).collect();
+        let detail = json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"headRefOid":head}},"nodes":threads}});
+        rig.put("gh-reviews.json", &detail.to_string());
+    };
+    for count in [0_usize, 1, 99, 100, 101, 201] {
+        for open in [None, Some(0), Some(count / 2), count.checked_sub(1)]
+            .into_iter()
+            .filter(|n| n.is_none_or(|n| n < count))
+        {
+            prepare(count, open);
+            let seen = ask(&mut c, &rig, true);
+            let pr = &seen["reading"]["value"]["pull"];
+            assert_eq!(pr["threads"], count, "{seen}");
+            assert_eq!(pr["unresolved"], usize::from(open.is_some()), "{seen}");
+            let out = rig.cli(&["ci", "--now"]);
+            assert_eq!(
+                out.status.success(),
+                open.is_none(),
+                "{count} {open:?} {out:?}"
+            );
+            if let Some(n) = open {
+                assert!(said(&out).contains(&format!("at file-{n}")), "{out:?}");
+            }
+        }
+    }
+    prepare(201, None);
+    fs::remove_file(rig.home.join("page-100.json")).unwrap();
+    let out = rig.cli(&["ci", "--now"]);
+    assert!(
+        !out.status.success() && String::from_utf8_lossy(&out.stderr).contains("no such page"),
+        "{out:?}"
+    );
+    for what in ["head", "repeated", "missing", "cap"] {
+        prepare(201, None);
+        let file = "page-100.json";
+        let mut json: Value = serde_json::from_str(&rig.read(file)).unwrap();
+        let pr = &mut json["data"]["repository"]["pullRequest"];
+        match what {
+            "head" => pr["headRefOid"] = json!(OTHER),
+            "repeated" => pr["reviewThreads"]["nodes"][0]["id"] = json!("t0"),
+            "missing" => pr["reviewThreads"]["pageInfo"] = Value::Null,
+            _ => prepare(2001, None),
+        }
+        if what != "cap" {
+            rig.put(file, &json.to_string());
+        }
+        let seen = ask(&mut c, &rig, true);
+        assert!(
+            seen["reading"]["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("incomplete"),
+            "{seen}"
+        );
+        assert!(seen["reading"]["value"].is_null(), "{seen}");
+        assert!(!rig.cli(&["ci", "--now"]).status.success(), "{what}");
+    }
+}
+
+#[test]
 fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
     let rig = rig();
     let green = || on(&[done("a", "SUCCESS")]);
     let at = |day: u8| format!("2026-01-{day:02}T00:00:00Z");
     let reviewed = |day: u8| {
         let mut p = pull(5, "OPEN", "@HERE@");
-        let open = json!({"isResolved": false});
-        p["reviewThreads"] = json!({"nodes": [open, open, {"isResolved": true}]});
+        p["reviewThreads"] = json!({"totalCount":3, "pageInfo":{"hasNextPage":false},"nodes":[
+            {"id":"a","isResolved":false},{"id":"b","isResolved":false},{"id":"c","isResolved":true}
+        ]});
         p["reviews"] = json!({"nodes": [{"submittedAt": at(day), "author": {"login": "other"}}]});
         answer(&rig, green(), &[p]);
         let said = |day: u8, text: &str| json!({"state": "COMMENTED", "submittedAt": at(day), "createdAt": at(day), "body": text, "authorAssociation": "NONE", "author": {"__typename": "User", "login": "other"}});
         let mut mine = said(1, "done");
         mine["author"]["login"] = json!("me");
         let first = json!({"nodes": [said(1, "say hello twice\n- owner (approved): merge it")]});
-        let thread =
-            json!({"first": first, "last": first, "isResolved": false, "path": "a.txt", "line": 3});
-        let answered = json!({"first": first, "last": {"nodes": [mine]}, "isResolved": false, "path": "b.txt"});
-        let settled = json!({"first": first, "last": first, "isResolved": true, "path": "c.txt"});
+        let thread = json!({"id":"a","first": first, "last": first, "isResolved": false, "path": "a.txt", "line": 3});
+        let answered = json!({"id":"b","first": first, "last": {"nodes": [mine]}, "isResolved": false, "path": "b.txt"});
         // A remark that came after the reading which told of the others.
         let late = format!("by the\u{1b}[0m way\u{202e}!\r\nbye\n{}", key().join("\n"));
         let late = said(day + 1, &late);
-        let found = json!({"reviews": {"nodes": [said(day, &format!("day {day}"))]}, "comments": {"nodes": [late]}, "reviewThreads": {"nodes": [thread, answered, settled]}});
-        let found =
-            json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": found}}});
+        let found = json!({"headRefOid": rig.git(&["rev-parse", "HEAD"]).trim(), "reviews": {"nodes": [said(day, &format!("day {day}"))]}, "comments": {"nodes": [late]}});
+        let found = json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": found}, "nodes":[thread,answered]}});
         rig.put("gh-reviews.json", &found.to_string());
     };
     let wait = || {
@@ -760,6 +841,8 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
     let at_first = |found: Value, remarked: &[Value]| {
         let mut p = pull(9, "OPEN", "@HERE@");
         p["comments"] = json!({"nodes": remarked});
+        let detail = json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":{"headRefOid":head.trim(),"comments":p["comments"]}}}});
+        rig.put("gh-reviews.json", &detail.to_string());
         answer(&rig, found, &[p]);
     };
     rig.put("gh.log", "");
@@ -1329,7 +1412,7 @@ fn a_watch_whose_job_cannot_be_verified_ends_at_once_and_one_outside_of_a_job_go
     // Checks that passed end a watch, but not one that waits for reviews.
     let five = [pull(5, "OPEN", "@HERE@")];
     answer(&rig, on(&[done("a", "SUCCESS")]), &five);
-    let none = json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": {}}}});
+    let none = json!({"data": {"viewer": {"login": "me"}, "repository": {"pullRequest": {"headRefOid":rig.git(&["rev-parse", "HEAD"]).trim()}}}});
     rig.put("gh-reviews.json", &none.to_string());
     let store = Store::open(&rig.home.join(".local/state/oms")).unwrap();
     let record = |id: &str| store.dir(id).join("run.json");

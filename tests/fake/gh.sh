@@ -10,13 +10,16 @@ if [ -f "$HOME/gh.fail" ]; then
 	echo "$words" >&2
 	exit "$code"
 fi
-for a; do case $a in oid=*) oid=${a#oid=} ;; esac done
+for a; do case $a in oid=*) oid=${a#oid=} ;; cursor=*) cursor=${a#cursor=} ;; esac done
 reply=$(sed "s/@HERE@/$oid/g" "$HOME/gh.json" 2>/dev/null)
 while [ -e "$HOME/gh.hold-$oid" ]; do sleep 0.05; done
 case "$*" in
 *"run view"*) cat "$HOME/gh.log" ;;
 *'pullRequest(number:$pr){headRefOid}'*) cat "$HOME/gh-pr.json" ;;
 *'{nameWithOwner'*) printf '%s\n' "$reply" ;;
+*'query Threads('*)
+    test -e "$HOME/page-$cursor.json" || { echo "no such page" >&2; exit 1; }
+    cat "$HOME/page-$cursor.json" ;;
 *pullRequest\(number*) cat "$HOME/gh-reviews.json" ;;
 *graphql*) printf '%s\n' "$reply" ;;
 *) echo "unexpected: $*" >&2; exit 1 ;;

@@ -87,7 +87,7 @@
   "checks": ["bad", "cancelled", "failed", "passed", "pending", "skipped", "state", "unseen"],
   "pull": [
     "base", "checks", "commit", "here", "merge", "merged_as", "number", "remarked_at", "repo", "review", "state", "title",
-    "unresolved", "url"
+    "threads", "unresolved", "url"
   ],
   "machine": [
     "barred", "data", "hardware", "last", "line", "looked_at", "name", "network", "notes", "role", "scheduler", "state", "submit",

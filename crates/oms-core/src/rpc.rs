@@ -743,7 +743,10 @@ impl Server {
                 let Some(here) = github::here(Path::new(&p.cwd)).await? else {
                     return Ok(json!({"reading": null, "again_secs": null}));
                 };
-                let r = github::status(&manager.store, &here, p.refresh).await?;
+                let mut r = github::status(&manager.store, &here, p.refresh).await?;
+                if let Some(pull) = r.value.as_mut().and_then(|seen| seen.pull.as_mut()) {
+                    pull.open_threads.clear();
+                }
                 let again = r.retry_secs();
                 let again = again.or_else(|| r.value.as_ref()?.again(crate::now()));
                 json!({

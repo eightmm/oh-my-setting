@@ -525,6 +525,7 @@ export interface Hosted {
 		/** Of that commit. */
 		checks: CheckState;
 		review: "approved" | "changes_requested" | "review_required" | null;
+		threads?: number;
 		unresolved: number;
 		/** When somebody else last reviewed, or a person commented. */
 		remarked_at: string | null;
