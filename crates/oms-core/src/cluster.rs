@@ -707,13 +707,17 @@ pub struct Timing {
 }
 
 impl Timing {
-    fn remote(slurm: bool, last: Option<&remote::Record>) -> Self {
+    fn remote(store: &Store, slurm: bool, last: Option<&remote::Record>) -> Self {
         let mut timing = Self {
             queue_secs: (!slurm).then_some(0),
             ..Self::default()
         };
         if let Some(r) = last.filter(|r| r.progress == Progress::Ended(0)) {
             timing.example = Some(r.id.clone());
+            let seconds = |ms: u64| (ms / 1000) as i64;
+            timing.preparation_secs = r.preparation_ms.map(seconds);
+            timing.transfer_secs = r.transfer_ms.map(seconds);
+            timing.collection_secs = remote::collection_ms(store, r).map(seconds);
             timing.execution_secs = r.ran_for();
             if let Some(job) = &r.slurm {
                 timing.queue_secs = job
@@ -839,7 +843,7 @@ fn found(fit: &mut Fit, machine: &Machine, data: &str, seen: Option<(&Facts, i64
 }
 
 /// How long the last run of this project there took, if one ended.
-fn earlier(fit: &mut Fit, place: &str, records: &[remote::Record]) {
+fn earlier(store: &Store, fit: &mut Fit, place: &str, records: &[remote::Record]) {
     // One without code of here, such as a look around there, is no run of the project.
     let mut there = records
         .iter()
@@ -849,7 +853,7 @@ fn earlier(fit: &mut Fit, place: &str, records: &[remote::Record]) {
         _ => None,
     });
     if let Some(timing) = &mut fit.timing {
-        *timing = Timing::remote(timing.queue_secs.is_none(), ended.map(|(r, _)| r));
+        *timing = Timing::remote(store, timing.queue_secs.is_none(), ended.map(|(r, _)| r));
     }
     let Some((r, code)) = ended else { return };
     let took = match r.ran_for() {
@@ -1122,12 +1126,13 @@ pub async fn fit(
     for fit in all.iter_mut().filter(|f| f.why.is_empty()) {
         if want.local {
             fit.timing = Some(Timing::remote(
+                store,
                 cfg.machines[&fit.name].scheduler.is_some(),
                 None,
             ));
         }
         if let Some((project, objects)) = &here {
-            earlier(fit, &remote::place(project, objects), &records);
+            earlier(store, fit, &remote::place(project, objects), &records);
             let uses = cfg.uses(project).filter(|(_, m)| *m == &fit.name);
             let uses: Vec<_> = uses.map(|(what, _)| what.as_str()).collect();
             if !uses.is_empty() {

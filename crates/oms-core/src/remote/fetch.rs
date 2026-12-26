@@ -126,6 +126,9 @@ pub struct Manifest {
     /// Not told by the files: those that were asked for by name are among them.
     #[serde(default)]
     pub collected: Collected,
+    /// Last complete automatic collection, including retries within this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_ms: Option<u64>,
     pub files: Vec<Row>,
 }
 
@@ -302,6 +305,7 @@ impl Files {
             directory: record.directory.clone(),
             later_runs: Vec::new(),
             collected: Collected::None,
+            collection_ms: None,
             files: Vec::new(),
         };
         let aside = to.with_extension("part");
@@ -315,6 +319,7 @@ impl Files {
             old.restore(&to).await?;
         }
         manifest.collected = old.as_ref().map_or(Collected::None, |m| m.collected);
+        manifest.collection_ms = old.as_ref().and_then(|m| m.collection_ms);
         let rows = old.into_iter().flat_map(|m| m.files);
         let rows: BTreeMap<_, _> = rows.map(|r| (r.from.clone(), r)).collect();
         let (mut parts, mut serial) = (BTreeMap::new(), 0);
@@ -686,6 +691,16 @@ fn directory(store: &Store, record: &Record) -> (PathBuf, Option<i64>) {
 fn manifest_at(to: &Path) -> Option<Manifest> {
     let text = fs::read(to.with_extension("json")).ok()?;
     serde_json::from_slice(&text).ok()
+}
+
+/// Historical evidence for this exact attempt, not proof the files remain here.
+pub(crate) fn collection_ms(store: &Store, record: &Record) -> Option<u64> {
+    if record.results.is_empty() {
+        return None;
+    }
+    let m = manifest_at(&directory(store, record).0)?;
+    m.collection_ms
+        .filter(|_| m.collected == Collected::Complete && m.belongs_to(record))
 }
 
 /// In how many seconds the named results of a run that has ended may be tried again by
@@ -1183,6 +1198,7 @@ async fn bring(
     by_itself: Option<[&str; 3]>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Files> {
+    let began_collecting = Instant::now();
     let mut files = Files::open(link.store, record, provisional).await?;
     // Both by the clock there, in whole seconds: one of the same second may have been later.
     let slurm = record.slurm.iter().flat_map(|s| &s.rows);
@@ -1286,6 +1302,9 @@ async fn bring(
         if !required_ok(record, &files.to, &files.manifest) {
             files.manifest.collected = Collected::Partial;
         }
+    }
+    if by_itself.is_some() && files.manifest.collected == Collected::Complete {
+        files.manifest.collection_ms = began_collecting.elapsed().as_millis().try_into().ok();
     }
     files.save()?;
     if files.parts.is_empty() {

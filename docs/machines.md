@@ -409,8 +409,15 @@ are current or that the next run will get the same copy.
 With `--local` (Pi `local: true`), the workstation joins the comparison using the same
 CPU and GPU probe. A CPU-only local comparison skips GPU inspection. Local dataset
 availability stays unknown. JSON includes `timing` with zero transfer, queue and collection
-for local execution. Remote execution and queue times are historical examples identified by run
-ID. Unmeasured phases remain null. The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
+for local execution. Each remote `timing.example` identifies the previous successful
+run used for the comparison. Phase times are observations, not an estimate or an
+end-to-end total. OMS measures snapshot preparation and the Git push here, and
+the last complete automatic result collection for that attempt (including retries
+within that call). A manual `attach --get` is not an automatic collection. The
+controller records milliseconds; `timing` shows whole seconds, so a subsecond
+operation or a commit already present can show 0. Missing measurements, including
+older runs without these fields, stay null. Queue and execution times come from
+remote observations, not the controller's clock. The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
 of this project there with how long it took; without Slurm also the room in `root` and `scratch` and the commands of
 OMS that run there now, whose GPU use may only begin. OMS estimates no waiting or running time.
 

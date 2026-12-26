@@ -4451,6 +4451,55 @@ fn required_reports_come_first_and_another_clone_has_its_own_budget() {
 }
 
 #[test]
+fn placement_reports_observed_phases_only_for_the_matching_run_and_attempt() {
+    let rig = rig();
+    results(&rig, &["out"]);
+    let started = rig.cli(&["on", "lab", "--", "mkdir out; echo ok > out/file"]);
+    assert!(started.status.success(), "{started:?}");
+    let id = id(&started);
+    let timing = || {
+        let all = rig.json(&["jobs", "--cpus", "1", "--local"]);
+        all["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "lab")
+            .unwrap()["timing"]
+            .clone()
+    };
+    let path = format!(".local/state/oms/runs/{id}/run.json");
+    let mut run: Value = serde_json::from_str(&rig.read(&path)).unwrap();
+    let log = format!(".local/state/oms/remote/files/{id}.json");
+    let mut receipt: Value = serde_json::from_str(&rig.read(&log)).unwrap();
+    let shown = timing();
+    assert_eq!(shown["example"], id, "{shown}");
+    for (key, row) in [
+        ("preparation", &run["remote"]),
+        ("transfer", &run["remote"]),
+        ("collection", &receipt),
+    ] {
+        assert_eq!(
+            shown[format!("{key}_secs")],
+            row[format!("{key}_ms")].as_u64().unwrap() / 1000
+        );
+    }
+    receipt["collection_ms"] = json!(3712);
+    rig.put(&log, &receipt.to_string());
+    assert_eq!(timing()["collection_secs"], 3);
+    receipt["attempt"] = json!(777);
+    rig.put(&log, &receipt.to_string());
+    assert!(timing()["collection_secs"].is_null());
+    // Older records with no samples remain unknown, not measured zeros.
+    let remote = run["remote"].as_object_mut().unwrap();
+    remote.remove("preparation_ms");
+    remote.remove("transfer_ms");
+    rig.put(&path, &run.to_string());
+    let old = timing();
+    assert_eq!(old["example"], id);
+    assert!(old["preparation_secs"].is_null() && old["transfer_secs"].is_null());
+}
+
+#[test]
 fn the_workstation_is_an_optional_execution_candidate_without_ssh() {
     let rig = rig();
     rig.config("");

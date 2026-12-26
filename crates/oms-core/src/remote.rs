@@ -30,8 +30,8 @@ mod transport;
 use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
 pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
-pub(crate) use fetch::required_text;
 pub use fetch::{Collected, fetch, file, kept, results};
+pub(crate) use fetch::{collection_ms, required_text};
 pub use records::{forget, load, records};
 use records::{prune, save};
 pub(crate) use transport::Contact;
@@ -122,6 +122,11 @@ pub struct Record {
     pub results: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required: Vec<String>,
+    /// Snapshot preparation and Git push on the controller's monotonic clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfer_ms: Option<u64>,
     /// Actual tree sent, which may differ from both HEAD and the private working tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<String>,
@@ -540,13 +545,16 @@ pub async fn start(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
         ));
     }
+    let mut preparation_ms = None;
     let code = match asked.within {
         Some(_) => None,
         None => {
+            let began = Instant::now();
             let code = snapshot(store, asked.cwd).await.map_err(|e| {
                 let hint = "--in DIRECTORY runs a command there without sending code";
                 Failure::new(e.kind, format!("{}; {hint}", e.message))
             })?;
+            preparation_ms = began.elapsed().as_millis().try_into().ok();
             if !code.left_out.is_empty() {
                 on(Event::Note(format!("stays here: {}", some(&code.left_out))));
             }
@@ -668,6 +676,8 @@ pub async fn start(
         .map(|r| r.id);
     let tree = code.as_ref().map(|c| c.tree.clone());
     let mut record = Record {
+        preparation_ms,
+        transfer_ms: None,
         intent,
         launcher,
         id,
@@ -1221,6 +1231,11 @@ async fn follow(
                 &mut |line| match word(line) {
                     Word::At(commit, changed, computer, directory) => {
                         let mut known = record.clone();
+                        // The machine already had the commit. A later attach
+                        // cannot infer whether an earlier process pushed it.
+                        if start && !sent && first.is_some_and(|f| f.code.is_some()) {
+                            known.transfer_ms = Some(0);
+                        }
                         // A submission is one only once its number is known.
                         if known.slurm.is_none() {
                             known.progress = Progress::Running;
@@ -1279,7 +1294,11 @@ async fn follow(
                 sent = true;
                 // Another start may have sent the same at the same time, and one of the
                 // two fails. Whether the code is there decides.
+                let began = Instant::now();
                 unsent = link.push(code, &repo).await.err();
+                if unsent.is_none() {
+                    record.transfer_ms = began.elapsed().as_millis().try_into().ok();
+                }
                 continue;
             }
             (Contact::Said, Some(Word::End(code))) => {

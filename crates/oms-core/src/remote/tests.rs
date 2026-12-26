@@ -42,6 +42,8 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         requirements: vec![],
         required: Vec::new(),
         tree: None,
+        preparation_ms: None,
+        transfer_ms: None,
         launcher: None,
         intent: None,
     }
