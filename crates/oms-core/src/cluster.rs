@@ -1264,13 +1264,20 @@ pub(crate) fn is_kind(card: &str, kind: &str) -> bool {
 fn graphics(fit: &mut Fit, f: &Facts, now: bool, want: &Want) {
     let kind = want.gpu_type.as_deref().unwrap_or_default();
     let named: Vec<_> = f.cards.iter().filter(|c| is_kind(&c.name, kind)).collect();
-    // True, or None when its memory is not told.
-    let large = |c: &Card| match (want.vram_gb, c.memory_mb) {
-        (Some(size), mb) => mb.map(|mb| facts::holds(mb << 10, size)),
-        (None, _) => Some(true),
+    let free = |c: &Card| c.free.filter(|_| now);
+    // Display work can use some memory even on a card free of compute jobs.
+    // For a busy card report its capacity but never count it as available.
+    let large = |c: &Card| {
+        let Some(size) = want.vram_gb else {
+            return Some(true);
+        };
+        let mut mb = c.memory_mb?;
+        if free(c) == Some(true) {
+            mb = mb.checked_sub(c.used_mb?)?;
+        }
+        Some(facts::holds(mb.checked_mul(1024)?, size))
     };
     let big: Vec<_> = named.iter().filter(|c| large(c) != Some(false)).collect();
-    let free = |c: &Card| c.free.filter(|_| now);
     let used = big.iter().filter(|c| free(c) == Some(false)).count();
     let sure = |c: &&&&Card| free(c) == Some(true) && large(c) == Some(true);
     let sure = big.iter().filter(sure).count();

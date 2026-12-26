@@ -3294,7 +3294,10 @@ fn work_goes_where_its_data_and_room_are() {
     smi("far-a", &gpus(&used, &idle, "G1"));
     smi("far-b", "echo 'cannot talk to the driver'; exit 9");
     let rtx = "NVIDIA GeForce RTX 4090, 24564, 0";
-    smi("far-c", &gpus(rtx, rtx, "''"));
+    smi(
+        "far-c",
+        &gpus(rtx, "NVIDIA GeForce RTX 4090, 24564, 1000", "''"),
+    );
     let ask = |words: &[&str]| out(&rig.cli(&[&["jobs"], words].concat()));
     let line = |text: &str, name: &str| {
         let start = format!("  {name}: ");
@@ -3380,6 +3383,11 @@ fn work_goes_where_its_data_and_room_are() {
     ] {
         assert!(line(&rtx, name).starts_with(part), "{part}\n{rtx}");
     }
+    let tight = ask(&["--machine", "c", "--gpus", "2", "--vram-gb", "25"]);
+    assert!(
+        line(&tight, "c").contains("not eligible: 1 of its 2 GPUs have 25 GB"),
+        "{tight}"
+    );
     let large = ask(&["--gpus", "1", "--vram-gb", "30", "--hours", "2"]);
     for (name, part) in [
         ("a", "eligible; 1 of 2 NVIDIA A100-PCIE-40GB GPUs free"),

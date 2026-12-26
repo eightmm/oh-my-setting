@@ -367,6 +367,8 @@ OMS that run there now, whose GPU use may only begin. OMS estimates no waiting o
 `--gpu-type` accepts a single kind or up to eight comma-separated alternatives in
 preference order. OMS tests each kind independently on the same reading. It never
 adds together the available cards of two alternatives to satisfy the requested count.
+On idle workstation cards, `--vram-gb` compares the requested size against free
+memory after subtracting current use such as the display server.
 
 A missing reading, incomplete job array, or unverified allocation on a
 configured account cannot establish eligibility. The free count is conservative
