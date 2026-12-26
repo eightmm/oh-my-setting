@@ -138,6 +138,12 @@ enum Command {
         /// Go on after that until a review brings something new, or the pull request is closed.
         #[arg(long)]
         reviews: bool,
+        /// Track every head of --pr until closed or merged. No check verdict on exit.
+        #[arg(long, requires = "pr", conflicts_with_all = ["now", "reviews"])]
+        follow: bool,
+        /// Independently review new revisions. Leave comments and CI failures to the owner.
+        #[arg(long, requires = "follow")]
+        reviewer: bool,
         /// Look once, without waiting: the checks, failed logs, and every remark and open
         /// thread of the pull request. Ends with 0 only when checks passed and nothing
         /// needs a look; without checks, as in a repository without CI, with 1.
@@ -564,16 +570,20 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         }
         Command::Cli { .. } => unreachable!("handled in main"),
         Command::Ci {
+            follow,
+            reviewer,
             reviews,
             now,
             pr,
             timeout,
             every,
         } => {
-            let timeout = Duration::from_secs(timeout.saturating_mul(60));
+            let timeout = Duration::from_secs(timeout.min(7 * 24 * 60) * 60);
             let cwd = std::env::current_dir()?;
             let asked = ci::Asked {
-                every: Duration::from_secs(every.max(1)),
+                follow,
+                reviewer,
+                every: Duration::from_secs(every.clamp(1, 3600)),
                 reviews,
                 timeout,
                 now,

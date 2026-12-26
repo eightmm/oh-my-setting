@@ -24,6 +24,8 @@ const LOG: usize = 5000;
 const REPLACED: u8 = 130;
 
 pub struct Asked {
+    pub follow: bool,
+    pub reviewer: bool,
     pub every: Duration,
     pub reviews: bool,
     pub timeout: Duration,
@@ -37,6 +39,8 @@ enum Verdict {
     /// Nothing needs to be done.
     Good(String),
     Bad(String),
+    /// Never allow the right side of `oms ci && ...` on closure alone.
+    Closed(String),
 }
 
 /// Work that this watch has taken over, given up when the watch ends in whatever way: what
@@ -73,7 +77,7 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
                 say!("{text}");
                 ExitCode::SUCCESS
             }
-            Verdict::Bad(text) => {
+            Verdict::Bad(text) | Verdict::Closed(text) => {
                 say!("{text}");
                 ExitCode::FAILURE
             }
@@ -86,7 +90,13 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
         // A later watch of the same worktree, or of the same pull request from there, ends
         // this one without a word: `owner/name#N` stands for a pull request, which a watch
         // of a commit takes as well once it knows its own.
-        let pull = here.asked();
+        let pull = here.asked().map(|id| {
+            if asked.reviewer {
+                format!("reviewer:{id}")
+            } else {
+                id
+            }
+        });
         let key: Vec<&str> = ["ci", &*place].into_iter().chain(pull.as_deref()).collect();
         let Some(held) = store.take_over(&key, None, me)? else {
             return Ok(ExitCode::from(REPLACED));
@@ -116,6 +126,7 @@ pub async fn follow(cwd: &Path, asked: Asked) -> Result<ExitCode> {
     let (code, text) = match verdict {
         Verdict::Good(text) => (ExitCode::SUCCESS, text),
         Verdict::Bad(text) => (ExitCode::FAILURE, text),
+        Verdict::Closed(text) => (ExitCode::from(3), text),
     };
     say!("{text}");
     Ok(code)
@@ -177,19 +188,23 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
     let short = scrub::head(&commit, 8);
     // With --reviews the end of the pull request is the end of the watch, whatever is due.
     let mut watch = github::Watch::new(store, here);
-    let mut look = async |refresh: bool| {
-        if reviews {
-            github::status(store, here, refresh).await
+    let mut life = asked
+        .follow
+        .then(|| github::Following::new(here, asked.reviewer));
+    let mut look = async |current: &Here, refresh: bool| {
+        if reviews || asked.follow {
+            github::status(store, current, refresh).await
         } else {
             watch.look(refresh).await
         }
     };
     loop {
-        let mut reading = look(!looked).await?;
+        let current = life.as_ref().map_or(here, |w| w.here());
+        let mut reading = look(current, !looked).await?;
         // Others may have looked meanwhile.
         let age = oms_core::now() - reading.observed_at;
         if looked && reading.error.is_none() && age >= step.as_secs() as i64 {
-            reading = look(true).await?;
+            reading = look(current, true).await?;
         }
         looked = true;
         if let Some(error) = reading.error {
@@ -224,6 +239,57 @@ async fn wait(store: &Store, here: &Here, asked: &Asked, me: Option<&str>) -> Re
                     _held: held,
                 });
             }
+        }
+        if let Some(life) = &mut life {
+            use github::Update;
+            let Some(pull) = &seen.pull else {
+                return Err(Failure::invalid("pull request disappeared"));
+            };
+            match life.update(store, &seen).await? {
+                Update::Moved => looked = false,
+                Update::Ended => {
+                    return Ok(Verdict::Closed(format!(
+                        "{}. Watch ended without a check verdict.",
+                        state_of(pull)
+                    )));
+                }
+                Update::Review => say!(
+                    "Independent review of PR #{}: {}...{}",
+                    pull.number,
+                    pull.base_commit,
+                    pull.commit
+                ),
+                Update::Owner {
+                    checks_changed,
+                    remarks: news,
+                } => {
+                    if checks_changed {
+                        let status = match seen.checks.state {
+                            CheckState::Failed | CheckState::Cancelled => {
+                                failures(life.here(), &seen).await
+                            }
+                            _ => line(&seen),
+                        };
+                        say!("PR #{} at {}: {status}", pull.number, pull.commit);
+                    }
+                    if news.remarks.is_empty() {
+                        say!(
+                            "PR #{}: {}, {} unresolved threads",
+                            pull.number,
+                            clean(
+                                pull.review.as_deref().unwrap_or("no review decision"),
+                                false
+                            ),
+                            pull.unresolved
+                        );
+                    } else {
+                        say!("{}", remarks(pull, news));
+                    }
+                }
+                Update::Unchanged => {}
+            }
+            tokio::time::sleep(step).await;
+            continue;
         }
         let pushed = seen.pushed_at.is_some();
         let late = began.elapsed() > arrives;

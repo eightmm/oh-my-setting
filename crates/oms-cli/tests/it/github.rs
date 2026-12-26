@@ -42,7 +42,7 @@ fn on(checks: &[Value]) -> Value {
 fn pull(number: u64, state: &str, head: &str) -> Value {
     json!({
         "number": number, "title": "A change", "url": format!("https://github.com/someone/thing/pull/{number}"),
-        "state": state, "isDraft": false, "baseRefName": "main", "headRefOid": head,
+        "state": state, "isDraft": false, "baseRefName": "main", "baseRefOid":"2222222222222222222222222222222222222222", "headRefOid": head,
         "repository": {"nameWithOwner": "someone/thing"}, "reviewDecision": null,
         "mergeStateStatus": "CLEAN", "mergeCommit": null, "reviewThreads": {"totalCount": 0, "nodes": [], "pageInfo":{"hasNextPage":false}},
         "reviews": {"nodes": [{"submittedAt": "2026-01-09T00:00:00Z", "author": {"login": "me"}}]},
@@ -1793,4 +1793,96 @@ fn review_receipts_distinguish_edits_simultaneous_comments_and_thread_replies() 
         edited.contains("revised") && edited.matches("\n  > ").count() == 1,
         "{edited}"
     );
+}
+
+#[test]
+fn following_a_pr_rechecks_each_head_and_keeps_independent_review_separate() {
+    let rig = rig();
+    let hash = rig.git(&["rev-parse", "HEAD"]);
+    let head = hash.trim();
+    let pr = json!({"data":{"repository":{"pullRequest":{"headRefOid":head}}}});
+    rig.put("gh-pr.json", &pr.to_string());
+    answer(
+        &rig,
+        on(&[done("lint", "SUCCESS")]),
+        &[pull(5, "OPEN", head)],
+    );
+    let start = |name: &str, extra: &[&str]| {
+        let file = fs::File::create(rig.home.join(name)).unwrap();
+        rig.command()
+            .args([
+                "ci",
+                "--every",
+                "1",
+                "--timeout",
+                "1",
+                "--pr",
+                "5",
+                "--follow",
+            ])
+            .args(extra)
+            .stdout(file)
+            .spawn()
+            .unwrap()
+    };
+    let mut owner = start("owner", &[]);
+    let mut reviewer = start("reviewer", &["--reviewer"]);
+    eventually("first head", || {
+        assert!(owner.try_wait().unwrap().is_none() && reviewer.try_wait().unwrap().is_none());
+        rig.read("owner").contains(head) && rig.read("reviewer").contains(head)
+    });
+    let mut current = pull(5, "OPEN", OTHER);
+    let comments = json!({"nodes":[{"id":"c","body":"please fix this","createdAt":START,"author":{"login":"reader"}}],"pageInfo":{"hasNextPage":false}});
+    current["comments"] = comments.clone();
+    let details = json!({"headRefOid":OTHER,"reviews":{"nodes":[],"pageInfo":{"hasNextPage":false}},"comments":comments});
+    rig.put(
+        "gh-reviews.json",
+        &json!({"data":{"viewer":{"login":"me"},"repository":{"pullRequest":details}}}).to_string(),
+    );
+    rig.put("gh.log", "untrusted log");
+    answer(
+        &rig,
+        on(&[done("lint", "FAILURE")]),
+        std::slice::from_ref(&current),
+    );
+    eventually("new head and owner feedback", || {
+        assert!(owner.try_wait().unwrap().is_none() && reviewer.try_wait().unwrap().is_none());
+        rig.read("owner").contains("please fix this") && rig.read("reviewer").contains(OTHER)
+    });
+    let text = rig.read("owner");
+    assert!(
+        text.contains("1 failed") && text.contains("untrusted log"),
+        "{text}"
+    );
+    assert!(!text.contains("checks of 11111111: 1 passed"), "{text}");
+    answer(&rig, on(&[done("lint", "SUCCESS")]), &[current]);
+    eventually("now green at the new commit", || {
+        rig.read("owner").contains("checks of 11111111: 1 passed")
+    });
+    answer(
+        &rig,
+        on(&[done("lint", "SUCCESS")]),
+        &[pull(5, "MERGED", OTHER)],
+    );
+    for watcher in [&mut owner, &mut reviewer] {
+        assert_eq!(watcher.wait().unwrap().code(), Some(3));
+    }
+    let text = rig.read("reviewer");
+    assert_eq!(text.matches("Independent review").count(), 2, "{text}");
+    assert!(
+        text.contains("merged")
+            && !text.contains("failed")
+            && !text.contains("please fix this")
+            && !text.contains("untrusted log"),
+        "{text}"
+    );
+    assert_eq!(rig.read("owner").matches("please fix this").count(), 1);
+    for invalid in [
+        &["--follow"][..],
+        &["--pr", "5", "--reviewer"],
+        &["--pr", "5", "--follow", "--now"],
+    ] {
+        let out = rig.cli(&[&["ci"][..], invalid].concat());
+        assert!(!out.status.success(), "{out:?}");
+    }
 }

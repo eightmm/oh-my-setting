@@ -754,6 +754,7 @@ impl Server {
                 if let Some(pull) = r.value.as_mut().and_then(|seen| seen.pull.as_mut()) {
                     pull.open_threads.clear();
                     pull.stamp.clear();
+                    pull.base_commit.clear();
                 }
                 let again = r.retry_secs();
                 let again = again.or_else(|| r.value.as_ref()?.again(crate::now()));

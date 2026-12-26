@@ -2,6 +2,7 @@
 //! request of its branch. Asked through `gh`, which owns login, host and transport.
 //! Reading is all this does.
 mod discussion;
+mod lifecycle;
 use crate::{
     cache::{self, Reading},
     process::{self, Spec},
@@ -11,6 +12,7 @@ use crate::{
     workspace::git,
 };
 pub use discussion::{Discussion, begin_watch, changed, feedback};
+pub use lifecycle::{Following, Update};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -37,7 +39,7 @@ object(oid:$oid){...on Commit{...checks associatedPullRequests(first:5){nodes{..
 fragment required on Ref{branchProtectionRule{requiresStatusChecks requiredStatusChecks{context app{slug}}}}
 fragment pull on PullRequest{
 baseRef{...required}
-number title url state isDraft baseRefName headRefOid reviewDecision mergeStateStatus
+number title url state isDraft baseRefName baseRefOid headRefOid reviewDecision mergeStateStatus
 repository{nameWithOwner} mergeCommit{oid} commits(last:1){nodes{commit{oid ...checks}}}
 ...threads
 updatedAt reviews(last:100){totalCount nodes{id submittedAt updatedAt author{login}}} comments(last:100){totalCount nodes{id createdAt updatedAt author{__typename login}}}}
@@ -94,6 +96,8 @@ pub struct Pull {
     /// `open`, `draft`, `closed` or `merged`.
     pub state: String,
     pub base: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub base_commit: String,
     /// The commit it is about, and whether that is the one checked out here.
     pub commit: String,
     pub here: bool,
@@ -229,6 +233,10 @@ pub async fn here(cwd: &Path) -> Result<Option<Here>> {
     }))
 }
 
+fn sha(commit: &str) -> bool {
+    commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// A pull request by its number in the repository of `cwd`, or by its address on
 /// github.com; there it is followed at its head as it is now.
 pub async fn pull_request(cwd: &Path, asked: &str) -> Result<Here> {
@@ -274,7 +282,7 @@ pub async fn pull_request(cwd: &Path, asked: &str) -> Result<Here> {
     let repo = [&*here.owner, &*here.name];
     let reply = graphql(&here, query, repo, &["-F", &pr]).await?;
     let found = words(&reply, "/data/repository/pullRequest/headRefOid");
-    let found = found.filter(|c| c.len() == 40 && c.bytes().all(|b| b.is_ascii_hexdigit()));
+    let found = found.filter(|c| sha(c));
     here.commit = found
         .ok_or_else(|| {
             Failure::invalid(format!(
@@ -753,6 +761,7 @@ fn pull(row: &Value, here: &Here, me: Option<&str>) -> Option<Pull> {
             _ => lower("/state")?,
         },
         base: words(row, "/baseRefName").unwrap_or_default().into(),
+        base_commit: words(row, "/baseRefOid").unwrap_or_default().into(),
         commit: commit.into(),
         here: commit == here.commit,
         checks: CheckState::Unknown,

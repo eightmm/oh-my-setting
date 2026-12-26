@@ -209,6 +209,8 @@ oms schedule                                     # list work scheduled in Pi
 oms status --usage --days 30 --by login           # group by provider, login, model or action
 oms ci                                           # waits for GitHub's checks of this commit
 oms ci --now                                     # checks, failed logs and open threads
+oms ci --pr 42 --follow                          # watch successive heads until closure
+oms ci --pr 42 --follow --reviewer               # independent review, revisions only
 oms machines                                     # registered hosts and remote work
 oms machines --discover                          # devices of your Tailscale network
 oms on lab -- make bench                         # run on a registered host named lab

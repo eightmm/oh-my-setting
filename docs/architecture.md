@@ -1122,6 +1122,15 @@ ends when the pull request moves on, and a new watch of the same one from the sa
 ends the one before. It never pushes, answers, reruns or merges. After a push the result of
 `bash` names this command; before that no prompt mentions it.
 
+`oms ci --pr 42 --follow` opts into the lifetime of that PR. Every new
+head requires a fresh reading. The owner sees changes to CI and review
+state, log excerpts and new feedback. `--reviewer` takes its own watch in
+the same worktree. It announces the exact base and head commits to review,
+without consuming owner feedback or suggesting a conclusion. Neither watch
+starts fixes. Both stop on closure or merge with exit code 3, so a later
+command chained with `&&` cannot mistake the end of observation for a pass.
+The default timeout is three hours, capped at seven days.
+
 ## Other computers
 
 What they do for you is in [machines.md](machines.md). `remote/transport.rs` runs one script, `remote.sh`,
