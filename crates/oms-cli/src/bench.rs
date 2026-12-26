@@ -20,9 +20,9 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 pub struct Bench {
     /// The benchmark; alone it lists its records, newest last. Without it: all benchmarks.
     name: Option<String>,
-    /// What to read from the output: the last number that follows this name.
+    /// Read this value. Repeat for a JSON report. NAME[:lower|higher[:UNIT[:speed|quality]]].
     #[arg(long, requires = "name")]
-    metric: Option<String>,
+    metric: Vec<String>,
     /// A smaller number is better.
     #[arg(long, requires = "metric")]
     lower: bool,
@@ -80,7 +80,15 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
     let Some(name) = args.name.clone() else {
         return listed(None).await;
     };
-    let Some(metric) = args.metric.clone().filter(|m| !m.is_empty()) else {
+    let kind = args.kind.map(|k| match k {
+        KindArg::Speed => Kind::Speed,
+        KindArg::Quality => Kind::Quality,
+    });
+    let metrics = bench::metrics(&args.metric, args.lower, kind)?;
+    if metrics.len() > 1 && args.meta.is_none() {
+        return Err(Failure::invalid("multiple metrics require --meta FILE"));
+    }
+    let Some(metric) = metrics.first().map(|m| m.name.clone()) else {
         return listed(Some(&name)).await;
     };
     let pairs = |all: &[String]| {
@@ -98,90 +106,80 @@ pub async fn run(args: Bench, json: bool) -> Result<ExitCode> {
     let (mut record, tail) = match &args.from {
         Some(id) => {
             let at = (cwd.as_path(), &paths, &store, key.as_str(), id.as_str());
-            elsewhere(at, &name, &metric, args.lower, &mut notes).await?
+            elsewhere(at, &name, &mut notes).await?
         }
         None if args.command.is_empty() => {
             return Err(Failure::invalid(
                 "--metric needs a command after -- or --from ID",
             ));
         }
-        None => here(&cwd, &store, &args, &name, &metric).await?,
+        None => here(&cwd, &store, &args, &name).await?,
     };
     record.repository = Some(project);
     record.from = args.from.clone();
-    record.kind = args.kind.map(|k| match k {
-        KindArg::Speed => Kind::Speed,
-        KindArg::Quality => Kind::Quality,
-    });
-    let printed = bench::settle(&tail.text(), &metric, record.exit);
-    let meta = match args.meta.as_deref().filter(|_| record.exit == 0) {
+    let report = match args.meta.as_deref().filter(|_| record.exit == 0) {
         None => None,
         Some(path) => Some(
             match &args.from {
                 Some(id) => report(&paths, &store, id, path, &mut notes).await,
-                // Whether the command wrote the file shows in it, not in a clock's seconds.
-                None if before
-                    .flatten()
-                    .is_some_and(|was| Some(was) == bench::stamp(path)) =>
-                {
+                None if before.flatten().is_some_and(|was| Some(was) == bench::stamp(path)) => {
                     Err(format!(
-                        "{} was not written by this run: neither its {metric} nor its conditions \
-                     are taken, no value recorded",
+                        "{} was not written by this run: neither its {metric} nor its conditions are taken, no value recorded",
                         path.display()
                     ))
                 }
                 None => Ok((path.to_owned(), true)),
             }
-            .and_then(|(path, own)| {
-                let (found, value) = bench::meta(&path, &mut record, &picks, own)?;
-                Ok((found, value.filter(|_| own)))
-            }),
+            .and_then(|(path, own)| bench::Report::read(path, own)),
         ),
     };
-    let invalid_meta = matches!(meta, Some(Err(_)));
-    let (value, exit, note) = match meta {
-        Some(Err(why)) => (None, 1, Some(why)),
-        Some(Ok((found, value))) => {
-            record.conditions.extend(found);
-            match value {
-                // Records of a run elsewhere have the unit that is printed with the number.
-                Some(_) if args.from.is_some() && printed.0.is_some() => printed,
-                // Nothing is printed after a number in a file.
-                Some(value) => (Some((value, String::new())), 0, None),
-                None => printed,
-            }
+    if let Some(id) = &record.from {
+        let current = remote::load(&store, id)?;
+        if current.attempt() != record.attempt || current.live() {
+            return Err(Failure::invalid(
+                "remote attempt changed while reading the report",
+            ));
         }
-        None => printed,
-    };
-    record.conditions.extend(set);
-    notes.extend(bench::disagreements(&record));
-    record.failure = value.is_none().then(|| {
-        match (record.exit, invalid_meta) {
-            (0, true) => "invalid report",
-            (0, false) => "missing metric",
-            _ => "command failed",
+        record.manifest =
+            remote::results(&store, &current).map(|(dir, _)| dir.with_extension("json"));
+    }
+    let output = tail.text();
+    let batch = metrics.len() > 1;
+    let mut rows = Vec::new();
+    for spec in metrics {
+        let (mut row, note) = spec.observe(record.clone(), &output, report.as_ref(), &picks, batch);
+        notes.extend(note);
+        row.conditions.extend(set.iter().cloned());
+        notes.extend(bench::disagreements(&row));
+        rows.push(row);
+    }
+    let exit = rows
+        .iter()
+        .map(|r| r.exit)
+        .find(|code| *code != 0)
+        .unwrap_or(0);
+    if batch && exit != 0 {
+        notes.push("partial batch: not all requested metrics were recorded".into());
+        for row in &mut rows {
+            row.partial = true;
         }
-        .to_owned()
-    });
-    (record.value, record.unit) = value.unzip();
-    record.exit = exit;
-    // The same run read again is no repeat of it.
+    }
     let mut earlier = bench::load(&store, &key);
-    earlier.retain(|r| !bench::same_reading(r, &record));
-    if !bench::save(&store, &key, &record)? {
+    earlier.retain(|r| !rows.iter().any(|row| bench::same_reading(r, row)));
+    if !bench::save(&store, &key, &rows)? {
         notes.push(format!(
             "the earlier reading of {} has a value and stays",
             record.from.as_deref().unwrap_or_default()
         ));
     }
-    let compared = bench::compare(&earlier, &record);
-    for line in notes
-        .iter()
-        .chain(&note)
-        .map(String::as_str)
-        .chain(compared.lines())
-    {
-        eprintln!("[{line}]");
+    notes.dedup();
+    for note in notes {
+        eprintln!("[{note}]");
+    }
+    for row in &rows {
+        for line in bench::compare(&earlier, row).lines() {
+            eprintln!("[{line}]");
+        }
     }
     Ok(ExitCode::from(u8::try_from(exit).unwrap_or(1)))
 }
@@ -255,7 +253,6 @@ async fn here(
     store: &Store,
     args: &Bench,
     name: &str,
-    metric: &str,
 ) -> Result<(Record, Tail)> {
     let line = remote::line(&args.command);
     let (head, changed, tree) = bench::identify(cwd, store).await?;
@@ -282,10 +279,9 @@ async fn here(
         .unwrap_or(1);
     let record = Record {
         name: name.into(),
-        metric: metric.into(),
-        lower: args.lower,
         command: scrub::command(&line),
         machine: "local".into(),
+        local_id: Some(Record::local_id()),
         computer: Some(oms_core::verify::machine()).filter(|n| !n.is_empty()),
         commit: Some(head),
         changed,
@@ -318,8 +314,6 @@ async fn pump(
 async fn elsewhere(
     (cwd, paths, store, key, id): (&std::path::Path, &Paths, &Store, &str, &str),
     name: &str,
-    metric: &str,
-    lower: bool,
     notes: &mut Vec<String>,
 ) -> Result<(Record, Tail)> {
     let before = remote::load(store, id)?;
@@ -353,7 +347,7 @@ async fn elsewhere(
     if tail.is_empty() && record.slurm.is_some() {
         eprintln!("[the job has no output to read]");
     }
-    let mut found = from_remote(name, metric, lower, &record, code);
+    let mut found = from_remote(name, &record, code);
     let Some(commit) = found.tree.clone() else {
         notes.push(match record.changed_there {
             0 => format!("the code {id} ran on is unknown"),
@@ -384,17 +378,16 @@ async fn elsewhere(
 }
 
 /// What a command that was started elsewhere left, as far as it is known.
-fn from_remote(name: &str, metric: &str, lower: bool, r: &remote::Record, exit: i32) -> Record {
+fn from_remote(name: &str, r: &remote::Record, exit: i32) -> Record {
     let rows = r.slurm.iter().flat_map(|s| &s.rows);
     // What the job had on its compute nodes, not what the login node has.
     let rows: Vec<_> = rows.cloned().collect();
     let (gpus, gpu_type) = bench::allocated(&rows);
     Record {
         name: name.into(),
-        metric: metric.into(),
-        lower,
         command: scrub::command(&r.command),
         machine: r.machine.clone(),
+        attempt: r.attempt(),
         computer: r.slurm.is_none().then(|| r.computer.clone()).flatten(),
         job: r.slurm.as_ref().and_then(|s| s.job.clone()),
         gpus,

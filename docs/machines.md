@@ -369,7 +369,8 @@ file the command writes once it has ended. That file can hold the metric, at the
 `metrics`; its number is used before the output's. OMS reads these conditions at these paths only,
 since a metric at the top may share a condition's name: `dataset.name`, `dataset.version`,
 `dataset.split`, `dataset.fingerprint`, `hardware.gpu_model`, `hardware.gpu_count`,
-`hardware.cpu_model`, `runtime.cuda`, `runtime.driver`, `runtime.precision`, `configuration.seed`,
+`hardware.cpu_model`, `hardware.cpu_count`, `runtime.cuda`, `runtime.driver`, `runtime.precision`,
+`runtime.compiler`, `runtime.dependencies` (a version or fingerprint), `configuration.seed`,
 `configuration.batch_size` and `configuration.evaluation_budget`. `--pick KEY=a.b.c` takes any
 other field. Values are compared as text, with case ignored. A file that is empty or cut off, has
 `NaN` in the metric or a condition, or that the run did not write (its time, size and inode are
@@ -378,7 +379,21 @@ of that run, by itself or with `attach ID --get FILE`, named as it is there, or 
 number counts when the path there names the run, as in `out/$OMS_RUN/`: another run, or you, may have
 written any other file. Otherwise only its conditions count, and OMS says so. A file that changed here
 since it came is not read.
-Reading the same run again replaces its record.
+Reading the same run, attempt and metric again replaces its record. Requeued
+attempts retain separate measurements.
+
+Repeat `--metric` to read several values from one JSON report (at most 32 metrics
+and 16 MiB). Each takes `NAME[:lower|higher[:UNIT[:speed|quality]]]`. For example,
+
+```bash
+oms bench training --metric execution_ms:lower:ms:speed --metric accuracy:higher::quality \
+  --meta out/report.json -- make bench
+```
+
+All rows share a local measurement ID or a remote run and attempt. OMS reads the
+report once and saves the batch atomically. A missing value marks the batch
+`partial` and exits unsuccessfully. Printed output cannot fill a missing batch value.
+The optional `mlflow_run_id` is a reference only and makes no network request.
 
 ```bash
 oms bench docking --metric auc --kind quality --meta out/results.json -- python eval.py  # out/ is ignored by Git

@@ -18,6 +18,9 @@ use std::{
     sync::LazyLock,
 };
 
+mod report;
+pub use report::{Report, metrics};
+
 const MOST_RECORDS: usize = 1000;
 /// Of the output, the end is where a command says what came out.
 const MOST_TAIL: usize = 1 << 20;
@@ -82,6 +85,26 @@ pub struct Record {
     /// The command elsewhere it was read from; read again, it replaces this record.
     #[serde(default)]
     pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mlflow_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial: bool,
+}
+
+impl Record {
+    pub fn id(&self) -> Option<&str> {
+        self.from.as_deref().or(self.local_id.as_deref())
+    }
+
+    pub fn local_id() -> String {
+        format!("b{:016x}", remote::fresh())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -247,7 +270,7 @@ const NOT_FINITE: &str = "oms-v2 not finite: ";
 
 /// Conditions a results file may hold without being asked, and where; other places
 /// only with `--pick`, as a metric at the top may share a condition's name.
-const KNOWN: [(&str, &str); 13] = [
+const KNOWN: [(&str, &str); 16] = [
     ("dataset", "dataset.name"),
     ("dataset_version", "dataset.version"),
     ("split", "dataset.split"),
@@ -255,6 +278,9 @@ const KNOWN: [(&str, &str); 13] = [
     ("gpu_model", "hardware.gpu_model"),
     ("gpu_count", "hardware.gpu_count"),
     ("cpu_model", "hardware.cpu_model"),
+    ("cpu_count", "hardware.cpu_count"),
+    ("compiler", "runtime.compiler"),
+    ("dependencies", "runtime.dependencies"),
     ("cuda", "runtime.cuda"),
     ("driver", "runtime.driver"),
     ("precision", "runtime.precision"),
@@ -403,41 +429,6 @@ fn mark_not_finite(text: &str) -> String {
     out
 }
 
-/// Extract the references and the metric from a single read of the same report. `own`
-/// is whether the run itself wrote it.
-pub fn meta(
-    path: &Path,
-    record: &mut Record,
-    picks: &[(String, String)],
-    own: bool,
-) -> std::result::Result<(BTreeMap<String, String>, Option<f64>), String> {
-    let shown = path.display();
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("{shown} cannot be read ({e}): no value recorded"))?;
-    let invalid = |why: String| format!("{shown} {why}: no value recorded");
-    let json = parse_meta(&text).map_err(invalid)?;
-    let fields = read_fields(&json, &record.metric, picks).map_err(invalid)?;
-    // A file of elsewhere is not proof of a remote run's identity.
-    if own {
-        let id = |key: &str| {
-            json[key]
-                .as_str()
-                .filter(|s| {
-                    (1..=64).contains(&s.len())
-                        && s.as_bytes()[0].is_ascii_alphanumeric()
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-                        && scrub::redact(s) == *s
-                })
-                .map(String::from)
-        };
-        record.experiment_id = id("experiment_id");
-        record.parent_experiment = id("parent_experiment");
-        record.artifact_id = id("artifact_id");
-    }
-    Ok(fields)
-}
-
 /// What tells a file that was written apart from one that was not: its time to the
 /// nanosecond, size and inode. None for no file.
 pub fn stamp(path: &Path) -> Option<(i64, i64, u64, u64)> {
@@ -519,39 +510,47 @@ pub(crate) fn activity(store: &Store, root: &Path, since: i64, now: i64) -> Opti
 /// Whether two records are one reading: the same benchmark and metric read from the
 /// same command elsewhere.
 pub fn same_reading(a: &Record, b: &Record) -> bool {
-    a.from.is_some() && a.from == b.from && a.name == b.name && a.metric == b.metric
+    a.from.is_some()
+        && a.from == b.from
+        && a.attempt == b.attempt
+        && a.name == b.name
+        && a.metric == b.metric
 }
 
-/// Rewrites the file under a lock, so that two processes lose nothing. A reading
-/// again replaces the earlier one, unless that has a value and this has none: then
-/// the earlier stays, and false says so.
-pub fn save(store: &Store, key: &str, record: &Record) -> Result<bool> {
+/// Publish a batch under one lock. A failed re-read of the same remote
+/// attempt cannot erase a useful measurement. Unknown old fields survive.
+pub fn save(store: &Store, key: &str, records: &[Record]) -> Result<bool> {
     let _turn = store.hold(&format!("bench/{key}.lock"), "is writing the bench records")?;
-    let line = serde_json::to_string(record).map_err(|e| Failure::invalid(e.to_string()))?;
     let old = match std::fs::read_to_string(file(store, key)) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => return Err(e.into()),
     };
+    let mut retained = BTreeSet::new();
+    let remote = records.iter().any(|r| r.from.is_some());
     let mut lines = Vec::new();
     for raw in old.lines() {
-        // Local measurements have no remote reading to replace. Keep old
-        // lines verbatim, including fields this version doesn't understand.
-        if record.from.is_some()
+        if remote
             && let Ok(earlier) = serde_json::from_str::<Record>(raw)
-            && same_reading(&earlier, record)
+            && let Some(record) = records.iter().find(|r| same_reading(&earlier, r))
         {
-            if record.value.is_none() && earlier.value.is_some() {
-                return Ok(false);
+            if record.value.is_some() || earlier.value.is_none() {
+                continue;
             }
-        } else {
-            lines.push(raw);
+            retained.insert(&record.metric);
         }
+        lines.push(raw);
     }
-    lines.push(&line);
+    let added = records
+        .iter()
+        .filter(|r| !retained.contains(&r.metric))
+        .map(serde_json::to_string)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| Failure::invalid(e.to_string()))?;
+    lines.extend(added.iter().map(String::as_str));
     let text = lines[lines.len().saturating_sub(MOST_RECORDS)..].join("\n") + "\n";
     write_atomic(&file(store, key), text.as_bytes())?;
-    Ok(true)
+    Ok(retained.is_empty())
 }
 
 /// `3f2a91bc+2 files`
@@ -1304,9 +1303,13 @@ pub fn line(r: &Record, now: i64) -> String {
 /// Each benchmark with how often it ran and its last record.
 pub fn names(all: &[Record]) -> BTreeMap<&str, (usize, &Record)> {
     let mut out = BTreeMap::new();
+    let mut runs = BTreeSet::new();
     for r in all {
+        let fresh = r
+            .id()
+            .is_none_or(|id| runs.insert((&r.name, id, r.attempt)));
         let seen = out.entry(r.name.as_str()).or_insert((0, r));
-        *seen = (seen.0 + 1, r);
+        *seen = (seen.0 + usize::from(fresh), r);
     }
     out
 }
@@ -1462,30 +1465,12 @@ mod tests {
             name: "b".into(),
             metric: "m".into(),
             value: Some(value),
-            unit: None,
-            lower: false,
             command: "run".into(),
             machine: "local".into(),
             computer: Some("pc".into()),
-            job: None,
-            gpus: None,
-            gpu_type: None,
-            dataset: None,
             commit: Some(commit.into()),
-            changed: 0,
-            tree: None,
-            started_at: 0,
             secs: 1,
-            exit: 0,
-            failure: None,
-            experiment_id: None,
-            parent_experiment: None,
-            artifact_id: None,
-            kind: None,
-            conditions: BTreeMap::new(),
-            repository: None,
-            workspace: None,
-            from: None,
+            ..Record::default()
         }
     }
 

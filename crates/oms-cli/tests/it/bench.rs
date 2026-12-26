@@ -520,7 +520,8 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
     // A result of the run itself also has the number, by its path there or here; one whose
     // path does not name the run has not: others write there too.
     let write = |to: &str, speed: u32| {
-        let json = format!(r#"{{"speed": {speed}, "hardware": {{"gpu_model": "A100"}}}}"#);
+        let json =
+            format!(r#"{{"size": 42, "speed": {speed}, "hardware": {{"gpu_model": "A100"}}}}"#);
         let command = format!("mkdir -p out/$OMS_RUN && echo '{json}' >{to}");
         let done = rig.cli(&["on", "lab", "--", &command]);
         let text = err(&done);
@@ -541,6 +542,28 @@ fn the_number_of_a_command_on_another_computer_is_read_from_its_output() {
         (json!(7.0), &json!("A100")),
         "{done:?}"
     );
+    for _ in 0..2 {
+        let batch = bench(
+            &rig,
+            &[
+                "combined",
+                "--metric",
+                "speed",
+                "--metric",
+                "size:lower:MB",
+                "--from",
+                &own,
+                "--meta",
+                &format!("out/{own}/a.json"),
+            ],
+        );
+        assert!(batch.status.success(), "{batch:?}");
+    }
+    let rows = records(&rig, "combined");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["value"], 42.0);
+    assert_eq!(rows[1]["from"], own);
+    assert!(Path::new(rows[1]["manifest"].as_str().unwrap()).is_file());
     let shared = write("./out/a.json", 8);
     let (done, _, _) = speed(&shared, "out/a.json");
     let why = format!("nobody can tell that {shared} wrote");
@@ -749,4 +772,53 @@ fn conditions_from_flags_and_a_results_file_decide_what_compares() {
             .contains("quality dataset=casf "),
         "{listed}"
     );
+}
+
+#[test]
+fn a_report_records_multiple_metrics_from_one_execution_and_marks_partial_batches() {
+    let rig = Rig::new();
+    let read = |text: &str| {
+        rig.put("input.json", text);
+        bench(
+            &rig,
+            &[
+                "train",
+                "--metric",
+                "ms:lower:ms:speed",
+                "--metric",
+                "auc:higher::quality",
+                "--meta",
+                "../report.json",
+                "--",
+                "echo x >> ../calls; cp ../input.json ../report.json; echo auc=1",
+            ],
+        )
+    };
+    let complete = read(
+        r#"{"metrics":{"ms":8,"auc":0.8},"experiment_id":"x","mlflow_run_id":"xyz","runtime":{"compiler":"test"}}"#,
+    );
+    assert!(complete.status.success(), "{complete:?}");
+    let rows = records(&rig, "train");
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["unit"], " ms");
+    assert_eq!(rows[0]["lower"], true);
+    assert_eq!(rows[1]["kind"], "quality");
+    assert_eq!(rows[1]["value"], 0.8);
+    assert!(rows[0]["local_id"].is_string());
+    assert_eq!(rows[0]["local_id"], rows[1]["local_id"]);
+    assert!(rows.iter().all(|r| r["experiment_id"] == "x"
+        && r["mlflow_run_id"] == "xyz"
+        && r["conditions"]["compiler"] == "test"));
+    assert_eq!(rig.json(&["bench"])[0]["runs"], 1);
+    let incomplete = read(r#"{"metrics":{"ms":6}}"#);
+    assert!(!incomplete.status.success() && err(&incomplete).contains("partial batch"));
+    let rows = records(&rig, "train");
+    assert_eq!(rows.len(), 4);
+    assert!(rows[2]["partial"] == true && rows[3]["partial"] == true);
+    assert!(
+        rows[3]["value"].is_null(),
+        "a missing report value must not come from stdout"
+    );
+    assert_eq!(rows[2]["value"], 6.0);
+    assert_eq!(rig.read("calls"), "x\nx\n");
 }
