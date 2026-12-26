@@ -20,6 +20,7 @@
     "agent.batch": ["comparison", "group", "runs"],
     "agent.group": ["comparison", "group", "runs"],
     "projects.overview": ["projects"],
+    "usage.turn": ["recorded"],
     "usage.summary": ["summary", "text"],
     "job.start": ["run"],
     "workspace.changes": ["files", "tree"],

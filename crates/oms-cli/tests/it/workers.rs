@@ -168,6 +168,10 @@ fn every_method_and_notification_keeps_its_contract() {
         ("schedule.list", json!({"session": "s1", "cwd": cwd})),
         ("schedule.list", scheduled),
         ("projects.overview", json!({"cwd": cwd})),
+        (
+            "usage.turn",
+            json!({"request_root": "a".repeat(32), "id":"b".repeat(32), "started_ms":1, "finished_ms":2,"model":"p/m"}),
+        ),
         ("usage.summary", json!({"by": "model"})),
     ] {
         let reply = c.call(method, params).unwrap();
@@ -467,6 +471,91 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
     let typo = c.try_run("x", json!({"provder": "codex"})).unwrap_err();
     assert_eq!(typo["code"], -32602);
     assert_eq!(c.finish("still alive", json!({}))["status"], "succeeded");
+}
+
+#[test]
+fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
+    let rig = Rig::new();
+    let root = "a".repeat(32);
+    let mut c = rig.serve();
+    let turn = json!({"request_root":root,"id":"b".repeat(32),"started_ms":100,"finished_ms":400,"model":"pi/test",
+        "usage":{"input":7,"output":5,"cacheRead":11,"cacheWrite":3,"cost":{"total":1.0},"secret":"do not save this"}});
+    for _ in 0..2 {
+        let got = c.call("usage.turn", turn.clone()).unwrap();
+        assert_eq!(got["recorded"], true);
+    }
+    let ask = json!({"request_root":root});
+    let view =
+        |c: &mut Client| c.call("usage.summary", ask.clone()).unwrap()["summary"]["request"].take();
+    let alone = view(&mut c);
+    assert_eq!(alone["wall_ms"], 300);
+    assert_eq!(alone["turns"], 1);
+    assert_eq!(alone["main_and_workers"]["input"], 21);
+    assert_eq!(alone["main"]["uncached"], 10);
+    assert_eq!(alone["main"]["cache_write"], 3);
+    assert!(alone["worker"]["input"].is_null());
+    assert!(
+        c.call("usage.summary", json!({"request_root":"user input"}))
+            .is_err()
+    );
+    let write = json!({"provider":"codex","request_root":root,"action":"delegate","mode":"write"});
+    let first = c.finish("FAKE=edit", write);
+    let second = c.finish("look", json!({"continue_run":first["id"]}));
+    assert_eq!(second["request_root"], root);
+    let verify = c.finish(
+        "test",
+        json!({"request_root":root,"provider":"claude","action":"verify","of":second["id"]}),
+    );
+    assert_eq!(verify["status"], "succeeded", "{verify}");
+    let job = c
+        .call(
+            "job.start",
+            json!({"command":"true","cwd":rig.repo,"env":{},"request_root":root}),
+        )
+        .unwrap();
+    c.wait(job["run"]["id"].as_str().unwrap());
+    // Neither an unrelated run nor a credit-only worker can turn into known tokens.
+    c.finish(
+        "unrelated",
+        json!({"provider":"codex","request_root":"b".repeat(32)}),
+    );
+    c.finish("credits", json!({"provider":"kiro","request_root":root}));
+    let retry_root = "c".repeat(32);
+    let retried = c.finish("FAKE=quota@codex", json!({"request_root":retry_root}));
+    assert_eq!(retried["provider"], "claude", "{retried}");
+    let summary = c
+        .call("usage.summary", json!({"request_root":retry_root}))
+        .unwrap();
+    let retry = &summary["summary"]["request"];
+    assert_eq!(retry["attempts"], 2, "{retry}");
+    assert_eq!(retry["retry"]["input"], 10);
+    assert_eq!(retry["main_and_workers"]["input"], 10);
+    let mut compact = turn;
+    compact["id"] = json!("d".repeat(32));
+    compact["compaction"] = json!(true);
+    c.call("usage.turn", compact).unwrap();
+    drop(c);
+    let mut c = rig.serve();
+    let all = view(&mut c);
+    assert_eq!(all["workers"], 4, "{all}");
+    assert_eq!(all["jobs"], 1);
+    assert_eq!(all["attempts"], 4);
+    assert_eq!(all["continuations"], 1);
+    assert_eq!(all["worker"]["input"], 30);
+    assert_eq!(all["worker"]["missing"], 1);
+    assert_eq!(all["verification"]["input"], 10);
+    assert_eq!(all["compaction"]["input"], 21);
+    assert_eq!(all["main_and_workers"]["input"], 72);
+    assert_eq!(all["main_and_workers"]["output"], 25);
+    assert_eq!(all["main_and_workers"]["credits"], 0.5);
+    assert!(all["retry"]["input"].is_null());
+    assert!(
+        !rig.read(".local/state/oms/usage/runs.jsonl")
+            .contains("do not save this")
+    );
+    let out = rig.cli(&["status", "--usage", "--request", &root, "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap(), all);
 }
 
 #[test]

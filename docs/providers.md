@@ -436,10 +436,31 @@ without this extension, calls other extensions make on their own, and credits a
 plan may spend by itself. Name a provider in `allow_main_providers` to use it
 anyway; workers stay on subscriptions.
 
+## Usage of one request
+
+Ask Pi for usage. The summary includes the previous request in this session,
+or the current request when there was no earlier one. Its opaque ID also works
+with `oms status --usage --request ID --json`. The same rotating ledger now
+groups main turns, compactions, worker runs, provider attempts, verifications
+and background commands. The ID goes along with an accepted session handoff.
+A follow-up outside Pi inherits the earlier worker's ID when available. A new
+user prompt in Pi starts a new request.
+
+`main_and_workers` includes main, compaction and ended worker reports. Retry and
+verification counts are subsets. Pi cache reads and writes are already included
+in the input figure. Credits and missing reports have their own fields.
+A null count is unknown. Reported sums can be partial when a provider omitted
+usage, a write failed, results are still pending or older rows rotated out.
+Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
+The wall time spans the retained events. Queue and execution times sum across
+parallel runs with one-second resolution. Commands started outside Pi, remote
+GPU time and the portion of a turn spent integrating code are not measured here.
+
 ## How one is chosen
 
-Pi can ask for another agent at any step. After a tool fails, agents report,
-a background job is running or the main model reads three distinct paths,
+Pi can ask for another agent at any step. The background command receipt
+suggests using the wait for independent work. After a command or agent call
+fails, agents report or the main model reads three distinct paths,
 OMS adds a short update to Pi's next step. It lists up to six live run IDs
 and actions on this branch. Each kind of update appears at most once per
 request. It uses the existing tool results and Pi's turn boundary, asks for

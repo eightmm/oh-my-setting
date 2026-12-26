@@ -112,7 +112,7 @@ pub fn command(job: &Job<'_>) -> Command {
     }
 }
 
-fn tokens(usage: &Value) -> Usage {
+pub(crate) fn tokens(usage: &Value) -> Usage {
     let cached = maybe_count(usage, "cacheRead");
     let write = maybe_count(usage, "cacheWrite");
     Usage {

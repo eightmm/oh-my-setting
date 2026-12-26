@@ -70,6 +70,9 @@ enum Command {
         /// Instead: runs that ended and plan readings, from OMS's own records.
         #[arg(long)]
         usage: bool,
+        /// Main turns and ended runs for a request ID shown by OMS usage.
+        #[arg(long, requires = "usage", conflicts_with_all = ["by", "days"])]
+        request: Option<String>,
         #[arg(long, value_enum, default_value = "provider", requires = "usage")]
         by: Grouping,
         #[arg(long, default_value_t = 7, requires = "usage", value_parser = clap::value_parser!(u16).range(1..=90))]
@@ -608,9 +611,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Projects => return projects(json),
         Command::Status {
             usage: true,
+            request,
             by,
             days,
-        } => return usage(json, by, days),
+        } => return usage(json, by, days, request),
         // Dropped, it closes the connection. What runs there goes on.
         Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } => {
             return interruptible(on::run(command, json)).await;
@@ -914,6 +918,7 @@ async fn start(manager: &std::sync::Arc<Manager>, args: Run, json: bool) -> Resu
         args.task
     };
     let mut req = RunRequest {
+        request_root: None,
         requirements: oms_core::types::Requirements {
             preference: args
                 .preference
@@ -1384,9 +1389,18 @@ async fn later(what: Option<Later>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn usage(json: bool, by: Grouping, days: u16) -> Result<ExitCode> {
+fn usage(json: bool, by: Grouping, days: u16, request: Option<String>) -> Result<ExitCode> {
     use oms_core::usage::By;
     let store = oms_core::store::Store::open(&Paths::from_env()?.state)?;
+    if let Some(root) = request {
+        let summary = oms_core::usage::request::read(&store, &root)?;
+        if json {
+            say!("{}", json!(summary));
+        } else {
+            say!("{}", summary.text());
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
     let by = match by {
         Grouping::Provider => By::Provider,
         Grouping::Login => By::Login,

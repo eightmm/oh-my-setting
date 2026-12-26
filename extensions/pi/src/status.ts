@@ -10,6 +10,7 @@ import { type GitState, type Goal, type Hosted, isLive, type Methods, type Readi
 import { OLD } from "./view.ts";
 
 export interface StatusHost {
+	recent?(): string | undefined;
 	core: Pick<Core, "call">;
 	/** Throws where the core kept over /reload speaks an older protocol. */
 	fresh(): void;
@@ -610,7 +611,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 					: about === "models" || about === "all_models"
 						? await models(host, ctx, about === "all_models")
 					: about === "usage"
-						? (await host.core.call("usage.summary", { by: "model" })).text
+						? (await host.core.call("usage.summary", { by: "model", request_root: host.recent?.() })).text
 						: await work(host, ctx);
 			return { content: [{ type: "text", text }], details: { about: about ?? "work" } };
 		},

@@ -156,6 +156,7 @@ interface WorkspacePoint {
 }
 
 export interface Run {
+	request_root?: string;
 	id: string;
 	action: (typeof RUN_ACTIONS)[number];
 	mode: "read_only" | "write";
@@ -424,6 +425,7 @@ export interface Provider {
 export type Support = "supported" | "unsupported" | "experimental" | "unknown" | "unavailable" | "verified";
 
 export interface RunRequest {
+	request_root?: string;
 	action: (typeof ACTIONS)[number];
 	task: string;
 	cwd: string;
@@ -704,7 +706,7 @@ export interface Methods {
 	"agent.cancel": [{ id: string }, { run: Run }];
 	"agent.withdraw": [{ session: string; account?: string }, { runs: Run[] }];
 	"job.start": [
-		{ command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean; goal_check?: CheckTurn },
+		{ request_root?: string; command: string; cwd: string; env: NodeJS.ProcessEnv; name?: string; timeout_secs?: number; session?: string; shell?: string; record_workspace?: boolean; sandbox?: boolean; goal_check?: CheckTurn },
 		{ run: Run },
 	];
 	/** `job`: a look before a background command, which starts no turn. */
@@ -758,7 +760,12 @@ export interface Methods {
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
 	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
-	"usage.summary": [{ since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
+	"usage.turn": [
+		{ request_root: string; id: string; started_ms: number; finished_ms: number; model: string; compaction: boolean;
+			usage?: { input: number; output: number; cacheRead: number; cacheWrite: number } },
+		{ recorded: boolean },
+	];
+	"usage.summary": [{ request_root?: string; since_secs?: number; by?: "provider" | "login" | "model" | "action" | "route" }, { summary: { by: string; groups: UsageGroup[] }; text: string }];
 	/** A new schedule, or a change to the one named by `id`; `dry_run` shows what would be stored, and the digest a yes to it carries. */
 	"schedule.set": [
 		ScheduleRequest | { id: string; op: "pause" | "resume" | "cancel" | "delivered"; due?: number; approved?: boolean },

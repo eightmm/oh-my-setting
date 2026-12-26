@@ -146,6 +146,7 @@ impl Manager {
             let mut run = self.record(
                 &live,
                 &RunRequest {
+                    request_root: job.request_root.clone(),
                     action: Action::Job,
                     task: job.command.clone(),
                     cwd: cwd.display().to_string(),

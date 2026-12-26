@@ -99,6 +99,16 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		assert.equal(requests.length, 6);
 		assert.equal(messages(5).match(/Several files inspected/g)?.length, 1);
 		assert.equal(r.calls().length, 1);
+		const ledger = readFileSync(join(r.home, ".local/state/oms/usage/runs.jsonl"), "utf8");
+		assert.doesNotMatch(ledger, /FAKE=|a.txt|실패하는|independent issue/);
+		const rows = ledger.trim().split("\n").map((line) => JSON.parse(line));
+		const turns = rows.filter((row) => row.row === "turn");
+		assert.equal(turns.length, 6);
+		const root = rows.find((row) => row.row === "run")?.request_root;
+		assert.match(root, /^[a-f0-9]{32}$/);
+		assert.ok(turns.slice(0, 4).every((row) => row.request_root === root));
+		assert.notEqual(turns[4].request_root, root);
+		assert.equal(turns[4].request_root, turns[5].request_root);
 	} finally {
 		await session.stop();
 		close();
