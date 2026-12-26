@@ -494,8 +494,13 @@ prompt or the owners of reused parts. If an older group has no request ID,
 that turn remains unattributed. Results delivered inside an ongoing turn do
 not split that turn's usage.
 
-`main_and_workers` includes main, compaction and ended worker reports. Retry and
-verification counts are subsets. Pi cache reads and writes are already included
+`main_and_workers` includes main, compaction and ended worker reports.
+`integration` is the subset of main usage for turns started by a background
+result. It doesn't establish a review or adoption. `turns_without_origin`
+counts main turns without that information, including older Pi records.
+`continuation`, `retry` and `verification` describe overlapping parts of worker
+usage. Don't add them to the total or assume every continuation is rework.
+Pi cache reads and writes are already included
 in the input figure. `uncached` excludes cache reads; `input_excluding_cache`
 excludes both reads and writes and is unknown without both counts.
 `pi_total_tokens` preserves the positive `totalTokens` values supplied by Pi

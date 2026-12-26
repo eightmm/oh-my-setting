@@ -630,6 +630,8 @@ impl Server {
             "goal_check_sandbox": manager.check_sandbox().await,
             // An extension not yet reloaded refuses a checked batch without it; goes with protocol 7.
             "batch_verify": true,
+            // Older protocol 6 cores reject extra fields on usage.turn.
+            "turn_origin": true,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
     }
