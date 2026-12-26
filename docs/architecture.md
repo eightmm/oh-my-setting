@@ -1097,7 +1097,12 @@ learned there under `remote`, and its log each change of status. Every process t
 looks writes it, and a later look can take an end back, as when Slurm requeues a job.
 No process here owns it, so no core takes it for the work of one that died; neither
 `agent.cancel`, an instruction nor a verdict reaches it, only `attach --stop` by the user,
-and `agent.wait` returns it at once as it was last seen. Forgetting the run
+and plain `agent.wait` returns it at once as it was last seen. For a remote ID,
+`until: "change"` waits for a new state, job or attempt and `"end"` for a terminal
+record. Either has a 60 second default and a 1–300 second bound. The optional
+`wait` field is `changed`, `ended` or `timeout`. Timeouts preserve the last
+observation. Individual waiters share the machine cache with scheduled work.
+A recorded end can still be revised on requeue. Forgetting the run
 leaves a mark that keeps a look under way from writing it again.
 A run is a directory there, made by whoever comes first: the start, or the first look for it, which then marks it as never
 started. So a start that arrives late cannot run twice. The command has a process group of its own and writes
@@ -1462,7 +1467,8 @@ type `/reload` once they have finished.
 | `providers.list` | `refresh` | `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all` |
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
 | `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run) | `run`, `duplicate`; returns at once |
-| `agent.wait`, `agent.get`, `agent.cancel` | `id` | `run` |
+| `agent.wait` | `id`, optionally `until` and `timeout_secs` for remote work | `run`, `wait` for bounded remote waits |
+| `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
 | `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit` | `runs`, newest first |
 | `projects.overview` | `cwd`, `sessions` (as `oms sessions --json`) | `projects` with counts, goals, sessions, last change, run ids and a `summary` line; those waiting for the user first; reads only files |

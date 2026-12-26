@@ -709,6 +709,10 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	execFileSync(binary, attach.split(" ").slice(1), { cwd: r.repo, stdio: "pipe", timeout: 30_000 });
 	await r.emit("tool_execution_end", { toolCallId: "c", toolName: "bash" });
 	await until("the end", () => /✓ lab job 101 completed/.test(text()));
+	const id = attach.split(" ")[2];
+	const finished = await r.tool("oms_agents", { action: "result", id, timeout_minutes: 1 });
+	assert.match(body(finished), /succeeded|COMPLETED/);
+	await assert.rejects(r.tool("oms_agents", { action: "result", id, timeout_minutes: 6 }), /300 seconds/);
 	assert.deepEqual([r.messages.length, r.calls().length], sent);
 });
 
