@@ -1022,6 +1022,56 @@ at most 18.4 MB. It ran a build from just before these changes. Within a core's 
 memory grew by 0.7 to 1.8 MB after the first ten cycles, less towards the end; that is too short to
 rule out a slow leak.
 
+## Work on other computers (2026-12-26)
+
+What ran is `tests/fixtures/compute`: numbers prepared and checked by several CPU threads, then
+CUDA kernels whose results are compared with a reference that the CPU computes. A computer
+without a GPU ends with exit code 1; nothing falls back to the CPU. All of it is synthetic, and
+no model is called. Each kernel ran 20 times after 3 to warm up. All values were compared, none was
+NaN or infinite, and the bound of the error is set before the run.
+
+| Kernel | Input | RTX PRO 6000 Max-Q, 3 runs | RTX 2080 Ti, a Slurm job | Largest relative error, bound |
+| --- | --- | --- | --- | --- |
+| Vector addition | 2^24 numbers | 162.3–163.7 Gelem/s | 46.0 | 0, equal |
+| Reduction | 2^25 numbers | 1,203–1,217 Gelem/s | 131.1 | 3.9e-8, 1e-5 |
+| Memory copy | 2^25 numbers | 1,501–1,502 GB/s | 542.0 | 0, equal |
+| Matrix product | 2048 × 2048 | 8,679–8,819 GFLOP/s | 1,959 | 3.0e-6, 1.2e-4 |
+
+The first GPU is of the workstation itself, reached over a private OpenSSH server on its loopback
+address; another program held half of its memory and used 0% of it. No second general GPU server
+and no second cluster was tried.
+
+On the cluster (Slurm 23.11) one job prepared the numbers on a CPU partition in 2.0 s and left them in
+`$OMS_SCRATCH`; a second one took them on a GPU node in 38 ms. Its 7 files came when it ended, with
+equal checksums, and `oms bench --from` took the four numbers from them. The first GPU job had waited
+20 minutes in the queue and ran for 28 s.
+
+Tried against the loopback server, each with what was expected:
+
+- A connection cut while a command ran, a controller killed, and two sessions following the same
+  run: it started once, no line came twice, and all of them got its exit code.
+- 400 MB cut after 41 MB: the rest came, and the checksum was equal. Asked again, nothing was sent twice.
+- Six runs of two projects at once, and an edit during a run: each has its own files, and the older
+  result is told from that of the files here now.
+- Two preparations of the same key at once: one whole result.
+
+The build before this change and after it over the same server, the mean of two rounds in turn; the
+calls of the last three rows and `--version` were repeated 10 to 40 times a round, for their median:
+
+| | Before | After |
+| --- | --- | --- |
+| `oms --version` | 1.0 ms | 1.0 ms |
+| First snapshot of 3 MB; the same again; one file changed | 1,187; 788; 1,146 ms | 1,183; 775; 1,140 ms |
+| Sent for these | 3,096; 37; 88 kB | 3,097; 37; 88 kB |
+| First collection of 20 MB; the same again | 378; 213 ms | 377; 209 ms |
+| `oms on NAME -- true` | 769 ms | 768 ms |
+| `oms machines NAME`, nothing kept; again | 394; 1.3 ms | 380; 1.3 ms |
+| `oms machines` in a project with ten or more earlier runs | 2.4 ms | 30 ms |
+
+`oms machines` now also lists the last ten runs of the project and compares each with the files
+here, which takes about a dozen calls of Git and no connection. What `oms_machines` returns grew from 1,008 to
+1,395 characters for ten runs, and from 1,022 to 1,409 for a hundred: at most 20 are listed.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),
