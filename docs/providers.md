@@ -602,6 +602,16 @@ cannot be picked automatically even when naming it is allowed. For example, a
 successful question does not establish that the model has produced a patch
 that passed a check. `excluded` instead describes a refusal for the named route.
 
+In a detailed preview, `shadow_rank` compares subscription peers that already
+tied for first place. It never changes dispatch. It uses the same action, mode
+and exact task kind, with at least eight adoption judgments per scored route.
+Writes also need eight decided patches. First come adoption and, for writes,
+the share of decided patches both checked and applied. Lower smoothed rates
+of partial or superseded decisions and shorter median wall times break ties.
+An unscored route keeps its position. At least two peers must qualify, and
+`history = false` disables this comparison. A superseded result need not have
+required a fix. A check on a worker copy cannot establish a successful merge.
+
 `state` distinguishes discovery, reachability, prior successful execution and
 recorded adoption decisions. `quality-observed` can include rejected results:
 read the counts before inferring quality. `unavailable` means the endpoint

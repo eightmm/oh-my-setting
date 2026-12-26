@@ -1624,6 +1624,39 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     })).unwrap()
         };
     assert_eq!(preview("other")["choices"][0]["provider"], "codex");
+    // Exact, equally accepted work. Simulate fewer seconds for the second
+    // route. The advisory ranking must not change the real first choice.
+    let mut tied = String::new();
+    for line in category.lines() {
+        let mut row: Value = serde_json::from_str(line).unwrap();
+        if row["verdict"] == "rejected" {
+            row["verdict"] = json!("accepted");
+        }
+        if row["row"] == "run" && row["provider"] == "codex" {
+            row["created"] = json!(now - 15);
+        }
+        tied.push_str(&format!("{row}\n"));
+    }
+    rig.put(ledger, &tied);
+    let shadow = |kind: &str| {
+        rig.serve().call("route.resolve",json!({
+        "action":"ask","task":"compare","cwd":rig.repo,"requirements":{"task_kind":kind},"details":true
+    })).unwrap()
+    };
+    let tied = shadow("analysis");
+    assert_eq!(tied["choices"][0]["provider"], "codex", "{tied}");
+    let first = |p: &Value| {
+        p["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["rank"] == 1)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(first(&tied)["shadow_rank"], 2, "{tied}");
+    assert!(first(&shadow("other"))["shadow_rank"].is_null());
+    rig.put(ledger, &category);
     let matched = preview("analysis");
     assert_eq!(matched["choices"][0]["provider"], "claude", "{matched}");
     // A third, unjudged login must neither erase the comparison nor be scored as a failure.

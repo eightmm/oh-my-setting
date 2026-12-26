@@ -211,6 +211,29 @@ pub struct Plan {
 }
 
 impl Plan {
+    /// In a detailed preview only, compare already tied subscription peers.
+    /// Dispatch always uses the original order, even when this one differs.
+    pub(crate) fn shadow_order(
+        &self,
+        statuses: &[Status],
+        data: &std::collections::HashMap<crate::usage::RouteKey, crate::usage::Evidence>,
+        write: bool,
+    ) -> Option<Vec<usize>> {
+        if self.peers < 2 {
+            return None;
+        }
+        let scores: Vec<_> = self.choices[..self.peers]
+            .iter()
+            .map(|c| data.get(&c.route_key(statuses))?.shadow(write))
+            .collect();
+        if scores.iter().flatten().count() < 2 {
+            return None;
+        }
+        let mut order = (0..self.peers).collect::<Vec<_>>();
+        sort_observed(&mut order, |i| scores[*i]);
+        Some(order)
+    }
+
     /// Every login looked at, with choice `at` the one that runs; the choices
     /// before it were tried, and `tried` says how each failed.
     pub fn candidates(&self, at: usize, tried: &[Attempt]) -> Vec<Candidate> {
