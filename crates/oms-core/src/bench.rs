@@ -613,8 +613,13 @@ pub fn disagreements(r: &Record) -> Vec<String> {
             "gpu_count {said} was given; Slurm gave {n} for one task of the job"
         ));
     }
+    // `NVIDIA GeForce RTX 2080 Ti` is what a cluster calls `2080ti`.
+    let plain = |s: &str| -> String {
+        let kept = s.chars().filter(char::is_ascii_alphanumeric);
+        kept.map(|c| c.to_ascii_lowercase()).collect()
+    };
     if let (Some(kind), Some(said)) = (&r.gpu_type, given("gpu_model"))
-        && !said.eq_ignore_ascii_case(kind)
+        && !plain(said).contains(&plain(kind))
     {
         out.push(format!(
             "gpu_model {said} was given; Slurm gave the job {kind}"
@@ -2307,7 +2312,8 @@ mod tests {
             disagreements(&given),
             ["gpu_model H100 was given; Slurm gave the job a100"]
         );
-        given.conditions.insert("gpu_model".into(), "A100".into());
+        let named = "NVIDIA A100-SXM4-40GB";
+        given.conditions.insert("gpu_model".into(), named.into());
         assert!(disagreements(&given).is_empty());
         // A version that nobody checked compares as unknown.
         let id = "casf@2016".to_string();
