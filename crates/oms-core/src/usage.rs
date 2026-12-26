@@ -447,7 +447,11 @@ pub struct Summary {
     pub quota: Vec<Trend>,
 }
 
-fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdict>, bool)> {
+// Keep each run in its original allocation. Draining the map into a route's
+// history then grows a vector of pointers and labels, not another arena of runs.
+type Observation = (Box<Ran>, Option<Verdict>, bool);
+
+fn history(store: &Store, since: i64) -> impl Iterator<Item = Observation> {
     // Keep large records out of the hash buckets. During growth both old and
     // new tables coexist, even though each ID needs only one current record.
     let mut runs: HashMap<String, Box<Ran>> = HashMap::new();
@@ -489,7 +493,7 @@ fn history(store: &Store, since: i64) -> impl Iterator<Item = (Ran, Option<Verdi
         let judged = verdicts.get(&id).copied();
         let used = applied.contains(&id);
         r.id = id;
-        (*r, judged, used)
+        (r, judged, used)
     })
 }
 
@@ -606,7 +610,7 @@ pub(crate) struct Recent {
     store: Store,
     action: Action,
     mode: Mode,
-    runs: std::sync::OnceLock<Vec<(Ran, Option<Verdict>, bool)>>,
+    runs: std::sync::OnceLock<Vec<Observation>>,
 }
 
 impl Recent {
@@ -628,7 +632,7 @@ impl Recent {
         .await
     }
 
-    fn runs(&self) -> &[(Ran, Option<Verdict>, bool)] {
+    fn runs(&self) -> &[Observation] {
         self.runs.get_or_init(|| {
             let now = crate::now();
             history(&self.store, now - 4 * WEEK)
@@ -636,6 +640,8 @@ impl Recent {
                     r.action == self.action
                         && r.mode == self.mode
                         && !r.status.is_live()
+                        && r.created >= 0
+                        && r.created <= r.finished
                         && r.finished <= now
                         && r.task_kind.as_deref() != Some(TRIAL)
                 })
@@ -646,10 +652,7 @@ impl Recent {
     /// Those with a model and times that make sense.
     fn routes(&self) -> impl Iterator<Item = (RouteKey, &Ran, Option<Verdict>, bool)> {
         self.runs().iter().filter_map(|(r, verdict, applied)| {
-            if r.created < 0 || r.finished < r.created {
-                return None;
-            }
-            Some((route_key(r)?, r, *verdict, *applied))
+            Some((route_key(r)?, r.as_ref(), *verdict, *applied))
         })
     }
 }
@@ -1331,6 +1334,16 @@ mod tests {
         add(&run, "broad", "bugfix", yes);
         add(&run, "broad", "bug-report", no);
         add(&run, "broad", TRIAL, no); // practice, not work
+        // Invalid timestamps cannot influence the default tie-break while
+        // being absent from the detailed evidence for the same route.
+        let mut reversed = run.clone();
+        reversed.created_at = now + 10;
+        add(&reversed, "broad", "bugfix", no);
+        let recent = Recent::new(&store, Action::Delegate, Mode::Write);
+        assert_eq!(
+            outcomes(&recent)[&("broad".into(), "model".into(), None)],
+            Share { of: 2, yes: 1 }
+        );
         // Work without a quality label: unjudged, partial, superseded, trouble.
         add(&run, "unlabelled", "bugfix", None);
         let partial = Some(Verdict::PartiallyAccepted);

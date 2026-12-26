@@ -1184,6 +1184,26 @@ files; it is 47 ms in this repository and 84 ms with 20,000 files. The list in w
 returns grew from 1,008 to 1,395 characters for ten runs, and from 1,022 to 1,409 for a hundred, as
 ten are named and the rest counted; the how-to before it grew from 867 to 1,189.
 
+## Retaining worker history for routing
+
+On 2026-12-26, `scripts/route-bench.py --baseline OLD --candidate NEW --repeats N`
+compared Linux release builds from 1dcba85dc and the same tree retaining each
+settled run in its original allocation. Two batches (N=5 and N=6), alternating
+order within each, used isolated fake CLIs, real RPC servers and synthetic
+ledgers. No live model. Medians of the 11 observations per side, 100,000 rows:
+
+| RPC | Sampled peak RSS (MiB), before → after | Elapsed (ms), before → after |
+| --- | ---: | ---: |
+| route.resolve | 104.71 → 67.15 | 123.86 → 127.74 |
+| route.resolve with details | 149.42 → 101.78 | 131.06 → 122.72 |
+| usage.summary | 123.82 → 99.16 | 104.58 → 92.25 |
+
+This reduces memory pressure, not every latency. The plain route was slower at
+100,000 rows. With 1,000 rows, detailed routing took 1.76 → 2.11 ms and used
+16.99 → 16.42 MiB. RSS is sampled from `/proc`, not a heap allocation count;
+the same servers handle successive calls and retain allocator pages. The
+benchmark checks route validity and group totals, not decision quality.
+
 ## Comparing earlier copies without preparing a transfer
 
 For one previous run of the same commit, `oms machines` used 13 Git processes
