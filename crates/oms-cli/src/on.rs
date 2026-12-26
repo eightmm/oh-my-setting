@@ -17,6 +17,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
     let cfg = Config::load(&paths)?;
     let store = Store::open(&paths.state)?;
     let cwd = std::env::current_dir()?;
+    let json_submit = json && matches!(command, Command::On { submit: true, .. });
     let mut shown = String::new();
     let mut tell = |event: Event| match event {
         Event::About(record) => {
@@ -77,15 +78,16 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                     .job
                     .as_deref()
                     .ok_or_else(|| Failure::invalid("submission not confirmed"))?;
-                let status = if request_id.is_some() {
-                    format!("job {job} on {machine}")
-                } else {
-                    format!("submitted to {machine} as job {job}")
-                };
-                say!("{status}; `oms attach {}` waits for its end", record.id);
-                return Ok(ExitCode::SUCCESS);
-            }
-            if record.live() {
+                if !json_submit {
+                    let status = if request_id.is_some() {
+                        format!("job {job} on {machine}")
+                    } else {
+                        format!("submitted to {machine} as job {job}")
+                    };
+                    say!("{status}; `oms attach {}` waits for its end", record.id);
+                    return Ok(ExitCode::SUCCESS);
+                }
+            } else if record.live() {
                 return Err(Failure::invalid(format!(
                     "{} has no confirmed outcome yet; use oms attach {}",
                     record.id, record.id
@@ -136,8 +138,19 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
     };
     let Record { id, machine, .. } = &record;
     if let Some(slurm) = &record.slurm {
-        let job = slurm.job.as_deref().unwrap_or("?");
-        say!("[{id}: job {job} on {machine}: {}]", slurm.state);
+        if json_submit {
+            // A replay may already be terminal. The receipt has the same shape either way.
+            say!(
+                "{}",
+                serde_json::json!({
+                    "id": id, "machine": machine, "job": slurm.job, "state": slurm.state,
+                    "commit": record.commit, "tree": record.tree,
+                })
+            );
+        } else {
+            let job = slurm.job.as_deref().unwrap_or("?");
+            say!("[{id}: job {job} on {machine}: {}]", slurm.state);
+        }
         return Ok(match record.progress {
             Progress::Ended(code) => ExitCode::from(u8::try_from(code).unwrap_or(1)),
             Progress::Running => ExitCode::SUCCESS,

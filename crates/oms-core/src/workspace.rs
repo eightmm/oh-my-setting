@@ -371,11 +371,13 @@ pub struct Sendable {
     /// The commit that is checked out, and the one that holds the files as they are.
     pub head: String,
     pub commit: String,
+    /// The tree of `commit`, after excluding local-only files and edits.
+    pub tree: String,
     /// Files in which they differ.
     pub changed: usize,
     /// Files and edits that stay here.
     pub left_out: Vec<String>,
-    /// The files as they are here, without the new private ones, and how many
+    /// The tree here, without the new private files, and how many
     /// private files were edited: what tells two runs here apart.
     pub here: String,
     pub edited: usize,
@@ -490,7 +492,7 @@ async fn pointers(repo: &Path, env: &[(&str, &Path)]) -> Result<Vec<String>> {
 pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
     let repo = root(cwd).await;
     let repo = repo.ok_or_else(|| Failure::invalid("this is no git repository"))?;
-    let base = frozen(&repo, index).await?;
+    let (base, mut here, date) = frozen(&repo, index).await?;
     base.ensure_head(&repo).await?;
     let Base {
         commit,
@@ -519,7 +521,6 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
         })
         .collect();
     let env = [("GIT_INDEX_FILE", index)];
-    let (mut sent, mut here) = (commit.clone(), commit);
     if !private_new.is_empty() {
         let list = (private_new.join("\n") + "\n").into_bytes();
         let args = ["update-index", "--force-remove", "--stdin"];
@@ -538,14 +539,18 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
         git_with(&repo, &args, &env, list.into_bytes()).await?;
     }
     changed -= private_new.len() + edited.len();
-    if !private_new.is_empty() || !edited.is_empty() {
-        let tree = git(&repo, &["write-tree"], &env).await?;
-        let date = git(&repo, &["log", "-1", "--format=%ct"], &[]).await?;
-        sent = match changed {
-            0 => head.clone(),
-            _ => commit_tree(&repo, tree.trim(), &head, date.trim()).await?,
-        };
-    }
+    let tree = if edited.is_empty() {
+        here.clone()
+    } else {
+        git(&repo, &["write-tree"], &env).await?.trim().into()
+    };
+    let sent = if private_new.is_empty() && edited.is_empty() {
+        commit
+    } else if changed == 0 {
+        head.clone()
+    } else {
+        commit_tree(&repo, &tree, &head, &date).await?
+    };
     left_out.extend(private_new.into_iter().map(Into::into));
     // First what makes the code there differ from the code here, in Git's order.
     let yours = names.lines().filter_map(|l| l.split_once('\t'));
@@ -563,6 +568,7 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
     Ok(Sendable {
         head,
         commit: sent,
+        tree,
         changed,
         left_out,
         here,
@@ -610,7 +616,8 @@ fn as_dir(name: &str) -> String {
 
 /// The files as they are now as a commit that nothing refers to: HEAD itself when
 /// nothing differs, and the same one again for the same files.
-async fn frozen(repo: &Path, index: &Path) -> Result<Base> {
+/// Return the index tree and HEAD timestamp too, for filtering that same snapshot.
+async fn frozen(repo: &Path, index: &Path) -> Result<(Base, String, String)> {
     let args = ["log", "-1", "--format=%H %T %ct"];
     let head = git(repo, &args, &[]).await?;
     let mut head = head.split_whitespace();
@@ -622,11 +629,15 @@ async fn frozen(repo: &Path, index: &Path) -> Result<Base> {
     } else {
         commit_tree(repo, &now, &head, &date).await?
     };
-    Ok(Base {
-        commit,
-        head,
-        skipped,
-    })
+    Ok((
+        Base {
+            commit,
+            head,
+            skipped,
+        },
+        now,
+        date,
+    ))
 }
 
 async fn commit_tree(repo: &Path, tree: &str, parent: &str, date: &str) -> Result<String> {

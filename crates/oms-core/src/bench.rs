@@ -563,8 +563,7 @@ pub async fn identify(cwd: &Path, store: &Store) -> Result<(String, usize, Strin
     // there and here on the same code have the same tree. An edit of a private file
     // stays here but was used here: it is part of the code of a run here.
     let sent = remote::snapshot(store, cwd).await?;
-    let tree = workspace::tree(&sent.repo, &sent.here).await?;
-    Ok((sent.head, sent.changed + sent.edited, tree))
+    Ok((sent.head, sent.changed + sent.edited, sent.here))
 }
 
 fn file(store: &Store, key: &str) -> std::path::PathBuf {
