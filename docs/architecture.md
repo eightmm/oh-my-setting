@@ -992,7 +992,12 @@ for a phone over SSH, and a line in the HUD when a patch, or a goal paused withi
 waits in another project. `projects.overview` ranks projects from run records of the last seven days (by the time in
 a run's id, or a record written since), the goal files, the times in the change history
 and the sessions the caller passes; no Git, no SSH and no model, and off the core's async
-workers. A project is a main worktree: a linked worktree is found by the `gitdir:` line in
+workers. A worker or group patch can be previewed, applied or undone only
+in its recorded worktree. Identical commits in another clone or a shared
+Git object database do not establish ownership. A legacy patch without a
+recorded root remains available for inspection by run ID.
+
+A project is a main worktree: a linked worktree is found by the `gitdir:` line in
 its `.git` file (up to 4 KB), when that names a `worktrees/<name>` directory whose
 `gitdir` points back to this checkout, and counted under it; a submodule, a directory outside Git and a checkout whose
 worktree entry is gone are projects of their own. The answer for a directory is kept a

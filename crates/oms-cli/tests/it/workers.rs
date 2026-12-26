@@ -3143,6 +3143,111 @@ fn a_configured_order_leads_solo_delegates_and_spreads_a_concurrent_peer() {
     assert_eq!(c.finish("alone again", write)["provider"], "claude");
 }
 
+#[test]
+fn identical_clones_keep_their_own_runs_memories_and_patch_destinations() {
+    let rig = Rig::new();
+    let roots = [
+        rig.repo.clone(),
+        rig.home.join("b/repo"),
+        rig.home.join("c/repo"),
+    ];
+    for to in &roots[1..] {
+        rig.git(&["clone", "-q", ".", to.to_str().unwrap()]);
+    }
+    let linked = rig.home.join("linked/repo");
+    rig.git(&["worktree", "add", "-qb", "linked", linked.to_str().unwrap()]);
+    let mut clients = [rig.serve(), rig.serve(), rig.serve()];
+    let mut jobs = Vec::new();
+    let start = std::time::Instant::now();
+    for (i, (root, c)) in roots.iter().zip(&mut clients).enumerate() {
+        let note = json!({"cwd":root,"scope":"project","kind":"fact","content": format!("note {i}"),"source":"inferred"});
+        c.call("memory.save", note).unwrap();
+        for provider in ["codex", "claude"] {
+            let cwd = if i == 0 && provider == "claude" {
+                &linked
+            } else {
+                root
+            };
+            let file = format!("result-{i}-{provider}");
+            let opts = json!({"action":"delegate","mode":"write","cwd":cwd,"session":format!("s{i}"),"provider":provider,"timeout_secs":90});
+            let id = c.run(&format!("FAKE=gateput PUT={file}"), opts);
+            jobs.push((i, cwd, file, id));
+        }
+    }
+    eventually("six independent workers in flight", || {
+        rig.model_calls().len() == 6
+    });
+    let active = start.elapsed();
+    // Even a fresh observer sees three projects. A linked worktree has the
+    // project's notes and overview, but still has its own patch destination.
+    let mut observer = rig.serve();
+    let overview = observer
+        .call("projects.overview", json!({"cwd":linked}))
+        .unwrap();
+    let rows = overview["projects"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{overview}");
+    for (i, root) in roots.iter().enumerate() {
+        let row = rows.iter().find(|p| p["root"] == json!(root)).unwrap();
+        assert_eq!(row["counts"]["running"], 2, "{overview}");
+        let ids: BTreeSet<_> = jobs
+            .iter()
+            .filter(|j| j.0 == i)
+            .map(|j| j.3.clone())
+            .collect();
+        assert_eq!(names(&row["ids"]["live"]), ids);
+        let cwd = if i == 0 { &linked } else { root };
+        let notes = observer.call("memory.recall", json!({"cwd":cwd})).unwrap();
+        assert_eq!(notes["entries"].as_array().unwrap().len(), 1, "{notes}");
+        assert_eq!(notes["entries"][0]["content"], format!("note {i}"));
+        let list = observer.call("agent.list", json!({"cwd":cwd})).unwrap();
+        assert_eq!(list["runs"].as_array().unwrap().len(), 2);
+        for run in list["runs"].as_array().unwrap() {
+            assert!(ids.contains(run["id"].as_str().unwrap()));
+            assert_eq!(run["session"], format!("s{i}"));
+        }
+    }
+    rig.put("open", "");
+    for (owner, cwd, file, id) in &jobs {
+        let run = clients[*owner].wait(id);
+        assert_eq!(run["status"], "succeeded", "{run}");
+        assert_eq!(run["root"], json!(cwd));
+        let patch = fs::read_to_string(run["patch"].as_str().unwrap()).unwrap();
+        assert!(patch.contains(&format!("+++ b/{file}")), "{patch}");
+        assert!(!cwd.join(file).exists());
+    }
+    eprintln!(
+        "6 workers active at {active:?}, finished at {:?}",
+        start.elapsed()
+    );
+    let group = group(
+        &mut clients[0],
+        "agent.batch",
+        json!({
+            "request":{"action":"delegate","task":"FAKE=put","cwd":rig.repo},
+            "tasks":[{"task":"PUT=one"},{"task":"PUT=two"}]
+        }),
+    )
+    .unwrap();
+    for id in [&jobs[0].3[..], group["group"]["id"].as_str().unwrap()] {
+        let ask = |dir: &Path, dry: bool| json!({"id":id,"cwd":dir,"forward":true,"dry_run":dry});
+        let own = observer.call("history.undo", ask(&rig.repo, true)).unwrap();
+        assert_eq!(own["conflicts"], json!([]));
+        for other in [&roots[1], &linked] {
+            for dry in [true, false] {
+                let denied = observer.call("history.undo", ask(other, dry)).unwrap_err();
+                assert!(
+                    denied["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("another worktree"),
+                    "{denied}"
+                );
+                assert!(!other.join("one").exists() && !other.join(&jobs[0].2).exists());
+            }
+        }
+    }
+}
+
 /// cargo test -p oms-cli --test it -- --ignored cross_process_dispatch_stress
 #[test]
 #[ignore = "100 fake workers across two live cores"]

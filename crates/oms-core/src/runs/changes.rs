@@ -520,7 +520,12 @@ impl Manager {
             return Err(Failure::invalid(text.to_lowercase()));
         };
         let step = history
-            .patched(history::label(&run.task), &base, Path::new(patch))
+            .patched(
+                run.root.as_deref(),
+                history::label(&run.task),
+                &base,
+                Path::new(patch),
+            )
             .await?;
         if let Some(expected) = run.patch_identity
             && (expected.base != base || expected.tree != step.after)

@@ -633,7 +633,24 @@ impl History {
     }
 
     /// The step behind a worker's patch: from the snapshot its copy started with.
-    pub async fn patched(&self, label: String, base: &str, patch: &Path) -> Result<Step> {
+    pub async fn patched(
+        &self,
+        owner: Option<&str>,
+        label: String,
+        base: &str,
+        patch: &Path,
+    ) -> Result<Step> {
+        // Clones can resolve exactly the same base, and linked worktrees share
+        // every object. Neither proves this is the destination the run owned.
+        let owner = owner.ok_or_else(|| {
+            Failure::invalid("this patch has no recorded worktree; inspect its run before using it")
+        })?;
+        if Path::new(owner) != self.root {
+            return Err(Failure::invalid(format!(
+                "this patch belongs to another worktree; inspect or apply it from {}",
+                crate::scrub::visible(owner, false)
+            )));
+        }
         let before = tree(&self.root, base.trim()).await.map_err(|_| {
             Failure::invalid(format!(
                 "this run started from files that {} does not have: it worked in another \

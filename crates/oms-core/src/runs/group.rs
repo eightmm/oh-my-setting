@@ -1487,7 +1487,12 @@ impl Manager {
         // Never silently partial: the change's label names first what it leaves out.
         let label = format!("{}: {}", holds(&combined, group.parts.len()), group.task);
         let mut step = history
-            .patched(history::label(&label), &base.commit, Path::new(patch))
+            .patched(
+                group.root.as_deref(),
+                history::label(&label),
+                &base.commit,
+                Path::new(patch),
+            )
             .await?;
         if group.check_required || combined.verified.is_some() || combined.checked_commit.is_some()
         {
