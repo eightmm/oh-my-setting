@@ -151,6 +151,17 @@ retrievals returned the expected integer. The final accounting row reported
 time. This is a real same-ID requeue, not a new submission, scheduler-induced
 preemption, or evidence of GPU-seconds.
 
+A **third** synthetic CPU job produced 16 MiB of deterministic bytes. Our first
+observer missed the disconnect window: it watched a plain run directory, not
+the attempt-specific directory. This was not counted as a recovery. We kept
+the first verified copy and repeated retrieval of the **same** result. After
+286,720 bytes were visible, the test interrupted only its own local OpenSSH
+child (PID, start time, parent, executable and private session checked, signal
+sent via pidfd). The controller reported reconnecting. The final bytes and Git
+blob checksum matched on two retrievals. This was a real interruption of the
+SSH client, not a host outage. The cutoff is an observation, not an assertion
+about the number of bytes on the wire or retained across the break.
+
 ## Code and rollback boundaries
 
 From `1326f1c0f876` through `bab5dc0fd87b`, Rust under `crates/*/src` grew
