@@ -139,9 +139,13 @@ The prompt holds at most 60,000 bytes of diff and file summary together. A cut
 or excluded file makes the diff incomplete. The run records the scope in its
 route and saves `review.txt` with up to 100,000 file entries or 32 MiB. Ask for
 100 at a time with `oms result ID --files 1` or `oms_agents` action `result`
-with `id` and `files: 1`. A row marked `diff` had Git's output attached, which
-can be just metadata for binary files. `unreviewed` includes a file cut in the
-middle. `private` and `untracked` identify files excluded from the diff.
+with `id` and `files: 1`. A row marked `diff` lists the old and new line
+ranges from each supplied Git hunk. `unreviewed` includes a file cut in the
+middle. `private`, `binary` and `untracked` identify files without content
+in the diff. On another review of the same named range in this worktree
+and session, OMS puts paths changed since the last successful run first,
+alongside related names from the change. It includes no earlier findings.
+A different base, merge base or rewritten history calls for a full review.
 The inventory describes the input. Neither the worker's exit code nor the
 presence of a file in the prompt proves that the worker reviewed it.
 

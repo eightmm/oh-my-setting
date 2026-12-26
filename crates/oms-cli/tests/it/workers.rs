@@ -5205,3 +5205,60 @@ fn memory_prompt_rechecks() {
         id = next["id"].as_str().unwrap().into();
     }
 }
+
+#[test]
+fn later_reviews_prioritize_changes_but_never_inherit_an_old_base_or_rewrite() {
+    let rig = Rig::new();
+    let git = |args: &[&str]| rig.git(args).trim().to_owned();
+    git(&["branch", "base"]);
+    git(&["switch", "-qc", "topic"]);
+    let push = |what: &str| {
+        fs::write(rig.repo.join("parse.rs"), what).unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "next"]);
+        git(&["rev-parse", "HEAD"])
+    };
+    fs::write(rig.repo.join("test_parse.rs"), "test\n").unwrap();
+    fs::write(rig.repo.join("picture"), [0u8, 1, 2]).unwrap();
+    let old = push("old\n");
+    let mut c = rig.serve();
+    let mut review = |session: &str| {
+        let run = c.finish(
+            "FAKE=look",
+            json!({"base":"base...topic","action":"review","provider":"codex","session":session}),
+        );
+        assert_eq!(run["status"], "succeeded", "{run}");
+        (
+            run["id"].as_str().unwrap().to_string(),
+            given(&rig, "codex"),
+        )
+    };
+    let (first, _) = review("primary");
+    let pages = rig.json(&["result", &first, "--files", "1"]);
+    let files = pages["text"].as_str().unwrap();
+    assert!(
+        files.contains("diff @@ -0,0 +1") && files.contains("binary\tA\tpicture"),
+        "{files}"
+    );
+    let second = push("new\n");
+    let (_, other) = review("other");
+    assert!(!other.contains("prioritize changed hunks"), "{other}");
+    let (_, again) = review("primary");
+    assert!(
+        again.contains(&format!(
+            "Since {first}, prioritize changed hunks of {old}..{second}"
+        )) && again.contains("Related by name: test_parse.rs"),
+        "{again}"
+    );
+    git(&["switch", "-qc", "replacement", "base"]);
+    push("forced\n");
+    git(&["branch", "-f", "topic", "HEAD"]);
+    let (_, replaced) = review("primary");
+    assert!(
+        replaced.contains("Review the whole range again"),
+        "{replaced}"
+    );
+    git(&["branch", "-f", "base", &old]);
+    let (_, moved) = review("primary");
+    assert!(moved.contains("Review the whole range again"), "{moved}");
+}
