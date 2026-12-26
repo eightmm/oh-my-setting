@@ -2728,8 +2728,9 @@ fn a_patch_is_served_for_review_and_open_changes_to_the_same_files_are_named() {
 
     fs::write(rig.repo.join("a.txt"), "mine\n").unwrap();
     c.call("agent.cancel", json!({"id": slow})).unwrap();
-    let open =
-        format!("overlap: {quick_id} (not judged yet when this run ended) also changed a.txt");
+    let open = format!(
+        "overlap: {quick_id} (not judged yet when this run ended) also changed a.txt (overlapping edits)"
+    );
     let moved = "overlap: changed in the repository while it worked: a.txt";
     assert_eq!(notes(&c.wait(&slow)), [open.as_str(), moved]);
     // What was decided is not open any more: by a verdict, or by putting it in, until
@@ -5359,4 +5360,39 @@ fn candidate_rechecks_combine_earlier_patches_on_the_latest_base_in_a_copy() {
         "mine\n"
     );
     assert_eq!(rig.model_calls().len(), 2);
+}
+
+#[test]
+fn shared_paths_distinguish_separate_edits_collisions_and_stale_inputs() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    fs::write(rig.repo.join("a.txt"), "one\ntwo\nthree\nfour\nfive\n").unwrap();
+    let mut run = |task: &str| {
+        c.finish(
+            task,
+            json!({"action":"delegate","provider":"codex","mode":"write"}),
+        )
+    };
+    let first = run("FAKE=firstline");
+    assert!(first["patch"].is_string());
+    let last = run("FAKE=lastline");
+    assert!(
+        last["route"].to_string().contains("separate edit ranges"),
+        "{last}"
+    );
+    let same = run("FAKE=firstline again");
+    assert!(
+        same["route"].to_string().contains("overlapping edits"),
+        "{same}"
+    );
+    fs::write(rig.repo.join("a.txt"), "some new work\n").unwrap();
+    let stale = run("FAKE=lastline next");
+    assert!(
+        stale["route"].to_string().contains("different snapshots"),
+        "{stale}"
+    );
+    assert_eq!(
+        fs::read_to_string(rig.repo.join("a.txt")).unwrap(),
+        "some new work\n"
+    );
 }

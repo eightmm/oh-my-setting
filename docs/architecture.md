@@ -323,8 +323,11 @@ same `key` puts it on disk and answers as above.
 A run that has a `session` takes instructions only from that session.
 
 When a write run starts and ends, its route names files that another write run of
-the last day, neither judged nor applied yet, or the user changed as well (`overlap: …`). That is
-a hint; nothing is locked.
+the last day, neither judged nor applied yet, or the user changed as well (`overlap: …`).
+For completed patches on the same starting commit, OMS compares changed line
+ranges without context for up to four shared files within two seconds.
+Different snapshots need a fresh check. Binary or unreadable diffs retain
+the file-level warning. Overlap is advisory and never locks the files.
 
 OMS cores lock the common Git directory while registering or removing a worker
 worktree. Registration waits at most 130 seconds for the lock and fails if the
