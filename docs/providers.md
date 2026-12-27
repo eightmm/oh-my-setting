@@ -536,6 +536,16 @@ a substitute for an invoice. Credits and missing reports have their own fields.
 A null count is unknown. Reported sums can be partial when a provider omitted
 usage, a write failed, results are still pending or older rows rotated out.
 Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
+
+An attempt can report usage before the worker's patch is checked. If the
+controller dies during that check, the recovered run may lack the latest
+counts. The request summary and admission check use the sum of distinct
+retained attempts when it covers both sides of the terminal report and
+exceeds at least one. Otherwise the terminal counts stand if they cover
+the attempts. The two are never added. If neither covers the other, the
+request shows unknown input, output and cache counts for that worker;
+admission keeps the larger observed count on each side. This doesn't
+rewrite the run or reconstruct attempts that never reached the ledger.
 The wall time spans retained local events. Queue and execution times sum across
 parallel runs with one-second resolution. `job_execution_seconds` is the subset
 of `execution_sum_secs` spent in background commands, including waits, not CPU

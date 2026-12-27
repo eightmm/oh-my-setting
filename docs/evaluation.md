@@ -1578,6 +1578,17 @@ The follow-up tests require that reported subtotal and one missing attempt,
 not a claim that the failed attempt cost nothing. A worker reporting only 11
 output tokens cannot start another worker under an 11-token budget.
 
+[Killing the controller during verification](evidence/recovered-attempt.jsonl)
+revealed a different failure. A fake worker had reported all 15 tokens
+allowed for a request, including four cache reads. Its attempt was on disk,
+but recovery closed the run using an older snapshot. That reopened the
+budget in 20/20 trials, including ten after a provider fallback. Reconciling
+the two views reduced that to 0/20: input 10, output 5, not 30 tokens and
+not zero. The first provider's missing report stayed missing in all ten
+fallback cases per build. Ten uninterrupted controls per build also kept
+the same totals. All readings survived two restarts. This protects retained
+receipts, not losses before either write or an in-flight spending cap.
+
 [First admission refusals](evidence/budget-refusal.jsonl) previously
 appeared as missing token reports. In 16 refusals after a main reply or
 another worker, the new core recorded 16 decisions and no missing reports.

@@ -440,6 +440,17 @@ a retained subtotal, not the trial total. `checks` are direct foreground
 observations only, independent of the fixture grade. Neither OMS build
 recorded the reason for non-dispatch separately from an ordinary limit.
 
+[Recovered attempts](recovered-attempt.jsonl) compares `ec2726313b78`
+with `67764f17fe80`. Each of ten alternating debug CLI pairs used three
+fresh temporary homes and real Git worktrees per arm. `verify` and
+`fallback` stopped only the PID/start-time matched controller after the
+sandboxed check created its marker, the attempt had been saved and no
+terminal receipt existed. The fallback followed a fake Codex quota failure
+with a fake Claude edit. `finished` let the check exit normally. We checked
+the request totals on two new controllers and tried a distinct worker
+on the second. `summary_ms` includes one local RPC round trip. These are
+fixture tokens, not paid calls or a power-loss test.
+
 [Budget replay](budget-refusal.jsonl) compares `02953a690b65` with
 `cadd86b533b7`, debug builds, real CLI RPC and fake providers, eight pairs
 in alternating order. Two deliveries of one reply, three worker places,

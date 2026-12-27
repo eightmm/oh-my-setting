@@ -4116,6 +4116,84 @@ fn closing_the_client_stops_its_workers() {
 }
 
 #[test]
+fn a_killed_core_cannot_give_back_the_tokens_of_a_finished_attempt() {
+    if !boundary() {
+        return;
+    }
+    let rig = Rig::new();
+    rig.config("[limits.request]\ntokens = 15\n");
+    let root = "4".repeat(32);
+    let mut c = rig.serve();
+    let identity = oms_core::process::identify(c.child.id() as i32).unwrap();
+    let id = c.run(
+        "FAKE=edit",
+        json!({"request_root":root, "provider":"codex", "action":"delegate",
+            "mode":"write", "verify":"touch checking; sleep 10"}),
+    );
+    let checking = rig
+        .home
+        .join(".local/state/oms/worktrees")
+        .join(&id)
+        .join("checking");
+    // The worker has reported 10 + 5 tokens. Its verification is still running.
+    eventually("verification began", || checking.exists());
+    assert!(oms_core::process::is_alive(&identity));
+    c.child.kill().unwrap();
+    c.child.wait().unwrap();
+    for _ in 0..2 {
+        let mut c = rig.serve();
+        let recovered = c.wait(&id);
+        assert_eq!(recovered["status"], "interrupted", "{recovered}");
+        let report = c
+            .call("usage.summary", json!({"request_root":root}))
+            .unwrap();
+        let used = &report["summary"]["request"];
+        assert_eq!(used["attempts"], 1);
+        let next = c.finish("no more", json!({"request_root":root, "provider":"codex"}));
+        assert_eq!(next["error"]["kind"], "limit_reached", "{used}");
+        assert_eq!(rig.model_calls().len(), 1);
+        assert_eq!(used["worker"]["input"], 10);
+        assert_eq!(used["worker"]["output"], 5);
+        assert_eq!(used["main_and_workers"]["cached"], 4);
+    }
+    // Replay the same receipt, then a later attempt. Compare a stale,
+    // complete and conflicting terminal snapshot with those same receipts.
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let raw = rig.read(ledger);
+    let row = |kind| {
+        raw.lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|r| r["id"] == id && r["row"] == kind)
+            .unwrap()
+    };
+    let attempt = row("attempt");
+    let mut again = attempt.clone();
+    again["number"] = json!(1);
+    let mut terminal = row("run");
+    for (input, output, expected) in [
+        (10, 5, json!(20)),
+        (20, 10, json!(20)),
+        (25, 12, json!(25)),
+        (25, 5, Value::Null),
+    ] {
+        terminal["input_tokens"] = json!(input);
+        terminal["output_tokens"] = json!(output);
+        rig.put(ledger, &format!("{raw}{attempt}\n{again}\n{terminal}\n"));
+        let mut c = rig.serve();
+        let report = c
+            .call("usage.summary", json!({"request_root":root}))
+            .unwrap();
+        let used = &report["summary"]["request"];
+        assert_eq!(used["attempts"], 2);
+        assert_eq!(used["retry"]["input"], 10);
+        assert_eq!(used["main_and_workers"]["input"], expected, "{used}");
+        if expected.is_null() {
+            assert!(used["worker"]["output"].is_null() && used["worker"]["cached"].is_null());
+        }
+    }
+}
+
+#[test]
 fn a_killed_core_keeps_the_work_of_a_second_attempt() {
     let rig = Rig::new();
     let mut c = rig.serve();

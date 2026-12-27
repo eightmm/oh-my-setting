@@ -1,5 +1,5 @@
 //! Per-user-request reading of the rotating usage ledger. Main turns have
-//! separate IDs. A worker's attempts are already included in its final row.
+//! separate IDs. Run and attempt rows describe the same worker usage.
 use super::{Row, append, identifier, lines, place, record};
 use crate::{
     config::RequestLimits,
@@ -436,6 +436,40 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     read_locked(store, root)
 }
 
+// The attempt is logged before collection and verification. Recovery can
+// close an older snapshot; rotation can leave only a suffix of attempts.
+// Count one whole report when it covers the other, never the sum of both.
+fn reported(r: &super::Ran, subtotal: Option<Usage>) -> Usage {
+    let terminal = Usage {
+        input_tokens: r.input_tokens,
+        output_tokens: r.output_tokens,
+        input_incomplete: r.input_incomplete,
+        output_incomplete: r.output_incomplete,
+        cached_tokens: r.cached_tokens.unwrap_or_default(),
+        cached_tokens_known: r.cached_tokens.map(|_| true),
+        cache_write_tokens: r.cache_write_tokens,
+        credits: r.credits,
+    };
+    let Some(observed) = subtotal else {
+        return terminal;
+    };
+    if observed.input_tokens <= r.input_tokens && observed.output_tokens <= r.output_tokens {
+        return terminal;
+    }
+    if observed.input_tokens >= r.input_tokens && observed.output_tokens >= r.output_tokens {
+        return observed;
+    }
+    // Neither covers the other. Retain lower bounds for admission but
+    // don't present them or a mixture of cache counts as an exact report.
+    Usage {
+        input_tokens: r.input_tokens.max(observed.input_tokens),
+        output_tokens: r.output_tokens.max(observed.output_tokens),
+        input_incomplete: true,
+        output_incomplete: true,
+        ..Usage::default()
+    }
+}
+
 fn read_locked(store: &Store, root: &str) -> Result<Summary> {
     validate(root)?;
     let mut runs = HashMap::new();
@@ -455,7 +489,7 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
         }
         match Row::parse(line) {
             Some(Row::Run(r)) if r.request_root.as_deref() == Some(root) => {
-                runs.insert(r.id.clone(), r);
+                runs.insert(r.id.clone(), (r, None));
             }
             Some(Row::Remote {
                 request_root,
@@ -519,7 +553,9 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
     );
     let (remote_observed_gpu_seconds, remote_observed_tasks_missing_gpu_seconds) =
         measured(observed.values().copied());
-    let jobs = runs.values().filter(|r| r.action == Action::Job);
+    let jobs = runs
+        .values()
+        .filter_map(|(r, _)| (r.action == Action::Job).then_some(r));
     let (job_execution_seconds, jobs_missing_execution_seconds) =
         measured(jobs.map(|r| r.finished.checked_sub(r.started?)?.try_into().ok()));
     let (pi_total_tokens, pi_missing_totals) = measured(turns.values().map(|t| t.pi_total));
@@ -597,7 +633,39 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
             .or_insert(*number);
     }
     summary.admitted_retries = admissions.len().saturating_sub(first.len());
-    for r in runs.values() {
+    for ((id, number), (usage, endpoint)) in attempts {
+        let counts = &mut summary.worker_endpoints;
+        match endpoint {
+            Some(Location::Local) => counts.local += 1,
+            Some(Location::Remote) => counts.remote += 1,
+            Some(Location::Cloud) => counts.cloud += 1,
+            None => counts.unknown += 1,
+        }
+        if !usage.as_ref().is_some_and(Usage::has_tokens) {
+            summary.attempts_missing_tokens += 1;
+        }
+        if number > first[&id] {
+            summary.retry.add(usage.as_ref());
+        }
+        if let Some(usage) = usage {
+            if let Some((_, subtotal)) = runs.get_mut(&id) {
+                Usage::record(subtotal, usage);
+            } else {
+                // A failed attempt can consume tokens before its run finishes.
+                summary.tokens = summary
+                    .tokens
+                    .saturating_add(usage.input_tokens)
+                    .saturating_add(usage.output_tokens);
+            }
+        }
+    }
+    summary.admitted = admissions.into_keys().map(|(id, _)| id).collect();
+    for (id, (r, subtotal)) in runs {
+        // A terminal row may outlast the attempt and admission. Its start
+        // proves one worker, not how many providers ran or retried.
+        if r.started.is_some() && !matches!(r.action, Action::Job | Action::Remote) {
+            summary.admitted.insert(id);
+        }
         begin = begin.min(r.created.saturating_mul(1000));
         end = end.max(r.finished.saturating_mul(1000));
         let start = r.started.unwrap_or(r.finished);
@@ -614,21 +682,12 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
         }
         summary.workers += 1;
         summary.continuations += usize::from(r.continues.is_some());
-        let usage = Usage {
-            input_tokens: r.input_tokens,
-            output_tokens: r.output_tokens,
-            input_incomplete: r.input_incomplete,
-            output_incomplete: r.output_incomplete,
-            cached_tokens: r.cached_tokens.unwrap_or_default(),
-            cached_tokens_known: r.cached_tokens.map(|_| true),
-            cache_write_tokens: r.cache_write_tokens,
-            credits: r.credits,
-        };
+        let usage = reported(&r, subtotal);
         // A refused request still waited, but no report was due. Older
         // rows and contradictory evidence are never proof of a refusal.
         if r.budget_denied_before_start
             && !summary.rotated
-            && !first.contains_key(&r.id)
+            && !summary.admitted.contains(&r.id)
             && r.started.is_none()
             && r.login.is_empty()
             && r.fallbacks == 0
@@ -646,38 +705,6 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
         }
         if r.action == Action::Verify {
             summary.verification.add(Some(&usage));
-        }
-    }
-    for ((id, number), (usage, endpoint)) in attempts {
-        let counts = &mut summary.worker_endpoints;
-        match endpoint {
-            Some(Location::Local) => counts.local += 1,
-            Some(Location::Remote) => counts.remote += 1,
-            Some(Location::Cloud) => counts.cloud += 1,
-            None => counts.unknown += 1,
-        }
-        if !runs.contains_key(&id)
-            && let Some(usage) = &usage
-        {
-            // A failed attempt can consume tokens before its run finishes.
-            summary.tokens = summary
-                .tokens
-                .saturating_add(usage.input_tokens)
-                .saturating_add(usage.output_tokens);
-        }
-        if !usage.as_ref().is_some_and(Usage::has_tokens) {
-            summary.attempts_missing_tokens += 1;
-        }
-        if number > first[&id] {
-            summary.retry.add(usage.as_ref());
-        }
-    }
-    // A terminal record can outlast both admission and attempt rows. Its
-    // start proves one worker, not how many providers ran or retried.
-    summary.admitted = admissions.into_keys().map(|(id, _)| id).collect();
-    for (id, run) in runs {
-        if run.started.is_some() && !matches!(run.action, Action::Job | Action::Remote) {
-            summary.admitted.insert(id);
         }
     }
     summary.admitted_workers = summary.admitted.len();
