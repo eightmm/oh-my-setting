@@ -4228,6 +4228,46 @@ fn files_git_ignores_are_named_and_kept_until_the_run_is_pruned() {
 }
 
 #[test]
+fn a_project_can_withdraw_permission_while_the_worker_copy_is_prepared() {
+    for (policy, kind) in [
+        ("deny_providers = ['codex']\n", "permission_denied"),
+        ("deny_providers =\n", "invalid_request"),
+    ] {
+        let rig = Rig::new();
+        // Change only the original's policy after the worker tree is pinned.
+        rig.put("changed-policy", policy);
+        rig.program(
+            "bin/git",
+            r#"#!/bin/sh
+/usr/bin/git "$@" || exit
+case "$*" in *'worktree add'*) cp "$HOME/changed-policy" "$HOME/repo/.oms.toml" ;; esac
+"#,
+        );
+        let mut c = rig.serve();
+        let run = c.finish("FAKE=edit", json!({"provider":"codex","mode":"write"}));
+        assert_eq!(rig.read("repo/.oms.toml"), policy);
+        assert!(
+            rig.model_calls().is_empty(),
+            "a worker saw the task after policy changed"
+        );
+        assert_eq!(run["error"]["kind"], kind, "{run}");
+        assert!(run["patch"].is_null());
+        let dir = rig
+            .home
+            .join(".local/state/oms/runs")
+            .join(run["id"].as_str().unwrap());
+        assert!(!dir.join("base").exists(), "no unfinished copy to recover");
+        assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
+        assert_eq!(
+            fs::read_dir(rig.home.join(".local/state/oms/worktrees"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
 fn cancelling_while_the_copy_is_made_leaves_nothing_behind() {
     let rig = Rig::new();
     let slow = "#!/bin/sh\n/usr/bin/git \"$@\" || exit\ncase \"$*\" in *'worktree add'*) \
