@@ -3,7 +3,20 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { type BigIntStats, lstatSync, opendirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
+
+// The grader can compare a saved job with the exact guarded command, not
+// a display name, a shell fragment or text printed by a different command.
+export function pilotCommand(cwd: string, node: string, command: string) {
+	const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
+	const args = ["bwrap", "--die-with-parent", "--unshare-all", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+		"--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
+		"--symlink", "usr/lib64", "/lib64", "--ro-bind", node, "/usr/bin/node",
+		"--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", cwd, "/work",
+		"--ro-bind", resolve(cwd, ".git"), "/work/.git", "--chdir", "/work",
+		"bash", "-c", command];
+	return `exec ${args.map(quote).join(" ")}`;
+}
 
 function walk(dir: string, visit: (name: string, stat: BigIntStats) => void) {
 	let entries = 200, bytes = 4 << 20;

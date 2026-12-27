@@ -1164,6 +1164,23 @@ or missing summary does not qualify. This is conservative on other reporters
 and cannot prove correctness against adversarial test output. The stamp is
 local filesystem metadata, not a content hash or an atomic snapshot.
 
+An earlier green check could survive a later background failure. In
+[48 scripted Pi trials](evidence/suite-jobs.jsonl), both graders saw the
+same events. The revised grader withheld eight older passes followed by a
+failed job and eight followed by a successful but unstamped job. All 16
+fresh root checks after delivery still qualified. A launch message alone
+cannot establish an exit. We match the saved job ID **and** the exact
+sandboxed command, then record status, exit, nonempty pass count when
+available, and when the main received the result. Background work does not
+supply the final integration stamp.
+
+In [24 isolated writer checks](evidence/suite-workers.jsonl) every fake
+agent succeeded but four checks failed. Of 20 zero exits, only four also
+showed a nonempty, passing, direct Node spec run. Four TAP successes stayed
+unconfirmed, and 12 checks masked a failure, ran no tests or echoed the
+command. These counts are evidence about the worker's copy, not the final
+tree or whether its tests addressed the incident. No model calls.
+
 `wallMs` still stops at Pi process exit, after settling. `gradedMs` includes
 the independent checks (median extra 333.5 ms in this fixture); `measuredMs`
 also includes CLI accounting, not cleanup. `suite.verifiedMs` is a tool-end

@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { b8Plan, fulfillment, plan, runB8, Trial, trialTotal } from "./paired.ts";
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
-import { testTree } from "./pilot-files.ts";
+import { pilotCommand, testTree } from "./pilot-files.ts";
 import { applied, evaluate, grade, oracles } from "./blind-oracles.ts";
 
 test("blind fixtures keep the public inputs separate from the expected outcomes", () => {
@@ -472,6 +472,30 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		start("node --test"); end(green, 0);
 		start("node --test"); end(green, 1);
 		assert.equal(trial.suite().verifiedMs, null, "don't select an earlier pass over the last failure");
+		start("node --test"); end(green, 0);
+		assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
+		start("node --test", true);
+		assert.equal(trial.suite().verifiedMs, null, "a later background suite is outstanding");
+		end("Started in the background: r123. Do not poll; completion will be reported.");
+		assert.equal(trial.suite().verifiedMs, null, "registration does not confirm a pass");
+		const job = { id: "r123", task: pilotCommand(dir, process.execPath, "node --test"), action: "job", started_at: 1,
+			finished_at: 2, status: "succeeded", exit_code: 0, summary: green } as Run;
+		assert.equal(trial.suite([job]).background.at(-1)?.passed, 1);
+		assert.equal(trial.suite([job]).verifiedMs, null, "a successful job is not stamped at exit");
+		start("node --test"); end(green, 0);
+		assert.equal(trial.suite([job]).verifiedMs, null, "the result was not received yet");
+		trial.observe({type: "message_end", message: {role: "custom", customType: "oms-result", details: {runs: [job]}}}, seq * 10 + 2);
+		assert.equal(trial.suite([job]).verifiedMs, null, "the integration check preceded delivery");
+		start("node --test"); end(green, 0);
+		assert.equal(trial.suite([job]).verifiedMs, seq * 10 + 1);
+		for (const other of [{task: "echo node --test"}, {id: "r2"}, {action: "ask" as const}, {status: "running" as const}, {finished_at: null}]) {
+			const changed = trial.suite([{...job, ...other}]);
+			assert.equal(changed.background.at(-1)?.passed, null);
+			assert.equal(changed.verifiedMs, null);
+		}
+		assert.equal(trial.suite([{...job, summary: "0 tests"}]).background.at(-1)?.passed, null);
+		assert.equal(trial.suite([{...job, exit_code: 1}]).background.at(-1)?.passed, null);
+		assert.ok(!JSON.stringify(trial.suite([job])).includes(dir));
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -593,6 +617,12 @@ test("a worker row reports patch presence, partial application and verification 
 	assert.equal(worker({ applied_at: 5 }).applied, true);
 	const failed = worker({ verified: { command: "SECRET-CHECK", passed: false, exit_code: 3, tail: "SECRET-OUTPUT" } });
 	assert.equal(failed.verified, false, "a failed check");
+	assert.deepEqual(failed.verification, {exit: 3, direct: false, passed: null});
+	const tail = "ℹ tests 2\nℹ suites 0\nℹ pass 2\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 7.44\n";
+	const check = (command: string, text = tail) => worker({verified: {command, passed: true, exit_code: 0, tail: text}}).verification;
+	assert.deepEqual(check("node --test edge.test.mjs"), {exit: 0, direct: true, passed: 2});
+	assert.equal(check("node --test || true")?.passed, null);
+	assert.equal(check("node --test", "")?.passed, null);
 	assert.equal(worker({ verified: { command: "c", passed: true, exit_code: 0, tail: "" } }).verified, true, "a passed check");
 	const said = JSON.stringify([bare, drafted, partial, failed]);
 	for (const secret of ["SECRET-CHECK", "SECRET-OUTPUT", "packages/slug/index.mjs"])
