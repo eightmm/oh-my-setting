@@ -1,0 +1,4 @@
+{"arm":0,"version":"oms 2.0.0-alpha.1 (6dc763d8a95b)","full":false,"ssh":20,"statx":17139,"getdents64":7942,"warmup_ms":2199.205,"ms":[2568.722,2143.812,2121.715,2465.973,1666.941]}
+{"arm":0,"version":"oms 2.0.0-alpha.1 (6dc763d8a95b)","full":true,"ssh":0,"statx":7969,"getdents64":3942,"warmup_ms":87.656,"ms":[69.487,33.528,51.478,82.955,73.112]}
+{"arm":1,"version":"oms 2.0.0-alpha.1 (e9cefd1e4693)","full":false,"ssh":20,"statx":9859,"getdents64":4264,"warmup_ms":1901.25,"ms":[2209.184,1692.513,2580.615,2090.145,1702.96]}
+{"arm":1,"version":"oms 2.0.0-alpha.1 (e9cefd1e4693)","full":true,"ssh":0,"statx":792,"getdents64":226,"warmup_ms":17.715,"ms":[16.418,16.963,16.417,16.778,16.575]}
