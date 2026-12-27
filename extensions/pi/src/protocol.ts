@@ -453,13 +453,15 @@ export interface Provider {
 export type Support = "supported" | "unsupported" | "experimental" | "unknown" | "unavailable" | "verified";
 
 type Phase = "preparation" | "transfer" | "queue" | "execution" | "collection" | "phase_sum";
+type TimingRange = { samples: number; range_secs: [number, number] | null; range_ms?: [number, number] };
 type PlacementTiming = Record<`${Phase}_secs`, number | null> & {
 	preparation_ms?: number | null;
 	transfer_ms?: number | null;
 	collection_ms?: number | null;
+	through_collection_ms?: number | null;
 	example: string | null;
 	latest_failure?: { id: string; status: RunStatus; exit: number | null };
-	history?: { latest_at: number } & Record<Phase, { samples: number; range_secs: [number, number] | null; range_ms?: [number, number] }>;
+	history?: { latest_at: number; through_collection?: TimingRange } & Record<Phase, TimingRange>;
 };
 
 export interface RunRequest {
@@ -618,6 +620,7 @@ export interface Work {
 	/** Sent snapshot, absent for an in-place run or an older record. */
 	tree?: string;
 	started_ms?: number;
+	requested_ms?: number;
 	preparation_ms?: number;
 	transfer_ms?: number;
 	changed: number;

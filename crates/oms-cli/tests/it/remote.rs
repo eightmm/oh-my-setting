@@ -2318,6 +2318,7 @@ fn a_lost_required_result_holds_its_copy_from_the_next_run() {
     assert_eq!(all["collected"], "complete", "{all}");
     let path = format!("out/{one}/result.json");
     assert_eq!(came(&all, &path), "123\n");
+    let completed = all["completed_ms"].as_i64().unwrap();
     // The user loses that local copy; the receipt remains.
     fs::remove_file(Path::new(all["path"].as_str().unwrap()).join(&path)).unwrap();
     assert!(
@@ -2340,6 +2341,10 @@ fn a_lost_required_result_holds_its_copy_from_the_next_run() {
     let all = manifest(&rig, &one);
     assert_eq!(all["collected"], "complete", "{all}");
     assert_eq!(came(&all, &path), "123\n");
+    assert_eq!(
+        all["completed_ms"], completed,
+        "repair is not the first collection"
+    );
     let third = rig.cli(&["on", "lab", "--", script]);
     assert!(third.status.success(), "{third:?}");
     assert_eq!(place(&third), place(&first), "{third:?}");
@@ -2604,6 +2609,7 @@ fn a_job_brings_its_log_and_results_for_each_time_it_ran() {
     let (state, read, all) = attach(submitted);
     assert_eq!((state, read), (json!("partial"), false));
     assert_eq!(file(&all, "out/r.json")["provisional"], true);
+    assert!(all["completed_ms"].is_null());
     fs::remove_file(rig.home.join(squeue)).unwrap();
     write("one");
     let (state, read, all) = attach(submitted);
@@ -2618,6 +2624,15 @@ fn a_job_brings_its_log_and_results_for_each_time_it_ran() {
     assert_eq!((state, read), (json!("complete"), true));
     assert_eq!(came(&next, "out/r.json"), "two");
     assert_eq!(came(&all, "out/r.json"), "one");
+    let completed = next["completed_ms"].as_i64().unwrap();
+    assert!(completed > all["completed_ms"].as_i64().unwrap());
+    let saved: Value =
+        serde_json::from_str(&rig.read(&format!(".local/state/oms/runs/{job}/run.json"))).unwrap();
+    let requested = saved["remote"]["requested_ms"].as_i64().unwrap();
+    let fits = rig.json(&["jobs", "--machine", "lab", "--cpus", "1"]);
+    let timing = &fits["machines"][0]["timing"];
+    assert_eq!(timing["example"], job);
+    assert_eq!(timing["through_collection_ms"], completed - requested);
 }
 
 /// Slurm names the directory of a job without the links on the way to it, and nobody
@@ -4603,6 +4618,21 @@ fn placement_reports_observed_phases_only_for_the_matching_run_and_attempt() {
     let mut receipt: Value = serde_json::from_str(&rig.read(&log)).unwrap();
     let shown = timing();
     assert_eq!(shown["example"], id, "{shown}");
+    let start = run["remote"]["requested_ms"]
+        .as_i64()
+        .expect("request clock");
+    let end = receipt["completed_ms"].as_i64().expect("collection clock");
+    assert_eq!(shown["through_collection_ms"], end - start);
+    assert_eq!(shown["history"]["through_collection"]["samples"], 1);
+    for bad in [Value::Null, json!(start - 1), json!(i64::MAX)] {
+        receipt["completed_ms"] = bad;
+        rig.put(&log, &receipt.to_string());
+        let old = timing();
+        assert!(old["through_collection_ms"].is_null());
+        assert_eq!(old["collection_ms"], shown["collection_ms"]);
+    }
+    receipt["completed_ms"] = json!(end);
+    rig.put(&log, &receipt.to_string());
     for (key, row) in [
         ("preparation", &run["remote"]),
         ("transfer", &run["remote"]),
@@ -4642,6 +4672,7 @@ fn placement_reports_observed_phases_only_for_the_matching_run_and_attempt() {
     rig.put(&log, &receipt.to_string());
     let mismatched = timing();
     assert!(mismatched["collection_secs"].is_null());
+    assert!(mismatched["through_collection_ms"].is_null());
     assert!(mismatched["phase_sum_secs"].is_null());
     // Older records with no samples remain unknown, not measured zeros.
     let remote = run["remote"].as_object_mut().unwrap();
@@ -4661,7 +4692,17 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
     let run = |command| {
         let started = rig.cli(&["on", "lab", "--", command]);
         assert!(started.status.success(), "{started:?}");
-        id(&started)
+        let id = id(&started);
+        // Shift every start, including the two controls, by the same amount
+        // to make room for synthetic elapsed times without changing order.
+        let path = format!(".local/state/oms/runs/{id}/run.json");
+        let mut r: Value = serde_json::from_str(&rig.read(&path)).unwrap();
+        let at = r["remote"]["started_ms"].as_i64().unwrap() - 24_000;
+        r["remote"]["started_ms"] = json!(at);
+        r["remote"]["started_at"] = json!(at / 1000);
+        r["remote"]["requested_ms"] = json!(at - 10_000);
+        rig.put(&path, &r.to_string());
+        id
     };
     let history = || {
         let all = rig.json(&["jobs", "--cpus", "1", "--local"]);
@@ -4684,6 +4725,7 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
         let mut r: Value = serde_json::from_str(&rig.read(&path)).unwrap();
         // No sample is as short as the sum of the individual minima.
         // Round once, after adding the three local millisecond readings.
+        let started = r["remote"]["started_ms"].as_i64().unwrap();
         r["remote"]["preparation_ms"] = json!((10 - n) * 1000 + 500);
         r["remote"]["transfer_ms"] = json!(n * 1000 + 400);
         r["remote"]["began_at"] = json!(120);
@@ -4692,13 +4734,16 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
         let log = format!(".local/state/oms/remote/files/{id}.json");
         let mut receipt: Value = serde_json::from_str(&rig.read(&log)).unwrap();
         receipt["collection_ms"] = json!(399);
+        receipt["completed_ms"] = json!(started + (10 + n) * 1000);
         rig.put(&log, &receipt.to_string());
         ids.push(id);
         let data = history();
         assert_eq!(data["transfer"]["samples"], ids.len(), "{data}");
         assert_eq!(data["phase_sum"]["samples"], ids.len(), "{data}");
+        assert_eq!(data["through_collection"]["samples"], ids.len());
         if ids.len() < 3 {
             assert!(data["phase_sum"]["range_secs"].is_null());
+            assert!(data["through_collection"]["range_ms"].is_null());
             assert!(data["transfer"]["range_secs"].is_null());
         }
     }
@@ -4708,9 +4753,17 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
     assert_eq!(data["collection"]["range_ms"], json!([399, 399]));
     assert_eq!(data["transfer"]["range_ms"], json!([3400, 7400]));
     assert_eq!(data["phase_sum"]["range_secs"], json!([14, 18]));
+    assert_eq!(
+        data["through_collection"]["range_ms"],
+        json!([23000, 27000])
+    );
     let text = rig.cli(&["jobs", "--cpus", "1", "--local"]);
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("phase sum 16s (n=3, 14-18s)"), "{text}");
+    assert!(
+        text.contains("request to collection 25s (n=3, 23-27s)"),
+        "{text}"
+    );
     assert!(text.contains("collect 399ms (n=3, 399-399ms)"), "{text}");
     assert!(data["latest_at"].is_number());
     fs::remove_file(
@@ -4722,6 +4775,8 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
     assert_eq!(fewer["transfer"], data["transfer"]);
     assert_eq!(fewer["collection"]["samples"], 2);
     assert_eq!(fewer["phase_sum"]["samples"], 2);
+    assert_eq!(fewer["through_collection"]["samples"], 2);
+    assert!(fewer["through_collection"]["range_ms"].is_null());
     assert!(fewer["phase_sum"]["range_secs"].is_null());
     assert!(fewer["collection"]["range_secs"].is_null());
     assert!(fewer["collection"]["range_ms"].is_null());

@@ -1106,6 +1106,26 @@ cargo test -p oms-cli --test it -- remote::placement_ remote::clean_history
 (cd extensions/pi && node --test --test-name-pattern='a job on a cluster is seen' tests/runs.test.ts)
 ```
 
+## Controller time through collection
+
+[Through collection](through-collection.jsonl): alternating debug readers
+`6762aee1a991` and `f4196d33381d` on the **same** ten new fake SSH runs.
+The latter wrote a required per-run result with `oms on lab`; bound both
+stored controller timestamps by the external CLI interval (`outer`). Query
+`jobs --machine lab --local --cpus 1 --command … --json` after each run.
+`wall` is the reported elapsed ms, `expect` the independent subtraction,
+`phases` the older whole-second sum. `n` and `bounds` cover at most eight
+samples. `ms`, `bytes`, `git`, `ssh` describe only the read command. No
+IDs, local addresses or contents retained. Replay ten invalid or missing
+receipt/clock states and a restored control three times. Delete the last
+local result four times and use automatic `attach` to restore it each time.
+The first completion must stay fixed. Requeue and Pi tests use fake Slurm.
+
+```sh
+cargo test --offline --locked -p oms-cli --test it -- placement_ a_job_brings_its_log a_lost_required_result
+(cd extensions/pi && node --test --test-name-pattern='job on a cluster' tests/runs.test.ts)
+```
+
 ## Subsecond placement observations
 
 [60 CLI measurements](placement-ms.jsonl): `12947db90d13` vs `278a6151c4ec`,

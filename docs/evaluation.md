@@ -1362,6 +1362,20 @@ call. Every CLI query used one fake SSH call. These are debug builds and
 small fixtures, not predictions of performance on real clusters. Omit
 `--command` to use the previous project-wide display.
 
+### Time until the results arrived (2026-12-28)
+
+[Ten runs over fake SSH](evidence/README.md#controller-time-through-collection)
+all had a phase sum of zero whole seconds. The interval from the controller's
+start request to automatic collection was 645–698 ms (median 668.5 ms; the
+surrounding CLI took 683 ms median). This includes waiting to notice the
+result, not a separate application check. A requeue starts another attempt,
+not another request. An early draft moved the endpoint on a later repair;
+`f4196d33381d` kept the same 698 ms across four repairs. Thirty missing or
+inconsistent observations remained unknown. The 47 history queries per
+build used three Git and one fake SSH invocation each. Median JSON size grew
+2,402 → 2,705 bytes. Query p50/p95 was 90.799/96.813 → 89.571/95.908 ms.
+These local fixtures do not measure a real cluster or justify a ranking.
+
 ### Dirty history without transfer preparation (2026-12-28)
 
 `bench::identify` and dirty command lookups now use the same filtered trees

@@ -18,6 +18,7 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         checkout_place: None,
         command: "train".into(),
         started_at: 1,
+        requested_ms: None,
         started_ms: None,
         seen_at: 1,
         progress,

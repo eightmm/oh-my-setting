@@ -470,9 +470,26 @@ zero. Do not sum these ranges.
 `phase_sum_secs` instead adds the five measured phases of one run, combining
 controller milliseconds before rounding down. `history.phase_sum` ranges over
 such sums only. Missing any phase (including a collection receipt), multiple
-tasks or overflow leaves the sum unknown. It is not time to verified completion:
-there is no measurement here of intervening waits, earlier Slurm attempts or
-a separate validation step. The sum does not change placement order.
+tasks or overflow leaves the sum unknown. The sum misses intervening waits,
+earlier Slurm attempts and any separate validation step.
+
+`through_collection_ms` is a separate **wall interval**, not another phase.
+It runs from entry to the controller's remote start operation (before project
+checks and snapshot preparation) to the first complete automatic collection
+for the current attempt. Both endpoints use the controller's wall clock. It
+includes retries, earlier attempts after a Slurm requeue, and time until
+someone checked for results. Attaching the next morning can add hours. A
+later repair of lost files does not move that first endpoint. `collection_ms`
+continues to describe the last complete automatic fetch. Neither timestamp
+is the user's prompt time or a separate application-level verification.
+
+A missing or mismatched receipt, uncertain Slurm attempt, missing clock or
+inconsistent ordering leaves the interval unknown. A longer repair can also
+make the clocks inconsistent. Not every clock adjustment can be detected.
+`history.through_collection` uses the same eight-run limit and minimum of
+three observations for a range. The range may include both single starts
+and retries. Do not add this interval to the phases or use it to estimate
+machine speed. None of these measurements changes placement order.
 A matching hostname or allocation is not proof of the same node, load,
 software environment or cache state. Missing history does not change eligibility.
 The CLI and Pi show timings alongside the first three candidates, including a
