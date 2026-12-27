@@ -534,20 +534,18 @@ fn history(
         match Row::parse(text) {
             // A run settled twice, as after a recovery, counts once, as it was last.
             // Its ID is only the key until every row is read.
-            Some(Row::Run(mut r))
-                if r.finished >= since && r.action != Action::Job && !r.login.is_empty() =>
-            {
-                // Keep only the requested scope in memory, without reviving
-                // an earlier version when the last observation is out of scope.
-                if keep(&r) {
+            Some(Row::Run(mut r)) => {
+                // Every scope check, including the time window, applies to the
+                // last observation. A correction may retire an archived row.
+                if r.finished >= since && r.action != Action::Job && !r.login.is_empty() && keep(&r)
+                {
                     runs.insert(std::mem::take(&mut r.id), Box::new(r));
                 } else {
                     runs.remove(&r.id);
                 }
             }
             Some(
-                Row::Run(_)
-                | Row::Turn(_)
+                Row::Turn(_)
                 | Row::Remote { .. }
                 | Row::Collection { .. }
                 | Row::Admission { .. }

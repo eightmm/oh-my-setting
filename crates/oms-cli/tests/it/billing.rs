@@ -1654,6 +1654,37 @@ fn only_recent_judged_work_breaks_an_otherwise_equal_route() {
     // version or an ambiguous family alias still isn't the same model.
     let ledger = ".local/state/oms/usage/runs.jsonl";
     let original = rig.read(ledger);
+    // A later correction supersedes the archived sample even if its new
+    // completion time puts it outside the window. Seven verdicts cannot rank.
+    let archive = format!("{ledger}.1");
+    rig.put(&archive, &original);
+    let mut correction: Value = original
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .find(|r| r["row"] == "run" && r["id"] == "r1x7")
+        .unwrap();
+    for field in ["created", "started", "finished"] {
+        correction[field] = json!(correction[field].as_i64().unwrap() - 60 * 86400);
+    }
+    rig.put(ledger, &format!("{correction}\n"));
+    assert_eq!(
+        plan()[0]["provider"],
+        "codex",
+        "expired correction must retire the eighth verdict"
+    );
+    let summary = rig
+        .serve()
+        .call("usage.summary", json!({"by":"provider"}))
+        .unwrap();
+    let groups = summary["summary"]["groups"].as_array().unwrap();
+    assert_eq!(
+        groups
+            .iter()
+            .map(|g| g["runs"].as_u64().unwrap())
+            .sum::<u64>(),
+        15
+    );
+    rig.put(&archive, "");
     // With comparable category evidence the real route may cross vendor preference.
     let category = original.replace(
         "\"row\":\"run\"",
