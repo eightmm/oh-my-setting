@@ -238,7 +238,7 @@ export class Trial {
 			this.judging.delete(event.toolCallId);
 			if (event.isError === false && toolName === "oms_agents" && result?.details?.run?.id === id) {
 				const run = result?.details?.run;
-				this.delivered(run, ms, "tool");
+				if (!result.details.verdict_only) this.delivered(run, ms, "tool");
 				if (judgment && judgment.id === id && judgment.verdict === run.verdict)
 					this.judgments.set(id, {ms, verdict: judgment.verdict});
 			}

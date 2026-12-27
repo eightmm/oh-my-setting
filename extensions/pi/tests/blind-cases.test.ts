@@ -371,6 +371,12 @@ test("worker notices distinguish failure delivery from worker exit and later ver
 	trial.observe({...call, toolCallId: "decision", isError: false}, 3500);
 	assert.equal(row("succeeded", {id: "r2", verdict: "accepted"}).verdictMs, 3500);
 	assert.equal(row("succeeded", {id: "r2", verdict: "rejected"}).verdictMs, null);
+	trial.observe({...intent, args: {...intent.args, id: "r3"}, toolCallId: "only"}, 3600);
+	const saved = {details: {id: "r3", run: {...result.details.run, id: "r3"}, verdict_only: true}};
+	trial.observe({...call, toolCallId: "only", isError: false, result: saved}, 3700);
+	const unseen = row("succeeded", {id: "r3", verdict: "accepted"});
+	assert.equal(unseen.verdictMs, 3700);
+	assert.equal(unseen.receipt, null, "recording a judgment alone did not read the report");
 });
 
 test("only a confirmed budget refusal before any dispatch can close a trial without worker usage", () => {
