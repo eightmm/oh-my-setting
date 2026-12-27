@@ -747,6 +747,47 @@ fn a_torn_ledger_tail_cannot_swallow_the_next_reservation() {
 }
 
 #[test]
+fn a_retained_worker_start_still_counts_after_its_admission_rotates_out() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\nworkers = 1\n");
+    let root = "c".repeat(32);
+    let request = json!({"request_root":root,"provider":"codex"});
+    let mut a = rig.serve();
+    assert_eq!(a.finish("first", request.clone())["status"], "succeeded");
+    drop(a);
+    // Retain only the terminal record on the far side of a rotation.
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let text = rig.read(ledger);
+    let row = text
+        .lines()
+        .find(|l| l.contains("\"row\":\"run\""))
+        .unwrap();
+    rig.put(&format!("{ledger}.1"), row);
+    rig.put(ledger, "");
+    let mut b = rig.serve();
+    let read = |client: &mut Client| {
+        client
+            .call("usage.summary", json!({"request_root":root}))
+            .unwrap()["summary"]["request"]
+            .take()
+    };
+    let summary = read(&mut b);
+    assert_eq!(summary["attempts"], 0);
+    assert_eq!(summary["admitted_workers"], 1);
+    assert_eq!(summary["admitted_retries"], 0);
+    assert_eq!(
+        b.finish("second", request)["error"]["kind"],
+        "limit_reached"
+    );
+    assert_eq!(
+        read(&mut b)["admitted_workers"],
+        1,
+        "the rejected run did not start"
+    );
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
 fn a_budget_cannot_assume_an_unreadable_rotated_ledger_is_empty() {
     let rig = Rig::new();
     rig.config("[limits.request]\nworkers = 1\n");

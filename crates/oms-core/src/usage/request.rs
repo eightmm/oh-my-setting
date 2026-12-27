@@ -512,7 +512,6 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             .and_modify(|n: &mut usize| *n = (*n).min(*number))
             .or_insert(*number);
     }
-    summary.admitted_workers = first.len();
     summary.admitted_retries = admissions.len().saturating_sub(first.len());
     for ((id, number), (usage, endpoint)) in attempts {
         let counts = &mut summary.worker_endpoints;
@@ -541,7 +540,15 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             summary.retry.add(usage.as_ref());
         }
     }
+    // A terminal record can outlast both admission and attempt rows. Its
+    // start proves one worker, not how many providers ran or retried.
     summary.admitted = admissions.into_keys().map(|(id, _)| id).collect();
+    for (id, run) in runs {
+        if run.started.is_some() && !matches!(run.action, Action::Job | Action::Remote) {
+            summary.admitted.insert(id);
+        }
+    }
+    summary.admitted_workers = summary.admitted.len();
     summary.first_ms = (begin != i64::MAX).then_some(begin);
     summary.wall_ms = (begin <= end).then(|| end.saturating_sub(begin));
     Ok(summary)

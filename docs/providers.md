@@ -594,7 +594,10 @@ lock. If a retained ledger cannot be read, a budgeted start fails instead of
 assuming the file was empty. After an interrupted append the next writer
 separates its row with a newline; this cannot recover a damaged row. A
 cancellation keeps the place spent and any usage reported. A worker
-limit counts distinct admitted runs. A retry limit counts additional attempts
+limit counts distinct admitted runs. If the admission and attempt rows have
+rotated out, a retained worker start still counts once. An unstarted refusal
+or a shell job does not. This does not reconstruct lost attempt counts.
+A retry limit counts additional attempts
 on the same run, excluding providers skipped before starting. Main and worker
 tokens include cached input. The clock starts at the earliest recorded turn
 or admission. Progress updates show the remaining allowance.
