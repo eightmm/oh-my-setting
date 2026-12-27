@@ -603,8 +603,15 @@ fn a_sweep_removes_only_rigs_nobody_holds() {
     sweep_stale();
     assert!(held.exists() && elsewhere.exists());
     assert!(!free.exists() && !here.exists());
+    // A concurrent spawn can retain the same open file description between
+    // fork and exec. Model that window without depending on thread timing.
+    let inherited = lock.try_clone().unwrap();
     drop(lock);
     sweep_stale();
+    assert!(held.exists() && elsewhere.exists());
+    inherited.unlock().unwrap();
+    sweep_stale();
     assert!(!held.exists());
+    drop(inherited);
     fs::remove_dir_all(&elsewhere).unwrap();
 }
