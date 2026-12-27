@@ -9,11 +9,9 @@ import { within } from "./jobs.ts";
 /** Pi can report the first saved entry with this summary, even on another
  * branch. Use the latest matching save here for both its usage and its note. */
 export function savedCompaction(ctx: ExtensionContext, reported: CompactionEntry) {
-	const session = ctx.sessionManager;
-	const leaf = session.getLeafEntry?.();
-	if (!leaf) return reported;
-	const saved = leaf.type === "compaction" ? leaf : session.getBranch().findLast(e => e.type === "compaction");
-	return saved?.summary === reported.summary ? saved : undefined;
+	if (!ctx.sessionManager.getLeafEntry) return reported;
+	const saved = latestEntry(ctx, false);
+	return saved?.type === "compaction" && saved.summary === reported.summary ? saved : undefined;
 }
 
 // Session metadata may have been saved by a later hook. A tool result is
@@ -215,7 +213,13 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		compact = undefined;
 		if (!pending || pending.session !== ctx.sessionManager.getSessionId() || pending.owner !== current) return;
 		const saved = savedCompaction(ctx, compactionEntry);
-		if (!saved) return;
+		if (!saved) {
+			// Pi reported a completed cut. Missing its receipt cannot free
+			// the next prompt's allowance or the active owner's budget.
+			if (pending.beforePrompt) setup = { session: pending.session };
+			else if (current) gap(current);
+			return;
+		}
 		// Pi may compact during prompt preparation, before the new owner
 		// is known. Hold only this saved receipt until before_agent_start.
 		if (pending.beforePrompt) {
