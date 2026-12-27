@@ -340,9 +340,9 @@ export function trialTotal(main: {input: number; output: number} | null, workers
 		total.output += worker.usage.output_tokens;
 		if (!Number.isSafeInteger(total.input) || !Number.isSafeInteger(total.output)) return null;
 	}
-	if (refused) {
+	if (ledger || workers.length) {
 		const s = ledger?.summary;
-		if (ledger?.unlinked !== 0 || s?.rotated !== false || s.workers !== workers.length || s.budget_denied_before_start !== refused ||
+		if (ledger?.unlinked !== 0 || s?.rotated !== false || s.workers !== workers.length || (s.budget_denied_before_start ?? 0) !== refused ||
 			s.attempts !== workers.length - refused || s.admitted_workers !== s.attempts || s.admitted_retries !== 0 || s.attempts_missing_tokens !== 0 ||
 			s.main_and_workers?.missing !== 0 || s.main_and_workers.input !== total.input || s.main_and_workers.output !== total.output) return null;
 	}
@@ -501,7 +501,10 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		const adjusted = !error && !issues.length;
 		const completion = fulfillment(quality, adjusted, suite.verifiedMs);
 		const ledger = revision ? accounting(oms, state, all) : null;
-		const total = trialTotal(main, workers, ledger);
+		// Native has no OMS ledger. A missing OMS root, missing turn or
+		// compaction cannot be silently folded into a complete pilot total.
+		const total = revision && (!ledger || ledger.summary.turns !== t.requests || ledger.summary.compactions !== 0)
+			? null : trialTotal(main, workers, ledger);
 		return {
 			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, adjusted, completion, passed: completion === "graded", error, issues: issues.length,
 			mainModels: Object.fromEntries(t.mainModels), unidentifiedReplies: t.unidentifiedReplies,
@@ -659,17 +662,17 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 	}
 }
 
-function revision(root: string, ledger: string) {
+function revision(root: string, ledger?: string) {
 	const options = { cwd: root, timeout: 10_000, maxBuffer: 1 << 20, encoding: "utf8" } as const;
 	const git = (...args: string[]) => execFileSync("git", args, options).trim();
 	const top = realpathSync(git("rev-parse", "--show-toplevel"));
-	assert.equal(top, realpathSync(root), "B8 requires checkout roots");
-	assert.ok(!ledger.startsWith(top + "/"), "Keep the B8 ledger outside both checkouts");
-	assert.equal(git("status", "--porcelain", "--untracked-files=all"), "", "B8 needs clean checkouts");
+	assert.equal(top, realpathSync(root), "Use checkout roots for live comparisons");
+	if (ledger) assert.ok(!ledger.startsWith(top + "/"), "Keep the B8 ledger outside both checkouts");
+	assert.equal(git("status", "--porcelain", "--untracked-files=all"), "", "Live comparisons need clean checkouts");
 	const head = git("rev-parse", "HEAD");
 	const build = execFileSync(join(root, "target/debug/oms"), ["--version"], options).trim();
 	const commit = /\(([a-f0-9]{12,64})\)$/.exec(build)?.[1];
-	assert.ok(commit && head.startsWith(commit), "B8 requires a matching OMS build");
+	assert.ok(commit && head.startsWith(commit), "Live comparisons require a matching OMS build");
 	return head;
 }
 
@@ -703,6 +706,8 @@ if (import.meta.main) {
 			await runB8(ledger, config, cell => pilot(tasks.find(t => t.id === cell.task)!,
 				cell.arm, cell.arm === "baseline" ? baseline : candidate, model, seconds), print, limit);
 		} else {
+			revision(baseline);
+			revision(candidate);
 			for (const { task, arm, family, heldOut, repeat } of plan((args.cases ?? "t01").split(","), Number(args.repeats ?? 1))) {
 				const root = arm === "baseline" ? baseline : candidate;
 				const row = await pilot(task, arm, root, model, seconds);

@@ -492,6 +492,14 @@ test("only a confirmed budget refusal before any dispatch can close a trial with
 	const summary = {rotated: false, workers: 2, admitted_workers: 1, attempts: 1, admitted_retries: 0, attempts_missing_tokens: 0,
 		budget_denied_before_start: 1, main_and_workers: { input: 109, output: 22, missing: 0 }};
 	const ledger = {summary, unlinked: 0};
+	const complete = { ...summary, workers: 1, budget_denied_before_start: 0 };
+	assert.deepEqual(trialTotal(main, [other], {summary: complete, unlinked: 0}), {input: 109, output: 22});
+	assert.equal(trialTotal(main, [other], null), null, "worker costs require an independent request receipt");
+	assert.equal(trialTotal(main, [other], {summary: complete, unlinked: 1}), null);
+	assert.deepEqual(trialTotal(main, [], null), main, "native has no OMS ledger");
+	for (const change of [{workers: 0}, {attempts: 0}, {attempts_missing_tokens: 1}, {admitted_retries: 1},
+		{main_and_workers: {input: 100, output: 22, missing: 0}}, {main_and_workers: {input: 109, output: 22, missing: 1}}])
+		assert.equal(trialTotal(main, [other], {summary: {...complete, ...change}, unlinked: 0}), null);
 	const pair = [denied({}), other];
 	assert.equal(pair[0]!.usage, null);
 	assert.deepEqual(trialTotal(main, pair, ledger), {input: 109, output: 22});
