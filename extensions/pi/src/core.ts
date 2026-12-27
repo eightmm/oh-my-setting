@@ -111,6 +111,7 @@ export class Core {
 	requestUsage = false;
 	turnOrigin = false;
 	turnPosition = false;
+	meterBeforeWorkers = false;
 	accountsOnly = false;
 	routePages = false;
 	/** The commit of the core, as it said; an older core does not. */
@@ -255,6 +256,7 @@ export class Core {
 			this.requestUsage = methods?.includes("usage.turn") ?? false;
 			this.turnOrigin = (reply as { turn_origin?: boolean }).turn_origin === true;
 			this.turnPosition = (reply as { turn_position?: boolean }).turn_position === true;
+			this.meterBeforeWorkers = (reply as { meter_before_workers?: boolean }).meter_before_workers === true;
 			const ours = this.options.revision ?? REVISION;
 			if (differs(ours, revision)) {
 				this.skew(`OMS: this Pi has the extension of ${ours} and a core of ${revision ?? "an earlier version"}. Type /reload to use what is installed.`);

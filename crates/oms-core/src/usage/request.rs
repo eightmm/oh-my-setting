@@ -121,6 +121,8 @@ pub(crate) struct Observation {
     compaction: bool,
     from_result: Option<bool>,
     initial: Option<bool>,
+    #[serde(default)]
+    defer_budget: bool,
     usage: Option<serde_json::Value>,
 }
 
@@ -179,15 +181,27 @@ pub(crate) fn turn(
     let root = row.request_root.clone();
     let recorded = record(store, &Row::Turn(row));
     let mut response = serde_json::json!({"recorded":recorded});
-    if recorded && limits != RequestLimits::default() {
-        let summary = read(store, &root)?;
-        response["budget"] = serde_json::json!(if summary.rotated {
-            INCOMPLETE.to_owned()
-        } else {
-            summary.remaining(limits).text()
-        });
+    if recorded
+        && !input.defer_budget
+        && let Some(text) = budget(store, &root, limits)?
+    {
+        response["budget"] = text.into();
     }
     Ok(response)
+}
+
+/// Pi can record the assistant reply before its workers start, then ask
+/// what remains after the tools finish. No second usage row is needed.
+pub(crate) fn budget(store: &Store, root: &str, limits: RequestLimits) -> Result<Option<String>> {
+    if limits == RequestLimits::default() {
+        return Ok(None);
+    }
+    let summary = read(store, root)?;
+    Ok(Some(if summary.rotated {
+        INCOMPLETE.to_owned()
+    } else {
+        summary.remaining(limits).text()
+    }))
 }
 
 /// A single terminal Slurm task; a requeued array member gets a new submit time.

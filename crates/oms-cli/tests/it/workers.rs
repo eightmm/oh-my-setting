@@ -176,6 +176,7 @@ fn every_method_and_notification_keeps_its_contract() {
             "usage.turn",
             json!({"request_root": "a".repeat(32), "id":"b".repeat(32), "started_ms":1, "finished_ms":2,"model":"p/m"}),
         ),
+        ("usage.budget", json!({"id": "1".repeat(32)})),
         ("usage.summary", json!({"by": "model"})),
     ] {
         let reply = c.call(method, params).unwrap();

@@ -210,7 +210,7 @@ export type Request = any;
  * Local models that answer each request with text, with tool calls or with an error. Each
  * provider has an address of its own: any but the first counts as remote.
  */
-export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Error | Promise<string | Call[] | Error>, ids: Record<string, string[]> = { local: ["local"] }) {
+export async function model(home: string, answer: (turn: number, request: Request) => string | Call[] | Error | Promise<string | Call[] | Error>, ids: Record<string, string[]> = { local: ["local"] }, usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number }) {
 	const requests: Request[] = [];
 	const listen = async (request: IncomingMessage, response: ServerResponse) => {
 		if (request.method === "GET") {
@@ -240,6 +240,7 @@ export async function model(home: string, answer: (turn: number, request: Reques
 		for (const choice of [{ delta: { role: "assistant", ...delta } }, { delta: {}, finish_reason: reason }]) {
 			response.write(`data: ${JSON.stringify({ ...row, choices: [{ index: 0, ...choice }] })}\n\n`);
 		}
+		if (usage) response.write(`data: ${JSON.stringify({ ...row, choices: [], usage })}\n\n`);
 		response.end("data: [DONE]\n\n");
 	};
 	const servers = Object.entries(ids).map(([name, models], i) => ({ name, models, host: `127.0.0.${i + 1}`, server: createServer(listen) }));
