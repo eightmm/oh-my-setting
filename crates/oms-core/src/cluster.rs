@@ -703,6 +703,8 @@ pub struct Timing {
     pub queue_secs: Option<i64>,
     pub execution_secs: Option<i64>,
     pub collection_secs: Option<i64>,
+    /// Five measured phases of this example, not wall time or verification.
+    pub phase_sum_secs: Option<i64>,
     pub example: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     history: Option<History>,
@@ -716,12 +718,17 @@ struct History {
     queue: Range,
     execution: Range,
     collection: Range,
+    phase_sum: Range,
 }
 
 #[derive(Clone, Debug, Serialize)]
 struct Range {
     samples: usize,
     range_secs: Option<[i64; 2]>,
+}
+
+fn single_task(job: &remote::Submitted) -> bool {
+    matches!(&job.rows[..], [row] if row.tasks() == 1) && job.complete_rows()
 }
 
 impl Timing {
@@ -735,7 +742,8 @@ impl Timing {
             let seconds = |ms: u64| (ms / 1000) as i64;
             timing.preparation_secs = r.preparation_ms.map(seconds);
             timing.transfer_secs = r.transfer_ms.map(seconds);
-            timing.collection_secs = remote::collection_ms(store, r).map(seconds);
+            let collected = remote::collection_ms(store, r);
+            timing.collection_secs = collected.map(seconds);
             timing.execution_secs = r.ran_for();
             if let Some(job) = &r.slurm {
                 timing.queue_secs = job
@@ -743,6 +751,19 @@ impl Timing {
                     .iter()
                     .filter_map(crate::slurm::Job::queue_seconds)
                     .max();
+            }
+            // A maximum across tasks need not describe any one task. Sum only
+            // complete observations, rounding the controller's durations once.
+            if r.slurm.as_ref().is_none_or(single_task) {
+                timing.phase_sum_secs = (|| {
+                    let ms = r
+                        .preparation_ms?
+                        .checked_add(r.transfer_ms?)?
+                        .checked_add(collected?)?;
+                    seconds(ms)
+                        .checked_add(timing.queue_secs?)?
+                        .checked_add(timing.execution_secs?)
+                })();
             }
         }
         timing
@@ -771,6 +792,7 @@ impl Timing {
             phase("queue", self.queue_secs, h.map(|v| &v.queue)),
             phase("execute", self.execution_secs, h.map(|v| &v.execution)),
             phase("collect", self.collection_secs, h.map(|v| &v.collection)),
+            phase("phase sum", self.phase_sum_secs, h.map(|v| &v.phase_sum)),
         ];
         format!("{sample}, {basis}, not a prediction: {}", parts.join(", "))
     }
@@ -789,10 +811,7 @@ impl Timing {
             || last.command.len() >= scrub::COMMAND_BYTES - 3
             || last.command.contains(scrub::MARK)
             || last.dataset.as_ref().is_some_and(|d| !d.checked)
-            || last
-                .slurm
-                .as_ref()
-                .is_some_and(|s| !s.complete_rows() || s.rows.len() != 1)
+            || last.slurm.as_ref().is_some_and(|s| !single_task(s))
         {
             return None;
         }
@@ -814,9 +833,11 @@ impl Timing {
                 }
                 && match (&last.slurm, &r.slurm) {
                     (None, None) => true,
-                    (Some(a), Some(b)) if b.complete_rows() && b.rows.len() == 1 => {
+                    (Some(a), Some(b)) if single_task(b) => {
                         let (a, b) = (&a.rows[0], &b.rows[0]);
-                        a.partition == b.partition
+                        a.account == b.account
+                            && a.task == b.task
+                            && a.partition == b.partition
                             && a.cpus == b.cpus
                             && a.nodes == b.nodes
                             && a.gpus == b.gpus
@@ -852,6 +873,7 @@ impl Timing {
             queue: range(|t| t.queue_secs),
             execution: range(|t| t.execution_secs),
             collection: range(|t| t.collection_secs),
+            phase_sum: range(|t| t.phase_sum_secs),
         })
     }
 }

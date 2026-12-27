@@ -426,10 +426,16 @@ requirements and result settings. The comparison keeps the ordered `files`
 (including `!` exclusions), `required` and size limit **before** expanding
 `$OMS_RUN`. Fetch and verification still use each run's expanded paths. Older
 records without these rules are compared literally, not reverse-engineered.
-Slurm comparisons require a single complete
-row and matching reported allocation fields. Redacted or possibly truncated
+Slurm comparisons require one complete task and matching account, task index
+and reported allocation fields. Redacted or possibly truncated
 commands are excluded. Each phase shows its own sample count; its observed
 min/max in seconds is null below three readings. Do not sum these ranges.
+`phase_sum_secs` instead adds the five measured phases of one run, combining
+controller milliseconds before rounding down. `history.phase_sum` ranges over
+such sums only. Missing any phase (including a collection receipt), multiple
+tasks or overflow leaves the sum unknown. It is not time to verified completion:
+there is no measurement here of intervening waits, earlier Slurm attempts or
+a separate validation step. The sum does not change placement order.
 A matching hostname or allocation is not proof of the same node, load,
 software environment or cache state. Missing history does not change eligibility.
 The CLI and Pi show timings alongside the first three candidates, including a

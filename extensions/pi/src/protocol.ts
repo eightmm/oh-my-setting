@@ -451,7 +451,7 @@ export interface Provider {
 /** `verified`: seen working with the installed version; `unavailable`: not here and now. */
 export type Support = "supported" | "unsupported" | "experimental" | "unknown" | "unavailable" | "verified";
 
-type Phase = "preparation" | "transfer" | "queue" | "execution" | "collection";
+type Phase = "preparation" | "transfer" | "queue" | "execution" | "collection" | "phase_sum";
 type PlacementTiming = Record<`${Phase}_secs`, number | null> & {
 	example: string | null;
 	history?: { latest_at: number } & Record<Phase, { samples: number; range_secs: [number, number] | null }>;

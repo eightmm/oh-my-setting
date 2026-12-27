@@ -822,6 +822,9 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	assert.match(body(compared), /queue 29s \(n=1\), execute 9s \(n=1\)/);
 	const jobs = JSON.parse(execFileSync(binary, ["jobs", "--cpus", "1", "--json"], { cwd: r.repo, encoding: "utf8" }));
 	assert.deepEqual(jobs.machines[0].timing, timing);
+	assert.equal(timing.phase_sum_secs, null, "no result receipt to include");
+	assert.deepEqual(timing.history.phase_sum, { samples: 0, range_secs: null });
+	assert.match(body(compared), /phase sum unknown \(n=0\)/);
 	assert.equal(timing.history.transfer.samples, 1);
 	assert.equal(timing.history.transfer.range_secs, null);
 	assert.match(body(compared), new RegExp(`${id}, history as of ${timing.history.latest_at} .*transfer ${timing.transfer_secs}s \\(n=1\\)`));
