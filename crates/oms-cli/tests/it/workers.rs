@@ -890,6 +890,49 @@ fn rotating_past_a_live_admission_cannot_reopen_its_budget() {
 }
 
 #[test]
+fn a_remote_only_loss_is_visible_after_rotation_and_restart() {
+    let rig = Rig::new();
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let remote = "a".repeat(32);
+    let collection = "b".repeat(32);
+    let id = "m123456789abcdef0";
+    // The launcher may already be absent (older controller). Lose one
+    // allocation and, separately, only the receipt for a retained allocation.
+    let allocation =
+        |root: &str| json!({"row":"remote","id":id,"request_root":root,"gpu_seconds":17});
+    let receipt = json!({"row":"collection","id":id,"request_root":collection,"collection_ms":39});
+    rig.put(
+        &format!("{ledger}.1"),
+        &format!("{}\n{receipt}\n", allocation(&remote)),
+    );
+    rig.put(ledger, &format!("{}\n", allocation(&collection)));
+    let report = |root: &str| rig.json(&["status", "--usage", "--request", root]);
+    assert_eq!(report(&remote)["remote_gpu_seconds"], 17);
+    assert_eq!(report(&collection)["remote_collection_ms"], 39);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(rig.home.join(ledger))
+        .unwrap()
+        .set_len(2 << 20)
+        .unwrap();
+    let mut server = rig.serve();
+    let fresh = "c".repeat(32);
+    let row = json!({"request_root":fresh,"id":"d".repeat(32),"model":"pi/test","started_ms":10,"finished_ms":11});
+    assert_eq!(server.call("usage.turn", row).unwrap()["recorded"], true);
+    drop(server);
+    let lost = report(&remote);
+    let partial = report(&collection);
+    assert_eq!(lost["rotated"], true, "{lost}");
+    assert!(lost["remote_gpu_seconds"].is_null());
+    assert_eq!(partial["rotated"], true);
+    assert_eq!(partial["remote_gpu_seconds"], 17);
+    assert!(partial["remote_collection_ms"].is_null());
+    assert_eq!(partial["remote_missing_collection_ms"], 1);
+    assert_eq!(report(&fresh)["rotated"], false);
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
 fn a_retained_worker_start_still_counts_after_its_admission_rotates_out() {
     let rig = Rig::new();
     rig.config("[limits.request]\nworkers = 1\n");

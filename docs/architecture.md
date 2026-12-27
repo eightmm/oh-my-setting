@@ -723,8 +723,8 @@ tools instead of appending the same turn again. Other replies still use
 previous order and can miss the requesting reply at admission.
 
 Before replacing the previous runs log, the writer records the IDs of
-requests losing a turn, admission, attempt or run in `usage/rotated-roots`
-under the append lock. This private file keeps at most 63,550 distinct IDs
+requests losing a turn, admission, attempt, run, remote observation or
+collection receipt in `usage/rotated-roots` under the append lock. This private file keeps at most 63,550 distinct IDs
 in eviction order, not another copy of the events. While an ID remains there,
 `summary.request.rotated` is true and new budgeted starts are refused. A
 crash after publishing the IDs but before the rename can cause a conservative

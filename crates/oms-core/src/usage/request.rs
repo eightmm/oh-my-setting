@@ -56,9 +56,12 @@ pub(super) fn before_discard(archive: &Path) -> io::Result<()> {
             return;
         }
         let id = match Row::parse(line) {
-            Some(Row::Admission { request_root, .. } | Row::Attempt { request_root, .. }) => {
-                Some(request_root)
-            }
+            Some(
+                Row::Admission { request_root, .. }
+                | Row::Attempt { request_root, .. }
+                | Row::Remote { request_root, .. }
+                | Row::Collection { request_root, .. },
+            ) => Some(request_root),
             Some(Row::Turn(t)) => Some(t.request_root),
             Some(Row::Run(r)) => r.request_root,
             _ => None,
