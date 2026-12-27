@@ -657,7 +657,9 @@ pub(crate) async fn reserve(
             .first_ms
             .get_or_insert(run.created_at.saturating_mul(1000));
         let remaining = summary.remaining(limits);
-        let retry = summary.admitted.contains(&run.id);
+        // A parked worker can outlive both ledger files. Skipped logins
+        // also populate `attempts`, but only an actual start sets this time.
+        let retry = run.started_at.is_some() || summary.admitted.contains(&run.id);
         if remaining.seconds == Some(0)
             || remaining.tokens == Some(0)
             || remaining
