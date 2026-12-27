@@ -50,7 +50,8 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		compact = setup = undefined;
 	}
 	pi.on("agent_settled", clear);
-	pi.on("input", () => { setup = undefined; });
+	// The TUI can flush queued input between compaction and prompt startup.
+	pi.on("input", ({ streamingBehavior }) => { if (!streamingBehavior) setup = undefined; });
 	pi.on("model_select", () => { setup = undefined; });
 	pi.on("session_shutdown", clear);
 	pi.on("session_tree", () => {
@@ -187,10 +188,10 @@ export function meter(pi: ExtensionAPI, core: Core) {
 			if (sent.root === root()) budget = left?.budget ?? undefined;
 		} else if (message.role === "assistant") await send(ctx, messageEntryId, started, false, `${message.provider}/${message.model}`, message.usage);
 	});
-	pi.on("session_before_compact", async ({ reason, willRetry }, ctx) => {
+	pi.on("session_before_compact", async ({ reason }, ctx) => {
 		setup = undefined;
 		compact = { started: Date.now(), session: ctx.sessionManager.getSessionId(), owner: current, manual: reason === "manual",
-			beforePrompt: !active && reason === "threshold" && !willRetry };
+			beforePrompt: !active && (reason === "threshold" || reason === "overflow") };
 		if (current || compact.manual || compact.beforePrompt) await negotiate();
 	});
 	pi.on("session_compact_failed", () => { compact = undefined; });

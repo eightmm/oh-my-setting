@@ -1035,19 +1035,20 @@ run("only the same saved threshold cut can be carried into a starting prompt", a
 	let leaf = { type: "compaction", summary: "cut", timestamp: new Date().toISOString(), id: "first",
 		usage: { input: 24, output: 2, cacheRead: 0, cacheWrite: 0 } };
 	r.ctx.sessionManager.getLeafEntry = () => leaf;
-	for (const change of ["session_tree", "model_select", "agent_settled", "input", "leaf", "none"]) {
+	for (const change of ["session_tree", "model_select", "agent_settled", "input", "leaf", "steer", "followUp", "none"]) {
 		await r.emit("session_before_compact", { reason: "threshold", willRetry: false, branchEntries: [],
 			preparation: { fileOps: { read: new Set(), written: new Set(), edited: new Set() } } });
 		leaf = { ...leaf, id: change };
 		await r.emit("session_compact", { compactionEntry: leaf });
 		if (change === "leaf") leaf = { ...leaf, id: "other" };
+		else if (change === "steer" || change === "followUp") await r.emit("input", { source: "interactive", text: "queued", streamingBehavior: change });
 		else if (change !== "none") await r.emit(change, { source: "rpc", text: "new", aborted: true });
 		await r.emit("before_agent_start", { prompt: "check", messageType: "user" });
 		await r.emit("agent_settled", { aborted: false });
 	}
 	const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
 	const turns = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.row === "turn");
-	assert.deepEqual(turns.map(row => row.compaction), [true]);
+	assert.deepEqual(turns.map(row => row.compaction), [true, true, true]);
 });
 
 run("an empty compaction checkpoint does not inspect the workspace", async (r) => {

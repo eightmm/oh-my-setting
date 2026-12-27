@@ -489,14 +489,14 @@ for (const late of [false, true]) test(`a manual compaction immediately after re
 	} finally { await pi.stop(); close(); await r.close(); }
 });
 
-test("a threshold compaction on resume belongs to the prompt that triggered it", async () => {
+for (const reason of ["threshold", "overflow"]) test(`${reason} compaction on resume belongs to the prompt that triggered it`, async () => {
 	const r = rig();
 	const usage = { prompt_tokens: 52_000, completion_tokens: 17, total_tokens: 52_017 };
 	const { requests, close } = await model(r.home, () => "short reply", undefined, usage);
 	const settings = join(r.home, ".pi/agent/settings.json");
 	const models = join(r.home, ".pi/agent/models.json");
 	const config = JSON.parse(readFileSync(models, "utf8"));
-	config.providers.local.models[0].contextWindow = 65_536;
+	config.providers.local.models[0].contextWindow = reason === "overflow" ? 49_152 : 65_536;
 	writeFileSync(models, JSON.stringify(config));
 	writeFileSync(settings, JSON.stringify({ compaction: { enabled: false } }));
 	const args = ["--session-dir", join(r.home, "sessions"), "--model", "local/local"];
@@ -515,7 +515,7 @@ test("a threshold compaction on resume belongs to the prompt that triggered it",
 		pi.send({ type: "prompt", message: "next" });
 		await pi.until(/"type":"agent_settled"/);
 		assert.equal(requests.length, 4);
-		assert.match(pi.seen.out, /"type":"compaction_start"[^\n]*"reason":"threshold"/);
+		assert.match(pi.seen.out, new RegExp(`"type":"compaction_start"[^\\n]*"reason":"${reason}"`));
 		const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
 		const turns = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.row === "turn");
 		assert.equal(turns.length, 4);
