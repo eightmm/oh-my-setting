@@ -1257,6 +1257,25 @@ measure --meta out/local/report.json -- ./measure.sh
 oms --json bench reproduction --baseline "$ID" --candidate "$LOCAL" --target exact=min:1
 ```
 
+## Pi endpoint checks
+
+[Plan guard rows](pi-endpoints.jsonl) compare `6762aee1a991` with
+`075a2295c84e`. `i` indexes the [plan cases](../../tests/fixtures/pi-plan.json)
+from zero. A debug `oms models pi --json` reads all 19 from the fake Pi CLI
+once per build. `worker` repeats that same classification on every pass.
+The extension guard instead receives synthetic model switches in forward,
+reverse and forward order under a simulated plan login and subscription-only
+policy. True means the named hook did not stop the request. `local` indexes
+[loopback cases](../../tests/fixtures/pi-loopback.json) with no login, one
+pass per build, main input only. Rust checks the same local cases separately.
+These are direct hook observations, **not** independent provider calls.
+
+```sh
+cargo test --offline --locked -p oms-cli --test it pi_models_have_their_own_efforts_and_no_foreign_endpoint
+cargo test --offline --locked -p oms-core --lib where_an_endpoint_is_and_who_pays_for_it
+(cd extensions/pi && node --test tests/main.test.ts tests/extension.test.ts)
+```
+
 ## During checkout, model calls and ledger rotation
 
 [Ledger rotation](remote-loss.jsonl) times `usage.turn` with `defer_budget`

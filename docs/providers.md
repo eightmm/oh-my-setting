@@ -483,6 +483,14 @@ checks it, from the kind of login only. `/oms quota` shows the result:
 | `verified metered` | an API key, or a Claude login, which Anthropic bills per token in Pi; stopped |
 | `unknown billing` | virtual models, unknown logins (OpenAI's sign-in at api.openai.com among them), keys that may belong to a plan; stopped |
 
+For both Pi and its workers, OMS recognizes a plan only at a canonical
+lowercase `https://` URL on the provider's domain or a subdomain. Use the
+published endpoint without user information, explicit ports (even `:443`),
+spaces or backslashes. A different spelling can leave billing **unknown**
+even if a browser would normalize it to the same URL. Local main models
+use HTTP or HTTPS at `localhost`, `127.0.0.1` or IPv6 loopback, optionally
+with a port. This identifies the endpoint, not what a proxy does next.
+
 Pi cannot refuse a model switch, so the request is stopped before it is sent:
 prompts, follow-ups, retries, compaction and cache warming. Not covered: Pi
 without this extension, calls other extensions make on their own, and credits a

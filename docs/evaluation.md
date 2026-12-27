@@ -1546,6 +1546,20 @@ the model change altered it as expected. These observations do not show a
 provider cache hit or a ten-percent live input ratio. No extension setting
 or default was changed.
 
+### What changes under the same Pi login?
+
+[Endpoint checks](evidence/README.md#pi-endpoint-checks) found that Pi's
+main guard trusted the normalized hostname even on HTTP, while the worker
+catalog could mistake a backslash in the address for part of a subdomain.
+With one simulated sign-in, 11 of 19 main and 5 of 19 worker decisions did
+not meet the strict endpoint rule. This includes noncanonical spellings,
+not 16 demonstrated charges. On `075a2295c84e` both matched all 19 cases,
+including three valid controls. Input, follow-up context, compaction, tree
+and cache warming agreed after switches. Four false local classifications
+also fell to zero in 17 separate cases. A first draft wrongly rejected three
+valid local URLs; the shared tests now include all three. This checks the
+configured address, not a provider's internal routing or actual invoice.
+
 ### Does Pi replace the tool list after discovery? (2026-12-28)
 
 It depends on the **API and model capabilities**, not the identity of the
