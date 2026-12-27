@@ -1548,6 +1548,15 @@ another person to check uncommitted code led to a shell proposal instead
 of review. We counted both misses, did not retry and stopped: 20/21 was
 out of reach. No latency or token win inferred from incomplete responses.
 
+[Requiring an explicit file reference](evidence/selection-file-ref.jsonl)
+(`06f5006951d3`) did not clear the independent selection gate either.
+Both builds searched and proposed a shell command before setting a goal
+twice. Both requests named tests but no test command; inspecting the
+project could be reasonable, but does not pass this first-action test.
+After nine pairs the candidate had 7 correct and the baseline 6. We stopped
+rather than retry or change the scoring. The six o'clock reminder was
+already in the past when testing started, so it was not submitted.
+
 A [delayed-core test](evidence/late-bash.csv) on Pi 1.10 and 1.12 found
 another way to change the prefix. On `f65c351f05a9` a late reply added the
 bash background parameter between two reads, without its waiting rules.
@@ -1897,6 +1906,31 @@ With an ignored file, median launch-through-result time went from 196.059 to
 prompt fell to 540 bytes but p95 grew from 236.922 to 238.056 ms. The earlier
 live citation result is unchanged.
 
+### Following the review inventory
+
+Reading every page of a 100,000-entry list used to copy and decode the
+prefix a thousand times in the RPC loop. [Skipping lines](evidence/review-scan.jsonl)
+on a blocking thread helped, but the controller still read about 2 GB
+for a 4.1 MB inventory. [One next-page offset](evidence/review-next.jsonl)
+helps sequential requests on the same controller without keeping file
+names or building an index. Random access still reads the prefix.
+
+[Whole-list sweeps](evidence/review-sweep.jsonl), 21 alternating pairs,
+`02953a690b65` → `0e935c05ede5`, same replies:
+
+| Entries | Median ms | p95 ms | Median bytes read by the core |
+|---:|---:|---:|---:|
+| 524 | 1.014 → 1.034 | 1.076 → 1.066 | 117,016 → 50,442 |
+| 20,000 | 61.829 → 32.434 | 62.526 → 32.710 | 83,939,292 → 2,022,588 |
+| 100,000 | 906.823 → 161.906 | 908.152 → 163.237 | 2,058,130,689 → 10,130,783 |
+
+On the largest sweep median core CPU fell from 830 to 100 ms. Sampled
+peak RSS rose from 15,867,904 to 16,203,776 bytes. A first page can cost
+more. The last page of an oversized inventory previously offered page
+1001, which the reader always rejected. It now reports the size error;
+an incomplete final line no longer passes as a complete entry. These are
+inventory reads, not evidence of which files a reviewer understood.
+
 ### Listing files for read-only AGY
 
 Git returned an unresolved path once per conflict stage. The AGY prompt
@@ -2036,6 +2070,17 @@ kept its size; p95 rose from 0.957 to 1.173 ms. This is a cached RPC test,
 not elapsed terminal painting or model speed. Separate integration tests
 compared account fields, the retained cache and loopback health. The Pi
 subset passed on 1.10 and 1.12 (182 each), plus three older-core checks.
+
+### When the terminal shows completion
+
+[Interactive Pi 1.10](evidence/terminal-latency.jsonl), isolated with
+bubblewrap, showed a running worker and then `✓ 1 done` in every trial.
+From the final run file's modification time to that terminal output, the
+median went from 20.59 to 21.83 ms, p95 from 29.20 to 29.84 ms. Git calls
+fell from 13 to 10. Median process-tree CPU fell from 1.64 to 1.56 s but
+peak child RSS rose from 280,640 to 297,356 KiB. This measures a compact
+HUD on a pseudo-terminal, not refresh of a physical monitor or a tmux pane.
+The model was a scripted loopback server and the worker a fake CLI.
 
 ## Idle agent and collection queries (2026-12-27)
 

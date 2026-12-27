@@ -457,6 +457,37 @@ bilingual selection pairs. One timed-out candidate retains both requests
 but null usage. `calls` are proposals, not permission to run them: only
 search was allowed and no worker ran.
 
+## Paging reviews and painting a terminal
+
+[Scan only](review-scan.jsonl) and [one cursor](review-next.jsonl) are
+separate release comparisons to `02953a690b65`. Linux CPUs 0–1, warm
+persistent CLI RPC, fake Codex review, replaced inventory in disposable
+state, no model or extra provider calls. Each page query checked every
+line, ID and continuation. Four warmups plus 31 alternating pairs at
+page 1 and the final page, then one sweep except on the 31 MB stress
+case. [Repeated sweeps](review-sweep.jsonl) start from page 1 each time;
+one warmup and 21 alternating pairs. CPU from `/proc/PID/stat` can round
+short intervals to zero. `read_bytes` is the controller's `rchar` delta,
+including RPC reads, **not** physical disk traffic. `peak_bytes` samples
+controller RSS; sweep elapsed time includes the Python client.
+
+[Terminal latency](terminal-latency.jsonl) used the pinned Pi in a 166×55
+PTY under `bwrap --unshare-all`, a new temporary home each time, fake
+providers and an in-namespace HTTP fixture. One warmup pair then 11
+alternating pairs: `f65c351f05a9` vs `02953a690b65`, release cores.
+Raw PTY reads after stripping terminal codes had to show a running agent,
+a completion and the third scripted reply. `lag_ms` is from the terminal
+`run.json` mtime to observing the completion text, on the same host clock.
+Git counts exclude fixture setup. CPU is child usage including descendants;
+RSS is the largest child high-water mark, not the sum of concurrent RSS.
+
+[Explicit file reference](selection-file-ref.jsonl) uses new bilingual
+selection questions and the search-only guard. The seventh pair (a reminder
+for a time already past) was deferred before submission. We stopped after
+nine other pairs, when two misses already precluded 20/21. No timer or
+worker launched. The submitted prompts were Korean; the English block was
+not reached.
+
 ## Reusing a reported location
 
 [Checkout replay](citation-copy.jsonl) uses two release controllers, separate
