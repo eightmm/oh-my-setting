@@ -693,6 +693,16 @@ with `8f864bc33725`. `pack` and `pinned` compare that fix with a discarded
 layout (`abd38fbbaf55`), unpinned and on CPU 0 respectively. Compare only
 within a series. No remote or provider calls.
 
+[Request snapshot](request-snapshot.jsonl) uses release `usage.budget`
+with a ten-token reply and ten-token limit. For the forced race, a synthetic
+writer held the real ledger lock and watched the archive and lock for the
+first open via inotify, renamed the full current file over the archive, and
+created the next file for another root. The reply was never discarded. We
+checked the budget again after every rotation. Controls kept the files fixed,
+with an empty or near-2 MiB archive. Four warmups then 31 alternating pairs.
+No worker requests. The delay includes waiting for the lock and reading a
+full retained file instead of skipping it.
+
 [Workspace probes](pi-worktree.jsonl) compare `f65c351f05a9` with
 `f83d0dca0ace` over real Pi RPC with loopback replies, fake workers and
 release cores, four alternating pairs per condition. `git`, `trees` and

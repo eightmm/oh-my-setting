@@ -1649,6 +1649,14 @@ separate comparison, but on one pinned CPU the mixed empty-index median
 went from 11.9 to 12.4 ms and peak RSS rose in **all six** cases. We kept
 the correctness fix, not the packing experiment.
 
+The [budget display](evidence/request-snapshot.jsonl) could also miss a
+retained generation if a writer rotated between its two opens. In a forced
+race it showed ten tokens left instead of zero 26/31 times before, 0/31
+after taking the rotation lock. This costs time: the race median went from
+5.0 to 41.8 ms. Without rotation and with a full archive p95 rose from 5.7
+to 6.9 ms. Actual admission already held the lock; this test demonstrates
+a misleading display, **not** 26 extra launches.
+
 ### A denial during worker preparation
 
 The initial check can pass and the project can still withdraw permission

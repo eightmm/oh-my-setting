@@ -731,6 +731,11 @@ crash after publishing the IDs but before the rename can cause a conservative
 refusal. A malformed index blocks budget checks, not ordinary recording.
 An I/O error reading the old archive or publishing the index can prevent
 rotation. Missing or older evidence cannot be reconstructed.
+Single-request reads take the same bounded lock as rotation, including the
+post-tool budget hint. Reservations already hold it. Otherwise a reader
+could open the older archive and then a new current file, missing the
+entire generation between them. General historical groups are still best
+effort; the groups and the request are not one atomic snapshot.
 
 A remote command gets the request ID from its live local job in the same
 working directory, not from the most recent prompt. Submit-to-start and
