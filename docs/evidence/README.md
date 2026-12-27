@@ -827,6 +827,30 @@ for kind in plain many-kinds mixed reordered; do
 done
 ```
 
+## Subsecond placement observations
+
+[60 CLI measurements](placement-ms.jsonl): `12947db90d13` vs `278a6151c4ec`,
+debug, six alternating pairs per case. Isolated Git repository and fake SSH,
+not real compute. Run `cargo test -p oms-cli --test it remote::placement_`
+and, from `extensions/pi`, `node --test --test-name-pattern='a job on a cluster is seen' tests/runs.test.ts`.
+For the replay, run ten identical fixture commands writing
+`out/$OMS_RUN/result.json`, require that output and retain each automatic
+collection receipt. Set execution to 12 seconds. Stamp the first nine runs'
+prepare, transfer and collect times to 80001, 80002, 1, 999, 3, 44, 1500,
+500 and 2500 ms respectively. On the last, set those three fields to all
+zero, 1/399/999, 763/2000/3500, all absent or u64::MAX/1/0. Compare
+`oms jobs --cpus 1 --local --json` and the same command without `--json`.
+
+`matched` requires all three exact controller observations, independent
+sample counts and ranges over the latest eight, and their text. The template
+includes both zero and unknown, so matching the whole-second value alone is
+not sufficient. `wallMs` and `bytes` cover the JSON invocation only. `ssh`
+counts fake calls for JSON and text separately. An initial expectation of
+zero SSH was wrong even after priming: the CLI requests **fresh** readings
+each time. Each arm used one call per invocation, plus one priming call.
+The Pi test separately checks that reformatting cached cluster facts adds no
+SSH, model call or message. Nothing here estimates future verification time.
+
 ## GPU contention and remote recovery
 
 [Reset trials](engine-reset.jsonl) use the real release CLI, a fake Pi CLI

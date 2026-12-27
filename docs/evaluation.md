@@ -1324,6 +1324,19 @@ controlled local template captures, overhead fell from 936 to 912 tokens;
 those are not subscription token counts. No speed or quality trend follows
 from single trials with fixed arm order and variable background load.
 
+## Subsecond transfer, preparation and collection (2026-12-27)
+
+At `12947db90d13`, a 399 ms transfer and a measured zero both showed `0s`.
+[Replaying five timing cases](evidence/README.md#subsecond-placement-observations)
+against `278a6151c4ec`, exact controller values, ranges and text agreed in
+30/30 comparisons, up from 0/30. Each explicit CLI query still used one
+fake SSH call. The extra fields cost bytes: median JSON grew from 2,129 to
+2,537 bytes. JSON invocation p50 was 81.052 → 80.537 ms and p95 worsened
+from 82.964 to 85.969 ms. This is not a speedup or a new placement policy.
+Older consumers can still read whole seconds. No stored run needs migration.
+Queue and execution remain second-resolution; a zero there is not proof of
+no wait or no work. This fixture did not submit a real job.
+
 ## Work on other computers (2026-12-26)
 
 What ran is `tests/fixtures/compute`: numbers prepared and checked by several CPU threads, then
