@@ -233,8 +233,11 @@ adapters keep, so OMS does not use them yet:
   user's own settings. It becomes usable once ACP takes settings, or at least a
   credits switch and permission rules per session.
 
-Installed CLI help rechecked on 2026-12-26 for Codex 0.178.0, agy 1.6.4,
-Claude 2.1.358 and Pi 1.10.0. The [Codex App Server](https://developers.openai.com/codex/app-server/)
+Installed CLI help rechecked on 2026-12-26 for Claude 2.1.358 and Pi 1.10.0,
+and again on 2026-12-27 for Codex 0.178.0 and agy 1.6.4. Both of the latter
+answered `initialize` in empty homes without network access. No login,
+session or model call was made, so this does not test live cancellation,
+billing or whether a running worker follows a correction. The [Codex App Server](https://developers.openai.com/codex/app-server/)
 and agy ACP still lack the isolation switches described above. Codex, agy and
 Kiro take a follow-up that waits for the run (`queued_followup`). Neither
 persistent worker sessions nor pause and fork are enabled for Pi.
@@ -995,7 +998,8 @@ Other clients can fill the server even when OMS has room. For plain HTTP `/v1`
 on loopback only, a worker about to start also checks `/metrics` without a key
 (200 ms limit). Cached responses reporting an HTTP `Age` over two seconds
 and explicit Prometheus timestamps outside the last two seconds are ignored.
-Prometheus text timestamps are Unix milliseconds. A live scrape without a
+Prometheus text timestamps are Unix milliseconds. A trailing exemplar's
+value and timestamp do not replace the server sample. A live scrape without a
 timestamp cannot detect stale data inside the exporter. A nonempty vLLM
 waiting queue, running requests at or
 above `[local] workers`, or KV cache at least 95% full can send an automatic

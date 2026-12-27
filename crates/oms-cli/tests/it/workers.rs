@@ -184,6 +184,9 @@ fn every_method_and_notification_keeps_its_contract() {
             names(&contract["methods"][method]),
             "{method}"
         );
+        if method == "initialize" {
+            assert_eq!(reply["accounts_only"], true);
+        }
         if method == "providers.list" {
             assert_eq!(keys(&reply["providers"][0]), names(&contract["provider"]));
             assert_eq!(keys(&reply["models"][0]), names(&contract["shelf"]));

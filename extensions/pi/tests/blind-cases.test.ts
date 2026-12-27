@@ -150,6 +150,22 @@ test("a missing first report never promotes a later input or adds an incomplete 
 	assert.equal(trial.input, 9);
 });
 
+test("repeat evidence distinguishes matching read ranges and replies from repeated paths", () => {
+	const trial = new Trial(tasks[0]!);
+	const start = (toolCallId: string, offset: number, limit = 3) => trial.observe({ type: "tool_execution_start", toolName: "read", toolCallId, args: { path: "a", offset, limit } }, 1);
+	const end = (toolCallId: string, text: string, isError = false) => trial.observe({ type: "tool_execution_end", toolName: "read", toolCallId, isError, result: { content: [{ type: "text", text }] } }, 2);
+	start("one", 1); start("two", 4);
+	end("two", "한글"); end("one", "한글");
+	start("changed", 4); end("changed", "new");
+	start("failed", 4); end("failed", "new", true);
+	start("longer", 4, 4); end("longer", "new");
+	assert.equal(trial.repeatedReads, 4);
+	assert.equal(trial.sameReadResults, 0);
+	start("same", 1); end("same", "한글"); end("same", "한글");
+	assert.equal(trial.sameReadResults, 1);
+	assert.equal(trial.sameReadBytes, Buffer.byteLength("한글"));
+});
+
 test("a trial separates a later discovery from an initial split and a queued request", () => {
 	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
 	const response = { type: "message_end", message: { role: "assistant", content: [], usage: { input: 8, cacheRead: 12, cacheWrite: 3, output: 4 } } };

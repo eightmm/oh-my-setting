@@ -1721,7 +1721,7 @@ type `/reload` once they have finished.
 
 | Method | Parameters | Result |
 |---|---|---|
-| `providers.list` | `refresh` | `scope` of the worker preference, `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all` |
+| `providers.list` | `refresh`, `local_health`, `accounts_only` | `scope` of the worker preference, `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all`. If `initialize` advertises `accounts_only`, setting it skips these shelves and returns empty account model lists except for Pi models with `local_health` (the side pane). It does not change the cached catalog. |
 | `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
 | `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run, `request_root` for request accounting) | `run`, `duplicate`; returns at once |
 | `agent.wait` | `id`, optionally `until` and `timeout_secs` for remote work | `run`, `wait` for bounded remote waits |

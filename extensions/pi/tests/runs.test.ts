@@ -690,6 +690,7 @@ run("the HUD shows a live run, keeps a failure until the next prompt and never s
 	await r.emit("before_agent_start", { prompt: "한글로 된 목표 🚀", messageType: "user" });
 	assert.doesNotMatch(text(), /✗ 1 failed/, "a failure is seen until the user speaks again");
 	await until("the limits to be read again", () => asked.mock.calls.some((c) => c.arguments[0] === "providers.list"));
+	assert.deepEqual(asked.mock.calls.find(c => c.arguments[0] === "providers.list")?.arguments[1], { accounts_only: true });
 	asked.mock.restore();
 	await r.emit("tool_execution_start", { toolCallId: "t1", toolName: "bash", args: { command: "npm test" } });
 	await r.emit("tool_execution_end", { toolCallId: "t1", toolName: "bash" });

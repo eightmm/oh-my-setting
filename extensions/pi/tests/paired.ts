@@ -94,7 +94,11 @@ export class Trial {
 	calls = 0;
 	toolErrors = 0;
 	repeatedReads = 0;
-	readonly reads = new Set<string>();
+	sameReadResults = 0;
+	sameReadBytes = 0;
+	private readonly reads = new Set<string>();
+	private readonly reading = new Map<string, string>();
+	private readonly lastRead = new Map<string, string>();
 	firstResultMs: number | undefined;
 	readonly observations = new Map<string, { reply: number; ms: number }>();
 	readonly launches = new Map<string, { reply: number; ms: number }>();
@@ -164,13 +168,29 @@ export class Trial {
 				args?.action && !["result", "cancel"].includes(args.action))
 				this.pending.set(event.toolCallId, { reply: this.requests, ms });
 			if (typeof event.toolCallId === "string" && toolName === "bash" && typeof args?.command === "string" && /(?:^|\s)node\s+--test\b/.test(args.command)) this.testing.add(event.toolCallId);
-			if (toolName === "read" && args?.path) {
-				if (this.reads.has(args.path)) this.repeatedReads++;
-				this.reads.add(args.path);
+			if (toolName === "read" && typeof args?.path === "string") {
+				const path = hash(args.path);
+				if (this.reads.has(path)) this.repeatedReads++;
+				this.reads.add(path);
+				if (typeof event.toolCallId === "string") this.reading.set(event.toolCallId, hash([path, args.offset, args.limit]));
 			}
 		}
 		if (type === "tool_execution_end") {
 			if (event.isError) this.toolErrors++;
+			// A repeated path is not necessarily a repeated read. Count identical
+			// returned text, not presumed file contents or avoidable model tokens.
+			const range = this.reading.get(event.toolCallId);
+			this.reading.delete(event.toolCallId);
+			const parts = result?.content;
+			if (range && toolName === "read" && !event.isError && Array.isArray(parts) && parts.length &&
+				parts.every(p => p?.type === "text" && typeof p.text === "string")) {
+				const digest = hash(parts.map(p => p.text));
+				if (this.lastRead.get(range) === digest) {
+					this.sameReadResults++;
+					for (const p of parts) this.sameReadBytes += Buffer.byteLength(p.text);
+				}
+				this.lastRead.set(range, digest);
+			}
 			if (this.forecasts.delete(event.toolCallId)) this.timeline.push({ event: event.isError ? "forecast-tool-error" : "forecast-tool-return", reply: this.requests, ms });
 			if (this.testing.delete(event.toolCallId)) this.checks.push({reply:this.requests, ms, failed:!!event.isError});
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
@@ -365,7 +385,8 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			settledMs, wallMs, calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
 			requests: t.requests, firstInput: t.firstInput, laterInput: main && t.firstInput !== null && t.requests > 1 ? main.input - t.firstInput : null,
 			missingReplies: t.requests - t.reported, main, total, accounting: revision ? accounting(oms, state, all) : null,
-			repeatedReads: t.repeatedReads, progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
+			repeatedReads: t.repeatedReads, sameReadResults: t.sameReadResults, sameReadBytes: t.sameReadBytes,
+			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),

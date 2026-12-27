@@ -5,7 +5,7 @@ import { basename } from "node:path";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, matchesKey, truncateToWidth, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { Catalog } from "./catalog.ts";
-import { type Core, findCore, panelSnapshot } from "./core.ts";
+import { type Core, findCore } from "./core.ts";
 import * as format from "./format.ts";
 import { isLive, type Note, type NoteAssessment, type Patch, type Project, type Run, type Schedule, type TerminalSession, type UsageGroup } from "./protocol.ts";
 import { Diff, detail, heading, visible } from "./review.ts";
@@ -175,7 +175,7 @@ export class Hub implements Component {
 				this.catalog = undefined;
 				this.routeUsage = undefined;
 				this.problem = undefined;
-				const data = await panelSnapshot(this.host.core, refresh);
+				const data = await this.host.core.call("providers.list", { ...(refresh ? { refresh } : {}), local_health: true });
 				const main = await this.host.main();
 				this.catalog = new Catalog(data, main, this.host.model?.(), this.all);
 			}

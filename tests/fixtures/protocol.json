@@ -1,7 +1,7 @@
 {
   "protocol_version": 6,
   "methods": {
-    "initialize": ["bash", "batch_verify", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "machines", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "turn_origin", "turn_position", "version"],
+    "initialize": ["accounts_only", "bash", "batch_verify", "goal_check_sandbox", "hud", "hud_height", "hud_mouse", "limits", "machines", "main_policy", "methods", "paid_approval_minutes", "protocol_version", "providers", "recovered", "revision", "turn_origin", "turn_position", "version"],
     "providers.list": ["models", "providers", "scope"],
     "route.resolve": ["candidates", "choices", "excluded"],
     "agent.run": ["duplicate", "run"],

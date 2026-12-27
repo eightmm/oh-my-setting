@@ -2,7 +2,7 @@
 // a command for it. Everything is read, nothing is started.
 import { defineTool, estimateTokens, type ExtensionAPI, type ExtensionContext, type SessionBeforeCompactEvent, type Skill } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import type { Core } from "./core.ts";
+import { accountSnapshot, type Core } from "./core.ts";
 import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { describe, inspect } from "./main.ts";
@@ -146,7 +146,7 @@ async function work({ core, owner, paid }: StatusHost, ctx: ExtensionContext): P
 			({ text }) => elsewhere(text),
 			(error: Error) => [`Other computers: ${orUnknown(error)}`],
 		),
-		core.call("providers.list", {}).then(
+		accountSnapshot(core).then(
 			({ providers, scope }) => [
 				providers.filter((p) => p.program).map((p) => `  ${plan(p)}`).join("\n") || "  no provider is installed",
 				scope,
