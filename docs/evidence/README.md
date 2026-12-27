@@ -389,6 +389,17 @@ not session text. [Incident follow-up](incident-followup.jsonl) records v07/v08
 on the three arms, with local identifiers removed. The two series use different
 candidate revisions. See [measurement limits](../evaluation.md#repeated-summaries-and-actual-worker-overlap-2026-12-27).
 
+## Recognizing a saved memory offer
+
+[Resumed branch](resumed-offer.jsonl) uses real Pi 1.10 and 1.12 in-memory
+session managers on one pinned CPU with 200, 1,000, 24,027 or 100,000
+synthetic entries. Timed only the memory hook. Alternated build order,
+measured eleven first prompts after invalidation (one warm-up) and 31
+subsequent prompts (five warm-ups). Counted calls to `getBranch` including
+warm-ups. `prior_lookups` and `after_jump` count calls to a stubbed recall
+RPC before and after a real branch jump and `session_tree` event. Checked
+that only one new offer appeared. No user notes, model or network.
+
 ## Manual compaction after resuming Pi
 
 [Usage receipts](manual-summary.jsonl) compare `ac76ed860583` with

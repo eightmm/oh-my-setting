@@ -1987,6 +1987,20 @@ failing check and exact next command. The inputs were deliberately repetitive
 migration logs, not private sessions or reproductions of the historic
 379/449-second delays. No speedup on those delays has been established.
 
+### Resuming a branch that already contains a memory offer
+
+On `368329940173` Pi rebuilt the whole branch at every prompt just to
+recognize a saved `oms-memory` entry. `9340a254eba5` remembers only its
+presence until a tree change or session shutdown. [Measured with both Pi
+versions](evidence/resumed-offer.jsonl), 36 later prompts made zero branch
+lookups instead of 36 per case. At 24,027 entries the median memory-hook
+cost went from 592 to 0.40 µs on Pi 1.10 and 547 to 0.33 µs on Pi 1.12.
+Both builds still offered a note once after jumping to a branch without one.
+The first scan remains linear: on Pi 1.12 with 100,000 entries its p95 rose
+from 4.06 to 7.69 ms. These are synthetic hook measurements, not faster
+model responses. Schedule and memory startup probes now share the same
+fresh file-size check, with no new state cache or background process.
+
 ### Which files count as recent
 
 A directory listing or grep could displace a recent file just by having a
