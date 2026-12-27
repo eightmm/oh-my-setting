@@ -1987,6 +1987,24 @@ With an ignored file, median launch-through-result time went from 196.059 to
 prompt fell to 540 bytes but p95 grew from 236.922 to 238.056 ms. The earlier
 live citation result is unchanged.
 
+### A path change between screening and review
+
+A tracked, unchanged `.env` was not on the exclusion list. If edited after
+`--name-status` and restored after the patch, it could send its contents to
+the reviewer. In a [controlled replay](evidence/review-screen.jsonl) with
+synthetic text and a fake CLI, `cf7a56757e25` sent the fixture marker 7/7
+times. It also accepted seven same-length path substitutions and seven
+changes before a large diff's stat. `505ac0674c73` rejected all 21 at
+dispatch, before a provider could start. For stable small and cut patches
+both builds sent the same review material, with 12 and 14 Git calls per
+request respectively. The candidate's maximum sampled RSS increased from
+30,236,672 to 30,633,984 bytes on the large case. No speed claim.
+
+The extra raw rows count against the capture limit. Live diffs now keep
+Git's quoted path spelling, including octal escapes for non-ASCII bytes.
+This check is about the paths in the supplied diff. It does not detect a
+secret copied into an already visible file or guarantee a stable checkout.
+
 ### Following the review inventory
 
 Reading every page of a 100,000-entry list used to copy and decode the

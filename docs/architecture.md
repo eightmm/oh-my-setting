@@ -135,7 +135,12 @@ of B and keeps its provider's own read-only restrictions. When B is just a tree,
 the worktree uses a temporary commit with that tree. The original working files,
 index and branch stay untouched. Without a range, the diff snapshot records the
 local HEAD and a fingerprint of the review input. Untracked files are named
-only and the working files can change during the review.
+only and the working files can change during the review. For a working or
+index diff, each patch or stat includes Git's raw changes from that same
+invocation. Before attaching anything, OMS checks the status and ordered
+paths against the screened list, including both sides of each rename. A
+mismatch stops that preparation. Retry on stable files or use a fixed range.
+This does not freeze file contents or screen a later read by a worker.
 
 The prompt holds at most 60,000 bytes of diff and file summary together. A cut
 or excluded file makes the diff incomplete. The run records the scope in its
