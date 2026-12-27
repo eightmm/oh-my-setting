@@ -1725,6 +1725,18 @@ cases by checking the exact definitions and applicable rules before any
 rewrite. The new guard and restored descriptions cost 15 more offline
 tokens in the plain fixture. The live numbers above do not apply to it.
 
+With [Sol as the main](evidence/second-main.jsonl), the guarded version
+`f6667e10c29a` got 4/6 proposals right and BASE got 3/6. Both proposed shell
+commands after tool search instead of handing off a session or scheduling a
+reminder. BASE also proposed a status lookup instead of independent opinions.
+We stopped at the second candidate miss. The remaining 15 pairs and a new
+Astra block were not run. Inputs were 30,535 → 20,677 (outside read cache
+21,066 → 13,654), but replies rose from 10 to 11 and output from 511 to
+721. Median time fell from 4,933 to 4,261 ms while the maximum, also p95
+at this size, rose from 6,767 to 13,332 ms. This does not compare the two
+models: the prompts and builds differ. The threshold was not met, and the
+shortened descriptions are not enabled for **any** main model.
+
 ## Short tool descriptions: a failed selection gate (2026-12-27)
 
 We tested two disposable builds against Pi alone and `f65c351f05a9` in

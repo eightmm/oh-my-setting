@@ -373,6 +373,33 @@ could still advise background work. `tool_bytes` counts serialized tools.
 [Plain input](field-prefix.csv) uses the [optional extension](#optional-extensions-and-a-main-model-change)
 fixture, local tokenizer and normalized paths, not provider billing.
 
+[Second main](second-main.jsonl) uses `openai-codex/gpt-6.2-sol` through
+Pi 1.12.0 with the same proposal guard and empty project history. An
+independent author supplied 21 new Korean/English/Korean prompts before
+any calls. Only six Korean pairs ran: one review, a persistent test goal,
+earlier edits, a session transfer, two independent views and a reminder.
+Two misses made 20/21 impossible. All 21 replies across the twelve runs
+had usage. There were no actual proposed actions executed.
+
+## Isolation controls on the official CLIs
+
+[Protocol controls](protocol-controls.jsonl) use three fresh runs per
+condition. `bwrap --unshare-all --clearenv` with a synthetic home, no
+project, a read-only CLI, system executables and no network. Each `flag`
+row tests option parsing **before** `--help`. For Codex try each ignore
+flag after `exec` and after `app-server`. For agy try `--sandbox --settings`
+with the adapter's read-only deny list and `useG1Credits: false` at the
+root and under `acp`. `accepted-help` is not proof of enforcement. Refusal
+requires a nonzero exit and a diagnostic naming the unsupported flag.
+
+For the other three rows, initialize Codex App Server on stdio, await the
+reply, send `initialized` then `config/read` without layers. `visible`
+checks for a disabled synthetic MCP entry with `/bin/false` as its command.
+Use no config, then that entry alone, then repeat with `-c mcp_servers={}`.
+An initial probe closed stdin before the second response; its missing
+reply was not treated as a negative result. No authentication, model call,
+MCP connection, worker thread or live cancellation was attempted.
+
 ## Tool loading by API
 
 [Adapter rows](wire-loading.csv) use the Pi RPC fixture above with a

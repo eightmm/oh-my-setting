@@ -228,13 +228,20 @@ adapters keep, so OMS does not use them yet:
   rules. It becomes usable once app-server can ignore the user's configuration
   and rules, or a thread can start from a clean configuration instead of one
   merged onto the user's.
-- `agy acp` (1.6.0) has `session/new`, `session/load`, `session/prompt` and
+- `agy acp` (protocol checked on 1.6.0) has `session/new`, `session/load`, `session/prompt` and
   `session/cancel`, and takes `--sandbox`, but not `--settings`. Its sessions
   set only `model`, `thought_level` and `mode` (`default`, `accept-edits`,
   `auto`, `plan`). That loses `useG1Credits: false`, so AI credits could be
   spent, and the deny rules of a read-only run, so read only would rest on the
   user's own settings. It becomes usable once ACP takes settings, or at least a
   credits switch and permission rules per session.
+
+On 2026-12-28 [isolated CLI checks](evidence/README.md#isolation-controls-on-the-official-clis)
+confirmed the blockers three times each. Codex 0.178.0 App Server refused
+both ignore flags. The disabled fixture MCP entry was still visible with
+an empty table override. agy 1.6.4 ACP refused the settings option used
+by the print adapter. Do not substitute these paths for live workers:
+starting a server is not evidence of equivalent permissions or billing.
 
 Installed CLI help rechecked on 2026-12-26 for Claude 2.1.358 and Pi 1.10.0,
 and again on 2026-12-27 for Codex 0.178.0 and agy 1.6.4. Both of the latter
