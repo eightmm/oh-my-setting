@@ -276,18 +276,36 @@ export function recentFiles({ preparation, branchEntries }: SessionBeforeCompact
 	const changed = new Set([...edited, ...written]);
 	for (const path of changed) read.delete(path);
 	if (changed.size <= FILES && read.size <= FILES) return;
-	// Only the calls tell which was used last: each moves its path to the end.
-	for (const entry of branchEntries) {
+	// Pi counts only read/write/edit. Search newest first; once both lists
+	// are full, nothing in the earlier conversation can change them.
+	const reads = new Set<string>(), changes = new Set<string>();
+	const enough = () => (read.size <= FILES || reads.size === FILES) && (changed.size <= FILES || changes.size === FILES);
+	for (let i = branchEntries.length - 1; i >= 0 && !enough(); i--) {
+		const entry = branchEntries[i]!;
 		if (entry.type !== "message") continue;
 		const { message } = entry;
 		const content = message.role === "assistant" ? message.content : message.role === "toolResult" ? (message.nestedCalls?.calls ?? []) : [];
-		for (const call of content) {
-			const path = "arguments" in call ? call.arguments?.path : undefined;
-			if (typeof path === "string") for (const files of [read, changed]) if (files.delete(path)) files.add(path);
+		for (let j = content.length - 1; j >= 0 && !enough(); j--) {
+			const call = content[j]!;
+			if (!("arguments" in call) || !(call.name === "read" || call.name === "write" || call.name === "edit")) continue;
+			const path = call.arguments?.path;
+			if (typeof path !== "string") continue;
+			if (reads.size < FILES && read.has(path)) reads.add(path);
+			if (changes.size < FILES && changed.has(path)) changes.add(path);
 		}
 	}
-	for (const path of [...read].slice(0, -FILES)) read.delete(path);
-	for (const path of [...changed].slice(0, -FILES)) for (const files of [written, edited]) files.delete(path);
+	// For imported paths without a surviving call, keep Pi's original order.
+	for (const path of read) {
+		if (read.size <= FILES) break;
+		if (!reads.has(path)) read.delete(path);
+	}
+	for (const path of changed) {
+		if (changed.size <= FILES) break;
+		if (changes.has(path)) continue;
+		changed.delete(path);
+		written.delete(path);
+		edited.delete(path);
+	}
 }
 
 /** Characters a summary may have before it is told to shrink: every later request carries it. */
