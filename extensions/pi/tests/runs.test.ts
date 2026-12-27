@@ -117,6 +117,10 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 		const notice = mock.method(options, "onNotice");
 		try {
 			const reply = await call.apply(this, args) as Methods["agent.run"][1];
+			// Release the parent only after the unsupported steer and admission.
+			// An already-ended run must reject steering instead (tested below).
+			assert.equal(reply.run.continues, busy);
+			writeFileSync(join(r.home, "open"), "");
 			await until("the reset notice", () => notice.mock.calls.some(({ arguments: [event] }) =>
 				event.method === "agent.progress" && event.params.id === reply.run.id && !!event.params.resume_at));
 			return reply;
@@ -128,10 +132,27 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	const reset = Math.round(Date.now() / 1000) + 3600;
 	const limits = { rateLimits: { primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: reset }, credits: { hasCredits: false } } };
 	writeFileSync(join(r.home, "codex.limits"), JSON.stringify({ id: 3, result: limits }));
-	writeFileSync(join(r.home, "open"), "");
 	const got = body(await later.finally(() => delayed.mock.restore()));
 	assert.match(got, new RegExp(`^r\\w+ waits for its plan to reset at ${clock(reset)}; its result will arrive as a message\\.`));
 	assert.ok(!delayed.mock.calls.some(({ arguments: [method] }) => method === "agent.wait"), "an already parked run needs no wait slot");
+});
+
+run("a parent finishing just before steering rejects the instruction without a new worker", async (r) => {
+	const { id } = (await r.tool("oms_agents", { action: "ask", task: "FAKE=gate", provider: "codex", background: true })).details;
+	await until("parent working", () => existsSync(join(r.home, "task.codex")));
+	const call = Core.prototype.call;
+	const raced = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.steer") {
+			writeFileSync(join(r.home, "open"), "");
+			assert.equal((await this.call("agent.wait", { id })).run.status, "succeeded");
+		}
+		return call.apply(this, args);
+	});
+	try {
+		await assert.rejects(r.tool("oms_agents", { action: "ask", id, task: "too late", background: true }), /has ended/);
+		assert.ok(!raced.mock.calls.some(({arguments: [method]}) => method === "agent.run"));
+		assert.equal(r.calls().length, 1);
+	} finally { raced.mock.restore(); }
 });
 
 run("a cancellation between steering and fallback never resumes the cancelled writer", async (r) => {
