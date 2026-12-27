@@ -1150,6 +1150,23 @@ isolated amount, even in a long report. It does not establish that the
 calculation ran or that the author endorsed rather than disputed the number.
 For `v07` it is null because the user withdrew the forecast.
 
+A job name containing `forecast.mjs` and a result containing digits were
+also too weak. In [42 scripted Pi runs](evidence/forecast-jobs.jsonl),
+38 met those conditions with a successful status. Twenty of those 38
+were wrappers, a different number, duplicate results or changed source.
+The trial now links the direct command to the returned job ID and saved
+sandbox command, checks source identity separately and records the exact
+safe-integer result on success. Require all three and the expected amount.
+`forecastDays` alone does not certify the script. No task score changes.
+
+Only two controls ran the full forecast. Both reported 360,175,392; their
+results arrived 34.439 and 34.672 s after launch. Neither establishes work
+overlap: the scripted order edit landed within the uncertainty of the first
+rounded second. `orderWork` is a successful source edit or write observed
+via RPC, not a failed call, a patch listing or proof of CPU concurrency.
+The recorded start is job registration, not process start. These controls
+are not evidence of a model deciding to overlap or cancel work.
+
 `strict` preserves the historical oracle. `adjusted` preserves the former
 `passed` calculation. A new `passed` additionally requires a confirmed
 full suite for `v01`, `v04` and `v05`–`v08`, plus regression checks for the

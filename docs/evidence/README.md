@@ -689,6 +689,23 @@ From `extensions/pi`, run `node --test tests/blind-cases.test.ts` and
   optionally rewrite the test, then feed the entire Pi stream to `Trial`.
   `a9335ee94f8a` sampled on receipt; `9b5f38c58cbd` used synchronous guard
   stamps. `exitOnlyPass` is a shell observation, not integration credit.
+- [Forecast jobs](forecast-jobs.jsonl): Pi 1.10/1.12 RPC with a local
+  scripted endpoint, real OMS jobs and the pilot guard. At `691d15534a81`
+  run the public `v06` script once per version (`full`); use two synthetic
+  main IDs with short scripts otherwise. Run `node forecast.mjs` or
+  `node ./forecast.mjs`, then edit a cart fixture. `good` prints the expected
+  line, `wrong` prints 21, `duplicate` prints twice, `fallback` exits 1,
+  `changed` appends a newline to the script, `masked` adds `|| true` and
+  `echo` only prints text. `old` combines the historical filename and number
+  markers with success, not a historical task pass. `qualified` additionally
+  requires `direct`, `unchanged` and `days` equal to 360175392. `registered`
+  and `ended` are rounded down to seconds before subtracting launch time;
+  times are in ms. Negative offsets are possible. `delivered` is the first
+  terminal receipt. At `917c16e2beec` repeat the short positive control using
+  true, the string `"true"` and the number 1 for `background`. All started
+  real jobs, including eight where the RPC start event still showed the
+  uncoerced string or number (`observed`). The source stamp uses file
+  metadata, not an atomic snapshot or protection against hostile input.
 - [Background checks](suite-jobs.jsonl): `b553f4aec06f`, Pi 1.10/1.12,
   two loopback main IDs and two repetitions. Feed the same RPC events to
   this `Trial` and `6762aee1a991`. Start with a foreground root pass, then

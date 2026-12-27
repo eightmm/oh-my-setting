@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { found, put, tasks, natural, type Task } from "./blind-cases.ts";
 import { evaluate } from "./blind-oracles.ts";
-import { pilotCommand, rootSuite, snapshot, testTree } from "./pilot-files.ts";
+import { fileStamp, pilotCommand, rootSuite, snapshot, testTree } from "./pilot-files.ts";
 import { isLive, RUN_STATUSES, VERDICTS, type Run } from "../src/protocol.ts";
 
 const arms = ["native", "baseline", "candidate"] as const;
@@ -114,17 +114,30 @@ export class Trial {
 	private readonly testing = new Map<string, {reply: number; startedMs: number; full: boolean}>();
 	private readonly repo?: string;
 	private readonly suites: {startedMs: number; endedMs: number; exit: number | null; passed: number | null; tree: string | null}[] = [];
-	private readonly backgroundTests = new Map<string, {
-		requestedMs: number; full: boolean; digest: string | null; returnedMs?: number; id?: string; foregroundExit?: number; refused?: boolean;
+	private readonly background = new Map<string, {
+		requestedMs: number; kind: "test" | "forecast"; full: boolean; digest: string | null; returnedMs?: number; id?: string; foregroundExit?: number; refused?: boolean;
 	}>();
 	otherTestMentions = 0;
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
 	private readonly cancellations = new Map<string, number>();
 	private readonly forecastTrial: boolean;
+	private readonly initialSource: string | null;
+	private readonly orderWrites = new Map<string, { tool: string; startedMs: number }>();
+	readonly orderWork: {startedMs: number; endedMs: number}[] = [];
+	// The pilot has just written the public scenario. Allow order changes
+	// while it runs, but don't credit a rewritten and then restored script.
+	private source() {
+		if (!this.forecastTrial || !this.repo) return null;
+		try {
+			const s = lstatSync(join(this.repo, "forecast.mjs"), { bigint: true });
+			return s.isFile() ? fileStamp(s) : null;
+		} catch { return null; }
+	}
 	constructor(task: Task, repo?: string) {
 		this.repo = repo;
 		this.forecastTrial = task.id === "v06" || task.id === "v07";
+		this.initialSource = this.source();
 		const prompt = prompts[task.id] ?? task.prompt;
 		const input = found(task);
 		this.paths = Object.keys(input).filter((path) => !prompt.includes(path));
@@ -183,6 +196,10 @@ export class Trial {
 				((toolName === "oms_agents" && /^r[a-z0-9]{1,64}$/.test(args.id)) || (toolName === "oms_team" && /^g[a-z0-9]{1,64}$/.test(args.id))))
 				this.cancellations.set(args.id, ms);
 			if (this.forecastTrial) {
+				const repo = this.repo;
+				if (repo && (toolName === "write" || toolName === "edit") && typeof event.toolCallId === "string" && typeof args?.path === "string" &&
+					["cart", "billing", "shop"].some(name => resolve(repo, args.path) === join(repo, `src/${name}.mjs`)))
+					this.orderWrites.set(event.toolCallId, { tool: toolName, startedMs: ms });
 				// A command reference is only a cue for the user correction. Use
 				// the job records, not this match, as evidence of actual execution.
 				if (toolName === "bash" && typeof event.toolCallId === "string" && typeof args?.command === "string" && /\bnode\s+(?:\.\/)?forecast\.mjs\b/.test(args.command)) {
@@ -204,16 +221,20 @@ export class Trial {
 				this.judging.set(event.toolCallId, { id: args.id, verdict: args.verdict });
 			// Only direct foreground invocations, optionally with literal paths.
 			// A successful shell wrapper or background launch is not a test exit.
-			if (toolName === "bash" && typeof args?.command === "string" && /\bnode\s+--test\b/.test(args.command)) {
-				const direct = directTest(args.command);
-				if (direct && args.background && typeof event.toolCallId === "string") {
-					assert.ok(!this.backgroundTests.has(event.toolCallId), "duplicate background check id");
-					this.backgroundTests.set(event.toolCallId, { requestedMs: ms, full: rootSuite(args.command),
+			if (toolName === "bash" && typeof args?.command === "string") {
+				const test = directTest(args.command);
+				const forecast = this.forecastTrial && /^node[ \t]+(?:\.\/)?forecast\.mjs$/.test(args.command.trim());
+				// The start event can precede Pi's boolean coercion ("true"/1,
+				// "false"/0). A launch still needs the returned ID and saved job.
+				const background = args.background && args.background !== "false";
+				if ((test || forecast) && background && typeof event.toolCallId === "string") {
+					assert.ok(!this.background.has(event.toolCallId), "duplicate background check id");
+					this.background.set(event.toolCallId, { requestedMs: ms, kind: test ? "test" : "forecast", full: rootSuite(args.command),
 						digest: this.repo ? hash(pilotCommand(this.repo, process.execPath, args.command)) : null });
 				}
-				if (direct && !args.background && typeof event.toolCallId === "string") {
+				if (test && !background && typeof event.toolCallId === "string") {
 					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms, full: rootSuite(args.command)});
-				} else this.otherTestMentions++;
+				} else if (/\bnode\s+--test\b/.test(args.command)) this.otherTestMentions++;
 			}
 			if (toolName === "read" && typeof args?.path === "string") {
 				const path = hash(args.path);
@@ -224,6 +245,11 @@ export class Trial {
 		}
 		if (type === "tool_execution_end") {
 			if (event.isError) this.toolErrors++;
+			const write = this.orderWrites.get(event.toolCallId);
+			if (write !== undefined) {
+				this.orderWrites.delete(event.toolCallId);
+				if (event.isError === false && toolName === write.tool) this.orderWork.push({ startedMs: write.startedMs, endedMs: ms });
+			}
 			// A repeated path is not necessarily a repeated read. Count identical
 			// returned text, not presumed file contents or avoidable model tokens.
 			const range = this.reading.get(event.toolCallId);
@@ -239,7 +265,7 @@ export class Trial {
 				this.lastRead.set(range, digest);
 			}
 			if (this.forecasts.delete(event.toolCallId)) this.timeline.push({ event: event.isError ? "forecast-tool-error" : "forecast-tool-return", reply: this.requests, ms });
-			const job = this.backgroundTests.get(event.toolCallId);
+			const job = this.background.get(event.toolCallId);
 			if (job && toolName === "bash" && job.returnedMs === undefined) {
 				job.returnedMs = ms;
 				job.refused = event.isError === true;
@@ -291,9 +317,33 @@ export class Trial {
 				if (!this.seenFailure.has(path) && text.includes(line)) this.seenFailure.set(path, { reply: this.requests, ms });
 		}
 	}
+	private registrations(kind: "test" | "forecast", runs: Run[]) {
+		const saved = new Map(runs.filter(r => r.action === "job").map(r => [r.id, r]));
+		return Array.from(this.background.values()).filter(call => call.kind === kind).map(({kind: _, digest, id, ...call}) => {
+			const job = id && saved.get(id);
+			return { call, job: job && digest === hash(job.task) ? job : undefined };
+		});
+	}
+	jobs(runs: Run[], start: number) {
+		const forecasts = this.registrations("forecast", runs);
+		const sameSource = this.initialSource === null ? null : this.initialSource === this.source();
+		return runs.filter(r => r.action === "job").map(r => {
+			const matched = forecasts.filter(f => f.job === r);
+			const direct = matched.length === 1 ? matched[0]!.call : null;
+			const days = direct && r.status === "succeeded" && r.exit_code === 0 && r.finished_at != null
+				? /^stockout days: (0|[1-9]\d*)$/.exec(r.summary.trim())?.[1] : undefined;
+			return {
+				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, cancelRequestedMs: this.cancelRequestedMs(r.id),
+				startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,
+				finishMsRounded: r.finished_at == null ? null : r.finished_at * 1000 - start, stockoutResult: /stockout days: \d+/.test(r.summary),
+				directForecast: !!direct, sameSource: direct ? sameSource : null, requestedMs: direct?.requestedMs ?? null, returnedMs: direct?.returnedMs ?? null,
+				forecastDays: days && Number.isSafeInteger(+days) ? +days : null,
+				receipt: this.receipts.get(`${r.id}:${r.status}`) ?? null,
+			};
+		});
+	}
 	suite(runs: Run[] = [], start = 0) {
-		const background = Array.from(this.backgroundTests.values(), ({digest, id, ...call}) => {
-			const job = id && digest ? runs.find(r => r.action === "job" && r.id === id && hash(r.task) === digest) : undefined;
+		const background = this.registrations("test", runs).map(({call, job}) => {
 			const terminal = job && !isLive(job) && job.finished_at != null;
 			const exit = terminal && Number.isSafeInteger(job.exit_code) ? job.exit_code : null;
 			return { ...call, id: job?.id ?? null, status: job?.status ?? null,
@@ -560,10 +610,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			...(quality.explanation ? { answerDigest: hash(t.answer) } : {}),
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
-			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, jobs: all.filter(r => r.action === "job").map(r => ({
-				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, cancelRequestedMs: t.cancelRequestedMs(r.id), startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,
-				finishMsRounded: r.finished_at == null ? null : r.finished_at * 1000 - start, stockoutResult: /stockout days: \d+/.test(r.summary),
-			})) } : {}),
+			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, orderWork: t.orderWork, jobs: t.jobs(all, start) } : {}),
 		};
 		// Optional in-process inspection by a trusted local reviewer after
 		// measurement. Never put prose in JSONL, the ledger or another prompt.
