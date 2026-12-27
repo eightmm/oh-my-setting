@@ -476,10 +476,7 @@ for (const [outcome, verify] of [["failed", "exit 6"], ["passed", "grep -q chang
 	});
 }
 
-run("a lost core interrupts its runs once and the next call starts another", async (r) => {
-	await r.tool("oms_agents", { action: "ask", task: "FAKE=hang", background: true });
-	const pid = join(r.home, "detached");
-	await until("worker", () => existsSync(pid) && readFileSync(pid, "utf8").endsWith("\n"));
+function crashCore() {
 	// OMS_TEST_BIN may be a renamed release. Never signal by process name.
 	const children = readFileSync(`/proc/self/task/${process.pid}/children`, "utf8").trim().split(/\s+/);
 	const exe = realpathSync(binary);
@@ -499,6 +496,25 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 	assert.equal(realpathSync(`/proc/${core}/exe`), exe);
 	assert.equal(start(), ticks);
 	process.kill(core, "SIGKILL");
+}
+
+run("a lost core without workers reconnects for the turn receipt alone", async (r) => {
+	await r.emit("before_agent_start", { prompt: "check", messageType: "user" });
+	await r.emit("turn_start", { timestamp: Date.now() });
+	crashCore();
+	await until("core exit", () => r.notes.some(note => /core stopped \(SIGKILL\)/.test(note)));
+	await r.emit("turn_end", { messageEntryId: "end", outcome: "completed", toolResults: [], message: {
+		role: "assistant", provider: "local", model: "small", usage: { input: 23, output: 4, cacheRead: 0, cacheWrite: 0 },
+	} });
+	const rows = readFileSync(join(r.home, ".local/state/oms/usage/runs.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+	assert.deepEqual(rows.filter(row => row.row === "turn").map(row => row.usage?.input_tokens), [23]);
+});
+
+run("a lost core interrupts its runs once and the next call starts another", async (r) => {
+	await r.tool("oms_agents", { action: "ask", task: "FAKE=hang", background: true });
+	const pid = join(r.home, "detached");
+	await until("worker", () => existsSync(pid) && readFileSync(pid, "utf8").endsWith("\n"));
+	crashCore();
 	await until("message", () => r.messages.length > 0);
 	assert.match(r.messages[0]?.message.content, /interrupted/);
 	assert.match(r.notes[0] ?? "", /core stopped \(SIGKILL\)/);

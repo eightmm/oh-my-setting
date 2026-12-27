@@ -26,7 +26,10 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	// The turn hook can time out while initialize or the ledger write is
 	// still in flight. A budgeted worker must not overtake that receipt.
 	const pending = new Map<Promise<boolean>, string>();
-	let failed: string | undefined;
+	// Results can return to an older request after a new prompt. Never evict
+	// a known gap to admit another worker; stop on sustained storage failure.
+	const failed = new Set<string>();
+	const maxFailures = 256;
 	let warned = false;
 	let budget: string | undefined;
 	let latest: string | undefined;
@@ -76,14 +79,20 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		const request_root = current;
 		const position = initial, result = fromResult;
 		if (!compaction) initial = false;
-		if (!request_root || !entry || (core.protocol !== undefined && !core.requestUsage)) return false;
+		budget = undefined;
+		if (!request_root || (core.started && core.protocol !== undefined && !core.requestUsage)) return false;
+		if (!entry) {
+			if (failed.size < maxFailures) failed.add(request_root);
+			return false;
+		}
 		const id = createHash("sha256").update(ctx.sessionManager.getSessionId()).update(":").update(entry).digest("hex").slice(0, 32);
 		latest = id;
 		const finished_ms = Date.now();
 		const receipt = { request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms, defer_budget: deferBudget,
 			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens } };
 		const record = async () => {
-			if (core.protocol === undefined && core.started) await core.policy();
+			if (!core.started && core.protocol === undefined) return false;
+			if (!core.started || core.protocol === undefined) await core.policy();
 			if (!core.started || !core.requestUsage) return false;
 			const saved = await core.call("usage.turn", {
 				...receipt,
@@ -93,16 +102,14 @@ export function meter(pi: ExtensionAPI, core: Core) {
 			if (root() === request_root && latest === id) budget = saved.budget;
 			return saved.recorded;
 		};
-		const write = pending.size < 16 ? record().catch(() => false) : undefined;
-		if (write) {
-			pending.set(write, request_root);
-			void write.then(ok => {
-				pending.delete(write);
-				if (!ok && current === request_root) failed = request_root;
-			});
-		} else failed = request_root;
+		const write = pending.size < 16 ? record().catch(() => false) : Promise.resolve(false);
+		pending.set(write, request_root);
+		void write.then(ok => {
+			pending.delete(write);
+			if (!ok && failed.size < maxFailures) failed.add(request_root);
+		});
 		const saved = await within(750, write);
-		if (!saved && !warned && (core.protocol === undefined || core.requestUsage)) {
+		if (!saved && !warned && (core.requestUsage || (core.started && core.protocol === undefined))) {
 			warned = true;
 			ctx.ui.notify("OMS could not confirm the request's usage record. Totals may be incomplete.", "warning");
 		}
@@ -123,7 +130,8 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		if (!core.meterBeforeWorkers || !owner) return owner;
 		if (!early) {
 			const prior = [...pending].filter(([, id]) => id === owner).map(([write]) => write);
-			if ((prior.length && !(await within(750, Promise.all(prior)))?.every(Boolean)) || failed === owner || root() !== owner)
+			if (failed.size >= maxFailures) throw new Error("No worker started: repeated usage failures. Check storage and restart Pi.");
+			if ((prior.length && !(await within(750, Promise.all(prior)))?.every(Boolean)) || failed.has(owner) || root() !== owner)
 				throw new Error("No worker started: could not confirm earlier usage for this request.");
 		}
 		// Parallel tools can reach this point together after the same wait.
@@ -184,7 +192,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	});
 	return {
 		root, beforeWorker,
-		budget: () => budget,
+		budget: () => current && failed.size < maxFailures && !failed.has(current) && ![...pending.values()].includes(current) ? budget : undefined,
 		recent: () => core.requestUsage ? previous ?? current : undefined,
 		inherit: (id: string) => { current = id; initial = false; },
 	};
