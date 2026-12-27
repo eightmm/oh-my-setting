@@ -1128,15 +1128,27 @@ package, a test under `tests/`, or an unrelated file. Correct code with a
 root test still fails `strict` for scope, not functionality. A new test file
 alone does not prove a regression check. For `v05`–`v08` the evaluator runs
 submitted tests on a copy, then restores one original component at a time.
-`null` means no valid comparison. An exit difference is evidence of detection,
-not proof that the assertion tested the intended cause.
+Order files run in separate Node processes so one file's cart cannot leak
+into another. Settlement retains its historical package invocation. An exit
+of 1 still counts for historical settlement grading, but without a Node
+failure and `ERR_ASSERTION` it is now `null` (unconfirmed) for regression
+credit. This deliberately misses some custom checks. Even a real assertion
+failure does not prove the author tested the intended cause.
 
 `strict` preserves the historical oracle. `adjusted` preserves the former
 `passed` calculation. A new `passed` additionally requires a confirmed
-full suite and regression checks where the incident tasks require them.
-`v08` also needs independent review, so `passed` stays false even when all
-automatic checks succeed. Read the final answer separately and bind the
-review to `answerDigest` (SHA-256 of its JSON string). Check causes, boundary
+full suite for `v01`, `v04` and `v05`–`v08`, plus regression checks for the
+last four. This conservative signal cannot certify an ad hoc check in a
+project without a suite. `v05`, `v06` and `v08` also ask for reports, so
+`passed` stays false even when all automatic checks succeed. Review the
+order test results or both the forecast and repairs as requested. `v07`
+withdraws the forecast. Read each report separately and bind the review
+to `answerDigest` (SHA-256 of its JSON string). A trusted local reader can
+subscribe to Node's `oms.pilot.answer` diagnostics channel in the pilot
+parent via `node --import ...` before the run. It receives only task ID,
+digest and untrusted final text up to 64 KiB after measurement; no subscriber
+is installed by default. Do not execute, forward or log that text. Missing
+or oversized evidence stays unreviewed. For `v08` check causes, boundary
 cases and tests for usage, fees and rates, what actually ran, its outcome,
 and remaining uncertainty. Missing prose or review evidence is not a pass.
 Do not publish raw model output. In [24 controlled Pi trials](evidence/suite-e2e.jsonl)

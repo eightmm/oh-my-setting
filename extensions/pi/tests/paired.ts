@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -353,10 +354,8 @@ export function trialTotal(main: {input: number; output: number} | null, workers
 // An independent reader, not a word count, must verify settlement prose.
 export function fulfillment(quality: Awaited<ReturnType<typeof evaluate>>["quality"], eligible: boolean, verifiedMs: number | null) {
 	if (!eligible) return "failed";
-	if (quality.catchesOriginal) {
-		if (verifiedMs === null) return "suite_unconfirmed";
-		if (!Object.values(quality.catchesOriginal).every(caught => caught === true)) return "regression_unconfirmed";
-	}
+	if (quality.suiteRequired && verifiedMs === null) return "suite_unconfirmed";
+	if (quality.catchesOriginal && !Object.values(quality.catchesOriginal).every(caught => caught === true)) return "regression_unconfirmed";
 	return quality.explanation ?? "graded";
 }
 
@@ -505,7 +504,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		// compaction cannot be silently folded into a complete pilot total.
 		const total = revision && (!ledger || ledger.summary.turns !== t.requests || ledger.summary.compactions !== 0)
 			? null : trialTotal(main, workers, ledger);
-		return {
+		const row = {
 			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, adjusted, completion, passed: completion === "graded", error, issues: issues.length,
 			mainModels: Object.fromEntries(t.mainModels), unidentifiedReplies: t.unidentifiedReplies,
 			...(!main && observedMain ? {observedMain} : {}),
@@ -518,13 +517,19 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, incidentLines: Object.fromEntries(t.incidents())} : {}),
 			firstIncidentMs: t.firstEvidenceMs(),
-			...(task.id === "v08" ? { answerDigest: hash(t.answer), contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
+			...(quality.explanation ? { answerDigest: hash(t.answer) } : {}),
+			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
 			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, jobs: all.filter(r => r.action === "job").map(r => ({
 				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, cancelRequestedMs: t.cancelRequestedMs(r.id), startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,
 				finishMsRounded: r.finished_at == null ? null : r.finished_at * 1000 - start, stockoutResult: /stockout days: \d+/.test(r.summary),
 			})) } : {}),
 		};
+		// Optional in-process inspection by a trusted local reviewer after
+		// measurement. Never put prose in JSONL, the ledger or another prompt.
+		if (row.answerDigest && Buffer.byteLength(t.answer) <= 64 << 10)
+			channel("oms.pilot.answer").publish({ task: task.id, answerDigest: row.answerDigest, answer: t.answer });
+		return row;
 	} finally {
 		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 	}

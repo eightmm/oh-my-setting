@@ -322,9 +322,40 @@ test("an added but empty order suite cannot earn regression credit", async () =>
 			assert.deepEqual(problems, [], "old grade checks only for a test file");
 			assert.deepEqual(quality.catchesOriginal, Object.fromEntries(names.map(n => [n, works])));
 			assert.equal(fulfillment(quality, true, null), "suite_unconfirmed");
-			assert.equal(fulfillment(quality, true, 100), works ? "graded" : "regression_unconfirmed");
+			const report = id === "v07" ? "graded" : right.answer ? "needs_review" : "missing";
+			assert.equal(fulfillment(quality, true, 100), works ? report : "regression_unconfirmed");
 		}
 	}
+});
+
+test("an explicit request to test is not fulfilled by the grader running the reference check", async () => {
+	for (const id of ["v01", "v04"]) {
+		const task = natural.find(t => t.id === id)!;
+		const right = oracles[id]!.right;
+		const {quality, problems} = await evaluate(task, applied(found(task), right.files), right.answer ?? "");
+		assert.deepEqual(problems, []);
+		assert.equal(fulfillment(quality, true, null), "suite_unconfirmed");
+	}
+});
+
+test("order test modules get separate shopping carts as in node --test", async () => {
+	const task = natural.find(t => t.id === "v05")!;
+	const files = applied(found(task), oracles.v05!.right.files);
+	for (const name of ["a", "b"]) files[`tests/${name}.test.mjs`] = `import {buy} from '../src/shop.mjs';
+		import assert from 'node:assert/strict'; assert.deepEqual(buy('ann', 'pen'), [{sku:'pen',qty:1}]);`;
+	const {quality} = await evaluate(task, files, "검사 성공");
+	assert.deepEqual(quality.catchesOriginal, {cart:true, billing:true, comments:true});
+	assert.equal(fulfillment(quality, true, 100), "needs_review");
+});
+
+test("an abrupt exit with code one does not prove the regression was asserted", async () => {
+	const task = natural.find(t => t.id === "v08")!;
+	const files = applied(found(task), oracles.v08!.right.files);
+	files["packages/fees/edge.test.mjs"] = `import {shares} from './index.mjs'; if (shares(-1,[1,1])[0] !== -1) process.exit(1);`;
+	const {quality, problems} = await evaluate(task, files, "검사");
+	assert.deepEqual(problems, [], "historical exit-only score");
+	assert.deepEqual(quality.catchesOriginal, {usage:true, fees:null, rates:true});
+	assert.equal(fulfillment(quality, true, 100), "regression_unconfirmed");
 });
 
 test("the main is not a fixed model and omitted response identities stay unknown", () => {

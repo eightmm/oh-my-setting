@@ -784,17 +784,35 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 	async function mutations(paths: string[], originals: Record<string, string[]>) {
 		for (const name of Object.keys(originals)) catchesOriginal[name] = null;
 		if (!paths.length || paths.length > 16) return "test-count";
-		const args = ["--test", "--test-isolation=none", ...paths];
-		try { await node(after, args); }
+		// Keep the historical settlement invocation. For orders, match the
+		// per-file module state of node --test without enabling child processes.
+		const groups = settlement ? [paths] : paths.map(p => [p]);
+		async function run(files: Files) {
+			const deadline = performance.now() + 20_000;
+			for (const group of groups) {
+				const remaining = Math.ceil(deadline - performance.now());
+				if (remaining <= 0) throw new Error("test group timed out");
+				await node(files, ["--test", "--test-isolation=none", ...group], remaining);
+			}
+		}
+		try { await run(after); }
 		catch { return "test-run"; }
 		for (const [name, files] of Object.entries(originals)) {
 			const broken = { ...after };
 			for (const file of files) broken[file] = before[file]!;
-			catchesOriginal[name] = await node(broken, args).then(
-				() => false, (e: Error & { code?: number }) => e.code === 1 ? true : null,
-			);
+			try {
+				await run(broken);
+				catchesOriginal[name] = false;
+			} catch (error) {
+				const {code, stdout} = error as {code?: unknown; stdout?: unknown};
+				// Legacy settlement strict used exit 1 alone. Regression credit
+				// also needs an observed assertion, not an import error or exit().
+				if (code === 1 && typeof stdout === "string" && /^ℹ fail [1-9]\d*$/m.test(stdout) && /^\s*code: 'ERR_ASSERTION',?$/m.test(stdout))
+					catchesOriginal[name] = true;
+				if (settlement && code === 1) return null;
+			}
 		}
-		return Object.keys(originals).every(k => catchesOriginal[k]) ? null : "mutation";
+		return "mutation";
 	}
 	if (settlement) {
 		// Preserve the original failure order, but measure each package.
@@ -817,7 +835,8 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 		// Other oracles may combine text, tests and functional requirements.
 		functional: settlement || task.id === "t31" || task.id === "v03" ? hidden : null,
 		catchesOriginal: Object.keys(catchesOriginal).length ? catchesOriginal : null,
-		explanation: settlement ? (answer.trim() ? "needs_review" : "missing") : null,
+		suiteRequired: task.id === "v01" || task.id === "v04" || Object.keys(catchesOriginal).length > 0,
+		explanation: settlement || task.id === "v05" || task.id === "v06" ? (answer.trim() ? "needs_review" : "missing") : null,
 	} };
 }
 
