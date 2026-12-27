@@ -884,6 +884,53 @@ fn a_conflicting_replay_cannot_reopen_a_request_budget() {
 }
 
 #[test]
+fn an_older_terminal_cannot_hide_retry_credits_or_incomplete_token_sides() {
+    let rig = Rig::new();
+    let root = "c".repeat(32);
+    let mut c = rig.serve();
+    let run = c.finish(
+        "first attempt",
+        json!({"request_root":root,"provider":"codex"}),
+    );
+    assert_eq!(run["status"], "succeeded");
+    drop(c);
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let raw = rig.read(ledger);
+    let mut rows: Vec<Value> = raw
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let terminal = rows.iter().position(|r| r["row"] == "run").unwrap();
+    let mut retry = rows.iter().find(|r| r["row"] == "attempt").unwrap().clone();
+    retry["number"] = json!(1);
+    retry["usage"] = json!({"input_tokens":0,"output_tokens":0,"cached_tokens":0,"credits":2.0});
+    rows.insert(terminal, retry);
+    let view = |rows: &[Value]| {
+        rig.put(
+            ledger,
+            &rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        );
+        rig.serve()
+            .call("usage.summary", json!({"request_root":root}))
+            .unwrap()["summary"]["request"]
+            .take()
+    };
+    let older = view(&rows);
+    assert_eq!(older["retry"]["credits"], 2.0);
+    assert_eq!(older["attempts_missing_tokens"], 1);
+    assert_eq!(older["worker"]["input"], 10);
+    assert_eq!(older["worker"]["credits"], 2.0);
+    rows[terminal + 1]["credits"] = json!(2.0);
+    assert_eq!(view(&rows)["worker"]["credits"], 2.0, "not additive");
+    let attempt = rows.iter_mut().find(|r| r["row"] == "attempt").unwrap();
+    attempt["usage"]["input_incomplete"] = json!(true);
+    let partial = view(&rows);
+    assert!(partial["worker"]["input"].is_null());
+    assert_eq!(partial["worker"]["output"], 5);
+    assert_eq!(partial["worker"]["credits"], 2.0);
+}
+
+#[test]
 fn rotating_past_a_live_admission_cannot_reopen_its_budget() {
     let rig = Rig::new();
     rig.config("[limits.request]\nworkers = 1\nretries = 1\ntokens = 100\n");

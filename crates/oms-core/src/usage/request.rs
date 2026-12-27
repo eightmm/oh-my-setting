@@ -453,20 +453,37 @@ fn reported(r: &super::Ran, subtotal: Option<Usage>) -> Usage {
     let Some(observed) = subtotal else {
         return terminal;
     };
-    if observed.input_tokens <= r.input_tokens && observed.output_tokens <= r.output_tokens {
-        return terminal;
-    }
-    if observed.input_tokens >= r.input_tokens && observed.output_tokens >= r.output_tokens {
-        return observed;
-    }
-    // Neither covers the other. Retain lower bounds for admission but
-    // don't present them or a mixture of cache counts as an exact report.
+    // Credit-only retries and saturated counters need not change either
+    // token count. Keep the larger observed credit subtotal, never their sum.
+    let credits = r
+        .credits
+        .into_iter()
+        .chain(observed.credits)
+        .reduce(f64::max);
+    let input_incomplete = r.input_incomplete || observed.input_incomplete;
+    let output_incomplete = r.output_incomplete || observed.output_incomplete;
+    let covering = if observed.input_tokens <= r.input_tokens
+        && observed.output_tokens <= r.output_tokens
+    {
+        terminal
+    } else if observed.input_tokens >= r.input_tokens && observed.output_tokens >= r.output_tokens {
+        observed
+    } else {
+        // Neither covers the other. Retain lower bounds for admission only.
+        return Usage {
+            input_tokens: r.input_tokens.max(observed.input_tokens),
+            output_tokens: r.output_tokens.max(observed.output_tokens),
+            input_incomplete: true,
+            output_incomplete: true,
+            credits,
+            ..Usage::default()
+        };
+    };
     Usage {
-        input_tokens: r.input_tokens.max(observed.input_tokens),
-        output_tokens: r.output_tokens.max(observed.output_tokens),
-        input_incomplete: true,
-        output_incomplete: true,
-        ..Usage::default()
+        credits,
+        input_incomplete,
+        output_incomplete,
+        ..covering
     }
 }
 
