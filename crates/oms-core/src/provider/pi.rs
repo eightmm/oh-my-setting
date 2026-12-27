@@ -925,7 +925,7 @@ fn parse_gauges(body: &str) -> Option<Load> {
                     _ if escaped => escaped = false,
                     b'\\' if quoted => escaped = true,
                     b'"' => quoted = !quoted,
-                    b'#' if !quoted => {
+                    b'#' if !quoted && rest[..i].ends_with([' ', '\t']) => {
                         rest = &rest[..i];
                         break;
                     }
@@ -1520,6 +1520,7 @@ vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
             .unwrap()
         };
         // A counter exemplar describes one observation, not the sample.
+        assert_eq!(parse_gauges("vllm:num_requests_waiting 1#bad"), None);
         for labels in ["", r#"{engine="0",model_name="a\" # b}"}"#] {
             let scrape = |stamp: &str| {
                 format!(r#"vllm:generation_tokens_total{labels} 45{stamp} # {{trace_id="x"}} 1"#)

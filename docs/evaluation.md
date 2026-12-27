@@ -1074,6 +1074,14 @@ asymptotic complexity, full coverage or language quality. See the
 [separate pilot timings](evidence/README.md#settlement-discrepancies).
 These opt-in cases are not part of the 180-cell plan.
 
+Paired results keep two different read counts. `repeatedReads` counts a
+second or later main `read` call on the same literal path. `sameReadResults`
+counts only successful text replies matching the preceding successful text
+reply for the same path, offset and limit. `sameReadBytes` counts those UTF-8
+bytes without persisting text. Calls are joined to replies by tool-call ID.
+These counts exclude shell and worker reads and say nothing about whether
+rechecking a result was necessary. Older rows lack the second measurement.
+
 For the separate B8 comparison, preview its complete matrix **offline** from
 `extensions/pi`. Do not add rows from the older 60-case pilot. Four families
 have three selected fixtures plus one reserved fixture each. The fixtures are
