@@ -11,7 +11,7 @@ use crate::{
     config::Config,
     process::{self, Spec},
     scrub,
-    store::{Store, plain_id, private_dir, write_atomic},
+    store::{Store, plain_id, private_dir, stamp, write_atomic},
     types::{Failure, FailureKind, Result},
 };
 use serde::{Deserialize, Serialize};
@@ -85,10 +85,6 @@ pub struct Row {
     /// Invalidates an earlier digest even if the writer restored size and mtime.
     #[serde(default)]
     local_stamp: Option<(u64, u64, i64, i64)>,
-}
-
-fn stamp(m: &fs::Metadata) -> (u64, u64, i64, i64) {
-    (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
 }
 
 impl Row {

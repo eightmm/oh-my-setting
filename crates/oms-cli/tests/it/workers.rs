@@ -1568,7 +1568,21 @@ fn a_review_page_never_offers_an_unreadable_tail_as_complete() {
     rig.put(&file, &line.repeat(100));
     assert!(page(&mut c, 2).is_err());
     assert!(page(&mut c, 1).unwrap()["next_page"].is_null());
-    let path = rig.home.join(file);
+    // Same-size rewrite moves a byte across the page boundary. A cursor
+    // keyed only by page or mtime would silently lose the first character.
+    let path = rig.home.join(&file);
+    let earlier = format!("{}diff\tA\tlong\ndiff\tA\tx\n", line.repeat(99));
+    let later = format!("{}diff\tA\tlon\ndiff\tA\txx\n", line.repeat(99));
+    rig.put(&file, &earlier);
+    let old = fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(page(&mut c, 1).unwrap()["next_page"], 2);
+    rig.put(&file, &later);
+    fs::File::open(&path).unwrap().set_modified(old).unwrap();
+    assert_eq!(page(&mut c, 2).unwrap()["text"], "diff\tA\txx\n");
+    assert_eq!(page(&mut c, 1).unwrap()["next_page"], 2);
+    fs::remove_file(&path).unwrap();
+    rig.put(&file, &earlier);
+    assert_eq!(page(&mut c, 2).unwrap()["text"], "diff\tA\tx\n");
     fs::OpenOptions::new()
         .write(true)
         .open(&path)

@@ -12,7 +12,10 @@ use std::{
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 /// How long ago a file was last written; none when nobody can tell.
@@ -44,6 +47,21 @@ const EVENTS_RESERVE: u64 = 64 * 1024;
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    next_review: Arc<Mutex<Option<ReviewPage>>>,
+}
+
+/// A file's identity and last inode change, even if size and mtime were restored.
+pub(crate) fn stamp(m: &fs::Metadata) -> (u64, u64, i64, i64) {
+    (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+}
+
+/// One cursor, not a file index. Never hold the mutex during I/O.
+struct ReviewPage {
+    id: String,
+    page: usize,
+    stamp: (u64, u64, i64, i64),
+    size: u64,
+    offset: u64,
 }
 
 /// Remove the marker while still holding its lock. A crashed process leaves
@@ -153,7 +171,10 @@ impl Store {
         ] {
             private_dir(&state.join(dir))?;
         }
-        Ok(Self { root: state.into() })
+        Ok(Self {
+            root: state.into(),
+            next_review: Arc::default(),
+        })
     }
 
     /// Sortable by creation time and unique across processes.
@@ -338,7 +359,7 @@ impl Store {
         let file = self.checked(id)?.join("review.txt");
         let flags =
             OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
-        let file = rustix::fs::open(file, flags, Mode::empty())
+        let mut file = rustix::fs::open(file, flags, Mode::empty())
             .map(fs::File::from)
             .map_err(|e| Failure::invalid(format!("no review files for {id}: {e}")))?;
         let meta = file.metadata()?;
@@ -347,9 +368,22 @@ impl Store {
                 "expected a regular review file list up to 32 MiB",
             ));
         }
-        let mut input = BufReader::new(file.take(REVIEW_BYTES as u64));
-        // Don't copy or decode every preceding page to return the next 100 lines.
-        for _ in 0..(page - 1) * PER_PAGE {
+        let version = stamp(&meta);
+        let offset = crate::runs::lock(&self.next_review)
+            .as_ref()
+            .filter(|c| c.id == id && c.page == page && c.stamp == version && c.size == meta.len())
+            .map(|c| c.offset);
+        if let Some(at) = offset {
+            file.seek(SeekFrom::Start(at))?;
+        }
+        let mut input = BufReader::new(&file).take(meta.len() - offset.unwrap_or(0));
+        // With no matching cursor, skip earlier pages without copying their lines.
+        let skip = if offset.is_some() {
+            0
+        } else {
+            (page - 1) * PER_PAGE
+        };
+        for _ in 0..skip {
             if input.skip_until(b'\n')? == 0 {
                 return Err(Failure::invalid("no such page of review files"));
             }
@@ -369,6 +403,19 @@ impl Store {
         let more = !input.fill_buf()?.is_empty();
         if more && page == PAGES {
             return Err(Failure::invalid("review file list exceeds 100000 files"));
+        }
+        let after = file.metadata()?;
+        if stamp(&after) != version || after.len() != meta.len() {
+            return Err(Failure::invalid("review file list changed while reading"));
+        }
+        if more {
+            *crate::runs::lock(&self.next_review) = Some(ReviewPage {
+                id: id.into(),
+                page: page + 1,
+                stamp: version,
+                size: meta.len(),
+                offset: meta.len() - input.limit(),
+            });
         }
         Ok((text, more.then_some(page + 1)))
     }
@@ -1443,6 +1490,7 @@ mod tests {
     fn allocation_reports_storage_failure_instead_of_exhausting_collision_retries() {
         let store = Store {
             root: std::env::current_exe().unwrap(),
+            next_review: Arc::default(),
         };
         let reason = fs::metadata(store.dir("missing")).unwrap_err().to_string();
         for error in [
