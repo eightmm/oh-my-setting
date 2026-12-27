@@ -561,6 +561,25 @@ From `extensions/pi`, run `node --test tests/blind-cases.test.ts` and
   optionally rewrite the test, then feed the entire Pi stream to `Trial`.
   `a9335ee94f8a` sampled on receipt; `9b5f38c58cbd` used synchronous guard
   stamps. `exitOnlyPass` is a shell observation, not integration credit.
+- [Background checks](suite-jobs.jsonl): `b553f4aec06f`, Pi 1.10/1.12,
+  two loopback main IDs and two repetitions. Feed the same RPC events to
+  this `Trial` and `6762aee1a991`. Start with a foreground root pass, then
+  request a background root pass (`green`) or a missing test file (`failed`).
+  `again` and `repair` repeat those paths with a fresh foreground root suite
+  after delivery. `only` and `empty` have just the background job, with one
+  test or none. Times in ms from the prompt: `requested`/`returned` are the
+  tool events; `registered`/`ended` are recorded job times rounded down to
+  seconds, possibly negative at the first boundary. Registration is not an
+  OS process-start timestamp. `delivered` is the first matching receipt;
+  `tests` requires success and a complete positive spec footer. `verified`
+  is the integration time or null. No elapsed-time comparison between builds.
+- [Worker checks](suite-workers.jsonl): fake Codex `FAKE=edit`, isolated
+  write, no application. Two runs per case on each of Node 18.19.1 (TAP)
+  and 26.15.0 (spec) in disposable homes. Ask for `node --test`, optionally
+  with a literal file (`subset`); vary the suite to fail or be empty, mask
+  failure with `|| true`, or prefix the command with `echo`. `verified` is
+  the saved shell outcome; `passed` is the positive test count or null.
+  No raw commands, output tails or patch contents in trial rows.
 - [End to end](suite-e2e.jsonl): run the three arms with the same guard,
   isolated temporary HOME and the loopback server from `tests/rig.ts`.
   A scripted responder writes the settlement reference files, returns a
