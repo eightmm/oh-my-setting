@@ -929,6 +929,21 @@ async function userTurn(r: Rig, prompt: string, goal: object, end: object = {}):
 	return said;
 }
 
+run("a stalled repository cannot erase the goal and stop rule at compaction", async (r) => {
+	await r.tool("oms_goal", { action: "set", objective: "finish checks", criteria: [{ text: "review" }], stop_when: "never upload" });
+	const call = Core.prototype.call;
+	const slow = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "workspace.status") return new Promise<never>(() => {});
+		return call.apply(this, args);
+	});
+	try {
+		await r.emit("session_compact", { compactionEntry: { id: "slow", summary: "Pi summary", timestamp: new Date(42).toISOString() } });
+		const messages = [{ role: "compactionSummary", summary: "Pi summary", timestamp: 42 }];
+		const next = await r.emit("context_with_system", { messages });
+		assert.match(next?.messages[0].summary ?? "", /finish checks[^]*never upload[^]*Workspace: .*unknown/);
+	} finally { slow.mock.restore(); }
+});
+
 run("an empty compaction checkpoint does not inspect the workspace", async (r) => {
 	await r.command("quota"); // The core is already running but no work needs a bridge.
 	const calls = mock.method(Core.prototype, "call");

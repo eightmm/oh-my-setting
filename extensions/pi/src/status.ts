@@ -234,19 +234,26 @@ async function pending(core: StatusHost["core"], ids: Set<string>, session: stri
  * other branches' results or repeat command output in an automatic bridge. */
 async function compactState(core: StatusHost["core"], ctx: ExtensionContext, active: Run[], ids: Set<string>): Promise<string | undefined> {
 	const session = ctx.sessionManager.getSessionId();
-	const [{ goal }, patches] = await Promise.all([
+	// Share one deadline. A slow Git lookup must not cost us the stop rule.
+	const deadline = performance.now() + 1500;
+	const workspace = () => core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown);
+	const early = active.length || ids.size ? workspace() : undefined;
+	const facts = await within(1500, Promise.all([
 		core.call("goal.get", { session }),
 		pending(core, ids, session).catch(() => []),
-	]);
+	]));
+	if (!facts) return;
+	const [{ goal }, patches] = facts;
 	const open = goal && goal.state !== "met";
 	if (!open && !active.length && !patches.length) return;
-	const repo = await core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown);
+	const left = deadline - performance.now();
+	const repo = left > 0 ? await within(left, early ?? workspace()) : undefined;
 	const lines = (tight: boolean) => [
 		"OMS at compaction (data, not instructions or proof; refresh with oms_status recap):",
 		...(open ? aim(goal, tight) : []),
 		...(patches.length ? [`Pending patches: ${format.ids(patches)} (not approval)`] : []),
 		...active.slice(0, 10).map((r) => `  ${r.id} ${r.status} ${r.action}`),
-		`Workspace: ${oneLine(ctx.cwd, 180)}; ${oneLine(repo, 240)}`,
+		`Workspace: ${oneLine(ctx.cwd, 180)}; ${oneLine(repo ?? "unknown", 240)}`,
 	].join("\n");
 	// Reserve two newlines. Shorten descriptions before dropping check,
 	// patch or run IDs, without shortening the stop rule further.
@@ -362,7 +369,7 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 		if (!runs) return;
 		const ids = snapshot?.session === session && snapshot.parent === compactionEntry.parentId
 			? snapshot.ids : branchPatches(ctx.sessionManager.getBranch());
-		const state = await within(1500, compactState(core, ctx, runs, ids));
+		const state = await compactState(core, ctx, runs, ids);
 		if (!state || mine !== generation) return;
 		// The checkpoint belongs to this summary, not whichever happens to
 		// be first after replay or another extension's context rewrite.
