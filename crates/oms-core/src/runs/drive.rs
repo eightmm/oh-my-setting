@@ -92,16 +92,17 @@ impl Manager {
         let first = req.continue_run.as_deref().filter(|_| resume.is_none());
         let story = first.map_or(String::new(), |first| self.story(first));
         let grouped = snapshot().group.is_some();
-        'admit: loop {
-            let permit = tokio::select! {
-                permit = self.slots.acquire() => permit,
-                _ = cancelled.wait_for(|c| *c) => {
-                    return finish(snapshot(), RunStatus::Cancelled, Some(stop));
-                }
-            };
-            if permit.is_err() || self.store.cancel_requested(id) {
-                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+        let place = async |cancelled: &mut watch::Receiver<bool>| {
+            tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|c| *c) => None,
+                permit = self.slots.acquire() => permit.ok().filter(|_| !self.store.cancel_requested(id)),
             }
+        };
+        'admit: loop {
+            let Some(mut permit) = place(&mut cancelled).await else {
+                return finish(snapshot(), RunStatus::Cancelled, Some(stop));
+            };
             let placed = std::time::Instant::now();
             let review = req.action == Action::Review;
             let input = if let Some(frozen) = fixed.take() {
@@ -167,6 +168,12 @@ impl Manager {
                     self.cfg.local.workers, plan.choices[at].model.id
                 );
                 let mut pressure_since = None;
+                let queue_limit = Duration::from_secs(
+                    req.timeout_secs
+                        .unwrap_or(self.cfg.limits.timeout_secs)
+                        .clamp(1, 7 * 24 * 3600),
+                );
+                let queued = std::time::Instant::now();
                 let taken = loop {
                     let places = if at == 0 && plan.peers > 1 {
                         self.spread(&mut plan)
@@ -212,6 +219,9 @@ impl Manager {
                         Ok(place) => matches!(place, Place::ServerFull),
                         Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
                     };
+                    // No provider place is held. Return the controller place too,
+                    // before notifying observers or waiting on a busy account.
+                    drop(permit);
                     if !waited {
                         waited = true;
                         let text = match server {
@@ -226,13 +236,35 @@ impl Manager {
                             let _ = tx.send(Notice::progress(&run)).await;
                         }
                     }
-                    tokio::select! {
-                        _ = tokio::time::sleep(Duration::from_millis(500)) => {}
-                        _ = cancelled.wait_for(|c| *c) => {}
-                    }
-                    if *cancelled.borrow() || self.store.cancel_requested(id) {
-                        return finish(snapshot(), RunStatus::Cancelled, Some(stop));
-                    }
+                    // Rejoin the same FIFO as newly runnable workers, never spin
+                    // or keep a file lock while waiting for the semaphore.
+                    let retry = async {
+                        tokio::select! {
+                            _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                            _ = cancelled.wait_for(|c| *c) => return None,
+                        }
+                        place(&mut cancelled).await
+                    };
+                    permit = match tokio::time::timeout(
+                        queue_limit.saturating_sub(queued.elapsed()),
+                        retry,
+                    )
+                    .await
+                    {
+                        Ok(Some(next)) => next,
+                        Ok(None) => return finish(snapshot(), RunStatus::Cancelled, Some(stop)),
+                        Err(_) => {
+                            let why = Failure::new(
+                                FailureKind::LimitReached,
+                                if server {
+                                    busy
+                                } else {
+                                    format!("timed out waiting for a place on {name}")
+                                },
+                            );
+                            return finish(snapshot(), RunStatus::Failed, Some(why));
+                        }
+                    };
                 };
                 let choice = &plan.choices[at];
                 let name = choice.provider.as_str();

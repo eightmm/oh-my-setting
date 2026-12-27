@@ -802,6 +802,30 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	const finished = await r.tool("oms_agents", { action: "result", id, timeout_minutes: 1 });
 	assert.match(body(finished), /succeeded|COMPLETED/);
 	await assert.rejects(r.tool("oms_agents", { action: "result", id, timeout_minutes: 6 }), /300 seconds/);
+	// The same fit, including historical phases, is visible to Pi and the model.
+	rmSync(join(r.repo, ".oms.toml"));
+	// Replay a measured split: submission to start is 29s, not part of the 9s run.
+	const file = join(r.home, ".local/state/oms/runs", id!, "run.json");
+	const saved = JSON.parse(readFileSync(file, "utf8"));
+	const row = saved.remote.slurm.rows[0];
+	row.submitted_at = 100;
+	row.started_at = saved.remote.began_at = 129;
+	row.ended_at = saved.remote.ended_at = 138;
+	writeFileSync(file, JSON.stringify(saved));
+	const compare = () => r.tool("oms_machines", { about: "clusters", cpus: 1, machine: "lab" });
+	const compared = await compare();
+	const timing = compared.structuredContent.machines[0].timing;
+	assert.equal(timing.example, id);
+	assert.deepEqual([timing.queue_secs, timing.execution_secs], [29, 9]);
+	assert.match(body(compared), /queue 29s \(n=1\), execute 9s \(n=1\)/);
+	const jobs = JSON.parse(execFileSync(binary, ["jobs", "--cpus", "1", "--json"], { cwd: r.repo, encoding: "utf8" }));
+	assert.deepEqual(jobs.machines[0].timing, timing);
+	assert.equal(timing.history.transfer.samples, 1);
+	assert.equal(timing.history.transfer.range_secs, null);
+	assert.match(body(compared), new RegExp(`${id}, history as of ${timing.history.latest_at} .*transfer ${timing.transfer_secs}s \\(n=1\\)`));
+	const reads = connections();
+	assert.deepEqual((await compare()).structuredContent.machines[0].timing, timing);
+	assert.equal(connections(), reads, "formatting the history adds no SSH");
 	assert.deepEqual([r.messages.length, r.calls().length], sent);
 });
 

@@ -4621,6 +4621,60 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
 }
 
 #[test]
+fn timing_compares_result_rules_before_expanding_the_run_id() {
+    let rig = rig();
+    let config = rig.read(".config/oms/config.toml");
+    let history = || {
+        let reply = rig.json(&["jobs", "--cpus", "1", "--local"]);
+        let machine = reply["machines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["name"] == "lab")
+            .unwrap();
+        machine["timing"]["history"].clone()
+    };
+    let mut seen = std::collections::HashSet::new();
+    for (n, files, expected) in [
+        (12, "'out/$OMS_RUN/*', '!out/$OMS_RUN/extra'", 1),
+        (3, "'!out/$OMS_RUN/extra', 'out/$OMS_RUN/*'", 1),
+        (7, "'!out/$OMS_RUN/extra', 'out/$OMS_RUN/*'", 2),
+        (5, "'!out/$OMS_RUN/extra', 'out/$OMS_RUN/*'", 3),
+    ] {
+        rig.config(&format!("{config}\n[projects.repo.results]\nfiles = [{files}]\nrequired = ['out/$OMS_RUN/metrics.json']"));
+        let started = rig.cli(&[
+            "on",
+            "lab",
+            "--",
+            "mkdir -p out/$OMS_RUN; echo 1 >out/$OMS_RUN/metrics.json",
+        ]);
+        assert!(started.status.success(), "{started:?}");
+        let id = id(&started);
+        assert!(seen.insert(id.clone()));
+        let path = format!(".local/state/oms/runs/{id}/run.json");
+        let mut record: Value = serde_json::from_str(&rig.read(&path)).unwrap();
+        assert_eq!(
+            record["remote"]["required"][0],
+            format!("out/{id}/metrics.json")
+        );
+        record["remote"]["transfer_ms"] = json!(n * 1000);
+        rig.put(&path, &record.to_string());
+        let data = history();
+        assert_eq!(data["transfer"]["samples"], expected, "{data}");
+        if expected < 3 {
+            assert!(data["transfer"]["range_secs"].is_null());
+        } else {
+            assert_eq!(data["transfer"]["range_secs"], json!([3, 7]));
+            assert_eq!(data["collection"]["samples"], 3);
+            let text = rig.cli(&["jobs", "--cpus", "1", "--local"]);
+            let text = String::from_utf8(text.stdout).unwrap();
+            assert!(text.contains("transfer 5s (n=3, 3-7s)"), "{text}");
+            assert!(text.contains("not a prediction"), "{text}");
+        }
+    }
+}
+
+#[test]
 fn the_workstation_is_an_optional_execution_candidate_without_ssh() {
     let rig = rig();
     rig.config("");

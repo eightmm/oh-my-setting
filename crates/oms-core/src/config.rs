@@ -514,7 +514,7 @@ pub enum Use {
 }
 
 /// What is fetched once a run has ended. Without it, nothing is.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Results {
     /// Patterns from the directory the command ran in, which may name `$OMS_RUN`. One

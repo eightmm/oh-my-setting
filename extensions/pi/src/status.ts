@@ -425,7 +425,7 @@ async function clusters(
 	const data = await reply;
 	const text = data.text || 'No machine has scheduler = "slurm" in the configuration.';
 	// Job filters apply to the core's text. Never expose its unfiltered jobs.
-	return "machines" in data ? { text, clusters: [], machines: data.machines.map(({ name, eligible, why, unknown, observed_at }) => ({ name, eligible, why, unknown, observed_at })) } : { text, machines: [], clusters: data.clusters };
+	return "machines" in data ? { text, clusters: [], machines: data.machines.map(({ name, eligible, why, unknown, observed_at, timing }) => ({ name, eligible, why, unknown, observed_at, timing: timing ?? null })) } : { text, machines: [], clusters: data.clusters };
 }
 
 /**
