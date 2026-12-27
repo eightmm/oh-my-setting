@@ -852,6 +852,17 @@ fn rotating_past_a_live_admission_cannot_reopen_its_budget() {
         rig.read(index),
         format!("{}\n{}\n", "a".repeat(32), "c".repeat(32))
     );
+    // Even a match in the first record cannot hide a malformed later ID.
+    for bad in [
+        format!("{}\n", "x".repeat(32)),
+        format!("{} ", "1".repeat(32)),
+    ] {
+        rig.put(index, &format!("{}\n{bad}", "a".repeat(32)));
+        assert!(
+            b.call("usage.summary", json!({"request_root":"a".repeat(32)}))
+                .is_err()
+        );
+    }
     rig.put(index, "torn");
     let denied = b.finish("not readable", json!({"request_root":"d".repeat(32)}));
     assert_ne!(denied["status"], "succeeded");
