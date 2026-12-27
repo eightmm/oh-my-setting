@@ -523,6 +523,32 @@ done
 
 ## GPU contention and remote recovery
 
+[Reset trials](engine-reset.jsonl) use the real release CLI, a fake Pi CLI
+and a loopback metrics server with two engines, **not GPU load**. Read the
+`paired` (per-counter fix) and `final` (whole interval withheld) series
+separately. Both used the same reference binary, `95efeec80b56`. Generation
+rates here depend on the fake tool's wall time and are not model speeds.
+
+[Scrape timings](scrape-cost.jsonl) use release test builds with a temporary
+in-module `parse_gauges` timer. Each of one or four engines contributed eight
+series: running, waiting, KV fraction, queue and first-token sums and counts,
+and generated tokens. `buckets` adds 331 comments, 426 buckets and 113 other
+series. We checked parsed values first. For each size, 12 processes per build
+rotated in both directions. A sample is mean nanoseconds over 50 parses;
+drop four warmup samples per process and keep ten. `peak_kib` is the largest
+process RSS from GNU time. `v1` was unpinned; `bound` repeated on one CPU.
+These compare `e60e293cb3a8`, per-counter detection `463e64709774` and early
+filtering `d6c59c8eccc5`. The separate pinned `scope` series compares the
+same reference and filtering build with `5088a7ab011e`, which withholds the
+entire interval on a detected decrease. Compare only within each series.
+
+[Foreground shell replay](foreground-exits.jsonl) uses two observers of one
+stream per trial. The seven commands were plain `node --test`, two direct
+invocations with a failing or passing path, `echo node --test`, a failed
+invocation followed by `|| true`, `node --test --help` and a background
+launch of the failing test. Four of the old five positive labels reflected
+only shell or launch status. This does not rescore the historical trials.
+
 [contention.csv](contention.csv) records 24 local rounds (1, 2, 4 or 8 requests,
 with and without CUDA, three repetitions), not 24 OMS routing decisions. The
 loopback Qwen4 service received at most four concurrent requests. The 90 short
