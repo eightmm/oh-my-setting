@@ -500,23 +500,33 @@ async fn pointers(repo: &Path, env: &[(&str, &Path)]) -> Result<Vec<String>> {
     Ok(mine.map(|(_, name)| name).collect())
 }
 
-pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
+/// Compare exactly the trees we would use locally and remotely, without
+/// making a commit or inspecting what happens to LFS and submodules in transit.
+pub(crate) struct Projection {
+    repo: PathBuf,
+    pub revision: Revision,
+    pub tree: String,
+    pub changed: usize,
+    left_out: Vec<String>,
+    pub here: String,
+    pub edited: usize,
+    pub inside: PathBuf,
+}
+
+pub(crate) async fn projected(cwd: &Path, index: &Path) -> Result<Projection> {
     let repo = root(cwd).await;
     let repo = repo.ok_or_else(|| Failure::invalid("this is no git repository"))?;
-    let (base, mut here, date) = frozen(&repo, index).await?;
-    base.ensure_head(&repo).await?;
-    let Base {
-        commit,
-        head,
-        skipped: mut left_out,
-    } = base;
+    let revision = revision(&repo).await?;
+    let head = revision.head.as_str();
+    let (mut here, mut left_out) = snapshot(&repo, index).await?;
+    ensure_head(&repo, head).await?;
     let args = [
         "diff-tree",
         "-r",
         "--no-renames",
         "--name-status",
-        &head,
-        &commit,
+        head,
+        &here,
     ];
     let names = git(&repo, &args, &[]).await?;
     let mut changed = names.lines().count();
@@ -540,7 +550,7 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
     }
     if !edited.is_empty() {
         // HEAD's entries go back in their place, names quoted as Git prints them.
-        let all = git(&repo, &["ls-tree", "-r", &head], &[]).await?;
+        let all = git(&repo, &["ls-tree", "-r", head], &[]).await?;
         let kept = all.lines().filter(|l| {
             l.split_once('\t')
                 .is_some_and(|(_, name)| edited.contains(name))
@@ -555,13 +565,6 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
     } else {
         git(&repo, &["write-tree"], &env).await?.trim().into()
     };
-    let sent = if private_new.is_empty() && edited.is_empty() {
-        commit
-    } else if changed == 0 {
-        head.clone()
-    } else {
-        commit_tree(&repo, &tree, &head, &date).await?
-    };
     left_out.extend(private_new.into_iter().map(Into::into));
     // First what makes the code there differ from the code here, in Git's order.
     let yours = names.lines().filter_map(|l| l.split_once('\t'));
@@ -570,24 +573,39 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
     let left_out: Vec<String> = yours
         .chain(left_out.iter().map(|name| readable(name)))
         .collect();
-    let pointers = pointers(&repo, &env).await.ok();
-    let links = git(&repo, &["ls-tree", "-r", &sent], &[]).await?;
-    let links = links.lines().filter(|l| l.starts_with("160000 "));
-    let links = links.filter_map(|l| Some(readable(l.split_once('\t')?.1)));
     let inside = std::fs::canonicalize(cwd)?;
-    let inside = inside.strip_prefix(&repo).unwrap_or(Path::new(""));
-    Ok(Sendable {
-        head,
-        commit: sent,
+    let inside = inside.strip_prefix(&repo).unwrap_or(Path::new("")).into();
+    Ok(Projection {
+        repo,
+        revision,
         tree,
         changed,
         left_out,
         here,
         edited: edited.len(),
+        inside,
+    })
+}
+
+pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
+    let p = projected(cwd, index).await?;
+    let commit = p.revision.commit(&p.repo, &p.tree).await?;
+    let pointers = pointers(&p.repo, &[("GIT_INDEX_FILE", index)]).await.ok();
+    let links = git(&p.repo, &["ls-tree", "-r", &commit], &[]).await?;
+    let links = links.lines().filter(|l| l.starts_with("160000 "));
+    let links = links.filter_map(|l| Some(readable(l.split_once('\t')?.1)));
+    Ok(Sendable {
+        head: p.revision.head,
+        commit,
+        tree: p.tree,
+        changed: p.changed,
+        left_out: p.left_out,
+        here: p.here,
+        edited: p.edited,
         pointers,
         submodules: links.collect(),
-        inside: inside.into(),
-        repo,
+        inside: p.inside,
+        repo: p.repo,
     })
 }
 
@@ -668,30 +686,56 @@ fn as_dir(name: &str) -> String {
     }
 }
 
-/// The files as they are now as a commit that nothing refers to: HEAD itself when
-/// nothing differs, and the same one again for the same files.
-/// Return the index tree and HEAD timestamp too, for filtering that same snapshot.
-async fn frozen(repo: &Path, index: &Path) -> Result<(Base, String, String)> {
+pub(crate) struct Revision {
+    pub head: String,
+    tree: String,
+    date: String,
+}
+
+impl Revision {
+    async fn commit(&self, repo: &Path, tree: &str) -> Result<String> {
+        if tree == self.tree {
+            Ok(self.head.clone())
+        } else {
+            commit_tree(repo, tree, &self.head, &self.date).await
+        }
+    }
+}
+
+async fn revision(repo: &Path) -> Result<Revision> {
     let args = ["log", "-1", "--format=%H %T %ct"];
     let head = git(repo, &args, &[]).await?;
     let mut head = head.split_whitespace();
     let mut next = || head.next().unwrap_or_default().to_string();
-    let (head, tree, date) = (next(), next(), next());
+    Ok(Revision {
+        head: next(),
+        tree: next(),
+        date: next(),
+    })
+}
+
+async fn ensure_head(repo: &Path, head: &str) -> Result<()> {
+    if git(repo, &["rev-parse", "--verify", "HEAD"], &[])
+        .await?
+        .trim()
+        != head
+    {
+        return Err(Failure::invalid(
+            "HEAD changed while preparing the files; review the base again",
+        ));
+    }
+    Ok(())
+}
+
+/// HEAD itself when nothing differs, the same commit for the same files.
+async fn frozen(repo: &Path, index: &Path) -> Result<Base> {
+    let revision = revision(repo).await?;
     let (now, skipped) = snapshot(repo, index).await?;
-    let commit = if now == tree {
-        head.clone()
-    } else {
-        commit_tree(repo, &now, &head, &date).await?
-    };
-    Ok((
-        Base {
-            commit,
-            head,
-            skipped,
-        },
-        now,
-        date,
-    ))
+    Ok(Base {
+        commit: revision.commit(repo, &now).await?,
+        head: revision.head,
+        skipped,
+    })
 }
 
 async fn commit_tree(repo: &Path, tree: &str, parent: &str, date: &str) -> Result<String> {

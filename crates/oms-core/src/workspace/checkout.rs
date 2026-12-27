@@ -171,16 +171,7 @@ pub struct Base {
 impl Base {
     /// A change of HEAD during the snapshot leaves its baseline uncertain.
     pub(crate) async fn ensure_head(&self, repo: &Path) -> Result<()> {
-        if git(repo, &["rev-parse", "--verify", "HEAD"], &[])
-            .await?
-            .trim()
-            != self.head
-        {
-            return Err(Failure::invalid(
-                "HEAD changed while preparing the files; review the base again",
-            ));
-        }
-        Ok(())
+        super::ensure_head(repo, &self.head).await
     }
 
     /// Commits the working files of the repository of `cwd`, tracked and
@@ -191,8 +182,7 @@ impl Base {
         })?;
         let snapshot = frozen(&repo, index).await;
         let _ = std::fs::remove_file(index);
-        let (base, _, _) = snapshot?;
-        Ok((repo, base))
+        Ok((repo, snapshot?))
     }
 
     /// This base with `patches` put on it one after another, as far as each

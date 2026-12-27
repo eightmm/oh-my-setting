@@ -4796,9 +4796,17 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     );
     assert!(!rig.repo.join("preview-must-not-run").exists());
     assert!(!rig.read("ssh-calls").contains("preview-must-not-run"));
+    rig.put("preview-git", "");
     rig.put("repo/new-file", "different snapshot\n");
     assert!(timing(command)["example"].is_null());
     fs::remove_file(rig.repo.join("new-file")).unwrap();
+    rig.put("repo/.env", "not shared\n");
+    assert_eq!(timing(command)["example"], good);
+    fs::remove_file(rig.repo.join(".env")).unwrap();
+    let calls = rig.read("preview-git");
+    for transfer_only in ["attr:filter=lfs", "ls-tree -r", "commit-tree"] {
+        assert!(!calls.contains(transfer_only), "{calls}");
+    }
     assert_eq!(timing(command)["example"], good);
     results(&rig, &["out"]);
     assert!(timing(command)["example"].is_null());

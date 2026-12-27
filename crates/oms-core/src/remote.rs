@@ -442,15 +442,23 @@ pub(crate) fn fresh() -> u64 {
 
 /// A shared core can compare, benchmark and start the same project at once.
 /// Give each snapshot its own Git index and discard it also on cancellation.
-pub(crate) async fn snapshot(store: &Store, cwd: &Path) -> Result<Sendable> {
-    struct Index(std::path::PathBuf);
-    impl Drop for Index {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-        }
+struct Index(std::path::PathBuf);
+impl Drop for Index {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
-    let index = Index(store.remote().join(format!("{:016x}.index", fresh())));
-    workspace::sendable(cwd, &index.0).await
+}
+
+fn index(store: &Store) -> Index {
+    Index(store.remote().join(format!("{:016x}.index", fresh())))
+}
+
+pub(crate) async fn snapshot(store: &Store, cwd: &Path) -> Result<Sendable> {
+    workspace::sendable(cwd, &index(store).0).await
+}
+
+pub(crate) async fn projected(store: &Store, cwd: &Path) -> Result<workspace::Projection> {
+    workspace::projected(cwd, &index(store).0).await
 }
 
 /// The first ten names, and how many more there are.
