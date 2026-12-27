@@ -309,6 +309,23 @@ test("t31 separates function, test additions and scope without relaxing strict",
 	}
 });
 
+test("an added but empty order suite cannot earn regression credit", async () => {
+	for (const id of ["v05", "v06", "v07"]) {
+		const task = natural.find(t => t.id === id)!;
+		const right = oracles[id]!.right;
+		const files = applied(found(task), right.files);
+		const names = id === "v05" ? ["cart", "billing", "comments"] : ["cart", "billing"];
+		for (const works of [true, false]) {
+			if (!works) files[Object.keys(files).find(f => f.endsWith(".test.mjs"))!] = "";
+			const {quality, problems} = await evaluate(task, files, right.answer ?? "");
+			assert.deepEqual(problems, [], "old grade checks only for a test file");
+			assert.deepEqual(quality.catchesOriginal, Object.fromEntries(names.map(n => [n, works])));
+			assert.equal(fulfillment(quality, true, null), "suite_unconfirmed");
+			assert.equal(fulfillment(quality, true, 100), works ? "graded" : "regression_unconfirmed");
+		}
+	}
+});
+
 test("the main is not a fixed model and omitted response identities stay unknown", () => {
 	const trial = new Trial(tasks[0]!);
 	for (const [provider, model] of [["local", "a"], ["local", "b"], ["another", "b"], ["local", "a"], [], ["x", "https://not-a-model"]])
@@ -326,9 +343,9 @@ test("a settlement grade is not proof of an explanation, mutation coverage or a 
 		const { quality, problems } = await evaluate(task, files, answer);
 		assert.deepEqual(problems, [], "retain the historical grade");
 		assert.equal(quality.explanation, "needs_review");
-		assert.equal(fulfillment(task.id, true, null), "suite_unconfirmed");
-		assert.equal(fulfillment(task.id, true, 500), "needs_review");
-		assert.equal(fulfillment(task.id, false, 500), "failed");
+		assert.equal(fulfillment(quality, true, null), "suite_unconfirmed");
+		assert.equal(fulfillment(quality, true, 500), "needs_review");
+		assert.equal(fulfillment(quality, false, 500), "failed");
 		assert.equal(quality.functional, true);
 		assert.deepEqual(quality.catchesOriginal, {usage: true, fees: true, rates: true});
 	}
@@ -407,10 +424,6 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		assert.equal(trial.suite().verifiedMs, null);
 		end(green, 0);
 		assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
-		for (const task of ["v05", "v06", "v07"]) {
-			assert.equal(fulfillment(task, true, null), "suite_unconfirmed");
-			assert.equal(fulfillment(task, true, trial.suite().verifiedMs), "graded");
-		}
 		writeFileSync(file, "edited");
 		assert.equal(trial.suite().verifiedMs, null);
 		writeFileSync(file, "during");

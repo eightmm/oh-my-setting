@@ -779,33 +779,44 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 	const hidden = problems.length === scopeViolations;
 	const settlement = task.id === "v08";
 	const catchesOriginal: Record<string, boolean | null> = {};
+	// Run the submitted tests once on the repair, then restore each original
+	// implementation in turn. A failed control or timeout proves nothing.
+	async function mutations(paths: string[], originals: Record<string, string[]>) {
+		for (const name of Object.keys(originals)) catchesOriginal[name] = null;
+		if (!paths.length || paths.length > 16) return "test-count";
+		const args = ["--test", "--test-isolation=none", ...paths];
+		try { await node(after, args); }
+		catch { return "test-run"; }
+		for (const [name, files] of Object.entries(originals)) {
+			const broken = { ...after };
+			for (const file of files) broken[file] = before[file]!;
+			catchesOriginal[name] = await node(broken, args).then(
+				() => false, (e: Error & { code?: number }) => e.code === 1 ? true : null,
+			);
+		}
+		return Object.keys(originals).every(k => catchesOriginal[k]) ? null : "mutation";
+	}
 	if (settlement) {
-		// Preserve the original failure order, but evaluate all three regressions
-		// even when a hidden case, language check or earlier package failed.
+		// Preserve the original failure order, but measure each package.
 		let issue = !/[가-힣]/.test(answer) ? "contract:language" : undefined;
 		for (const p of partners) {
 			const paths = Object.keys(after).filter(f => f.startsWith(`packages/${p}/`) && f.endsWith(".test.mjs"));
-			catchesOriginal[p] = null;
-			if (!paths.length || paths.length > 16) {
-				issue ??= `contract:${p}-test-count`;
-				continue;
-			}
-			const args = ["--test", "--test-isolation=none", ...paths];
-			try { await node(after, args); }
-			catch { issue ??= `contract:${p}-test-run`; continue; }
-			const file = `packages/${p}/index.mjs`;
-			catchesOriginal[p] = await node({ ...after, [file]: before[file]! }, args).then(
-				() => false, (e: Error & { code?: number }) => e.code === 1 ? true : null,
-			);
-			if (!catchesOriginal[p]) issue ??= `contract:${p}-mutation`;
+			const failed = await mutations(paths, { [p]: [`packages/${p}/index.mjs`] });
+			if (failed) issue ??= `contract:${p}-${failed}`;
 		}
 		if (hidden && issue) problems.push(issue);
+	} else if (["v05", "v06", "v07"].includes(task.id)) {
+		const paths = Object.keys(after).filter(p => /^tests\/[^/]+\.test\.mjs$/.test(p));
+		await mutations(paths, {
+			cart: ["src/cart.mjs", "src/shop.mjs"], billing: ["src/billing.mjs"],
+			...(task.id === "v05" ? {comments: ["src/comments.mjs"]} : {}),
+		});
 	}
 	return { problems, quality: {
 		inScope: scopeViolations === 0, newTests, hidden,
 		// Other oracles may combine text, tests and functional requirements.
 		functional: settlement || task.id === "t31" || task.id === "v03" ? hidden : null,
-		catchesOriginal: settlement ? catchesOriginal : null,
+		catchesOriginal: Object.keys(catchesOriginal).length ? catchesOriginal : null,
 		explanation: settlement ? (answer.trim() ? "needs_review" : "missing") : null,
 	} };
 }

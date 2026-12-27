@@ -378,10 +378,13 @@ export function trialTotal(main: {input: number; output: number} | null, workers
 
 // Keep strict and the old path-adjusted score separate from fulfillment.
 // An independent reader, not a word count, must verify settlement prose.
-export function fulfillment(task: string, eligible: boolean, verifiedMs: number | null) {
+export function fulfillment(quality: Awaited<ReturnType<typeof evaluate>>["quality"], eligible: boolean, verifiedMs: number | null) {
 	if (!eligible) return "failed";
-	if (["v05", "v06", "v07", "v08"].includes(task) && verifiedMs === null) return "suite_unconfirmed";
-	return task === "v08" ? "needs_review" : "graded";
+	if (quality.catchesOriginal) {
+		if (verifiedMs === null) return "suite_unconfirmed";
+		if (!Object.values(quality.catchesOriginal).every(caught => caught === true)) return "regression_unconfirmed";
+	}
+	return quality.explanation ?? "graded";
 }
 
 async function pilot(task: Task, arm: typeof arms[number], root: string, model: string, seconds: number) {
@@ -523,7 +526,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		const observedMain = t.reported ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
 		const main = t.reported === t.requests ? observedMain : null;
 		const adjusted = !error && !issues.length;
-		const completion = fulfillment(task.id, adjusted, suite.verifiedMs);
+		const completion = fulfillment(quality, adjusted, suite.verifiedMs);
 		const ledger = revision ? accounting(oms, state, all) : null;
 		const total = trialTotal(main, workers, ledger);
 		return {
