@@ -110,6 +110,7 @@ export class Trial {
 	readonly progress: { reply: number; ms: number }[] = [];
 	readonly checks: {reply: number; startedMs: number; ms: number; failed: boolean | null}[] = [];
 	private readonly testing = new Map<string, {reply: number; startedMs: number}>();
+	otherTestMentions = 0;
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
 	private readonly cancellations = new Map<string, number>();
@@ -154,7 +155,8 @@ export class Trial {
 		}
 		if (type === "tool_execution_start") {
 			assert.ok(++this.calls <= 512, "tool limit reached");
-			if (toolName === "oms_agents" && args?.action === "cancel" && typeof args.id === "string" && /^r[a-z0-9]{1,64}$/.test(args.id) && !this.cancellations.has(args.id))
+			if (args?.action === "cancel" && typeof args.id === "string" && !this.cancellations.has(args.id) &&
+				((toolName === "oms_agents" && /^r[a-z0-9]{1,64}$/.test(args.id)) || (toolName === "oms_team" && /^g[a-z0-9]{1,64}$/.test(args.id))))
 				this.cancellations.set(args.id, ms);
 			if (this.forecastTrial) {
 				// A command reference is only a cue for the user correction. Use
@@ -175,9 +177,11 @@ export class Trial {
 				this.pending.set(event.toolCallId, { reply: this.requests, ms });
 			// Only direct foreground invocations, optionally with literal paths.
 			// A successful shell wrapper or background launch is not a test exit.
-			if (toolName === "bash" && !args?.background && typeof event.toolCallId === "string" &&
-				typeof args?.command === "string" && /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]*)*$/.test(args.command.trim()))
-				this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms});
+			if (toolName === "bash" && typeof args?.command === "string" && /\bnode\s+--test\b/.test(args.command)) {
+				if (!args.background && typeof event.toolCallId === "string" && /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]*)*$/.test(args.command.trim()))
+					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms});
+				else this.otherTestMentions++;
+			}
 			if (toolName === "read" && typeof args?.path === "string") {
 				const path = hash(args.path);
 				if (this.reads.has(path)) this.repeatedReads++;
@@ -204,7 +208,12 @@ export class Trial {
 			if (this.forecasts.delete(event.toolCallId)) this.timeline.push({ event: event.isError ? "forecast-tool-error" : "forecast-tool-return", reply: this.requests, ms });
 			const check = this.testing.get(event.toolCallId);
 			this.testing.delete(event.toolCallId);
-			if (check && toolName === "bash") this.checks.push({...check, ms, failed: typeof event.isError === "boolean" ? event.isError : null});
+			if (check && toolName === "bash") {
+				// isError also covers validation failure, denial and abort.
+				const code = result?.structuredContent?.exit_code;
+				const confirmed = Number.isSafeInteger(code) && code >= 0 && code <= 255 && event.isError === (code !== 0);
+				this.checks.push({...check, ms, failed: confirmed ? code !== 0 : null});
+			}
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
 			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
 				this.applied.set(id, ms);
@@ -227,7 +236,11 @@ export class Trial {
 	incidents() { return this.seenFailure.entries(); }
 	// Match a request to a known job or agent. Neither a request nor a tool
 	// return proves cancellation; the final status is an independent fact.
-	cancelRequestedMs(id: string) { return this.cancellations.get(id) ?? null; }
+	cancelRequestedMs(id: string, group?: string | null) {
+		const direct = this.cancellations.get(id);
+		const team = group ? this.cancellations.get(group) : undefined;
+		return direct !== undefined && team !== undefined ? Math.min(direct, team) : direct ?? team ?? null;
+	}
 	worker(run: Run, start: number) {
 		const launch = this.launches.get(run.group ?? run.id);
 		const began = run.started_at === null ? null : Math.max(0, run.started_at * 1000 - start);
@@ -241,7 +254,7 @@ export class Trial {
 		const usage = run.usage;
 		return {
 			id: run.id, action: run.action, provider: run.provider, model: run.served_model ?? run.model,
-			status: run.status, cancelRequestedMs: this.cancelRequestedMs(run.id), verdict: run.verdict, applied: run.applied_at != null,
+			status: run.status, cancelRequestedMs: this.cancelRequestedMs(run.id, run.group), verdict: run.verdict, applied: run.applied_at != null,
 			// Misses include logins passed over without starting. For the
 			// observed retry subtotal use the core's request accounting.
 			providerMisses: run.attempts.length, retries: run.attempts.length ? null : 0,
@@ -410,7 +423,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			missingReplies: t.requests - t.reported, main, total, accounting: revision ? accounting(oms, state, all) : null,
 			repeatedReads: t.repeatedReads, sameReadResults: t.sameReadResults, sameReadBytes: t.sameReadBytes,
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
-			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, incidentLines: Object.fromEntries(t.incidents())} : {}),
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
 			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, jobs: all.filter(r => r.action === "job").map(r => ({
