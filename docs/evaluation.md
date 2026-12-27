@@ -1911,6 +1911,24 @@ All 144 CLI summaries matched their RPC counterparts. Median/p95 summary RPC
 time was 1.197/1.375 → 1.167/1.329 ms. These very small injected ledgers test
 accounting, not a throughput gain or a provider's report quality.
 
+### When only the request ID survives (2026-12-28)
+
+A torn admission with an intact request ID let another fake worker start
+under a one-worker limit. Previously the reader simply skipped the line.
+[In a restart replay](evidence/README.md#unreadable-request-rows), 52/52
+starts against unreadable receipts became 0/52. The 16 controls still ran.
+The retained lower bound stayed at two input tokens and one output token;
+the independent CLI and RPC agreed on every request. A partial ID was one
+of the controls: it cannot safely be assigned to any request. The paired
+evaluator withholds totals when the ledger does identify missing evidence.
+
+On release builds, rotating out 11,460 synthetic turns with an empty loss
+index took 11.385 → 9.700 ms median. With a full index, median fell
+16.683 → 14.580 ms but p95 rose 18.191 → 18.822 ms and peak sampled RSS
+rose 21.1 → 26.3 MiB. Even without rotation, the empty ledger with a full
+index had worse p95 (1.543 → 2.421 ms). These are timings of the whole
+`usage.turn` RPC including the budget read, not lock times or live costs.
+
 ### Conflicting copies of one receipt
 
 In a [two-process replay](evidence/duplicate-turn.jsonl), a 20-token

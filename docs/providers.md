@@ -563,6 +563,13 @@ If retained copies disagree, `conflicting_receipts` is true. Read these as
 necessarily the correct one. No new worker starts on that request. This is
 separate from rotation, terminal corrections and scheduler updates.
 
+`damaged_receipts` means a retained row named this request but could not
+be read. This can happen after an interrupted write or when another core
+wrote a newer format. The figures exclude that row. New budgeted starts
+for the request are blocked. On eviction the ID goes into the same loss
+index as a readable row. A false flag cannot rule out a missing row or a
+write cut short before its request ID could be read.
+
 An attempt can report usage before the worker's patch is checked. If the
 controller dies during that check, the recovered run may lack the latest
 counts. The request summary and admission check use the sum of distinct
