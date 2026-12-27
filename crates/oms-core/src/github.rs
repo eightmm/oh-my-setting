@@ -189,13 +189,32 @@ pub struct Here {
 
 /// None without a commit, or where Git would not push to GitHub.
 pub async fn here(cwd: &Path) -> Result<Option<Here>> {
-    let Ok(found) = git(cwd, &["rev-parse", "--show-toplevel", "HEAD"], &[]).await else {
+    let args = [
+        "rev-parse",
+        "--show-toplevel",
+        "HEAD",
+        "--symbolic-full-name",
+        "HEAD",
+    ];
+    let Ok(found) = git(cwd, &args, &[]).await else {
         return Ok(None);
     };
-    let (worktree, commit) = found.trim().rsplit_once('\n').unwrap_or_default();
-    let full = git(cwd, &["symbolic-ref", "-q", "HEAD"], &[]).await;
-    let full = full.unwrap_or_default();
-    let full = full.trim();
+    // Detached HEAD prints `HEAD`. An ambiguous name (e.g. a tag HEAD)
+    // can omit the symbolic line even with a successful exit status.
+    let found = found.trim_end_matches('\n');
+    let fallback;
+    let (prefix, full) = match found.rsplit_once('\n') {
+        Some((prefix, name)) if name == "HEAD" || name.starts_with("refs/") => (prefix, name),
+        _ => {
+            fallback = git(cwd, &["symbolic-ref", "-q", "HEAD"], &[])
+                .await
+                .unwrap_or_default();
+            (found, fallback.trim())
+        }
+    };
+    let Some((worktree, commit)) = prefix.rsplit_once('\n') else {
+        return Ok(None);
+    };
     let mut remote = String::new();
     let mut branch = full.strip_prefix("refs/heads/").unwrap_or_default();
     let target;

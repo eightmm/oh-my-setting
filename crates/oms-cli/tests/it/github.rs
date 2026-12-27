@@ -385,6 +385,10 @@ fn the_question_goes_where_git_would_push() {
     let odd = std::os::unix::ffi::OsStrExt::from_bytes(&b"\xff"[..]);
     let odd: &std::ffi::OsStr = odd;
     rig.env.push(("GH_REPO".into(), "else/where".into()));
+    rig.program(
+        "bin/git",
+        "#!/bin/sh\necho \"$*\" >>\"$HOME/git-calls\"\nexec /usr/bin/git \"$@\"\n",
+    );
     let mut c = rig.serve();
     let mut asked = |args: &[&[&str]]| {
         args.iter().for_each(|a| drop(rig.git(a)));
@@ -403,6 +407,14 @@ fn the_question_goes_where_git_would_push() {
     ] {
         assert!(first.contains(part), "{part}: {first}");
     }
+    assert!(
+        !rig.read("git-calls").contains("symbolic-ref"),
+        "no separate branch lookup"
+    );
+    // The symbolic rev-parse output may be missing when a tag is also named HEAD.
+    let ambiguous = asked(&[&["update-ref", "refs/tags/HEAD", "HEAD"]]);
+    assert!(ambiguous.contains("ref=refs/heads/feature"), "{ambiguous}");
+    rig.git(&["update-ref", "-d", "refs/tags/HEAD"]);
     let own = asked(&[
         &[
             "remote",
