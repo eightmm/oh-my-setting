@@ -1,0 +1,27 @@
+{"rep":1,"name":"codex","version":"codex-cli 0.178.0","entry":"exec","flag":"--ignore-user-config","code":0,"result":"accepted-help"}
+{"rep":1,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","flag":"--ignore-user-config","code":2,"result":"refused"}
+{"rep":1,"name":"codex","version":"codex-cli 0.178.0","entry":"exec","flag":"--ignore-rules","code":0,"result":"accepted-help"}
+{"rep":1,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","flag":"--ignore-rules","code":2,"result":"refused"}
+{"rep":1,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","synthetic":false,"empty_override":false,"visible":false}
+{"rep":1,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","synthetic":true,"empty_override":false,"visible":true}
+{"rep":1,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","synthetic":true,"empty_override":true,"visible":true}
+{"rep":1,"name":"agy","version":"1.6.4","entry":"print","flag":"--settings","code":0,"result":"accepted-help"}
+{"rep":1,"name":"agy","version":"1.6.4","entry":"acp","flag":"--settings","code":1,"result":"refused"}
+{"rep":2,"name":"codex","version":"codex-cli 0.178.0","entry":"exec","flag":"--ignore-user-config","code":0,"result":"accepted-help"}
+{"rep":2,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","flag":"--ignore-user-config","code":2,"result":"refused"}
+{"rep":2,"name":"codex","version":"codex-cli 0.178.0","entry":"exec","flag":"--ignore-rules","code":0,"result":"accepted-help"}
+{"rep":2,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","flag":"--ignore-rules","code":2,"result":"refused"}
+{"rep":2,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","synthetic":false,"empty_override":false,"visible":false}
+{"rep":2,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","synthetic":true,"empty_override":false,"visible":true}
+{"rep":2,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","synthetic":true,"empty_override":true,"visible":true}
+{"rep":2,"name":"agy","version":"1.6.4","entry":"print","flag":"--settings","code":0,"result":"accepted-help"}
+{"rep":2,"name":"agy","version":"1.6.4","entry":"acp","flag":"--settings","code":1,"result":"refused"}
+{"rep":3,"name":"codex","version":"codex-cli 0.178.0","entry":"exec","flag":"--ignore-user-config","code":0,"result":"accepted-help"}
+{"rep":3,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","flag":"--ignore-user-config","code":2,"result":"refused"}
+{"rep":3,"name":"codex","version":"codex-cli 0.178.0","entry":"exec","flag":"--ignore-rules","code":0,"result":"accepted-help"}
+{"rep":3,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","flag":"--ignore-rules","code":2,"result":"refused"}
+{"rep":3,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","synthetic":false,"empty_override":false,"visible":false}
+{"rep":3,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","synthetic":true,"empty_override":false,"visible":true}
+{"rep":3,"name":"codex","version":"codex-cli 0.178.0","entry":"app-server","synthetic":true,"empty_override":true,"visible":true}
+{"rep":3,"name":"agy","version":"1.6.4","entry":"print","flag":"--settings","code":0,"result":"accepted-help"}
+{"rep":3,"name":"agy","version":"1.6.4","entry":"acp","flag":"--settings","code":1,"result":"refused"}
