@@ -748,6 +748,33 @@ impl Timing {
         timing
     }
 
+    fn line(&self) -> String {
+        let phase = |name: &str, secs: Option<i64>, range: Option<&Range>| {
+            let mut value = secs.map_or_else(|| "unknown".to_string(), |s| format!("{s}s"));
+            if let Some(r) = range {
+                let span = r
+                    .range_secs
+                    .map_or(String::new(), |[lo, hi]| format!(", {lo}-{hi}s"));
+                value.push_str(&format!(" (n={}{span})", r.samples));
+            }
+            format!("{name} {value}")
+        };
+        let h = self.history.as_ref();
+        let sample = self.example.as_deref().unwrap_or("no example");
+        let basis = h.map_or_else(
+            || "no comparable history".into(),
+            |h| format!("history as of {} UTC epoch", h.latest_at),
+        );
+        let parts = [
+            phase("prepare", self.preparation_secs, h.map(|v| &v.preparation)),
+            phase("transfer", self.transfer_secs, h.map(|v| &v.transfer)),
+            phase("queue", self.queue_secs, h.map(|v| &v.queue)),
+            phase("execute", self.execution_secs, h.map(|v| &v.execution)),
+            phase("collect", self.collection_secs, h.map(|v| &v.collection)),
+        ];
+        format!("{sample}, {basis}, not a prediction: {}", parts.join(", "))
+    }
+
     /// Evidence about the example, not a prediction for an unspecified task.
     /// `there` already selects one machine and repository, newest first.
     fn history<'a>(
@@ -778,9 +805,13 @@ impl Timing {
                 && r.inside == last.inside
                 && r.dataset == last.dataset
                 && r.requirements == last.requirements
-                && r.results == last.results
-                && r.required == last.required
                 && r.results_max_mb == last.results_max_mb
+                && match (&r.result_rules, &last.result_rules) {
+                    (Some(a), Some(b)) => a == b,
+                    // Literal and legacy rules: never guess which text came from the ID.
+                    (None, None) => r.results == last.results && r.required == last.required,
+                    _ => false,
+                }
                 && match (&last.slurm, &r.slurm) {
                     (None, None) => true,
                     (Some(a), Some(b)) if b.complete_rows() && b.rows.len() == 1 => {
@@ -942,11 +973,10 @@ fn earlier(store: &Store, fit: &mut Fit, place: &str, records: &[remote::Record]
         Progress::Ended(code) => Some((r, code)),
         _ => None,
     });
-    if let Some(timing) = &mut fit.timing {
-        *timing = Timing::remote(store, timing.queue_secs.is_none(), ended.map(|(r, _)| r));
-        if let Some((r, 0)) = ended {
-            timing.history = timing.history(store, r, there);
-        }
+    if let Some((r, 0)) = ended {
+        let mut timing = Timing::remote(store, r.slurm.is_some(), Some(r));
+        timing.history = timing.history(store, r, there);
+        fit.timing = Some(timing);
     }
     let Some((r, code)) = ended else { return };
     let took = match r.ran_for() {
@@ -1751,7 +1781,14 @@ pub fn verdicts(want: &Want, all: &[Fit]) -> Vec<String> {
     if all.is_empty() {
         out.push("  no machine is registered".into());
     }
-    out.extend(all.iter().map(|f| format!("  {}", f.line())));
+    for (index, fit) in all.iter().enumerate() {
+        out.push(format!("  {}", fit.line()));
+        if index < 3
+            && let Some(timing) = &fit.timing
+        {
+            out.push(format!("    {}", timing.line()));
+        }
+    }
     out
 }
 

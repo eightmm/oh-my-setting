@@ -129,6 +129,9 @@ pub struct Record {
     pub results: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub required: Vec<String>,
+    /// Only when expansion changes paths. For comparing observations, never fetching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_rules: Option<Box<config::Results>>,
     /// Snapshot preparation and Git push on the controller's monotonic clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preparation_ms: Option<u64>,
@@ -728,6 +731,15 @@ pub async fn start(
         }),
         results: patterns,
         required,
+        result_rules: results
+            .filter(|r| {
+                r.files
+                    .iter()
+                    .chain(&r.required)
+                    .any(|p| p.contains("$OMS_RUN"))
+            })
+            .cloned()
+            .map(Box::new),
         tree,
         results_max_mb: results.map_or(0, |r| r.max_mb),
         cancelled: false,

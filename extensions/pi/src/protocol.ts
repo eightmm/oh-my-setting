@@ -451,6 +451,12 @@ export interface Provider {
 /** `verified`: seen working with the installed version; `unavailable`: not here and now. */
 export type Support = "supported" | "unsupported" | "experimental" | "unknown" | "unavailable" | "verified";
 
+type Phase = "preparation" | "transfer" | "queue" | "execution" | "collection";
+type PlacementTiming = Record<`${Phase}_secs`, number | null> & {
+	example: string | null;
+	history?: { latest_at: number } & Record<Phase, { samples: number; range_secs: [number, number] | null }>;
+};
+
 export interface RunRequest {
 	request_root?: string;
 	action: (typeof ACTIONS)[number];
@@ -779,7 +785,7 @@ export interface Methods {
 	/** Where a job of `cwd` with these needs could go, as observations; `data` is SET@VERSION. */
 	"machines.fit": [
 		{ cwd: string; machine?: string; local?: boolean; gpus?: number; gpu_type?: string; vram_gb?: number; build_cache?: string; cpus?: number; memory_gb?: number; hours?: number; data?: string; refresh?: boolean },
-		{ machines: { name: string; eligible: boolean | null; why: string[]; unknown: string[]; observed_at: number | null }[]; text: string },
+		{ machines: { name: string; eligible: boolean | null; why: string[]; unknown: string[]; observed_at: number | null; timing?: PlacementTiming }[]; text: string },
 	];
 	"history.keep": [{ cwd: string; id: string; release: boolean }, { kept_until: number | null }];
 	"history.list": [{ cwd: string }, { root: string | null; entries: Change[] }];

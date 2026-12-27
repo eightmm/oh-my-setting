@@ -40,6 +40,7 @@ pub(super) fn job(id: &str, progress: Progress) -> Record {
         dataset: None,
         results: Vec::new(),
         results_max_mb: 0,
+        result_rules: None,
         cancelled: false,
         requirements: vec![],
         required: Vec::new(),
