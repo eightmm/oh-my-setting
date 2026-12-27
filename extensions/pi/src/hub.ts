@@ -125,6 +125,9 @@ export class Hub implements Component {
 		if (!poll) this.pollMs = 1000;
 		if (this.busy) this.again = true;
 		if (this.busy || this.closed) return;
+		// A notice replaces the scheduled poll. A second notice during
+		// this read still sets again; an old timer must not do so.
+		clearTimeout(this.timer);
 		this.busy = true;
 		try {
 			if (this.reader) await this.read();
@@ -142,7 +145,8 @@ export class Hub implements Component {
 						return !isLive(run) && last?.id === run.id && last.status === run.status && last.seq === run.seq &&
 							last.verdict === run.verdict && last.applied_at === run.applied_at;
 					});
-					this.pollMs = idle ? Math.min(8000, 2 * this.pollMs) : 1000;
+					// Leave half a second of the eight-second target for the read and redraw.
+					this.pollMs = idle ? Math.min(7500, 2 * this.pollMs) : 1000;
 					this.runs = runs;
 					for (const id of this.cancelling) {
 						const shown = runs.find((run) => run.id === id);
@@ -190,7 +194,6 @@ export class Hub implements Component {
 			this.again = false;
 			return this.load();
 		}
-		clearTimeout(this.timer);
 		if (this.tab === "agents") this.timer = setTimeout(() => void this.load(true), this.pollMs).unref();
 		if (this.tab === "projects") this.timer = setTimeout(() => void this.load(), PROJECTS_MS).unref();
 		// Fires come from other processes too.
