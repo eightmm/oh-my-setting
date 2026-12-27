@@ -300,6 +300,50 @@ The second build allowed an intervening system entry only if empty apart from
 a model-section update and with no added or removed tools. No live selection
 score, permission change or additional model turn is implied.
 
+## Keeping the fields
+
+[First block](brief-choice.jsonl) and [second block](defaults-out.jsonl):
+Pi 1.12.0 RPC, subscription `openai-codex/gpt-6.3-astra`, alternating order
+by pair. Use separate temporary Git projects with one modified note, empty
+OMS history, zero workers allowed, no MCP, skills, context files, cache
+warming or compaction. Keep `builtin:tool-search`. A guard checks the login
+class and model on each request, permits only search (up to three times)
+and aborts before any proposed action can execute. At most four replies.
+Require a single final proposal with the expected tool and, where relevant,
+action. No credit for additional or preliminary commands. Record token
+reports, not query or argument text. `ms` is launch through settlement;
+`uncached` excludes reads only. No missing reports in these two blocks.
+
+The independently written Korean/English/Korean sets used earlier changes,
+session transfer, remembering a preference, independent opinions, reminders,
+persistent goals and uncommitted reviews. The English/Korean/English block
+used review, independent opinions, goal, changes, reminder, recall and
+handoff, with some filenames and project-specific commands. `question` is
+zero-based within the block. Only the first nine pairs ran in block two.
+
+[Late prompts](late-prompts-effective.csv) use Pi 1.10.0 and 1.12.0 with
+scripted loopback replies, no model login. An extension registered after
+OMS changes nothing, always forces replacement text, changes the custom
+prompt on prompt two, replaces only rules on prompt two, forces text on
+prompt two or changes the edit snippet. Use three settled prompts each.
+`systemEdit` checks for the original `edits[].oldText` rule. `toolEdit`
+checks for both uniqueness and overlap in the edit definition. `route` and
+`base` check for parameter descriptions. The flags describe text, not the
+actual validation or enforcement of edits. `short` uses serialized edit
+length below 580 characters; `bytes` covers all tool definitions.
+
+[File controls](short-controls-effective.csv) cross language, filename
+present/absent, one/two files, reading/editing and explicit/natural tool
+requests. Two consecutive prompts per fixture; switch the synthetic model
+before the second. Script a listing when unnamed, then reads, exact edits
+when requested and a final answer. Require the expected files and no tool
+errors or worker calls. Check prefix and definitions after each call, and
+compare with BASE after removing only description keys from the tool schemas.
+`keptRules` compares nonempty system lines after normalizing the fixture
+path and excluding the tools directory and the two OMS guidelines folded
+into the tool descriptions. `system` and `tools` count compact JSON UTF-16
+units. These are controls for compatibility, not model ability to choose.
+
 ## Tool loading by API
 
 [Adapter rows](wire-loading.csv) use the Pi RPC fixture above with a

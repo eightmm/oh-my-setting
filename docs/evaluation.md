@@ -1638,6 +1638,46 @@ full interface alone. These are not provider counts. Neither projection was
 adopted: it still hides options on a first call, and the local size reduction
 does not demonstrate the required live cost or tool-choice accuracy.
 
+### Can the same fields cost less? (2026-12-28)
+
+The next experiment shortened descriptions on Pi's outgoing request copy.
+It left all arguments in place. Rather than guess the task from its wording,
+it checked for the stock tool set. This also changed how Pi described its
+own file tools. Those savings count toward the measured request delta; they
+are **not** a reduction in OMS schemas alone.
+
+[Independent selection trials](evidence/README.md#keeping-the-fields) with
+Astra compare each experiment against `12947db90d13`. Each pair shares a
+prompt; the two blocks use different prompts. An action proposed under a
+guard isn't a completed job.
+
+| Build | Right proposal | Input | Outside read cache | Output | Replies | p50 / p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BASE, first block | 21/21 | 110,079 | 74,928 | 2,087 | 39 | 5,373 / 8,793 |
+| `9623d27a59b9` | 20/21 | 61,236 | 38,157 | 1,957 | 39 | 5,090 / 9,427 |
+| BASE, second block | 7/9 | 43,786 | 29,032 | 834 | 16 | 5,486 / 6,508 |
+| `200ce8ad29da` | 7/9 | 25,495 | 16,363 | 791 | 16 | 5,139 / 6,541 |
+
+We rejected the first version despite reaching 20/21. It proposed a shell
+command instead of asking for a review, losing one against BASE. Also,
+after discovery, the tool list returned on the next prompt, adding 363
+bytes to the loopback system text. Keeping the original list independent
+of later tool additions fixed that in `3e514f5c29e9`. The second live build
+also restored the review default. Both arms missed a session transfer and
+a request for three independent views. A shell check or account lookup
+might be reasonable preparation but isn't the requested action. We stopped
+when two misses made 20/21 impossible. Twelve pairs were never submitted.
+
+Review uncovered a separate problem. If another extension replaced the
+prompt late, `200ce8ad29da` could remove the edit constraints from both
+places the model could see them. This happened in 12 of 36 scripted prompts
+across two Pi versions. The model also lost the list of route fields and
+review range syntax on 30/36. In `9da93817b2c7` checking the effective
+prompt, retaining those field descriptions and keeping the edit constraints
+in the tool brought both counts to zero. That cost space: the plain overhead
+rose from 521 to 716 JSON units. These are fixture results, not cache hits,
+permission changes or evidence of good model choices.
+
 ## Short tool descriptions: a failed selection gate (2026-12-27)
 
 We tested two disposable builds against Pi alone and `f65c351f05a9` in
