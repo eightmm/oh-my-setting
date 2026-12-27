@@ -523,6 +523,9 @@ export default function oms(pi: ExtensionAPI): void {
 	/** The model has read how this run ended, so no message needs to tell it. A session that takes over has not. */
 	function known(run: Run): void {
 		if (isLive(run) || passing.waiting) return;
+		// A terminal wait or result can arrive before the end notice. A new
+		// instruction after that reply is an explicit continuation, not queued.
+		if (live.has(run.id)) rememberEnd(run);
 		background.delete(run.id);
 		ready.delete(run.id);
 		forget(run.id);
