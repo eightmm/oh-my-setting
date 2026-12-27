@@ -256,7 +256,7 @@ async fn score(manager: &Manager, id: &str, what: &str) -> Result<Value> {
     Ok(json!({
         "kind": what, "ok": found.is_ok(), "why": found.err(), "seconds": seconds,
         "run": id, "model": run.model, "config": run.local_config, "tools": run.tools,
-        "input_tokens": run.usage.as_ref().map(|u| u.input_tokens),
+        "input_tokens": run.usage.as_ref().filter(|u| u.has_tokens() && !u.input_incomplete).map(|u| u.input_tokens),
         "queue_seconds": run.started_at.map(|t| t - run.created_at),
     }))
 }

@@ -488,6 +488,11 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// A zero-in, zero-out block (including credits only) is not a token report.
+    pub fn has_tokens(&self) -> bool {
+        self.input_tokens != 0 || self.output_tokens != 0
+    }
+
     /// Observed cache-read tokens when every contributing report had a valid
     /// reading. Positive counts in older records without `cached_tokens_known`
     /// stay known when within `input_tokens`; `0` without `Some(true)` stays
@@ -546,10 +551,14 @@ impl Usage {
         if more.cached_tokens <= more.input_tokens {
             self.cached_tokens = self.cached_tokens.saturating_add(more.cached_tokens);
         }
-        self.input_incomplete |=
-            more.input_incomplete || self.input_tokens.checked_add(more.input_tokens).is_none();
-        self.output_incomplete |=
-            more.output_incomplete || self.output_tokens.checked_add(more.output_tokens).is_none();
+        // Missing attempts have their own count. They don't turn a later
+        // provider's reported subtotal into an unknown amount.
+        self.input_incomplete = self.has_tokens() && self.input_incomplete
+            || more.has_tokens() && more.input_incomplete
+            || self.input_tokens.checked_add(more.input_tokens).is_none();
+        self.output_incomplete = self.has_tokens() && self.output_incomplete
+            || more.has_tokens() && more.output_incomplete
+            || self.output_tokens.checked_add(more.output_tokens).is_none();
         self.input_tokens = self.input_tokens.saturating_add(more.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(more.output_tokens);
         self.cached_tokens_known = match (self_read_known, more_read_known) {
@@ -987,6 +996,24 @@ pub enum Happened {
 #[cfg(test)]
 mod tests {
     use super::RunStatus::{self, *};
+
+    #[test]
+    fn an_empty_attempt_does_not_poison_the_reported_subtotal() {
+        let empty = super::Usage {
+            input_incomplete: true,
+            output_incomplete: true,
+            ..Default::default()
+        };
+        let known = super::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        };
+        for (mut first, next) in [(empty.clone(), known.clone()), (known.clone(), empty)] {
+            first.add(&next);
+            assert_eq!(first, known);
+        }
+    }
 
     #[test]
     fn usage_add_bounds_untrusted_counts() {

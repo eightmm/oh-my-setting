@@ -292,9 +292,7 @@ impl Tokens {
         if let Some(amount) = u.credits {
             self.credits = Usage::add_credits(self.credits, amount);
         }
-        // A credits-only report, and a default initialized Pi usage block,
-        // both leave token counts unknown.
-        if u.input_tokens == 0 && u.output_tokens == 0 {
+        if !u.has_tokens() {
             self.missing += 1;
             return;
         }
@@ -626,10 +624,7 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
                 .saturating_add(usage.input_tokens)
                 .saturating_add(usage.output_tokens);
         }
-        if usage
-            .as_ref()
-            .is_none_or(|u| u.input_tokens == 0 && u.output_tokens == 0)
-        {
+        if !usage.as_ref().is_some_and(Usage::has_tokens) {
             summary.attempts_missing_tokens += 1;
         }
         if number > first[&id] {

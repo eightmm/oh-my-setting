@@ -2027,7 +2027,11 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
     let second = second["run"]["id"].as_str().unwrap();
     assert_ne!(second, first);
     // Where the first choice runs out, the note is of the one that ran, once.
-    let fell = c.finish("FAKE=quota@agy check it again", verify(json!({})));
+    let root = "5".repeat(32);
+    let fell = c.finish(
+        "FAKE=quota@agy check it again",
+        verify(json!({"request_root":root})),
+    );
     assert_eq!(
         (&fell["status"], &fell["provider"]),
         (&json!("succeeded"), &json!("claude")),
@@ -2039,6 +2043,13 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
             "independent of {of}: another vendor than its author"
         )]
     );
+    let history = c
+        .call("usage.summary", json!({"request_root":root}))
+        .unwrap();
+    let usage = &history["summary"]["request"];
+    assert_eq!(usage["attempts_missing_tokens"], 1);
+    assert_eq!(usage["worker"]["input"], 10);
+    assert_eq!(usage["worker"]["output"], 5);
     // A run still working has no result to check yet.
     let mut early = verify(json!({}));
     early["of"] = json!(first);
