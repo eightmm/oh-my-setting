@@ -1,0 +1,12 @@
+{"case":"read","build":"9d5402c01940","n":21,"fake_starts":21,"p50_ms":132.727,"p95_ms":170.845,"max_ms":180.614,"peak_rss_bytes":15769600}
+{"case":"read","build":"d1514cd962bd","n":21,"fake_starts":21,"p50_ms":133.602,"p95_ms":171.007,"max_ms":171.441,"peak_rss_bytes":16478208}
+{"case":"write","build":"9d5402c01940","n":21,"fake_starts":21,"p50_ms":251.35,"p95_ms":287.017,"max_ms":291.752,"peak_rss_bytes":16121856}
+{"case":"write","build":"d1514cd962bd","n":21,"fake_starts":21,"p50_ms":245.151,"p95_ms":283.676,"max_ms":288.187,"peak_rss_bytes":16752640}
+{"case":"other","build":"9d5402c01940","n":21,"fake_starts":21,"p50_ms":246.909,"p95_ms":281.466,"max_ms":285.154,"peak_rss_bytes":16322560}
+{"case":"other","build":"d1514cd962bd","n":21,"fake_starts":21,"p50_ms":255.004,"p95_ms":313.596,"max_ms":414.931,"peak_rss_bytes":16990208}
+{"case":"deny","build":"9d5402c01940","n":5,"fake_starts":5,"p50_ms":244.642,"p95_ms":285.062,"max_ms":285.062,"peak_rss_bytes":16416768}
+{"case":"deny","build":"d1514cd962bd","n":5,"fake_starts":0,"p50_ms":122.969,"p95_ms":143.04,"max_ms":143.04,"peak_rss_bytes":16998400}
+{"case":"legacy","build":"9d5402c01940","n":5,"fake_starts":5,"p50_ms":248.028,"p95_ms":283.578,"max_ms":283.578,"peak_rss_bytes":16572416}
+{"case":"legacy","build":"d1514cd962bd","n":5,"fake_starts":0,"p50_ms":122.013,"p95_ms":131.484,"max_ms":131.484,"peak_rss_bytes":17190912}
+{"case":"invalid","build":"9d5402c01940","n":5,"fake_starts":5,"p50_ms":272.715,"p95_ms":307.009,"max_ms":307.009,"peak_rss_bytes":16637952}
+{"case":"invalid","build":"d1514cd962bd","n":5,"fake_starts":0,"p50_ms":124.617,"p95_ms":145.81,"max_ms":145.81,"peak_rss_bytes":17264640}

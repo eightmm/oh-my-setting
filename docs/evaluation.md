@@ -1522,6 +1522,16 @@ Both missed the goal and the reminder. Requests fell from 13 to 12,
 input from 36,887 to 32,952, but input outside cache reads **rose**
 from 22,339 to 23,698. We did not ship that projection.
 
+Pi repeats the first line of each newly loaded tool description in the
+conversation. Inserting a line break after the introduction reduced a
+[seven-tool result](evidence/search-receipt.jsonl) from 4,087 to 749 bytes
+without removing instructions from the declarations. On [Astra](evidence/discovery-receipt-live.jsonl)
+input fell from 102,852 to 94,655 (outside cache reads 68,278 to 56,567).
+But requests rose from 37 to 38, output from 1,797 to 1,899, and both arms
+missed the same handoff and parallel review: **19/21**, below the gate.
+Search choices varied. We did not adopt this version (`5f6d99a69eb7`).
+It targets repeated results, not first-call cost.
+
 A [delayed-core test](evidence/late-bash.csv) on Pi 1.10 and 1.12 found
 another way to change the prefix. On `f65c351f05a9` a late reply added the
 bash background parameter between two reads, without its waiting rules.
@@ -1638,6 +1648,20 @@ mixed median rose from 13.9 to 41.1 ms. Packing IDs helped most medians in a
 separate comparison, but on one pinned CPU the mixed empty-index median
 went from 11.9 to 12.4 ms and peak RSS rose in **all six** cases. We kept
 the correctness fix, not the packing experiment.
+
+### A denial during worker preparation
+
+The initial check can pass and the project can still withdraw permission
+while Git prepares an isolated tree. We [changed the original policy](evidence/dispatch-policy.jsonl)
+just after checkout. Fake CLI launches after a denial or an unreadable
+TOML value fell from 15 to zero. All 63 permitted actions still started.
+With a denial of another provider, p95 rose from 281 to 314 ms.
+
+The first fix discarded the copy but left its root on the run. A follow-up
+then reported a lost snapshot. A regression now checks that continuing
+after permission returns preserves both earlier files and adds the new one.
+The final check is not atomic with process creation or a way to revoke a
+running worker.
 
 ### A queued account and a free controller slot
 

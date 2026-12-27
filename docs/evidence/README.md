@@ -708,6 +708,26 @@ index and worktree separately. Four repeats are not a tail estimate.
 same search-only guard, seven new paired prompts and no execution of the
 proposed action. `input` includes `cached` and `write`. Not a B8 sample.
 
+[Policy replay](dispatch-policy.jsonl) compares release `9d5402c01940` and
+`d1514cd962bd`. A Git wrapper changes `.oms.toml` or `.oms-v2.toml` in the
+original just after `worktree add`. `other` denies another provider;
+`legacy` denies this one in the older filename. We counted tasks received
+by a fake CLI, checked the original, patch presence and cleanup, and timed
+run through wait. Two warmups then 21 alternating pairs per permitted case,
+five per blocked case. These are not real permission prompts or charges.
+
+[Search receipts](search-receipt.jsonl) compare Pi 1.10 and 1.12 loopback
+with `9d5402c01940` and `5f6d99a69eb7`. Three repeats per query; medians.
+We checked the same loaded names and declarations modulo newlines, an
+unchanged initial tool list, and continued availability after a read. Tokens
+use the offline Qwen tokenizer, not inference: plain result text, serialized
+schemas, or serialized messages and tools together (`next`). Don't add them.
+[Live selection](discovery-receipt-live.jsonl) uses the same two builds and
+the seven-family bilingual development set. One pair per prompt, first arm
+alternates; only searches could execute. `first`, `cached` and `write` are
+subsets of input. `elapsed_ms` includes Pi startup through settlement. This
+is not a holdout or a measure of completed work.
+
 ## Refused work and checkout boundaries
 
 With `OMS_DEPTH=1` and the default depth limit, requesting two independent
