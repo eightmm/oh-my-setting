@@ -14,15 +14,29 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let compact: number | undefined;
 	let warned = false;
 	let budget: string | undefined;
+	let answered = false;
 	const root = () => core.requestUsage ? current : undefined;
-	pi.on("session_tree", () => { current = previous = undefined; });
-	pi.on("before_agent_start", (event) => {
+	function begin() {
 		budget = undefined;
-		fromResult = false;
-		if (event.messageType === "user" || event.message.customType === "oms-schedule") {
-			previous = current;
-			current = randomUUID().replaceAll("-", "");
-		} else if (event.message.customType === "oms-result") {
+		fromResult = answered = false;
+		previous = current;
+		current = randomUUID().replaceAll("-", "");
+	}
+	pi.on("session_tree", () => {
+		current = previous = budget = undefined;
+		fromResult = answered = false;
+	});
+	// Pi delivers queued prompts without another before_agent_start. A correction
+	// between tool calls stays on the original budget. Messages delivered together
+	// after a final answer start one request, not one per message.
+	pi.on("message_start", ({ message }) => {
+		if (answered && (message.role === "user" || (message.role === "custom" && message.customType === "oms-schedule"))) begin();
+	});
+	pi.on("before_agent_start", (event) => {
+		if (event.messageType === "user" || event.message.customType === "oms-schedule") return begin();
+		budget = undefined;
+		fromResult = answered = false;
+		if (event.message.customType === "oms-result") {
 			fromResult = true;
 			// A group can finish after a different prompt, and a retry can
 			// reuse members of another request. Never infer its owner from them.
@@ -51,13 +65,22 @@ export function meter(pi: ExtensionAPI, core: Core) {
 			ctx.ui.notify("OMS could not confirm the request's usage record. Totals may be incomplete.", "warning");
 		}
 	}
-	pi.on("turn_start", ({ timestamp }) => { started = timestamp; });
-	pi.on("turn_end", ({ messageEntryId, message }, ctx) => {
+	pi.on("turn_start", async ({ timestamp }) => {
+		started = timestamp;
+		// Print mode and sessions without bash may not have negotiated usage.turn
+		// yet. Do it before even the first tool can spend this request's budget.
+		if (current && (!core.started || core.protocol === undefined)) await within(750, core.policy());
+	});
+	pi.on("turn_end", ({ messageEntryId, message, outcome, toolResults }, ctx) => {
+		answered = outcome === "completed" && !toolResults.length && message.role === "assistant" && message.stopReason === "stop";
 		if (message.role === "assistant") return send(ctx, messageEntryId, started, false, `${message.provider}/${message.model}`, message.usage);
 	});
 	pi.on("session_before_compact", () => { compact = Date.now(); });
+	pi.on("session_compact_failed", () => { compact = undefined; });
 	pi.on("session_compact", ({ compactionEntry }, ctx) => {
-		if (compactionEntry) return send(ctx, compactionEntry.id, compact, true, "", compactionEntry.usage);
+		const start = compact;
+		compact = undefined;
+		if (compactionEntry) return send(ctx, compactionEntry.id, start, true, "", compactionEntry.usage);
 	});
 	return {
 		root,

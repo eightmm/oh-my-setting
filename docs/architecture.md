@@ -686,8 +686,13 @@ start, excluding queue time.
 A successful exit is not a review verdict or an adopted patch.
 
 [Request usage](providers.md#usage-of-one-request) is a separate reading of the
-same files. Pi assigns a `request_root` at the user or scheduled prompt. It
-passes the ID to workers, groups and local jobs. An integration turn for a
+same files. Pi assigns a `request_root` at the user or scheduled prompt. The
+first turn also gives a cold core up to 750 ms to advertise `usage.turn`, so
+print mode and sessions without `bash` need no preliminary OMS tool call.
+An unavailable or slow handshake can still leave a gap. Queued user or
+schedule messages delivered after a final answer start a fresh request;
+steering between tools does not replenish the budget. Pi passes the ID to
+workers, groups and local jobs. An integration turn for a
 late result uses its original owner, not whichever user spoke last. A whole
 turn cannot be split between unrelated owners. Old groups without an owner
 are not assigned one from their members. Worker attempts, retries and

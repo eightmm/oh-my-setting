@@ -181,6 +181,24 @@ run("a late group result belongs to its launch, not the most recent prompt or a 
 	assert.deepEqual(rows.filter(row => row.row === "run").map(row => row.request_root), [roots[0], roots[0]]);
 });
 
+run("a queued schedule starts a fresh request after integration, not when queued", async (r) => {
+	await r.tool("oms_status", {});
+	const owner = "a".repeat(32);
+	const message = { customType: "oms-result", details: { group: { request_root: owner } } };
+	await r.emit("before_agent_start", { messageType: "custom", message });
+	const finish = (id: string) => r.emit("turn_end", { messageEntryId: id, outcome: "completed", toolResults: [],
+		message: { role: "assistant", provider: "fixture", model: "stub", content: [], stopReason: "stop" } });
+	await finish("integration");
+	await r.emit("message_start", { message: { role: "custom", customType: "oms-schedule" } });
+	await finish("reminder");
+	const rows = readFileSync(join(r.home, ".local/state/oms/usage/runs.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+	const turns = rows.filter(row => row.row === "turn");
+	assert.deepEqual(turns.map(t => t.from_result), [true, false]);
+	assert.equal(turns[0].request_root, owner);
+	assert.match(turns[1].request_root, /^[a-f0-9]{32}$/);
+	assert.notEqual(turns[1].request_root, owner);
+});
+
 run("a background batch arrives as one message and its parts go in together, naming any left out", async (r) => {
 	const crash = ["codex", "claude", "agy", "kiro", "pi"].map((p) => `FAKE=crash@${p}`).join(" ");
 	const parts = [{ task: "PUT=x" }, { task: crash }, { task: "PUT=y", scope: ["y"] }];
