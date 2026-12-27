@@ -137,6 +137,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const missed = kept?.missed ?? [];
 	/** The latest ended runs: a quick one can end before its start is handled. */
 	const ended = new Map<string, Run>();
+	const stoppingJobs = new Map<string, (run: Run) => void>();
 	// A queued run can park before its start reply, without ever starting a provider.
 	const earlyReset = new Map<string, Required<Pick<Run, "activity" | "resume_at" | "status" | "seq">>>();
 	/** The calls that wait now, for each run whose end the core was asked for. Several can wait for one run, and leave apart. */
@@ -330,6 +331,7 @@ export default function oms(pi: ExtensionAPI): void {
 		earlyReset.delete(run.id);
 		live.delete(run.id);
 		ended.set(run.id, run);
+		stoppingJobs.get(run.id)?.(run);
 		const [oldest] = ended.keys();
 		if (ended.size > 50 && oldest) ended.delete(oldest);
 	}
@@ -889,7 +891,21 @@ export default function oms(pi: ExtensionAPI): void {
 
 	async function cancel(id: string) {
 		const { run } = await core.call("agent.cancel", { id });
-		return reply(isLive(run) ? `Cancelling ${id}.` : `${id} had already ended: ${run.status}.`, run, []);
+		if (!isLive(run)) return reply(`${id} had already ended: ${run.status}.`, run, []);
+		// Cancelled jobs produce no result message. Give the existing end
+		// notice a short chance to confirm the stop, without another RPC.
+		if (run.action === "job") {
+			let final = ended.get(id);
+			if (!final && background.has(id) && !stoppingJobs.has(id) && stoppingJobs.size < 32) {
+				const { promise, resolve } = Promise.withResolvers<Run>();
+				stoppingJobs.set(id, resolve);
+				final = await within(500, promise);
+				stoppingJobs.delete(id);
+			}
+			if (final?.status === "cancelled") return reply(`Cancelled ${id}.`, final, []);
+			if (final) return reply(`${id} ended: ${final.status}.`, final, []);
+		}
+		return reply(`Cancelling ${id}.`, run, []);
 	}
 
 	function onBranch(session: string): Run[] {
