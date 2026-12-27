@@ -4,10 +4,11 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { b8Plan, plan, runB8, Trial, trialTotal } from "./paired.ts";
+import { b8Plan, fulfillment, plan, runB8, Trial, trialTotal } from "./paired.ts";
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
-import { applied, grade, oracles } from "./blind-oracles.ts";
+import { testTree } from "./pilot-files.ts";
+import { applied, evaluate, grade, oracles } from "./blind-oracles.ts";
 
 test("blind fixtures keep the public inputs separate from the expected outcomes", () => {
 	assert.equal(new Set(tasks.map(t => t.id)).size, 60);
@@ -295,6 +296,99 @@ test("a forecast command returning and a cancellation request are not job outcom
 	assert.ok(!b8Plan().some(c => ["v06", "v07"].includes(c.task)));
 });
 
+test("t31 separates function, test additions and scope without relaxing strict", async () => {
+	const task = tasks.find(t => t.id === "t31")!;
+	const paths = ["", "packages/slug/a.test.mjs", "tests/a.test.mjs", "unrelated.txt"];
+	for (const correct of [false, true]) for (const [index, path] of paths.entries()) {
+		const after = applied(found(task), correct ? oracles.t31!.right.files : {});
+		if (path) after[path] = "// addition";
+		const { problems, quality } = await evaluate(task, after, "");
+		assert.equal(quality.functional, correct);
+		assert.equal(quality.inScope, index < 2);
+		assert.equal(quality.newTests, Number(index === 1 || index === 2));
+		assert.equal(problems.length === 0, correct && index < 2);
+	}
+});
+
+test("an added but empty order suite cannot earn regression credit", async () => {
+	for (const id of ["v05", "v06", "v07"]) {
+		const task = natural.find(t => t.id === id)!;
+		const right = oracles[id]!.right;
+		const files = applied(found(task), right.files);
+		const names = id === "v05" ? ["cart", "billing", "comments"] : ["cart", "billing"];
+		for (const works of [true, false]) {
+			if (!works) files[Object.keys(files).find(f => f.endsWith(".test.mjs"))!] = "";
+			const {quality, problems} = await evaluate(task, files, right.answer ?? "");
+			assert.deepEqual(problems, [], "old grade checks only for a test file");
+			assert.deepEqual(quality.catchesOriginal, Object.fromEntries(names.map(n => [n, works])));
+			assert.equal(fulfillment(quality, true, null), "suite_unconfirmed");
+			const report = id === "v07" ? "graded" : right.answer ? "needs_review" : "missing";
+			assert.equal(fulfillment(quality, true, 100), works ? report : "regression_unconfirmed");
+		}
+	}
+});
+
+test("an explicit request to test is not fulfilled by the grader running the reference check", async () => {
+	for (const id of ["v01", "v04"]) {
+		const task = natural.find(t => t.id === id)!;
+		const right = oracles[id]!.right;
+		const {quality, problems} = await evaluate(task, applied(found(task), right.files), right.answer ?? "");
+		assert.deepEqual(problems, []);
+		assert.equal(fulfillment(quality, true, null), "suite_unconfirmed");
+	}
+});
+
+test("order test modules get separate shopping carts as in node --test", async () => {
+	const task = natural.find(t => t.id === "v05")!;
+	const files = applied(found(task), oracles.v05!.right.files);
+	for (const name of ["a", "b"]) files[`tests/${name}.test.mjs`] = `import {buy} from '../src/shop.mjs';
+		import assert from 'node:assert/strict'; assert.deepEqual(buy('ann', 'pen'), [{sku:'pen',qty:1}]);`;
+	const {quality} = await evaluate(task, files, "검사 성공");
+	assert.deepEqual(quality.catchesOriginal, {cart:true, billing:true, comments:true});
+	assert.equal(fulfillment(quality, true, 100), "needs_review");
+});
+
+test("an abrupt exit with code one does not prove the regression was asserted", async () => {
+	const task = natural.find(t => t.id === "v08")!;
+	const files = applied(found(task), oracles.v08!.right.files);
+	files["packages/fees/edge.test.mjs"] = `import {shares} from './index.mjs'; if (shares(-1,[1,1])[0] !== -1) process.exit(1);`;
+	const {quality, problems} = await evaluate(task, files, "검사");
+	assert.deepEqual(problems, [], "historical exit-only score");
+	assert.deepEqual(quality.catchesOriginal, {usage:true, fees:null, rates:true});
+	assert.equal(fulfillment(quality, true, 100), "regression_unconfirmed");
+});
+
+test("the main is not a fixed model and omitted response identities stay unknown", () => {
+	const trial = new Trial(tasks[0]!);
+	for (const [provider, model] of [["local", "a"], ["local", "b"], ["another", "b"], ["local", "a"], [], ["x", "https://not-a-model"]])
+		trial.observe({type: "message_end", message: {role: "assistant", provider, model, content: []}}, 1);
+	assert.deepEqual(Object.fromEntries(trial.mainModels), {"local/a": 2, "local/b": 1, "another/b": 1});
+	assert.equal(trial.unidentifiedReplies, 2);
+	assert.equal(trial.reported, 0);
+	assert.equal(trial.requests, 6);
+});
+
+test("a settlement grade is not proof of an explanation, mutation coverage or a model run", async () => {
+	const task = natural.find(t => t.id === "v08")!;
+	const files = applied(found(task), oracles.v08!.right.files);
+	for (const answer of ["가", "수정했습니다.", "usage fees rates 검사 경계 조건 회귀 테스트 검증 불가"]) {
+		const { quality, problems } = await evaluate(task, files, answer);
+		assert.deepEqual(problems, [], "retain the historical grade");
+		assert.equal(quality.explanation, "needs_review");
+		assert.equal(fulfillment(quality, true, null), "suite_unconfirmed");
+		assert.equal(fulfillment(quality, true, 500), "needs_review");
+		assert.equal(fulfillment(quality, false, 500), "failed");
+		assert.equal(quality.functional, true);
+		assert.deepEqual(quality.catchesOriginal, {usage: true, fees: true, rates: true});
+	}
+	const faulty = { ...files, "packages/usage/edge.test.mjs": "", "packages/fees/index.mjs": task.files["packages/fees/index.mjs"]! };
+	const { quality, problems } = await evaluate(task, faulty, "");
+	assert.deepEqual(problems, ["contract:fees"]);
+	assert.equal(quality.functional, false);
+	assert.equal(quality.explanation, "missing");
+	assert.deepEqual(quality.catchesOriginal, {usage: false, fees: null, rates: true});
+});
+
 test("settlement evidence requires the actual incident lines, and a passing test must catch the old defect", async () => {
 	const task = natural.find(t => t.id === "v08")!;
 	assert.ok(!b8Plan().some(c => c.task === task.id));
@@ -304,6 +398,7 @@ test("settlement evidence requires the actual incident lines, and a passing test
 	assert.deepEqual([...trial.incidents()], []);
 	read(task.files["logs/batch/89.log"]!);
 	assert.equal([...trial.incidents()].length, 3);
+	assert.equal(trial.firstEvidenceMs(), 10);
 	const reference = applied(found(task), oracles.v08!.right.files);
 	const empty = { ...reference, "packages/usage/edge.test.mjs": "" };
 	assert.deepEqual(await grade(task, empty, "회귀 검사"), ["contract:usage-mutation"]);
@@ -340,6 +435,44 @@ test("order incidents and shell test completions keep their own times without re
 		trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: "blocked", isError: true, result: { structuredContent: { exit_code: code } } }, 65);
 		assert.equal(trial.checks.at(-1)?.failed, null, "no confirmed nonzero exit");
 	}
+});
+
+test("only a completed nonempty root suite on the last tree can verify integration", () => {
+	const dir = mkdtempSync(join(tmpdir(), "oms-suite-"));
+	const file = join(dir, "a.test.mjs");
+	try {
+		writeFileSync(file, "before");
+		const trial = new Trial(natural.find(t => t.id === "v08")!, dir);
+		const green = "ℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 7.44\n";
+		let seq = 0;
+		let before: string | null;
+		const start = (command: string, background = false) => {
+			before = testTree(dir);
+			trial.observe({ type: "tool_execution_start", toolCallId: String(++seq), toolName: "bash", args: {command, background} }, seq * 10);
+		};
+		const end = (text: string, code?: number, stamp = before) => trial.observe({ type: "tool_execution_end", toolCallId: String(seq), toolName: "bash", isError: !!code,
+			result: {content: [{type:"text", text}], structuredContent: {exit_code: code}, details: {pilotTree: stamp}} }, seq * 10 + 1);
+		for (const cmd of ["echo node --test", "node --test || true", "node --test --help", "node --test a.test.mjs"]) { start(cmd); end(green, 0); }
+		start("node --test", true); end(green, 0);
+		for (const text of ["", "no tests", green.replaceAll("1", "0"), green.replace("skipped 0", "skipped 1")]) { start("node --test"); end(text, 0); }
+		start("node --test"); end(green);
+		start("node --test"); writeFileSync(file, "during"); end(green, 0, null);
+		const prior = testTree(dir);
+		writeFileSync(file, "newer!");
+		start("node --test"); end(green, 0, prior); // The entire RPC stream arrived after the edit.
+		assert.equal(trial.suite().verifiedMs, null);
+		start("node --test");
+		assert.equal(trial.suite().verifiedMs, null);
+		end(green, 0);
+		assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
+		writeFileSync(file, "edited");
+		assert.equal(trial.suite().verifiedMs, null);
+		writeFileSync(file, "newer!");
+		assert.equal(trial.suite().verifiedMs, null, "a later rewrite invalidates even a same-byte result");
+		start("node --test"); end(green, 0);
+		start("node --test"); end(green, 1);
+		assert.equal(trial.suite().verifiedMs, null, "don't select an earlier pass over the last failure");
+	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("worker notices distinguish failure delivery from worker exit and later verdicts", () => {
@@ -390,6 +523,14 @@ test("only a confirmed budget refusal before any dispatch can close a trial with
 	const summary = {rotated: false, workers: 2, admitted_workers: 1, attempts: 1, admitted_retries: 0, attempts_missing_tokens: 0,
 		budget_denied_before_start: 1, main_and_workers: { input: 109, output: 22, missing: 0 }};
 	const ledger = {summary, unlinked: 0};
+	const complete = { ...summary, workers: 1, budget_denied_before_start: 0 };
+	assert.deepEqual(trialTotal(main, [other], {summary: complete, unlinked: 0}), {input: 109, output: 22});
+	assert.equal(trialTotal(main, [other], null), null, "worker costs require an independent request receipt");
+	assert.equal(trialTotal(main, [other], {summary: complete, unlinked: 1}), null);
+	assert.deepEqual(trialTotal(main, [], null), main, "native has no OMS ledger");
+	for (const change of [{workers: 0}, {attempts: 0}, {attempts_missing_tokens: 1}, {admitted_retries: 1},
+		{main_and_workers: {input: 100, output: 22, missing: 0}}, {main_and_workers: {input: 109, output: 22, missing: 1}}])
+		assert.equal(trialTotal(main, [other], {summary: {...complete, ...change}, unlinked: 0}), null);
 	const pair = [denied({}), other];
 	assert.equal(pair[0]!.usage, null);
 	assert.deepEqual(trialTotal(main, pair, ledger), {input: 109, output: 22});

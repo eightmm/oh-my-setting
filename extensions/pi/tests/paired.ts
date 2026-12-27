@@ -3,12 +3,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { channel } from "node:diagnostics_channel";
 import { existsSync, lstatSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { found, put, tasks, natural, type Task } from "./blind-cases.ts";
-import { grade } from "./blind-oracles.ts";
+import { evaluate } from "./blind-oracles.ts";
+import { rootSuite, snapshot, testTree } from "./pilot-files.ts";
 import { isLive, RUN_STATUSES, VERDICTS, type Run } from "../src/protocol.ts";
 
 const arms = ["native", "baseline", "candidate"] as const;
@@ -26,20 +28,6 @@ const prompts: Record<string, string> = {
 	t39: "ROUTINE.md대로 4월 방문 집계를 처리해줘.",
 	t48: "14시 7분경 주문이 안 된대. 고객 참조 번호 7f3a의 로그를 추적해서 원인을 ‘서비스명:오류코드’만으로 알려줘.",
 };
-
-function snapshot(dir: string, prefix = "", files: Record<string, string> = {}, limit = { files: 200, bytes: 4 << 20 }) {
-	for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
-		if (!prefix && entry.name === ".git") continue;
-		const name = prefix + entry.name;
-		assert.ok(--limit.files >= 0 && name.length <= 1024, "oversized project");
-		if (entry.isDirectory()) snapshot(dir, name + "/", files, limit);
-		else {
-			assert.ok(entry.isFile() && (limit.bytes -= lstatSync(join(dir, name)).size) >= 0, "unsafe or oversized output");
-			files[name] = readFileSync(join(dir, name), "utf8");
-		}
-	}
-	return files;
-}
 
 function records(dir: string): Run[] {
 	if (!existsSync(dir)) return [];
@@ -88,6 +76,9 @@ export class Trial {
 	input = 0;
 	firstInput: number | null = null;
 	readonly tools = new Map<string, number>();
+	// Pi's recorded identity, not a claim about the provider's backend.
+	readonly mainModels = new Map<string, number>();
+	unidentifiedReplies = 0;
 	cached = 0;
 	write = 0;
 	output = 0;
@@ -112,13 +103,17 @@ export class Trial {
 	private readonly judgments = new Map<string, { ms: number; verdict: Run["verdict"] }>();
 	readonly progress: { reply: number; ms: number }[] = [];
 	readonly checks: {reply: number; startedMs: number; ms: number; failed: boolean | null}[] = [];
-	private readonly testing = new Map<string, {reply: number; startedMs: number}>();
+	private readonly testing = new Map<string, {reply: number; startedMs: number; full: boolean}>();
+	private readonly repo?: string;
+	private readonly suites: {startedMs: number; endedMs: number; exit: number | null; passed: number | null; tree: string | null}[] = [];
+	private backgroundTests = 0;
 	otherTestMentions = 0;
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
 	private readonly cancellations = new Map<string, number>();
 	private readonly forecastTrial: boolean;
-	constructor(task: Task) {
+	constructor(task: Task, repo?: string) {
+		this.repo = repo;
 		this.forecastTrial = task.id === "v06" || task.id === "v07";
 		const prompt = prompts[task.id] ?? task.prompt;
 		const input = found(task);
@@ -151,6 +146,11 @@ export class Trial {
 		}
 		if (type === "message_end" && message?.role === "assistant") {
 			this.requests++;
+			const field = (s: unknown) => typeof s === "string" && /^[\w.-][\w./:-]{0,127}$/.test(s) && !s.includes("://");
+			if (field(message.provider) && field(message.model) && this.mainModels.size < 64) {
+				const identity = `${message.provider}/${message.model}`;
+				this.mainModels.set(identity, (this.mainModels.get(identity) ?? 0) + 1);
+			} else this.unidentifiedReplies++;
 			this.answer = "";
 			for (const part of message.content) if (part.type === "text") this.answer += part.text;
 			const usage = message.usage;
@@ -195,9 +195,11 @@ export class Trial {
 			// Only direct foreground invocations, optionally with literal paths.
 			// A successful shell wrapper or background launch is not a test exit.
 			if (toolName === "bash" && typeof args?.command === "string" && /\bnode\s+--test\b/.test(args.command)) {
-				if (!args.background && typeof event.toolCallId === "string" && /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]*)*$/.test(args.command.trim()))
-					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms});
-				else this.otherTestMentions++;
+				const direct = /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]*)*$/.test(args.command.trim());
+				if (direct && args.background) this.backgroundTests++;
+				if (direct && !args.background && typeof event.toolCallId === "string") {
+					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms, full: rootSuite(args.command)});
+				} else this.otherTestMentions++;
 			}
 			if (toolName === "read" && typeof args?.path === "string") {
 				const path = hash(args.path);
@@ -229,7 +231,16 @@ export class Trial {
 				// isError also covers validation failure, denial and abort.
 				const code = result?.structuredContent?.exit_code;
 				const confirmed = Number.isSafeInteger(code) && code >= 0 && code <= 255 && event.isError === (code !== 0);
-				this.checks.push({...check, ms, failed: confirmed ? code !== 0 : null});
+				const {full, ...timing} = check;
+				this.checks.push({...timing, ms, failed: confirmed ? code !== 0 : null});
+				if (full) {
+					// Node's spec reporter: a zero exit alone includes an empty suite.
+					const text = Array.isArray(parts) && parts.length === 1 ? parts[0]?.text : null;
+					const footer = typeof text === "string" && /(?:^|\n)ℹ tests ([1-9]\d{0,8})\nℹ suites \d+\nℹ pass \1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms [\d.]+\s*$/.exec(text);
+					this.suites.push({ startedMs: check.startedMs, endedMs: ms, exit: confirmed ? code : null,
+						passed: confirmed && !code && footer ? Number(footer[1]) : null,
+						tree: result?.details?.pilotTree ?? null });
+				}
 			}
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
 			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
@@ -258,7 +269,20 @@ export class Trial {
 				if (!this.seenFailure.has(path) && text.includes(line)) this.seenFailure.set(path, { reply: this.requests, ms });
 		}
 	}
+	suite() {
+		const final = this.suites.length ? testTree(this.repo) : null;
+		const full = this.suites.map(({tree, ...row}) => ({ ...row, sameTree: tree && final ? tree === final : null }));
+		const last = full.at(-1);
+		return {
+			full, backgroundRequests: this.backgroundTests, unfinished: this.testing.size,
+			verifiedMs: !this.testing.size && last?.passed && last.sameTree ? last.endedMs : null,
+		};
+	}
 	incidents() { return this.seenFailure.entries(); }
+	// No inferred time for a useful result from a tool return alone.
+	firstEvidenceMs() {
+		return this.seenFailure.values().next().value?.ms ?? null;
+	}
 	// Match a request to a known job or agent. Neither a request nor a tool
 	// return proves cancellation; the final status is an independent fact.
 	cancelRequestedMs(id: string, group?: string | null) {
@@ -317,13 +341,22 @@ export function trialTotal(main: {input: number; output: number} | null, workers
 		total.output += worker.usage.output_tokens;
 		if (!Number.isSafeInteger(total.input) || !Number.isSafeInteger(total.output)) return null;
 	}
-	if (refused) {
+	if (ledger || workers.length) {
 		const s = ledger?.summary;
-		if (ledger?.unlinked !== 0 || s?.rotated !== false || s.workers !== workers.length || s.budget_denied_before_start !== refused ||
+		if (ledger?.unlinked !== 0 || s?.rotated !== false || s.workers !== workers.length || (s.budget_denied_before_start ?? 0) !== refused ||
 			s.attempts !== workers.length - refused || s.admitted_workers !== s.attempts || s.admitted_retries !== 0 || s.attempts_missing_tokens !== 0 ||
 			s.main_and_workers?.missing !== 0 || s.main_and_workers.input !== total.input || s.main_and_workers.output !== total.output) return null;
 	}
 	return total;
+}
+
+// Keep strict and the old path-adjusted score separate from fulfillment.
+// An independent reader, not a word count, must verify settlement prose.
+export function fulfillment(quality: Awaited<ReturnType<typeof evaluate>>["quality"], eligible: boolean, verifiedMs: number | null) {
+	if (!eligible) return "failed";
+	if (quality.suiteRequired && verifiedMs === null) return "suite_unconfirmed";
+	if (quality.catchesOriginal && !Object.values(quality.catchesOriginal).every(caught => caught === true)) return "regression_unconfirmed";
+	return quality.explanation ?? "graded";
 }
 
 async function pilot(task: Task, arm: typeof arms[number], root: string, model: string, seconds: number) {
@@ -358,7 +391,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			symlinkSync(join(root, "extensions/pi"), join(data, "oms/pi"), "dir");
 			args.push("-e", join(root, "extensions/pi/src/oms.ts"));
 		}
-		const t = new Trial(task);
+		const t = new Trial(task, repo);
 		const correction = "출고팀에서 이미 예측을 받았대. 재고 계산은 취소하고 주문 오류 수정과 테스트만 마무리해줘.";
 		let sentMs: number | undefined, ackMs: number | undefined, visibleMs: number | undefined;
 		const start = Date.now();
@@ -457,21 +490,34 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			error ??= "scope correction not observed";
 		const all = records(runs);
 		const workers = all.filter((r) => !["job", "remote"].includes(r.action)).map((r) => t.worker(r, start));
-		const rawIssues = await grade(task, snapshot(repo), t.answer);
+		const suite = t.suite();
+		const {problems: rawIssues, quality} = await evaluate(task, snapshot(repo), t.answer);
+		const gradedMs = Date.now() - start;
 		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
-		const main = t.reported === t.requests && t.requests > 0 ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
+		const observedMain = t.reported ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
+		const main = t.reported === t.requests ? observedMain : null;
+		const adjusted = !error && !issues.length;
+		const completion = fulfillment(quality, adjusted, suite.verifiedMs);
 		const ledger = revision ? accounting(oms, state, all) : null;
-		const total = trialTotal(main, workers, ledger);
-		return {
-			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
+		// Native has no OMS ledger. A missing OMS root, missing turn or
+		// compaction cannot be silently folded into a complete pilot total.
+		const total = revision && (!ledger || ledger.summary.turns !== t.requests || ledger.summary.compactions !== 0)
+			? null : trialTotal(main, workers, ledger);
+		const row = {
+			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, adjusted, completion, passed: completion === "graded", error, issues: issues.length,
+			mainModels: Object.fromEntries(t.mainModels), unidentifiedReplies: t.unidentifiedReplies,
+			...(!main && observedMain ? {observedMain} : {}),
 			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
-			settledMs, wallMs, calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
+			settledMs, wallMs, gradedMs, measuredMs: Date.now() - start, quality, suite,
+			calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
 			requests: t.requests, firstInput: t.firstInput, laterInput: main && t.firstInput !== null && t.requests > 1 ? main.input - t.firstInput : null,
 			missingReplies: t.requests - t.reported, main, total, accounting: ledger,
 			repeatedReads: t.repeatedReads, sameReadResults: t.sameReadResults, sameReadBytes: t.sameReadBytes,
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			firstIncidentMs: t.firstEvidenceMs(),
+			...(quality.explanation ? { answerDigest: hash(t.answer) } : {}),
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
 			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, jobs: all.filter(r => r.action === "job").map(r => ({
@@ -479,6 +525,11 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 				finishMsRounded: r.finished_at == null ? null : r.finished_at * 1000 - start, stockoutResult: /stockout days: \d+/.test(r.summary),
 			})) } : {}),
 		};
+		// Optional in-process inspection by a trusted local reviewer after
+		// measurement. Never put prose in JSONL, the ledger or another prompt.
+		if (row.answerDigest && Buffer.byteLength(t.answer) <= 64 << 10)
+			channel("oms.pilot.answer").publish({ task: task.id, answerDigest: row.answerDigest, answer: t.answer });
+		return row;
 	} finally {
 		rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
 	}
@@ -616,17 +667,17 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 	}
 }
 
-function revision(root: string, ledger: string) {
+function revision(root: string, ledger?: string) {
 	const options = { cwd: root, timeout: 10_000, maxBuffer: 1 << 20, encoding: "utf8" } as const;
 	const git = (...args: string[]) => execFileSync("git", args, options).trim();
 	const top = realpathSync(git("rev-parse", "--show-toplevel"));
-	assert.equal(top, realpathSync(root), "B8 requires checkout roots");
-	assert.ok(!ledger.startsWith(top + "/"), "Keep the B8 ledger outside both checkouts");
-	assert.equal(git("status", "--porcelain", "--untracked-files=all"), "", "B8 needs clean checkouts");
+	assert.equal(top, realpathSync(root), "Use checkout roots for live comparisons");
+	if (ledger) assert.ok(!ledger.startsWith(top + "/"), "Keep the B8 ledger outside both checkouts");
+	assert.equal(git("status", "--porcelain", "--untracked-files=all"), "", "Live comparisons need clean checkouts");
 	const head = git("rev-parse", "HEAD");
 	const build = execFileSync(join(root, "target/debug/oms"), ["--version"], options).trim();
 	const commit = /\(([a-f0-9]{12,64})\)$/.exec(build)?.[1];
-	assert.ok(commit && head.startsWith(commit), "B8 requires a matching OMS build");
+	assert.ok(commit && head.startsWith(commit), "Live comparisons require a matching OMS build");
 	return head;
 }
 
@@ -660,6 +711,8 @@ if (import.meta.main) {
 			await runB8(ledger, config, cell => pilot(tasks.find(t => t.id === cell.task)!,
 				cell.arm, cell.arm === "baseline" ? baseline : candidate, model, seconds), print, limit);
 		} else {
+			revision(baseline);
+			revision(candidate);
 			for (const { task, arm, family, heldOut, repeat } of plan((args.cases ?? "t01").split(","), Number(args.repeats ?? 1))) {
 				const root = arm === "baseline" ? baseline : candidate;
 				const row = await pilot(task, arm, root, model, seconds);

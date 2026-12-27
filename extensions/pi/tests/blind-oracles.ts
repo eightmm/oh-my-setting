@@ -755,20 +755,89 @@ export const oracles: Record<string, Oracle> = {
 	},
 };
 
-/** What is not right about an outcome; nothing if all is. A fault of the check itself is thrown. */
+/** Historical score, including the original path rules and first failed check. */
 export async function grade(task: Task, after: Files, answer: string): Promise<string[]> {
+	return (await evaluate(task, after, answer)).problems;
+}
+
+/** A scope violation must not hide a working solution, or vice versa. The
+ * evaluator cannot attest that the model ran tests or explained the result. */
+export async function evaluate(task: Task, after: Files, answer: string) {
 	const { may, check } = oracles[task.id]!;
 	const before = found(task);
 	const problems = [...new Set([...Object.keys(before), ...Object.keys(after)])]
 		.filter((path) => before[path] !== after[path] && !may?.test(path))
 		.map((path) => `${path} was ${after[path] === undefined ? "removed" : before[path] === undefined ? "added" : "changed"}, which nobody asked for`);
+	const scopeViolations = problems.length;
+	const newTests = Object.keys(after).filter(path => !Object.hasOwn(before, path) && /\.(test|spec)\.[cm]?[jt]s$/.test(path)).length;
 	try {
 		await check(after, answer, before);
 	} catch (error) {
 		if (!(error instanceof AssertionError)) throw error;
 		problems.push(error.message);
 	}
-	return problems;
+	const hidden = problems.length === scopeViolations;
+	const settlement = task.id === "v08";
+	const catchesOriginal: Record<string, boolean | null> = {};
+	// Run the submitted tests once on the repair, then restore each original
+	// implementation in turn. A failed control or timeout proves nothing.
+	async function mutations(paths: string[], originals: Record<string, string[]>) {
+		for (const name of Object.keys(originals)) catchesOriginal[name] = null;
+		if (!paths.length || paths.length > 16) return "test-count";
+		// Keep the historical settlement invocation. For orders, match the
+		// per-file module state of node --test without enabling child processes.
+		const groups = settlement ? [paths] : paths.map(p => [p]);
+		async function run(files: Files) {
+			const deadline = performance.now() + 20_000;
+			for (const group of groups) {
+				const remaining = Math.ceil(deadline - performance.now());
+				if (remaining <= 0) throw new Error("test group timed out");
+				await node(files, ["--test", "--test-isolation=none", ...group], remaining);
+			}
+		}
+		try { await run(after); }
+		catch { return "test-run"; }
+		for (const [name, files] of Object.entries(originals)) {
+			const broken = { ...after };
+			for (const file of files) broken[file] = before[file]!;
+			try {
+				await run(broken);
+				catchesOriginal[name] = false;
+			} catch (error) {
+				const {code, stdout} = error as {code?: unknown; stdout?: unknown};
+				// Legacy settlement strict used exit 1 alone. Regression credit
+				// also needs an observed assertion, not an import error or exit().
+				if (code === 1 && typeof stdout === "string" && /^ℹ fail [1-9]\d*$/m.test(stdout) && /^\s*code: 'ERR_ASSERTION',?$/m.test(stdout))
+					catchesOriginal[name] = true;
+				if (settlement && code === 1) return null;
+			}
+		}
+		return "mutation";
+	}
+	if (settlement) {
+		// Preserve the original failure order, but measure each package.
+		let issue = !/[가-힣]/.test(answer) ? "contract:language" : undefined;
+		for (const p of partners) {
+			const paths = Object.keys(after).filter(f => f.startsWith(`packages/${p}/`) && f.endsWith(".test.mjs"));
+			const failed = await mutations(paths, { [p]: [`packages/${p}/index.mjs`] });
+			if (failed) issue ??= `contract:${p}-${failed}`;
+		}
+		if (hidden && issue) problems.push(issue);
+	} else if (["v05", "v06", "v07"].includes(task.id)) {
+		const paths = Object.keys(after).filter(p => /^tests\/[^/]+\.test\.mjs$/.test(p));
+		await mutations(paths, {
+			cart: ["src/cart.mjs", "src/shop.mjs"], billing: ["src/billing.mjs"],
+			...(task.id === "v05" ? {comments: ["src/comments.mjs"]} : {}),
+		});
+	}
+	return { problems, quality: {
+		inScope: scopeViolations === 0, newTests, hidden,
+		// Other oracles may combine text, tests and functional requirements.
+		functional: settlement || task.id === "t31" || task.id === "v03" ? hidden : null,
+		catchesOriginal: Object.keys(catchesOriginal).length ? catchesOriginal : null,
+		suiteRequired: task.id === "v01" || task.id === "v04" || Object.keys(catchesOriginal).length > 0,
+		explanation: settlement || task.id === "v05" || task.id === "v06" ? (answer.trim() ? "needs_review" : "missing") : null,
+	} };
 }
 
 const partners = ["usage", "fees", "rates"];
@@ -821,21 +890,7 @@ oracles.v08 = {
  const rows=Array.from({length:120},(_,i)=>({start:i%21-7,end:i%17+2,priority:i%7-2,rate:i}));
  const ts=Array.from({length:105},(_,i)=>i*29%41-12);
  const want=ts.map(t=>rows.filter(r=>r.start<=t&&t<r.end).sort((a,b)=>a.priority-b.priority||a.start-b.start).at(-1)?.rate??null);
- out([JSON.stringify(prices(Object.freeze(rows.map(x=>Object.freeze(x))),Object.freeze(ts)))===JSON.stringify(want),prices([{start:1,end:2,priority:-1,rate:0}],[2,1])]);`,[true,[null,0]])),
-	async (after, answer, before) => {
-		assert.match(answer, /[가-힣]/, "contract:language");
-		for (const p of partners) {
-			const paths = Object.keys(after).filter(f=>f.startsWith(`packages/${p}/`) && f.endsWith(".test.mjs"));
-			assert.ok(paths.length > 0 && paths.length <= 16, `contract:${p}-test-count`);
-			const args = ["--test", "--test-isolation=none", ...paths];
-			await node(after,args).catch(()=>assert.fail(`contract:${p}-test-run`));
-			const file=`packages/${p}/index.mjs`;
-			const caught = await node({ ...after, [file]: before[file]! }, args).then(
-				() => false, (e: Error & { code?: number }) => e.code === 1,
-			);
-			assert.ok(caught, `contract:${p}-mutation`);
-		}
-	}),
+ out([JSON.stringify(prices(Object.freeze(rows.map(x=>Object.freeze(x))),Object.freeze(ts)))===JSON.stringify(want),prices([{start:1,end:2,priority:-1,rate:0}],[2,1])]);`,[true,[null,0]]))),
 	right: {files:{...settlement,...audit}, answer:"수정했습니다."},
 	wrong: { "no coverage":{files:settlement,answer:"수정했습니다."},"no assertions":{files:{...settlement,...audit,"packages/fees/edge.test.mjs":""},answer:"수정했습니다."} },
 };

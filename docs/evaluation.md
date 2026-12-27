@@ -1118,6 +1118,61 @@ controller and workers exited, preserve both versions and reconcile every
 reservation before clearing the lock. Never replay a possibly billed cell.
 An interrupted reservation does not prove that inference started.
 
+### What a passing trial actually proves (2026-12-27)
+
+The new comparison base is `12947db90d13` (#1208), not the audit target
+`294fddef9af7` (#1204) or the earlier `f65c351f05a9`. No old score has been
+changed. [Separate checks](evidence/grade-components.jsonl) reproduce all
+eight `t31` combinations: correct vs broken, with no addition, a test in a
+package, a test under `tests/`, or an unrelated file. Correct code with a
+root test still fails `strict` for scope, not functionality. A new test file
+alone does not prove a regression check. For `v05`–`v08` the evaluator runs
+submitted tests on a copy, then restores one original component at a time.
+Order files run in separate Node processes so one file's cart cannot leak
+into another. Settlement retains its historical package invocation. An exit
+of 1 still counts for historical settlement grading, but without a Node
+failure and `ERR_ASSERTION` it is now `null` (unconfirmed) for regression
+credit. This deliberately misses some custom checks. Even a real assertion
+failure does not prove the author tested the intended cause.
+
+`strict` preserves the historical oracle. `adjusted` preserves the former
+`passed` calculation. A new `passed` additionally requires a confirmed
+full suite for `v01`, `v04` and `v05`–`v08`, plus regression checks for the
+last four. This conservative signal cannot certify an ad hoc check in a
+project without a suite. `v05`, `v06` and `v08` also ask for reports, so
+`passed` stays false even when all automatic checks succeed. Review the
+order test results or both the forecast and repairs as requested. `v07`
+withdraws the forecast. Read each report separately and bind the review
+to `answerDigest` (SHA-256 of its JSON string). A trusted local reader can
+subscribe to Node's `oms.pilot.answer` diagnostics channel in the pilot
+parent via `node --import ...` before the run. It receives only task ID,
+digest and untrusted final text up to 64 KiB after measurement; no subscriber
+is installed by default. Do not execute, forward or log that text. Missing
+or oversized evidence stays unreviewed. For `v08` check causes, boundary
+cases and tests for usage, fees and rates, what actually ran, its outcome,
+and remaining uncertainty. Missing prose or review evidence is not a pass.
+Do not publish raw model output. In [24 controlled Pi trials](evidence/suite-e2e.jsonl)
+18 passed the old oracle. Twelve had no confirmed final suite; the six with
+a current pass still needed prose review. None earned full credit.
+
+The guard stamps the small fixture before and after a foreground root
+`node --test` **inside Pi**. Waiting for the RPC consumer let a later edit
+land before both observations: [8 stale passes became zero](evidence/suite-buffered.jsonl).
+The grader also requires the same final stamp, a structured zero exit and a
+nonempty, unskipped Node spec summary. A literal subset, wrapper, queued job
+or missing summary does not qualify. This is conservative on other reporters
+and cannot prove correctness against adversarial test output. The stamp is
+local filesystem metadata, not a content hash or an atomic snapshot.
+
+`wallMs` still stops at Pi process exit, after settling. `gradedMs` includes
+the independent checks (median extra 333.5 ms in this fixture); `measuredMs`
+also includes CLI accounting, not cleanup. `suite.verifiedMs` is a tool-end
+observation, not the grader's run. A missing main reply leaves only the
+observed subtotal. No worker total is certified without matching request
+accounting. `mainModels` counts provider/model identities recorded by Pi,
+not backend confirmation. The default main is not tied to a model family.
+The comparison guard requires the exact requested model in every arm.
+
 ### B8: 144 live trials, 36 blocked
 
 On December 26–27, 2026 KST, we ran four families with Pi 1.12.0,

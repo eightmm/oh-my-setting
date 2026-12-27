@@ -417,6 +417,37 @@ the separately looked-up compaction subtotal, null if the receipt was absent.
 `found` checks literal facts in the prose; negations, approval and failed
 status were also checked in the returned text. No timing extrapolation.
 
+## Independent grading versus the final suite
+
+From `extensions/pi`, run `node --test tests/blind-cases.test.ts` and
+`node tests/paired.ts --b8` (plan only). These fixtures use no live AI:
+
+- [Components](grade-components.jsonl): `12947db90d13` historical strict
+  outcomes versus `9b5f38c58cbd` diagnostics. Apply `oracles[id].right.files`
+  or keep the original. For `t31` add nothing, `packages/slug/a.test.mjs`,
+  `tests/a.test.mjs` or `unrelated.txt`. For `v08` use a single Korean letter
+  or a generic completion claim. For orders replace the control test with
+  an empty file. No recorded provider trials were rescored.
+- [Buffered events](suite-buffered.jsonl): real Pi 1.10 and 1.12, two
+  synthetic main IDs, native and OMS. Run a passing one-file root suite,
+  optionally rewrite the test, then feed the entire Pi stream to `Trial`.
+  `a9335ee94f8a` sampled on receipt; `9b5f38c58cbd` used synchronous guard
+  stamps. `exitOnlyPass` is a shell observation, not integration credit.
+- [End to end](suite-e2e.jsonl): run the three arms with the same guard,
+  isolated temporary HOME and the loopback server from `tests/rig.ts`.
+  A scripted responder writes the settlement reference files, returns a
+  minimal completion claim and varies one factor: run the root suite, omit
+  it, rewrite one file afterward, or supply empty tests. Each responder
+  reports 40 input and 9 output tokens per reply; independent CLI totals
+  matched both OMS arms. These are fixture constants, not live token costs.
+  The harness used `--cases v08 --repeats 1 --seconds 40`; private state
+  was removed. Test the model change and payment controls with
+  `node --test --test-name-pattern='manual compaction immediately|a model no plan|compact worker checkpoint' tests/load.test.ts`.
+
+The three clocks are cumulative. Never add them. For rollback keep the
+original immutable ledger and `strict` column; run a prior evaluator only
+on a fresh ledger. No schema change to the production core or Pi session.
+
 ## File selection, delivery and explicit decisions
 
 [Inventory](one-list.jsonl) compares `ddcc5f8b2597` and `8df3bc37be81`.

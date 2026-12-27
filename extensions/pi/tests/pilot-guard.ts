@@ -4,6 +4,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resolve } from "node:path";
 import { inspect } from "../src/main.ts";
 import { inside } from "../src/worker.ts";
+import { rootSuite, testTree } from "./pilot-files.ts";
 
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 export default function pilot(pi: ExtensionAPI) {
@@ -17,11 +18,25 @@ export default function pilot(pi: ExtensionAPI) {
 	});
 	pi.on("cache_warming_decision", () => ({ action: "stop" }));
 	pi.on("session_before_compact", () => ({ cancel: true }));
+	// RPC stdout can be buffered past a later edit. Observe inside Pi, on
+	// either side of the actual command, not when the parent reads the pipe.
+	const checking = new Map<string, string>();
+	pi.on("tool_result", (event, ctx) => {
+		if (event.toolName !== "bash") return;
+		const before = checking.get(event.toolCallId);
+		checking.delete(event.toolCallId);
+		if (event.details != null && (typeof event.details !== "object" || Array.isArray(event.details))) return;
+		if (before && before === testTree(ctx.cwd)) return { details: { ...event.details, pilotTree: before } };
+	});
 	pi.on("tool_call", (event, ctx) => {
 		const { toolName } = event;
 		const input: Record<string, unknown> = event.input;
 		const block = { block: true, reason: "Outside the disposable evaluation project or over the trial limit." };
 		if (toolName === "bash" && typeof input.command === "string") {
+			if (!input.background && rootSuite(input.command) && checking.size < 512) {
+				const tree = testTree(ctx.cwd);
+				if (tree) checking.set(event.toolCallId, tree);
+			}
 			// Same tool in all arms, including the background path of OMS.
 			const args = ["bwrap", "--die-with-parent", "--unshare-all", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
 				"--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
