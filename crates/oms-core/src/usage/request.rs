@@ -525,7 +525,7 @@ fn reported(r: &super::Ran, subtotal: Option<Usage>) -> Usage {
     }
 }
 
-// Turns and attempt receipts are immutable, unlike terminal corrections
+// Turns, admissions and attempt receipts are immutable, unlike terminal corrections
 // or Slurm updates. Keep the first retained value for partial reporting.
 fn conflicts<K, V: PartialEq>(
     entry: std::collections::hash_map::Entry<'_, K, V>,
@@ -620,7 +620,10 @@ pub(super) fn collect(
                     estimated_tokens,
                 }) if request_root == root => {
                     begin = begin.min(created.saturating_mul(1000));
-                    admissions.insert((id, number), estimated_tokens);
+                    conflicting_receipts |= conflicts(
+                        admissions.entry((id, number)),
+                        Some((created, estimated_tokens)),
+                    );
                 }
                 Some(Row::Attempt {
                     request_root,
@@ -723,9 +726,12 @@ pub(super) fn collect(
         summary.report(t.usage.as_ref());
     }
     let mut first = HashMap::new();
+    // Only after checking replays can an attempt retire the estimate.
     admissions.extend(attempts.keys().cloned().map(|key| (key, None)));
-    for (key @ (id, number), estimate) in &admissions {
-        if !runs.contains_key(id) && !attempts.contains_key(key) {
+    for ((id, number), reservation) in &admissions {
+        if let Some((_, estimate)) = reservation
+            && !runs.contains_key(id)
+        {
             if let Some(n) = estimate {
                 let total = summary.pending_estimated_tokens.get_or_insert(0);
                 *total = total.saturating_add(*n);
