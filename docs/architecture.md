@@ -712,6 +712,13 @@ verification are views of worker usage, not extra rows to add to its total.
 An admission can reserve estimated tokens before measured usage arrives.
 It doesn't cap the main model or terminate a running worker.
 
+If the request budget refused a worker before its first dispatch, the core
+records `budget_denied_before_start`. That worker and its queue time still
+count. There was no usage report due, not a report of zero tokens. The
+request summary counts these refusals separately. A limit error by itself,
+a missing start time, a denied retry or a row from an older core is not
+proof. A rotated request or conflicting admission also prevents exclusion.
+
 Pi persists the tool-requesting assistant message before executing tools, but
 `turn_end` runs **after** those tools. For a token or elapsed-time threshold
 the core advertises `meter_before_workers`. With a linked request, Pi records

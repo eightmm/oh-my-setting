@@ -114,6 +114,8 @@ struct Ran {
     failure: Option<FailureKind>,
     created: i64,
     started: Option<i64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    budget_denied_before_start: bool,
     finished: i64,
     /// Logins tried before the one that ended it.
     fallbacks: usize,
@@ -345,6 +347,7 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         failure: run.error.as_ref().map(|e| e.kind),
         created: run.created_at,
         started: run.started_at,
+        budget_denied_before_start: run.budget_denied_before_start,
         finished,
         fallbacks: run.attempts.len(),
         verified: run.verified.as_ref().map(|v| v.passed),
