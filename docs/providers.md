@@ -541,6 +541,12 @@ A null count is unknown. Reported sums can be partial when a provider omitted
 usage, a write failed, results are still pending or older rows rotated out.
 Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
 
+Replaying the same turn or worker attempt within one request counts once.
+If retained copies disagree, `conflicting_receipts` is true. Read these as
+**partial figures**, not a total: the first retained copy is shown, not
+necessarily the correct one. No new worker starts on that request. This is
+separate from rotation, terminal corrections and scheduler updates.
+
 An attempt can report usage before the worker's patch is checked. If the
 controller dies during that check, the recovered run may lack the latest
 counts. The request summary and admission check use the sum of distinct
