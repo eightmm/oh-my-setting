@@ -236,6 +236,32 @@ status events in whole seconds relative to A entering its queue. Billing,
 usage, exact output matches and absence of patches were checked without
 exporting reports or transcripts. These runs had no main model.
 
+## Optional extensions and a main model change
+
+[Rows](optional-context.csv) are measurements of scripted loopback replies,
+not external model calls. For each build and Pi version use three fresh
+`tests/rig.ts` projects per configuration, reversing order on repetition two.
+Run Pi over RPC inside `bwrap --unshare-all --clearenv` with local loopback,
+empty HOME, the matching debug binary, `builtin:tool-search`, no context
+files, skills, prompt templates or MCP. Load extension entry points only:
+`@ian-pascoe/pi-lsp` 0.15.6, `@howaboua/pi-unicode-charts` 0.1.7 and
+`pi-mobile` 0.4.0 separately, together or not at all. No language server,
+`/remote`, Tailscale, GPU inference or worker runs are involved.
+
+Use `model(home, n => n % 2 ? [["read", {path:"a.txt"}]] : "done",
+{loop:["one","two"]})`. Ask `a.txt를 읽어줘.`, `Read the file again.`,
+then switch to `loop/two` via `set_model` before `한 번 더 확인해줘.`.
+Require six requests, the right model and a successful read each time.
+`body` and `nextBody` are compact JSON of the parsed request and follow-up,
+not transport lengths. `fixed_` replaces the random fixture directory for
+comparison only. Units are JavaScript UTF-16, UTF-8 bytes and local token
+counts (Qwen tokenizer snapshot `96ea0a8503ca`, no special tokens, offline).
+The component columns overlap; do not add them to the full body. Missing
+columns mean no such tool. Stability compares serialized ordered definitions
+and the original message prefix after each read. `systemApartFromModel`
+compares with the synthetic ID normalized; all other comparisons use original
+values. Raw messages, host paths and full tool schemas are not saved.
+
 ## Branch lookup and prompt continuity
 
 [Branch and commit](git-ref-cost.jsonl) counts real Git processes per pair of
