@@ -535,7 +535,7 @@ test("only a confirmed budget refusal before any dispatch can close a trial with
 	assert.equal(pair[0]!.usage, null);
 	assert.deepEqual(trialTotal(main, pair, ledger), {input: 109, output: 22});
 	assert.equal(trialTotal(main, pair, null), null);
-	for (const change of [{rotated: true}, {conflicting_receipts: true}]) {
+	for (const change of [{rotated: true}, {conflicting_receipts: true}, {unsettled_attempts: {reports: 1}}]) {
 		assert.equal(trialTotal(main, [other], {summary: {...summary, ...change}, unlinked: 0}), null);
 		assert.equal(trialTotal(main, pair, {summary: {...summary, ...change}, unlinked: 0}), null);
 	}

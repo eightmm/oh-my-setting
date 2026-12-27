@@ -4411,9 +4411,23 @@ fn a_killed_core_cannot_give_back_the_tokens_of_a_finished_attempt() {
         .join("checking");
     // The worker has reported 10 + 5 tokens. Its verification is still running.
     eventually("verification began", || checking.exists());
+    let live = c
+        .call("usage.summary", json!({"request_root":root}))
+        .unwrap();
     assert!(oms_core::process::is_alive(&identity));
     c.child.kill().unwrap();
     c.child.wait().unwrap();
+    let pending = &live["summary"]["request"];
+    assert_eq!(pending["workers"], 0);
+    assert_eq!(pending["main_and_workers"]["input"], 10);
+    assert_eq!(pending["main_and_workers"]["output"], 5);
+    assert_eq!(pending["unsettled_attempts"], pending["main_and_workers"]);
+    assert!(
+        live["text"]
+            .as_str()
+            .unwrap()
+            .contains("without a terminal")
+    );
     for _ in 0..2 {
         let mut c = rig.serve();
         let recovered = c.wait(&id);
@@ -4429,6 +4443,8 @@ fn a_killed_core_cannot_give_back_the_tokens_of_a_finished_attempt() {
         assert_eq!(used["worker"]["input"], 10);
         assert_eq!(used["worker"]["output"], 5);
         assert_eq!(used["main_and_workers"]["cached"], 4);
+        assert_eq!(used["main_and_workers"], pending["main_and_workers"]);
+        assert!(used.get("unsettled_attempts").is_none());
     }
     // Replay the same receipt, then a later attempt. Compare a stale,
     // complete and conflicting terminal snapshot with those same receipts.
