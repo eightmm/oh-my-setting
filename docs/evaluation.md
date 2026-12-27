@@ -1443,6 +1443,14 @@ full interface. Restoring on errors and keeping more first-call options
 (`5756f599d`) raised the extra prefix from 875 to 974 units. Its one strict
 triplet used 3,984 / 5,986 / 4,474 input. Neither projection shipped.
 
+A [four-prompt RPC replay](evidence/multiple-prompts.csv) exposed a separate
+regression. Each prompt got a synthetic read followed by a reply. The second
+prompt was another ordinary file question. Both projections switched back to
+the large declarations **at prompt two**, changing both tools and system
+prefix on Pi 1.10 and 1.12. No such change occurred with Native or the
+starting OMS. All arms were stable within each prompt after a read. These are
+serialized requests captured on loopback, not measured cache charges.
+
 ## Ledger rotation and recovery (2026-12-27)
 
 With a one-worker limit, an escaped JSON spelling of a request ID let a second
@@ -1467,6 +1475,38 @@ expected files, with one OMS command and unrelated settings and state intact.
 A separate fake registration changed both the alias and extension before
 failing. Rollback used to overwrite those edits; it now leaves recovery copies.
 No user installation, provider login or running service was changed.
+
+### A queued account and a free controller slot
+
+Two [live dispatch checks](evidence/provider-places.jsonl) at `6aa59a82e362`
+used real subscription CLIs in read-only mode, synthetic reports and isolated
+state. One controller had two worker slots, one per account, four global,
+no fallbacks and no retries. The driver named agy for A and B, Claude for C.
+The quotas and billing classifications were checked before starting. This
+is a test of scheduling, **not** an autonomous choice or a B8 trial.
+
+- **Drain:** A was already running before B was requested. B reported its
+  provider wait at 7.431 s. C was requested at 7.457 s. At 8.655 s the
+  three status reads showed running / waiting / running. C finished at
+  11.485 s, A at 19.950 s. Only then did B start, at 22.744 s. All three
+  returned the expected numbers. Reported input was 67,571 (35,264 cached),
+  output 1,681; three admissions and attempts.
+- **Cancel:** C got a start notification while B waited. At the three reads
+  A and C were still starting, not yet both running. We cancelled B alone;
+  it had no start, attempt or usage report. A and C both answered correctly.
+  Two admissions, two attempts, input 41,900 (22,598 cached), output 831.
+  The missing report stays visible. Neither trial established total cache
+  writes. These calls do not demonstrate starvation freedom across controllers.
+
+### Complete phase samples
+
+The placement fixture uses inverse preparation and transfer times, execution
+3/7/5 seconds and subsecond fractions. The per-run sums are 14/18/16 seconds,
+not a sum of independent minima. Removing one collection receipt leaves two
+sums and no displayed range. The 29 s queue / 9 s runtime replay has no
+collection measurement, so the sum stays unknown in CLI JSON, Pi text and
+structured output. This is a fake transport and recorded timing test, not
+a new Slurm submission or a measured speedup through verification.
 
 ## Repeated summaries and actual worker overlap (2026-12-27)
 
@@ -1552,6 +1592,22 @@ put the 10k global median at 241.5 → 77.2 ms and sampled peak RSS at
 separate trace at 10k counted 10,001 openat and 10,000 statx on each side.
 The optimization bounds retained records, not disk reads. Project filtering
 still precedes truncation. This is not a full terminal, HUD or GPU test.
+
+### Looking up the branch for GitHub
+
+[Two consecutive RPCs](evidence/git-ref-cost.jsonl), `workspace.status` and
+`github.status`, used 6 → 5 Git processes for a clean, untracked or detached
+checkout and 7 → 6 for a linked worktree. `rev-parse` returned the commit and
+symbolic name together; the full push destination still came from Git.
+With a tag named `HEAD`, Git can omit the symbolic line despite a successful
+exit. This case retained the separate lookup (6 → 6). An unborn branch took
+3 → 3; its p95 was 4.517 → 4.546 ms. No workspace or GitHub cache was shared
+across edits to save the call.
+
+Release `f65c351f05a9` and `6aa59a82e362` alternated in tiny disposable
+repositories with real Git and a fake `gh`. One warm-up populated the cache,
+then 25 pairs per case made no further `gh` calls. Clean p50 / p95 went
+from 8.402 / 9.105 to 7.266 / 8.059 ms. These are not model timings.
 
 ### Account-only RPCs
 
