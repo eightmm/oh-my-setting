@@ -932,6 +932,33 @@ for kind in plain many-kinds mixed reordered; do
 done
 ```
 
+## Projected trees
+
+[Command queries](projected-history.jsonl) compare matching debug binaries
+with the same temporary Git project, fake SSH host and recorded `echo $OMS_RUN`.
+Use 20k then 100k numbered files plus an LFS pointer, attributes, ordinary
+input, tracked `prod.env` and tracked `secrets.py`. Run four repetitions of
+`jobs --machine lab --local --cpus 1 --json --command 'echo $OMS_RUN'` per
+case. Alternate `a42ec9dd1502` and `dba4acfef6a9`; `89455020b434` is a later
+repeat. Keep an exact match on clean, new private, modified private and staged
+then reverted inputs. Reject an ordinary edit, tracked source edit and staged
+deletion with changed replacement. Check HEAD, index tree, status, file hashes
+and absence of leftover temporary indices after each invocation. `git` counts
+wrapper calls, `commit` the `commit-tree` subset, `lfs` the attribute lookup,
+`ls_tree` recursive listings (tracked private edits still need one). `ms` is
+wall time. `cpu_ms` sums waited child user and system time, including the
+CLI, Git, wrapper and fake SSH. The reported p95 is nearest rank.
+
+[Gitlink control](link-check.jsonl): initialize two local repositories. Commit
+a gitlink to the first nested revision and stage a second. Cross `.gitmodules`
+`ignore=all` vs `none` with a private edit vs none. Alternate two builds three
+times. Run through `on lab` against fake SSH. Assert the nested file is absent
+and `prod.env` retains committed content. Compare `HEAD:lib` there with the
+staged gitlink (`link`) and resolve the recorded commit's tree against the
+saved tree (`receipt`). `changed` comes from the run record. Verify the local
+index, HEAD and private working content separately. `ms` covers the CLI call,
+not the setup or subsequent checks. No real machine or data was used.
+
 ## Filtering command history
 
 [80 CLI queries](command-history.jsonl), `12947db90d13` and `3cad79bd912e`:

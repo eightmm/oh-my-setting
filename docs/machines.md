@@ -411,9 +411,10 @@ matching attempt failed, was cancelled or was interrupted, `latest_failure`
 keeps its ID, status and exit if known. The example can be an older matching
 success. No matching observation means no example, not zero cost. The query
 requires a Git repository. If no record could match, it skips the snapshot.
-Otherwise a clean checkout uses `git status` and a HEAD recheck. Changes use
-the existing local snapshot path, which can write Git objects. Combining the
-filter with `--build-cache` uses just one snapshot. None of these comparisons
+Otherwise a clean checkout uses `git status` and a HEAD recheck. For changes,
+OMS computes the filtered Git tree. This may write local blobs and trees but
+does not make a commit just to compare history. Adding `--build-cache` needs
+the transfer commit; both checks share that snapshot. None of these comparisons
 authorizes sending files, submitting or resuming a job.
 
 The filter checks the recorded device ID, checked dataset, result policy,
