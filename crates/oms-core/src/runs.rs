@@ -317,7 +317,13 @@ impl Manager {
         limit: usize,
         keep: impl Fn(&RunRecord) -> bool,
     ) -> Result<Vec<RunRecord>> {
-        let mut runs = self.store.matching(&keep)?;
+        // Project membership must be resolved before taking a page. The
+        // unscoped Hub and session views can select while reading instead.
+        let mut runs = if cwd.is_some() {
+            self.store.matching(&keep)?
+        } else {
+            self.store.page(limit, &keep)?
+        };
         // A failed final save may leave no readable record to overlay. Only
         // the owner has these results, even if an older record reappears.
         let retained: Vec<_> = lock(&self.live)

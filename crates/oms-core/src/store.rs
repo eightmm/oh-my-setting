@@ -91,8 +91,12 @@ fn replace(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
     Ok(written?)
 }
 
+fn newest_order(a: &RunRecord, b: &RunRecord) -> std::cmp::Ordering {
+    (b.created_at, &b.id).cmp(&(a.created_at, &a.id))
+}
+
 pub(crate) fn newest_first(runs: &mut [RunRecord]) {
-    runs.sort_unstable_by(|a, b| (b.created_at, &b.id).cmp(&(a.created_at, &a.id)));
+    runs.sort_unstable_by(newest_order);
 }
 
 pub fn plain_id(id: &str) -> bool {
@@ -360,15 +364,28 @@ impl Store {
         ids: impl Iterator<Item = String>,
         keep: impl Fn(&RunRecord) -> bool,
         mut unread: impl FnMut(String),
+        limit: usize,
     ) -> Vec<RunRecord> {
-        let mut runs: Vec<_> = ids
-            // A missing or non-directory entry already fails the read. Only
-            // direct lookups need a separate probe for the unknown-run error.
+        let mut runs = Vec::new();
+        if limit == 0 {
+            return runs;
+        }
+        // Directory order is arbitrary. Read every matching record but keep
+        // at most two pages during selection, without allocating from user input.
+        let batch = limit.saturating_mul(2);
+        for run in ids
             .filter(|id| plain_id(id))
             .filter_map(|id| read_record(&id, self.dir(&id)).map_err(|_| unread(id)).ok())
             .filter(keep)
-            .collect();
+        {
+            runs.push(run);
+            if runs.len() == batch {
+                runs.select_nth_unstable_by(limit, newest_order);
+                runs.truncate(limit);
+            }
+        }
         newest_first(&mut runs);
+        runs.truncate(limit);
         runs
     }
 
@@ -380,7 +397,15 @@ impl Store {
 
     /// As `list`, without keeping or sorting unrelated records.
     pub(crate) fn matching(&self, keep: impl Fn(&RunRecord) -> bool) -> Result<Vec<RunRecord>> {
-        Ok(self.newest(self.run_ids()?, keep, |_| {}))
+        self.page(usize::MAX, keep)
+    }
+
+    pub(crate) fn page(
+        &self,
+        limit: usize,
+        keep: impl Fn(&RunRecord) -> bool,
+    ) -> Result<Vec<RunRecord>> {
+        Ok(self.newest(self.run_ids()?, keep, |_| {}, limit))
     }
 
     /// The runs with anything since `since`, the newest first; older ones are not read.
@@ -392,6 +417,7 @@ impl Store {
             ids.filter(|id| crate::projects::young(&self.dir(id), id, since)),
             |_| true,
             |_| {},
+            usize::MAX,
         )
     }
 
@@ -509,6 +535,7 @@ impl Store {
             self.run_ids()?,
             |r| lost(r.action == Action::Remote, r.status, r.owner.as_ref()),
             unread,
+            usize::MAX,
         ))
     }
 
@@ -781,7 +808,7 @@ impl Store {
         if ids.len() <= keep {
             return;
         }
-        let mut runs = self.newest(ids.into_iter(), |_| true, |_| {});
+        let mut runs = self.newest(ids.into_iter(), |_| true, |_| {}, usize::MAX);
         // A run that a verify still at work checks, or that one still at work goes on
         // with, stays for it to read, and so do those which that one went on with.
         let mut checked: std::collections::HashSet<String> = runs
@@ -1578,6 +1605,10 @@ mod tests {
         assert_eq!(ids(store.list().unwrap()), ["rv", "rb", "ra"]);
         assert_eq!(ids(store.recent(0)), ["rv", "rb", "ra"]);
         assert_eq!(ids(store.matching(|r| r.status.is_live()).unwrap()), ["rv"]);
+        assert!(store.page(0, |_| true).unwrap().is_empty());
+        assert_eq!(ids(store.page(1, |_| true).unwrap()), ["rv"]);
+        assert_eq!(ids(store.page(1, |r| !r.status.is_live()).unwrap()), ["rb"]);
+        assert_eq!(ids(store.page(2, |_| true).unwrap()), ["rv", "rb"]);
         for id in ["rf", "bad-id", "rmissing"] {
             assert_eq!(
                 store.load(id).unwrap_err().message,
