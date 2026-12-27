@@ -1673,6 +1673,36 @@ fn a_review_page_never_offers_an_unreadable_tail_as_complete() {
 }
 
 #[test]
+fn redaction_cannot_merge_entries_of_a_review_inventory() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    // Only a marker in a filename. A multiline redaction would consume
+    // the next inventory row as if it were part of a private key.
+    let marker = rig.repo.join("-----BEGIN PRIVATE KEY-----");
+    fs::write(&marker, "").unwrap();
+    fs::write(rig.repo.join("z.txt"), "").unwrap();
+    let review = json!({"action":"review","provider":"codex"});
+    let failed = c.finish("check separators", review.clone());
+    assert_eq!(failed["status"], "failed");
+    assert!(
+        failed["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("review file list")
+    );
+    assert!(rig.model_calls().is_empty());
+    fs::rename(marker, rig.repo.join("password=abc123")).unwrap();
+    let clean = c.finish("mask only the value", review);
+    assert_eq!(clean["status"], "succeeded", "{clean}");
+    let files = rig.json(&["result", clean["id"].as_str().unwrap(), "--files", "1"]);
+    assert_eq!(
+        files["text"],
+        "untracked\tpassword=[redacted]\nuntracked\tz.txt\n"
+    );
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
 fn a_review_cannot_attach_a_different_path_list_from_the_one_it_screened() {
     let rig = Rig::new();
     fs::write(rig.repo.join(".env"), "fixture only\n").unwrap();

@@ -142,11 +142,7 @@ impl Manager {
                 Ok(found) => found,
                 Err(e) => return finish(snapshot(), RunStatus::Failed, Some(e)),
             };
-            if review
-                && let Err(e) = self
-                    .store
-                    .put(id, "review.txt", &scrub::redact(&input.files))
-            {
+            if review && let Err(e) = input.save_files(&self.store, id) {
                 return finish(snapshot(), RunStatus::Failed, Some(e));
             }
             drop(input.files);

@@ -49,6 +49,22 @@ impl Anchor {
 }
 
 impl Review {
+    pub fn save_files(&self, store: &Store, id: &str) -> Result<()> {
+        let files = scrub::redact(&self.files);
+        // A replacement can grow, or a multiline pattern can consume the
+        // next row. Redaction never adds a tab or newline. Git quotes both
+        // inside paths, so every such byte here is structural.
+        if let std::borrow::Cow::Owned(text) = &files {
+            let separators = |s: &str| s.matches(['\t', '\n']).count();
+            if text.len() > REVIEW_BYTES || separators(text) != separators(&self.files) {
+                return Err(Failure::invalid(
+                    "cannot preserve the review file list after redaction; narrow the range",
+                ));
+            }
+        }
+        store.put(id, "review.txt", &files)
+    }
+
     pub async fn prioritize(&mut self, store: &Store, session: Option<&str>) {
         let (Some(anchor), Some(target)) = (&self.anchor, &self.target) else {
             return;
