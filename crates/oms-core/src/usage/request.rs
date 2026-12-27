@@ -45,33 +45,55 @@ fn rotated(path: &Path, mut visit: impl FnMut(&[u8])) -> io::Result<()> {
     Ok(())
 }
 
+/// Read only complete top-level request IDs. A crash can leave an
+/// undecodable suffix after the ID. Never salvage amounts or infer the
+/// owner from a nested field, free text or a partial identifier.
+fn roots(bytes: &[u8], visit: &mut dyn FnMut(String)) {
+    use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+    #[derive(Deserialize)]
+    #[serde(field_identifier, rename_all = "snake_case")]
+    enum Key {
+        RequestRoot,
+        #[serde(other)]
+        Other,
+    }
+    struct Roots<'a>(&'a mut dyn FnMut(String));
+    impl<'de> Visitor<'de> for Roots<'_> {
+        type Value = ();
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("usage row")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            while let Some(key) = map.next_key::<Key>()? {
+                if matches!(key, Key::RequestRoot) {
+                    if let Some(id) = map.next_value::<Option<String>>()? {
+                        (self.0)(id);
+                    }
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+    let _ = serde_json::Deserializer::from_slice(bytes).deserialize_map(Roots(visit));
+}
+
 /// Under the append lock, publish the loss before replacing the archive.
 /// A crash in between can conservatively close a budget. Only the last
 /// KEEP distinct roots are protected; no recovery of lost counts.
 pub(super) fn before_discard(archive: &Path) -> io::Result<()> {
     let mut lost = HashSet::new();
     let mut order = Vec::new();
-    super::scan(archive, |line| {
-        if order.len() > KEEP {
-            return;
-        }
-        let id = match Row::parse(line) {
-            Some(
-                Row::Admission { request_root, .. }
-                | Row::Attempt { request_root, .. }
-                | Row::Remote { request_root, .. }
-                | Row::Collection { request_root, .. },
-            ) => Some(request_root),
-            Some(Row::Turn(t)) => Some(t.request_root),
-            Some(Row::Run(r)) => r.request_root,
-            _ => None,
-        };
-        if let Some(id) = id
-            && validate(&id).is_ok()
-            && lost.insert(id.as_bytes().to_vec())
-        {
-            order.push(id);
-        }
+    let Some(file) = super::snapshot(archive)? else {
+        return Ok(());
+    };
+    super::scan_open(file, |line| {
+        roots(line.map_or_else(|bytes| bytes, str::as_bytes), &mut |id| {
+            if order.len() <= KEEP && validate(&id).is_ok() && lost.insert(id.as_bytes().to_vec()) {
+                order.push(id);
+            }
+        });
     })?;
     if order.len() > KEEP {
         return Err(io::Error::other("oversized request archive"));
@@ -349,6 +371,8 @@ pub struct Summary {
     /// Positive evidence of lost rows; false is not a completeness guarantee.
     rotated: bool,
     conflicting_receipts: bool,
+    /// Unreadable rows with a recoverable owner. Earlier damage can hide the ID itself.
+    damaged_receipts: bool,
     turns: usize,
     compactions: usize,
     pi_total_tokens: Option<u64>,
@@ -542,9 +566,15 @@ pub(super) fn collect(
     let mut admissions = HashMap::new();
     let mut begin = i64::MAX;
     let mut conflicting_receipts = false;
+    let mut damaged_receipts = false;
+    let mut damage = |bytes: &[u8]| roots(bytes, &mut |id| damaged_receipts |= id == root);
     // Bounded by the two rotating ledger files.
     for file in files.into_iter().flatten() {
         super::scan_open(file, |line| {
+            let line = match line {
+                Ok(text) => text,
+                Err(bytes) => return damage(bytes),
+            };
             // A grouped reading also needs unrelated runs and verdicts. Skip
             // canonical request-only rows only when the ID cannot match.
             if (history.is_none() || super::request_only(line))
@@ -608,7 +638,7 @@ pub(super) fn collect(
                         accept(row);
                     }
                 }
-                None => {}
+                None => damage(line.as_bytes()),
             }
         })?;
     }
@@ -639,6 +669,7 @@ pub(super) fn collect(
         request_root: root.into(),
         rotated: lost,
         conflicting_receipts,
+        damaged_receipts,
         pi_total_tokens,
         pi_missing_totals,
         remote_runs: remote.len(),
@@ -793,7 +824,9 @@ pub(super) fn collect(
 
 impl Summary {
     fn unavailable(&self) -> Option<&'static str> {
-        if self.conflicting_receipts {
+        if self.damaged_receipts {
+            Some("Request budget unavailable: damaged or unsupported receipts. No new starts.")
+        } else if self.conflicting_receipts {
             Some("Request budget unavailable: conflicting receipts. No new starts.")
         } else {
             self.rotated.then_some(INCOMPLETE)
@@ -842,6 +875,11 @@ impl Summary {
         } else {
             ""
         };
+        let damage = if self.damaged_receipts {
+            " Damaged or unsupported receipts: partial counts exclude unreadable rows."
+        } else {
+            ""
+        };
         let conflict = if self.conflicting_receipts {
             " Conflicting receipts: partial counts use the first retained report."
         } else {
@@ -865,7 +903,7 @@ impl Summary {
             )
         };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{unsettled}{refused}{remote}{endpoints}{gap}{conflict}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{unsettled}{refused}{remote}{endpoints}{gap}{damage}{conflict}",
             self.request_root,
             self.turns,
             self.workers,

@@ -761,6 +761,13 @@ and blocks reservation even if the original event is replayed again.
 Terminal corrections, admissions, verdicts and Slurm observations are not
 these receipts. The check needs both rows in the retained ledger.
 
+If a row cannot be decoded, the reader looks only for complete top-level
+`request_root` strings in its bounded prefix (4 KiB). A matching ID sets
+`damaged_receipts` and prevents another budgeted reservation. No partial
+amounts count. Unknown formats can trigger this too. A row torn before its
+ID, or with a syntax error before that field, can be lost without a flag.
+Rotation uses the same ID visitor, even for rows too damaged to count.
+
 Before replacing the previous runs log, the writer records the IDs of
 requests losing a turn, admission, attempt, run, remote observation or
 collection receipt in `usage/rotated-roots` under the append lock. This private file keeps at most 63,550 distinct IDs
@@ -773,8 +780,9 @@ rotation. Missing or older evidence cannot be reconstructed.
 Single-request reads take the same bounded lock as rotation, including the
 post-tool budget hint. Reservations already hold it. Otherwise a reader
 could open the older archive and then a new current file, missing the
-entire generation between them. General historical groups are still best
-effort; the groups and the request are not one atomic snapshot.
+entire generation between them. With a request ID the historical groups
+and request share the same open files and lengths. Standalone historical
+groups remain best effort. Neither protects against in-place rewrites.
 
 A remote command gets the request ID from its live local job in the same
 working directory, not from the most recent prompt. Submit-to-start and

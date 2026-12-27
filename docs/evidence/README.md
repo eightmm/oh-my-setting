@@ -695,6 +695,32 @@ attempts without tokens. Time just the controller summary RPC. The CLI
 regression is `cargo test -p oms-cli --test it an_older_terminal`.
 No real provider spend, power failure or service restart.
 
+## Unreadable request rows
+
+[Restart replay](damaged-receipts.jsonl) compares debug `6762aee1a991` and
+`df88bc200e8c`. In a fresh fake-CLI home, set 20 tokens and one worker per
+request. Record one 2+1 turn per ID, stop, append malformed rows to current
+or archive, restart. Alternate reader order over four repetitions. Check
+`usage.summary` against `status --usage --request ID --json` before asking
+for a fake Codex worker. `summary_ms` is RPC elapsed time, `partial` the
+unreadable-row flag, `started` the presence of a start time. Cases include
+six record types, reordered or escaped fields, invalid UTF-8, oversize,
+an incomplete shape and an unsupported tag. Controls: nested ID, ID only
+in another field, partial ID and no damage. No actual provider was used.
+
+[Rotation cost](damaged-rotation.jsonl) compares release `f21db3a3c995`
+and `df88bc200e8c`. A long-lived core per build, four warm-ups then 41
+alternating pairs per condition. Reset logs and loss index before each
+`usage.turn` (100+1 under a 1,000 token limit, 899 remaining). Each full
+file has 11,460 canonical turns for 2,865 IDs. Retained: archive only;
+discard: both files full, check exact eviction order, cap and `rotated`.
+RSS is sampled process memory in bytes, not allocations. Timings in ms.
+
+```sh
+cargo test --locked --offline -p oms-cli --test it -- torn_ledger rotating_ rotation_
+(cd extensions/pi && node --test tests/blind-cases.test.ts)
+```
+
 ## Conflicting turn and attempt replays
 
 [Cache bounds](cache-bounds.jsonl) uses six alternating debug pairs per
