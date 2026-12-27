@@ -21,7 +21,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let previous: string | undefined;
 	let started: number | undefined;
 	let fromResult = false;
-	let compact: number | undefined;
+	let compact: { started: number; session: string; owner?: string; manual: boolean } | undefined;
 	let early: { root: string; entry: string; recorded: Promise<boolean> } | undefined;
 	let warned = false;
 	let budget: string | undefined;
@@ -36,6 +36,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		current = randomUUID().replaceAll("-", "");
 	}
 	pi.on("session_tree", () => {
+		compact = undefined;
 		current = previous = budget = undefined;
 		initial = undefined;
 		fromResult = answered = false;
@@ -118,12 +119,15 @@ export function meter(pi: ExtensionAPI, core: Core) {
 			throw new Error("No worker started: could not confirm usage for this request.");
 		return owner;
 	}
+	async function negotiate() {
+		if (!core.started || core.protocol === undefined) await within(750, core.policy());
+	}
 	pi.on("turn_start", async ({ timestamp }) => {
 		early = undefined;
 		started = timestamp;
 		// Print mode and sessions without bash may not have negotiated usage.turn
 		// yet. Do it before even the first tool can spend this request's budget.
-		if (current && (!core.started || core.protocol === undefined)) await within(750, core.policy());
+		if (current) await negotiate();
 	});
 	pi.on("turn_end", async ({ messageEntryId, message, outcome, toolResults }, ctx) => {
 		answered = outcome === "completed" && !toolResults.length && message.role === "assistant" && message.stopReason === "stop";
@@ -135,13 +139,22 @@ export function meter(pi: ExtensionAPI, core: Core) {
 			if (sent.root === root()) budget = left?.budget ?? undefined;
 		} else if (message.role === "assistant") await send(ctx, messageEntryId, started, false, `${message.provider}/${message.model}`, message.usage);
 	});
-	pi.on("session_before_compact", () => { compact = Date.now(); });
+	pi.on("session_before_compact", async ({ reason }, ctx) => {
+		compact = { started: Date.now(), session: ctx.sessionManager.getSessionId(), owner: current, manual: reason === "manual" };
+		// A manual /compact can be the first action after resume, without turn_start.
+		if (current || compact.manual) await negotiate();
+	});
 	pi.on("session_compact_failed", () => { compact = undefined; });
 	pi.on("session_compact", async ({ compactionEntry }, ctx) => {
-		const start = compact;
+		const pending = compact;
 		compact = undefined;
+		if (!pending || pending.session !== ctx.sessionManager.getSessionId() || pending.owner !== current) return;
 		const saved = savedCompaction(ctx, compactionEntry);
-		if (saved) await send(ctx, saved.id, start, true, "", saved.usage);
+		if (!saved) return;
+		// Don't guess which earlier prompt owned this branch, or start a new
+		// request on a failed cut or an unattributed automatic retry.
+		if (!current && pending.manual) begin();
+		await send(ctx, saved.id, pending.started, true, "", saved.usage);
 	});
 	return {
 		root, beforeWorker,

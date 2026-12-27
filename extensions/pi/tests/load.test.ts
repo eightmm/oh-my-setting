@@ -426,6 +426,37 @@ test("Pi only receives a deferred result and hands off workers on the requesting
 	}
 });
 
+test("a manual compaction immediately after resume has its own receipt, not the last prompt's", async () => {
+	const r = rig();
+	const { requests, close } = await model(r.home, () => "short reply", undefined,
+		{ prompt_tokens: 300, completion_tokens: 17, total_tokens: 317 });
+	writeFileSync(join(r.home, ".pi/agent/settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 64 } }));
+	const args = ["--session-dir", join(r.home, "sessions"), "--model", "local/local"];
+	const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
+	let pi = start(r.repo, ...args);
+	try {
+		for (const message of ["earlier ".repeat(200), "recent ".repeat(200)]) {
+			pi.seen.out = "";
+			pi.send({ type: "prompt", message });
+			await pi.until(/"type":"agent_settled"/);
+		}
+		await pi.stop();
+		pi = start(r.repo, ...args, "--continue");
+		pi.send({ type: "compact", id: "after-resume" });
+		await pi.until(/"id":"after-resume"[^\n]*"success":true/);
+		pi.send({ type: "prompt", message: "next" });
+		await pi.until(/"type":"agent_settled"/);
+		const turns = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.row === "turn");
+		assert.equal(requests.length, 4);
+		assert.equal(turns.length, 4);
+		assert.equal(new Set(turns.map(row => row.request_root)).size, 4);
+		assert.equal(turns[2].compaction, true);
+		assert.equal(turns[2].usage.input_tokens, 300);
+		assert.equal(turns[2].usage.output_tokens, 17);
+		assert.equal(turns[3].initial, true);
+	} finally { await pi.stop(); close(); await r.close(); }
+});
+
 test("the real Pi projects a compact worker checkpoint without writing it into the session", async () => {
 	const r = rig();
 	const { requests, close } = await model(r.home, (turn) => turn === 1
