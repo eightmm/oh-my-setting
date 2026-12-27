@@ -324,6 +324,13 @@ not a session log. `mixed` and `reordered` have 6,800 synthetic rows per file;
 unrelated rotated IDs, ignored by the older build. Row and byte counts exclude
 the index and new reservations. The first build alternates by condition.
 
+[Marker validation](marker-validation.jsonl) compares release `446dda3adcb0`
+and `f5ab58010f55` on identical ledgers and ID files. Each block alternates
+build order, with four warmups then 41 retained samples per arm and condition.
+The table in the evaluation pools the two blocks. Times are milliseconds;
+RSS is sampled process peak in bytes. Each forced discard checked marker
+order, uniqueness, count and a subsequent `rotated` response. No models ran.
+
 [Transcript reads](transcript-rpc.jsonl) replay the old and new Pi sequences
 on the same `f65c351f05a9` release server, with fake workers and no inference.
 `full` fetches `agent.result`; `direct` gets just the run or reuses the verdict

@@ -1555,6 +1555,16 @@ raised p50 from 1.626 to 18.486 ms and sampled peak RSS from 13.0 to
 21.7 MiB. Even without rotation the full 63,550-ID record costs about 2 ms
 on an otherwise empty ledger. This is a correctness tradeoff, not a speedup.
 
+[Validating and checking each rotated ID together](evidence/marker-validation.jsonl)
+cut a second scan, without caching the file between requests. With 63,550
+IDs, p50/p95 for a budgeted `usage.turn` went from 2.437/4.445 ms to
+1.666/3.429 ms without a prior ledger, and 19.161/22.666 to 16.352/20.349 ms
+when forcing rotation. The latter maximum worsened (25.988 → 35.445 ms).
+With 2,865 IDs and 11,460 retained rows the median improved by 0.100 ms but
+p95 rose from 2.429 to 2.635 ms. Without an index the median changed by
+0.002 ms. A valid match still cannot hide a malformed later record. The
+benefit is for large ID files, not the usual empty case.
+
 We rejected a [64 KiB filtered reader](evidence/request-reader.jsonl).
 Release builds `9285a44d21fd` and `99c15c2da3a3` alternated on identical
 snapshots, with two warm-ups then 21 samples per arm. On a local 1,295-row
