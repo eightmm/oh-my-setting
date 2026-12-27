@@ -521,7 +521,12 @@ not split that turn's usage.
 
 Identical text can be saved in two different Pi compactions. OMS uses the
 current branch's matching saved entry for both usage and the checkpoint,
-not a previous event with the same text. The checkpoint is added to the
+not a previous event with the same text. It checks the leaf and follows
+up to 512 metadata entries. A message, context edit, model change, missing
+entry or deeper chain can prevent confirmation. In that case OMS skips the
+checkpoint and receipt and blocks further token- or time-budgeted starts on
+the affected request in that session. The ledger alone can undercount.
+The checkpoint is added to the
 matching summary only in model context; a branch or model change clears it.
 A manual `/compact` before the first prompt after a resume can have no
 current request. A successful save then starts its own accounting record;

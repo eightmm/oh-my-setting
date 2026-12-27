@@ -2504,6 +2504,23 @@ succeed later; conservatively the new session cannot start a budgeted
 worker on that request. This flag does not repair a failed ledger write or
 protect an independent process. Inspecting that ledger alone can undercount.
 
+### Locating a saved cut after another extension writes metadata
+
+The later prompt check was bounded, but at the save event both the meter
+and the checkpoint could still copy the entire branch. They now follow
+at most 512 metadata parents, never past a message, context edit or model
+change. With two metadata entries above a cut in a 100,000-entry synthetic
+history, [one lookup](evidence/cut-lookup.csv) took 3,501/4,843 µs median/p95
+at `7cd4e5256a1a` and 0.62/2.24 µs at `4c5af7c775c1`. With the cut at the
+leaf the median was about 0.15 µs on both. This is not the cost of summary
+generation or looking up earlier patches.
+
+In [48 loopback prompts](evidence/cut-limit.csv), each version attributed
+18/18 cuts through depth 512. At 513, both withheld the six receipts and
+blocked all six budgeted fake starts. The missing usage is **unknown** to
+an independent reader. Total prompt median/p95 rose from 183/203 to
+200/221 ms. No end-to-end speedup is claimed.
+
 ### A manual compaction without a preceding prompt
 
 Pi can resume a saved branch and immediately compact it. There has been no
