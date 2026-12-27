@@ -2572,6 +2572,24 @@ With an ignored file, median launch-through-result time went from 196.059 to
 prompt fell to 540 bytes but p95 grew from 236.922 to 238.056 ms. The earlier
 live citation result is unchanged.
 
+### An accepted citation can point past EOF
+
+An accepted `b.txt:3` in a two-line file reached both kinds of delegate.
+The first fix dropped all in-place hints above 64 KiB, including eight
+verifiable early lines in a [352-call replay](evidence/line-first.csv).
+It also let six bad references crowd out the next two. The revised check
+reads at most 64 KiB in place, still requires complete equality in a copy,
+and filters up to eight candidates before returning six. It does not change
+the report. A line in the prefix says nothing about the rest of the file.
+
+In [416 calls](evidence/line-checked.csv), `c52f837a1584` → `45ffbfdfa39d`,
+nonexistent lines forwarded fell from 128 to zero. All eight early in-place
+lines in oversized files survived. A deeper, real line outside the prefix
+was omitted eight times, a deliberate coverage cost. With six invalid
+lines first, both valid references now reached all 16 delegates. Read-only
+median/p95 was 134.505/202.533 → 133.997/195.676 ms, write 203.006/275.724
+→ 196.890/284.559 ms. No model ran. This does not show fewer model reads.
+
 ### A path change between screening and review
 
 A tracked, unchanged `.env` was not on the exclusion list. If edited after

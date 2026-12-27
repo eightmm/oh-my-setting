@@ -1042,6 +1042,20 @@ keep the ignored file, but the latter removes the CRLF rule and replaces the
 tracked source while preserving size and mtime. Prompt sizes are bytes sent
 to a fake CLI, not token counts. No live inference.
 
+[Initial](line-first.csv) and [revised](line-checked.csv) line checks use
+`route-bench.py` fixtures, two release controllers and fake Codex. Accept
+`FAKE=other` on `a.txt:1` and `b.txt:3`, then delegate in place and in a Git
+copy. `retained` counts the first location and `propagated` the second.
+Vary `b.txt`: empty, two terminated lines, NUL or invalid UTF-8, three lines
+with no final LF, final blank, CRLF, 65,536 and 65,537 bytes, ignored or
+changed after acceptance with size and mtime restored. The revised replay
+adds line three starting beyond byte 65,536 and `FAKE=lateplace` (six
+out-of-range lines before the two valid ones; `overrun` counts those six).
+The 128 nonexistent hints are 32 from empty/short plus 96 from `lateplace`.
+One warmup, eight alternating pairs per condition and mode. Milliseconds
+cover `agent.run` through `agent.wait`, RSS and prompt sizes are bytes.
+Regression: `cargo test --locked -p oms-cli --test it -- a_writer_cannot_start_from_citations`.
+
 [Three alternating pairs](citation.csv), not autonomous decisions or B8 cells.
 For each arm a fresh `oms serve` ran two read-only calls in the same session,
 request and checkout, using the Claude subscription and `fast` profile. All
