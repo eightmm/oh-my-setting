@@ -1546,6 +1546,46 @@ the model change altered it as expected. These observations do not show a
 provider cache hit or a ten-percent live input ratio. No extension setting
 or default was changed.
 
+### What changes under the same Pi login?
+
+[Endpoint checks](evidence/README.md#pi-endpoint-checks) found that Pi's
+main guard trusted the normalized hostname even on HTTP, while the worker
+catalog could mistake a backslash in the address for part of a subdomain.
+With one simulated sign-in, 11 of 19 main and 5 of 19 worker decisions did
+not meet the strict endpoint rule. This includes noncanonical spellings,
+not 16 demonstrated charges. On `075a2295c84e` both matched all 19 cases,
+including three valid controls. Input, follow-up context, compaction, tree
+and cache warming agreed after switches. Four false local classifications
+also fell to zero in 17 separate cases. A first draft wrongly rejected three
+valid local URLs; the shared tests now include all three. This checks the
+configured address, not a provider's internal routing or actual invoice.
+
+### Does Pi replace the tool list after discovery? (2026-12-28)
+
+It depends on the **API and model capabilities**, not the identity of the
+main agent. [288 loopback requests](evidence/README.md#tool-loading-by-api)
+on `2f0d641badde` cover Pi 1.10 and 1.12. The table uses normalized compact
+JSON **bytes**, not tokens. The first-request difference compares OMS with
+Pi alone on the same adapter. The last column compares the initial tool
+block before and after loading `oms_changes` within OMS.
+
+| Pi adapter and test flags | First request extra | Where the new definition goes | Initial block growth |
+|---|---:|---|---:|
+| Chat Completions | 3,387 | Top-level tools | 639 |
+| Responses, no flags | 3,348 | Top-level tools | 626 |
+| Responses, additional tools | 3,348 | Next `additional_tools` item | 0 |
+| Responses, search only | 3,348 | `tool_search_output` | 0 |
+| Messages, no flags | 3,401 | Top-level tools | 653 |
+| Messages, inline tools | 3,401 | `tool_addition` message block | 0 |
+
+The first read left the initial declarations unchanged in all 72 sessions.
+The three incremental modes preserved them through discovery and the next
+prompt, but still sent the added schema elsewhere. The Messages adapter's
+194-byte deferred entry was present from the start in **both** inline arms.
+No adapter eliminated the first-call premium. We left Pi's capability
+selection intact. There was no live backend, cache-hit measurement or
+permission change, and these flags are not claims about any specific login.
+
 ### Can a smaller introduction survive a model change?
 
 Two disposable builds shortened the same initial tools without inspecting the

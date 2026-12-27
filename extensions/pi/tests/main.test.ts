@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { readFileSync } from "node:fs";
 import { allowed, inspect } from "../src/main.ts";
 import type { MainPolicy } from "../src/protocol.ts";
 
@@ -25,7 +26,18 @@ const strict: MainPolicy = { subscription_only: true, metered_allowed: false, al
 
 test("only a documented plan login at its own endpoint is a subscription", () => {
 	const billing = (...args: Parameters<typeof look>) => look(...args)?.billing;
-	assert.equal(billing("openai-codex", codex, { oauth: true }), "verified_subscription");
+	const cases = JSON.parse(readFileSync(new URL("../../../tests/fixtures/pi-plan.json", import.meta.url), "utf8"));
+	for (const [url, expected] of cases) {
+		const account = look("openai-codex", url, { oauth: true })!;
+		assert.equal(account.billing, expected ? "verified_subscription" : "unknown_billing", url);
+		assert.equal(allowed(account, strict), expected, url);
+	}
+	const local = JSON.parse(readFileSync(new URL("../../../tests/fixtures/pi-loopback.json", import.meta.url), "utf8"));
+	for (const [url, expected] of local) {
+		const account = look("local", url)!;
+		assert.equal(account.billing === "local", expected, url);
+		assert.equal(allowed(account, strict), expected, url);
+	}
 	assert.equal(billing("github-copilot", "https://api.business.githubcopilot.com", { oauth: true }), "verified_subscription");
 	assert.equal(billing("openai-codex", "https://chatgpt.com.example.net/x", { oauth: true }), "unknown_billing");
 	assert.equal(billing("openai-codex", codex, { oauth: true, own: true }), "unknown_billing");

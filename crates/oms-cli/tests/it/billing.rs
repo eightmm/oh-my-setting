@@ -2053,6 +2053,27 @@ fn pi_models_have_their_own_efforts_and_no_foreign_endpoint() {
         (&json!("unknown"), &json!("unknown"))
     );
     assert!(pi["notes"].to_string().contains("another endpoint"), "{pi}");
+
+    // The same endpoint fixtures drive Pi's main-model guard.
+    let cases: Vec<(String, bool)> =
+        serde_json::from_str(include_str!("../../../../tests/fixtures/pi-plan.json")).unwrap();
+    let models: Vec<_> = cases.iter().zip('a'..='z').map(|((url, _), suffix)| {
+        json!({"provider":"openai-codex", "id":format!("case-{suffix}"), "baseUrl":url})
+    }).collect();
+    rig.put(
+        "pi.models",
+        &json!({"id":"1","data":{"models":models}}).to_string(),
+    );
+    let found = &rig.json(&["models", "pi"])[0]["models"];
+    assert_eq!(found.as_array().unwrap().len(), cases.len());
+    for ((url, plan), row) in cases.iter().zip(found.as_array().unwrap()) {
+        assert_eq!(
+            row["billing"],
+            if *plan { "subscription" } else { "unknown" },
+            "{url}"
+        );
+    }
+    assert!(rig.model_calls().is_empty());
 }
 
 #[test]
