@@ -1474,6 +1474,19 @@ input tokens over Native all came on the first reply. Total input still
 exceeded Native by 12.8%. This fixed-order diagnostic is not the paired
 simple gate. The experimental interface remains out of the default build.
 
+Shortening the known OMS bash wrapper in that experiment (`a3c48c0b057e`)
+left 737 extra serialized units. On [12 matched triplets](evidence/shell-card.csv)
+all 36 scored strict, with no workers. Native / start / experiment used
+65,031 / 92,118 / 61,693 input in 46 / 45 / 41 replies. The median paired
+ratio to Native was 1.09147. Fewer replies lowered the aggregate, but uncached
+input was still higher than Native (19,571 vs 18,835). Settlement p50/p95 in
+seconds was 10.075/16.765, 10.599/16.957 and 9.346/14.914 respectively
+(nearest-rank p95 is the maximum here). One Native tool error is included.
+On [new bilingual prompts](evidence/shell-selection.csv), first tool selection
+fell from 12/21 to 9/21, below the 20/21 gate. One experimental request lacked
+usage. This rejects the **combined** projection, not the bash edit in isolation.
+These diagnostics are not final B8 cells.
+
 A [delayed-core test](evidence/late-bash.csv) on Pi 1.10 and 1.12 found
 another way to change the prefix. On `f65c351f05a9` a late reply added the
 bash background parameter between two reads, without its waiting rules.
@@ -1604,6 +1617,37 @@ The candidate ledger matched the independent sum: 179,253 main (1,915 first)
 already included. No retry; no separate result-triggered turn. The ongoing
 turn's integration effort is not isolated. Total input grew even though this
 one incident finished sooner. **No joint productivity win.**
+
+### Only inspect the workspace for a checkpoint that needs it
+
+The old 1.5-second timeout discarded even a known goal and stop rule if Git
+stalled. Repository status now has only the time left after the required
+facts; on timeout the checkpoint says `unknown`. Work already in flight or
+branch patch candidates still start the lookups together. A failed or timed-out
+facts lookup does not invent a checkpoint. The branch and generation checks
+still run after the last await.
+
+[Hook replay](evidence/compact-state.jsonl) on 40 empty checkpoints per build
+reduced Git calls from two to zero, RPCs from two to one and p50 from 2.873 to
+0.074 ms. A goal alone still needed both calls; serializing the lookups cost
+about 0.13 ms at p50 (2.824 → 2.954) and p95 rose from 2.933 to 3.548 ms.
+A separate stalled-RPC test checked that the stop rule survived. This measures
+only the post-save hook, **not** the model's summarization time.
+
+### Reading a transcript without the report
+
+Pi used to fetch the full report and check metadata before requesting each
+transcript page. It now uses the same run view from `agent.get`, or the
+verdict response when judging. An unreadable transcript no longer suppresses
+the pending completion notice. Report reads still include the checks.
+
+[Release RPC replay](evidence/transcript-rpc.jsonl) with a 106,889-byte
+report reduced median reply bytes for the first page from 142,794 to 31,896,
+with p50/p95 0.940/1.582 → 0.294/0.559 ms. A verdict plus tail went from
+three calls to two. With an 11-byte report, first-page p50 was essentially
+unchanged (0.161 → 0.162 ms) and tail p95 rose from 0.375 to 0.386 ms.
+The view and transcript bytes matched. These are controller costs, not
+fewer tokens shown to a model.
 
 ## Workspace and Hub measurements (2026-12-27)
 

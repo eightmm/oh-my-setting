@@ -291,7 +291,29 @@ report unshipped live experiments. The build column identifies the candidate
 of each comparison; the OMS control was `f65c351f05a9`. These trials are not
 cells in the final evaluation.
 
+[Shell card](shell-card.csv) uses the same starting revision. A separate
+[selection probe](shell-selection.csv) used 14 Korean and seven English
+prompts written independently after the projection was frozen. Each pair
+alternated arm order. Only search ran; the first other proposal had to be a
+single matching tool and action within four requests. A failed attempt is not
+replaced. Usage columns sum reported replies **only**; `reported < requests`
+means the complete cost is unknown. Neither CSV measures production traffic.
+
+[Transcript reads](transcript-rpc.jsonl) replay the old and new Pi sequences
+on the same `f65c351f05a9` release server, with fake workers and no inference.
+`full` fetches `agent.result`; `direct` gets just the run or reuses the verdict
+reply. Both then call `agent.output`. Four warmups and 50 retained pairs in
+alternating order per condition. Byte and call counts are medians; read counts
+are `/proc` rchar/syscr deltas, not physical disk traffic. `rss_peak` is sampled
+process RSS in bytes. Times include the RPC client, in milliseconds.
+
 ## Repeated-usage and incident checks
+
+[Checkpoint state](compact-state.jsonl) compares the `session_compact` hook
+in `f65c351f05a9` and `2aa0c410a880` against one release core (`f65c351f05a9`)
+in temporary projects. Four warmups then 40 samples per condition. Git and RPC
+arrays list distinct counts per invocation. Times are in milliseconds. The
+active goal and stop rule were checked on every projection; no model ran.
 
 [Checkpoint replay](checkpoint-replay.jsonl) contains counts and hook timings,
 not session text. [Incident follow-up](incident-followup.jsonl) records v07/v08
