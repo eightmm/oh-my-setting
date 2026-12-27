@@ -58,10 +58,8 @@ export function jobs(
 	}
 	const ask = () => pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo.source === "builtin" && pi.getActiveTools().includes("bash");
 
-	const extend = async (ctx: ExtensionContext): Promise<void> => {
-		// In these modes Pi exits after its answer, and so would the command.
-		if (!ask() || ctx.mode === "print" || ctx.mode === "json" || !(await core.bash())) return;
-		if (!ask()) return; // One may have come meanwhile.
+	const extend = (ctx: ExtensionContext): void => {
+		if (!ask()) return; // Another extension may have taken bash meanwhile.
 		const { shellPath, options } = shell(pi);
 		// Without renderers of its own the tool keeps Pi's.
 		const { renderCall: _call, renderResult: _result, ...bash } = createBashToolDefinition(ctx.cwd, options);
@@ -116,9 +114,27 @@ export function jobs(
 
 	// Not in session_start: of two extensions that register a name the one loaded
 	// first wins, so a sandbox that brings its own bash there would lose to us.
-	// Pi tells nobody of one that comes later. Pi takes no prompt before this is
-	// done; with a slow core the parameters come later.
-	pi.on("resources_discover", (_event, ctx) => Promise.race([extend(ctx), new Promise<void>((resolve) => setTimeout(resolve, 1000).unref())]));
+	// Once Pi has begun a prompt its guidelines are fixed. If discovery timed
+	// out, add the parameter and its rules together at the next idle boundary.
+	let generation = 0, pending = false;
+	pi.on("resources_discover", async (_event, ctx) => {
+		const current = ++generation;
+		pending = false;
+		// In these modes Pi exits after its answer, and so would the command.
+		if (!ask() || ctx.mode === "print" || ctx.mode === "json") return;
+		const ready = core.bash().then(enabled => {
+			if (!enabled || generation !== current) return;
+			if (ctx.isIdle()) extend(ctx);
+			else pending = true;
+		});
+		await Promise.race([ready, new Promise<void>((resolve) => setTimeout(resolve, 1000).unref())]);
+	});
+	pi.on("agent_settled", (_event, ctx) => {
+		if (!pending) return;
+		pending = false;
+		extend(ctx);
+	});
+	pi.on("session_shutdown", () => { generation++; pending = false; });
 
 	pi.on("tool_call", (event) => {
 		if (!ours || !event.parentToolCallId || !isToolCallEventType("bash", event)) return undefined;

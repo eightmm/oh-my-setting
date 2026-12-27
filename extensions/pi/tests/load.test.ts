@@ -729,6 +729,40 @@ test("the real Pi's turns are recorded, and its agent loop undoes one", async ()
 	}
 });
 
+test("a late core adds bash background and its rules together, not between reads", async () => {
+	const r = rig();
+	const slow = join(r.home, "core"), go = join(r.home, "go");
+	writeFileSync(slow, `#!/bin/sh
+		for n in $(seq 200); do
+			if [ -f "$HOME/go" ]; then exec "${binary}" "$@"; fi
+			sleep 0.05
+		done
+		exit 1\n`, { mode: 0o755 });
+	process.env.OMS_BIN = slow;
+	const { requests, close } = await model(r.home, async turn => {
+		if (turn === 1) {
+			writeFileSync(go, "");
+			await until("late core", () => existsSync(join(r.home, ".local/state/oms")));
+		}
+		if (turn <= 2) return [["read", { path: "a.txt" }]];
+		return "done";
+	});
+	const session = start(r.repo, "--model", "local/local", "-e", "builtin:tool-search");
+	try {
+		for (const message of ["Read a.txt", "Again"]) {
+			session.seen.out = "";
+			session.send({ type: "prompt", message });
+			await session.until(/"type":"agent_settled"/);
+		}
+		assert.equal(requests.length, 4);
+		const has = (req: Request) => !!req.tools.find((t: { function: { name: string } }) => t.function.name === "bash").function.parameters.properties.background;
+		assert.deepEqual(requests.map(has), [false, false, false, true]);
+		assert.deepEqual(requests.map(req => req.messages[0].content.includes("never poll or sleep")), requests.map(has));
+		assert.deepEqual(requests[2].tools, requests[0].tools);
+		assert.deepEqual(requests[2].messages[0], requests[0].messages[0]);
+	} finally { await session.stop(); close(); await r.close(); }
+});
+
 test("a background command goes through the same gate as any bash call and reports by itself", async () => {
 	const r = rig();
 	const bash = (command: string, more: object = {}) => ["bash", { command, ...more }] as const;
