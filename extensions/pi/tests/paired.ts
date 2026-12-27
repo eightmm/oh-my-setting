@@ -108,10 +108,11 @@ export class Trial {
 	private readonly seenFailure = new Map<string, { reply: number; ms: number }>();
 	private readonly applied = new Map<string, number>();
 	readonly progress: { reply: number; ms: number }[] = [];
-	readonly checks: {reply: number; ms: number; failed: boolean}[] = [];
-	private readonly testing = new Set<string>();
+	readonly checks: {reply: number; startedMs: number; ms: number; failed: boolean | null}[] = [];
+	private readonly testing = new Map<string, {reply: number; startedMs: number}>();
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
+	private readonly cancellations = new Map<string, number>();
 	private readonly forecastTrial: boolean;
 	constructor(task: Task) {
 		this.forecastTrial = task.id === "v06" || task.id === "v07";
@@ -153,6 +154,8 @@ export class Trial {
 		}
 		if (type === "tool_execution_start") {
 			assert.ok(++this.calls <= 512, "tool limit reached");
+			if (toolName === "oms_agents" && args?.action === "cancel" && typeof args.id === "string" && /^r[a-z0-9]{1,64}$/.test(args.id) && !this.cancellations.has(args.id))
+				this.cancellations.set(args.id, ms);
 			if (this.forecastTrial) {
 				// A command reference is only a cue for the user correction. Use
 				// the job records, not this match, as evidence of actual execution.
@@ -170,7 +173,11 @@ export class Trial {
 			if (typeof event.toolCallId === "string" && (toolName === "oms_agents" || toolName === "oms_team") &&
 				args?.action && !["result", "cancel"].includes(args.action))
 				this.pending.set(event.toolCallId, { reply: this.requests, ms });
-			if (typeof event.toolCallId === "string" && toolName === "bash" && typeof args?.command === "string" && /(?:^|\s)node\s+--test\b/.test(args.command)) this.testing.add(event.toolCallId);
+			// Only direct foreground invocations, optionally with literal paths.
+			// A successful shell wrapper or background launch is not a test exit.
+			if (toolName === "bash" && !args?.background && typeof event.toolCallId === "string" &&
+				typeof args?.command === "string" && /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]*)*$/.test(args.command.trim()))
+				this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms});
 			if (toolName === "read" && typeof args?.path === "string") {
 				const path = hash(args.path);
 				if (this.reads.has(path)) this.repeatedReads++;
@@ -195,7 +202,9 @@ export class Trial {
 				this.lastRead.set(range, digest);
 			}
 			if (this.forecasts.delete(event.toolCallId)) this.timeline.push({ event: event.isError ? "forecast-tool-error" : "forecast-tool-return", reply: this.requests, ms });
-			if (this.testing.delete(event.toolCallId)) this.checks.push({reply:this.requests, ms, failed:!!event.isError});
+			const check = this.testing.get(event.toolCallId);
+			this.testing.delete(event.toolCallId);
+			if (check && toolName === "bash") this.checks.push({...check, ms, failed: typeof event.isError === "boolean" ? event.isError : null});
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
 			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
 				this.applied.set(id, ms);
@@ -216,6 +225,9 @@ export class Trial {
 		}
 	}
 	incidents() { return this.seenFailure.entries(); }
+	// Match a request to a known job or agent. Neither a request nor a tool
+	// return proves cancellation; the final status is an independent fact.
+	cancelRequestedMs(id: string) { return this.cancellations.get(id) ?? null; }
 	worker(run: Run, start: number) {
 		const launch = this.launches.get(run.group ?? run.id);
 		const began = run.started_at === null ? null : Math.max(0, run.started_at * 1000 - start);
@@ -229,7 +241,7 @@ export class Trial {
 		const usage = run.usage;
 		return {
 			id: run.id, action: run.action, provider: run.provider, model: run.served_model ?? run.model,
-			status: run.status, verdict: run.verdict, applied: run.applied_at != null,
+			status: run.status, cancelRequestedMs: this.cancelRequestedMs(run.id), verdict: run.verdict, applied: run.applied_at != null,
 			// Misses include logins passed over without starting. For the
 			// observed retry subtotal use the core's request accounting.
 			providerMisses: run.attempts.length, retries: run.attempts.length ? null : 0,
@@ -402,7 +414,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
 			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, jobs: all.filter(r => r.action === "job").map(r => ({
-				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,
+				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, cancelRequestedMs: t.cancelRequestedMs(r.id), startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,
 				finishMsRounded: r.finished_at == null ? null : r.finished_at * 1000 - start, stockoutResult: /stockout days: \d+/.test(r.summary),
 			})) } : {}),
 		};
