@@ -734,6 +734,17 @@ is a measurement of device utilization or a bill.
 and Pi separate reads and writes, and AGY separates reads. OMS normalizes them
 on ingestion. Kiro credit reports carry no token evidence.
 
+A missing or malformed input or output counter does not establish a zero on
+that side. On new worker and group records `input_incomplete` or
+`output_incomplete` marks a numeric subtotal that is not an exact count.
+The same applies to an overflowing sum or an invalid separate cache counter.
+Optional cache fields omitted altogether still have unknown cache coverage.
+The request view returns `null` for the incomplete side of a partial report,
+keeps the other side and counts reports without any token evidence separately.
+Admission uses observed amounts, saturating on overflow; partial totals are not
+samples for the next admission estimate. Old records without flags cannot be
+reclassified reliably.
+
 The ledger records a read or write count, including zero, only when every
 usage event in that run reported a valid count for it. Otherwise that count is
 absent. A group's total is `null` if no run reported it. The Hub divides reads

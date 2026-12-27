@@ -1487,6 +1487,16 @@ fell from 12/21 to 9/21, below the 20/21 gate. One experimental request lacked
 usage. This rejects the **combined** projection, not the bash edit in isolation.
 These diagnostics are not final B8 cells.
 
+Two [wording-only tests](evidence/discovery-terms.csv) kept the full schemas.
+On the **reused** 21 prompts above, suggesting a single quoted search term
+(`0313a57fa1c3`) increased correct proposals from 12 to 16 and reduced input
+from 107,848 to 79,785 across the probes. All three handoff prompts still
+led to a status request. That may be preparation, but it does not count as
+a handoff. Distinguishing current status more explicitly (`05f01c429212`)
+scored 5/7 for both arms in the first block. Two misses already precluded
+20/21, so we stopped there. Both versions kept the read prefix stable but
+added 3,473 and 3,454 serialized units. Neither is a default change.
+
 A [delayed-core test](evidence/late-bash.csv) on Pi 1.10 and 1.12 found
 another way to change the prefix. On `f65c351f05a9` a late reply added the
 bash background parameter between two reads, without its waiting rules.
@@ -1495,6 +1505,25 @@ and exposed both changes on the following prompt. This uses a loopback model,
 not paid inference or a cache-hit estimate.
 
 ## Ledger rotation and recovery (2026-12-27)
+
+[Nine restart cases](evidence/token-sides.jsonl) compared `f65c351f05a9`
+with `d61f7c7511be`. Missing input, negative output, an invalid separate cache
+read, input overflow within one receipt, and an output-only worker all gave
+misleading numbers before the change. The candidate returned `null` on the
+unknown side while retaining the known side in all five. An exact `u64::MAX`
+was still distinct from overflow. Duplicate turn IDs did not double the total.
+An extra fake AGY → Claude fallback exposed a regression in that candidate:
+a failed attempt without usage hid the next provider's 10 input and 5 output.
+The follow-up tests require that reported subtotal and one missing attempt,
+not a claim that the failed attempt cost nothing. A worker reporting only 11
+output tokens cannot start another worker under an 11-token budget.
+
+[Direct reservation timings](evidence/reserve.jsonl) separate the locked
+admission step from provider work. On 1,304 local accounting rows, p50/p95
+went from 0.105/0.227 ms at `f65c351f05a9` to 0.127/0.227 at `446dda3adcb0`.
+On 100,000 synthetic rows it went from 5.171/5.588 to 6.226/6.593 ms. The new
+loss check cost about 2.15 ms with a full ID file and no prior ledger rows.
+These are single-controller measurements, not lock contention tests.
 
 With a one-worker limit, an escaped JSON spelling of a request ID let a second
 worker through. Keeping only a started worker's terminal record also made the
