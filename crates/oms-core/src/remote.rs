@@ -211,6 +211,12 @@ pub struct Submitted {
 }
 
 impl Submitted {
+    /// A dependency, a resumed checkpoint or excused steps change the work
+    /// without necessarily changing the command string.
+    pub(crate) fn standalone(&self) -> bool {
+        self.parent.is_none() && self.optional_steps.is_empty()
+    }
+
     /// Retained display rows may be truncated, or missing a task between
     /// queue and accounting. A placement query must not change the record.
     pub(crate) fn complete_rows(&self) -> bool {
@@ -259,6 +265,10 @@ impl Submitted {
 }
 
 impl Record {
+    pub(crate) fn status(&self) -> crate::types::RunStatus {
+        records::outcome(self).0
+    }
+
     pub fn attempt(&self) -> Option<i64> {
         self.slurm
             .as_ref()?

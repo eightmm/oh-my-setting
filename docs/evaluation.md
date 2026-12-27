@@ -1324,6 +1324,27 @@ controlled local template captures, overhead fell from 936 to 912 tokens;
 those are not subscription token counts. No speed or quality trend follows
 from single trials with fixed arm order and variable background load.
 
+## Finding earlier work for a planned command (2026-12-27)
+
+`oms jobs --command` is an opt-in filter, not an execution request or a
+change to default ranking. [Fake SSH replay](evidence/README.md#filtering-command-history)
+compared the previous latest-project display (`12947db90d13`) with the new
+filter (`3cad79bd912e`). The old display answered 4/36 command-specific
+questions by coincidence; the filter answered 36/36, including no matches
+and preserved failure states. Both answered 4/4 unfiltered controls.
+A review caught an early version hiding lost jobs and accepting optional
+steps. The corrected Pi test also excludes a different partition and an
+allocation longer than the current cap.
+
+This extra check has a cost. CLI p50/p95 for the 36 queries rose from
+80.666/87.794 to 90.798/108.433 ms. Git calls were 1 when no snapshot was
+needed, 3 on clean matches and 14 on dirty cases. An intermediate version
+used 12 even for clean matches, 13 for dirty. The additional status check
+is a regression on the dirty path. The ordinary controls retained one Git
+call. Every CLI query used one fake SSH call. These are debug builds and
+small fixtures, not predictions of performance on real clusters. Omit
+`--command` to use the previous project-wide display.
+
 ## Subsecond transfer, preparation and collection (2026-12-27)
 
 At `12947db90d13`, a 399 ms transfer and a measured zero both showed `0s`.

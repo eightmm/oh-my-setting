@@ -397,6 +397,36 @@ whose data was checked, then one where it is only registered, then GPU preferenc
 a requested build cache marker, free GPUs (or processors) and finally machine name.
 A busy partition may still fit later.
 
+`oms jobs --local --cpus 4 --command 'python report.py'` (Pi `oms_machines`
+with `command`, JSON-RPC `machines.fit`) asks about the **same shell line** on
+the tree OMS would send from this subdirectory. It does not run or send the
+line. Use the literal stored spelling, including quoting. For a Slurm line
+beginning with a dash, use `--command='--cpus-per-task=4 job.sh'`. Do not
+include secrets. Blank, multiline, redacted or possibly truncated input is
+refused. The filter changes the historical example, not eligibility or order.
+
+Without the filter the latest project run is still shown. With it, an
+unrelated recent command no longer hides the earlier one. If the latest
+matching attempt failed, was cancelled or was interrupted, `latest_failure`
+keeps its ID, status and exit if known. The example can be an older matching
+success. No matching observation means no example, not zero cost. The query
+requires a Git repository. If no record could match, it skips the snapshot.
+Otherwise a clean checkout uses `git status` and a HEAD recheck. Changes use
+the existing local snapshot path, which can write Git objects. Combining the
+filter with `--build-cache` uses just one snapshot. None of these comparisons
+authorizes sending files, submitting or resuming a job.
+
+The filter checks the recorded device ID, checked dataset, result policy,
+command and snapshot. It excludes explicit remote directories, changes there
+and runs with extra requirements. For Slurm it requires a single standalone
+task, not a dependency, checkpoint resume or optional-step run. It checks the
+selected GPU preference, GPU count, fitting partition, account restrictions,
+time cap and specified CPU, RAM and time counts. Only exact `G` or `M` memory
+spellings are recognized. Unknown or incomplete receipts can be excluded,
+including a failure with no recorded host or Slurm row. Historical resources
+on plain SSH, the current physical host, software setup, cache hits and
+available GPU memory are not established by a command match.
+
 `--build-cache FILE` (Pi `build_cache`) checks for a readable, nonempty, ignored
 file relative to the repository root, not a directory or symlink. OMS computes the
 snapshot it would send, without sending code. Only when requested, an extra SSH

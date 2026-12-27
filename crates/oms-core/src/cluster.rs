@@ -13,7 +13,7 @@ use crate::{
     scrub,
     slurm::{self, Gpus, Listed, Node, Nodes, Partition, Phase},
     store::Store,
-    types::{Failure, FailureKind, Result},
+    types::{Failure, FailureKind, Result, RunStatus},
     workspace,
 };
 use serde::{Deserialize, Serialize};
@@ -625,6 +625,8 @@ pub struct Want {
     pub data: Option<String>,
     /// An ignored file relative to the root of the next remote checkout.
     pub build_cache: Option<String>,
+    /// Filter historical observations only. Never sent to a machine.
+    pub command: Option<String>,
 }
 
 impl Want {
@@ -712,7 +714,16 @@ pub struct Timing {
     pub phase_sum_secs: Option<i64>,
     pub example: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    latest_failure: Option<FailedExample>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     history: Option<History>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct FailedExample {
+    id: String,
+    status: RunStatus,
+    exit: Option<i32>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -781,7 +792,7 @@ impl Timing {
             queue_secs: (!slurm).then_some(0),
             ..Self::default()
         };
-        if let Some(r) = last.filter(|r| r.progress == Progress::Ended(0)) {
+        if let Some(r) = last.filter(|r| !r.cancelled && r.progress == Progress::Ended(0)) {
             timing.example = Some(r.id.clone());
             // An unsafe JSON integer cannot be read exactly by Pi.
             let exact = |ms: &u64| *ms < 1 << 53;
@@ -872,7 +883,19 @@ impl Timing {
                 h.map(|v| &v.phase_sum),
             ),
         ];
-        format!("{sample}, {basis}, not a prediction: {}", parts.join(", "))
+        let warning = self.latest_failure.as_ref().map_or(String::new(), |f| {
+            let why = match (f.status, f.exit) {
+                (RunStatus::Cancelled, _) => "cancelled".into(),
+                (RunStatus::Interrupted, _) => "interrupted".into(),
+                (_, Some(n)) => format!("ended with exit code {n}"),
+                _ => "never started".into(),
+            };
+            format!("latest {} {why}; ", f.id)
+        });
+        format!(
+            "{warning}{sample}, {basis}, not a prediction: {}",
+            parts.join(", ")
+        )
     }
 
     /// Evidence about the example, not a prediction for an unspecified task.
@@ -889,45 +912,16 @@ impl Timing {
             || last.command.len() >= scrub::COMMAND_BYTES - 3
             || last.command.contains(scrub::MARK)
             || last.dataset.as_ref().is_some_and(|d| !d.checked)
-            || last.slurm.as_ref().is_some_and(|s| !single_task(s))
+            || last.changed_there != 0
+            || last
+                .slurm
+                .as_ref()
+                .is_some_and(|s| !s.standalone() || !single_task(s))
         {
             return None;
         }
-        let matches = |r: &&remote::Record| {
-            r.progress == Progress::Ended(0)
-                && r.tree == last.tree
-                && r.command == last.command
-                && r.device == last.device
-                && r.computer == last.computer
-                && r.inside == last.inside
-                && r.dataset == last.dataset
-                && r.requirements == last.requirements
-                && r.results_max_mb == last.results_max_mb
-                && match (&r.result_rules, &last.result_rules) {
-                    (Some(a), Some(b)) => a == b,
-                    // Literal and legacy rules: never guess which text came from the ID.
-                    (None, None) => r.results == last.results && r.required == last.required,
-                    _ => false,
-                }
-                && match (&last.slurm, &r.slurm) {
-                    (None, None) => true,
-                    (Some(a), Some(b)) if single_task(b) => {
-                        let (a, b) = (&a.rows[0], &b.rows[0]);
-                        a.account == b.account
-                            && a.task == b.task
-                            && a.partition == b.partition
-                            && a.cpus == b.cpus
-                            && a.nodes == b.nodes
-                            && a.gpus == b.gpus
-                            && a.gpu_type == b.gpu_type
-                            && a.memory == b.memory
-                            && a.limit == b.limit
-                    }
-                    _ => false,
-                }
-        };
         let previous: Vec<_> = there
-            .filter(matches)
+            .filter(|r| Self::comparable(last, r))
             .take(7)
             .map(|r| Self::remote(store, r.slurm.is_some(), Some(r)))
             .collect();
@@ -941,6 +935,44 @@ impl Timing {
             collection: Range::millis(samples().filter_map(|t| t.collection_ms)),
             phase_sum: Range::seconds(samples().filter_map(|t| t.phase_sum_secs)),
         })
+    }
+
+    /// Use the same identity for a fallback after failure as for the range.
+    fn comparable(last: &remote::Record, r: &remote::Record) -> bool {
+        !r.cancelled
+            && r.progress == Progress::Ended(0)
+            && r.changed_there == 0
+            && r.tree == last.tree
+            && r.command == last.command
+            && r.device == last.device
+            && r.computer == last.computer
+            && r.inside == last.inside
+            && r.within == last.within
+            && r.dataset == last.dataset
+            && r.requirements == last.requirements
+            && r.results_max_mb == last.results_max_mb
+            && match (&r.result_rules, &last.result_rules) {
+                (Some(a), Some(b)) => a == b,
+                // Literal and legacy rules: never guess which text came from the ID.
+                (None, None) => r.results == last.results && r.required == last.required,
+                _ => false,
+            }
+            && match (&last.slurm, &r.slurm) {
+                (None, None) => true,
+                (Some(a), Some(b)) if b.standalone() && single_task(b) => {
+                    let (a, b) = (&a.rows[0], &b.rows[0]);
+                    a.account == b.account
+                        && a.task == b.task
+                        && a.partition == b.partition
+                        && a.cpus == b.cpus
+                        && a.nodes == b.nodes
+                        && a.gpus == b.gpus
+                        && a.gpu_type == b.gpu_type
+                        && a.memory == b.memory
+                        && a.limit == b.limit
+                }
+                _ => false,
+            }
     }
 }
 
@@ -1051,36 +1083,123 @@ fn found(fit: &mut Fit, machine: &Machine, data: &str, seen: Option<(&Facts, i64
     fit.notes.push(format!("{data} is at {path} ({how})"));
 }
 
-/// How long the last run of this project there took, if one ended.
-fn earlier(store: &Store, fit: &mut Fit, place: &str, records: &[remote::Record]) {
-    // One without code of here, such as a look around there, is no run of the project.
-    let mut there = records
-        .iter()
-        .filter(|r| r.machine == fit.name && r.place == place && r.head.is_some());
-    let ended = there.find_map(|r| match r.progress {
-        Progress::Ended(code) => Some((r, code)),
-        _ => None,
-    });
-    if let Some((r, 0)) = ended {
-        let mut timing = Timing::remote(store, r.slurm.is_some(), Some(r));
-        timing.history = timing.history(store, r, there);
-        fit.timing = Some(timing);
+/// A Slurm job is not a login-node command. Restrict examples to allocations
+/// that actually report the requested shape and meet current submission policy.
+fn allocation(r: &remote::Record, m: &Machine, want: &Want, partitions: &[Partition]) -> bool {
+    if m.scheduler.is_none() {
+        return r.slurm.is_none();
     }
-    let Some((r, code)) = ended else { return };
+    let (Some(s), Some(limits)) = (&r.slurm, &m.submit) else {
+        return false;
+    };
+    if !s.standalone() || !single_task(s) {
+        return false;
+    }
+    let job = &s.rows[0];
+    job.gpus == Some(want.gpus)
+        && job.nodes == 1
+        && want.cpus.is_none_or(|n| job.cpus == n)
+        && want.hours.is_none_or(|h| {
+            h.checked_mul(3600)
+                .is_some_and(|secs| job.limit == Some(secs))
+        })
+        && want.memory_gb.is_none_or(|gb| {
+            job.memory.as_ref().is_some_and(|mem| {
+                mem == &format!("{gb}G")
+                    || gb
+                        .checked_mul(1024)
+                        .is_some_and(|mb| mem == &format!("{mb}M"))
+            })
+        })
+        && (want.gpu_type.is_none() || job.gpu_type.as_ref().is_some_and(|kind| want.takes(kind)))
+        && job
+            .limit
+            .is_some_and(|secs| secs <= limits.max_hours.saturating_mul(3600))
+        && partitions
+            .iter()
+            .any(|p| p.name == job.partition && p.nodes.iter().any(|n| n.serves))
+        && (limits.account.is_none() || job.account == limits.account)
+}
+
+/// A preview has no run ID. Compare the original rules, never guess an
+/// expansion from a path. Older literal lists include required files last.
+fn same_results(r: &remote::Record, rules: Option<&config::Results>) -> bool {
+    if let Some(saved) = r.result_rules.as_deref() {
+        return Some(saved) == rules;
+    }
+    match rules {
+        None => r.results_max_mb == 0 && r.results.is_empty() && r.required.is_empty(),
+        Some(want) => {
+            r.results_max_mb == want.max_mb
+                && r.required == want.required
+                && r.results.iter().eq(want.files.iter().chain(&want.required))
+                && !r.results.iter().any(|s| s.contains("$OMS_RUN"))
+        }
+    }
+}
+
+/// How long a previous run took. A filtered query may look past a failure,
+/// but the latest exit remains visible alongside any older successful sample.
+fn earlier<'a>(
+    store: &Store,
+    notes: &mut Vec<String>,
+    mut there: impl Iterator<Item = &'a remote::Record>,
+    filtered: bool,
+) -> Option<Timing> {
+    let r = there.find(|r| {
+        if filtered {
+            !r.live()
+        } else {
+            matches!(r.progress, Progress::Ended(_))
+        }
+    })?;
+    let exit = if let Progress::Ended(code) = r.progress {
+        Some(code)
+    } else {
+        None
+    };
+    let status = r.status();
+    let success = status == RunStatus::Succeeded;
+    let result = if success || filtered {
+        let sample = if success {
+            Some(r)
+        } else {
+            there.find(|old| Timing::comparable(r, old))
+        };
+        let mut timing = Timing::remote(store, r.slurm.is_some(), sample);
+        if let Some(success) = sample {
+            timing.history = timing.history(store, success, there);
+        }
+        if !success {
+            timing.latest_failure = Some(FailedExample {
+                id: r.id.clone(),
+                status,
+                exit,
+            });
+        }
+        Some(timing)
+    } else {
+        None
+    };
+    if filtered {
+        return result;
+    }
     let took = match r.ran_for() {
         Some(secs) => span(secs),
         // Its end was only seen by then.
         None => format!("at most {}", span(r.secs())),
     };
-    let code = match code {
-        0 => String::new(),
-        n => format!(", with exit code {n}"),
+    let code = match (status, exit) {
+        (RunStatus::Cancelled, _) => ", cancelled".to_string(),
+        (_, Some(n)) if n != 0 => format!(", with exit code {n}"),
+        _ => String::new(),
     };
     let ago = facts::ago(crate::now() - r.started_at);
     let command = scrub::head(r.command.lines().next().unwrap_or_default(), 60);
-    fit.notes.push(format!(
+    notes.push(format!(
         "this project last ran `{command}` here {ago}, for {took}{code}"
     ));
+    result
 }
 
 /// What the user's limits say.
@@ -1249,27 +1368,49 @@ pub async fn fit(
     if let Some(name) = ask.machine {
         machines::known(cfg, name)?;
     }
+    if let Some(line) = &want.command
+        && (line.trim().is_empty()
+            || line.len() >= scrub::COMMAND_BYTES - 3
+            || line.chars().any(char::is_control)
+            || line.contains(scrub::MARK)
+            || scrub::command(line) != *line)
+    {
+        return Err(Failure::invalid(
+            "command needs a short, non-private shell line",
+        ));
+    }
     let project = Project::load(cwd)?;
     let here = workspace::project(cwd).await;
-    let probe = if let Some(marker) = &want.build_cache {
-        if marker.len() > 256
+    if let Some(marker) = &want.build_cache
+        && (marker.len() > 256
             || marker.contains(char::is_control)
             || workspace::is_private(marker)
             || marker
                 .split('/')
-                .any(|part| matches!(part, "" | "." | ".." | ".git"))
-        {
-            return Err(Failure::invalid(
-                "build_cache needs a non-private file relative to the repository root",
-            ));
-        }
+                .any(|part| matches!(part, "" | "." | ".." | ".git")))
+    {
+        return Err(Failure::invalid(
+            "build_cache needs a non-private file relative to the repository root",
+        ));
+    }
+    if want.command.is_some() && here.is_none() {
+        return Err(Failure::invalid("command history needs a Git repository"));
+    }
+    let (mut preview, probe) = if let Some(marker) = &want.build_cache {
         let (name, objects) = here
             .as_ref()
             .ok_or_else(|| Failure::invalid("build_cache needs a Git repository"))?;
         let code = remote::snapshot(store, cwd).await?;
-        Some((remote::place(name, objects), code.commit, marker))
+        let preview = want
+            .command
+            .as_ref()
+            .map(|_| (code.tree, code.inside.display().to_string()));
+        (
+            preview,
+            Some((remote::place(name, objects), code.commit, marker)),
+        )
     } else {
-        None
+        (None, None)
     };
     let until = Instant::now() + ask.wait;
     let records = remote::records(store);
@@ -1345,7 +1486,62 @@ pub async fn fit(
             ));
         }
         if let Some((project, objects)) = &here {
-            earlier(store, fit, &remote::place(project, objects), &records);
+            let place = remote::place(project, objects);
+            let (name, machine) = cfg.machines.get_key_value(&fit.name).expect("listed above");
+            let there =
+                |r: &remote::Record| r.machine == *name && r.place == place && r.head.is_some();
+            let previous = if let Some(line) = &want.command {
+                let device = Link::new(store, name, machine).device();
+                let rules = cfg.results(project);
+                let matches = |r: &remote::Record| {
+                    there(r)
+                        && r.command == *line
+                        && !r.live()
+                        && r.tree.is_some()
+                        && r.inside.is_some()
+                        && r.changed_there == 0
+                        && r.within.is_none()
+                        && r.device == device
+                        && r.computer.is_some()
+                        && allocation(r, machine, &choices[fit.preference], &fit.partitions)
+                        && r.dataset.as_ref().map(|d| &d.id) == want.data.as_ref()
+                        && r.dataset.as_ref().is_none_or(|d| d.checked)
+                        && r.requirements.is_empty()
+                        && same_results(r, rules)
+                };
+                // No snapshot until a candidate exists. Keep only the first
+                // record and the cursor, not another list for each machine.
+                let mut rest = records.iter();
+                let first = rest.find(|r| matches(r));
+                if preview.is_none() && first.is_some() {
+                    let (head, status) = workspace::history_status(cwd).await?;
+                    preview = Some(if status.lines().all(|line| line.starts_with("# ")) {
+                        workspace::history_tree(cwd, &head).await?
+                    } else {
+                        let code = remote::snapshot(store, cwd).await?;
+                        (code.tree, code.inside.display().to_string())
+                    });
+                }
+                preview.as_ref().and_then(|(tree, inside)| {
+                    let same = first
+                        .into_iter()
+                        .chain(rest.filter(|r| matches(r)))
+                        .filter(|r| {
+                            r.tree.as_ref() == Some(tree) && r.inside.as_ref() == Some(inside)
+                        });
+                    earlier(store, &mut fit.notes, same, true)
+                })
+            } else {
+                earlier(
+                    store,
+                    &mut fit.notes,
+                    records.iter().filter(|r| there(r)),
+                    false,
+                )
+            };
+            if previous.is_some() {
+                fit.timing = previous;
+            }
             let uses = cfg.uses(project).filter(|(_, m)| *m == &fit.name);
             let uses: Vec<_> = uses.map(|(what, _)| what.as_str()).collect();
             if !uses.is_empty() {
@@ -1867,6 +2063,9 @@ pub fn verdicts(want: &Want, all: &[Fit]) -> Vec<String> {
         out[0] = format!(
             "Where {job} could go, including this workstation. No resources reserved. Historical timings do not predict a queue start."
         );
+    }
+    if want.command.is_some() {
+        out.push("History filtered by command and snapshot, not proof of identical resources or environment.".into());
     }
     if all.is_empty() {
         out.push("  no machine is registered".into());
