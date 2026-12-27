@@ -1048,12 +1048,14 @@ pub(crate) fn with_request(
     by: By,
     root: &str,
 ) -> crate::types::Result<Summary> {
+    // A terminal correction can arrive in a later second while we wait
+    // for the writer. Use a cutoff at least as recent as the snapshot.
+    let pinned = request::pin(store, root)?;
     let now = crate::now();
     let since = now - since_secs.clamp(60, LONGEST);
     let mut history = History::default();
-    let report = request::read_with(
-        store,
-        root,
+    let report = request::collect(
+        pinned,
         Some(&mut |row| history.add(row, since, |r| ended(r, now))),
     )?;
     let mut summary = grouped(store, since, now, by, history.observations());

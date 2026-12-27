@@ -434,16 +434,20 @@ fn measured(values: impl Iterator<Item = Option<u64>>) -> (Option<u64>, usize) {
 }
 
 pub fn read(store: &Store, root: &str) -> Result<Summary> {
-    read_with(store, root, None)
+    collect(pin(store, root)?, None)
 }
 
-pub(super) fn read_with(
-    store: &Store,
-    root: &str,
-    history: Option<&mut dyn FnMut(Row)>,
-) -> Result<Summary> {
-    let guard = store.hold("usage-runs.lock", "is recording usage")?;
-    read_locked(store, root, Some(guard), history)
+pub(super) struct Pinned<'a> {
+    root: &'a str,
+    files: [Option<io::Take<std::fs::File>>; 2],
+    lost: bool,
+}
+
+// Standalone readers release the lock as soon as both files are pinned.
+// Admission holds its lock through collection and reservation instead.
+pub(super) fn pin<'a>(store: &Store, root: &'a str) -> Result<Pinned<'a>> {
+    let _guard = store.hold("usage-runs.lock", "is recording usage")?;
+    pin_locked(store, root)
 }
 
 // The attempt is logged before collection and verification. Recovery can
@@ -513,12 +517,7 @@ fn conflicts<K, V: PartialEq>(
     }
 }
 
-fn read_locked(
-    store: &Store,
-    root: &str,
-    reader: Option<std::fs::File>,
-    mut history: Option<&mut dyn FnMut(Row)>,
-) -> Result<Summary> {
+fn pin_locked<'a>(store: &Store, root: &'a str) -> Result<Pinned<'a>> {
     validate(root)?;
     let file = place(store, "runs.jsonl");
     let files = [
@@ -527,9 +526,13 @@ fn read_locked(
     ];
     let mut lost = false;
     rotated(&place(store, ROTATED), |id| lost |= id == root.as_bytes())?;
-    // Standalone readers have pinned both generations. Admission keeps its
-    // own lock through the following reservation, not just the snapshot.
-    drop(reader);
+    Ok(Pinned { root, files, lost })
+}
+
+pub(super) fn collect(
+    Pinned { root, files, lost }: Pinned<'_>,
+    mut history: Option<&mut dyn FnMut(Row)>,
+) -> Result<Summary> {
     let mut runs = HashMap::new();
     let mut remote = HashMap::new();
     let mut collections = HashMap::new();
@@ -929,7 +932,7 @@ pub(crate) async fn reserve(
     };
     crate::blocking(move || {
         let _guard = store.hold("usage-runs.lock", "is recording usage")?;
-        let mut summary = read_locked(&store, &root, None, None)?;
+        let mut summary = collect(pin_locked(&store, &root)?, None)?;
         if let Some(reason) = summary.unavailable() {
             return Err(Failure::new(FailureKind::LimitReached, reason));
         }
