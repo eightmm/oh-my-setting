@@ -2266,6 +2266,16 @@ model inference. No summary quality, private history or live cost claim.
 
 ### Two main models on resumed synthetic histories (2026-12-28)
 
+[Rejected prompt, smaller model](evidence/prepare-failure.jsonl). An invalid
+image could fail after Pi prepared the prompt but before the agent started.
+No settled event followed. Switching to a smaller window then charged the
+next automatic compaction to the rejected prompt in 18/18 loopback trials.
+Marking the run active at `agent_start` fixed all 18. Excess fake starts at
+the 634-token limit fell from six to zero; six allowed starts at 900 remained.
+Both builds kept all 12 active and ordinary controls on the correct request.
+The ordinary median/p95 was 20.139/20.585 → 20.052/20.933 ms. This does not
+recover usage never reported by Pi or cap a running model.
+
 [Real subscription responses](evidence/threshold-live.jsonl), Pi 1.12.0.
 One matched pair per fixture, in opposite orders. A synthetic previous
 usage count triggered Pi's threshold check. That count is not a measurement
