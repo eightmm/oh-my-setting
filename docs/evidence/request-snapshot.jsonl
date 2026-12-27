@@ -1,0 +1,6 @@
+{"case":"empty","build":"9d5402c01940","n":31,"incorrect":0,"archive_first":0,"lock_first":0,"median_ms":0.245,"p95_ms":0.272,"max_ms":0.303,"peak_rss_bytes":12824576}
+{"case":"empty","build":"6ae7b12919a3","n":31,"incorrect":0,"archive_first":0,"lock_first":0,"median_ms":0.244,"p95_ms":0.276,"max_ms":0.281,"peak_rss_bytes":13627392}
+{"case":"full","build":"9d5402c01940","n":31,"incorrect":0,"archive_first":0,"lock_first":0,"median_ms":4.898,"p95_ms":5.667,"max_ms":7.129,"peak_rss_bytes":12906496}
+{"case":"full","build":"6ae7b12919a3","n":31,"incorrect":0,"archive_first":0,"lock_first":0,"median_ms":4.801,"p95_ms":6.924,"max_ms":6.98,"peak_rss_bytes":13631488}
+{"case":"rotation","build":"9d5402c01940","n":31,"incorrect":26,"archive_first":31,"lock_first":0,"median_ms":5.047,"p95_ms":26.977,"max_ms":27.284,"peak_rss_bytes":12906496}
+{"case":"rotation","build":"6ae7b12919a3","n":31,"incorrect":0,"archive_first":0,"lock_first":31,"median_ms":41.773,"p95_ms":43.084,"max_ms":51.238,"peak_rss_bytes":13631488}

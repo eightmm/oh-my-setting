@@ -723,14 +723,19 @@ tools instead of appending the same turn again. Other replies still use
 previous order and can miss the requesting reply at admission.
 
 Before replacing the previous runs log, the writer records the IDs of
-requests losing a turn, admission, attempt or run in `usage/rotated-roots`
-under the append lock. This private file keeps at most 63,550 distinct IDs
+requests losing a turn, admission, attempt, run, remote observation or
+collection receipt in `usage/rotated-roots` under the append lock. This private file keeps at most 63,550 distinct IDs
 in eviction order, not another copy of the events. While an ID remains there,
 `summary.request.rotated` is true and new budgeted starts are refused. A
 crash after publishing the IDs but before the rename can cause a conservative
 refusal. A malformed index blocks budget checks, not ordinary recording.
 An I/O error reading the old archive or publishing the index can prevent
 rotation. Missing or older evidence cannot be reconstructed.
+Single-request reads take the same bounded lock as rotation, including the
+post-tool budget hint. Reservations already hold it. Otherwise a reader
+could open the older archive and then a new current file, missing the
+entire generation between them. General historical groups are still best
+effort; the groups and the request are not one atomic snapshot.
 
 A remote command gets the request ID from its live local job in the same
 working directory, not from the most recent prompt. Submit-to-start and

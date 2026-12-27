@@ -251,6 +251,35 @@ impl Manager {
             hold_stdin: false,
             timeout: Duration::from_secs(limit.clamp(1, 7 * 24 * 3600)),
         };
+        // Routing preceded checkout, file discovery and prompt preparation.
+        // A denial added meanwhile belongs to the original, not the pinned
+        // copy. Check again before opening the worker's input or spawning it.
+        let original = call.req.cwd.clone();
+        let policy =
+            crate::blocking(move || crate::config::Project::load(Path::new(&original))).await;
+        let allowed = if self.stopping(call.id) {
+            Err(Failure::new(FailureKind::Cancelled, "cancelled on request"))
+        } else {
+            policy.and_then(|project| {
+                let provider = call.login.kind.id();
+                if project.denies(provider, &call.choice.model.id) {
+                    return Err(Failure::new(
+                        FailureKind::PermissionDenied,
+                        format!("this project denies the selected {provider} worker"),
+                    ));
+                }
+                Ok(())
+            })
+        };
+        if let Err(why) = allowed {
+            if let Some(copy) = checkout {
+                copy.remove().await;
+                if mode == Mode::Write {
+                    self.forget_copy(call.id);
+                }
+            }
+            return Err(why);
+        }
         let mut seen = Collector {
             manager: self,
             call: &call,

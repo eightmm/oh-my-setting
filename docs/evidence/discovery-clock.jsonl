@@ -1,0 +1,14 @@
+{"build":"f65c351f05a9","operation":"oms_agents","ok":true,"requests":1,"input":1874,"output":145,"cached":0,"write":0}
+{"build":"b050577f22c2","operation":"oms_agents","ok":true,"requests":1,"input":1856,"output":127,"cached":0,"write":0}
+{"build":"b050577f22c2","operation":"oms_changes","ok":true,"requests":2,"input":6012,"output":42,"cached":1847,"write":0}
+{"build":"f65c351f05a9","operation":"oms_changes","ok":true,"requests":2,"input":6564,"output":45,"cached":3530,"write":0}
+{"build":"f65c351f05a9","operation":"oms_goal","ok":false,"requests":2,"input":6564,"output":61,"cached":1871,"write":0}
+{"build":"b050577f22c2","operation":"oms_goal","ok":false,"requests":1,"input":1327,"output":50,"cached":0,"write":0}
+{"build":"b050577f22c2","operation":"oms_handoff","ok":true,"requests":2,"input":4140,"output":186,"cached":1857,"write":0}
+{"build":"f65c351f05a9","operation":"oms_handoff","ok":true,"requests":2,"input":4180,"output":255,"cached":1876,"write":0}
+{"build":"f65c351f05a9","operation":"oms_memory","ok":true,"requests":2,"input":6552,"output":61,"cached":1864,"write":0}
+{"build":"b050577f22c2","operation":"oms_memory","ok":true,"requests":2,"input":6528,"output":60,"cached":1845,"write":0}
+{"build":"b050577f22c2","operation":"oms_team","ok":true,"requests":2,"input":6541,"output":128,"cached":1851,"write":0}
+{"build":"f65c351f05a9","operation":"oms_team","ok":true,"requests":2,"input":6562,"output":130,"cached":3534,"write":0}
+{"build":"f65c351f05a9","operation":"oms_schedule","ok":false,"requests":2,"input":4591,"output":104,"cached":1873,"write":0}
+{"build":"b050577f22c2","operation":"oms_schedule","ok":false,"requests":2,"input":6548,"output":118,"cached":1854,"write":0}

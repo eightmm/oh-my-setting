@@ -890,6 +890,49 @@ fn rotating_past_a_live_admission_cannot_reopen_its_budget() {
 }
 
 #[test]
+fn a_remote_only_loss_is_visible_after_rotation_and_restart() {
+    let rig = Rig::new();
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let remote = "a".repeat(32);
+    let collection = "b".repeat(32);
+    let id = "m123456789abcdef0";
+    // The launcher may already be absent (older controller). Lose one
+    // allocation and, separately, only the receipt for a retained allocation.
+    let allocation =
+        |root: &str| json!({"row":"remote","id":id,"request_root":root,"gpu_seconds":17});
+    let receipt = json!({"row":"collection","id":id,"request_root":collection,"collection_ms":39});
+    rig.put(
+        &format!("{ledger}.1"),
+        &format!("{}\n{receipt}\n", allocation(&remote)),
+    );
+    rig.put(ledger, &format!("{}\n", allocation(&collection)));
+    let report = |root: &str| rig.json(&["status", "--usage", "--request", root]);
+    assert_eq!(report(&remote)["remote_gpu_seconds"], 17);
+    assert_eq!(report(&collection)["remote_collection_ms"], 39);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(rig.home.join(ledger))
+        .unwrap()
+        .set_len(2 << 20)
+        .unwrap();
+    let mut server = rig.serve();
+    let fresh = "c".repeat(32);
+    let row = json!({"request_root":fresh,"id":"d".repeat(32),"model":"pi/test","started_ms":10,"finished_ms":11});
+    assert_eq!(server.call("usage.turn", row).unwrap()["recorded"], true);
+    drop(server);
+    let lost = report(&remote);
+    let partial = report(&collection);
+    assert_eq!(lost["rotated"], true, "{lost}");
+    assert!(lost["remote_gpu_seconds"].is_null());
+    assert_eq!(partial["rotated"], true);
+    assert_eq!(partial["remote_gpu_seconds"], 17);
+    assert!(partial["remote_collection_ms"].is_null());
+    assert_eq!(partial["remote_missing_collection_ms"], 1);
+    assert_eq!(report(&fresh)["rotated"], false);
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
 fn a_retained_worker_start_still_counts_after_its_admission_rotates_out() {
     let rig = Rig::new();
     rig.config("[limits.request]\nworkers = 1\n");
@@ -928,6 +971,39 @@ fn a_retained_worker_start_still_counts_after_its_admission_rotates_out() {
         "the rejected run did not start"
     );
     assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
+fn a_request_read_cannot_straddle_a_ledger_rotation() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\ntokens = 10\n");
+    let mut c = rig.serve();
+    let root = "d".repeat(32);
+    let turn = json!({"request_root":root,"id":"a".repeat(32),"started_ms":1,"finished_ms":2,
+        "usage":{"input":9,"output":1},"model":"main"});
+    let written = c.call("usage.turn", turn).unwrap();
+    let dir = rig.home.join(".local/state/oms");
+    let writer = fs::File::open(dir.join("usage-runs.lock")).unwrap();
+    writer.lock().unwrap();
+    // A reader opening the old archive before this rename and the new
+    // current file after it would report unused tokens. Wait or refuse.
+    let id = c.send("usage.budget", json!({"id":root}));
+    fs::rename(dir.join("usage/runs.jsonl"), dir.join("usage/runs.jsonl.1")).unwrap();
+    let response = c.reply(id.into());
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("recording usage")),
+        "{response}"
+    );
+    writer.unlock().unwrap();
+    let after = c.call("usage.budget", json!({"id":root})).unwrap();
+    assert!(written["budget"].is_string());
+    assert_eq!(after["budget"], written["budget"]);
+    let status = c
+        .call("usage.summary", json!({"request_root":root}))
+        .unwrap();
+    assert_eq!(status["summary"]["request"]["main"]["input"], 9);
 }
 
 #[test]
@@ -4182,6 +4258,57 @@ fn files_git_ignores_are_named_and_kept_until_the_run_is_pruned() {
     rig.json(&["run", "--provider", "codex", "x"]);
     rig.json(&["agents"]);
     assert!(!kept.exists());
+}
+
+#[test]
+fn a_project_can_withdraw_permission_while_the_worker_copy_is_prepared() {
+    for (policy, kind) in [
+        ("deny_providers = ['codex']\n", "permission_denied"),
+        ("deny_providers =\n", "invalid_request"),
+    ] {
+        let rig = Rig::new();
+        // Change only the original's policy after the worker tree is pinned.
+        rig.program(
+            "bin/git",
+            r#"#!/bin/sh
+/usr/bin/git "$@" || exit
+case "$*" in *'worktree add'*) if test -f "$HOME/changed-policy"; then cp "$HOME/changed-policy" "$HOME/repo/.oms.toml"; fi ;; esac
+"#,
+        );
+        let mut c = rig.serve();
+        let first = c.finish("FAKE=edit", json!({"provider":"codex","mode":"write"}));
+        assert!(!first["patch"].is_null(), "{first}");
+        rig.put("changed-policy", policy);
+        let run = c.finish("go on", json!({"continue_run":first["id"]}));
+        assert_eq!(rig.read("repo/.oms.toml"), policy);
+        assert!(
+            rig.model_calls().len() == 1,
+            "a worker saw the task after policy changed"
+        );
+        assert_eq!(run["error"]["kind"], kind, "{run}");
+        assert!(run["patch"].is_null());
+        let dir = rig
+            .home
+            .join(".local/state/oms/runs")
+            .join(run["id"].as_str().unwrap());
+        assert!(!dir.join("base").exists(), "no unfinished copy to recover");
+        fs::remove_file(rig.home.join("changed-policy")).unwrap();
+        fs::remove_file(rig.home.join("repo/.oms.toml")).unwrap();
+        let last = c.finish("FAKE=put PUT=new/b", json!({"continue_run":run["id"]}));
+        assert_eq!(last["status"], "succeeded", "{last}");
+        assert_eq!(
+            last["changed_files"],
+            json!(["M\ta.txt", "A\tmade-by-codex", "A\tnew/b"]),
+            "{last}"
+        );
+        assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
+        assert_eq!(
+            fs::read_dir(rig.home.join(".local/state/oms/worktrees"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 }
 
 #[test]

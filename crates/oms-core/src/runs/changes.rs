@@ -293,6 +293,17 @@ impl Manager {
         run.applied_at.is_some() && self.revert(&look).await.is_ok_and(|seen| !seen.already)
     }
 
+    /// A worker that never touched its copy must not hide its predecessor's
+    /// files from worked(), even if the copy inherited a patch.
+    pub(super) fn forget_copy(&self, id: &str) {
+        self.store.uncopied(id);
+        self.update(id, |run| {
+            run.root = None;
+            (run.patch, run.patch_identity) = (None, None);
+            run.changed_files.clear();
+        });
+    }
+
     /// Stores what a write worker changed, finished or not, then drops its copy.
     /// A copy whose changes cannot be read stays where it is.
     pub(super) async fn keep_change(

@@ -1230,6 +1230,11 @@ Files in nested directories add to it and cannot take anything back. `codex` and
 cannot be read refuses every run there, so a typo does not open the project.
 Use regular files of at most 64 KiB. Symbolic links (including broken links)
 are refused: replace a linked policy with a reviewed copy in the checkout.
+OMS checks again in the original directory after preparing the worker's
+copy and prompt, before starting its CLI. A new denial or invalid policy
+stops the launch, not a worker already running. The check and process
+creation are not atomic. A run may already have a slot and a budget
+reservation; its `starting` notice alone does not prove a model call.
 
 `oms doctor` and the Pi status report describe the configured worker preference.
 `local-only` concerns worker routing. Check Pi's main provider separately.
