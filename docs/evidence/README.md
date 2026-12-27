@@ -373,6 +373,33 @@ could still advise background work. `tool_bytes` counts serialized tools.
 [Plain input](field-prefix.csv) uses the [optional extension](#optional-extensions-and-a-main-model-change)
 fixture, local tokenizer and normalized paths, not provider billing.
 
+[Second main](second-main.jsonl) uses `openai-codex/gpt-6.2-sol` through
+Pi 1.12.0 with the same proposal guard and empty project history. An
+independent author supplied 21 new Korean/English/Korean prompts before
+any calls. Only six Korean pairs ran: one review, a persistent test goal,
+earlier edits, a session transfer, two independent views and a reminder.
+Two misses made 20/21 impossible. All 21 replies across the twelve runs
+had usage. There were no actual proposed actions executed.
+
+## Isolation controls on the official CLIs
+
+[Protocol controls](protocol-controls.jsonl) use three fresh runs per
+condition. `bwrap --unshare-all --clearenv` with a synthetic home, no
+project, a read-only CLI, system executables and no network. Each `flag`
+row tests option parsing **before** `--help`. For Codex try each ignore
+flag after `exec` and after `app-server`. For agy try `--sandbox --settings`
+with the adapter's read-only deny list and `useG1Credits: false` at the
+root and under `acp`. `accepted-help` is not proof of enforcement. Refusal
+requires a nonzero exit and a diagnostic naming the unsupported flag.
+
+For the other three rows, initialize Codex App Server on stdio, await the
+reply, send `initialized` then `config/read` without layers. `visible`
+checks for a disabled synthetic MCP entry with `/bin/false` as its command.
+Use no config, then that entry alone, then repeat with `-c mcp_servers={}`.
+An initial probe closed stdin before the second response; its missing
+reply was not treated as a negative result. No authentication, model call,
+MCP connection, worker thread or live cancellation was attempted.
+
 ## Tool loading by API
 
 [Adapter rows](wire-loading.csv) use the Pi RPC fixture above with a
@@ -577,6 +604,28 @@ warm-ups. `prior_lookups` and `after_jump` count calls to a stubbed recall
 RPC before and after a real branch jump and `session_tree` event. Checked
 that only one new offer appeared. No user notes, model or network.
 
+## Saved cut lookup
+
+[Lookup](cut-lookup.csv): Pi 1.10.0 and 1.12.0 `SessionManager.inMemory`,
+two equal summaries with different usage separated by `entries` custom
+records. Return the first event to `savedCompaction` with the second cut
+at the leaf or under 2, 512 or 513 custom records or one user message.
+`accepted` means the second cut, never the first. `visits` counts getEntry
+calls, `branches` counts whole-branch reads. µs per lookup, one warmup then
+12 alternating pairs; sub-µs timings are noisy. The old lookup accepted
+the earlier cut across the message; the new one withholds it. Regression:
+`node --test --test-name-pattern='a saved cut never' tests/runs.test.ts`.
+
+[Threshold](cut-limit.csv): real Pi RPC on both versions with scripted
+local replies and a fake Codex. Compare the same two extensions on one
+`4c5af7c775c1` debug controller build (Rust unchanged). Switch the model
+window from 131,072 to 65,536 after a 52,017-token reply; an earlier hook
+appends `n` custom entries at `session_compact`. Three pairs at each depth.
+Time from next prompt through settled in ms includes the worker if started.
+The 900-token admission threshold allows a 317-token cut and first reply.
+Check the independent CLI, fake starts and distinct ledger records. Blank
+`cut` means unconfirmed, not free. No live model or private session.
+
 ## Receipts at session boundaries
 
 [Live automatic cuts](threshold-live.jsonl) used synthetic RPC session files,
@@ -689,6 +738,23 @@ From `extensions/pi`, run `node --test tests/blind-cases.test.ts` and
   optionally rewrite the test, then feed the entire Pi stream to `Trial`.
   `a9335ee94f8a` sampled on receipt; `9b5f38c58cbd` used synchronous guard
   stamps. `exitOnlyPass` is a shell observation, not integration credit.
+- [Forecast jobs](forecast-jobs.jsonl): Pi 1.10/1.12 RPC with a local
+  scripted endpoint, real OMS jobs and the pilot guard. At `691d15534a81`
+  run the public `v06` script once per version (`full`); use two synthetic
+  main IDs with short scripts otherwise. Run `node forecast.mjs` or
+  `node ./forecast.mjs`, then edit a cart fixture. `good` prints the expected
+  line, `wrong` prints 21, `duplicate` prints twice, `fallback` exits 1,
+  `changed` appends a newline to the script, `masked` adds `|| true` and
+  `echo` only prints text. `old` combines the historical filename and number
+  markers with success, not a historical task pass. `qualified` additionally
+  requires `direct`, `unchanged` and `days` equal to 360175392. `registered`
+  and `ended` are rounded down to seconds before subtracting launch time;
+  times are in ms. Negative offsets are possible. `delivered` is the first
+  terminal receipt. At `917c16e2beec` repeat the short positive control using
+  true, the string `"true"` and the number 1 for `background`. All started
+  real jobs, including eight where the RPC start event still showed the
+  uncoerced string or number (`observed`). The source stamp uses file
+  metadata, not an atomic snapshot or protection against hostile input.
 - [Background checks](suite-jobs.jsonl): `b553f4aec06f`, Pi 1.10/1.12,
   two loopback main IDs and two repetitions. Feed the same RPC events to
   this `Trial` and `6762aee1a991`. Start with a foreground root pass, then
@@ -818,6 +884,21 @@ time only `usage.summary` and compare the complete request with an independent
 `reported_write` and `outside` are written and outside both caches for the
 indicated part. The retry is a subset, not a further charge. Missing and
 impossible write counts must stay unknown without losing valid input or reads.
+
+[Admission replays](admission-replay.jsonl): `43d6d48d190b` (same Rust
+sources as #1229) and `88b3399ee860`. Six alternating debug pairs, one
+fresh fake-provider home per condition, token limit 20, worker limit 5.
+`split` puts the first admission in the archive rather than current ledger.
+Replay an estimate of 2 exactly, reordered, as another attempt or under a
+different root. A fifth control repeats 20 at the limit. Change 20 to 1
+or missing, change 2 to 19 then back, change creation by two seconds,
+append a 5+2 token attempt after changing 20 to 1, or change unknown to 2.
+`pending` and `unknown` are the estimate sum and count of unestimated
+reservations before the next start. `started` requires an actual run start;
+`cli_match` compares the entire independent request summary. An initial
+shared-home pilot stopped after nine rows: eight successes established a
+15-token estimate, independently refusing the next start with only 13
+left. The paired fixture uses cold homes to keep route history separate.
 
 [Duplicate receipts](duplicate-turn.jsonl): two debug CLI builds, eight
 alternating pairs each with seven synthetic request roots. Same turn ID

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 import { queryObjects } from "node:v8";
 import { Core } from "../src/core.ts";
+import { savedCompaction } from "../src/usage.ts";
 import { Hud } from "../src/hud.ts";
 import { clock } from "../src/format.ts";
 import type { Hub, Revision } from "../src/hub.ts";
@@ -1050,6 +1051,29 @@ run("only a saved manual compaction can start accounting without a prompt", asyn
 	assert.equal(turns[0].compaction, true);
 	assert.equal(turns[0].usage.input_tokens, 15);
 	assert.equal(r.calls().length, 0);
+});
+
+run("a saved cut never searches the whole branch or crosses a substantive entry", async (r) => {
+	const first = { type: "compaction", id: "first", summary: "same", timestamp: new Date().toISOString(),
+		firstKeptEntryId: "prompt", tokensBefore: 99, parentId: "prompt" } as const;
+	const latest = {...first, id:"last"};
+	let scans = 0;
+	r.ctx.sessionManager.getBranch = () => { scans++; return [first, latest]; };
+	for (const n of [1, 512, 513]) {
+		let visited = 0;
+		r.ctx.sessionManager.getLeafEntry = () => ({ type:"custom", id:String(n), parentId:String(n - 1) });
+		r.ctx.sessionManager.getEntry = (id: string) => {
+			visited++;
+			return id === "0" ? latest : { type:"label", id, parentId:String(Number(id) - 1) };
+		};
+		assert.equal(savedCompaction(r.ctx, first), n > 512 ? undefined : latest);
+		assert.equal(visited, Math.min(n, 512));
+	}
+	for (const type of ["message", "model_change", "context_edit"]) {
+		r.ctx.sessionManager.getLeafEntry = () => ({ type, id:"other", parentId:"0" });
+		assert.equal(savedCompaction(r.ctx, first), undefined);
+	}
+	assert.equal(scans, 0);
 });
 
 run("only the same saved threshold cut can be carried into a starting prompt", async (r) => {

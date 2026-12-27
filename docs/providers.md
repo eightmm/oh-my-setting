@@ -228,13 +228,20 @@ adapters keep, so OMS does not use them yet:
   rules. It becomes usable once app-server can ignore the user's configuration
   and rules, or a thread can start from a clean configuration instead of one
   merged onto the user's.
-- `agy acp` (1.6.0) has `session/new`, `session/load`, `session/prompt` and
+- `agy acp` (protocol checked on 1.6.0) has `session/new`, `session/load`, `session/prompt` and
   `session/cancel`, and takes `--sandbox`, but not `--settings`. Its sessions
   set only `model`, `thought_level` and `mode` (`default`, `accept-edits`,
   `auto`, `plan`). That loses `useG1Credits: false`, so AI credits could be
   spent, and the deny rules of a read-only run, so read only would rest on the
   user's own settings. It becomes usable once ACP takes settings, or at least a
   credits switch and permission rules per session.
+
+On 2026-12-28 [isolated CLI checks](evidence/README.md#isolation-controls-on-the-official-clis)
+confirmed the blockers three times each. Codex 0.178.0 App Server refused
+both ignore flags. The disabled fixture MCP entry was still visible with
+an empty table override. agy 1.6.4 ACP refused the settings option used
+by the print adapter. Do not substitute these paths for live workers:
+starting a server is not evidence of equivalent permissions or billing.
 
 Installed CLI help rechecked on 2026-12-26 for Claude 2.1.358 and Pi 1.10.0,
 and again on 2026-12-27 for Codex 0.178.0 and agy 1.6.4. Both of the latter
@@ -521,7 +528,12 @@ not split that turn's usage.
 
 Identical text can be saved in two different Pi compactions. OMS uses the
 current branch's matching saved entry for both usage and the checkpoint,
-not a previous event with the same text. The checkpoint is added to the
+not a previous event with the same text. It checks the leaf and follows
+up to 512 metadata entries. A message, context edit, model change, missing
+entry or deeper chain can prevent confirmation. In that case OMS skips the
+checkpoint and receipt and blocks further token- or time-budgeted starts on
+the affected request in that session. The ledger alone can undercount.
+The checkpoint is added to the
 matching summary only in model context; a branch or model change clears it.
 A manual `/compact` before the first prompt after a resume can have no
 current request. A successful save then starts its own accounting record;
@@ -557,10 +569,12 @@ A null count is unknown. Reported sums can be partial when a provider omitted
 usage, a write failed, results are still pending or older rows rotated out.
 Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
 
-Replaying the same turn or worker attempt within one request counts once.
+Replaying the same turn, admission or worker attempt within one request
+counts once. An admission is identified by run ID and attempt number. Its
+creation time and token estimate must agree, including missing estimates.
 If retained copies disagree, `conflicting_receipts` is true. Read these as
 **partial figures**, not a total: the first retained copy is shown, not
-necessarily the correct one. No new worker starts on that request. This is
+necessarily the correct one. No new budgeted worker starts on that request. This is
 separate from rotation, terminal corrections and scheduler updates.
 
 `damaged_receipts` means a retained row named this request but could not

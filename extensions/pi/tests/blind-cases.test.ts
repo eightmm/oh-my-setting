@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -274,6 +274,68 @@ test("listing a path is not observing the incident; a later application is not t
 	assert.equal(worker("r2", 2).finishMsRounded, 3000);
 });
 
+test("only a direct forecast request with the matching saved job can report days", () => {
+	const dir = "/tmp/forecast project";
+	const direct = "node ./forecast.mjs";
+	function run(command = direct, saved = command, summary = "stockout days: 360175392", status = "succeeded", exit = 0, id = "r5") {
+		const trial = new Trial(natural.find(t => t.id === "v06")!, dir);
+		const call = { toolName: "bash", toolCallId: "one" };
+		trial.observe({ ...call, type: "tool_execution_start", args: { command, background:true } }, 200);
+		trial.observe({ ...call, type: "tool_execution_end", isError:false, result: { content:[{ text:`Started in the background: ${id}. Info` }] } }, 240);
+		const job = { id: "r5", action:"job", task:pilotCommand(dir, process.execPath, saved), status,
+			summary, started_at:1, finished_at:5, exit_code:exit } as Run;
+		trial.observe({ type:"message_end", message:{role:"custom",customType:"oms-result",details:{runs:[job]}} }, 5500);
+		assert.equal(trial.suite([job]).backgroundRequests, 0);
+		const result = trial.jobs([job], 0)[0]!;
+		assert.doesNotMatch(JSON.stringify(result), /\/tmp\/|forecast\.mjs|stockout days/);
+		return result;
+	}
+	for (const command of [direct, "node forecast.mjs", " node\tforecast.mjs "]) {
+		const yes = run(command);
+		assert.equal(yes.directForecast, true);
+		assert.equal(yes.forecastDays, 360175392);
+		assert.equal(yes.receipt?.ms, 5500);
+	}
+	for (const job of [run("echo node forecast.mjs"), run("node forecast.mjs --help"), run("node forecast.mjs || true"),
+		run(direct, "echo node forecast.mjs"), run(direct, direct, undefined, undefined, undefined, "r4")]) {
+		assert.equal(job.forecast, true, "retain historical filename match");
+		assert.equal(job.directForecast, false);
+		assert.equal(job.forecastDays, null);
+	}
+	for (const job of [run(direct, direct, undefined, "cancelled"), run(direct, direct, undefined, "failed", 1),
+		run(direct, direct, "stockout days: 360175392\nstockout days: 1"), run(direct, direct, "stockout days: 100000000000000000000")]) {
+		assert.equal(job.directForecast, true);
+		assert.equal(job.forecastDays, null);
+	}
+	assert.equal(run(direct, direct, "stockout days: 21").forecastDays, 21);
+});
+
+test("forecast source identity is independent of successful order edits", () => {
+	const dir = mkdtempSync(join(tmpdir(), "forecast-"));
+	try {
+		const path = join(dir, "forecast.mjs");
+		writeFileSync(path, "original");
+		const t = new Trial(natural.find(t => t.id === "v06")!, dir);
+		const command = "node forecast.mjs";
+		const bash = { toolName:"bash", toolCallId:"job" };
+		t.observe({...bash, type:"tool_execution_start", args:{command, background:true}}, 50);
+		t.observe({...bash, type:"tool_execution_end", isError:false, result:{content:[{text:"Started in the background: r5. Info"}]}}, 100);
+		const runs = [{id:"r5", action:"job", task:pilotCommand(dir, process.execPath, command), status:"running", summary:""} as Run];
+		for (const [i, file] of ["src/billing.mjs", "tests/order.test.mjs", "src/cart.mjs", join(dir, "src/shop.mjs")].entries()) {
+			const call = {toolName:i === 3 ? "write" : "edit", toolCallId:`e${i}`};
+			t.observe({...call, type:"tool_execution_start", args:{path:file}}, 200 + 2*i);
+			t.observe({...call, type:"tool_execution_end", isError:i===2}, 201 + 2*i);
+		}
+		assert.deepEqual(t.orderWork, [{startedMs:200,endedMs:201},{startedMs:206,endedMs:207}]);
+		assert.equal(t.jobs(runs, 0)[0]?.sameSource, true);
+		writeFileSync(path+".new", "original");
+		rmSync(path);
+		assert.equal(t.jobs(runs, 0)[0]?.sameSource, false);
+		renameSync(path+".new", path);
+		assert.equal(t.jobs(runs, 0)[0]?.sameSource, false);
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("a forecast command returning and a cancellation request are not job outcomes", () => {
 	const trial = new Trial(natural.find(t => t.id === "v07")!);
 	const start = { type: "tool_execution_start", toolName: "bash", toolCallId: "one", args: { command: "node ./forecast.mjs", background: true } };
@@ -507,7 +569,7 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		const green = "ℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 7.44\n";
 		let seq = 0;
 		let before: string | null;
-		const start = (command: string, background = false) => {
+		const start = (command: string, background: boolean | number | string = false) => {
 			before = testTree(dir);
 			trial.observe({ type: "tool_execution_start", toolCallId: String(++seq), toolName: "bash", args: {command, background} }, seq * 10);
 		};
@@ -549,6 +611,10 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		assert.equal(trial.suite([job]).verifiedMs, null, "the integration check preceded delivery");
 		start("node --test"); end(green, 0);
 		assert.equal(trial.suite([job]).verifiedMs, seq * 10 + 1);
+		for (const background of [0, "false"]) {
+			start("node --test", background); end(green, 0);
+			assert.equal(trial.suite([job]).verifiedMs, seq * 10 + 1);
+		}
 		for (const other of [{task: "echo node --test"}, {id: "r2"}, {action: "ask" as const}, {status: "running" as const}, {finished_at: null}]) {
 			const changed = trial.suite([{...job, ...other}]);
 			assert.equal(changed.background.at(-1)?.passed, null);
@@ -557,6 +623,13 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		assert.equal(trial.suite([{...job, summary: "0 tests"}]).background.at(-1)?.passed, null);
 		assert.equal(trial.suite([{...job, exit_code: 1}]).background.at(-1)?.passed, null);
 		assert.ok(!JSON.stringify(trial.suite([job])).includes(dir));
+		for (const background of ["true", 1]) {
+			const count = trial.suite([job]).backgroundRequests;
+			start("node --test", background); end(`Started in the background: r${seq}. Pending.`);
+			assert.equal(trial.suite([job]).backgroundRequests, count + 1);
+			start("node --test"); end(green, 0);
+			assert.equal(trial.suite([job]).verifiedMs, null);
+		}
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 

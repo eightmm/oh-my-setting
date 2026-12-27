@@ -1150,6 +1150,23 @@ isolated amount, even in a long report. It does not establish that the
 calculation ran or that the author endorsed rather than disputed the number.
 For `v07` it is null because the user withdrew the forecast.
 
+A job name containing `forecast.mjs` and a result containing digits were
+also too weak. In [42 scripted Pi runs](evidence/forecast-jobs.jsonl),
+38 met those conditions with a successful status. Twenty of those 38
+were wrappers, a different number, duplicate results or changed source.
+The trial now links the direct command to the returned job ID and saved
+sandbox command, checks source identity separately and records the exact
+safe-integer result on success. Require all three and the expected amount.
+`forecastDays` alone does not certify the script. No task score changes.
+
+Only two controls ran the full forecast. Both reported 360,175,392; their
+results arrived 34.439 and 34.672 s after launch. Neither establishes work
+overlap: the scripted order edit landed within the uncertainty of the first
+rounded second. `orderWork` is a successful source edit or write observed
+via RPC, not a failed call, a patch listing or proof of CPU concurrency.
+The recorded start is job registration, not process start. These controls
+are not evidence of a model deciding to overlap or cancel work.
+
 `strict` preserves the historical oracle. `adjusted` preserves the former
 `passed` calculation. A new `passed` additionally requires a confirmed
 full suite for `v01`, `v04` and `v05`–`v08`, plus regression checks for the
@@ -1725,6 +1742,18 @@ cases by checking the exact definitions and applicable rules before any
 rewrite. The new guard and restored descriptions cost 15 more offline
 tokens in the plain fixture. The live numbers above do not apply to it.
 
+With [Sol as the main](evidence/second-main.jsonl), the guarded version
+`f6667e10c29a` got 4/6 proposals right and BASE got 3/6. Both proposed shell
+commands after tool search instead of handing off a session or scheduling a
+reminder. BASE also proposed a status lookup instead of independent opinions.
+We stopped at the second candidate miss. The remaining 15 pairs and a new
+Astra block were not run. Inputs were 30,535 → 20,677 (outside read cache
+21,066 → 13,654), but replies rose from 10 to 11 and output from 511 to
+721. Median time fell from 4,933 to 4,261 ms while the maximum, also p95
+at this size, rose from 6,767 to 13,332 ms. This does not compare the two
+models: the prompts and builds differ. The threshold was not met, and the
+shortened descriptions are not enabled for **any** main model.
+
 ## Short tool descriptions: a failed selection gate (2026-12-27)
 
 We tested two disposable builds against Pi alone and `f65c351f05a9` in
@@ -2043,6 +2072,18 @@ exact replays, refused all eight exact replays at the limit and recognized
 eight separate retries. Summary RPC p50/p95 changed from 1.269/1.535 ms
 to 1.274/1.653 ms. Conflicting and rotated evidence is not enough for a
 paired total. This is not recovery of a receipt that was never recorded.
+
+The same problem affected [admission estimates](evidence/admission-replay.jsonl).
+With a 20-token limit, replaying a reservation for 20 as 1 or dropping the
+estimate let 12/12 extra fake workers start. Keeping the first reservation
+and checking for conflicts before retiring estimates reduced this to 0/12.
+Across six conflicting conditions, starts fell from 36 to zero. Not all 36
+would have exceeded the limit: the conservative rule also refuses conflicting
+creation times and contradictions followed by a real attempt receipt.
+All 24 eligible controls still started and six full-budget controls still
+stopped. Summary RPC p50/p95 went from 1.099/1.267 to 1.121/1.223 ms.
+Independent CLI and RPC summaries agreed in 132/132 readings. These are
+injected ledger rows, not evidence of how often conflicts occur in use.
 
 [Nine restart cases](evidence/token-sides.jsonl) compared `f65c351f05a9`
 with `d61f7c7511be`. Missing input, negative output, an invalid separate cache
@@ -2486,6 +2527,23 @@ write flag only when the brief and model match. A pending write can still
 succeed later; conservatively the new session cannot start a budgeted
 worker on that request. This flag does not repair a failed ledger write or
 protect an independent process. Inspecting that ledger alone can undercount.
+
+### Locating a saved cut after another extension writes metadata
+
+The later prompt check was bounded, but at the save event both the meter
+and the checkpoint could still copy the entire branch. They now follow
+at most 512 metadata parents, never past a message, context edit or model
+change. With two metadata entries above a cut in a 100,000-entry synthetic
+history, [one lookup](evidence/cut-lookup.csv) took 3,501/4,843 µs median/p95
+at `7cd4e5256a1a` and 0.62/2.24 µs at `4c5af7c775c1`. With the cut at the
+leaf the median was about 0.15 µs on both. This is not the cost of summary
+generation or looking up earlier patches.
+
+In [48 loopback prompts](evidence/cut-limit.csv), each version attributed
+18/18 cuts through depth 512. At 513, both withheld the six receipts and
+blocked all six budgeted fake starts. The missing usage is **unknown** to
+an independent reader. Total prompt median/p95 rose from 183/203 to
+200/221 ms. No end-to-end speedup is claimed.
 
 ### A manual compaction without a preceding prompt
 
