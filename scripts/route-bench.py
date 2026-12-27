@@ -10,6 +10,8 @@ fake provider's one-second delay. Synthetic ledgers bypass normal rotation.
 Use --ledger many-kinds for 1 ask : 4 reviews, or mixed for one each of
 ask, review, admission, remote and collection per five rows. Reordered has
 those same rows with request_root before the tag on request-only rows.
+Cold CPU is the waited process tree. Live RPC CPU covers the server's threads
+only. Its resolution is cpu_tick_ms: zero means no observed tick, not no work.
 """
 
 import argparse
@@ -17,6 +19,7 @@ import contextlib
 import json
 import os
 from pathlib import Path
+import resource
 import selectors
 import subprocess
 import sys
@@ -85,12 +88,13 @@ def fixture(home):
 
 class Process:
     def __init__(self, binary, args, repo, env):
+        self.cold = None if args == ["serve"] else resource.getrusage(resource.RUSAGE_CHILDREN)
         self.started = time.monotonic()
         self.child = subprocess.Popen([str(binary), *args], cwd=repo, env=env,
                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, bufsize=0)
         self.proc = Path("/proc") / str(self.child.pid)
-        self.identity = self.start_time()
+        self.identity, _ = self.stat()
         self.selector = selectors.DefaultSelector()
         for stream in (self.child.stdout, self.child.stderr):
             os.set_blocking(stream.fileno(), False)
@@ -100,13 +104,19 @@ class Process:
         self.next_id = 0
         self.reset(self.started)
 
-    def start_time(self):
+    def stat(self):
         try:
-            return (self.proc / "stat").read_text().rsplit(")", 1)[1].split()[19]
-        except (OSError, IndexError):
-            return None
+            fields = (self.proc / "stat").read_text().rsplit(")", 1)[1].split()
+            return fields[19], (int(fields[11]), int(fields[12]))
+        except (OSError, IndexError, ValueError):
+            return None, None
+
+    def ticks(self):
+        identity, ticks = self.stat()
+        return ticks if identity == self.identity else None
 
     def reset(self, start=None):
+        self.before = self.ticks() if start is None else None
         self.started = time.monotonic() if start is None else start
         self.deadline = self.started + TIMEOUT
         self.input_bytes = self.output_bytes = self.stderr_bytes = 0
@@ -182,12 +192,23 @@ class Process:
 
     def metrics(self):
         self.sample()
-        return dict(elapsed_ms=round((time.monotonic() - self.started) * 1000, 3),
+        elapsed = time.monotonic() - self.started
+        user = system = tick = None
+        if self.child.returncode is not None and self.cold is not None:
+            after = resource.getrusage(resource.RUSAGE_CHILDREN)
+            user = round(1000 * (after.ru_utime - self.cold.ru_utime), 3)
+            system = round(1000 * (after.ru_stime - self.cold.ru_stime), 3)
+        elif self.before and (now := self.ticks()):
+            tick = 1000 / os.sysconf('SC_CLK_TCK')
+            user = (now[0] - self.before[0]) * tick
+            system = (now[1] - self.before[1]) * tick
+        return dict(elapsed_ms=round(elapsed * 1000, 3),
+                    user_ms=user, system_ms=system, cpu_tick_ms=tick,
                     rss_peak_bytes=self.rss, fd_peak=self.fds, input_bytes=self.input_bytes,
                     output_bytes=self.output_bytes, stderr_bytes=self.stderr_bytes)
 
     def close(self):
-        if self.child.poll() is None and self.identity is not None and self.start_time() == self.identity:
+        if self.child.poll() is None and self.identity is not None and self.stat()[0] == self.identity:
             self.child.kill()
         self.child.wait(timeout=5)
         self.selector.close()

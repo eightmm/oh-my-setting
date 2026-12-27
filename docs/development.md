@@ -87,6 +87,13 @@ inference. Keep live prompts, cluster reads and performance loops outside the
 automated gate. Record the exact binary revision and repeat matched workloads;
 report tails and missed targets as well as medians. `scripts/route-bench.py` times
 two builds against each other with fake provider CLIs; its header has the command.
+`scripts/git-bench.py --baseline OLD --candidate NEW --fixture COMMIT` uses
+real Git and fake SSH. For both scripts `user_ms` and `system_ms` are CPU
+observations, not elapsed time. Cold CLI samples and timed Git samples count
+waited child trees (including the time wrapper for Git). A live RPC instead
+uses the controller's `/proc` ticks across threads, not child workers. Keep
+`cpu_tick_ms` with these rows: a zero delta on a fast call means no observed
+tick. Missing samples stay null. Git syscall traces are separate untimed runs.
 
 For a longer batch check with fake providers, run
 `cargo test --locked -p oms-cli --test it -- --ignored --nocapture workers::randomized_batch_stress`.

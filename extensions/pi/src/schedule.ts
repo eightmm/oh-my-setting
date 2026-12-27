@@ -1,12 +1,10 @@
 // Work the user asks for later. The model turns their words into a schedule; the
 // core keeps it, fires it and holds it to its rules. What starts agents or repeats
 // is stored only after the user's yes in a dialog, to exactly what it shows.
-import { statSync } from "node:fs";
-import { join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { type Consent, denied, type SessionGuard } from "./consent.ts";
-import { type Core, stateRoot } from "./core.ts";
+import { type Core, stateBytes } from "./core.ts";
 import * as format from "./format.ts";
 import { inspect } from "./main.ts";
 import { ACTIONS, DAYS, RUN_CONDITIONS, type Fire, type Schedule, type ScheduleRequest } from "./protocol.ts";
@@ -16,11 +14,6 @@ const WHAT = ["survival", "add", "list", "pause", "resume", "cancel"] as const;
 const ASKED = ["at", "in_minutes", "every_minutes", "daily", "days", "after_run", "after_condition", "watch", "ci", "until", "remind", "task", "provider", "model"] as const;
 const SHOWN = "oms-schedule";
 const one = <T extends string>(values: readonly T[]) => Type.Optional(Type.Unsafe<T>({ type: "string", enum: values }));
-
-/** Whether anything was ever scheduled: the core's file, found by the rule of `Paths::from_env`. Without one no core is started for this. */
-export function scheduled(): boolean {
-	return (statSync(join(stateRoot(), "schedules/book.json"), { throwIfNoEntry: false })?.size ?? 0) > 0;
-}
 
 /** A moment as the local clock shows it. */
 export const clock = (t: number): string => {
@@ -236,7 +229,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call">, stale: () 
 
 	/** At a session's start the core learns where it is and tells what fired meanwhile; only once anything was scheduled. */
 	function arrive(ctx: ExtensionContext): void {
-		if (stale() || (ctx.mode !== "tui" && ctx.mode !== "rpc") || !scheduled()) return;
+		if (stale() || (ctx.mode !== "tui" && ctx.mode !== "rpc") || !stateBytes("schedules/book.json")) return;
 		void core.call("schedule.list", { session: ctx.sessionManager.getSessionId(), cwd: ctx.cwd }).catch(() => {});
 	}
 
