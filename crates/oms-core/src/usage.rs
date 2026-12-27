@@ -99,6 +99,9 @@ struct Ran {
     login: String,
     provider: Box<str>,
     model: Option<Box<str>>,
+    /// Cost route only, when the provider didn't identify the served variant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unconfirmed_selection: Option<Box<str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     local_config: Option<String>,
     action: Action,
@@ -262,6 +265,24 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         return;
     }
     let usage = run.usage.clone().unwrap_or_default();
+    // Only the catalog's literal window tag is allowed beyond identifier().
+    let name = |m: &&str| m.len() <= 80 && identifier(m.strip_suffix("[1m]").unwrap_or(m));
+    let model = run
+        .served_model
+        .as_deref()
+        .filter(name)
+        .filter(|m| crate::served::specific(m).is_some());
+    let unconfirmed = run
+        .model
+        .as_deref()
+        .filter(|selected| {
+            model.is_none_or(|m| {
+                selected.ends_with("[1m]")
+                    && !m.ends_with("[1m]")
+                    && crate::served::check(selected, m) == crate::served::Served::Same
+            })
+        })
+        .filter(name);
     let row = Row::Run(Ran {
         _tag: serde::de::IgnoredAny,
         _extensions: serde::de::IgnoredAny,
@@ -271,12 +292,8 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         of: run.of.clone(),
         login: run.provider.clone().unwrap_or_default(),
         provider: provider.into(),
-        // Names only: a provider's own text could carry anything.
-        model: [&run.served_model, &run.model]
-            .into_iter()
-            .flatten()
-            .find(|m| identifier(m))
-            .map(|m| Box::from(m.as_str())),
+        model: model.map(Box::from),
+        unconfirmed_selection: unconfirmed.map(Box::from),
         local_config: run.local_config.clone(),
         action: run.action,
         mode: run.mode,
@@ -586,7 +603,7 @@ fn percent(part: u64, whole: u64) -> u8 {
 /// The quality label of a run, if it has one: a partial or superseded judgment
 /// has none, and neither has a run that did not succeed.
 fn adoption(r: &Ran, verdict: Option<Verdict>) -> Option<bool> {
-    if r.status != RunStatus::Succeeded {
+    if r.status != RunStatus::Succeeded || r.unconfirmed_selection.is_some() {
         return None;
     }
     match verdict {
@@ -625,10 +642,18 @@ impl Cost {
 pub(crate) type RouteKey = (String, String, Option<String>);
 type RouteCosts = HashMap<RouteKey, String>;
 
+impl Ran {
+    fn route_model(&self) -> Option<&str> {
+        self.unconfirmed_selection
+            .as_deref()
+            .or(self.model.as_deref())
+    }
+}
+
 fn route_key(r: &Ran) -> Option<RouteKey> {
     Some((
         r.login.clone(),
-        crate::served::outcome_key(r.model.as_deref()?),
+        crate::served::outcome_key(r.route_model()?),
         r.local_config.clone(),
     ))
 }
@@ -749,6 +774,8 @@ pub(crate) enum Scope {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct Evidence {
     pub(crate) runs: u32,
+    /// Execution is observable even when the served model is not.
+    pub(crate) unconfirmed_selections: u32,
     pub(crate) succeeded: u32,
     /// Neither cancelled nor out of time; an interrupted run is one of these.
     pub(crate) failed: u32,
@@ -819,6 +846,12 @@ impl Observations {
             RunStatus::Cancelled => e.cancelled += 1,
             RunStatus::TimedOut => e.timed_out += 1,
             _ => e.failed += 1,
+        }
+        if r.unconfirmed_selection.is_some() {
+            e.unconfirmed_selections += 1;
+            if r.status == RunStatus::Succeeded {
+                return;
+            }
         }
         if r.status == RunStatus::Succeeded {
             // Fast failures and cancellations aren't evidence of fast delivery.
@@ -917,8 +950,8 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
             By::Login => r.login,
             // Login IDs cannot contain '/'. Never attribute an unnamed model
             // to a real model called `default`.
-            By::Route => format!("{}/{}", r.login, r.model.as_deref().unwrap_or_default()),
-            By::Model => format!("{}/{}", r.provider, r.model.as_deref().unwrap_or("default")),
+            By::Route => format!("{}/{}", r.login, r.route_model().unwrap_or_default()),
+            By::Model => format!("{}/{}", r.provider, r.model.as_deref().unwrap_or("unknown")),
             By::Action => serde_json::to_value(r.action)
                 .ok()
                 .and_then(|v| v.as_str().map(String::from))
@@ -1248,6 +1281,7 @@ mod tests {
         );
         run.provider = Some("login".into());
         run.model = Some("model".into());
+        run.served_model = run.model.clone();
         run.status = RunStatus::Succeeded;
         run.created_at = now - 20;
         run.finished_at = Some(now);
@@ -1340,6 +1374,7 @@ mod tests {
             "/tmp".into(),
         );
         run.model = Some("model".into());
+        run.served_model = run.model.clone();
         run.status = RunStatus::Succeeded;
         run.created_at = now - 10;
         run.finished_at = Some(now);
@@ -1668,6 +1703,7 @@ mod tests {
             judged_run.id = id.into();
             judged_run.provider = Some("scoped".into());
             judged_run.model = Some("gpt-x".into());
+            judged_run.served_model = judged_run.model.clone();
             judged_run.finished_at = Some(now);
             judged_run.status = RunStatus::Succeeded;
             judged_run.local_config = config.map(String::from);

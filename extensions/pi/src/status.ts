@@ -601,6 +601,7 @@ async function models(host: StatusHost, ctx: ExtensionContext, all: boolean): Pr
 const evidence28d = (e: RouteEvidence | null | undefined): string => {
 	if (!e) return "";
 	const parts = [`${e.succeeded}/${e.runs} ran`];
+	if (e.unconfirmed_selections) parts.push(`${e.unconfirmed_selections} without confirmed model`);
 	if (e.adopted.of > 0) {
 		parts.push(`${e.adopted.yes}/${e.adopted.of} adopted`);
 		if (e.confidence_percent !== undefined) parts.push(`sample weight ${e.confidence_percent}%`);

@@ -117,7 +117,7 @@ test("without bash the first worker, steering and queued follow-up are charged t
 	}
 });
 
-test("a broad investigation gets one opportunity to reconsider, with no extra model turn", async () => {
+test("path counts never solicit workers; a changed budget reaches the next necessary reply only once", async () => {
 	const r = rig();
 	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
 	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\nworkers = 1\n");
@@ -128,8 +128,7 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		if (turn === 7) return [["bash", { command: "printf 'lib/a.rs:1: output\\nb.rs:2: output\\nb.rs:3: output\\nc.rs:1: output\\n'" }]];
 		if (turn === 9) return [["bash", { command: "printf 'lib/a.rs\\nlib/b.rs\\nlib/c.rs\\n'" }]];
 		if (turn === 10) return [["bash", { command: "printf 'lib/a.rs:match\\nlib/b.rs:match\\nlib/c.rs:match\\n'" }]];
-		if (turn === 12) return [read("a.txt"), read("./a.txt"), read(join(r.repo, "a.txt"))];
-		if (turn === 13) return [["bash", { command: "printf 'a.txt:match\\n./b.txt:match\\n'" }]];
+		if (turn === 12 || turn === 13) return [["bash", { command: "echo PRIVATE_DIAGNOSTIC >&2; exit 42" }]];
 		if (turn === 14) return [read("./c.txt")];
 		if (turn === 2) return [read("b.txt"), read("c.txt")];
 		if (turn === 3) return [["oms_agents", { action: "ask", task: "FAKE=look c.txt" }]];
@@ -142,14 +141,14 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		assert.equal(requests.length, 4);
 		const messages = (i: number) => JSON.stringify(requests[i].messages);
 		assert.doesNotMatch(messages(1), /Several files inspected/);
-		assert.match(messages(2), /independent issue[^]*Several files inspected/);
-		assert.equal(messages(3).match(/Several files inspected/g)?.length, 1);
+		assert.match(messages(2), /independent issue/);
+		assert.doesNotMatch(messages(2), /Several files inspected|oms_agents\(background:true\)|Remaining before new starts/);
 		assert.match(messages(3), /Agent update[^]*Remaining before new starts[^]*0 workers/);
 		assert.equal(r.calls().length, 1);
 		session.send({ type: "prompt", message: "a.txt만 읽어줘." });
 		await until("second request settled", () => session.seen.out.split('"type":"agent_settled"').length === 3);
 		assert.equal(requests.length, 6);
-		assert.equal(messages(5).match(/Several files inspected/g)?.length, 1);
+		assert.doesNotMatch(messages(5), /Several files inspected/);
 		assert.equal(r.calls().length, 1);
 		const ledger = readFileSync(join(r.home, ".local/state/oms/usage/runs.jsonl"), "utf8");
 		assert.doesNotMatch(ledger, /FAKE=|a.txt|실패하는|independent issue/);
@@ -164,25 +163,20 @@ test("a broad investigation gets one opportunity to reconsider, with no extra mo
 		session.send({ type: "prompt", message: "검색해줘." });
 		await until("search settled", () => session.seen.out.split('"type":"agent_settled"').length === 4);
 		assert.equal(requests.length, 8);
-		assert.match(messages(7), /Several paths surfaced/);
-		const hints = session.seen.out.trim().split("\n").map((s) => JSON.parse(s))
+		assert.doesNotMatch(messages(7), /Several paths surfaced/);
+		const hints = () => session.seen.out.trim().split("\n").map((s) => JSON.parse(s))
 			.filter((e) => e.type === "entry_appended" && e.entry.customType === "oms-progress");
-		assert.equal(hints.length, 3);
-		assert.doesNotMatch(hints.at(-1).entry.content, /output|lib\/a/);
+		assert.equal(hints().length, 1);
 		session.send({ type: "prompt", message: "다른 결과를 찾아봐." });
 		await until("un-numbered search settled", () => session.seen.out.split('"type":"agent_settled"').length === 5);
 		assert.equal(requests.length, 11);
-		assert.equal(messages(9).match(/Several paths surfaced/g)?.length, 1, "listing alone adds no new hint");
-		const fresh = JSON.stringify(requests[10].messages.at(-1));
-		assert.match(fresh, /Several paths surfaced[^]*oms_agents\(background:true\)[^]*continue directly/);
-		assert.doesNotMatch(fresh, /lib\/|match/);
-		session.send({ type: "prompt", message: "같은 파일은 한 번만 세어줘." });
-		await until("alias search settled", () => session.seen.out.split('"type":"agent_settled"').length === 6);
+		assert.equal(hints().length, 1, "neither listings nor matches trigger a hint");
+		session.send({ type: "prompt", message: "실패하는 검사를 재현하고 확인해줘." });
+		await until("failure settled", () => session.seen.out.split('"type":"agent_settled"').length === 6);
 		assert.equal(requests.length, 15);
-		for (const i of [12, 13]) {
-			assert.equal(messages(i).match(/Several (files inspected|paths surfaced)/g)?.length, 3, "aliases do not broaden the investigation");
-		}
-		assert.match(JSON.stringify(requests[14].messages.at(-1)), /Several paths surfaced/);
+		assert.equal(hints().length, 2);
+		assert.match(JSON.stringify(requests[12].messages.at(-1)), /Remaining before new starts[^]*1 worker/);
+		assert.doesNotMatch(hints().at(-1).entry.content, /PRIVATE_DIAGNOSTIC|oms_agents|delegate/);
 		assert.equal(r.calls().length, 1);
 	} finally {
 		await session.stop();

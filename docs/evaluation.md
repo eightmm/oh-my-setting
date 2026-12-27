@@ -1363,6 +1363,51 @@ files; it is 47 ms in this repository and 84 ms with 20,000 files. The list in w
 returns grew from 1,008 to 1,395 characters for ten runs, and from 1,022 to 1,409 for a hundred, as
 ten are named and the rest counted; the how-to before it grew from 867 to 1,189.
 
+## Short tool descriptions: a failed selection gate (2026-12-27)
+
+We tested two disposable builds against Pi alone and `f65c351f05a9` in
+separate alternating runs with `openai-codex/gpt-6.3-astra`. Each used the
+first 36 ordinary cells of `tests/paired.ts --b8 --live`: four simple tasks,
+three repeats, three arms. These are development runs, not the final matrix.
+Both kept agent actions, task, ID, provider, model, write and background
+on the first request but shortened the descriptions and omitted other options
+until the full interface returned. The first required a filename. The second
+also covered short requests without filenames. **Neither is enabled.**
+
+| Experiment | Arm | Replies | Input / outside read cache | Settled total / p50 / p95 (s) |
+|---|---|---:|---:|---:|
+| `757cfbfc83fb` | Pi | 42 | 57,864 / 18,317 | 115.043 / 9.231 / 15.237 |
+| | Before | 44 | unknown | 116.676 / 7.884 / 21.134 |
+| | Candidate | 44 | 76,686 / 21,466 | 121.170 / 9.630 / 18.013 |
+| `f7c9352e23f2` | Pi | 43 | 60,650 / 17,684 | 124.958 / 9.608 / 16.815 |
+| | Before | 45 | 92,684 / 26,325 | 123.307 / 11.188 / 17.312 |
+| | Candidate | 45 | 68,255 / 19,764 | 118.527 / 10.580 / 15.728 |
+
+All six arms passed 12/12 strict checks with no workers. The first baseline
+lacked complete usage for `t02` repeat 2 (77,474 inputs in the other 11).
+Cache writes were zero where reported. [Cell data](evidence/simple-projections.csv)
+include tool errors, even when the final check passed. The paired candidate/Pi
+input medians were 1.101034 and 1.096653. Only the second met 1.10; its
+aggregate input was still 12.5% higher than Pi's, with two more replies.
+Nearest-rank p95 is the maximum of just 12 cells.
+
+The second candidate failed [tool selection](evidence/selection-projection.csv):
+16/21, below 20/21. We reused the seven-family development set (two Korean
+prompts and one English prompt each), alternating the first arm by pair.
+Only Pi's search could execute. The first non-search proposal had to be the
+right tool and action alone within four requests. A guard stopped it before
+execution. On the first baseline cell the guard counted its own abort as an
+error; we kept that cell ungraded without retrying, and distinguished the
+empty abort event thereafter. The baseline scored 17 on 20 gradable cells.
+The candidate sometimes missed earlier edits or proposed two calls for an
+independent comparison. Some misses used the full schema. These results do
+not isolate a causal effect of the wording.
+
+Separately, a live three-arm `t01` check at `8c1cd7a12` reconciled Pi's
+5,980 input with the Rust ledger (1,892 first + 4,088 later). The old build
+reported 5,983 with no position labels; Pi alone reported 3,981. This tests
+accounting, not productivity or complete retry and remote coverage.
+
 ## Idle agent and collection queries (2026-12-27)
 
 New reference `f65c351f05a9`, distinct from the December 26 comparison.

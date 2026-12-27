@@ -649,13 +649,13 @@ the original, command results, verification requirements or readiness to apply.
 ## How one is chosen
 
 Pi can ask for another agent at any step. The background command receipt
-suggests using the wait for independent work. After a command or agent call
-fails, an agent call has live work or budget information to report, or the
-main model sees three distinct paths through reads or search matches,
-OMS adds a short update to Pi's next step. A file listing alone is not evidence
-of independent work. Shell search matches need not include line numbers. It lists up to six live run IDs
-and actions on this branch. Each kind of update appears at most once per
-request. It uses the existing tool results and Pi's turn boundary, asks for
+suggests using the wait for independent work. After a command fails or an
+agent tool returns, OMS can show the remaining admission budget and up to
+six live run IDs, actions and states on this branch. It skips empty or
+unchanged updates and shows at most six updates per request. Reads, listings
+and search matches are not evidence of independent work. Pi already sees
+the results: OMS neither parses paths nor repeats diagnostics as instructions.
+It uses the existing tool results and Pi's turn boundary, asks for
 no extra turn, and starts no worker itself. Choosing to continue alone,
 change instructions, cancel, or delegate newly discovered work stays with
 the main model.
@@ -680,6 +680,12 @@ be observed:
    For this comparison, an effort suffix on a Gemini or versioned Claude slug
    does not change the model. Dotted and dashed Claude versions and their date
    stamps follow the served-model check. Provider-qualified names stay distinct.
+   New rows keep the selection separately when the served model is missing,
+   unsafe to record or ambiguous (for example, a `[1m]` request with just the
+   base model reported). They count toward route costs and admission estimates,
+   not ranking or shadow evidence. A different reported release is still its
+   own model. Old rows did not distinguish a selection from a provider report;
+   their original attribution is retained, not independently confirmed.
    The smoothed adoption estimate below ranks 75% or more before 50–74%,
    then below 50%. These thresholds are conservative
    defaults, not a measured prediction of quality.

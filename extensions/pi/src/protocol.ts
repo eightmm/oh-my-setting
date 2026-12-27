@@ -696,6 +696,7 @@ export interface UsageGroup {
 /** Core counts for a single scope, not a sum of overlapping categories. */
 export interface RouteEvidence {
 	runs: number;
+	unconfirmed_selections?: number;
 	succeeded: number;
 	adopted: { yes: number; of: number };
 	partial: number;
