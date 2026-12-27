@@ -2126,6 +2126,21 @@ conflict case, Git calls went from two to one and the 100k mixed median
 went from 206 to 192 ms. With 50 clean files p95 **rose** from 127 to
 143 ms. These are fake CLI times, not evidence of faster AGY reasoning.
 
+### Recording a verdict without another full report
+
+`12947db90d13` fetched up to 24,000 characters again to record a judgment
+on a successful worker. In `b53ccbd015d2` Pi uses `agent.verdict` alone,
+keeps the run facts and tells the model how to read the original. This
+receipt does not count as reading the report. Explicit `offset: 0` and
+transcripts still request content, and a failed run keeps its partial output.
+
+In [72 loopback trials](evidence/verdict-receipt.jsonl) with real Pi 1.10
+and 1.12 and fake Codex, the median large verdict response shrank from
+24,346 to 289 UTF-8 bytes and the small one from 423 to 341. The large
+foreground trial's three requests together fell from 90,265 to 65,269
+bytes on Pi 1.10 and from 90,139 to 65,152 on 1.12. Each arm made one
+worker call. These are serialized request sizes, not provider token savings.
+
 ### Reading a transcript without the report
 
 Pi used to fetch the full report and check metadata before requesting each

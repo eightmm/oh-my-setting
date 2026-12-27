@@ -93,6 +93,12 @@ worker's conclusion nor a quoted check is verification evidence by itself.
 ([numbers](evaluation.md#what-each-request-carries)); a test fails if the text of these
 tools and their rules grows.
 
+`oms_agents result` with a verdict alone on a successful worker returns
+facts and a decision receipt (`details.verdict_only`), not the report or the
+list of checks by other runs. It does not acknowledge pending delivery.
+Ask for `offset: 0` with the verdict to read the first page too. Explicit
+pages, transcripts, failed runs and command results keep their normal output.
+
 ## A run
 
 1. **Admission.** Depth limit, duplicate check, resumable session. An identical

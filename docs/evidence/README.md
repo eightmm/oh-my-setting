@@ -472,6 +472,19 @@ start time, not a queued acknowledgement. Null `conflict` means the old
 build did not report that field. These partial event readings are not
 model benchmark totals.
 
+## A decision without a second read
+
+[Verdict receipts](verdict-receipt.jsonl) compare `12947db90d13` and
+`b53ccbd015d2`. On both Pi versions, three alternating pairs for each of
+six cases used `tests/rig.ts` with a loopback main and a fake Codex worker.
+Start an ask with `FAKE=huge` (also background for `notice`), `FAKE=ok`
+for `small`, or `FAKE=garbage` for `failed`. After delivery, record a
+verdict with `result`, adding `offset: 0` for `explicit` or `transcript: true`
+for `transcript`. Verify the next request contains the tool text, the saved
+decision matches, and the event index of delivery precedes that of the
+verdict. Measure text and reserialized JSON request bytes separately.
+No request bodies, worker IDs or live provider calls.
+
 ## Denied before first dispatch or missing a report?
 
 [Live receipts](live-receipts.jsonl) are two separate Astra triplets from
