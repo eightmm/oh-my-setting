@@ -929,6 +929,33 @@ async function userTurn(r: Rig, prompt: string, goal: object, end: object = {}):
 	return said;
 }
 
+run("a stalled repository cannot erase the goal and stop rule at compaction", async (r) => {
+	await r.tool("oms_goal", { action: "set", objective: "finish checks", criteria: [{ text: "review" }], stop_when: "never upload" });
+	const call = Core.prototype.call;
+	const slow = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "workspace.status") return new Promise<never>(() => {});
+		return call.apply(this, args);
+	});
+	try {
+		await r.emit("session_compact", { compactionEntry: { id: "slow", summary: "Pi summary", timestamp: new Date(42).toISOString() } });
+		const messages = [{ role: "compactionSummary", summary: "Pi summary", timestamp: 42 }];
+		const next = await r.emit("context_with_system", { messages });
+		assert.match(next?.messages[0].summary ?? "", /finish checks[^]*never upload[^]*Workspace: .*unknown/);
+	} finally { slow.mock.restore(); }
+});
+
+run("an empty compaction checkpoint does not inspect the workspace", async (r) => {
+	await r.command("quota"); // The core is already running but no work needs a bridge.
+	const calls = mock.method(Core.prototype, "call");
+	try {
+		await r.emit("session_compact", { compactionEntry: { id: "quiet", summary: "Pi summary", timestamp: new Date(42).toISOString() } });
+		const methods = calls.mock.calls.map(c => c.arguments[0]);
+		assert.ok(methods.includes("goal.get"));
+		assert.ok(!methods.includes("workspace.status"), "no repository summary to project");
+		assert.ok(!methods.includes("agent.list"));
+	} finally { calls.mock.restore(); }
+});
+
 run("only a successful Pi compaction bridges local goal state, once per projected summary", async (r) => {
 	await r.tool("oms_goal", { action: "set", objective: "keep the Korean notes", criteria: [{ text: "review" }], stop_when: "never upload" });
 	const messages = [{ role: "system", content: "unchanged" }, { role: "compactionSummary", summary: "Pi summary", timestamp: 42 }];
@@ -939,7 +966,7 @@ run("only a successful Pi compaction bridges local goal state, once per projecte
 		await r.emit("session_compact", { compactionEntry: { id: `c${i}`, summary: "Pi summary", timestamp: new Date(42).toISOString() } });
 		const next = await projected();
 		assert.deepEqual(next[0], messages[0]);
-		assert.match(next[1].summary, /^Pi summary[^]*keep the Korean notes[^]*never upload/);
+		assert.match(next[1].summary, /^Pi summary[^]*keep the Korean notes[^]*never upload[^]*Workspace:/);
 		assert.equal(next[1].summary.split("keep the Korean notes").length, 2);
 		assert.ok(Buffer.byteLength(next[1].summary) <= 4100);
 		await r.emit("session_compact_failed", { aborted: false });

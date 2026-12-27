@@ -103,6 +103,24 @@ run("a background result arrives once and wakes the agent", async (r) => {
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
 });
 
+run("a failed transcript read does not consume the pending background result", async (r) => {
+	await r.emit("agent_start");
+	const { details: { run: { id } } } = await r.tool("oms_agents", { action: "ask", task: "FAKE=clean", background: true });
+	await until("terminal run", async () => body(await r.tool("oms_status", {})).includes(`${id} succeeded`));
+	assert.equal(r.messages.length, 0);
+	const call = Core.prototype.call;
+	const broken = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.output") return Promise.reject(new Error("unreadable transcript"));
+		return call.apply(this, args);
+	});
+	try {
+		await assert.rejects(r.tool("oms_agents", { action: "result", id, transcript: true }), /unreadable transcript/);
+	} finally { broken.mock.restore(); }
+	await r.emit("agent_settled", { aborted: false });
+	await until("unread report", () => r.messages.length === 1);
+	assert.match(r.messages[0]?.message.content, new RegExp(`${id}[^]*succeeded`));
+});
+
 run("independent answers come back labelled, with where they differ and no vote", async (r) => {
 	const result = await r.tool("oms_team", { action: "independent", task: "FAKE=other@claude is it right?", accounts: ["codex", "claude"] });
 	const text = body(result);
@@ -506,8 +524,19 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 	assert.match(first, /line 1 of a long report[^]*\[end \w{8}\]\n\[\d+ more/, "OMS's own words stay outside the block");
 	const next = body(await r.tool("oms_agents", { action: "result", id: details.run.id, offset: 24_000, verdict: "accepted" }));
 	assert.notEqual(next.slice(0, 5000), first.slice(0, 5000));
-	const transcript = await r.tool("oms_agents", { action: "result", id: details.run.id, transcript: true });
-	assert.match(body(transcript), /line 3999/);
+	const calls = mock.method(Core.prototype, "call");
+	try {
+		const transcript = await r.tool("oms_agents", { action: "result", id: details.run.id, transcript: true });
+		assert.match(body(transcript), /line 3999/);
+		assert.equal(transcript.details.run.verdict, "accepted");
+		const start = await r.tool("oms_agents", { action: "result", id: details.run.id, transcript: true, offset: 0 });
+		assert.match(body(start), /continue with offset/);
+		const judged = await r.tool("oms_agents", { action: "result", id: details.run.id, transcript: true, verdict: "rejected" });
+		assert.equal(judged.details.run.verdict, "rejected");
+		assert.match(body(judged), /line 3999/);
+		assert.deepEqual(calls.mock.calls.map(c => c.arguments[0]).filter(m => m.startsWith("agent.")),
+			["agent.get", "agent.output", "agent.get", "agent.output", "agent.verdict", "agent.output"], "do not read the full report to page a transcript");
+	} finally { calls.mock.restore(); }
 	// A verify's id names the run whose result it checks; it follows up nothing.
 	const checked = await r.tool("oms_agents", { action: "verify", task: "FAKE=clean is it so", write: false, id: details.run.id });
 	assert.equal(checked.details.run.mode, "read_only");
