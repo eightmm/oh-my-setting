@@ -299,6 +299,12 @@ single matching tool and action within four requests. A failed attempt is not
 replaced. Usage columns sum reported replies **only**; `reported < requests`
 means the complete cost is unknown. Neither CSV measures production traffic.
 
+[Deferred first actions](deferred-first.csv) uses the same selection rule,
+with seven new Korean prompts written independently after candidate freeze.
+Two more blocks were planned but not run. `none` means no tool proposal.
+Both arms ran with verified subscription access and the same selection guard:
+only discovery could execute; no workers, edits or reminders were allowed.
+
 [Discovery terms](discovery-terms.csv) reuses the shell-card selection set.
 These are development prompts now. The first build ran all 21 pairs; the
 second stopped after seven because the required score had become impossible.

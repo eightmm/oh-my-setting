@@ -1497,6 +1497,16 @@ scored 5/7 for both arms in the first block. Two misses already precluded
 20/21, so we stopped there. Both versions kept the read prefix stable but
 added 3,473 and 3,454 serialized units. Neither is a default change.
 
+A [fresh selection block](evidence/deferred-first.csv) tested short initial
+schemas with action guidance on the deferred tools (`bbe65f1a9b99`). The
+loopback overhead was 736 serialized units and the prefix survived reads on
+both Pi versions. Live Astra used 23,554 input tokens instead of 34,357 with
+the same 12 replies, but **both arms scored 5/7**. Neither called a tool for
+a question about earlier edits in a fresh session, and both proposed bash
+after searching for a reminder. We counted both misses even though a tool
+might not be necessary in an empty history. We stopped before the remaining
+14 pairs: 20/21 was no longer possible. The projection was not adopted.
+
 A [delayed-core test](evidence/late-bash.csv) on Pi 1.10 and 1.12 found
 another way to change the prefix. On `f65c351f05a9` a late reply added the
 bash background parameter between two reads, without its waiting rules.
