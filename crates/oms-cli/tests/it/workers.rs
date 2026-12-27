@@ -4500,19 +4500,23 @@ fn identical_clones_keep_their_own_runs_memories_and_patch_destinations() {
 #[ignore = "100 fake workers across two live cores"]
 fn cross_process_dispatch_stress() {
     let rig = Rig::new();
-    rig.config("[limits]\nmax_global_workers = 2\nmax_provider_workers = 1\n");
+    rig.config("[limits]\nmax_parallel_workers = 2\nmax_global_workers = 2\nmax_provider_workers = 1\n[limits.request]\nworkers = 9\nretries = 0\n");
     let mut cores = [rig.serve(), rig.serve()];
     let mut ids = std::collections::HashSet::new();
     let mut calls = 0;
     for round in 0..10 {
         let start = std::time::Instant::now();
         let mut jobs = Vec::new();
+        // A provider waiter returns its controller permit. Fill both places
+        // of one controller with running workers to pin a real queued cancel
+        // there. Its peer can reach the provider/global wait for #2 and #4.
+        let root = format!("{round:032x}");
         for i in 0..10 {
-            let owner = (round + i) % 2;
+            let owner = (round + usize::from(i >= 2 && i % 2 == 0)) % 2;
             let provider = ["codex", "claude", "claude", "codex", "agy"][i % 5];
             let id = cores[owner].run(
                 &format!("FAKE=gate {round}-{i}"),
-                json!({"provider":provider, "timeout_secs":20}),
+                json!({"provider":provider, "timeout_secs":20,"request_root":root}),
             );
             assert!(ids.insert(id.clone()));
             jobs.push((owner, id, provider));
@@ -4541,7 +4545,17 @@ fn cross_process_dispatch_stress() {
         cores[*owner]
             .call("agent.cancel", json!({"id":id}))
             .unwrap();
-        assert_eq!(cores[*owner].wait(id)["status"], "cancelled");
+        let cancelled = cores[*owner].wait(id);
+        assert_eq!(cancelled["status"], "cancelled");
+        assert!(cancelled["started_at"].is_null());
+        let summary = |c: &mut Client| {
+            c.call("usage.summary", json!({"request_root":root}))
+                .unwrap()["summary"]["request"]
+                .take()
+        };
+        for c in &mut cores {
+            assert_eq!(summary(c)["admitted_workers"], 2);
+        }
         assert_eq!(rig.model_calls().len(), calls + 2);
         rig.put("open", "");
         for (owner, id, provider) in jobs.into_iter().take(9) {
@@ -4553,6 +4567,13 @@ fn cross_process_dispatch_stress() {
         }
         calls += 9;
         assert_eq!(rig.model_calls().len(), calls);
+        for c in &mut cores {
+            let totals = summary(c);
+            assert_eq!(totals["admitted_workers"], 9, "{totals}");
+            assert_eq!(totals["admitted_retries"], 0);
+            assert_eq!(totals["attempts"], 9);
+            assert_eq!(totals["cancellations"], 1);
+        }
         fs::remove_file(rig.home.join("open")).unwrap();
         assert!(start.elapsed().as_secs() < 60, "round {round} stalled");
     }

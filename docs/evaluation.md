@@ -1630,6 +1630,16 @@ is a test of scheduling, **not** an autonomous choice or a B8 trial.
   The missing report stays visible. Neither trial established total cache
   writes. These calls do not demonstrate starvation freedom across controllers.
 
+The optional `cross_process_dispatch_stress` fixture assumed a provider
+waiter held a controller place. After the permit fix, its tenth request could
+reach `waiting` rather than staying `queued`. The fixture now gates **two
+running** providers on one controller and makes the peer wait, alternating
+the roles. It still requires an actual queued cancellation, not either state.
+In ten rounds of ten requests, both cores saw two admissions before release
+and the same nine admissions, nine attempts, no retries and one cancellation
+at the end of each round. Ninety fake model calls ran, none on a substitute
+provider. This covers finite queues, not starvation under continuous arrivals.
+
 ### Complete phase samples
 
 The placement fixture uses inverse preparation and transfer times, execution
@@ -1698,6 +1708,22 @@ reduced Git calls from two to zero, RPCs from two to one and p50 from 2.873 to
 about 0.13 ms at p50 (2.824 → 2.954) and p95 rose from 2.933 to 3.548 ms.
 A separate stalled-RPC test checked that the stop rule survived. This measures
 only the post-save hook, **not** the model's summarization time.
+
+### Which reported locations reach a writer
+
+[Fake-worker replays](evidence/citation-copy.jsonl) compared `95efeec80b56`
+with `988e092cebaa`. The source had two accepted citations, one to an ignored
+file. Both still reached a read-only delegate there. Previously both also
+reached the writer even though its Git copy lacked the ignored file. Now only
+the matching file reaches it. Forcing Git to convert the other file to CRLF
+left no reusable locations. Editing it externally with unchanged size and
+mtime also left none. No prior conclusions were copied.
+
+This fixes a misleading hint, **not** a demonstrated productivity gain.
+With an ignored file, median launch-through-result time went from 196.059 to
+207.903 ms; the prompt fell from 664 to 655 bytes. With conversion the
+prompt fell to 540 bytes but p95 grew from 236.922 to 238.056 ms. The earlier
+live citation result is unchanged.
 
 ### Reading a transcript without the report
 

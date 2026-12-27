@@ -369,6 +369,16 @@ candidate revisions. See [measurement limits](../evaluation.md#repeated-summarie
 
 ## Reusing a reported location
 
+[Checkout replay](citation-copy.jsonl) uses two release controllers, separate
+synthetic Git checkouts, one accepted fake review per request root (an `ask`),
+and the same two filenames for the following delegates. For each condition
+we alternated the launch order, discarded two warmups, then measured 21
+`agent.run` through `agent.wait` calls per build. Times are milliseconds;
+`hints` counts only forwarded locations. `converted` and `external-edit`
+keep the ignored file, but the latter removes the CRLF rule and replaces the
+tracked source while preserving size and mtime. Prompt sizes are bytes sent
+to a fake CLI, not token counts. No live inference.
+
 [Three alternating pairs](citation.csv), not autonomous decisions or B8 cells.
 For each arm a fresh `oms serve` ran two read-only calls in the same session,
 request and checkout, using the Claude subscription and `fast` profile. All
