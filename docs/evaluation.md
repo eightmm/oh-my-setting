@@ -2863,6 +2863,33 @@ peak child RSS rose from 280,640 to 297,356 KiB. This measures a compact
 HUD on a pseudo-terminal, not refresh of a physical monitor or a tmux pane.
 The model was a scripted loopback server and the worker a fake CLI.
 
+## An agent notice just before a poll (2026-12-28)
+
+A manual refresh or local notification started a list read, but its old
+poll timer could still fire during that read and queue an immediate duplicate.
+`659efb15594f` clears that timer **before** the read. Another notification
+during the read still forces a refresh. The maximum idle interval is now
+7.5 s: waiting eight seconds left no time for the read or redraw.
+
+[Hub trials](evidence/hub-notices.jsonl) compared `e127632c0cc1` and
+`659efb15594f` on one release core. Nine forced collisions took 27 → 18
+list calls and 2,393,427 → 1,595,613 reply bytes. A new external record
+appeared after 8.007–8.058 → 7.504–7.557 s. This is a target, not a deadline
+on a slow filesystem. One minute closed produced zero list calls. The
+shorter timer cost an extra idle read in two of the three one-minute runs.
+
+| Records | Idle reads | Idle core CPU ms | Idle core RSS KiB | Lists during six jobs | Worst notice to redraw ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 200 | 10 → 11 | 30 → 30 | 16,468 → 16,436 | 17 → 17 | 3.861 → 7.523 |
+| 1,000 | 10 → 11 | 70 → 70 | 17,080 → 16,448 | 15 → 17 | 10.212 → 10.063 |
+| 10,000 | 10 → 10 | 510 → 520 | 16,476 → 16,592 | 13 → 12 | 100.034 → 74.913 |
+
+All 36 job ends rendered with their own command and status icon. No Git
+calls during measurement. A [separate trace](evidence/hub-files.jsonl)
+confirms each list still opens every record. This avoids one race, not the
+linear scan. These are Hub component measurements, not whole-terminal HUD
+costs or a general CPU improvement.
+
 ## Idle agent and collection queries (2026-12-27)
 
 New reference `f65c351f05a9`, distinct from the December 26 comparison.

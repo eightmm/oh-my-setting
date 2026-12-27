@@ -604,6 +604,29 @@ warm-ups. `prior_lookups` and `after_jump` count calls to a stubbed recall
 RPC before and after a real branch jump and `session_tree` event. Checked
 that only one new offer appeared. No user notes, model or network.
 
+## Hub refresh under activity
+
+[Hub notices](hub-notices.jsonl) and [list syscalls](hub-files.jsonl).
+Run the Hub component in Node with a 100-column renderer, an isolated HOME
+and a real release controller; no model, GitHub, SSH or interactive Pi.
+Use a successful job as a template, with 1 KiB summaries and older start
+times. Six concurrent isolated fixtures (two builds × three sizes).
+`closed` and `idle` are 60 s each. `active` alternates three completions and
+three cancellations using local commands. Check the ID, status and rendered
+command/icon, and that all original records and the six new ones remain.
+`lags` are notice-to-render ms. The first probe used the default retention
+of 200 and looked for status words in a list that uses icons. It failed on
+both builds. These measurements use a temporary keep limit of 10,100.
+
+`overlap` forces a refresh 925 ms after another, holding the reply 175 ms.
+`external` inserts a record just after the fourth redraw and measures its
+first appearance (`externalMs`). `bytes` counts core stdout, including late
+notices, not just list replies. `coreTicks` is CPU in 10 ms units, `nodeUs`
+is harness CPU, RSS is KiB at phase end; `reads` and `chars` are Linux
+`syscr` and `rchar` deltas. Trace two 50-row `agent.list` calls separately
+with `strace -f -yy -e trace=openat,newfstatat,statx,getdents64` on `oms serve`.
+No traced times in the table. Regressions: `node --test tests/hub.test.ts`.
+
 ## Saved cut lookup
 
 [Lookup](cut-lookup.csv): Pi 1.10.0 and 1.12.0 `SessionManager.inMemory`,
