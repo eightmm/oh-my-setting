@@ -149,17 +149,18 @@ fn record(store: &Store, row: &Row) -> bool {
     append(&place(store, "runs.jsonl"), row)
 }
 
-fn ledger(path: &Path, flags: OFlags) -> io::Result<fs::File> {
+fn ledger(path: &Path, flags: OFlags) -> io::Result<(fs::File, u64)> {
     let flags = flags | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
     let file = fs::File::from(rustix::fs::open(
         path,
         flags,
         FileMode::RUSR | FileMode::WUSR,
     )?);
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(io::Error::other("expected a regular usage ledger"));
     }
-    Ok(file)
+    Ok((file, meta.len()))
 }
 
 fn append(file: &Path, row: &impl Serialize) -> bool {
@@ -173,16 +174,15 @@ fn append(file: &Path, row: &impl Serialize) -> bool {
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    if fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.len() >= MOST_BYTES)
-        && fs::rename(file, file.with_extension("jsonl.1")).is_err()
-    {
-        return false;
-    }
-    ledger(file, OFlags::RDWR | OFlags::APPEND | OFlags::CREATE)
-        .and_then(|mut out| {
+    let flags = OFlags::RDWR | OFlags::APPEND | OFlags::CREATE;
+    ledger(file, flags)
+        .and_then(|(mut out, mut len)| {
+            if len >= MOST_BYTES {
+                fs::rename(file, file.with_extension("jsonl.1"))?;
+                (out, len) = ledger(file, flags | OFlags::EXCL)?;
+            }
             // Under the same lock as rotation, keep a torn final row from
             // swallowing this one. Never truncate a valid row lacking its LF.
-            let len = out.metadata()?.len();
             if len > 0 {
                 let mut last = [0];
                 out.read_exact_at(&mut last, len - 1)?;
@@ -222,7 +222,7 @@ fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
 fn lines(file: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
     let mut line = Vec::new();
     let mut scan = |path: &Path| -> io::Result<()> {
-        let open = match ledger(path, OFlags::RDONLY) {
+        let (open, _) = match ledger(path, OFlags::RDONLY) {
             Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e),
