@@ -505,6 +505,11 @@ prompt or the owners of reused parts. If an older group has no request ID,
 that turn remains unattributed. Results delivered inside an ongoing turn do
 not split that turn's usage.
 
+Identical text can be saved in two different Pi compactions. OMS uses the
+current branch's matching saved entry for both usage and the checkpoint,
+not a previous event with the same text. The checkpoint is added to the
+matching summary only in model context; a branch or model change clears it.
+
 `main_and_workers` includes main, compaction and ended worker reports.
 `initial_main` and `later_main` split the measured `main` turns by Pi's
 explicit first-reply marker. They are not additional costs. On older records

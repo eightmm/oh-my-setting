@@ -202,6 +202,13 @@ of `scripts/install.sh`; those matched the source. It did **not** attest to
 reading every file. Input was 82,083 tokens, including 43,602 cached, for a
 narrow review. No full-coverage claim or efficiency win follows from this.
 
+## Repeated-usage and incident checks
+
+[Checkpoint replay](checkpoint-replay.jsonl) contains counts and hook timings,
+not session text. [Incident follow-up](incident-followup.jsonl) records v07/v08
+on the three arms, with local identifiers removed. The two series use different
+candidate revisions. See [measurement limits](../evaluation.md#repeated-summaries-and-actual-worker-overlap-2026-12-27).
+
 ## Reusing a reported location
 
 [Three alternating pairs](citation.csv), not autonomous decisions or B8 cells.
