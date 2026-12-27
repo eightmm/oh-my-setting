@@ -257,7 +257,10 @@ run("what was cancelled or already read is not told again", async (r) => {
 	assert.match(early, /^r\w+ running job echo begun; sleep 60 \ds begun\n[^]*\nbegun\n/);
 	assert.match(body(await r.tool("oms_agents", { action: "result", id })), /Still working.*do not ask again/);
 	await assert.rejects(r.tool("oms_agents", { action: "ask", task: "why?", id }), /is a command, no agent/);
-	assert.match(body(await r.tool("oms_agents", { action: "cancel", id })), /Cancelling/);
+	const stop = await r.tool("oms_agents", { action: "cancel", id });
+	assert.equal(body(stop), `Cancelled ${id}.`);
+	assert.equal(stop.details.run.status, "cancelled");
+	assert.ok(stop.details.run.finished_at);
 	// Simulate a real tool call in an active turn. An idle Pi could already
 	// have displayed the completion before a busy test process reads it.
 	await r.emit("agent_start");

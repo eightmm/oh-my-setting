@@ -748,6 +748,13 @@ no extra turn, and starts no worker itself. Choosing to continue alone,
 change instructions, cancel, or delegate newly discovered work stays with
 the main model.
 
+`oms_agents cancel` on a local background command can report `Cancelled`
+when the existing terminal notification confirms it. The tool waits up to
+500 ms for that notification (one waiter per job, at most 32 jobs), not
+another model turn or status call. `Cancelling` means only that a stop was
+requested. A job can still finish normally. This does not change remote
+stop permissions or wait for unrelated work.
+
 A provider or model you name is used or refused, never replaced. By default the
 first one in `order` that can do the job is taken, moved down or up by what can
 be observed:

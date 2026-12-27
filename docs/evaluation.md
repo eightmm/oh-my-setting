@@ -1167,6 +1167,18 @@ via RPC, not a failed call, a patch listing or proof of CPU concurrency.
 The recorded start is job registration, not process start. These controls
 are not evidence of a model deciding to overlap or cancel work.
 
+A cancelled job doesn't send a result message. The cancel reply used to
+show the still-running snapshot. In [72 Pi replays](evidence/cancel-job.csv)
+`c0095eb4291f` → `761abbab4fde`, confirmed stops in the reply went from
+0/36 to 36/36. In 12/36 old cases even the saved record was still running
+when Pi settled. In both versions all targeted jobs eventually cancelled,
+all 12 unrelated jobs succeeded and the scripted endpoints saw 156 replies
+per version. On the unchanged grader a subsequent passing foreground suite
+was confirmable in 0/12 → 12/12 cases. No new status calls were needed.
+Cancel tool median/p95 grew from 2/3 to 45/82 ms; prompt through settled
+from 557/1,345 to 602/1,328 ms. This buys confirmation, not a speedup or
+evidence of an autonomous decision.
+
 `strict` preserves the historical oracle. `adjusted` preserves the former
 `passed` calculation. A new `passed` additionally requires a confirmed
 full suite for `v01`, `v04` and `v05`–`v08`, plus regression checks for the
