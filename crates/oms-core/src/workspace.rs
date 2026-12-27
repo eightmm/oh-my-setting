@@ -230,17 +230,28 @@ pub async fn root(cwd: &Path) -> Option<PathBuf> {
 /// The files below a directory that Git does not ignore, one per line, cut where
 /// the list gets long. None outside a repository.
 pub async fn files(cwd: &Path) -> Option<String> {
-    let list = async |which: &[&str]| {
-        let args = [&PLAIN_NAMES[..], &["ls-files"], which].concat();
-        git(cwd, &args, &[]).await.ok()
-    };
-    let all = list(&["--cached", "--others", "--exclude-standard"]).await?;
-    let gone = list(&["--deleted"]).await?;
-    let gone: std::collections::HashSet<&str> = gone.lines().collect();
-    let (private, all): (Vec<&str>, Vec<&str>) = all
+    // One index view. A missing path has both an index entry and an R
+    // record; conflict stages can repeat a name even with --deduplicate.
+    let args = plain(&[
+        "ls-files",
+        "-t",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+        "--deleted",
+    ]);
+    let list = git(cwd, &args, &[]).await.ok()?;
+    let gone: HashSet<_> = list
         .lines()
+        .filter_map(|line| line.strip_prefix("R "))
+        .collect();
+    let (mut private, mut all): (Vec<_>, Vec<_>) = list
+        .lines()
+        .filter_map(|line| line.split_once(' ').map(|(_, path)| path))
         .filter(|file| !gone.contains(file))
         .partition(|file| private(file));
+    private.dedup();
+    all.dedup();
     let shown = all[..all.len().min(300)].join("\n") + "\n";
     let mut shown = crate::scrub::head(&shown, 8 * 1024).to_string();
     if shown.lines().count() < all.len() {
