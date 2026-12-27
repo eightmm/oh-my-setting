@@ -774,6 +774,8 @@ pub(crate) enum Scope {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub(crate) struct Evidence {
     pub(crate) runs: u32,
+    /// Execution is observable even when the served model is not.
+    pub(crate) unconfirmed_selections: u32,
     pub(crate) succeeded: u32,
     /// Neither cancelled nor out of time; an interrupted run is one of these.
     pub(crate) failed: u32,
@@ -845,6 +847,12 @@ impl Observations {
             RunStatus::TimedOut => e.timed_out += 1,
             _ => e.failed += 1,
         }
+        if r.unconfirmed_selection.is_some() {
+            e.unconfirmed_selections += 1;
+            if r.status == RunStatus::Succeeded {
+                return;
+            }
+        }
         if r.status == RunStatus::Succeeded {
             // Fast failures and cancellations aren't evidence of fast delivery.
             if let Some(elapsed) = r.finished.checked_sub(r.created).filter(|t| *t >= 0) {
@@ -905,9 +913,6 @@ pub(crate) fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<Rout
     // Exact, related, all: a run counts in its own scope and the wider ones.
     let mut routes: HashMap<RouteKey, [Observations; 3]> = HashMap::new();
     for (key, r, verdict, applied) in recent.routes() {
-        if r.unconfirmed_selection.is_some() {
-            continue;
-        }
         let narrowest = match (&wanted, r.task_kind.as_deref()) {
             (Some((name, _)), Some(kind)) if kind == *name => 0,
             (Some((_, like)), Some(kind)) if family(kind) == *like => 1,

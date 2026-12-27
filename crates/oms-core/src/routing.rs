@@ -2549,6 +2549,10 @@ mod tests {
         let scores = usage::outcomes(&fresh());
         assert_eq!(scores.len(), 1);
         assert_eq!((scores[&large].of, scores[&large].yes), (1, 1));
+        let seen = &usage::evidence(&fresh(), None)[&large];
+        assert_eq!((seen.succeeded, seen.unconfirmed_selections), (11, 10));
+        assert_eq!(seen.adopted.of, 1);
+        assert_eq!(seen.partial_or_replaced.of, 1);
         run.id = "another".into();
         run.served_model = Some("claude-sonnet-8-1".into());
         usage::ran(&store, &run, "claude");
