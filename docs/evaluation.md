@@ -1462,6 +1462,13 @@ input tokens over Native all came on the first reply. Total input still
 exceeded Native by 12.8%. This fixed-order diagnostic is not the paired
 simple gate. The experimental interface remains out of the default build.
 
+A [delayed-core test](evidence/late-bash.csv) on Pi 1.10 and 1.12 found
+another way to change the prefix. On `f65c351f05a9` a late reply added the
+bash background parameter between two reads, without its waiting rules.
+`adc55bd3e8af` kept the declaration and system text fixed within the prompt
+and exposed both changes on the following prompt. This uses a loopback model,
+not paid inference or a cache-hit estimate.
+
 ## Ledger rotation and recovery (2026-12-27)
 
 With a one-worker limit, an escaped JSON spelling of a request ID let a second
@@ -1469,6 +1476,30 @@ worker through. Keeping only a started worker's terminal record also made the
 count drop to zero. The CLI regressions now require a refusal before another
 model call. A rejected first start does not count. This is a lower bound on
 retained work, not reconstruction of missing history.
+
+An independent ranking regression supplied eight judgments per provider
+and a later correction moving one accepted run 60 days back. The archived
+version kept deciding the result. `a636c3d3e` takes the last observation
+before deciding whether it belongs in the 28-day window. The corrected
+route has seven eligible judgments and cannot break the tie. The usage
+summary counts 15 runs, not 16. These are fake providers and a synthetic
+ledger, not evidence for changing the advisory ranking policy.
+
+With one worker running, two **actual log rotations** and a second
+controller restart used to admit another worker under a one-worker limit.
+The fix refuses new budgeted starts when the core has evidence of lost
+request history. It does not stop the first worker, reconstruct attempt
+counts or report expired tokens as zero. The tests also cover late main
+turns, a live retry and a torn loss record. In the last case budget checks
+fail closed, but ordinary recording still proceeds through rotation.
+
+[Release measurements](evidence/rotation-guard.jsonl) compare `bb47df6c70a2`
+with `e2a7c370505d`. For 11,460 synthetic archived rows, with 2,865 prior
+IDs in the candidate's loss record, a budgeted `usage.turn` p50 went from
+1.218 to 1.350 ms. Forcing rotation on each request with a full record
+raised p50 from 1.626 to 18.486 ms and sampled peak RSS from 13.0 to
+21.7 MiB. Even without rotation the full 63,550-ID record costs about 2 ms
+on an otherwise empty ledger. This is a correctness tradeoff, not a speedup.
 
 We rejected a [64 KiB filtered reader](evidence/request-reader.jsonl).
 Release builds `9285a44d21fd` and `99c15c2da3a3` alternated on identical

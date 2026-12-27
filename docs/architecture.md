@@ -574,6 +574,9 @@ instead of adding a tool. A command is a run with the action `job`: same
 records, cancel and recovery, but no routing, no duplicate check and, unless one
 is given, no time limit below a week. A script that calls tools cannot start
 one, and with `-p` the parameters are missing, since Pi exits after its answer.
+If a slow core confirms support during a prompt, the extension waits until
+`agent_settled` and rechecks who owns `bash`. The next prompt can see both
+the parameter and the rule for waiting, rather than one without the other.
 
 Command, directory and environment are those Pi's own tool would use at that
 moment. The environment goes to the core over its private input and from there
@@ -690,7 +693,8 @@ files without starting a provider. Use `--by route --days 28` to separate
 logins offering the same model. Each key is `login/full-model-id`, ending in
 `/` if the model was not recorded. Unlike a routing preview, this groups all
 worker actions except `--try` practice runs, and measures execution time from
-start, excluding queue time.
+start, excluding queue time. A correction to a completed run supersedes the
+previous row even if the corrected completion time falls outside the window.
 A successful exit is not a review verdict or an adopted patch.
 
 [Request usage](providers.md#usage-of-one-request) is a separate reading of the
@@ -707,6 +711,16 @@ are not assigned one from their members. Worker attempts, retries and
 verification are views of worker usage, not extra rows to add to its total.
 An admission can reserve estimated tokens before measured usage arrives.
 It doesn't cap the main model or terminate a running worker.
+
+Before replacing the previous runs log, the writer records the IDs of
+requests losing a turn, admission, attempt or run in `usage/rotated-roots`
+under the append lock. This private file keeps at most 63,550 distinct IDs
+in eviction order, not another copy of the events. While an ID remains there,
+`summary.request.rotated` is true and new budgeted starts are refused. A
+crash after publishing the IDs but before the rename can cause a conservative
+refusal. A malformed index blocks budget checks, not ordinary recording.
+An I/O error reading the old archive or publishing the index can prevent
+rotation. Missing or older evidence cannot be reconstructed.
 
 A remote command gets the request ID from its live local job in the same
 working directory, not from the most recent prompt. Submit-to-start and

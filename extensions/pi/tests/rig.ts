@@ -96,6 +96,7 @@ export function rig(options: { bin?: string } = {}): Rig {
 		bash: "builtin",
 		ctx: {
 			mode: "print",
+			isIdle: () => true,
 			cwd: repo,
 			model: { provider: "openai-codex", id: "gpt-9-sol", baseUrl: "https://chatgpt.com/backend-api" },
 			modelRegistry: {

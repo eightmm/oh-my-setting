@@ -178,7 +178,11 @@ fn append(file: &Path, row: &impl Serialize) -> bool {
     ledger(file, flags)
         .and_then(|(mut out, mut len)| {
             if len >= MOST_BYTES {
-                fs::rename(file, file.with_extension("jsonl.1"))?;
+                let archive = file.with_extension("jsonl.1");
+                if file.file_name().is_some_and(|n| n == "runs.jsonl") {
+                    request::before_discard(&archive)?;
+                }
+                fs::rename(file, archive)?;
                 (out, len) = ledger(file, flags | OFlags::EXCL)?;
             }
             // Under the same lock as rotation, keep a torn final row from
@@ -220,30 +224,31 @@ fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
 /// The lines of both files, the older first, read one at a time. A line that is too
 /// long or not UTF-8 is skipped.
 fn lines(file: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
-    let mut line = Vec::new();
-    let mut scan = |path: &Path| -> io::Result<()> {
-        let (open, _) = match ledger(path, OFlags::RDONLY) {
-            Ok(file) => file,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        };
-        let mut input = BufReader::new(open);
-        loop {
-            line.clear();
-            let mut bounded = (&mut input).take(MOST_ROW as u64 + 1);
-            if bounded.read_until(b'\n', &mut line)? == 0 {
-                return Ok(());
-            }
-            if line.len() > MOST_ROW && line.last() != Some(&b'\n') {
-                input.skip_until(b'\n')?;
-            } else if let Ok(text) = std::str::from_utf8(&line) {
-                accept(text);
-            }
-        }
-    };
     // Best-effort history can still use the other file. A request budget
     // needs both reads to succeed before it can admit another worker.
-    scan(&file.with_extension("jsonl.1")).and(scan(file))
+    scan(&file.with_extension("jsonl.1"), &mut accept).and(scan(file, accept))
+}
+
+fn scan(path: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
+    let mut line = Vec::new();
+    let (open, _) = match ledger(path, OFlags::RDONLY) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let mut input = BufReader::new(open);
+    loop {
+        line.clear();
+        let mut bounded = (&mut input).take(MOST_ROW as u64 + 1);
+        if bounded.read_until(b'\n', &mut line)? == 0 {
+            return Ok(());
+        }
+        if line.len() > MOST_ROW && line.last() != Some(&b'\n') {
+            input.skip_until(b'\n')?;
+        } else if let Ok(text) = std::str::from_utf8(&line) {
+            accept(text);
+        }
+    }
 }
 
 /// Keep identifiers only, never a path, an address, or free text from a provider.
@@ -534,20 +539,18 @@ fn history(
         match Row::parse(text) {
             // A run settled twice, as after a recovery, counts once, as it was last.
             // Its ID is only the key until every row is read.
-            Some(Row::Run(mut r))
-                if r.finished >= since && r.action != Action::Job && !r.login.is_empty() =>
-            {
-                // Keep only the requested scope in memory, without reviving
-                // an earlier version when the last observation is out of scope.
-                if keep(&r) {
+            Some(Row::Run(mut r)) => {
+                // Every scope check, including the time window, applies to the
+                // last observation. A correction may retire an archived row.
+                if r.finished >= since && r.action != Action::Job && !r.login.is_empty() && keep(&r)
+                {
                     runs.insert(std::mem::take(&mut r.id), Box::new(r));
                 } else {
                     runs.remove(&r.id);
                 }
             }
             Some(
-                Row::Run(_)
-                | Row::Turn(_)
+                Row::Turn(_)
                 | Row::Remote { .. }
                 | Row::Collection { .. }
                 | Row::Admission { .. }
@@ -1413,7 +1416,31 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, FailureKind::LimitReached);
         run.started_at = None;
-        request::reserve(store, limits, run, None).await.unwrap();
+        request::reserve(store.clone(), limits, run.clone(), None)
+            .await
+            .unwrap();
+        // An initial admission can fall out before a live worker retries.
+        // Once loss is known, don't call the next attempt a first start.
+        let limits = crate::config::RequestLimits {
+            retries: Some(1),
+            ..Default::default()
+        };
+        run.started_at = Some(crate::now());
+        let ledger = store.usage().join("runs.jsonl");
+        for _ in 0..2 {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&ledger)
+                .unwrap()
+                .set_len(MOST_BYTES)
+                .unwrap();
+            judged(&store, "other", Verdict::Accepted);
+        }
+        let error = request::reserve(store, limits, run, None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, FailureKind::LimitReached);
+        assert!(error.message.contains("rotated"));
         let _ = fs::remove_dir_all(top);
     }
 
