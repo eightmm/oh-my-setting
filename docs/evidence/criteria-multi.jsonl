@@ -1,0 +1,9 @@
+{"build":"f65c351f05a9","prompt":1,"ok":true,"ms":4247,"requests":2,"first":1847,"missing":0,"input":3735,"output":33,"cached":1844,"write":0,"uncached":1891}
+{"build":"f65c351f05a9","prompt":2,"ok":true,"ms":4194,"requests":2,"first":1915,"missing":0,"input":3870,"output":31,"cached":3797,"write":0,"uncached":73}
+{"build":"f65c351f05a9","prompt":3,"ok":true,"ms":4971,"requests":2,"first":1975,"missing":0,"input":3990,"output":32,"cached":3924,"write":0,"uncached":66}
+{"build":"native","prompt":1,"ok":true,"ms":4141,"requests":2,"first":1183,"missing":0,"input":2407,"output":33,"cached":1180,"write":0,"uncached":1227}
+{"build":"native","prompt":2,"ok":true,"ms":3977,"requests":2,"first":1251,"missing":0,"input":2542,"output":31,"cached":2469,"write":0,"uncached":73}
+{"build":"native","prompt":3,"ok":true,"ms":4664,"requests":2,"first":1311,"missing":0,"input":2662,"output":32,"cached":2596,"write":0,"uncached":66}
+{"build":"cfc40461ad41","prompt":1,"ok":true,"ms":4502,"requests":2,"first":1300,"missing":0,"input":2641,"output":33,"cached":1297,"write":0,"uncached":1344}
+{"build":"cfc40461ad41","prompt":2,"ok":true,"ms":4938,"requests":2,"first":1368,"missing":0,"input":2776,"output":31,"cached":2703,"write":0,"uncached":73}
+{"build":"cfc40461ad41","prompt":3,"ok":true,"ms":4382,"requests":2,"first":1428,"missing":0,"input":2896,"output":32,"cached":2830,"write":0,"uncached":66}

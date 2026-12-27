@@ -2,7 +2,10 @@
 //! ids are `<pi provider>/<model>`, for example `openai-codex/gpt-6-luna`.
 use super::*;
 use regex::Regex;
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 /// Account sign-ins that Pi documents as subscription plans, with the endpoint
 /// each belongs to. Anthropic is left out on purpose: its terms keep plan logins
@@ -812,6 +815,10 @@ impl Load {
 /// Loopback `/metrics` gauges, bounded and keyless. Never probe remote hosts,
 /// send credentials, retain labels, or infer capacity from the name of a model.
 pub async fn gauges(endpoint: &str) -> Option<Load> {
+    sample(endpoint, None).await
+}
+
+async fn sample(endpoint: &str, watch: Option<&mut Recheck>) -> Option<Load> {
     let to = address(endpoint)?;
     if to.tls || !to.loopback() || to.path.trim_end_matches('/') != "/v1" {
         return None;
@@ -829,14 +836,41 @@ pub async fn gauges(endpoint: &str) -> Option<Load> {
             return None;
         }
     }
-    parse_gauges(body)
+    readings(body, watch)
+}
+
+const KV_PRESSURE: f64 = 0.95;
+
+// Only an automatic choice needs this, for at most two bounded scrapes.
+// Keep fingerprints of pressured schedulers, not their labels. A fresh
+// second value removes the old observation; the new load stands on its own.
+#[derive(Default)]
+struct Recheck {
+    second: bool,
+    queue: BTreeSet<u64>,
+    kv: BTreeSet<u64>,
+}
+
+fn observe(set: &mut BTreeSet<u64>, second: bool, busy: bool, scheduler: [Option<&str>; 2]) {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    if !busy && !second {
+        return;
+    }
+    let mut id = DefaultHasher::new();
+    scheduler.hash(&mut id);
+    if second {
+        set.remove(&id.finish());
+    } else {
+        set.insert(id.finish());
+    }
 }
 
 /// A loopback server may also be serving other clients. Only a positive
 /// reading adds backpressure. Never probe remote hosts, send credentials,
 /// retain labels, or infer capacity from the name of a model.
 pub async fn pressure(endpoint: &str, workers: usize, confirm: bool) -> Option<&'static str> {
-    let first = gauges(endpoint).await?;
+    let mut missing = Recheck::default();
+    let first = sample(endpoint, confirm.then_some(&mut missing)).await?;
     let reason = pressure_of(&first, workers)?;
     // Only a queued request or high KV reading that would change the choice
     // merits a second look. Never defer a hard worker limit.
@@ -846,11 +880,16 @@ pub async fn pressure(endpoint: &str, workers: usize, confirm: bool) -> Option<&
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     // A partial scrape can report active requests but omit the very
     // gauge we came back for. Only a new reading can clear that signal.
-    let Some(mut second) = gauges(endpoint).await else {
+    missing.second = true;
+    let Some(mut second) = sample(endpoint, Some(&mut missing)).await else {
         return Some(reason);
     };
-    second.waiting = second.waiting.or(first.waiting);
-    second.kv_fraction = second.kv_fraction.or(first.kv_fraction);
+    if !missing.queue.is_empty() {
+        second.waiting = first.waiting;
+    }
+    if !missing.kv.is_empty() {
+        second.kv_fraction = first.kv_fraction;
+    }
     pressure_of(&second, workers)
 }
 
@@ -912,7 +951,12 @@ fn summarize(samples: Samples<'_>, out: &mut Load) {
     out.ttft_mean_ms = out.counters.ttft.and_then(mean_ms);
 }
 
+#[cfg(test)]
 fn parse_gauges(body: &str) -> Option<Load> {
+    readings(body, None)
+}
+
+fn readings(body: &str, mut watch: Option<&mut Recheck>) -> Option<Load> {
     // To Prometheus an empty label is a missing one, so only a value of some length matches.
     static LABEL: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r#"([a-zA-Z0-9_]+)\s*=\s*"((?:[^"\\]|\\.)+)""#).unwrap());
@@ -995,6 +1039,9 @@ fn parse_gauges(body: &str) -> Option<Load> {
         }
         let Some(counts) = counts else {
             if (0.0..=1.0).contains(&value) {
+                if let Some(w) = watch.as_deref_mut() {
+                    observe(&mut w.kv, w.second, value >= KV_PRESSURE, scheduler());
+                }
                 let value = if value == 0.0 { 0.0 } else { value };
                 out.kv_fraction = Some(out.kv_fraction.map_or(value, |cur| cur.max(value)));
             }
@@ -1005,6 +1052,11 @@ fn parse_gauges(body: &str) -> Option<Load> {
             // labels, such as an exporter's `pid`.
             let most = counts.entry(scheduler()).or_default();
             *most = n.max(*most);
+        }
+    }
+    if let Some(w) = watch {
+        for (&key, &n) in &waiting {
+            observe(&mut w.queue, w.second, n > 0, key);
         }
     }
     out.running = total(running);
@@ -1020,7 +1072,10 @@ fn pressure_of(load: &Load, workers: usize) -> Option<&'static str> {
         Some("active generations reached the local worker limit")
     } else if load.waiting.is_some_and(|n| n > 0) {
         Some("inference queue is backed up")
-    } else if load.kv_fraction.is_some_and(|v| (0.95..=1.0).contains(&v)) {
+    } else if load
+        .kv_fraction
+        .is_some_and(|v| (KV_PRESSURE..=1.0).contains(&v))
+    {
         Some("inference KV cache is at least 95% full")
     } else {
         None
@@ -1613,7 +1668,28 @@ vllm:generation_tokens_total{{engine="1"}} {other}"#
         let high = "vllm:kv_cache_usage_perc 0.96";
         let low = "vllm:kv_cache_usage_perc 0.6";
         let both = format!("{queue}\n{high}");
+        let busy_a = r#"vllm:num_requests_waiting{engine="a",model_name="x"} 3"#;
+        let free_b = r#"vllm:num_requests_waiting{engine="b",model_name="x"} 0"#;
+        let free_a = r#"vllm:num_requests_waiting{model_name="x",engine="a",pid="4"} 0"#;
+        let high_a = r#"vllm:kv_cache_usage_perc{engine="a",model_name="x"} 0.96"#;
+        let low_y = r#"vllm:kv_cache_usage_perc{engine="a",model_name="y"} 0.12"#;
+        let low_a = r#"vllm:kv_cache_usage_perc{engine="a",model_name="x"} 0.12"#;
         for (first, second, expected) in [
+            (busy_a, free_b, Some(queue)),
+            (high_a, low_y, Some(high)),
+            (busy_a, free_a, None),
+            (high_a, low_a, None),
+            (&format!("{busy_a}\n{free_b}"), free_a, None),
+            (
+                &format!("{busy_a}\n{high_a}"),
+                &format!("{free_a}\n{low_y}"),
+                Some(high),
+            ),
+            (
+                &format!("{busy_a}\n{high_a}"),
+                &format!("{free_b}\n{low_a}"),
+                Some(queue),
+            ),
             (queue, free, None),
             (high, low, None),
             (queue, "vllm:num_requests_running 1", Some(queue)),
