@@ -485,6 +485,23 @@ bilingual selection pairs. One timed-out candidate retains both requests
 but null usage. `calls` are proposals, not permission to run them: only
 search was allowed and no worker ran.
 
+## Review inputs during edits
+
+[Review screening](review-screen.jsonl) used two debug builds, real Git
+under a wrapper, isolated repositories and fake Codex over local RPC. One
+warm-up and seven alternating pairs per case. `private` edits a tracked
+`.env` with a synthetic marker after listing and restores it after the
+patch. `swap` reverts `b.txt` and modifies `z.txt` in the same interval.
+`stat` adds a change to `z.txt` only after the patch. The wrapper restores
+the files before the next preparation, so simply listing paths again
+could miss a change. `stable` and `large` use one and 11,000 added lines.
+Compared the file inventory and prompt from the Git status onward in both
+controls. `started` requires a captured fake prompt. `rejected` requires
+failed status and the path-change error. Git counts include admission and
+dispatch. Times run from RPC submission to terminal observation;
+`peak_bytes` is the controller high-water mark, not per-call allocation.
+No private data or remote APIs were used.
+
 ## Paging reviews and painting a terminal
 
 [Scan only](review-scan.jsonl) and [one cursor](review-next.jsonl) are

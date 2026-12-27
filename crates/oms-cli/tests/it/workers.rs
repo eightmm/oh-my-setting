@@ -1601,6 +1601,85 @@ fn a_review_page_never_offers_an_unreadable_tail_as_complete() {
 }
 
 #[test]
+fn a_review_cannot_attach_a_different_path_list_from_the_one_it_screened() {
+    let rig = Rig::new();
+    fs::write(rig.repo.join(".env"), "fixture only\n").unwrap();
+    rig.git(&["add", ".env"]);
+    rig.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+    fs::write(rig.repo.join("a.txt"), "visible\n").unwrap();
+    // Both admission and dispatch read a working diff. A tracked private
+    // file changes after the screening and reverts before the next one.
+    let git = rig.program(
+        "bin/git",
+        r#"#!/bin/sh
+set -eu
+case " $* " in
+  *' --name-status '*)
+    /usr/bin/git "$@"
+    if ! test -e stat-only; then echo not-for-review > .env; fi
+    ;;
+  *' --no-textconv '*)
+    /usr/bin/git "$@"
+    case " $* " in
+      *' --stat=1000 '*) echo original > z.txt ;;
+      *) if test -e stat-only; then echo extra > z.txt; fi ;;
+    esac
+    echo 'fixture only' > .env
+    ;;
+  *) exec /usr/bin/git "$@" ;;
+esac
+"#,
+    );
+    let mut client = rig.serve();
+    let params = json!({"action":"review", "provider":"codex"});
+    let run = client.finish("check drift", params.clone());
+    assert!(!rig.read("task.codex").contains("not-for-review"));
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(
+        run["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("review paths changed")
+    );
+    // A large patch also gets a stat. Change the *tail* after the patch,
+    // when all previously screened rows still match in order.
+    fs::write(rig.repo.join("stat-only"), "").unwrap();
+    fs::write(rig.repo.join("z.txt"), "original\n").unwrap();
+    rig.git(&["add", "z.txt"]);
+    rig.git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@example.invalid",
+        "commit",
+        "-qm",
+        "second fixture",
+    ]);
+    fs::write(rig.repo.join("a.txt"), "visible\n".repeat(10_000)).unwrap();
+    let run = client.finish("stat drift", params.clone());
+    assert_eq!(run["status"], "failed", "{run}");
+    assert!(
+        run["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("review paths changed")
+    );
+    assert!(rig.model_calls().is_empty());
+    fs::remove_file(git).unwrap();
+    let clean = client.finish("stable", params);
+    assert_eq!(clean["status"], "succeeded", "{clean}");
+    assert!(rig.read("task.codex").contains("+visible"));
+}
+
+#[test]
 fn a_review_shows_no_secret_however_it_is_named_moved_or_nested() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let rig = Rig::new();
