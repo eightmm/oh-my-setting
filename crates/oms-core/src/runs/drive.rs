@@ -367,7 +367,14 @@ impl Manager {
                     )
                     .await
                 {
-                    return finish(snapshot(), RunStatus::Failed, Some(e));
+                    let mut run = snapshot();
+                    // A retry can hit this gate after a CLI has already run.
+                    run.budget_denied_before_start = e.kind == FailureKind::LimitReached
+                        && run.started_at.is_none()
+                        && run.provider.is_none()
+                        && run.attempts.is_empty()
+                        && run.usage.is_none();
+                    return finish(run, RunStatus::Failed, Some(e));
                 }
                 let program = status.and_then(|s| s.program.clone()).unwrap_or_default();
                 let began = self.begin(id, &req, |run| {

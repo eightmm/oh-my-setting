@@ -688,6 +688,10 @@ pub struct RunRecord {
     pub status: RunStatus,
     pub created_at: i64,
     pub started_at: Option<i64>,
+    /// First admission refused by the request budget. Never inferred from
+    /// an absent timestamp or a provider's limit error.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub budget_denied_before_start: bool,
     pub finished_at: Option<i64>,
     pub activity: Option<String>,
     pub summary: String,
@@ -836,6 +840,7 @@ impl RunRecord {
             status: RunStatus::Queued,
             created_at: crate::now(),
             started_at: None,
+            budget_denied_before_start: false,
             finished_at: None,
             activity: None,
             summary: String::new(),

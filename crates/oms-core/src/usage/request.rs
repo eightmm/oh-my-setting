@@ -353,6 +353,7 @@ pub struct Summary {
     pi_total_tokens: Option<u64>,
     pi_missing_totals: usize,
     workers: usize,
+    budget_denied_before_start: usize,
     jobs: usize,
     job_execution_seconds: Option<u64>,
     jobs_missing_execution_seconds: usize,
@@ -579,42 +580,6 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
         }
         summary.report(t.usage.as_ref());
     }
-    for r in runs.values() {
-        begin = begin.min(r.created.saturating_mul(1000));
-        end = end.max(r.finished.saturating_mul(1000));
-        let start = r.started.unwrap_or(r.finished);
-        summary.queue_sum_secs = summary
-            .queue_sum_secs
-            .saturating_add(start.saturating_sub(r.created).max(0));
-        summary.execution_sum_secs = summary
-            .execution_sum_secs
-            .saturating_add(r.finished.saturating_sub(start).max(0));
-        summary.cancellations += usize::from(r.status == RunStatus::Cancelled);
-        if r.action == Action::Job {
-            summary.jobs += 1;
-            continue;
-        }
-        summary.workers += 1;
-        let usage = Usage {
-            input_tokens: r.input_tokens,
-            output_tokens: r.output_tokens,
-            input_incomplete: r.input_incomplete,
-            output_incomplete: r.output_incomplete,
-            cached_tokens: r.cached_tokens.unwrap_or_default(),
-            cached_tokens_known: r.cached_tokens.map(|_| true),
-            cache_write_tokens: r.cache_write_tokens,
-            credits: r.credits,
-        };
-        summary.worker.add(Some(&usage));
-        summary.report(Some(&usage));
-        if r.continues.is_some() {
-            summary.continuations += 1;
-            summary.continuation.add(Some(&usage));
-        }
-        if r.action == Action::Verify {
-            summary.verification.add(Some(&usage));
-        }
-    }
     let mut first = HashMap::new();
     admissions.extend(attempts.keys().cloned().map(|key| (key, None)));
     for (key @ (id, number), estimate) in &admissions {
@@ -632,6 +597,57 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
             .or_insert(*number);
     }
     summary.admitted_retries = admissions.len().saturating_sub(first.len());
+    for r in runs.values() {
+        begin = begin.min(r.created.saturating_mul(1000));
+        end = end.max(r.finished.saturating_mul(1000));
+        let start = r.started.unwrap_or(r.finished);
+        summary.queue_sum_secs = summary
+            .queue_sum_secs
+            .saturating_add(start.saturating_sub(r.created).max(0));
+        summary.execution_sum_secs = summary
+            .execution_sum_secs
+            .saturating_add(r.finished.saturating_sub(start).max(0));
+        summary.cancellations += usize::from(r.status == RunStatus::Cancelled);
+        if r.action == Action::Job {
+            summary.jobs += 1;
+            continue;
+        }
+        summary.workers += 1;
+        summary.continuations += usize::from(r.continues.is_some());
+        let usage = Usage {
+            input_tokens: r.input_tokens,
+            output_tokens: r.output_tokens,
+            input_incomplete: r.input_incomplete,
+            output_incomplete: r.output_incomplete,
+            cached_tokens: r.cached_tokens.unwrap_or_default(),
+            cached_tokens_known: r.cached_tokens.map(|_| true),
+            cache_write_tokens: r.cache_write_tokens,
+            credits: r.credits,
+        };
+        // A refused request still waited, but no report was due. Older
+        // rows and contradictory evidence are never proof of a refusal.
+        if r.budget_denied_before_start
+            && !summary.rotated
+            && !first.contains_key(&r.id)
+            && r.started.is_none()
+            && r.login.is_empty()
+            && r.fallbacks == 0
+            && r.status == RunStatus::Failed
+            && r.failure == Some(FailureKind::LimitReached)
+            && usage == Usage::default()
+        {
+            summary.budget_denied_before_start += 1;
+            continue;
+        }
+        summary.worker.add(Some(&usage));
+        summary.report(Some(&usage));
+        if r.continues.is_some() {
+            summary.continuation.add(Some(&usage));
+        }
+        if r.action == Action::Verify {
+            summary.verification.add(Some(&usage));
+        }
+    }
     for ((id, number), (usage, endpoint)) in attempts {
         let counts = &mut summary.worker_endpoints;
         match endpoint {
@@ -704,6 +720,10 @@ impl Summary {
             )
         };
         let e = &self.worker_endpoints;
+        let refused = match self.budget_denied_before_start {
+            0 => String::new(),
+            n => format!(" Request budget refused {n} before start."),
+        };
         let gap = if self.rotated {
             " Earlier request records rotated out."
         } else {
@@ -718,7 +738,7 @@ impl Summary {
             )
         };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{remote}{endpoints}{gap}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{refused}{remote}{endpoints}{gap}",
             self.request_root,
             self.turns,
             self.workers,

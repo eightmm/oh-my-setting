@@ -658,6 +658,8 @@ fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
     };
     assert_eq!(one["status"], "succeeded", "{one}");
     assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert_eq!(denied["budget_denied_before_start"], true, "{denied}");
+    assert!(denied["started_at"].is_null() && denied["usage"].is_null());
     assert_eq!(rig.model_calls().len(), 1);
     drop(a);
     drop(b);
@@ -692,6 +694,16 @@ fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
             .unwrap()["summary"]["request"]
             .clone()
     };
+    let counts = request(&mut c, "a");
+    assert_eq!(counts["workers"], 3);
+    assert_eq!(counts["continuations"], 1);
+    assert_eq!(counts["budget_denied_before_start"], 2);
+    assert_eq!(counts["admitted_workers"], 1);
+    assert_eq!(counts["worker"]["reports"], 1);
+    assert_eq!(counts["worker"]["missing"], 0);
+    assert_eq!(counts["main_and_workers"]["missing"], 0);
+    assert_eq!(counts["continuation"]["missing"], 0);
+    assert!(counts["continuation"]["input"].is_null());
     let used = request(&mut c, "8");
     assert!(used["main"]["input"].is_null(), "{used}");
     assert!(used["main_and_workers"]["uncached"].is_null());
@@ -741,6 +753,11 @@ fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
     assert_eq!(rig.model_calls().len(), 1);
     let retry = c.finish("FAKE=quota@codex", json!({"request_root":"e".repeat(32)}));
     assert_eq!(retry["error"]["kind"], "limit_reached", "{retry}");
+    assert!(retry["budget_denied_before_start"].is_null());
+    let counts = request(&mut c, "e");
+    assert_eq!(counts["budget_denied_before_start"], 0);
+    assert_eq!(counts["attempts_missing_tokens"], 1);
+    assert_eq!(counts["worker"]["missing"], 1);
     assert_eq!(rig.model_calls().len(), 2);
     let fresh = c.finish("different", json!({"request_root":"f".repeat(32)}));
     assert_eq!(fresh["status"], "succeeded", "{fresh}");

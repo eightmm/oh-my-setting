@@ -288,6 +288,8 @@ export class Trial {
 			// Misses include logins passed over without starting. For the
 			// observed retry subtotal use the core's request accounting.
 			providerMisses: run.attempts.length, retries: run.attempts.length ? null : 0,
+			budgetDeniedBeforeStart: run.budget_denied_before_start === true && run.status === "failed" && run.error?.kind === "limit_reached" &&
+				run.started_at === null && run.provider === null && run.usage === null && run.attempts.length === 0,
 			failure: run.error && /^[a-z_]{1,64}$/.test(run.error.kind) ? run.error.kind : null, served: run.served_model ?? null,
 			// Only the fact of each, never its text: no patch, no verify command, no output tail.
 			hasPatch: run.patch != null, partiallyApplied: !!run.partially_applied, verified: run.verified?.passed ?? null,
@@ -300,6 +302,28 @@ export class Trial {
 					.every(n => Number.isSafeInteger(n) && n >= 0) ? usage : null,
 		};
 	}
+}
+
+// A refused first admission owes no token report. Require both the run's
+// explicit receipt and matching request accounting before excluding it.
+export function trialTotal(main: {input: number; output: number} | null, workers: ReturnType<Trial["worker"]>[], ledger: ReturnType<typeof accounting>) {
+	if (!main) return null;
+	const total = { input: main.input, output: main.output };
+	let refused = 0;
+	for (const worker of workers) {
+		if (worker.budgetDeniedBeforeStart) { refused++; continue; }
+		if (!worker.usage || worker.retries !== 0) return null;
+		total.input += worker.usage.input_tokens;
+		total.output += worker.usage.output_tokens;
+		if (!Number.isSafeInteger(total.input) || !Number.isSafeInteger(total.output)) return null;
+	}
+	if (refused) {
+		const s = ledger?.summary;
+		if (ledger?.unlinked !== 0 || s?.rotated !== false || s.workers !== workers.length || s.budget_denied_before_start !== refused ||
+			s.attempts !== workers.length - refused || s.admitted_workers !== s.attempts || s.admitted_retries !== 0 || s.attempts_missing_tokens !== 0 ||
+			s.main_and_workers?.missing !== 0 || s.main_and_workers.input !== total.input || s.main_and_workers.output !== total.output) return null;
+	}
+	return total;
 }
 
 async function pilot(task: Task, arm: typeof arms[number], root: string, model: string, seconds: number) {
@@ -437,20 +461,14 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
 		const main = t.reported === t.requests && t.requests > 0 ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
-		// Run totals sum reported attempts, which need not include every retry.
-		let total = main && { input: main.input, output: main.output };
-		for (const worker of workers) {
-			if (!total || !worker.usage || worker.retries !== 0) { total = null; break; }
-			total.input += worker.usage.input_tokens;
-			total.output += worker.usage.output_tokens;
-			if (!Number.isSafeInteger(total.input) || !Number.isSafeInteger(total.output)) { total = null; break; }
-		}
+		const ledger = revision ? accounting(oms, state, all) : null;
+		const total = trialTotal(main, workers, ledger);
 		return {
 			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
 			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
 			settledMs, wallMs, calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
 			requests: t.requests, firstInput: t.firstInput, laterInput: main && t.firstInput !== null && t.requests > 1 ? main.input - t.firstInput : null,
-			missingReplies: t.requests - t.reported, main, total, accounting: revision ? accounting(oms, state, all) : null,
+			missingReplies: t.requests - t.reported, main, total, accounting: ledger,
 			repeatedReads: t.repeatedReads, sameReadResults: t.sameReadResults, sameReadBytes: t.sameReadBytes,
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, incidentLines: Object.fromEntries(t.incidents())} : {}),

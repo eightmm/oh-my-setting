@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { b8Plan, plan, runB8, Trial } from "./paired.ts";
+import { b8Plan, plan, runB8, Trial, trialTotal } from "./paired.ts";
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
 import { applied, grade, oracles } from "./blind-oracles.ts";
@@ -371,6 +371,28 @@ test("worker notices distinguish failure delivery from worker exit and later ver
 	trial.observe({...call, toolCallId: "decision", isError: false}, 3500);
 	assert.equal(row("succeeded", {id: "r2", verdict: "accepted"}).verdictMs, 3500);
 	assert.equal(row("succeeded", {id: "r2", verdict: "rejected"}).verdictMs, null);
+});
+
+test("only a confirmed budget refusal before any dispatch can close a trial without worker usage", () => {
+	const trial = new Trial(tasks[0]!);
+	const denied = (extra: Partial<Run>) => trial.worker({
+		id: "r1", action: "ask", status: "failed", attempts: [], usage: null, started_at: null, provider: null,
+		budget_denied_before_start: true, error: { kind: "limit_reached", message: "not an oracle" }, ...extra,
+	} as Run, 0);
+	const main = {input: 100, output: 20};
+	const other = trial.worker({id: "r2", attempts: [], usage: {input_tokens: 9, output_tokens: 2, cached_tokens: 0}} as unknown as Run, 0);
+	const summary = {rotated: false, workers: 2, admitted_workers: 1, attempts: 1, admitted_retries: 0, attempts_missing_tokens: 0,
+		budget_denied_before_start: 1, main_and_workers: { input: 109, output: 22, missing: 0 }};
+	const ledger = {summary, unlinked: 0};
+	const pair = [denied({}), other];
+	assert.equal(pair[0]!.usage, null);
+	assert.deepEqual(trialTotal(main, pair, ledger), {input: 109, output: 22});
+	assert.equal(trialTotal(main, pair, null), null);
+	for (const change of [{rotated: true}, {attempts: 2}, {admitted_retries: 1}, {attempts_missing_tokens: 1}, {budget_denied_before_start: 0},
+		{main_and_workers: { input: 108, output: 22, missing: 0 }}])
+		assert.equal(trialTotal(main, pair, {summary: {...summary, ...change}, unlinked: 0}), null);
+	for (const change of [{budget_denied_before_start: false}, {started_at: 1}, {provider: "codex"}, {usage: {input_tokens: 0, output_tokens: 0, cached_tokens: 0}}])
+		assert.equal(trialTotal(main, [denied(change), other], ledger), null);
 });
 
 test("a worker row reports patch presence, partial application and verification as plain facts, never their texts", () => {

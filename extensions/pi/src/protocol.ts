@@ -180,6 +180,7 @@ export interface Run {
 	status: RunStatus;
 	created_at: number;
 	started_at: number | null;
+	budget_denied_before_start?: boolean;
 	finished_at: number | null;
 	activity: string | null;
 	summary: string;
