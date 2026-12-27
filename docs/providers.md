@@ -702,12 +702,13 @@ For an explicit symbol like `parse_value()` or a backtick-quoted identifier,
 it can also use citations on lines that mention that exact symbol. OMS
 keeps a short list of citations in memory and checks file identity and change
 time again. Links and private files are excluded. Only locations are shared.
-A report from a pinned copy doesn't seed the original's index. For a delegate
-in a separate copy, OMS also checks that the candidate file exists there and
-its bytes match the original. It compares up to six files of at most 64 KiB
-each, once per file. Missing, larger, converted or unreadable files get no
-location hint. An omitted hint never removes the original report.
-The report's `evidence` uses the same file checks. Of the first 128 citation
+A report from a pinned copy doesn't seed the original's index. OMS checks
+up to eight candidate locations in up to six files. It reads each file once
+per checkout, up to 64 KiB. In place, a line must exist in that prefix.
+For a separate copy, both files must fit and match byte for byte. Missing,
+unreadable, non-UTF-8 or NUL-containing data gets no hint. This can omit
+valid lines, including when the prefix ends inside a UTF-8 character.
+The report's `evidence` checks paths and metadata, not file contents. Of the first 128 citation
 matches, at most 20 distinct local file references with positive line numbers
 count. An initial `./` is normalized for display only. Only a citation
 without that prefix can supply a hint to a later delegate. The original
@@ -746,6 +747,13 @@ It uses the existing tool results and Pi's turn boundary, asks for
 no extra turn, and starts no worker itself. Choosing to continue alone,
 change instructions, cancel, or delegate newly discovered work stays with
 the main model.
+
+`oms_agents cancel` on a local background command can report `Cancelled`
+when the existing terminal notification confirms it. The tool waits up to
+500 ms for that notification (one waiter per job, at most 32 jobs), not
+another model turn or status call. `Cancelling` means only that a stop was
+requested. A job can still finish normally. This does not change remote
+stop permissions or wait for unrelated work.
 
 A provider or model you name is used or refused, never replaced. By default the
 first one in `order` that can do the job is taken, moved down or up by what can

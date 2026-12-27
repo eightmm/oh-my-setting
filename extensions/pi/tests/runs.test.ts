@@ -559,6 +559,47 @@ run("only the call that started a run, or a cancel by its id, ends it for the ca
 	assert.equal(r.messages.length, 0);
 });
 
+run("stopping a local job returns its observed cancellation without polling or another turn", async (r) => {
+	r.ctx.mode = "rpc";
+	await r.emit("resources_discover", {});
+	const result = await r.tool("bash", { command: "touch ready; exec sleep 45", background: true });
+	const id = /Started in the background: (r\w+)/.exec(body(result))?.[1];
+	assert.ok(id);
+	await until("the job is running", () => existsSync(join(r.repo, "ready")));
+	const rpc = mock.method(Core.prototype, "call");
+	try {
+		const cancelled = await r.tool("oms_agents", { action: "cancel", id });
+		assert.equal(cancelled.details.run.id, id);
+		assert.equal(cancelled.details.run.status, "cancelled");
+		assert.ok(cancelled.details.run.finished_at);
+		assert.equal(body(cancelled), `Cancelled ${id}.`);
+		assert.deepEqual(rpc.mock.calls.map(c => c.arguments[0]).filter(m => m.startsWith("agent.")), ["agent.cancel"]);
+		assert.equal(r.messages.length, 0);
+	} finally { rpc.mock.restore(); }
+});
+
+run("a cancel request without an end notice never claims the job stopped", async (r) => {
+	r.ctx.mode = "rpc";
+	await r.emit("resources_discover", {});
+	const result = await r.tool("bash", { command: "exec sleep 45", background: true });
+	const id = /Started in the background: (r\w+)/.exec(body(result))?.[1];
+	assert.ok(id);
+	const call = Core.prototype.call;
+	let restore: (() => void) | undefined;
+	const rpc = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.cancel") {
+			const notice = mock.method(this["options"], "onNotice", () => {});
+			restore = () => notice.mock.restore();
+		}
+		return call.apply(this, args);
+	});
+	try {
+		const pending = await r.tool("oms_agents", { action: "cancel", id });
+		assert.equal(body(pending), `Cancelling ${id}.`);
+		assert.notEqual(pending.details.run.status, "cancelled");
+	} finally { restore?.(); rpc.mock.restore(); }
+});
+
 run("a run that an aborted call had joined goes along in a handoff and reports there once", async (r) => {
 	r.ctx.mode = "rpc";
 	const ask = { action: "ask", task: "look FAKE=gate", provider: "claude" };

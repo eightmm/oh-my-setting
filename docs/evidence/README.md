@@ -761,6 +761,20 @@ From `extensions/pi`, run `node --test tests/blind-cases.test.ts` and
   optionally rewrite the test, then feed the entire Pi stream to `Trial`.
   `a9335ee94f8a` sampled on receipt; `9b5f38c58cbd` used synchronous guard
   stamps. `exitOnlyPass` is a shell observation, not integration credit.
+- [Stop receipts](cancel-job.csv): real Pi 1.10/1.12 RPC, two loopback model
+  labels, three alternating pairs per condition. Both extensions use the
+  `761abbab4fde` debug core (Rust unchanged) and the same trial observer.
+  `forecast` stops a delayed synthetic script by its returned ID, `two` also
+  starts an unrelated command, `suite` stops a long `node --test`, writes
+  a marker, then runs the foreground suite on that tree. `requested`,
+  `returned`, `delivered`, `suite` and `wall` are cumulative ms from prompt;
+  `wait` is cancel latency. `wall` ends at settled with any expected spare
+  result; `atSettle` is the saved status then, `final` after a file event
+  if necessary (3 s bound). The first probe assumed these statuses matched
+  and stopped on a running record; no row from it is included. No polling,
+  external inference or real forecast. Suppress the end notice in
+  `node --test --test-name-pattern='a cancel request without|stopping a local job' tests/runs.test.ts`
+  to check the unconfirmed path as well.
 - [Forecast jobs](forecast-jobs.jsonl): Pi 1.10/1.12 RPC with a local
   scripted endpoint, real OMS jobs and the pilot guard. At `691d15534a81`
   run the public `v06` script once per version (`full`); use two synthetic
@@ -895,6 +909,20 @@ cargo test --locked --offline -p oms-cli --test it -- torn_ledger rotating_ rota
 ```
 
 ## Conflicting turn and attempt replays
+
+[Attempt order](cache-order.jsonl): 12 alternating pairs per condition on
+private synthetic ledgers, no model or worker calls. Each attempt has 10
+input, 5 output. Start with an impossible 11 reads and 1 write (`single`)
+or 0 writes (`zero`); `retry`, `reverse` and `retryZero` add 4 reads and 2
+writes in a second receipt. `reverse` reverses disk order, not hash order.
+`live` omits the stale 1/1 terminal. `exact`, `both` and `overflow` use 4
+reads with 6 writes, add a valid retry, or claim 7 writes, respectively.
+`split` puts the first row in the archive. Check `main_and_workers` via
+`usage.summary` (ms) and an independent `status --usage --request ID --json`.
+`match` compares full summaries, not just their write totals. The number of
+old mismatches varies. Deterministic regressions: `cargo test -p oms-core
+usage_add_bounds_untrusted_counts` and `cargo test -p oms-cli --test it --
+a_killed_core_cannot_give_back`.
 
 [Cache bounds](cache-bounds.jsonl) uses six alternating debug pairs per
 condition. In a temporary fake-provider project save two `usage.turn` rows
@@ -1145,6 +1173,20 @@ we alternated the launch order, discarded two warmups, then measured 21
 keep the ignored file, but the latter removes the CRLF rule and replaces the
 tracked source while preserving size and mtime. Prompt sizes are bytes sent
 to a fake CLI, not token counts. No live inference.
+
+[Initial](line-first.csv) and [revised](line-checked.csv) line checks use
+`route-bench.py` fixtures, two release controllers and fake Codex. Accept
+`FAKE=other` on `a.txt:1` and `b.txt:3`, then delegate in place and in a Git
+copy. `retained` counts the first location and `propagated` the second.
+Vary `b.txt`: empty, two terminated lines, NUL or invalid UTF-8, three lines
+with no final LF, final blank, CRLF, 65,536 and 65,537 bytes, ignored or
+changed after acceptance with size and mtime restored. The revised replay
+adds line three starting beyond byte 65,536 and `FAKE=lateplace` (six
+out-of-range lines before the two valid ones; `overrun` counts those six).
+The 128 nonexistent hints are 32 from empty/short plus 96 from `lateplace`.
+One warmup, eight alternating pairs per condition and mode. Milliseconds
+cover `agent.run` through `agent.wait`, RSS and prompt sizes are bytes.
+Regression: `cargo test --locked -p oms-cli --test it -- a_writer_cannot_start_from_citations`.
 
 [Three alternating pairs](citation.csv), not autonomous decisions or B8 cells.
 For each arm a fresh `oms serve` ran two read-only calls in the same session,
