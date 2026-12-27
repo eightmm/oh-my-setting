@@ -2,7 +2,7 @@
 // with a message and the next call starts a new one; Pi itself is unaffected.
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
 import type { Socket } from "node:net";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
@@ -91,6 +91,11 @@ export function stateRoot(): string {
 	const root = join(state, "oms");
 	const legacy = join(state, "oms-v2");
 	return !existsSync(root) && existsSync(legacy) ? legacy : root;
+}
+
+/** A fresh presence check without starting the core just to ask. */
+export function stateBytes(file: string): number {
+	return statSync(join(stateRoot(), file), { throwIfNoEntry: false })?.size ?? 0;
 }
 
 /** A core kept across /reload can predate the smaller response. */

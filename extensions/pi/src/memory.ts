@@ -1,11 +1,9 @@
 // Notes the user asked to keep across sessions. The model decides what to keep
 // and when to look; the core stores them and refuses what may not be kept.
-import { statSync } from "node:fs";
-import { join } from "node:path";
 import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { type Consent, denied, type SessionGuard } from "./consent.ts";
-import { type Core, stateRoot } from "./core.ts";
+import { type Core, stateBytes } from "./core.ts";
 import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { KINDS, type Note, SCOPES } from "./protocol.ts";
@@ -15,14 +13,6 @@ const OFFER = "oms-memory";
 /** Milliseconds the first request waits for the notes. */
 const WAIT = 1500;
 const one = <T extends string>(values: readonly T[]) => Type.Optional(Type.Unsafe<T>({ type: "string", enum: values }));
-
-/**
- * Whether any note was ever kept: the core's file, found by the rule of `Paths::from_env` in config.rs.
- * Asking the core instead would start one in every session; without notes nothing is asked.
- */
-function kept(): boolean {
-	return (statSync(join(stateRoot(), "memory/entries.jsonl"), { throwIfNoEntry: false })?.size ?? 0) > 1;
-}
 
 const said = (n: Note) => `"${format.clean(n.content)}" (${n.scope} ${n.kind.replace("_", " ")}, ${n.id})`;
 /** Kinds that only the user decides. */
@@ -128,18 +118,22 @@ export function memory(pi: ExtensionAPI, core: Pick<Core, "call">, sessionGuard:
 	// The prompt goes only to the local core, which redacts it, matches it and keeps nothing of it.
 	const offered = new Set<string>();
 	const tries = new Map<string, number>();
+	let resumed: string | undefined;
 	let generation = 0;
-	const invalidate = () => { generation++; };
+	const invalidate = () => { generation++; resumed = undefined; };
 	pi.on("session_tree", invalidate);
 	pi.on("session_shutdown", invalidate);
 	pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
 		// Only where a core may be started, and not for a turn of OMS's own messages.
 		if (event.messageType === "custom" || (ctx.mode !== "tui" && ctx.mode !== "rpc")) return;
 		const session = ctx.sessionManager.getSessionId();
-		if (offered.has(session)) return;
-		// A resumed or reloaded session has them already.
-		if (ctx.sessionManager.getBranch().some((e) => e.type === "custom_message" && e.customType === OFFER)) return;
-		if (!kept()) return void offered.add(session);
+		if (resumed === session || offered.has(session)) return;
+		// Only remember that this branch already contains an offer, never its text.
+		if (ctx.sessionManager.getBranch().some((e) => e.type === "custom_message" && e.customType === OFFER)) {
+			resumed = session;
+			return;
+		}
+		if (stateBytes("memory/entries.jsonl") <= 1) return void offered.add(session);
 		// A core that is slow to start costs this offer, never the turn.
 		const mine = generation;
 		// Its start is enough to match: a pasted file would only slow the core. A cut surrogate pair would fail as JSON.

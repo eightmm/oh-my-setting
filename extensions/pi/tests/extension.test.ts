@@ -1284,6 +1284,25 @@ run("a project note cites only a finished run of the requesting session", async 
 	assert.equal(body(await r.tool("oms_memory", { action: "recall", text: "confirmation" })), "No note fits.");
 });
 
+run("a resumed memory offer needs one branch lookup, not one per prompt", async (r) => {
+	await r.tool("oms_memory", { action: "remember", text: "CI runs on Linux", kind: "fact" });
+	r.ctx.mode = "rpc";
+	const offer = () => r.emit("before_agent_start", { prompt: "CI", messageType: "user" });
+	let reads = 0;
+	let saved = true;
+	r.ctx.sessionManager.getBranch = () => {
+		reads++;
+		return saved ? [{ type: "custom_message", customType: "oms-memory" }] : [];
+	};
+	for (let i = 0; i < 5; i++) assert.equal(await offer(), undefined);
+	assert.equal(reads, 1);
+	// A jump to a branch without that entry must not inherit the shortcut.
+	saved = false;
+	await r.emit("session_tree", { oldLeafId: "old" });
+	assert.match((await offer()).message.content, /CI runs on Linux/);
+	assert.equal(await offer(), undefined);
+});
+
 run("a late memory offer belongs to the requesting session and is offered at most once, within 4,000 UTF-8 bytes", async (r) => {
 	await r.tool("oms_memory", { action: "remember", text: "CI runs on Linux", kind: "fact" });
 	r.ctx.mode = "rpc";
