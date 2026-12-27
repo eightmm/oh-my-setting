@@ -844,7 +844,14 @@ pub async fn pressure(endpoint: &str, workers: usize, confirm: bool) -> Option<&
         return Some(reason);
     }
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    pressure_of(gauges(endpoint).await.as_ref().unwrap_or(&first), workers)
+    // A partial scrape can report active requests but omit the very
+    // gauge we came back for. Only a new reading can clear that signal.
+    let Some(mut second) = gauges(endpoint).await else {
+        return Some(reason);
+    };
+    second.waiting = second.waiting.or(first.waiting);
+    second.kv_fraction = second.kv_fraction.or(first.kv_fraction);
+    pressure_of(&second, workers)
 }
 
 fn whole(value: f64) -> Option<usize> {
@@ -1599,23 +1606,50 @@ vllm:generation_tokens_total{{engine="1"}} {other}"#
     }
 
     #[tokio::test]
-    async fn a_transient_queue_does_not_change_an_automatic_route() {
+    async fn pressure_recheck_distinguishes_recovery_from_an_unreported_gauge() {
         use std::io::{Read, Write};
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1", socket.local_addr().unwrap());
-        std::thread::spawn(move || {
-            for (count, incoming) in [1, 0].into_iter().zip(socket.incoming()) {
-                let mut conn = incoming.unwrap();
-                conn.set_read_timeout(Some(ANSWER)).unwrap();
-                let _ = conn.read(&mut [0; 1024]);
-                write!(
-                    conn,
-                    "HTTP/1.0 200 OK\r\n\r\nvllm:num_requests_waiting {count}\n"
-                )
-                .unwrap();
-            }
-        });
-        assert_eq!(pressure(&url, 2, true).await, None);
+        let queue = "vllm:num_requests_waiting 1";
+        let free = "vllm:num_requests_waiting 0";
+        let high = "vllm:kv_cache_usage_perc 0.96";
+        let low = "vllm:kv_cache_usage_perc 0.6";
+        let both = format!("{queue}\n{high}");
+        for (first, second, expected) in [
+            (queue, free, None),
+            (high, low, None),
+            (queue, "vllm:num_requests_running 1", Some(queue)),
+            (high, free, Some(high)),
+            (&both, free, Some(high)),
+            (
+                queue,
+                "vllm:num_requests_waiting 0 1\nvllm:generation_tokens_total 8",
+                Some(queue),
+            ),
+            (
+                queue,
+                "vllm:num_requests_running 2",
+                Some("vllm:num_requests_running 2"),
+            ),
+        ] {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/v1", socket.local_addr().unwrap());
+            let replies = [first, second].map(str::to_owned);
+            let (done, read) = std::sync::mpsc::sync_channel(1);
+            std::thread::spawn(move || {
+                for (body, incoming) in replies.into_iter().zip(socket.incoming()) {
+                    let mut conn = incoming.unwrap();
+                    conn.set_read_timeout(Some(ANSWER)).unwrap();
+                    let _ = conn.read(&mut [0; 1024]);
+                    write!(conn, "HTTP/1.0 200 OK\r\n\r\n{body}\n").unwrap();
+                }
+                done.send(()).unwrap();
+            });
+            assert_eq!(
+                pressure(&url, 2, true).await,
+                expected.and_then(|s| load(s, 2)),
+                "{first} then {second}"
+            );
+            read.recv_timeout(ANSWER).unwrap();
+        }
     }
 
     #[tokio::test]
