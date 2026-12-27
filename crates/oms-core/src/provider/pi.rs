@@ -928,6 +928,16 @@ fn parse_gauges(body: &str) -> Option<Load> {
         let Some((name, mut rest)) = line.split_once(['{', ' ', '\t']) else {
             continue;
         };
+        // Ignore histogram buckets and unrelated series before parsing their
+        // labels, exemplars and values. They often dominate the scrape.
+        let counter = COUNTERS.iter().position(|&c| c == name);
+        let counts = match name {
+            "vllm:num_requests_running" => Some(&mut running),
+            "vllm:num_requests_waiting" => Some(&mut waiting),
+            "vllm:kv_cache_usage_perc" => None,
+            _ if counter.is_some() => None,
+            _ => continue,
+        };
         // An OpenMetrics exemplar has its own braces, value and timestamp.
         // Remove it before finding the sample, not at a '#' inside a label.
         if rest.contains('#') {
@@ -968,7 +978,7 @@ fn parse_gauges(body: &str) -> Option<Load> {
                 all.find_map(|[name, value]| (name == wanted).then_some(value))
             })
         };
-        if let Some(i) = COUNTERS.iter().position(|&c| c == name) {
+        if let Some(i) = counter {
             let point = &mut samples.entry(scheduler()).or_default()[i];
             // All legitimate samples are nonnegative.
             *point = Some(
@@ -980,15 +990,12 @@ fn parse_gauges(body: &str) -> Option<Load> {
             );
             continue;
         }
-        let counts = match name {
-            "vllm:num_requests_running" => &mut running,
-            "vllm:num_requests_waiting" => &mut waiting,
-            "vllm:kv_cache_usage_perc" if (0.0..=1.0).contains(&value) => {
+        let Some(counts) = counts else {
+            if (0.0..=1.0).contains(&value) {
                 let value = if value == 0.0 { 0.0 } else { value };
                 out.kv_fraction = Some(out.kv_fraction.map_or(value, |cur| cur.max(value)));
-                continue;
             }
-            _ => continue,
+            continue;
         };
         if let Some(n) = whole(value) {
             // Samples alike in both may be the same requests again, whatever their other
@@ -1533,6 +1540,12 @@ vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
         };
         // A counter exemplar describes one observation, not the sample.
         assert_eq!(parse_gauges("vllm:num_requests_waiting 1#bad"), None);
+        assert_eq!(
+            parse_gauges(
+                "# HELP unrelated\nvllm:time_to_first_token_seconds_bucket{le=\"2\"} 0.99\nother:kv_cache_usage_perc 1"
+            ),
+            None
+        );
         for labels in ["", r#"{engine="0",model_name="a\" # b}"}"#] {
             let scrape = |stamp: &str| {
                 format!(r#"vllm:generation_tokens_total{labels} 45{stamp} # {{trace_id="x"}} 1"#)
