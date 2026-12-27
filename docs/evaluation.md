@@ -1747,6 +1747,17 @@ a new Slurm submission or a measured speedup through verification.
 
 ## When counters and command returns mislead (2026-12-27)
 
+[Pressure confirmations](evidence/pressure-confirm.jsonl) found a queue
+that cleared without a new queue measurement: any valid second scrape,
+even one reporting only running requests, replaced all earlier gauges.
+The core now keeps each positive queue or KV observation for this decision
+unless a fresh value for that gauge replaces it. Automatic choices matched
+the controlled load in 49/84 cases before and 84/84 after. Each arm made
+154 metric reads. Explicit recovery still allowed a local start; a named
+or local-only request never spilled to another provider. These are real
+OMS dispatches between **fake** CLIs with synthetic loopback metrics, not
+an experiment on a busy GPU. The four-worker limit was unchanged.
+
 [Two-engine replay](evidence/engine-reset.jsonl), `oms models --try … --load`:
 one engine's generated count fell from 50 to 1 while the other's rose from
 100 to 200. The old interval used the aggregate gain of 51. It also reported
@@ -1930,6 +1941,16 @@ more. The last page of an oversized inventory previously offered page
 1001, which the reader always rejected. It now reports the size error;
 an incomplete final line no longer passes as a complete entry. These are
 inventory reads, not evidence of which files a reviewer understood.
+
+A review can prepare a different inventory after waiting for a quota reset.
+The first cursor version noticed a replacement but silently read the next
+page in the new list. We reproduced this by moving a byte across a page
+boundary at the same size and mtime, and by replacing the file. The next
+request now asks to restart at page 1 in both cases (12 repetitions). This
+guard only covers the one remembered continuation, not arbitrary readers.
+[Repeating the sweep](evidence/paging-integrated.jsonl) at `c7e57d2d4277`
+retained the saving: 908.17 → 159.73 ms for 100,000 entries. At 524 entries
+it was still slightly slower, 0.949 → 0.963 ms.
 
 ### Listing files for read-only AGY
 

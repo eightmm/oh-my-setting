@@ -470,6 +470,18 @@ one warmup and 21 alternating pairs. CPU from `/proc/PID/stat` can round
 short intervals to zero. `read_bytes` is the controller's `rchar` delta,
 including RPC reads, **not** physical disk traffic. `peak_bytes` samples
 controller RSS; sweep elapsed time includes the Python client.
+[Restart guard](paging-integrated.jsonl) repeats the page and sweep pairs
+with `c7e57d2d4277`, including the first-admission changes in #1201.
+
+[Pressure](pressure-confirm.jsonl) is a separate comparison of `d06e7e39d52b`
+and `05806812851c`, debug CLI RPC, synthetic Pi catalog, loopback `/metrics`
+and fake Pi and Codex. A successful local fixture run preceded 12 automatic
+`fast` conditions repeated seven times per build. Queue 2 → 0 and KV 98%
+→ 30% signal recovery. Missing, stale or only partially cleared readings
+do not. `hard_cap` uses four running requests and needs no confirmation.
+`delay_ms` is the median gap between scrapes when two were called for.
+Two additional constrained cases per build used a persistent queue and
+one-second limits. No physical device data, model traffic or GPU allocation.
 
 [Terminal latency](terminal-latency.jsonl) used the pinned Pi in a 166×55
 PTY under `bwrap --unshare-all`, a new temporary home each time, fake
