@@ -1,0 +1,15 @@
+candidate,pair,arm,target,proposed,matched,requests,input,cached,write,output
+bbe65f1a9b99,0,baseline,oms_agents,oms_agents,True,1,1875,0,0,112
+bbe65f1a9b99,0,candidate,oms_agents,oms_agents,True,1,1330,0,0,116
+bbe65f1a9b99,1,candidate,oms_changes,none,False,1,1327,0,0,82
+bbe65f1a9b99,1,baseline,oms_changes,none,False,1,1873,1664,0,63
+bbe65f1a9b99,2,baseline,oms_goal,tool_search / oms_goal,True,2,6584,1881,0,107
+bbe65f1a9b99,2,candidate,oms_goal,tool_search / oms_goal,True,2,4391,1869,0,68
+bbe65f1a9b99,3,candidate,oms_handoff,tool_search / oms_handoff,True,2,4170,1872,0,120
+bbe65f1a9b99,3,baseline,oms_handoff,tool_search / oms_handoff,True,2,6594,1883,0,197
+bbe65f1a9b99,4,baseline,oms_memory,tool_search / oms_memory,True,2,4315,1857,0,38
+bbe65f1a9b99,4,candidate,oms_memory,tool_search / oms_memory,True,2,3760,1846,0,38
+bbe65f1a9b99,5,candidate,oms_team,tool_search / oms_team,True,2,4590,1872,0,118
+bbe65f1a9b99,5,baseline,oms_team,tool_search / oms_team,True,2,6592,1882,0,108
+bbe65f1a9b99,6,baseline,oms_schedule,tool_search / bash,False,2,6524,1850,0,73
+bbe65f1a9b99,6,candidate,oms_schedule,tool_search / bash,False,2,3986,1837,0,65

@@ -299,6 +299,12 @@ single matching tool and action within four requests. A failed attempt is not
 replaced. Usage columns sum reported replies **only**; `reported < requests`
 means the complete cost is unknown. Neither CSV measures production traffic.
 
+[Deferred first actions](deferred-first.csv) uses the same selection rule,
+with seven new Korean prompts written independently after candidate freeze.
+Two more blocks were planned but not run. `none` means no tool proposal.
+Both arms ran with verified subscription access and the same selection guard:
+only discovery could execute; no workers, edits or reminders were allowed.
+
 [Discovery terms](discovery-terms.csv) reuses the shell-card selection set.
 These are development prompts now. The first build ran all 21 pairs; the
 second stopped after seven because the required score had become impossible.
@@ -362,6 +368,16 @@ on the three arms, with local identifiers removed. The two series use different
 candidate revisions. See [measurement limits](../evaluation.md#repeated-summaries-and-actual-worker-overlap-2026-12-27).
 
 ## Reusing a reported location
+
+[Checkout replay](citation-copy.jsonl) uses two release controllers, separate
+synthetic Git checkouts, one accepted fake review per request root (an `ask`),
+and the same two filenames for the following delegates. For each condition
+we alternated the launch order, discarded two warmups, then measured 21
+`agent.run` through `agent.wait` calls per build. Times are milliseconds;
+`hints` counts only forwarded locations. `converted` and `external-edit`
+keep the ignored file, but the latter removes the CRLF rule and replaces the
+tracked source while preserving size and mtime. Prompt sizes are bytes sent
+to a fake CLI, not token counts. No live inference.
 
 [Three alternating pairs](citation.csv), not autonomous decisions or B8 cells.
 For each arm a fresh `oms serve` ran two read-only calls in the same session,

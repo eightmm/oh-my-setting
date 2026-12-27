@@ -3,6 +3,7 @@
 use super::{Call, Manager, lock};
 use crate::types::{Action, Mode, RunRecord, RunStatus, Verdict};
 use crate::workspace;
+use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -48,7 +49,10 @@ fn version(cwd: &Path, place: &str) -> Option<Version> {
         }
         metadata = Some(stat);
     }
-    let m = metadata?;
+    stamp(&metadata?)
+}
+
+fn stamp(m: &std::fs::Metadata) -> Option<Version> {
     let changed = SystemTime::UNIX_EPOCH.checked_add(Duration::new(
         m.ctime().try_into().ok()?,
         m.ctime_nsec().try_into().ok()?,
@@ -58,6 +62,31 @@ fn version(cwd: &Path, place: &str) -> Option<Version> {
         inode: m.ino(),
         changed,
     })
+}
+
+// A Git copy may omit ignored files or convert their contents. Only compare
+// the short list of candidate source files, never retain or send their bytes.
+fn same_copy(cwd: &Path, copy: &Path, file: &str, source: &Version) -> Option<bool> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    const MAX: u64 = 64 << 10;
+    let bytes = |dir: &Path, original: Option<&Version>| {
+        let flags =
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let mut fd = open(dir, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+        for part in file.split('/') {
+            fd = openat(&fd, part, flags, Mode::empty()).ok()?;
+        }
+        let f = std::fs::File::from(fd);
+        let meta = f.metadata().ok()?;
+        let expected = stamp(&meta)?;
+        if original.is_some_and(|v| v != &expected) || meta.len() > MAX {
+            return None;
+        }
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        (&f).take(MAX + 1).read_to_end(&mut data).ok()?;
+        (data.len() as u64 == meta.len() && stamp(&f.metadata().ok()?)? == expected).then_some(data)
+    };
+    Some(bytes(copy, None)? == bytes(cwd, Some(source))?)
 }
 
 // Explicit code references only. Never propagate text from an earlier
@@ -204,7 +233,11 @@ impl Manager {
 
     // Keep independent opinions, reviews, verifications, group members and
     // follow-ups with their own context free of prior conclusions.
-    pub(super) fn relevant_locations(&self, call: &Call<'_>) -> Option<Vec<String>> {
+    pub(super) async fn relevant_locations(
+        &self,
+        call: &Call<'_>,
+        worker: &Path,
+    ) -> Option<Vec<String>> {
         let req = call.req;
         let root = req.request_root.as_ref()?;
         let session = req.session.as_ref()?;
@@ -225,6 +258,7 @@ impl Manager {
             return None;
         }
         let mut cited = Vec::new();
+        let mut versions = std::collections::HashMap::new();
         let cwd = Path::new(&req.cwd);
         let words = |c: char| !c.is_alphanumeric() && !"_./+-".contains(c);
         let wanted = req
@@ -282,6 +316,16 @@ impl Manager {
                     && !cited.contains(place)
                     && version(cwd, place).as_ref() == Some(stamp)
                 {
+                    if worker != cwd {
+                        let (name, _) = place.rsplit_once(':')?;
+                        if versions
+                            .entry(name.to_owned())
+                            .or_insert_with(|| stamp.clone())
+                            != stamp
+                        {
+                            return None; // changed between two checks of the same file
+                        }
+                    }
                     cited.push(place.clone());
                     if cited.len() == 6 {
                         break;
@@ -291,6 +335,19 @@ impl Manager {
             if cited.len() == 6 {
                 break;
             }
+        }
+        if !versions.is_empty() {
+            let (cwd, worker) = (cwd.to_owned(), worker.to_owned());
+            cited = crate::blocking(move || {
+                versions.retain(|file, stamp| same_copy(&cwd, &worker, file, stamp) == Some(true));
+                cited.retain(|p| {
+                    p.rsplit_once(':')
+                        .is_some_and(|(file, _)| versions.contains_key(file))
+                });
+                Ok(cited)
+            })
+            .await
+            .ok()?;
         }
         (!cited.is_empty()).then_some(cited)
     }
