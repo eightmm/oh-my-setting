@@ -680,6 +680,12 @@ be observed:
    For this comparison, an effort suffix on a Gemini or versioned Claude slug
    does not change the model. Dotted and dashed Claude versions and their date
    stamps follow the served-model check. Provider-qualified names stay distinct.
+   New rows keep the selection separately when the served model is missing,
+   unsafe to record or ambiguous (for example, a `[1m]` request with just the
+   base model reported). They count toward route costs and admission estimates,
+   not ranking or shadow evidence. A different reported release is still its
+   own model. Old rows did not distinguish a selection from a provider report;
+   their original attribution is retained, not independently confirmed.
    The smoothed adoption estimate below ranks 75% or more before 50–74%,
    then below 50%. These thresholds are conservative
    defaults, not a measured prediction of quality.

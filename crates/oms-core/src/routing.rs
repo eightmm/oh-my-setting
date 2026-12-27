@@ -2492,6 +2492,7 @@ mod tests {
                 let mut run = RunRecord::new(id, w.action, w.mode, "task".into(), "/tmp".into());
                 run.provider = Some(choice.provider.clone());
                 run.model = Some(choice.model.id.clone());
+                run.served_model = run.model.clone();
                 run.status = RunStatus::Succeeded;
                 run.finished_at = Some(run.created_at);
                 usage::ran(&store, &run, &choice.provider);
@@ -2523,6 +2524,42 @@ mod tests {
         run.finished_at = Some(run.created_at);
         usage::ran(&store, &run, "claude");
         assert!(usage::costs(&fresh()).contains_key(&choice.route_key(&s)));
+        // A requested large window and a base-only report do not establish
+        // which variant served. Don't poison either outcome history.
+        let plain = choice.route_key(&s);
+        let large = (plain.0.clone(), format!("{}[1m]", plain.1), None);
+        run.model = Some(large.1.clone());
+        for n in 0..8 {
+            run.id = format!("ambiguous-{n}");
+            usage::ran(&store, &run, "claude");
+            usage::judged(&store, &run.id, Verdict::Rejected);
+        }
+        assert!(usage::outcomes(&fresh()).is_empty());
+        assert_eq!(usage::evidence(&fresh(), None)[&plain].runs, 1);
+        for (id, name) in [
+            ("absent", None),
+            ("unsafe", Some("/private/model")),
+            ("confirmed", Some(large.1.as_str())),
+        ] {
+            run.id = id.into();
+            run.served_model = name.map(String::from);
+            usage::ran(&store, &run, "claude");
+            usage::judged(&store, id, Verdict::Accepted);
+        }
+        let scores = usage::outcomes(&fresh());
+        assert_eq!(scores.len(), 1);
+        assert_eq!((scores[&large].of, scores[&large].yes), (1, 1));
+        run.id = "another".into();
+        run.served_model = Some("claude-sonnet-8-1".into());
+        usage::ran(&store, &run, "claude");
+        usage::judged(&store, &run.id, Verdict::Rejected);
+        let other = (plain.0, "claude-sonnet-8-1".into(), None);
+        assert_eq!(usage::outcomes(&fresh())[&other].of, 1);
+        assert!(
+            !std::fs::read_to_string(store.usage().join("runs.jsonl"))
+                .unwrap()
+                .contains("/private/")
+        );
         let _ = std::fs::remove_dir_all(top);
     }
 

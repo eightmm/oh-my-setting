@@ -72,7 +72,11 @@ pub(crate) fn outcome_key(id: &str) -> String {
 
 /// A selector like `auto` is not an underlying model reported by a CLI.
 pub(crate) fn identity(run: &crate::types::RunRecord) -> Option<String> {
-    let name = normalize(run.served_model.as_deref().or(run.model.as_deref())?);
+    specific(run.served_model.as_deref().or(run.model.as_deref())?)
+}
+
+pub(crate) fn specific(id: &str) -> Option<String> {
+    let name = normalize(id);
     (!matches!(name.as_str(), "" | "auto" | "default" | "unknown")).then_some(name)
 }
 
