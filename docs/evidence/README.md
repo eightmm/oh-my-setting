@@ -853,6 +853,33 @@ for kind in plain many-kinds mixed reordered; do
 done
 ```
 
+## Filtering command history
+
+[80 CLI queries](command-history.jsonl), `12947db90d13` and `3cad79bd912e`:
+four alternating pairs per case in a temporary Git repo, fake SSH, no model
+or real scheduler. `example` is the zero-based fixture index, not a job ID.
+First run the same line five times creating `out/$OMS_RUN/result.json` with
+`1`, then once with `2`. Require that file. Keep the first four successful;
+set record 4 to exit 9. Run `oms jobs --machine lab --local --cpus 1 --json`.
+Use `--command` on the candidate except for the `default` control. The old
+CLI has no such option. `match` compares example, latest failure state and
+exit, and transfer sample count against the requested scope, **not** the old
+CLI's intended behavior. Each query has its own Git and fake SSH counters.
+
+`failed` looks through the unrelated run and preserves the failure while
+showing sample 3 and four successful transfers. `unrelated` asks for the
+sixth command. Vary the current tree, results cap, host of record 4, or ask
+for an unseen command. Replay the latest matching exit as cancelled despite
+code zero, lost or never started. No new runs or marker file were produced.
+For comparison the [first implementation](command-snapshot.jsonl) tried seven
+of these cases, without the last three, and built a full snapshot on every
+filtered query. Do not pool rows from different builds. Run the regressions:
+
+```sh
+cargo test -p oms-cli --test it -- remote::placement_ remote::clean_history
+(cd extensions/pi && node --test --test-name-pattern='a job on a cluster is seen' tests/runs.test.ts)
+```
+
 ## Subsecond placement observations
 
 [60 CLI measurements](placement-ms.jsonl): `12947db90d13` vs `278a6151c4ec`,
