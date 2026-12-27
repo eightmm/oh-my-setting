@@ -314,6 +314,9 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
     let untracked = new;
     let (secret_new, new): (Vec<&str>, Vec<&str>) = untracked.lines().partition(|n| private(n));
     hidden.extend(secret_new);
+    let mut seen = HashSet::new();
+    hidden.retain(|name| seen.insert(*name));
+    let excluded_path = |line: &str| line.split('\t').skip(1).any(|name| seen.contains(name));
     let mut skip: Vec<OsString> = vec!["--".into()];
     for name in &hidden {
         let mut spec = OsString::from(":(top,literal,exclude)");
@@ -321,24 +324,51 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
         skip.push(spec);
     }
     let range: Vec<OsString> = range.iter().map(OsString::from).collect();
-    let args = |what: &[&str]| -> Vec<OsString> {
-        let mut all: Vec<OsString> = plain(what).into_iter().map(Into::into).collect();
-        // A submodule's own changes would show its files, secrets and all.
-        all.push("--submodule=short".into());
-        all.extend(range.iter().cloned());
-        all.extend(skip.iter().cloned());
-        all
+    let show = async |format: &str| -> Result<String> {
+        let what = [
+            "diff",
+            format,
+            "--find-renames",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            // A submodule's own changes would show its files, secrets and all.
+            "--submodule=short",
+        ];
+        // Live paths may change after screening. Ask the same Git process
+        // for its path list, with the exact quoting used by --name-status.
+        let flags = if upto.is_none() {
+            [&what[..], &["--raw"]].concat()
+        } else {
+            plain(&what)
+        };
+        let mut args: Vec<OsString> = flags.into_iter().map(Into::into).collect();
+        args.extend(range.iter().chain(&skip).cloned());
+        let (mut output, _) = git_full(&root, &args, &[], Vec::new()).await?;
+        if upto.is_none() {
+            // One raw record per change, then the patch or stat. Compare
+            // status and *all* paths, including both sides of a rename.
+            let changed =
+                || Failure::invalid("review paths changed after screening; retry the review");
+            let mut rest = output.as_str();
+            for name in names.lines().filter(|line| !excluded_path(line)) {
+                let (line, tail) = rest.split_once('\n').ok_or_else(changed)?;
+                if !line.starts_with(':') || line.splitn(5, ' ').nth(4) != Some(name) {
+                    return Err(changed());
+                }
+                rest = tail;
+            }
+            if rest.starts_with(':') {
+                return Err(changed());
+            }
+            let rest = rest.strip_prefix('\n').unwrap_or(rest);
+            output.drain(..output.len() - rest.len());
+        }
+        Ok(output)
     };
-    let show = [
-        "diff",
-        "--find-renames",
-        "--no-ext-diff",
-        "--no-textconv",
-        "--no-color",
-    ];
-    let shown = git_full(&root, &args(&show), &[], Vec::new()).await;
+    let shown = show("--patch").await;
     let huge = matches!(&shown, Err(e) if e.kind == FailureKind::MalformedOutput);
-    let mut diff = if huge { String::new() } else { shown?.0 };
+    let mut diff = if huge { String::new() } else { shown? };
     // Keep edits beyond the prompt cutoff distinct for live review admission; one
     // that cannot be read counts as new each time.
     let full = match huge {
@@ -348,8 +378,7 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
     let mut ranges;
     let mut cutoff = String::new();
     if full.is_some() {
-        let stat = args(&[&show[..], &["--stat=1000"]].concat());
-        let stat = git_full(&root, &stat, &[], Vec::new()).await?.0;
+        let stat = show("--stat=1000").await?;
         let preview = scrub::head(&stat, 16 * 1024);
         let truncated = if preview.len() < stat.len() {
             " (cut)"
@@ -396,8 +425,6 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
         text.push_str("\nUntracked files (read them directly):\n");
         text.push_str(crate::scrub::head(&(new.join("\n") + "\n"), 8 * 1024));
     }
-    let mut seen = HashSet::new();
-    hidden.retain(|name| seen.insert(*name));
     text.push_str(&secret_note(&hidden));
 
     // Keep file evidence outside the prompt and the run record. It remains
@@ -412,8 +439,10 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
     };
     let mut ranges = ranges.into_iter();
     for line in names.lines() {
-        if line.split('\t').skip(1).any(|name| seen.contains(name)) {
+        if excluded_path(line) {
             record("private", line);
+        } else if line.starts_with("U\t") {
+            record("unreviewed", line);
         } else if let Some(mut hunks) = ranges.next() {
             // Git emits a deletion and an addition for a single T in
             // --name-status. Neither half belongs to the following path.
