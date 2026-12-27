@@ -1363,6 +1363,40 @@ files; it is 47 ms in this repository and 84 ms with 20,000 files. The list in w
 returns grew from 1,008 to 1,395 characters for ten runs, and from 1,022 to 1,409 for a hundred, as
 ten are named and the rest counted; the how-to before it grew from 867 to 1,189.
 
+## Idle agent and collection queries (2026-12-27)
+
+New reference `f65c351f05a9`, distinct from the December 26 comparison.
+The Agent Hub previously issued 61 `agent.list` requests in a simulated
+minute on the empty agents tab (including opening). The regression now
+observes 8–12. Unchanged idle lists wait 1, 2, 4, then at most 8 seconds;
+local start and completion notices still wake the list immediately. An
+external process sends no such notice, so the worst idle discovery interval
+increases to 8 s. Active runs still use 1 s. This is a mock clock test,
+not an idle CPU measurement. `tool_search` and read-only LSP calls no
+longer ask the HUD to inspect the working tree. Apply, undo, shell and
+unrecognized tools can still change it.
+
+[Phase-query measurements](evidence/idle-collection.jsonl) compare two
+Linux debug builds, not release performance. Four fake SSH hosts each ran
+five small commands. After successful collection, remove the required file
+from each local copy, leave 12 partial files, and clear the read markers.
+Query the same repository over `machines.status` while the receipts are
+still within backoff, then mark all 20 read and repeat. Both arms returned
+all 20 IDs and did no SSH during measurement. Alternate order, discard three
+warmups per arm, retain 21 timings, use nearest-rank p95. Syscall counts
+come from a separate `strace -f` launch, initialize and one query. No
+scheduler, model, credentials or real remote equipment were involved.
+
+| State | Build | p50 / p95 ms | openat | statx | read | getdents64 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Retry not due | reference | 59.12 / 85.40 | 6096 | 19989 | 2876 | 9270 |
+| Retry not due | `f1f56fa46cfa` | 8.05 / 10.29 | 191 | 249 | 316 | 20 |
+| Acknowledged | reference | 40.96 / 43.80 | 2132 | 6729 | 1116 | 3102 |
+| Acknowledged | `f1f56fa46cfa` | 7.47 / 7.78 | 171 | 189 | 276 | 20 |
+
+This measures avoided scans, not faster transfers. The run and project
+locks, capacity check at transfer and per-attempt validation still apply.
+
 ## Retaining worker history for routing
 
 On 2026-12-26, `scripts/route-bench.py --baseline OLD --candidate NEW --repeats N`

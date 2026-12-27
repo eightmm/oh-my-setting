@@ -17,8 +17,8 @@ const FEW = 6;
 const MANY = 40;
 
 /** Tools that change no file of the user. Any other one may, a shell above all; of the language servers' only these. */
-const HARMLESS =
-	/^(read|grep|find|ls|tool_search|oms_(agents|status|changes|handoff|machines|goal)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
+export const HARMLESS =
+	/^(read|grep|find|ls|tool_search|oms_(agents|status|handoff|machines|goal)|lsp_(status|hover|signature_help|diagnostics|workspace_diagnostics|goto_[a-z_]+|find_references|(document|workspace)_symbols|(incoming|outgoing)_calls))$/;
 
 export function changes(pi: ExtensionAPI, core: Core) {
 	/** For a batch, which parts its patch holds and which it leaves out: it is never silently partial. */
@@ -91,7 +91,8 @@ export function changes(pi: ExtensionAPI, core: Core) {
 		if (event.messageType !== "custom") label = event.prompt;
 	});
 	pi.on("tool_call", async (event, ctx) => {
-		if (!applies(ctx) || HARMLESS.test(event.toolName)) return;
+		// Apply/undo can change files, but the core records them itself.
+		if (!applies(ctx) || event.toolName === "oms_changes" || HARMLESS.test(event.toolName)) return;
 		await settling;
 		if (before === undefined) before = await start(ctx);
 		const path = (event.input as { path?: unknown } | undefined)?.path;

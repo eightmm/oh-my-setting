@@ -873,65 +873,85 @@ pub async fn work(
     let of = |r: &Record| r.place == place && one.is_none_or(|name| name == r.machine);
     let age = if now { PACE / 6 } else { PACE };
     // One of another device than the machine is now stays as it was last seen.
-    let there = |r: &Record| {
-        let machine = cfg.machines.get(&r.machine);
-        machine.is_some_and(|m| Link::new(store, &r.machine, m).holds(r))
-    };
-    // Whether anything lives there, or only results are to come.
+    let mut all = records(store);
     let mut names = std::collections::BTreeMap::new();
-    for r in records(store).into_iter().filter(|r| of(r) && there(r)) {
-        if r.live() || fetch::owed(store, &r).is_some() {
-            *names.entry(r.machine.clone()).or_insert(false) |= r.live();
-        }
-    }
-    let mut looks = Vec::new();
-    for (name, live) in names {
-        let Some(machine) = cfg.machines.get(&name) else {
+    let mut next_look = None;
+    for r in all.iter().filter(|r| of(r)) {
+        let Some(machine) = cfg.machines.get(&r.machine) else {
             continue;
         };
-        if machine.enabled {
-            let (store, machine) = (store.clone(), machine.clone());
-            let (place, cwd) = (place.to_string(), cwd.to_path_buf());
-            looks.push(tokio::spawn(async move {
-                let link = Link::new(&store, &name, &machine);
-                let mut next = None;
-                if live {
-                    resume(&store, &name, &place, &cwd, age).await;
-                    let reading = look(&link, false, age).await.ok();
-                    let pause = reading.as_ref().and_then(|r| r.retry_secs());
-                    next = Some(pause.unwrap_or(PACE));
-                    if reading.is_none_or(|r| r.error.is_some()) {
-                        return next;
-                    }
-                }
-                // Also of what another look, project or command found ended.
-                let ours = records(&store).into_iter();
-                for mut record in ours.filter(|r| r.place == place && r.machine == name) {
-                    if fetch::owed(&store, &record) == Some(0) && link.holds(&record) {
-                        // Nobody has seen its output for that.
-                        let quiet = &mut |_: Event| {};
-                        if let Ok(sure) = again(&link, &mut record, quiet).await {
-                            finish(&link, &record, false, sure, quiet).await;
-                        }
-                    }
-                    let wait = fetch::owed(&store, &record).map(|secs| secs.max(PACE / 6));
-                    next = next.into_iter().chain(wait).min();
-                }
-                next
-            }));
+        if !machine.enabled || !Link::new(store, &r.machine, machine).holds(r) {
+            continue;
         }
+        if !r.live() {
+            let Some(delay) = fetch::retry_in(store, r) else {
+                continue;
+            };
+            if delay > 0 {
+                next_look = next_look.into_iter().chain([delay.max(PACE / 6)]).min();
+                continue;
+            }
+        }
+        let (_, live, ids) = names
+            .entry(r.machine.clone())
+            .or_insert_with(|| (machine.clone(), false, Vec::new()));
+        *live |= r.live();
+        ids.push(r.id.clone());
+    }
+    let mut looks = Vec::new();
+    for (name, (machine, live, ids)) in names {
+        let store = store.clone();
+        let (place, cwd) = (place.to_string(), cwd.to_path_buf());
+        looks.push(tokio::spawn(async move {
+            let link = Link::new(&store, &name, &machine);
+            let mut next = None;
+            if live {
+                resume(&store, &name, &place, &cwd, age).await;
+                let reading = look(&link, false, age).await.ok();
+                let pause = reading.as_ref().and_then(|r| r.retry_secs());
+                next = Some(pause.unwrap_or(PACE));
+                if reading.is_none_or(|r| r.error.is_some()) {
+                    return next;
+                }
+            }
+            // Refresh just the affected records after a look or requeue.
+            for id in ids {
+                let Ok(mut record) = load(&store, &id) else {
+                    continue;
+                };
+                if record.place != place || record.machine != name || !link.holds(&record) {
+                    continue;
+                }
+                let mut wait = fetch::owed(&store, &record);
+                if wait == Some(0) {
+                    // Nobody has seen its output for that.
+                    let quiet = &mut |_: Event| {};
+                    if let Ok(sure) = again(&link, &mut record, quiet).await {
+                        finish(&link, &record, false, sure, quiet).await;
+                        wait = fetch::retry_in(&store, &record);
+                    }
+                }
+                next = next
+                    .into_iter()
+                    .chain(wait.map(|secs| secs.max(PACE / 6)))
+                    .min();
+            }
+            next
+        }));
     }
     let until = Instant::now() + SOON;
-    let mut again = None;
+    let changed = !looks.is_empty();
     for look in looks {
         let pause = match tokio::time::timeout_at(until, look).await {
             Ok(pause) => pause.unwrap_or(Some(PACE)),
             Err(_) => Some(SOON.as_secs() as i64),
         };
-        again = again.into_iter().chain(pause).min();
+        next_look = next_look.into_iter().chain(pause).min();
     }
     let recent = crate::now() - 86_400;
-    let mut all = records(store);
+    if changed {
+        all = records(store);
+    }
     all.retain(|r| of(r) && (r.live() || r.seen_at > recent));
     // What lives, the newest first; then what ended, the last one first.
     all.sort_by_key(|r| {
@@ -941,7 +961,7 @@ pub async fn work(
         )
     });
     all.truncate(MOST_ROWS);
-    (all, again)
+    (all, next_look)
 }
 
 /// Waits for the end of a job and gives the last part of its output. False when that

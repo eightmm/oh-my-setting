@@ -155,8 +155,13 @@ export function facts(run: Run, whole = false): string {
 	// A selected model is not evidence of what the provider actually ran.
 	// Show both IDs as reported; prefixes and date aliases are not equivalence.
 	if (run.action !== "job") {
-		if (run.model) out.push(`Selected model: ${run.model}`);
-		if (run.served_model || (!isLive(run) && run.model)) out.push(`Provider-reported model: ${run.served_model || "not reported"}`);
+		if (run.model && run.action !== "remote" && run.model === run.served_model && !run.served_mismatch) {
+			// The header already names the selected model.
+			out.push("Provider confirmed the selected model.");
+		} else {
+			if (run.model) out.push(`Selected model: ${run.model}`);
+			if (run.served_model || (!isLive(run) && run.model)) out.push(`Provider-reported model: ${run.served_model || "not reported"}`);
+		}
 		if (run.served_note) {
 			out.push(run.served_mismatch ? `WARNING: ${run.served_note}. It does not count as a success of the requested model.` : `Note: ${run.served_note}.`);
 		}
