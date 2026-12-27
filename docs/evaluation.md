@@ -1613,6 +1613,21 @@ were not submitted. These are proposed calls, not completed operations.
 
 ## Ledger rotation and recovery (2026-12-27)
 
+### A credit-only retry can leave both token counts unchanged
+
+`usage/request.rs::reported` used the terminal snapshot when it had at
+least as many input and output tokens as the retained attempts. That could
+lose a retry's credits or hide a missing side. It now preserves the larger
+observed credit subtotal (not their sum) and carries forward incomplete
+sides even at equal counts. Neither credits nor an incomplete side become
+a token estimate. This cannot reconstruct discarded attempts.
+
+[Replay](evidence/retry-sides.jsonl) on `12947db90d13` and `69440b6ce2b7`:
+40 incorrect reports in 64 synthetic cases fell to zero. Separate CLI
+and RPC views agreed. Summary p50/p95 rose from 3.50/6.17 to 4.18/7.09 ms;
+this is an accounting correction, not a performance win. Reverting the
+change requires no ledger migration but loses the extra observations.
+
 ### Conflicting copies of one receipt
 
 In a [two-process replay](evidence/duplicate-turn.jsonl), a 20-token
