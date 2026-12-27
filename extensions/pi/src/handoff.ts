@@ -10,6 +10,7 @@ import * as format from "./format.ts";
 import { allowed, describe, inspect } from "./main.ts";
 import type { MainPolicy, Run } from "./protocol.ts";
 import { repository, uncommitted } from "./status.ts";
+import type { meter } from "./usage.ts";
 
 type Model = NonNullable<ExtensionContext["model"]>;
 
@@ -20,7 +21,7 @@ const PARTS = ["goal", "constraints", "done", "verified", "remaining", "proposed
 const LABELS: Partial<Record<(typeof PARTS)[number], string>> = { remaining: "Asked and not finished", proposed: "Proposed, not approved by the user" };
 
 export interface HandoffHost {
-	usage: { root(): string | undefined; inherit(id: string): void };
+	usage: Pick<ReturnType<typeof meter>, "handoff" | "inherit">;
 	core: Pick<Core, "call" | "policy">;
 	sessionGuard: SessionGuard;
 	onBranch(session: string): Run[];
@@ -34,7 +35,7 @@ export interface HandoffHost {
 
 /** What the old session leaves to the new one. Pi builds the extension anew for it. */
 interface Handed {
-	request_root?: string;
+	usage: ReturnType<HandoffHost["usage"]["handoff"]>;
 	model: Pick<Model, "provider" | "id">;
 	thinking: ExtensionContext["thinkingLevel"];
 	runs: string[];
@@ -247,7 +248,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 					file ? `Earlier session, only if something is missing: ${file}` : "The earlier session was not saved.",
 				].join("\n");
 				const same = ctx.model && name(ctx.model) === name(model);
-				const handed: Handed = { request_root: host.usage.root(), model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id), from: { session: here, goal } };
+				const handed: Handed = { usage: host.usage.handoff(), model, thinking: same ? ctx.thinkingLevel : undefined, runs: runs.map((r) => r.id), from: { session: here, goal } };
 				shelf[HANDED] = handed;
 				const { cancelled } = await ctx.newSession({
 					...(file ? { parentSession: file } : {}),
@@ -302,7 +303,7 @@ export function handoff(pi: ExtensionAPI, host: HandoffHost) {
 					if (handed.expected) ctx.ui.notify("The brief did not arrive unchanged on the chosen model. The earlier session keeps its goal and agents.", "warning");
 					return;
 				}
-				if (handed.request_root) host.usage.inherit(handed.request_root);
+				if (handed.usage) host.usage.inherit(handed.usage);
 				for (const run of handed.runs) host.give(run, here);
 				landing = true;
 			};

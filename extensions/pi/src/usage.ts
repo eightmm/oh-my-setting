@@ -38,6 +38,10 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let answered = false;
 	let initial: boolean | undefined;
 	const root = () => core.requestUsage ? current : undefined;
+	const incomplete = () => !!current && (failed.size >= maxFailures || failed.has(current) || [...pending.values()].includes(current));
+	function gap(id: string) {
+		if (failed.size < maxFailures) failed.add(id);
+	}
 	function begin() {
 		budget = undefined;
 		fromResult = answered = false;
@@ -98,7 +102,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		budget = undefined;
 		if (!request_root || (core.started && core.protocol !== undefined && !core.requestUsage)) return false;
 		if (!entry) {
-			if (failed.size < maxFailures) failed.add(request_root);
+			gap(request_root);
 			return false;
 		}
 		const id = createHash("sha256").update(ctx.sessionManager.getSessionId()).update(":").update(entry).digest("hex").slice(0, 32);
@@ -121,7 +125,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		pending.set(write, request_root);
 		void write.then(ok => {
 			pending.delete(write);
-			if (!ok && failed.size < maxFailures) failed.add(request_root);
+			if (!ok) gap(request_root);
 		});
 		const saved = await within(750, write);
 		if (!saved && !warned && (core.requestUsage || (core.started && core.protocol === undefined))) {
@@ -214,8 +218,14 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	});
 	return {
 		root, beforeWorker,
-		budget: () => current && failed.size < maxFailures && !failed.has(current) && ![...pending.values()].includes(current) ? budget : undefined,
+		budget: () => current && !incomplete() ? budget : undefined,
 		recent: () => core.requestUsage ? previous ?? current : undefined,
-		inherit: (id: string) => { current = id; initial = false; },
+		// A new session cannot wait on the old controller's outstanding writes.
+		handoff: () => current && { id: current, incomplete: incomplete() },
+		inherit: ({ id, incomplete }: { id: string; incomplete: boolean }) => {
+			current = id;
+			initial = false;
+			if (incomplete) gap(id);
+		},
 	};
 }
