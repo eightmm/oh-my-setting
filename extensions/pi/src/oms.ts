@@ -640,7 +640,7 @@ export default function oms(pi: ExtensionAPI): void {
 				effort,
 				profile,
 				...(requirements !== undefined ? { requirements } : {}),
-				...(action === "verify" ? { of: id } : { continue_run: id }),
+				...(action === "verify" ? { of: id } : { continue_run: id, after_success: id && live.has(id) ? true : undefined }),
 				base: since,
 				mode: write === undefined ? undefined : write ? "write" : "read_only",
 				...(verify !== undefined ? { verify } : {}),

@@ -133,6 +133,35 @@ run("a follow-up reaches a working claude at once and waits for another one", as
 	assert.ok(!delayed.mock.calls.some(({ arguments: [method] }) => method === "agent.wait"), "an already parked run needs no wait slot");
 });
 
+run("a cancellation between steering and fallback never resumes the cancelled writer", async (r) => {
+	const write = { action: "delegate", write: true, background: true };
+	const { id } = (await r.tool("oms_agents", { ...write, task: "FAKE=gate", provider: "codex" })).details;
+	await until("writer works", () => existsSync(join(r.home, "task.codex")));
+	const call = Core.prototype.call;
+	let stopped = false;
+	const race = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+		const reply = await call.apply(this, args);
+		if (args[0] === "agent.steer") {
+			await this.call("agent.cancel", { id });
+			const { run } = await this.call("agent.wait", { id });
+			assert.equal(run.status, "cancelled");
+			stopped = true;
+		}
+		return reply;
+	});
+	try {
+		await assert.rejects(r.tool("oms_agents", { ...write, task: "follow while live", id }), /ended without a result/);
+		assert.ok(stopped);
+		assert.equal(r.calls().length, 1);
+	} finally { race.mock.restore(); }
+	// An explicit decision after the cancellation is a different request.
+	const ended = await r.tool("oms_agents", { action: "result", id });
+	assert.equal(ended.details.run.status, "cancelled");
+	const next = await r.tool("oms_agents", { ...write, task: "explicitly continue", id });
+	assert.equal(next.details.run.continues, id);
+	await until("second result", () => r.calls().length === 2);
+});
+
 run("a follow-up to a write run that still works is told to it, or refused with the reason", async (r) => {
 	const write = { action: "delegate", write: true, background: true };
 	const start = async (provider: string, task: string) => {

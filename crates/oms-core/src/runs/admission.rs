@@ -78,6 +78,9 @@ impl Manager {
             )));
         }
         let parked = restart.as_ref().map(|r| r.parked);
+        if req.after_success && req.continue_run.is_none() {
+            return Err(Failure::invalid("after_success needs continue_run"));
+        }
         let cwd = crate::directory(&req.cwd)?;
         req.cwd = cwd.display().to_string();
         self.author_of(&mut req).await?;
@@ -494,6 +497,20 @@ impl Manager {
         me: Option<&str>,
     ) -> Result<Resume> {
         let mut old = self.get(id)?;
+        // A follow-up requested while the worker was running must not turn
+        // into a request to recover a failed/cancelled worker's files.
+        if (me.is_some() || req.after_success)
+            && !old.status.is_live()
+            && old.status != RunStatus::Succeeded
+        {
+            let kind = match old.status {
+                RunStatus::Cancelled => FailureKind::Cancelled,
+                _ => FailureKind::InvalidRequest,
+            };
+            let why = old.error.map_or("no result".into(), |e| e.to_string());
+            let text = format!("not started, because {id} ended without a result: {why}");
+            return Err(Failure::new(kind, text));
+        }
         if old.request_root.is_some() {
             req.request_root.clone_from(&old.request_root);
         }
@@ -617,16 +634,6 @@ impl Manager {
         req: &mut RunRequest,
         me: &str,
     ) -> Result<Option<String>> {
-        let first = self.get(id)?;
-        if first.status != RunStatus::Succeeded {
-            let kind = match first.status {
-                RunStatus::Cancelled => FailureKind::Cancelled,
-                _ => FailureKind::InvalidRequest,
-            };
-            let why = first.error.map_or("no result".into(), |e| e.to_string());
-            let text = format!("not started, because {id} ended without a result: {why}");
-            return Err(Failure::new(kind, text));
-        }
         match self.resumable(id, req, Some(me))? {
             Resume::Session(session) => Ok(Some(session)),
             Resume::Files => Ok(None),
