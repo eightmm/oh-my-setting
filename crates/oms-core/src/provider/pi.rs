@@ -766,8 +766,7 @@ struct Counters {
     schedulers: u64,
     queue: Option<(f64, usize)>,
     ttft: Option<(f64, usize)>,
-    // Only needed when one scheduler can hide another's reset. Sorted by
-    // scheduler, bounded by the scrape, kept without the labels.
+    // Sorted by scheduler, bounded by the scrape, kept without the labels.
     parts: Vec<[Option<f64>; 5]>,
 }
 
@@ -783,28 +782,28 @@ impl Load {
         if self.counters.schedulers != old.counters.schedulers || elapsed.is_zero() {
             return None;
         }
-        let monotone = |i: usize| {
-            self.counters
-                .parts
-                .iter()
-                .zip(&old.counters.parts)
-                .all(|(a, b)| a[i] >= b[i])
-        };
-        let mean = |i, new: Option<(f64, usize)>, old: Option<(f64, usize)>| {
-            let (a, b) = (new?, old?);
-            if !monotone(i) || !monotone(i + 1) {
+        // A decrease may mean a restart. Other counters can already have
+        // caught up, or another engine can hide the drop in the totals.
+        let prior = old.counters.parts.iter().flatten();
+        for (new, prior) in self.counters.parts.iter().flatten().zip(prior) {
+            if let (Some(a), Some(b)) = (new, prior)
+                && *a >= 0.0
+                && a < b
+            {
                 return None;
             }
+        }
+        let mean = |new: Option<(f64, usize)>, old: Option<(f64, usize)>| {
+            let (a, b) = (new?, old?);
             mean_ms((a.0 - b.0, a.1.checked_sub(b.1)?))
         };
         let output = self
             .generation_tokens_total
             .zip(old.generation_tokens_total)
-            .filter(|_| monotone(4))
             .and_then(|(a, b)| a.checked_sub(b));
         Some(serde_json::json!({
-            "queue_mean_ms": mean(0, self.counters.queue, old.counters.queue),
-            "ttft_mean_ms": mean(2, self.counters.ttft, old.counters.ttft),
+            "queue_mean_ms": mean(self.counters.queue, old.counters.queue),
+            "ttft_mean_ms": mean(self.counters.ttft, old.counters.ttft),
             "generation_tokens_per_second": output.map(|n| n as f64 / elapsed.as_secs_f64())
         }))
     }
@@ -895,18 +894,15 @@ fn summarize(samples: Samples<'_>, out: &mut Load) {
         })
     };
     let pair = |i| Some((total(i)?, whole(total(i + 1)?)?));
+    out.generation_tokens_total = total(4).and_then(whole);
     out.counters = Counters {
         schedulers: identity.finish(),
         queue: pair(0),
         ttft: pair(2),
-        parts: Vec::new(),
+        parts: samples.into_values().collect(),
     };
     out.queue_mean_ms = out.counters.queue.and_then(mean_ms);
     out.ttft_mean_ms = out.counters.ttft.and_then(mean_ms);
-    out.generation_tokens_total = total(4).and_then(whole);
-    if samples.len() > 1 {
-        out.counters.parts = samples.into_values().collect();
-    }
 }
 
 fn parse_gauges(body: &str) -> Option<Load> {
@@ -1567,7 +1563,10 @@ vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
                 json!({"queue_mean_ms":250.0, "ttft_mean_ms":750.0, "generation_tokens_per_second":50.0})
             )
         );
-        assert!(a.interval(&b, elapsed).unwrap()["generation_tokens_per_second"].is_null());
+        assert_eq!(a.interval(&b, elapsed), None);
+        // Only tokens visibly fell, but the other counters may have reset
+        // and caught up before the next scrape.
+        assert_eq!(parse(0, 8, 2.0, 3.0, 3).interval(&a, elapsed), None);
         assert!(a.interval(&a, elapsed).unwrap()["ttft_mean_ms"].is_null());
         assert!(a.interval(&parse(1, 5, 1.0, 2.5, 45), elapsed).is_none());
         // Progress on the second engine must not hide resets on the first.
@@ -1587,23 +1586,13 @@ vllm:generation_tokens_total{{engine="1"}} {other}"#
             .unwrap()
         };
         let old = engines(2, 4, 50, 100);
-        let delta = |sum, n, tokens| {
-            engines(sum, n, tokens, 200)
-                .interval(&old, elapsed)
-                .unwrap()
-        };
         assert_eq!(
-            delta(2, 4, 50),
+            engines(2, 4, 50, 200).interval(&old, elapsed).unwrap(),
             json!({"queue_mean_ms":1000.0,"ttft_mean_ms":1000.0,"generation_tokens_per_second":50.0})
         );
-        for mixed in [delta(1, 4, 50), delta(2, 3, 50)] {
-            assert!(mixed["queue_mean_ms"].is_null(), "{mixed}");
-            assert_eq!(mixed["ttft_mean_ms"], 1000.0);
-            assert_eq!(mixed["generation_tokens_per_second"], 50.0);
+        for (sum, n, tokens) in [(1, 4, 50), (2, 3, 50), (2, 4, 1)] {
+            assert_eq!(engines(sum, n, tokens, 200).interval(&old, elapsed), None);
         }
-        let restarted = delta(2, 4, 1);
-        assert!(restarted["generation_tokens_per_second"].is_null());
-        assert_eq!(restarted["queue_mean_ms"], 1000.0);
         let duplicate =
             parse_gauges("vllm:generation_tokens_total 3\nvllm:generation_tokens_total 3").unwrap();
         assert!(duplicate.generation_tokens_total.is_none());
