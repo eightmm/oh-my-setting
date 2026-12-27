@@ -3891,6 +3891,53 @@ fn a_run_cancelled_with_its_worktree_half_added_costs_another_core_nothing() {
 }
 
 #[test]
+fn a_busy_provider_leaves_room_for_another_in_the_same_controller() {
+    let rig = Rig::new();
+    rig.config(
+        "[limits]\nmax_parallel_workers = 2\nmax_global_workers = 4\nmax_provider_workers = 1\n",
+    );
+    let mut c = rig.serve();
+    let agy = json!({"provider": "agy"});
+    let a = c.run("first FAKE=gate", agy.clone());
+    eventually("first agy starts", || {
+        rig.read("task.agy").contains("first")
+    });
+    let b = c.run("second", agy.clone());
+    eventually("second agy waits on its provider", || {
+        c.call("agent.get", json!({"id":b})).unwrap()["run"]["activity"]
+            .as_str()
+            .is_some_and(|text| text.contains("places for agy"))
+    });
+    let cancelled = c.run("withdraw this one", agy);
+    eventually("another agy waits on its provider", || {
+        c.call("agent.get", json!({"id":cancelled})).unwrap()["run"]["activity"]
+            .as_str()
+            .is_some_and(|text| text.contains("places for agy"))
+    });
+    let other = c.run("third FAKE=gate", json!({"provider":"claude"}));
+    eventually("claude starts before the first agy finishes", || {
+        rig.read("task.claude").contains("third")
+    });
+    assert_eq!(rig.model_calls().len(), 2);
+    assert_eq!(
+        c.call("agent.get", json!({"id":b})).unwrap()["run"]["status"],
+        "waiting"
+    );
+    assert_eq!(
+        c.call("agent.get", json!({"id":a})).unwrap()["run"]["status"],
+        "running"
+    );
+    c.call("agent.cancel", json!({"id":cancelled})).unwrap();
+    assert_eq!(c.wait(&cancelled)["status"], "cancelled");
+    rig.put("open", "");
+    for id in [a, b, other] {
+        assert_eq!(c.wait(&id)["status"], "succeeded");
+    }
+    assert!(rig.read("task.agy").contains("second"));
+    assert_eq!(rig.model_calls().len(), 3);
+}
+
+#[test]
 fn sessions_share_their_places_and_a_dead_one_gives_them_back() {
     let rig = Rig::new();
     rig.config("[limits]\nmax_global_workers = 2\nmax_provider_workers = 1\n");

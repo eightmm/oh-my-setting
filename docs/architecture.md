@@ -158,6 +158,14 @@ works. Once it succeeds and any requested check passes, its combined patch super
 the earlier patches that nobody applied or judged. Undoing all the earlier edits leaves
 no patch to apply. It still counts as a change, so a usage limit at that point ends the run.
 
+A worker waiting for a provider or local server slot releases its session
+permit. After the existing half-second backoff it rejoins the session's FIFO
+before trying to claim slots. This is the same run, not a new request or a
+retry. A named account stays pinned. The wait for each busy account is
+bounded by the worker timeout (at most seven days); cancellation also wakes
+this wait. A worker that waited rechecks access before dispatch. Slot locks
+across processes do not guarantee a global order.
+
 Pi can steer a live worker with another task for the same action and compatible access.
 A review always goes through admission so it gets a fresh diff when it starts. A writer's
 patch can be checked with `verify` after it finishes.
