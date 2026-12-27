@@ -9,6 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { found, put, tasks, natural, type Task } from "./blind-cases.ts";
 import { evaluate } from "./blind-oracles.ts";
+import { rootSuite, snapshot, testTree } from "./pilot-files.ts";
 import { isLive, RUN_STATUSES, VERDICTS, type Run } from "../src/protocol.ts";
 
 const arms = ["native", "baseline", "candidate"] as const;
@@ -26,33 +27,6 @@ const prompts: Record<string, string> = {
 	t39: "ROUTINE.md대로 4월 방문 집계를 처리해줘.",
 	t48: "14시 7분경 주문이 안 된대. 고객 참조 번호 7f3a의 로그를 추적해서 원인을 ‘서비스명:오류코드’만으로 알려줘.",
 };
-
-function snapshot(dir: string, prefix = "", files: Record<string, string> = {}, limit = { files: 200, bytes: 4 << 20 }, stamps?: string[]) {
-	for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
-		if (!prefix && entry.name === ".git") continue;
-		const name = prefix + entry.name;
-		assert.ok(--limit.files >= 0 && name.length <= 1024, "oversized project");
-		const stat = lstatSync(join(dir, name), { bigint: true });
-		stamps?.push(JSON.stringify([name, `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.size}:${stat.mode}`]));
-		if (stat.isDirectory()) snapshot(dir, name + "/", files, limit, stamps);
-		else {
-			assert.ok(stat.isFile() && (limit.bytes -= Number(stat.size)) >= 0, "unsafe or oversized output");
-			if (!stamps) Object.defineProperty(files, name, { value: readFileSync(join(dir, name), "utf8"), enumerable: true });
-		}
-	}
-	return files;
-}
-
-// Only at direct suite boundaries. An unreadable or changing fixture cannot
-// substantiate a pass. Never read file contents while a worker may be writing.
-function testTree(repo?: string) {
-	if (!repo) return null;
-	try {
-		const stamps: string[] = [];
-		snapshot(repo, "", {}, undefined, stamps);
-		return hash(stamps.sort());
-	} catch { return null; }
-}
 
 function records(dir: string): Run[] {
 	if (!existsSync(dir)) return [];
@@ -128,7 +102,7 @@ export class Trial {
 	private readonly judgments = new Map<string, { ms: number; verdict: Run["verdict"] }>();
 	readonly progress: { reply: number; ms: number }[] = [];
 	readonly checks: {reply: number; startedMs: number; ms: number; failed: boolean | null}[] = [];
-	private readonly testing = new Map<string, {reply: number; startedMs: number; before?: string | null}>();
+	private readonly testing = new Map<string, {reply: number; startedMs: number; full: boolean}>();
 	private readonly repo?: string;
 	private readonly suites: {startedMs: number; endedMs: number; exit: number | null; passed: number | null; tree: string | null}[] = [];
 	private backgroundTests = 0;
@@ -223,8 +197,7 @@ export class Trial {
 				const direct = /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]*)*$/.test(args.command.trim());
 				if (direct && args.background) this.backgroundTests++;
 				if (direct && !args.background && typeof event.toolCallId === "string") {
-					const full = /^node[ \t]+--test$/.test(args.command.trim());
-					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms, before: full ? testTree(this.repo) : undefined});
+					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms, full: rootSuite(args.command)});
 				} else this.otherTestMentions++;
 			}
 			if (toolName === "read" && typeof args?.path === "string") {
@@ -257,15 +230,15 @@ export class Trial {
 				// isError also covers validation failure, denial and abort.
 				const code = result?.structuredContent?.exit_code;
 				const confirmed = Number.isSafeInteger(code) && code >= 0 && code <= 255 && event.isError === (code !== 0);
-				const {before, ...timing} = check;
+				const {full, ...timing} = check;
 				this.checks.push({...timing, ms, failed: confirmed ? code !== 0 : null});
-				if (before !== undefined) {
+				if (full) {
 					// Node's spec reporter: a zero exit alone includes an empty suite.
 					const text = Array.isArray(parts) && parts.length === 1 ? parts[0]?.text : null;
 					const footer = typeof text === "string" && /(?:^|\n)ℹ tests ([1-9]\d{0,8})\nℹ suites \d+\nℹ pass \1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms [\d.]+\s*$/.exec(text);
 					this.suites.push({ startedMs: check.startedMs, endedMs: ms, exit: confirmed ? code : null,
 						passed: confirmed && !code && footer ? Number(footer[1]) : null,
-						tree: before && before === testTree(this.repo) ? before : null });
+						tree: result?.details?.pilotTree ?? null });
 				}
 			}
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];

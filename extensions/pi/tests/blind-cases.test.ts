@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { b8Plan, fulfillment, plan, runB8, Trial, trialTotal } from "./paired.ts";
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
+import { testTree } from "./pilot-files.ts";
 import { applied, evaluate, grade, oracles } from "./blind-oracles.ts";
 
 test("blind fixtures keep the public inputs separate from the expected outcomes", () => {
@@ -413,20 +414,29 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		const trial = new Trial(natural.find(t => t.id === "v08")!, dir);
 		const green = "ℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 7.44\n";
 		let seq = 0;
-		const start = (command: string, background = false) => trial.observe({ type: "tool_execution_start", toolCallId: String(++seq), toolName: "bash", args: {command, background} }, seq * 10);
-		const end = (text: string, code?: number) => trial.observe({ type: "tool_execution_end", toolCallId: String(seq), toolName: "bash", isError: !!code, result: {content: [{type:"text", text}], structuredContent: {exit_code: code}} }, seq * 10 + 1);
+		let before: string | null;
+		const start = (command: string, background = false) => {
+			before = testTree(dir);
+			trial.observe({ type: "tool_execution_start", toolCallId: String(++seq), toolName: "bash", args: {command, background} }, seq * 10);
+		};
+		const end = (text: string, code?: number, stamp = before) => trial.observe({ type: "tool_execution_end", toolCallId: String(seq), toolName: "bash", isError: !!code,
+			result: {content: [{type:"text", text}], structuredContent: {exit_code: code}, details: {pilotTree: stamp}} }, seq * 10 + 1);
 		for (const cmd of ["echo node --test", "node --test || true", "node --test --help", "node --test a.test.mjs"]) { start(cmd); end(green, 0); }
 		start("node --test", true); end(green, 0);
 		for (const text of ["", "no tests", green.replaceAll("1", "0"), green.replace("skipped 0", "skipped 1")]) { start("node --test"); end(text, 0); }
 		start("node --test"); end(green);
-		start("node --test"); writeFileSync(file, "during"); end(green, 0);
+		start("node --test"); writeFileSync(file, "during"); end(green, 0, null);
+		const prior = testTree(dir);
+		writeFileSync(file, "newer!");
+		start("node --test"); end(green, 0, prior); // The entire RPC stream arrived after the edit.
+		assert.equal(trial.suite().verifiedMs, null);
 		start("node --test");
 		assert.equal(trial.suite().verifiedMs, null);
 		end(green, 0);
 		assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
 		writeFileSync(file, "edited");
 		assert.equal(trial.suite().verifiedMs, null);
-		writeFileSync(file, "during");
+		writeFileSync(file, "newer!");
 		assert.equal(trial.suite().verifiedMs, null, "a later rewrite invalidates even a same-byte result");
 		start("node --test"); end(green, 0);
 		start("node --test"); end(green, 1);
