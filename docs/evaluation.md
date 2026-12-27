@@ -1408,6 +1408,56 @@ Separately, a live three-arm `t01` check at `8c1cd7a12` reconciled Pi's
 reported 5,983 with no position labels; Pi alone reported 3,981. This tests
 accounting, not productivity or complete retry and remote coverage.
 
+A separate fixed-schema control, `9d8d63997`, shortened descriptions and
+kept every field. Three `context.ts` runs measured 3,154 extra UTF-16 units
+and stable tools and messages after a read. One live `t01` triplet reported
+3,984 / 5,983 / 5,842 input, all strict, no workers. Selection on the same
+development prompts scored 17/21 before and 18/21 after (37/39 requests,
+98,929/98,676 input). It also missed the gate. No remaining simple cells
+were run for that control.
+
+## Workspace and Hub measurements (2026-12-27)
+
+[Workspace observations](evidence/equal-trees.jsonl) compare release binaries
+`f65c351f05a9` and `013d46f3da1a` over six RPCs: the undo and job starting
+views, a recorded `true` job and wait, the job comparison and history record.
+This replays the Pi sequence, not a timed Pi session. One warmup, then five
+alternating pairs per case. Equal trees still require both snapshots and the
+omission checks. The two history diffs and one job diff disappear. External
+content and mode changes between snapshots still appear in undo and keep all
+three diffs; mode changes alone don't change line counts.
+
+| Files | Clean Git calls | Clean median ms | Untracked median ms | Staged removal + recreation median ms |
+|---:|---:|---:|---:|---:|
+| 20,000 | 50 → 46–47 | 450 → 428 | 343 → 337 | 335 → 326 |
+| 100,000 | 50 → 47 | 694 → 673 | 919 → 916 | 937 → 924 |
+
+This is not a general latency win: e.g. the 100k untracked maximum rose
+958 → 966 ms. These are whole observation counts, not `oms machines` calls.
+
+[Hub samples](evidence/hub-costs.jsonl) compare `f65c351f05a9` and
+`2ca89ad5cade` with the actual Node Hub, headless render callback and Rust
+release server. Each arm used its own synthetic copies of a completed job
+with 1 KiB summary. One paired observation per size: 60 s closed, 60 s open,
+then one local job, forwarding notices to `load()`. Closed lists and Git
+calls were zero. CPU ticks are server user + system at 100 Hz; Node CPU is
+in microseconds. RSS here is end-of-phase KiB, bytes are server stdout.
+
+| Records | Open list calls | Server CPU s | Server RSS KiB | Finish notice to rendered list ms |
+|---:|---:|---:|---:|---:|
+| 200 | 60 → 10 | 0.17 → 0.03 | 15,500 → 17,896 | 12.1 → 8.4 |
+| 1,000 | 59 → 10 | 0.50 → 0.11 | 19,012 → 17,960 | 3.3 → 7.2 |
+| 10,000 | 48 → 10 | 5.04 → 0.66 | 46,884 → 15,372 | 7.2 → 13.2 |
+
+The timer change and bounded list selection are combined here. Separate
+50-row RPC samples (one warmup, 11 measurements per side, not interleaved)
+put the 10k global median at 241.5 → 77.2 ms and sampled peak RSS at
+44.3 → 17.0 MiB. A session-filtered list was not consistently faster
+(1k: 8.4 → 12.4 ms). Each unfiltered scan still opened all records: one
+separate trace at 10k counted 10,001 openat and 10,000 statx on each side.
+The optimization bounds retained records, not disk reads. Project filtering
+still precedes truncation. This is not a full terminal, HUD or GPU test.
+
 ## Idle agent and collection queries (2026-12-27)
 
 New reference `f65c351f05a9`, distinct from the December 26 comparison.

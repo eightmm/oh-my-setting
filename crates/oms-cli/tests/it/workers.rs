@@ -700,6 +700,65 @@ fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
 }
 
 #[test]
+fn a_torn_ledger_tail_cannot_swallow_the_next_reservation() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\nworkers = 1\n");
+    let mut a = rig.serve();
+    let mut b = rig.serve();
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let root = "a".repeat(32);
+    let request = json!({"request_root":root,"provider":"codex"});
+    rig.put(ledger, r#"{"row":"turn","request_root":"cut"#);
+    let first = a.run("FAKE=gate", request.clone());
+    a.until(|n| n["method"] == "agent.started" && n["params"]["run"]["id"] == *first);
+    let second = b.finish("different", request.clone());
+    rig.put("open", "");
+    assert_eq!(a.wait(&first)["status"], "succeeded");
+    assert_eq!(second["error"]["kind"], "limit_reached", "{second}");
+    assert_eq!(rig.model_calls().len(), 1);
+    // A valid last row with no newline must survive an append too.
+    let one = rig
+        .read(ledger)
+        .lines()
+        .find(|l| l.contains("\"row\":\"admission\""))
+        .unwrap()
+        .to_owned();
+    rig.put(ledger, &one);
+    drop(a);
+    drop(b);
+    let mut c = rig.serve();
+    assert_eq!(
+        c.finish("other root", json!({"request_root":"b".repeat(32)}))["status"],
+        "succeeded"
+    );
+    assert_eq!(
+        c.finish("still full", request)["error"]["kind"],
+        "limit_reached"
+    );
+    assert_eq!(rig.model_calls().len(), 2);
+}
+
+#[test]
+fn a_budget_cannot_assume_an_unreadable_rotated_ledger_is_empty() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\nworkers = 1\n");
+    let mut c = rig.serve();
+    let archive = rig.home.join(".local/state/oms/usage/runs.jsonl.1");
+    fs::create_dir_all(&archive).unwrap();
+    let request = json!({"request_root":"b".repeat(32),"provider":"codex"});
+    let denied = c.finish("no reading", request.clone());
+    assert_ne!(denied["status"], "succeeded", "{denied}");
+    assert!(rig.model_calls().is_empty());
+    fs::remove_dir(&archive).unwrap();
+    std::os::unix::fs::symlink("missing", &archive).unwrap();
+    let denied = c.finish("dangling link", request.clone());
+    assert_ne!(denied["status"], "succeeded", "{denied}");
+    assert!(rig.model_calls().is_empty());
+    fs::remove_file(&archive).unwrap();
+    assert_eq!(c.finish("healthy", request)["status"], "succeeded");
+}
+
+#[test]
 fn token_reservations_across_cores_give_way_to_actual_reports() {
     let rig = Rig::new();
     rig.config("[limits.request]\ntokens = 20\n");

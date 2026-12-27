@@ -585,7 +585,10 @@ can leave gaps. This is not a complete lifetime cost.
 
 Optional `[limits.request]` thresholds apply before starting another worker or
 provider attempt in the same request. Every core reserves under the same ledger
-lock. A cancellation keeps the place spent and any usage reported. A worker
+lock. If a retained ledger cannot be read, a budgeted start fails instead of
+assuming the file was empty. After an interrupted append the next writer
+separates its row with a newline; this cannot recover a damaged row. A
+cancellation keeps the place spent and any usage reported. A worker
 limit counts distinct admitted runs. A retry limit counts additional attempts
 on the same run, excluding providers skipped before starting. Main and worker
 tokens include cached input. The clock starts at the earliest recorded turn

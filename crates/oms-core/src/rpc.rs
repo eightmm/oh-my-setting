@@ -729,12 +729,16 @@ impl Server {
             }
             "agent.list" => {
                 let p: List = parse(params)?;
-                let runs = manager.list_in(
-                    p.session.as_deref(),
-                    p.cwd.as_deref(),
-                    p.limit.unwrap_or(50),
-                )?;
-                json!({"runs": runs.iter().map(view).collect::<Vec<_>>()})
+                let manager = manager.clone();
+                blocking(move || {
+                    let runs = manager.list_in(
+                        p.session.as_deref(),
+                        p.cwd.as_deref(),
+                        p.limit.unwrap_or(50),
+                    )?;
+                    Ok(json!({"runs": runs.iter().map(view).collect::<Vec<_>>()}))
+                })
+                .await?
             }
             "agent.get" => {
                 let p: Id = parse(params)?;
