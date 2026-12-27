@@ -489,16 +489,20 @@ for (const late of [false, true]) test(`a manual compaction immediately after re
 	} finally { await pi.stop(); close(); await r.close(); }
 });
 
-for (const reason of ["threshold", "overflow"]) test(`${reason} compaction on resume belongs to the prompt that triggered it`, async () => {
+for (const scenario of ["threshold", "overflow", "rejected image"]) test(`${scenario}: automatic compaction belongs to the prompt that triggered it`, async () => {
+	const rejected = scenario === "rejected image";
+	const reason = rejected ? "threshold" : scenario;
 	const r = rig();
 	const usage = { prompt_tokens: 52_000, completion_tokens: 17, total_tokens: 52_017 };
-	const { requests, close } = await model(r.home, () => "short reply", undefined, usage);
+	const { requests, close } = await model(r.home, () => "short reply", { local: ["local", "small"] }, usage);
 	const settings = join(r.home, ".pi/agent/settings.json");
 	const models = join(r.home, ".pi/agent/models.json");
 	const config = JSON.parse(readFileSync(models, "utf8"));
-	config.providers.local.models[0].contextWindow = reason === "overflow" ? 49_152 : 65_536;
+	config.providers.local.models[0].contextWindow = rejected ? 131_072 : reason === "overflow" ? 49_152 : 65_536;
+	config.providers.local.models[1].contextWindow = 65_536;
 	writeFileSync(models, JSON.stringify(config));
-	writeFileSync(settings, JSON.stringify({ compaction: { enabled: false } }));
+	const auto = JSON.stringify({ compaction: { enabled: true, keepRecentTokens: 64, reserveTokens: 16_384 } });
+	writeFileSync(settings, rejected ? auto : JSON.stringify({ compaction: { enabled: false } }));
 	const args = ["--session-dir", join(r.home, "sessions"), "--model", "local/local"];
 	let pi = start(r.repo, ...args);
 	try {
@@ -507,11 +511,22 @@ for (const reason of ["threshold", "overflow"]) test(`${reason} compaction on re
 			pi.send({ type: "prompt", message });
 			await pi.until(/"type":"agent_settled"/);
 		}
-		await pi.stop();
+		if (rejected) {
+			// Image normalization can fail after before_agent_start but before
+			// agent_start. Pi does not send agent_settled on this path.
+			pi.seen.out = "";
+			pi.send({ type: "prompt", id: "invalid", message: "incomplete", images: [{ type: "image" }] });
+			await pi.until(/"id":"invalid"[^\n]*"success":false/);
+			assert.doesNotMatch(pi.seen.out, /"type":"agent_(start|settled)"/);
+			pi.send({ type: "set_model", id: "switch", provider: "local", modelId: "small" });
+			await pi.until(/"id":"switch"[^\n]*"success":true/);
+		} else {
+			await pi.stop();
+			writeFileSync(settings, auto);
+			pi = start(r.repo, ...args, "--continue");
+		}
 		assert.equal(requests.length, 2);
 		Object.assign(usage, { prompt_tokens: 300, total_tokens: 317 });
-		writeFileSync(settings, JSON.stringify({ compaction: { enabled: true, keepRecentTokens: 64, reserveTokens: 16_384 } }));
-		pi = start(r.repo, ...args, "--continue");
 		pi.send({ type: "prompt", message: "next" });
 		await pi.until(/"type":"agent_settled"/);
 		assert.equal(requests.length, 4);

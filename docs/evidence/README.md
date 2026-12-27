@@ -541,6 +541,20 @@ are not evidence of faster model calls.
 
 ## Manual compaction after resuming Pi
 
+[Preparation failure](prepare-failure.jsonl) compares `6762aee1a991` and
+`ebf32656332e` over Pi 1.10/1.12 RPC. Three alternating pairs per version
+and condition, synthetic 48k or 96k characters, reply two reporting 52,000
+input, all others 300, output 17 each. At 131,072 context, send a prompt
+with an image lacking data. Confirm RPC refusal, no model call, no agent
+start or settlement. Switch to 65,536 context, reserve 16,384, keep 64;
+the next prompt triggers threshold compaction. `reject` has no worker,
+`insufficient` and `allowed` request one fake worker at limits 634 and 900.
+`ordinary` switches without a failure, `active` uses the smaller model from
+the beginning and compacts the second turn. `right` checks the saved cut
+against the answering root and independent CLI totals. `ms` times this last
+prompt through settlement, not the failed input or the switch. Run the
+regression with `node --test --test-name-pattern='automatic compaction belongs' tests/load.test.ts`.
+
 [Pre-prompt cuts](automatic-cost.jsonl) use the two loopback Pi versions and
 fake CLIs. Repeat twice per history size per version. The second reply reports
 52,000 input plus 17 output. Start with compaction disabled, then resume with

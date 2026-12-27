@@ -65,6 +65,9 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		active = false;
 		compact = setup = undefined;
 	}
+	// Preparation can still fail after before_agent_start (e.g. invalid
+	// images), without a matching agent_settled. Only a real run owns cuts.
+	pi.on("agent_start", () => { active = true; });
 	pi.on("agent_settled", clear);
 	// The TUI can flush queued input between compaction and prompt startup.
 	// A concurrent RPC prompt also emits input before Pi rejects it as busy.
@@ -84,7 +87,6 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		if (answered && (message.role === "user" || (message.role === "custom" && message.customType === "oms-schedule"))) begin();
 	});
 	pi.on("before_agent_start", async (event, ctx) => {
-		active = true;
 		const cut = setup;
 		setup = undefined;
 		budget = undefined;
