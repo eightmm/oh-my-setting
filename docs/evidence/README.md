@@ -371,6 +371,16 @@ in milliseconds. `sent` and `received` are byte sums over the retained samples;
 RSS is a process peak, not an allocation per call. `local` is an accounting
 snapshot, `rotating` and `reordered` each use two synthetic 7,000-row files,
 and `large` is a synthetic 100,000-row archive, not normal retention.
+[Extended upgrade cycle](upgrade-cycle.jsonl): per candidate and Pi version,
+use an empty temporary HOME with offline Pi, two matching debug binaries,
+fake service and provider commands, custom settings, config and state markers.
+Install the reference with `scripts/install.sh --pi --binary PATH`, preview the
+candidate and make registration exit 6. Check rollback. Upgrade, reinstall,
+preview `--uninstall`, remove, fresh install, restore the reference. Compare
+binary and TypeScript hashes, alias version, revision marker, retained files
+and `get_commands` after every step, including absence after removal. No real
+service or login is used.
+
 [Installation](retained-install.jsonl) contains only temporary-home checks.
 [Worker card](worker-card.csv) and [selection](worker-card-selection.csv)
 report unshipped live experiments. The build column identifies the candidate
@@ -465,6 +475,25 @@ RPC before and after a real branch jump and `session_tree` event. Checked
 that only one new offer appeared. No user notes, model or network.
 
 ## Manual compaction after resuming Pi
+
+[Pre-prompt cuts](automatic-cost.jsonl) use the two loopback Pi versions and
+fake CLIs. Repeat twice per history size per version. The second reply reports
+52,000 input plus 17 output. Start with compaction disabled, then resume with
+64 kept tokens and 16,384 reserved. A 65,536-token fixture window triggers a
+threshold cut; 49,152 triggers overflow. `active` instead enables compaction
+from the beginning. Other calls report 300 input and 17 output. In `budget`
+and `overflow-budget` ask a fake worker on the first reply after compaction
+under a 634-token limit. `starts` counts invocations, checked against admissions.
+`replies` and `receipts` cover the entire fixture, `initial`, `main` and `cut`
+are reported **input** in the last request's independent CLI summary. `ms`
+is resume to settlement, or second prompt to settlement for active controls.
+
+The first three conditions alternate BASE and `c50297c3de5c`; the revised
+`63be0e2656d6` reuses the BASE measurements for those conditions and alternates
+with BASE for the two new overflow cases. The scripted input-event ordering
+checks in `runs.test.ts` are not a live TUI or retry-after-error experiment.
+The measurements use fixed reports, not estimates of how many tokens the
+synthetic strings actually encode.
 
 [Usage receipts](manual-summary.jsonl) compare `ac76ed860583` with
 `4b5c76d5c4ad`. [Guidance only](synthetic-summary.jsonl) compares the
