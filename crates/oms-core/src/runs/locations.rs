@@ -79,12 +79,15 @@ fn checked_lines(cwd: &Path, worker: &Path, file: &str, source: &Version) -> Opt
         let f = std::fs::File::from(fd);
         let meta = f.metadata().ok()?;
         let expected = stamp(&meta)?;
-        if original.is_some_and(|v| v != &expected) || meta.len() > MAX {
+        // In place, a prefix proves the existence of early lines. For
+        // a separate copy, compare both files in full or omit the hint.
+        if original.is_some_and(|v| v != &expected) || (worker != cwd && meta.len() > MAX) {
             return None;
         }
-        let mut data = Vec::with_capacity(meta.len() as usize);
-        (&f).take(MAX + 1).read_to_end(&mut data).ok()?;
-        (data.len() as u64 == meta.len() && stamp(&f.metadata().ok()?)? == expected).then_some(data)
+        let len = meta.len().min(MAX);
+        let mut data = Vec::with_capacity(len as usize);
+        (&f).take(len).read_to_end(&mut data).ok()?;
+        (data.len() as u64 == len && stamp(&f.metadata().ok()?)? == expected).then_some(data)
     };
     let copy = if worker == cwd {
         None
@@ -326,6 +329,9 @@ impl Manager {
                     && version(cwd, place).as_ref() == Some(stamp)
                 {
                     let (name, _) = place.rsplit_once(':')?;
+                    if files.len() == 6 && !files.contains_key(name) {
+                        continue;
+                    }
                     let (seen, _) = files
                         .entry(name.to_owned())
                         .or_insert_with(|| (stamp.clone(), None));
@@ -333,12 +339,12 @@ impl Manager {
                         return None; // changed between two checks of the same file
                     }
                     cited.push(place.clone());
-                    if cited.len() == 6 {
+                    if cited.len() == MAX_CITATIONS {
                         break;
                     }
                 }
             }
-            if cited.len() == 6 {
+            if cited.len() == MAX_CITATIONS {
                 break;
             }
         }
@@ -359,6 +365,7 @@ impl Manager {
                 };
                 line.parse::<usize>().is_ok_and(|n| n <= *count)
             });
+            cited.truncate(6);
             Ok((!cited.is_empty()).then_some(cited))
         })
         .await

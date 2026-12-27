@@ -237,6 +237,10 @@ symbols)
     begin
     text='- [low] a.txt:1 call choose_value() here\n- [high] b.txt:1 not_choose_value()'
     say "$text"; end "$text" ;;
+lateplace)
+    begin
+    text='b.txt:99 b.txt:98 b.txt:97 b.txt:96 b.txt:95 b.txt:94 a.txt:1 b.txt:3'
+    say "$text"; end "$text" ;;
 other)
     begin
     text='Risky.\n- [low] a.txt:1 wrong greeting\n- [high] b.txt:3 race'

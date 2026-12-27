@@ -1427,6 +1427,22 @@ fn a_writer_cannot_start_from_citations_missing_in_its_copy() {
             assert_eq!(prompt.contains("b.txt:3"), exists, "{mode}: {prompt}");
         }
     }
+    // Six bad lines shouldn't hide the two useful ones. In place, even
+    // a large file can have a checkable line in its first 64 KiB.
+    fs::write(
+        rig.repo.join("b.txt"),
+        format!("a\nb\n{}", "x".repeat(65536)),
+    )
+    .unwrap();
+    let report = c.finish("FAKE=lateplace", scope.clone());
+    assert_eq!(report["evidence"].as_array().unwrap().len(), 8);
+    c.call(
+        "agent.verdict",
+        json!({"id":report["id"],"verdict":"accepted"}),
+    )
+    .unwrap();
+    assert!(sent(&mut c, "read_only").contains("unchanged locations: a.txt:1, b.txt:3."));
+    assert!(sent(&mut c, "write").contains("unchanged locations: a.txt:1."));
 }
 
 #[test]
