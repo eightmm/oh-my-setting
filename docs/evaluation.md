@@ -1074,6 +1074,14 @@ asymptotic complexity, full coverage or language quality. See the
 [separate pilot timings](evidence/README.md#settlement-discrepancies).
 These opt-in cases are not part of the 180-cell plan.
 
+Paired accounting leaves a total unknown on unsafe integer addition, a
+missing report or a possible unreported retry. `providerMisses` counts
+entries in the run's fallback list. Those include logins skipped before a
+start, so a nonempty list leaves `retries` null rather than pretending that
+every missed login ran. Older trials used the list length. For observed
+attempts and the retry subtotal see the separate Rust request summary; do
+not add them again to worker totals.
+
 Paired results keep two different read counts. `repeatedReads` counts a
 second or later main `read` call on the same literal path. `sameReadResults`
 counts only successful text replies matching the preceding successful text
@@ -1102,8 +1110,12 @@ ledger outside both in a private directory. Each invocation attempts up to
 continuing. Repeat the same command to fill gaps. The checkpoint verifies the
 plan, revisions, model, runtime versions and timeout, not provider-side cache
 state or account identity. A failed or interrupted attempt counts and is not
-silently retried. If the process was killed, confirm the controller and workers
-have exited before removing a stale `.lock` directory beside the ledger.
+silently retried. Use a private regular ledger file (mode `0600`); a dangling
+link is not an empty checkpoint. Do not edit the file during an evaluation.
+A detected edit during a trial stops publication and keeps the staged result
+in `.lock/next` alongside the external edit. If interrupted, confirm that the
+controller and workers exited, preserve both versions and reconcile every
+reservation before clearing the lock. Never replay a possibly billed cell.
 An interrupted reservation does not prove that inference started.
 
 ### B8: 144 live trials, 36 blocked
@@ -1747,6 +1759,27 @@ variant (`11be547b3`) instead raised the full median from 69.680 to 108.232 ms
 in its own pair. The retained version shares only the plain SSH preflight
 within one lookup. The actual transfer rechecks under both locks. Slurm
 retains fresh per-job checks before scheduler contact; no real job submitted.
+
+## Release cross-check and observed routing (2026-12-27)
+
+[125 conditions](evidence/release-bb47df6c70a2.csv) compare `f65c351f05a9`
+with intermediate main `bb47df6c70a2` before route paging and the rotation
+guard. Of 125 paired median time ratios, 67 were below one. This is not a
+consistent speedup. For 100,000 files and one matching previous run, clean
+and untracked lookups each used three Git processes and zero SSH calls on
+both builds. Clean p50 rose from 45.776 to 51.547 ms; with an untracked
+file it rose from 47.752 to 55.317 ms. On a 100,000-row mixed ledger the
+plain route RPC p50 went from 35.102 to 36.317 ms, p95 from 48.537 to
+37.284 ms. These synthetic cases are not live remote or model trials.
+
+[Four dry previews](evidence/observed-ranking.csv) on `e2a7c370505d` used
+real retained local history. The ranked write routes for Codex, Claude and
+AGY had 26, 5 and 54 applied runs, but respectively 0/1, 9/9 and 3/3
+explicit acceptances among accepted or rejected results. Counts of applied
+and judged work may overlap. Neither a generic request nor adding `bugfix`
+supplied two exact, sufficiently judged write routes. The read-only previews
+also lacked comparable pairs. No advisory rank was reported. These are not
+matched outcomes, and give no evidence that reordering would improve quality.
 
 ## Retaining worker history for routing
 

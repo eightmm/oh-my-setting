@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -122,6 +122,42 @@ test("B8 checkpoints failures, resumes every missing cell and refuses mismatches
 	assert.equal(attempts.length, 145);
 });
 
+test("B8 does not replace a dangling link, accept a public checkpoint or overwrite an external edit", async t => {
+	const dir = mkdtempSync(join(tmpdir(), "oms-b8-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const path = join(dir, "ledger");
+	const config = { model: "provider/model", baseline: "base", candidate: "head", seconds: 300, fingerprint: "settings" };
+	let started = 0;
+	const run = () => runB8(path, config, async () => {
+		if (++started === 2) writeFileSync(path, "external edit");
+		return { passed: true };
+	}, () => {}, 1);
+	symlinkSync("missing", path);
+	await assert.rejects(run(), /invalid B8 ledger/);
+	assert.equal(readlinkSync(path), "missing");
+	assert.equal(started, 0);
+	rmSync(path);
+	await run();
+	chmodSync(path, 0o644);
+	await assert.rejects(run(), /private B8 ledger/);
+	assert.equal(started, 1);
+	chmodSync(path, 0o600);
+	const saved = JSON.parse(readFileSync(path, "utf8"));
+	const forged = structuredClone(saved);
+	forged.rows["t01/native/0"].repeat = "0";
+	forged.checksum = createHash("sha256").update(JSON.stringify([forged.fingerprint, forged.rows])).digest("hex");
+	writeFileSync(path, JSON.stringify(forged));
+	await assert.rejects(run(), /invalid B8 attempt/);
+	assert.equal(started, 1);
+	writeFileSync(path, JSON.stringify(saved));
+	await assert.rejects(run(), /B8 ledger changed/);
+	assert.equal(readFileSync(path, "utf8"), "external edit");
+	const staged = JSON.parse(readFileSync(join(path + ".lock", "next"), "utf8"));
+	assert.equal(staged.rows["t01/baseline/0"].passed, true);
+	await assert.rejects(run(), { code: "EEXIST" });
+	assert.equal(started, 2);
+});
+
 // Only trusted, checked-in controls. Never run a live worker's patch in this test process.
 test("each grader accepts its reference, rejects no work, unrelated changes and plausible mistakes", async () => {
 	for (const task of [...tasks, ...natural]) {
@@ -148,6 +184,19 @@ test("a missing first report never promotes a later input or adds an incomplete 
 	assert.equal(trial.reported, 1);
 	assert.equal(trial.firstInput, null);
 	assert.equal(trial.input, 9);
+});
+
+test("unsafe totals are unknown even with individually safe fields", () => {
+	const trial = new Trial(tasks[0]!);
+	const reply = (input: number, cacheRead = 0, output = 1) => trial.observe({ type: "message_end", message: { role: "assistant", content: [], usage: { input, output, cacheRead, cacheWrite: 0 } } }, 1);
+	reply(Number.MAX_SAFE_INTEGER, 1);
+	assert.equal(trial.reported, 0);
+	assert.equal(trial.firstInput, null);
+	reply(Number.MAX_SAFE_INTEGER, 0, Number.MAX_SAFE_INTEGER);
+	reply(1);
+	assert.equal(trial.reported, 1);
+	assert.equal(trial.input, Number.MAX_SAFE_INTEGER);
+	assert.equal(trial.output, Number.MAX_SAFE_INTEGER);
 });
 
 test("repeat evidence distinguishes matching read ranges and replies from repeated paths", () => {
@@ -287,6 +336,12 @@ test("a worker row reports patch presence, partial application and verification 
 	assert.equal(bare.verified, null, "nothing was verified");
 	assert.equal(bare.applied, false, "applied keeps its meaning");
 	assert.equal(bare.verdict, null, "verdict keeps its meaning");
+	const skipped = worker({ attempts: [{ provider: "other", model: null, error: { kind: "auth_required", message: "not started" } }] });
+	assert.equal(skipped.retries, null, "passing over a login does not establish a retry");
+	assert.equal(skipped.providerMisses, 1);
+	assert.equal(bare.retries, 0);
+	const overflow = worker({ usage: { input_tokens: Number.MAX_SAFE_INTEGER + 1, output_tokens: 5, cached_tokens: 0 } });
+	assert.equal(overflow.usage, null);
 	const drafted = worker({ patch: "diff --git a/packages/slug/index.mjs b/packages/slug/index.mjs", verdict: "partially_accepted", partially_applied: false });
 	assert.equal(drafted.hasPatch, true, "a patch is present");
 	assert.equal(drafted.partiallyApplied, false, "a verdict never infers partial application");

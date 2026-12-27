@@ -140,12 +140,15 @@ export class Trial {
 			const usage = message.usage;
 			const fields = [usage?.input, usage?.output, usage?.cacheRead, usage?.cacheWrite];
 			if (fields.every(n => Number.isSafeInteger(n) && n >= 0) && fields.some(n => n > 0)) {
+				const input = this.input + usage.input + usage.cacheRead + usage.cacheWrite;
+				const output = this.output + usage.output;
+				if (!Number.isSafeInteger(input) || !Number.isSafeInteger(output)) return;
 				this.reported++;
-				this.input += usage.input + usage.cacheRead + usage.cacheWrite;
-				if (this.requests === 1) this.firstInput = this.input;
+				this.input = input;
+				this.output = output;
+				if (this.requests === 1) this.firstInput = input;
 				this.cached += usage.cacheRead;
 				this.write += usage.cacheWrite;
-				this.output += usage.output;
 			}
 		}
 		if (type === "tool_execution_start") {
@@ -226,7 +229,10 @@ export class Trial {
 		const usage = run.usage;
 		return {
 			id: run.id, action: run.action, provider: run.provider, model: run.served_model ?? run.model,
-			status: run.status, verdict: run.verdict, applied: run.applied_at != null, retries: run.attempts.length,
+			status: run.status, verdict: run.verdict, applied: run.applied_at != null,
+			// Misses include logins passed over without starting. For the
+			// observed retry subtotal use the core's request accounting.
+			providerMisses: run.attempts.length, retries: run.attempts.length ? null : 0,
 			failure: run.error && /^[a-z_]{1,64}$/.test(run.error.kind) ? run.error.kind : null, served: run.served_model ?? null,
 			// Only the fact of each, never its text: no patch, no verify command, no output tail.
 			hasPatch: run.patch != null, partiallyApplied: !!run.partially_applied, verified: run.verified?.passed ?? null,
@@ -234,7 +240,9 @@ export class Trial {
 			finishMsRounded: run.finished_at == null ? null : Math.max(0, run.finished_at * 1000 - start),
 			afterDiscovery: earlier(this.observations), afterIncident: earlier(this.seenFailure),
 			appliedMs: run.applied_at == null ? null : this.applied.get(run.id) ?? null,
-			usage: usage && (usage.input_tokens || usage.output_tokens) ? usage : null,
+			usage: usage && (usage.input_tokens || usage.output_tokens) &&
+				[usage.input_tokens, usage.output_tokens, usage.cached_tokens, usage.cache_write_tokens ?? 0]
+					.every(n => Number.isSafeInteger(n) && n >= 0) ? usage : null,
 		};
 	}
 }
@@ -375,10 +383,13 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
 		const main = t.reported === t.requests && t.requests > 0 ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
 		// Run totals sum reported attempts, which need not include every retry.
-		const total = main && workers.every((w) => w.usage && !w.retries) ? {
-			input: main.input + workers.reduce((sum, w) => sum + w.usage!.input_tokens, 0),
-			output: main.output + workers.reduce((sum, w) => sum + w.usage!.output_tokens, 0),
-		} : null;
+		let total = main && { input: main.input, output: main.output };
+		for (const worker of workers) {
+			if (!total || !worker.usage || worker.retries !== 0) { total = null; break; }
+			total.input += worker.usage.input_tokens;
+			total.output += worker.usage.output_tokens;
+			if (!Number.isSafeInteger(total.input) || !Number.isSafeInteger(total.output)) { total = null; break; }
+		}
 		return {
 			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
 			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
@@ -457,11 +468,14 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 	const maxBytes = maxRow * runnable.size + 4096;
 	assert.ok(Buffer.byteLength(JSON.stringify(metadata)) <= 1024, "oversized B8 configuration");
 	const lock = path + ".lock";
+	const current = () => lstatSync(path, { bigint: true, throwIfNoEntry: false });
+	let publishing = false;
 	mkdirSync(lock, { mode: 0o700 });
 	try {
-		if (existsSync(path)) {
-			const stat = lstatSync(path);
+		let stat = current(); // A dangling link is not an empty slot.
+		if (stat) {
 			assert.ok(stat.isFile() && stat.size <= maxBytes, "invalid B8 ledger size");
+			assert.ok((stat.mode & 0o077n) === 0n, "expected a private B8 ledger");
 			const saved = JSON.parse(readFileSync(path, "utf8"));
 			assert.equal(saved.fingerprint, fingerprint, "B8 ledger mismatch");
 			assert.deepEqual(saved.config, config, "B8 ledger mismatch");
@@ -471,7 +485,8 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 				const cell = runnable.get(id);
 				assert.ok(cell && row?.model === config.model && typeof row.passed === "boolean" &&
 					(row.error === undefined || (!row.passed && typeof row.error === "string" && row.error.length > 0)) &&
-					key(row) === id && row.family === cell.family && row.heldOut === cell.heldOut && row.blocked === false &&
+					row.task === cell.task && row.arm === cell.arm && row.repeat === cell.repeat &&
+					row.family === cell.family && row.heldOut === cell.heldOut && row.blocked === false &&
 					Buffer.byteLength(JSON.stringify(row)) <= maxRow, "invalid B8 attempt");
 				rows[id] = row;
 			}
@@ -479,9 +494,20 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 		function save(id: string, row: typeof rows[string]) {
 			rows[id] = row;
 			const next = join(lock, "next");
+			publishing = true;
 			writeFileSync(next, JSON.stringify({ ...metadata, rows, checksum: hash([fingerprint, rows]) }),
 				{ mode: 0o600, flag: "wx", flush: true });
+			// Only other B8 writers honor the lock. Don't overwrite an edit
+			// made while Pi was running; keep both copies for reconciliation.
+			const staged = lstatSync(next, { bigint: true });
+			const now = current();
+			assert.ok(now?.dev === stat?.dev && now?.ino === stat?.ino && now?.size === stat?.size &&
+				now?.ctimeNs === stat?.ctimeNs, "B8 ledger changed; inspect .lock/next before resuming");
 			renameSync(next, path);
+			stat = current();
+			assert.ok(stat?.isFile() && stat.dev === staged.dev && stat.ino === staged.ino && stat.size === staged.size,
+				"B8 ledger changed after rename");
+			publishing = false;
 		}
 		let started = 0;
 		for (const cell of cells) {
@@ -513,8 +539,7 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 			if (row.error) throw new Error(`B8 trial stopped at ${id}: ${row.error}`);
 		}
 	} finally {
-		rmSync(join(lock, "next"), { force: true });
-		rmdirSync(lock);
+		if (!publishing) rmdirSync(lock);
 	}
 }
 
