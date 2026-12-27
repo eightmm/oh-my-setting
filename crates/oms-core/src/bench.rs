@@ -495,35 +495,17 @@ pub async fn matching<'a>(
     if commits.is_empty() {
         return matches;
     }
-    let args = [
-        "status",
-        "--porcelain=v2",
-        "--no-renames",
-        "--branch",
-        "--no-ahead-behind",
-        "--untracked-files=all",
-        "--ignore-submodules=none",
-    ];
-    let Ok(status) = workspace::git(cwd, &args, &[]).await else {
+    let Ok((head, status)) = workspace::history_status(cwd).await else {
         return matches;
     };
-    let Some(head) = status
-        .lines()
-        .find_map(|s| s.strip_prefix("# branch.oid "))
-        .filter(|id| *id != "(initial)")
-    else {
-        return matches;
-    };
+    let head = head.as_str();
     let changed = || status.lines().filter(|s| !s.starts_with("# "));
     let only_head = commits.iter().all(|c| *c == head);
     if changed().next().is_none() {
         if only_head {
             // Resolve the tree and recheck HEAD together. There is no other
             // revision to compare, even when several jobs used this commit.
-            let args = ["rev-parse", "HEAD^{tree}", "HEAD"];
-            if let Ok(seen) = workspace::git(cwd, &args, &[]).await
-                && seen.lines().nth(1) == Some(head)
-            {
+            if workspace::history_tree(cwd, head).await.is_ok() {
                 matches.insert(commits[0]);
             }
             return matches;

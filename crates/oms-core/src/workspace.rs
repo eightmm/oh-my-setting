@@ -591,6 +591,49 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
     })
 }
 
+/// Display-only history queries: the status and HEAD of a single Git view.
+/// Never use these observations to send code, admit work or apply a patch.
+pub(crate) async fn history_status(cwd: &Path) -> Result<(String, String)> {
+    let args = [
+        "status",
+        "--porcelain=v2",
+        "--no-renames",
+        "--branch",
+        "--no-ahead-behind",
+        "--untracked-files=all",
+        "--ignore-submodules=none",
+    ];
+    let status = git(cwd, &args, &[]).await?;
+    let head = status
+        .lines()
+        .find_map(|s| s.strip_prefix("# branch.oid "))
+        .filter(|id| *id != "(initial)")
+        .ok_or_else(|| Failure::invalid("history needs a Git commit"))?;
+    Ok((head.to_owned(), status))
+}
+
+/// Resolve tree and subdirectory together, checking HEAD again after status.
+pub(crate) async fn history_tree(cwd: &Path, head: &str) -> Result<(String, String)> {
+    let seen = git(
+        cwd,
+        &["rev-parse", "HEAD^{tree}", "HEAD", "--show-prefix"],
+        &[],
+    )
+    .await?;
+    let mut lines = seen.lines();
+    let tree = lines.next().unwrap_or_default();
+    if tree.is_empty() || lines.next() != Some(head) {
+        return Err(Failure::invalid(
+            "HEAD changed during the history query; retry",
+        ));
+    }
+    let prefix = lines.next().unwrap_or_default();
+    if lines.next().is_some() || (!prefix.is_empty() && !prefix.ends_with('/')) {
+        return Err(Failure::invalid("ambiguous Git subdirectory"));
+    }
+    Ok((tree.into(), prefix.trim_end_matches('/').into()))
+}
+
 /// The directory name of the repository, also from one of its linked worktrees,
 /// and where its objects are.
 pub async fn project(cwd: &Path) -> Option<(String, PathBuf)> {

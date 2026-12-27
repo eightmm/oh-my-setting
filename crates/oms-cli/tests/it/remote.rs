@@ -4742,7 +4742,13 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
         let all = rig.json(&["jobs", "--machine", "lab", "--command", cmd]);
         all["machines"][0]["timing"].clone()
     };
+    rig.program(
+        "bin/git",
+        "#!/bin/sh\nPATH=${PATH#*:}\necho \"$*\" >> ~/preview-git\nexec git \"$@\"\n",
+    );
     let seen = timing(command);
+    let calls = rig.read("preview-git");
+    assert!(calls.lines().count() <= 3, "{calls}");
     assert_eq!(seen["example"], good, "{seen}");
     assert_eq!(seen["history"]["execution"]["samples"], 1);
     assert_eq!(seen["latest_failure"], json!({"id":failed,"exit":9}));

@@ -1366,24 +1366,31 @@ pub async fn fit(
             "build_cache needs a non-private file relative to the repository root",
         ));
     }
-    let snapshot = if want.build_cache.is_some() || want.command.is_some() {
-        if here.is_none() {
-            return Err(Failure::invalid(
-                "build_cache or command needs a Git repository",
-            ));
-        }
-        Some(remote::snapshot(store, cwd).await?)
+    let (preview, probe) = if let Some(marker) = &want.build_cache {
+        let (name, objects) = here
+            .as_ref()
+            .ok_or_else(|| Failure::invalid("build_cache needs a Git repository"))?;
+        let code = remote::snapshot(store, cwd).await?;
+        let preview = want
+            .command
+            .as_ref()
+            .map(|_| (code.tree, code.inside.display().to_string()));
+        (
+            preview,
+            Some((remote::place(name, objects), code.commit, marker)),
+        )
+    } else if want.command.is_some() {
+        let (head, status) = workspace::history_status(cwd).await?;
+        let preview = if status.lines().all(|line| line.starts_with("# ")) {
+            workspace::history_tree(cwd, &head).await?
+        } else {
+            let code = remote::snapshot(store, cwd).await?;
+            (code.tree, code.inside.display().to_string())
+        };
+        (Some(preview), None)
     } else {
-        None
+        (None, None)
     };
-    let probe = want
-        .build_cache
-        .as_ref()
-        .zip(snapshot.as_ref())
-        .zip(here.as_ref())
-        .map(|((marker, code), (name, objects))| {
-            (remote::place(name, objects), code.commit.clone(), marker)
-        });
     let until = Instant::now() + ask.wait;
     let records = remote::records(store);
     let names = cfg.machines.keys();
@@ -1463,14 +1470,14 @@ pub async fn fit(
             let there = records
                 .iter()
                 .filter(|r| r.machine == *name && r.place == place && r.head.is_some());
-            if let Some((line, code)) = want.command.as_ref().zip(snapshot.as_ref()) {
-                let inside = code.inside.display().to_string();
+            if let Some((line, (tree, inside))) = want.command.as_ref().zip(preview.as_ref()) {
                 let device = Link::new(store, name, machine).device();
                 let rules = cfg.results(project);
                 let matches = there.filter(|r| {
                     r.command == *line
-                        && r.tree.as_ref() == Some(&code.tree)
-                        && r.inside.as_ref() == Some(&inside)
+                        && r.tree.as_ref() == Some(tree)
+                        && r.inside.as_ref() == Some(inside)
+                        && r.changed_there == 0
                         && r.within.is_none()
                         && r.device == device
                         && r.computer.is_some()
