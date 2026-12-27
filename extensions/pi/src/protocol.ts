@@ -464,6 +464,7 @@ export interface RunRequest {
 	mode?: Run["mode"];
 	timeout_secs?: number;
 	continue_run?: string;
+	after_success?: boolean;
 	reply_to?: string;
 	/** Set by a user dialog, never a tool argument. */
 	answer_confirmed?: boolean;

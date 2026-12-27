@@ -322,6 +322,9 @@ pub struct RunRequest {
     /// Continue the provider session of an earlier run with a follow-up task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continue_run: Option<String>,
+    /// Sent while the predecessor was live, even if it ended before admission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_success: bool,
     /// Optional explicit reply to one question on that run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_to: Option<String>,
