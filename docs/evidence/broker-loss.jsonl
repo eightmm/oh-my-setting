@@ -1,0 +1,16 @@
+{"simulated":true,"build":"ddcc5f8b2597","slot":1,"case":"recover","held":1,"release":1,"stop":1,"disconnected":false,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":1,"case":"released","held":1,"release":1,"stop":1,"disconnected":true,"lost_ack":false,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":1,"case":"cancel","held":1,"release":0,"stop":1,"disconnected":true,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":1,"case":"corrupt","held":1,"release":0,"stop":1,"disconnected":false,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":2,"case":"recover","held":1,"release":1,"stop":1,"disconnected":false,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":2,"case":"released","held":1,"release":1,"stop":1,"disconnected":true,"lost_ack":false,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":2,"case":"cancel","held":1,"release":0,"stop":1,"disconnected":true,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":2,"case":"corrupt","held":1,"release":0,"stop":1,"disconnected":false,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":3,"case":"recover","held":1,"release":1,"stop":1,"disconnected":false,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":3,"case":"released","held":1,"release":1,"stop":1,"disconnected":true,"lost_ack":false,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":3,"case":"cancel","held":1,"release":0,"stop":1,"disconnected":true,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":3,"case":"corrupt","held":1,"release":0,"stop":1,"disconnected":false,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":4,"case":"recover","held":1,"release":1,"stop":1,"disconnected":false,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":4,"case":"released","held":1,"release":1,"stop":1,"disconnected":true,"lost_ack":false,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":4,"case":"cancel","held":1,"release":0,"stop":1,"disconnected":true,"lost_ack":true,"artifacts":0}
+{"simulated":true,"build":"ddcc5f8b2597","slot":4,"case":"corrupt","held":1,"release":0,"stop":1,"disconnected":false,"lost_ack":true,"artifacts":0}

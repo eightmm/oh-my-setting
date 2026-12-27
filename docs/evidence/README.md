@@ -389,6 +389,47 @@ not session text. [Incident follow-up](incident-followup.jsonl) records v07/v08
 on the three arms, with local identifiers removed. The two series use different
 candidate revisions. See [measurement limits](../evaluation.md#repeated-summaries-and-actual-worker-overlap-2026-12-27).
 
+## File selection, delivery and explicit decisions
+
+[Inventory](one-list.jsonl) compares `ddcc5f8b2597` and `8df3bc37be81`.
+Three warmups, 21 alternating pairs per condition, release `agent.run`
+through `agent.wait` with a fake read-only AGY. A wrapper counted Git
+commands. We compared the decoded list after `these exist:`, checked the
+original HEAD, index stages and status, included staged deletion with a
+replacement, an unstaged deletion, ignored and private files, leading space,
+Unicode, newline and tag-like names, and a separate three-stage conflict.
+The large lists still stop at 300 paths or 8 KiB, before the private-file note.
+
+[Recent files](recent-cost.jsonl) compares `ddcc5f8b2597` and `c56980300cbf`
+on one CPU in the same Node process, five warmups and 31 alternating pairs.
+Each synthetic entry has two calls; a third of the entries have nested calls.
+`imported` lacks recent matching writes, so the whole branch is needed.
+On a separate 320 randomized branches with other path-bearing tools mixed
+in, sorting by last read, write or edit found 252 disagreements before,
+none after. This is a stress distribution, not an estimate of incidence.
+[Local hooks](recent-private.jsonl) use the same run counts on two in-memory
+branch copies reduced to call names, paths, ancestry and one compaction
+entry. The time includes folding the prior summary but not extracting the
+branch or asking a model. `matched` compares both sets to that last-use sort.
+
+[Worker receipts](worker-receipt.jsonl) use `384e36c5bb40` and real Pi RPC
+with synthetic replies, three repeats per version, delivery channel and
+outcome. `received_event` and `decision_event` are stream sequence numbers,
+not milliseconds. The evaluator uses elapsed milliseconds on live runs.
+A missing decision remains null. No receipt is inferred for a group member
+from a group summary alone. [Discovery index](discovery-index.jsonl) uses
+Astra with search-only execution. `action-index` is development data;
+`session-actions` is the independent block. Same units as live selection.
+
+[Offline recovery](broker-loss.jsonl) is a separate fault injection on
+`ddcc5f8b2597` in a networkless namespace. Four synthetic fixtures, fake
+SSH and Slurm, a new CLI per action. `recover` lost the submission reply
+and first queue lookup, then reconciled the same key. `released` lost the
+connection after release. `cancel` lost both the reply and the stop
+connection while held. `corrupt` changed the held time limit above policy.
+Each submitted and stopped exactly once; only the first two cases released.
+No remote jobs, result artifacts or B8 cells.
+
 ## Reusing a reported location
 
 [Checkout replay](citation-copy.jsonl) uses two release controllers, separate
