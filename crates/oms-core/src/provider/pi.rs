@@ -744,7 +744,7 @@ async fn served(base: &str) -> std::result::Result<Vec<String>, String> {
 
 /// Load gauges read from a loopback server's `/metrics` endpoint. Requests are those of
 /// the whole server, as `[local] workers` is; the KV cache is that of its fullest engine.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Default, Debug, Clone, PartialEq, Serialize)]
 pub struct Load {
     running: Option<usize>,
     waiting: Option<usize>,
@@ -761,11 +761,13 @@ pub struct Load {
 
 // A histogram average needs both components on exactly the same schedulers.
 // Duplicate or mixed levels of aggregation are ambiguous, so omit the reading.
-#[derive(Default, Debug, Clone, Copy, PartialEq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 struct Counters {
     schedulers: u64,
     queue: Option<(f64, usize)>,
     ttft: Option<(f64, usize)>,
+    // Sorted by scheduler, bounded by the scrape, kept without the labels.
+    parts: Vec<[Option<f64>; 5]>,
 }
 
 fn mean_ms((secs, n): (f64, usize)) -> Option<f64> {
@@ -779,6 +781,17 @@ impl Load {
     pub fn interval(&self, old: &Self, elapsed: std::time::Duration) -> Option<Value> {
         if self.counters.schedulers != old.counters.schedulers || elapsed.is_zero() {
             return None;
+        }
+        // A decrease may mean a restart. Other counters can already have
+        // caught up, or another engine can hide the drop in the totals.
+        let prior = old.counters.parts.iter().flatten();
+        for (new, prior) in self.counters.parts.iter().flatten().zip(prior) {
+            if let (Some(a), Some(b)) = (new, prior)
+                && *a >= 0.0
+                && a < b
+            {
+                return None;
+            }
         }
         let mean = |new: Option<(f64, usize)>, old: Option<(f64, usize)>| {
             let (a, b) = (new?, old?);
@@ -824,14 +837,14 @@ pub async fn gauges(endpoint: &str) -> Option<Load> {
 /// retain labels, or infer capacity from the name of a model.
 pub async fn pressure(endpoint: &str, workers: usize, confirm: bool) -> Option<&'static str> {
     let first = gauges(endpoint).await?;
-    let reason = pressure_of(first, workers)?;
+    let reason = pressure_of(&first, workers)?;
     // Only a queued request or high KV reading that would change the choice
     // merits a second look. Never defer a hard worker limit.
     if !confirm || first.running.is_some_and(|n| n >= workers) {
         return Some(reason);
     }
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    pressure_of(gauges(endpoint).await.unwrap_or(first), workers)
+    pressure_of(gauges(endpoint).await.as_ref().unwrap_or(&first), workers)
 }
 
 fn whole(value: f64) -> Option<usize> {
@@ -881,14 +894,15 @@ fn summarize(samples: Samples<'_>, out: &mut Load) {
         })
     };
     let pair = |i| Some((total(i)?, whole(total(i + 1)?)?));
+    out.generation_tokens_total = total(4).and_then(whole);
     out.counters = Counters {
         schedulers: identity.finish(),
         queue: pair(0),
         ttft: pair(2),
+        parts: samples.into_values().collect(),
     };
     out.queue_mean_ms = out.counters.queue.and_then(mean_ms);
     out.ttft_mean_ms = out.counters.ttft.and_then(mean_ms);
-    out.generation_tokens_total = total(4).and_then(whole);
 }
 
 fn parse_gauges(body: &str) -> Option<Load> {
@@ -909,6 +923,16 @@ fn parse_gauges(body: &str) -> Option<Load> {
     for line in body.lines() {
         let Some((name, mut rest)) = line.split_once(['{', ' ', '\t']) else {
             continue;
+        };
+        // Ignore histogram buckets and unrelated series before parsing their
+        // labels, exemplars and values. They often dominate the scrape.
+        let counter = COUNTERS.iter().position(|&c| c == name);
+        let counts = match name {
+            "vllm:num_requests_running" => Some(&mut running),
+            "vllm:num_requests_waiting" => Some(&mut waiting),
+            "vllm:kv_cache_usage_perc" => None,
+            _ if counter.is_some() => None,
+            _ => continue,
         };
         // An OpenMetrics exemplar has its own braces, value and timestamp.
         // Remove it before finding the sample, not at a '#' inside a label.
@@ -950,7 +974,7 @@ fn parse_gauges(body: &str) -> Option<Load> {
                 all.find_map(|[name, value]| (name == wanted).then_some(value))
             })
         };
-        if let Some(i) = COUNTERS.iter().position(|&c| c == name) {
+        if let Some(i) = counter {
             let point = &mut samples.entry(scheduler()).or_default()[i];
             // All legitimate samples are nonnegative.
             *point = Some(
@@ -962,15 +986,12 @@ fn parse_gauges(body: &str) -> Option<Load> {
             );
             continue;
         }
-        let counts = match name {
-            "vllm:num_requests_running" => &mut running,
-            "vllm:num_requests_waiting" => &mut waiting,
-            "vllm:kv_cache_usage_perc" if (0.0..=1.0).contains(&value) => {
+        let Some(counts) = counts else {
+            if (0.0..=1.0).contains(&value) {
                 let value = if value == 0.0 { 0.0 } else { value };
                 out.kv_fraction = Some(out.kv_fraction.map_or(value, |cur| cur.max(value)));
-                continue;
             }
-            _ => continue,
+            continue;
         };
         if let Some(n) = whole(value) {
             // Samples alike in both may be the same requests again, whatever their other
@@ -985,7 +1006,7 @@ fn parse_gauges(body: &str) -> Option<Load> {
     (out != Load::default()).then_some(out)
 }
 
-fn pressure_of(load: Load, workers: usize) -> Option<&'static str> {
+fn pressure_of(load: &Load, workers: usize) -> Option<&'static str> {
     // `running` already includes OMS requests. Adding the slot count again
     // would throttle the same client twice.
     if load.running.is_some_and(|n| n >= workers) {
@@ -1001,7 +1022,7 @@ fn pressure_of(load: Load, workers: usize) -> Option<&'static str> {
 
 #[cfg(test)]
 fn load(body: &str, workers: usize) -> Option<&'static str> {
-    pressure_of(parse_gauges(body)?, workers)
+    pressure_of(&parse_gauges(body)?, workers)
 }
 
 /// The most of an answer that is read.
@@ -1515,6 +1536,12 @@ vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
         };
         // A counter exemplar describes one observation, not the sample.
         assert_eq!(parse_gauges("vllm:num_requests_waiting 1#bad"), None);
+        assert_eq!(
+            parse_gauges(
+                "# HELP unrelated\nvllm:time_to_first_token_seconds_bucket{le=\"2\"} 0.99\nother:kv_cache_usage_perc 1"
+            ),
+            None
+        );
         for labels in ["", r#"{engine="0",model_name="a\" # b}"}"#] {
             let scrape = |stamp: &str| {
                 format!(r#"vllm:generation_tokens_total{labels} 45{stamp} # {{trace_id="x"}} 1"#)
@@ -1536,9 +1563,36 @@ vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
                 json!({"queue_mean_ms":250.0, "ttft_mean_ms":750.0, "generation_tokens_per_second":50.0})
             )
         );
-        assert!(a.interval(&b, elapsed).unwrap()["generation_tokens_per_second"].is_null());
+        assert_eq!(a.interval(&b, elapsed), None);
+        // Only tokens visibly fell, but the other counters may have reset
+        // and caught up before the next scrape.
+        assert_eq!(parse(0, 8, 2.0, 3.0, 3).interval(&a, elapsed), None);
         assert!(a.interval(&a, elapsed).unwrap()["ttft_mean_ms"].is_null());
         assert!(a.interval(&parse(1, 5, 1.0, 2.5, 45), elapsed).is_none());
+        // Progress on the second engine must not hide resets on the first.
+        let engines = |first, count, tokens, other| {
+            parse_gauges(&format!(
+                r#"vllm:request_queue_time_seconds_sum{{engine="0"}} {first}
+vllm:request_queue_time_seconds_count{{engine="0"}} {count}
+vllm:time_to_first_token_seconds_sum{{engine="0"}} 2
+vllm:time_to_first_token_seconds_count{{engine="0"}} 5
+vllm:generation_tokens_total{{engine="0"}} {tokens}
+vllm:request_queue_time_seconds_sum{{engine="1"}} {other}
+vllm:request_queue_time_seconds_count{{engine="1"}} {other}
+vllm:time_to_first_token_seconds_sum{{engine="1"}} {other}
+vllm:time_to_first_token_seconds_count{{engine="1"}} {other}
+vllm:generation_tokens_total{{engine="1"}} {other}"#
+            ))
+            .unwrap()
+        };
+        let old = engines(2, 4, 50, 100);
+        assert_eq!(
+            engines(2, 4, 50, 200).interval(&old, elapsed).unwrap(),
+            json!({"queue_mean_ms":1000.0,"ttft_mean_ms":1000.0,"generation_tokens_per_second":50.0})
+        );
+        for (sum, n, tokens) in [(1, 4, 50), (2, 3, 50), (2, 4, 1)] {
+            assert_eq!(engines(sum, n, tokens, 200).interval(&old, elapsed), None);
+        }
         let duplicate =
             parse_gauges("vllm:generation_tokens_total 3\nvllm:generation_tokens_total 3").unwrap();
         assert!(duplicate.generation_tokens_total.is_none());

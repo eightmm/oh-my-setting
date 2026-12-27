@@ -293,8 +293,9 @@ async fn load_trial(
         let elapsed = start.elapsed();
         let after = pi::gauges(server).await;
         let interval = before
-            .zip(after)
-            .and_then(|(a, b)| b.interval(&a, start.elapsed()));
+            .as_ref()
+            .zip(after.as_ref())
+            .and_then(|(a, b)| b.interval(a, start.elapsed()));
         let passed = rows.iter().filter(|r| r["ok"] == true).count();
         let ok = passed == n;
         eprintln!(

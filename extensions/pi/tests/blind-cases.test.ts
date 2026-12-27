@@ -284,6 +284,14 @@ test("a forecast command returning and a cancellation request are not job outcom
 		{ event: "forecast-tool-return", reply: 0, ms: 245 },
 		{ event: "cancel-request", reply: 0, ms: 320 },
 	]);
+	trial.observe({ ...start, toolName: "oms_agents", toolCallId: "three", args: { action: "result", id: "r2" } }, 345);
+	trial.observe({ ...start, toolName: "oms_agents", toolCallId: "four", args: { action: "cancel", id: "r1" } }, 360);
+	assert.equal(trial.cancelRequestedMs("r1"), 320, "keep the first request, not the most recent");
+	assert.equal(trial.cancelRequestedMs("r2"), null, "another job was not targeted");
+	trial.observe({ ...start, toolName: "oms_team", toolCallId: "five", args: { action: "cancel", id: "g1" } }, 375);
+	assert.equal(trial.cancelRequestedMs("r1", "g1"), 320);
+	assert.equal(trial.cancelRequestedMs("r2", "g1"), 375);
+	assert.equal(trial.cancelRequestedMs("r3", "g2"), null);
 	assert.ok(!b8Plan().some(c => ["v06", "v07"].includes(c.task)));
 });
 
@@ -315,9 +323,23 @@ test("order incidents and shell test completions keep their own times without re
 		trial.observe({ type: "tool_execution_start", toolName: "bash", toolCallId: id, args: { command: "node --test" } }, 30);
 	}
 	for (const [id, ms] of [["green", 40], ["red", 50]] as const) {
-		trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: id, isError: id === "red", result: { content: [{ text: "private" }] } }, ms);
+		trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: id, isError: id === "red", result: { structuredContent: { exit_code: id === "red" ? 1 : 0 }, content: [{ text: "private" }] } }, ms);
 	}
-	assert.deepEqual(trial.checks, [{ reply: 0, ms: 40, failed: false }, { reply: 0, ms: 50, failed: true }]);
+	for (const [toolCallId, command] of ["node --test", "echo node --test", "node --test || true", "node --test &", "node --test --help"].entries()) {
+		trial.observe({ type: "tool_execution_start", toolName: "bash", toolCallId: String(toolCallId), args: { command, background: !toolCallId } }, 51);
+		trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: String(toolCallId), isError: false }, 52);
+	}
+	assert.equal(trial.checks.length, 2, "a launch, mention or shell wrapper is not a completed foreground test");
+	assert.deepEqual(trial.checks, [{ reply: 0, startedMs: 30, ms: 40, failed: false }, { reply: 0, startedMs: 30, ms: 50, failed: true }]);
+	trial.observe({ type: "tool_execution_start", toolName: "bash", toolCallId: "partial", args: { command: "node --test src/a.test.mjs" } }, 55);
+	trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: "partial" }, 60);
+	assert.deepEqual(trial.checks.at(-1), { reply: 0, startedMs: 55, ms: 60, failed: null });
+	assert.equal(trial.otherTestMentions, 5);
+	for (const code of [undefined, 0, -1, "1", 1.5]) {
+		trial.observe({ type: "tool_execution_start", toolName: "bash", toolCallId: "blocked", args: { command: "node --test" } }, 61);
+		trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: "blocked", isError: true, result: { structuredContent: { exit_code: code } } }, 65);
+		assert.equal(trial.checks.at(-1)?.failed, null, "no confirmed nonzero exit");
+	}
 });
 
 test("a worker row reports patch presence, partial application and verification as plain facts, never their texts", () => {

@@ -989,7 +989,10 @@ waiting. The `before` and `after` readings show the server's cumulative queue
 and first token means in ms and generated token count. When available,
 `server_interval` uses differences in the [vLLM counters](https://docs.vllm.ai/en/latest/usage/metrics/)
 during a round. These include *all* clients on this server. Missing, ambiguous,
-or decreasing counters cannot establish throughput. Compare against a separate
+or decreasing counters cannot establish throughput. A decrease on any
+scheduler can mean a restart, even if totals grew. That makes the entire
+interval unknown: other counters might already have caught up. A restart
+where all counters catch up between scrapes can be invisible. Compare against a separate
 measurement with CUDA activity on a known shared GPU. OMS cannot infer shared
 hardware from a model name.
 

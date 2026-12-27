@@ -50,6 +50,28 @@ for ref in ['native','baseline']:
 PY
 ```
 
+### Offline remote fixture, not part of the live matrix
+
+[Two separate rehearsals](offline-broker.jsonl) tested the transport and the
+Pi interface. Neither used a model account, external SSH, Slurm or a GPU.
+
+* A networkless `bwrap` ran release `95efeec80b56` with synthetic HOME, Git,
+  `tests/fake/ssh.sh` and `tests/fake/slurm.sh`. For slot *s* = 1…4, input
+  *i* = 0…50*s*−1 was `(97*i+17*s)%1009-400`. Each script computed one of:
+  sum, sum of squares, positive count or sum weighted by one-based position.
+  The driver ran the copied script and supplied fake scheduler transitions.
+  It checked the requested options (one node, task and CPU, 512 MiB, two
+  minutes), not actual resource enforcement. Reopening each receipt with the
+  same request ID had to keep the same tree, job, commit and run. Changed
+  work was refused. Fetch matched the attempt, tree, Git checksum and an
+  independently calculated answer. SHA-256 covers decimal output plus LF.
+* Pi RPC with a loopback responder replayed the already checked answers on
+  Pi 1.10 and 1.12, without OMS and with each listed extension. A test-only
+  no-argument tool used a single input dialog to receive a checked value and
+  digest. A second request was blocked. All arms saw identical tool schemas;
+  this doesn't prove equivalent permissions on real infrastructure. The
+  production pilot guard still blocks remote access.
+
 ## Following a discovery, without requiring a delegation
 
 `v05` is a separate Korean exercise, not an additional B8 cell. It starts
@@ -500,6 +522,32 @@ done
 ```
 
 ## GPU contention and remote recovery
+
+[Reset trials](engine-reset.jsonl) use the real release CLI, a fake Pi CLI
+and a loopback metrics server with two engines, **not GPU load**. Read the
+`paired` (per-counter fix) and `final` (whole interval withheld) series
+separately. Both used the same reference binary, `95efeec80b56`. Generation
+rates here depend on the fake tool's wall time and are not model speeds.
+
+[Scrape timings](scrape-cost.jsonl) use release test builds with a temporary
+in-module `parse_gauges` timer. Each of one or four engines contributed eight
+series: running, waiting, KV fraction, queue and first-token sums and counts,
+and generated tokens. `buckets` adds 331 comments, 426 buckets and 113 other
+series. We checked parsed values first. For each size, 12 processes per build
+rotated in both directions. A sample is mean nanoseconds over 50 parses;
+drop four warmup samples per process and keep ten. `peak_kib` is the largest
+process RSS from GNU time. `v1` was unpinned; `bound` repeated on one CPU.
+These compare `e60e293cb3a8`, per-counter detection `463e64709774` and early
+filtering `d6c59c8eccc5`. The separate pinned `scope` series compares the
+same reference and filtering build with `5088a7ab011e`, which withholds the
+entire interval on a detected decrease. Compare only within each series.
+
+[Foreground shell replay](foreground-exits.jsonl) uses two observers of one
+stream per trial. The seven commands were plain `node --test`, two direct
+invocations with a failing or passing path, `echo node --test`, a failed
+invocation followed by `|| true`, `node --test --help` and a background
+launch of the failing test. Four of the old five positive labels reflected
+only shell or launch status. This does not rescore the historical trials.
 
 [contention.csv](contention.csv) records 24 local rounds (1, 2, 4 or 8 requests,
 with and without CUDA, three repetitions), not 24 OMS routing decisions. The

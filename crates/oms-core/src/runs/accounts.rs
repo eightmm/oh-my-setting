@@ -582,8 +582,12 @@ impl Manager {
                     row["server_workers"] = json!(self.cfg.local.workers);
                     let server = crate::provider::pi::server(url);
                     row["shared_group"] = json!(self.cfg.local.group_slot(&server));
-                    row["load"] =
-                        json!(loads.iter().find(|(u, _)| *u == url).and_then(|(_, v)| *v));
+                    row["load"] = json!(
+                        loads
+                            .iter()
+                            .find(|(u, _)| *u == url)
+                            .and_then(|(_, v)| v.as_ref())
+                    );
                 }
                 match choice {
                     Ok(c) => {

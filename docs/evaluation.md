@@ -1179,6 +1179,15 @@ from the discovery fixture before a later request naming the affected file.
 are rounded to seconds. `appliedMs` requires an observed successful apply
 and a run marked applied. None establishes why the model chose the worker.
 
+A later [offline fixture](evidence/offline-broker.jsonl) exercised 36 simulated
+submissions with the real OMS binary, fake SSH and fake Slurm. All 36 replays
+kept one submission each, rejected a changed command and returned a checked
+artifact. Separately, two Pi versions replayed those answers in 72 loopback
+trials across three arms, blocking the second tool request each time. These
+are two component checks, **zero real remote cells**. They don't demonstrate
+live placement, quota or a model choosing to submit. The real matrix still
+requires authorization and equivalent access for every arm.
+
 ### Separate prompt-cost experiment (2026-12-27)
 
 We repeated **only** the 12 simple pairs with a different candidate
@@ -1650,6 +1659,42 @@ collection measurement, so the sum stays unknown in CLI JSON, Pi text and
 structured output. This is a fake transport and recorded timing test, not
 a new Slurm submission or a measured speedup through verification.
 
+## When counters and command returns mislead (2026-12-27)
+
+[Two-engine replay](evidence/engine-reset.jsonl), `oms models --try … --load`:
+one engine's generated count fell from 50 to 1 while the other's rose from
+100 to 200. The old interval used the aggregate gain of 51. It also reported
+970.588 ms queue time despite a reset in one queue sum. An intermediate fix
+withheld both rates but still reported 1,000 ms time to first token. That
+counter could have restarted too and already caught up. `5088a7ab011e`
+withholds the whole interval, then reports all three metrics for the next
+three clean intervals. All builds passed 15 fake requests each at a worker
+limit of four. These are **not** live throughput or GPU results.
+
+[Release parser timings](evidence/scrape-cost.jsonl) isolate the reset fix
+from skipping unused series. With one engine and 878 synthetic lines, pinned
+median time per parse went from 45.934 to 46.244 to 29.433 µs through the
+intermediate changes. A separate paired run with the stricter restart rule
+reduced the same case from 68.625 to 38.193 µs (p95 72.859 to 41.305).
+Eight-line median grew from 5.564 to 5.749 µs and peak RSS from 6,816 to
+7,248 KiB. There are no new scrapes. This measures parsing, not HTTP latency.
+
+We also [replayed the same Pi RPC events](evidence/foreground-exits.jsonl)
+through the `95efeec80b56` and `340a60c8bdff` trial observers. Three runs each
+on Pi 1.10 and 1.12 used a loopback responder, `pilot-guard.ts` and two Node
+tests. Both observers kept all 12 failing and six passing foreground checks.
+The earlier one also counted 24 successful shell returns as successful tests:
+printing a command,
+masking the failure with `|| true`, requesting help and launching the broken
+check in the background. The new observer counted none of those. It records
+start and end for direct foreground `node --test` calls with optional simple
+paths. Other mentions are counted separately. A missing or inconsistent
+structured shell exit stays unknown. Even a zero exit cannot prove test
+coverage or a patch's correctness. Cancellation requests now carry the first
+request time on the matching run, including its group; actual outcome
+still comes from the run record. Historical trials below keep their original
+shell-return observations, not reconstructed start times or verified exits.
+
 ## Repeated summaries and actual worker overlap (2026-12-27)
 
 On Pi 1.10, two compactions producing identical text reported the same
@@ -1682,8 +1727,8 @@ this does not show selection between two simultaneous jobs. In v08, incident
 lines arrived at 7.780 s, before requests for two isolated writers at 17.713
 and 24.433 s. Codex and Claude overlapped for about 55 seconds. Codex did not
 report a served model. Claude reported `claude-sonnet-5-6`. Both patches were
-applied at 93.938 and 96.679 s. A later test command failed; the last one
-succeeded. Neither worker had a recorded verdict or verification. Baseline
+applied at 93.938 and 96.679 s. A later shell call mentioning the tests failed;
+the last such call succeeded. Neither worker had a recorded verdict or verification. Baseline
 workers also overlapped. The sequence does not establish why the model chose
 to delegate or that either patch was individually correct.
 
