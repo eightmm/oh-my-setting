@@ -836,6 +836,21 @@ time only `usage.summary` and compare the complete request with an independent
 indicated part. The retry is a subset, not a further charge. Missing and
 impossible write counts must stay unknown without losing valid input or reads.
 
+[Admission replays](admission-replay.jsonl): `43d6d48d190b` (same Rust
+sources as #1229) and `88b3399ee860`. Six alternating debug pairs, one
+fresh fake-provider home per condition, token limit 20, worker limit 5.
+`split` puts the first admission in the archive rather than current ledger.
+Replay an estimate of 2 exactly, reordered, as another attempt or under a
+different root. A fifth control repeats 20 at the limit. Change 20 to 1
+or missing, change 2 to 19 then back, change creation by two seconds,
+append a 5+2 token attempt after changing 20 to 1, or change unknown to 2.
+`pending` and `unknown` are the estimate sum and count of unestimated
+reservations before the next start. `started` requires an actual run start;
+`cli_match` compares the entire independent request summary. An initial
+shared-home pilot stopped after nine rows: eight successes established a
+15-token estimate, independently refusing the next start with only 13
+left. The paired fixture uses cold homes to keep route history separate.
+
 [Duplicate receipts](duplicate-turn.jsonl): two debug CLI builds, eight
 alternating pairs each with seven synthetic request roots. Same turn ID
 across roots, each delivered twice via RPC. The second was identical below

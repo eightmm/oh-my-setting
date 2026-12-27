@@ -997,6 +997,42 @@ fn a_conflicting_replay_cannot_reopen_a_request_budget() {
 }
 
 #[test]
+fn replaying_an_admission_cannot_return_its_estimate() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\ntokens = 20\n");
+    let root = "a".repeat(32);
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let admission = json!({"row":"admission", "request_root":root, "id":"r123456789abcdef0",
+        "number":0, "created":oms_core::millis()/1000, "estimated_tokens":20});
+    let mut cheaper = admission.clone();
+    cheaper["estimated_tokens"] = json!(1);
+    let report = |c: &mut Client| {
+        c.call("usage.summary", json!({"request_root":root}))
+            .unwrap()["summary"]["request"]
+            .take()
+    };
+    rig.put(&format!("{ledger}.1"), &format!("{admission}\n"));
+    rig.put(ledger, &format!("{admission}\n"));
+    let mut c = rig.serve();
+    let ok = report(&mut c);
+    assert_eq!(ok["pending_estimated_tokens"], 20);
+    assert_eq!(ok["conflicting_receipts"], false);
+    rig.put(ledger, &format!("{cheaper}\n"));
+    let denied = c.finish("not free", json!({"request_root":root,"provider":"codex"}));
+    assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert!(rig.model_calls().is_empty());
+    drop(c);
+    let mut c = rig.serve();
+    let previous = rig.read(ledger);
+    rig.put(ledger, &format!("{previous}{admission}\n"));
+    let damaged = report(&mut c);
+    assert_eq!(damaged["conflicting_receipts"], true);
+    assert_eq!(damaged["pending_estimated_tokens"], 20);
+    assert_eq!(damaged["admitted_workers"], 1);
+    assert_eq!(damaged["admitted_retries"], 0);
+}
+
+#[test]
 fn an_older_terminal_cannot_hide_retry_credits_or_incomplete_token_sides() {
     let rig = Rig::new();
     let root = "c".repeat(32);
