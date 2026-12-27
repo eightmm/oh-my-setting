@@ -838,13 +838,16 @@ export default function oms(pi: ExtensionAPI): void {
 			const { run, text: page, next_page: more } = await core.call("agent.result", { id, files });
 			return reply(`${format.line(run)}\n${format.quote(page, run)}`, run, more === undefined ? [] : [{ tool: "oms_agents", args: { action: "result", id, files: more }, why: "next file page" }]);
 		}
-		if (verdict) await core.call("agent.verdict", { id, verdict });
-		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, check_workspace: !transcript });
-		known(run);
+		const judged = verdict && await core.call("agent.verdict", { id, verdict });
 		if (transcript) {
+			// The transcript is a separate stream; don't fetch the report or its checks.
+			const { run } = judged ?? await core.call("agent.get", { id });
+			known(run);
 			const { page, more } = await output(run, offset);
 			return reply(`${format.line(run)}\n${page}`, run, more === undefined ? next(run) : [{ tool: "oms_agents", args: { action: "result", id, transcript: true, offset: more }, why: "the next part" }]);
 		}
+		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, check_workspace: true });
+		known(run);
 		if (isLive(run)) {
 			// Another session or branch than the one that is told has to ask.
 			const comes = background.has(id) && !away.has(id) && owner(run) === activeSession();
