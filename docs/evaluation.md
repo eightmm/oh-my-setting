@@ -1102,8 +1102,12 @@ ledger outside both in a private directory. Each invocation attempts up to
 continuing. Repeat the same command to fill gaps. The checkpoint verifies the
 plan, revisions, model, runtime versions and timeout, not provider-side cache
 state or account identity. A failed or interrupted attempt counts and is not
-silently retried. If the process was killed, confirm the controller and workers
-have exited before removing a stale `.lock` directory beside the ledger.
+silently retried. Use a private regular ledger file (mode `0600`); a dangling
+link is not an empty checkpoint. Do not edit the file during an evaluation.
+A detected edit during a trial stops publication and keeps the staged result
+in `.lock/next` alongside the external edit. If interrupted, confirm that the
+controller and workers exited, preserve both versions and reconcile every
+reservation before clearing the lock. Never replay a possibly billed cell.
 An interrupted reservation does not prove that inference started.
 
 ### B8: 144 live trials, 36 blocked

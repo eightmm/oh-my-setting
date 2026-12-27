@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -120,6 +120,42 @@ test("B8 checkpoints failures, resumes every missing cell and refuses mismatches
 	mkdirSync(path + ".lock");
 	await assert.rejects(run(), { code: "EEXIST" });
 	assert.equal(attempts.length, 145);
+});
+
+test("B8 does not replace a dangling link, accept a public checkpoint or overwrite an external edit", async t => {
+	const dir = mkdtempSync(join(tmpdir(), "oms-b8-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const path = join(dir, "ledger");
+	const config = { model: "provider/model", baseline: "base", candidate: "head", seconds: 300, fingerprint: "settings" };
+	let started = 0;
+	const run = () => runB8(path, config, async () => {
+		if (++started === 2) writeFileSync(path, "external edit");
+		return { passed: true };
+	}, () => {}, 1);
+	symlinkSync("missing", path);
+	await assert.rejects(run(), /invalid B8 ledger/);
+	assert.equal(readlinkSync(path), "missing");
+	assert.equal(started, 0);
+	rmSync(path);
+	await run();
+	chmodSync(path, 0o644);
+	await assert.rejects(run(), /private B8 ledger/);
+	assert.equal(started, 1);
+	chmodSync(path, 0o600);
+	const saved = JSON.parse(readFileSync(path, "utf8"));
+	const forged = structuredClone(saved);
+	forged.rows["t01/native/0"].repeat = "0";
+	forged.checksum = createHash("sha256").update(JSON.stringify([forged.fingerprint, forged.rows])).digest("hex");
+	writeFileSync(path, JSON.stringify(forged));
+	await assert.rejects(run(), /invalid B8 attempt/);
+	assert.equal(started, 1);
+	writeFileSync(path, JSON.stringify(saved));
+	await assert.rejects(run(), /B8 ledger changed/);
+	assert.equal(readFileSync(path, "utf8"), "external edit");
+	const staged = JSON.parse(readFileSync(join(path + ".lock", "next"), "utf8"));
+	assert.equal(staged.rows["t01/baseline/0"].passed, true);
+	await assert.rejects(run(), { code: "EEXIST" });
+	assert.equal(started, 2);
 });
 
 // Only trusted, checked-in controls. Never run a live worker's patch in this test process.

@@ -457,11 +457,14 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 	const maxBytes = maxRow * runnable.size + 4096;
 	assert.ok(Buffer.byteLength(JSON.stringify(metadata)) <= 1024, "oversized B8 configuration");
 	const lock = path + ".lock";
+	const current = () => lstatSync(path, { bigint: true, throwIfNoEntry: false });
+	let publishing = false;
 	mkdirSync(lock, { mode: 0o700 });
 	try {
-		if (existsSync(path)) {
-			const stat = lstatSync(path);
+		let stat = current(); // A dangling link is not an empty slot.
+		if (stat) {
 			assert.ok(stat.isFile() && stat.size <= maxBytes, "invalid B8 ledger size");
+			assert.ok((stat.mode & 0o077n) === 0n, "expected a private B8 ledger");
 			const saved = JSON.parse(readFileSync(path, "utf8"));
 			assert.equal(saved.fingerprint, fingerprint, "B8 ledger mismatch");
 			assert.deepEqual(saved.config, config, "B8 ledger mismatch");
@@ -471,7 +474,8 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 				const cell = runnable.get(id);
 				assert.ok(cell && row?.model === config.model && typeof row.passed === "boolean" &&
 					(row.error === undefined || (!row.passed && typeof row.error === "string" && row.error.length > 0)) &&
-					key(row) === id && row.family === cell.family && row.heldOut === cell.heldOut && row.blocked === false &&
+					row.task === cell.task && row.arm === cell.arm && row.repeat === cell.repeat &&
+					row.family === cell.family && row.heldOut === cell.heldOut && row.blocked === false &&
 					Buffer.byteLength(JSON.stringify(row)) <= maxRow, "invalid B8 attempt");
 				rows[id] = row;
 			}
@@ -479,9 +483,20 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 		function save(id: string, row: typeof rows[string]) {
 			rows[id] = row;
 			const next = join(lock, "next");
+			publishing = true;
 			writeFileSync(next, JSON.stringify({ ...metadata, rows, checksum: hash([fingerprint, rows]) }),
 				{ mode: 0o600, flag: "wx", flush: true });
+			// Only other B8 writers honor the lock. Don't overwrite an edit
+			// made while Pi was running; keep both copies for reconciliation.
+			const staged = lstatSync(next, { bigint: true });
+			const now = current();
+			assert.ok(now?.dev === stat?.dev && now?.ino === stat?.ino && now?.size === stat?.size &&
+				now?.ctimeNs === stat?.ctimeNs, "B8 ledger changed; inspect .lock/next before resuming");
 			renameSync(next, path);
+			stat = current();
+			assert.ok(stat?.isFile() && stat.dev === staged.dev && stat.ino === staged.ino && stat.size === staged.size,
+				"B8 ledger changed after rename");
+			publishing = false;
 		}
 		let started = 0;
 		for (const cell of cells) {
@@ -513,8 +528,7 @@ export async function runB8(path: string, config: Config, attempt: (cell: Cell) 
 			if (row.error) throw new Error(`B8 trial stopped at ${id}: ${row.error}`);
 		}
 	} finally {
-		rmSync(join(lock, "next"), { force: true });
-		rmdirSync(lock);
+		if (!publishing) rmdirSync(lock);
 	}
 }
 
