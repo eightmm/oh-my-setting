@@ -1511,6 +1511,27 @@ the model change altered it as expected. These observations do not show a
 provider cache hit or a ten-percent live input ratio. No extension setting
 or default was changed.
 
+### Can a smaller introduction survive a model change?
+
+Two disposable builds shortened the same initial tools without inspecting the
+user's words. They kept direct agent actions, verification, provider and model,
+but did not advertise transcript, file pages, offsets or replies to a particular
+message until the full declarations returned. The first draft removed the
+search instructions and failed the existing discovery test. Keeping them cost
+1,828 extra UTF-16 units against Pi alone (three runs, down from 3,387).
+
+In the [loopback experiment](evidence/projection-switch.csv) a model switch
+made `fd8289ffbe02` abandon the short definitions in all 18 affected sessions.
+A second system message had changed **only** the model description. Treating
+that case separately in `7c34c40d8f3b` preserved the tool list in all 36
+switches without discarding the new model description. Every read kept its
+prefix in both builds. With Pi 1.12 the third plain prompt fell from 2,138 to
+1,804 local tokens; Pi alone used 1,383. The remaining 421-token premium
+(vs 755 before) was present on all three prompts. With LSP tools we left the
+full interface alone. These are not provider counts. Neither projection was
+adopted: it still hides options on a first call, and the local size reduction
+does not demonstrate the required live cost or tool-choice accuracy.
+
 ## Short tool descriptions: a failed selection gate (2026-12-27)
 
 We tested two disposable builds against Pi alone and `f65c351f05a9` in

@@ -262,6 +262,18 @@ and the original message prefix after each read. `systemApartFromModel`
 compares with the synthetic ID normalized; all other comparisons use original
 values. Raw messages, host paths and full tool schemas are not saved.
 
+[Projection switch](projection-switch.csv) repeats that setup with two
+unshipped builds. `prompt` 3 uses the second model. `same_tools` compares
+with the first request, `same_rules` compares the complete system text
+apart from the model ID, and `after_read` requires both tool stability and
+preservation of the message prefix. The remaining columns count local tokens
+as above. Plain, mobile and charts sessions shortened descriptions, kept the
+search guide and omitted four agent fields plus the optional search limit.
+Other tool providers and an already expanded catalog disabled the projection.
+The second build allowed an intervening system entry only if empty apart from
+a model-section update and with no added or removed tools. No live selection
+score, permission change or additional model turn is implied.
+
 ## Branch lookup and prompt continuity
 
 [Branch and commit](git-ref-cost.jsonl) counts real Git processes per pair of
