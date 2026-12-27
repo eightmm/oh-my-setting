@@ -1857,6 +1857,44 @@ fn fallback_follows_provider_trouble_only() {
 }
 
 #[test]
+fn a_route_page_matches_the_full_preview_without_changing_its_ranking() {
+    let rig = Rig::new();
+    let models: Vec<_> = (0..270).map(|i| {
+        let slug = format!("probe-{}{}", (b'a' + (i / 26) as u8) as char, (b'a' + (i % 26) as u8) as char);
+        json!({"slug":slug,"visibility":"list","default_reasoning_level":"medium","supported_reasoning_levels":[{"effort":"medium"}]})
+    }).collect();
+    rig.put("codex.models", &json!({"models":models}).to_string());
+    let mut c = rig.serve();
+    let mut req =
+        json!({"action":"ask","task":"look","provider":"codex","cwd":rig.repo,"details":true});
+    let all = c.call("route.resolve", req.clone()).unwrap();
+    assert_eq!(all["total"], 270);
+    let rows = all["routes"].as_array().unwrap();
+    assert_eq!(rows.len(), 256);
+    for offset in [0usize, 16, 239, 250, 256, 300] {
+        req["offset"] = json!(offset);
+        let page = c.call("route.resolve", req.clone()).unwrap();
+        assert_eq!(page["candidates"], all["candidates"]);
+        assert_eq!(page["total"], all["total"]);
+        assert_eq!(
+            page["routes"],
+            json!(&rows[offset.min(256)..(offset + 16).min(256)])
+        );
+        assert_eq!(page["truncated"], true);
+        assert_eq!(
+            page["next_offset"],
+            json!((offset + 16 < 256).then_some(offset + 16))
+        );
+    }
+    req["offset"] = json!(-1);
+    assert!(c.call("route.resolve", req.clone()).is_err());
+    req["offset"] = json!(0);
+    req["details"] = json!(false);
+    assert!(c.call("route.resolve", req).is_err());
+    assert!(rig.model_calls().is_empty());
+}
+
+#[test]
 fn a_pinned_preview_is_not_approval_to_start_after_conditions_change() {
     // Resolve while the original login and model still work. Both a cold
     // execution-time check and a refreshed catalog must refuse the old choice.

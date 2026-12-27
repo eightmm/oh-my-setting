@@ -224,6 +224,19 @@ with the immediately preceding request from the same synthetic session.
 The first request is the reference. Sizes are JSON UTF-16 units, not tokens.
 The two compact declarations were experimental and did not ship.
 
+[Live prefix diagnostic](prefix-live.csv) contains per-reply provider token
+counts for three fresh sessions with synthetic file questions. Inclusive input
+is uncached plus cache reads and writes. Correctness and prompt-to-settled
+milliseconds occur once per prompt, on the last reply. The order was starting
+OMS, Native, experiment. No worker or search calls.
+
+[Route preview pages](route-pages.jsonl) give 50 alternating RPC samples per
+arm after four warm-ups, real release cores with warm fake catalogs. Sent and
+received are median bytes; `ms` includes RPC framing and decoding. Peak RSS
+is sampled in bytes and CPU is summed at process tick resolution. Each slice
+was checked against the same build's unpaged response, including candidates.
+`offset` is the displayed page start: only the candidate sends it on the wire.
+
 ## Account reader RPC costs
 
 [Account RPCs](accounts-rpc.jsonl) report 50 retained RPC times per row,

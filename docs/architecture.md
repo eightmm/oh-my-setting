@@ -1722,7 +1722,7 @@ type `/reload` once they have finished.
 | Method | Parameters | Result |
 |---|---|---|
 | `providers.list` | `refresh`, `local_health`, `accounts_only` | `scope` of the worker preference, `providers` with login, billing, models, quota, `capabilities`; `models`: each account's models as shown ([how](providers.md#how-models-are-shown)), `lines` and `all`. If `initialize` advertises `accounts_only`, setting it skips these shelves and returns empty account model lists except for Pi models with `local_health` (the side pane). It does not change the cached catalog. |
-| `route.resolve` | as `agent.run` | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them |
+| `route.resolve` | as `agent.run`; `details` for discovery | `choices` in order, `excluded` with reasons, and `candidates`: every login with its outcome and reasons, as a run records them. For `details: true` with `initialize.route_pages`, a nonnegative `offset` asks for up to 16 explanation rows within the first 256, with `next_offset` (null at end) and `truncated` (more than 256). Without `offset` the original bounded list is returned. Every page replans on the current catalog; this is not a snapshot across requests. |
 | `agent.run` | `action`, `task`, `cwd`, options (`of` for a verify of a run, `request_root` for request accounting) | `run`, `duplicate`; returns at once |
 | `agent.wait` | `id`, optionally `until` and `timeout_secs` for remote work | `run`, `wait` for bounded remote waits |
 | `agent.get`, `agent.cancel` | `id` | `run` |

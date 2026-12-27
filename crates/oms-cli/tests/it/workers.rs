@@ -186,6 +186,7 @@ fn every_method_and_notification_keeps_its_contract() {
         );
         if method == "initialize" {
             assert_eq!(reply["accounts_only"], true);
+            assert_eq!(reply["route_pages"], true);
         }
         if method == "providers.list" {
             assert_eq!(keys(&reply["providers"][0]), names(&contract["provider"]));

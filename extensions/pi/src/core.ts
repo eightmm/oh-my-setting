@@ -112,6 +112,7 @@ export class Core {
 	turnOrigin = false;
 	turnPosition = false;
 	accountsOnly = false;
+	routePages = false;
 	/** The commit of the core, as it said; an older core does not. */
 	revision: string | undefined;
 	private skewed = false;
@@ -206,7 +207,7 @@ export class Core {
 				end = () => {}; // `error` and `close` can both fire, the first one counts.
 				resolve();
 				this.connecting = undefined;
-				this.accountsOnly = false;
+				this.accountsOnly = this.routePages = false;
 				const detail = stderr.trim() ? `${reason}: ${stderr.trim()}` : reason;
 				for (const waiter of pending.values()) waiter.reject(new CoreError(detail, "core_lost"));
 				pending.clear();
@@ -259,6 +260,7 @@ export class Core {
 				this.skew(`OMS: this Pi has the extension of ${ours} and a core of ${revision ?? "an earlier version"}. Type /reload to use what is installed.`);
 			}
 			this.accountsOnly = (reply as { accounts_only?: boolean }).accounts_only === true;
+			this.routePages = (reply as { route_pages?: boolean }).route_pages === true;
 			connection.policy = main_policy ?? STRICT;
 			connection.hud = { mode: hud ?? HUD.mode, height: hud_height ?? HUD.height, mouse: hud_mouse ?? HUD.mouse };
 			connection.bash = bash ?? false;

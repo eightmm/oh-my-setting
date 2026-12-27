@@ -922,6 +922,28 @@ run("both team modes retain local-only without starting an external worker", asy
 	}
 });
 
+run("a route page returns the next candidates, not a second slice of that page", async (r) => {
+	const models = Array.from({ length: 23 }, (_, i) => ({ slug: `probe-${String.fromCharCode(97 + i)}`, visibility: "list", supported_reasoning_levels: [{ effort: "medium" }] }));
+	writeFileSync(join(r.home, "codex.models"), JSON.stringify({ models }));
+	await r.command("quota");
+	const calls = mock.method(Core.prototype, "call");
+	try {
+		const page = async (offset: number) => body(await r.tool("oms_status", { about: "routes", route: { provider: "codex", offset } }));
+		const first = await page(0), last = await page(16);
+		assert.match(first, /More: offset 16/);
+		assert.doesNotMatch(first + last, /Narrow by/);
+		assert.doesNotMatch(last, /More: offset/);
+		const ids = (s: string) => [...s.matchAll(/^(?:-|\d+) codex (probe-\w+) /gm)].map(m => m[1]);
+		assert.equal(ids(first).length, 16);
+		assert.equal(ids(last).length, 7);
+		assert.deepEqual([...ids(first), ...ids(last)].sort(), models.map(m => m.slug));
+		const routes = calls.mock.calls.filter(c => c.arguments[0] === "route.resolve");
+		assert.equal(routes.length, 2);
+		assert.deepEqual(routes.map(c => (c.arguments[1] as { offset?: number }).offset), [0, 16]);
+		assert.equal(r.calls().length, 0);
+	} finally { calls.mock.restore(); }
+});
+
 run("route preview is read-only and a worker must match the requested route", async (r) => {
 	const request = { action: "ask", task: "explain", provider: "codex", model: "gpt-9-sol" };
 	const preview = body(await r.tool("oms_status", { about: "routes", route: request }));

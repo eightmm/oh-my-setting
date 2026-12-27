@@ -734,7 +734,7 @@ export interface Methods {
 	/** `models`: each account's models as the core shows them; absent from a core built before it. */
 	"providers.list": [{ refresh?: boolean; local_health?: boolean; accounts_only?: boolean }, { providers: Provider[]; models?: Shelf[]; scope?: string }];
 	/** A dry run: who would run, and why, with no model asked. */
-	"route.resolve": [RunRequest & { details?: boolean }, { candidates: Candidate[]; parallel_peers?: string[]; routes?: RouteRow[]; refusal?: string; total?: number }];
+	"route.resolve": [RunRequest & { details?: boolean; offset?: number }, { candidates: Candidate[]; parallel_peers?: string[]; routes?: RouteRow[]; refusal?: string; total?: number; next_offset?: number | null; truncated?: boolean }];
 	"agent.run": [RunRequest & Receipt, { run: Run; duplicate: boolean }];
 	"agent.wait": [{ id: string; timeout_secs?: number; until?: "end" | "change" }, { run: Run; wait?: "changed" | "ended" | "timeout" }];
 	"agent.get": [{ id: string }, { run: Run }];

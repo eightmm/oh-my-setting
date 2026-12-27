@@ -464,7 +464,17 @@ impl Manager {
     /// Explicit discovery is separate from the cheap profile preview. Even when
     /// no automatic route exists, return the reasons and the nameable options.
     pub async fn routes(&self, req: &RunRequest) -> Result<serde_json::Value> {
+        self.route_details(req, None).await
+    }
+
+    pub(crate) async fn route_details(
+        &self,
+        req: &RunRequest,
+        offset: Option<usize>,
+    ) -> Result<serde_json::Value> {
         use serde_json::json;
+        const MAX: usize = 256;
+        const PAGE: usize = 16;
         let (req, size) = self.preview(req).await?;
         let (ids, wanted) = self.wanted(&req)?;
         let local = self.local(&req, |id| self.kept_status(id), true);
@@ -524,6 +534,14 @@ impl Manager {
             .ok()
             .filter(|_| self.cfg.routing.history)
             .and_then(|p| p.shadow_order(&statuses, &evidence, req.mode() == Mode::Write));
+        // Page only the explanation rows. All candidates still participate in
+        // the same plan, even those past the existing discovery bound.
+        let from = offset.unwrap_or(0).min(MAX);
+        let end = if offset.is_some() {
+            (from + PAGE).min(MAX)
+        } else {
+            MAX
+        };
         let mut routes = Vec::new();
         let now = crate::now();
         let mut total = 0;
@@ -536,7 +554,7 @@ impl Manager {
                     continue;
                 }
                 total += 1;
-                if routes.len() == 256 {
+                if total <= from || total > end {
                     continue;
                 }
                 let mut want = Self::want(&req, Some(&s.id), author.as_ref(), local, size);
@@ -608,6 +626,10 @@ impl Manager {
                 }
                 routes.push(row);
             }
+        }
+        if offset.is_some() {
+            result["next_offset"] = json!((end < total.min(MAX)).then_some(end));
+            result["truncated"] = json!(total > MAX);
         }
         result["total"] = json!(total);
         result["routes"] = json!(routes);
