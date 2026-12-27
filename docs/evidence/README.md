@@ -716,6 +716,20 @@ From `extensions/pi`, run `node --test tests/blind-cases.test.ts` and
   optionally rewrite the test, then feed the entire Pi stream to `Trial`.
   `a9335ee94f8a` sampled on receipt; `9b5f38c58cbd` used synchronous guard
   stamps. `exitOnlyPass` is a shell observation, not integration credit.
+- [Stop receipts](cancel-job.csv): real Pi 1.10/1.12 RPC, two loopback model
+  labels, three alternating pairs per condition. Both extensions use the
+  `761abbab4fde` debug core (Rust unchanged) and the same trial observer.
+  `forecast` stops a delayed synthetic script by its returned ID, `two` also
+  starts an unrelated command, `suite` stops a long `node --test`, writes
+  a marker, then runs the foreground suite on that tree. `requested`,
+  `returned`, `delivered`, `suite` and `wall` are cumulative ms from prompt;
+  `wait` is cancel latency. `wall` ends at settled with any expected spare
+  result; `atSettle` is the saved status then, `final` after a file event
+  if necessary (3 s bound). The first probe assumed these statuses matched
+  and stopped on a running record; no row from it is included. No polling,
+  external inference or real forecast. Suppress the end notice in
+  `node --test --test-name-pattern='a cancel request without|stopping a local job' tests/runs.test.ts`
+  to check the unconfirmed path as well.
 - [Forecast jobs](forecast-jobs.jsonl): Pi 1.10/1.12 RPC with a local
   scripted endpoint, real OMS jobs and the pilot guard. At `691d15534a81`
   run the public `v06` script once per version (`full`); use two synthetic
