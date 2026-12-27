@@ -74,6 +74,49 @@ fn names(list: &Value) -> Vec<&str> {
 }
 
 #[test]
+fn equal_fresh_trees_skip_diffs_but_not_omission_checks() {
+    let mut r = Repo::new(
+        "echo old > tracked; echo 1 > skip; git add tracked skip; git commit -qm start; git update-index --skip-worktree skip",
+    );
+    let git = r.sh("command -v git");
+    r.rig.program(
+        "bin/git",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$HOME/trace\"\nexec '{}' \"$@\"\n",
+            git.trim()
+        ),
+    );
+    let before = r.call("workspace.changes", json!({"job": true})).unwrap();
+    let after = r
+        .call("workspace.changes", json!({"since": before["tree"]}))
+        .unwrap();
+    assert_eq!(before["tree"], after["tree"]);
+    assert_eq!(after["files"], json!([]));
+    assert!(r.turn("no change", &[], "true").is_null());
+    let put_back = r.turn(
+        "restored",
+        &["tracked"],
+        "echo new > tracked; echo old > tracked",
+    );
+    assert!(put_back.is_null(), "{put_back}");
+    let omitted = r.turn("outside tree", &["skip"], "echo 2 > skip");
+    assert_eq!(omitted["left_out"], json!(["skip"]));
+    let log = r.rig.read("trace");
+    assert!(log.contains("write-tree"), "{log}");
+    assert!(
+        !log.contains("diff-tree") && !log.contains("diff --numstat"),
+        "{log}"
+    );
+    let changed = r.turn("changed", &["tracked"], "echo new > tracked");
+    assert_eq!(changed["files"][0]["path"], "tracked");
+    let log = r.rig.read("trace");
+    assert!(
+        log.contains("diff-tree") && log.contains("diff --numstat"),
+        "{log}"
+    );
+}
+
+#[test]
 fn a_kept_turn_survives_gc_and_releases_only_its_own_trees() {
     let mut r = Repo::new("echo before > file; echo staged > scratch; git add scratch");
     let e = r.turn("protected", &["file"], "echo after > file");

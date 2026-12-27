@@ -253,6 +253,9 @@ fn numstat(text: &str) -> impl Iterator<Item = Changed> {
 
 /// The files in which two states differ by more than white space.
 pub(crate) async fn differ(root: &Path, since: &str, now: &str) -> Result<Vec<Changed>> {
+    if since == now {
+        return Ok(Vec::new());
+    }
     let args = [
         "diff",
         "--numstat",

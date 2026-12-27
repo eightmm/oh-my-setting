@@ -482,6 +482,38 @@ fn bad_input_gets_an_error_and_the_server_goes_on() {
 }
 
 #[test]
+fn main_position_does_not_depend_on_ledger_order_or_retaining_the_first_turn() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let root = "f".repeat(32);
+    let view = |c: &mut Client| {
+        c.call("usage.summary", json!({"request_root":root}))
+            .unwrap()["summary"]["request"]
+            .take()
+    };
+    let report = |id: &str, initial, input| json!({"request_root":root,"id":id.repeat(32),"started_ms":1,"finished_ms":1,"model":"local/test","initial":initial,"usage":{"input":input,"output":1,"cacheRead":2,"cacheWrite":3}});
+    c.call("usage.turn", report("c", false, 8)).unwrap();
+    let later = view(&mut c);
+    assert!(later["initial_main"]["input"].is_null());
+    assert_eq!(later["later_main"]["input"], 13);
+    for _ in 0..2 {
+        c.call("usage.turn", report("a", true, 10)).unwrap();
+    }
+    let both = view(&mut c);
+    assert_eq!(both["turns"], 2);
+    assert_eq!(both["initial_main"]["input"], 15);
+    assert_eq!(both["later_main"]["input"], 13);
+    assert_eq!(both["main_and_workers"]["input"], 28);
+    assert_eq!(both["turns_without_position"], 0);
+    // Two distinct records claiming the first position are ambiguous, not two first turns.
+    c.call("usage.turn", report("b", true, 7)).unwrap();
+    let ambiguous = view(&mut c);
+    assert_eq!(ambiguous["turns_without_position"], 2);
+    assert!(ambiguous["initial_main"]["input"].is_null());
+    assert_eq!(ambiguous["main"]["input"], 40);
+}
+
+#[test]
 fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     let root = "a".repeat(32);
     let (rig, command) = crate::remote::collected_job(&root);
@@ -508,10 +540,15 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     );
     assert_eq!(alone["pi_missing_totals"], 0);
     assert_eq!(alone["turns_without_origin"], 1, "legacy Pi client");
+    assert_eq!(alone["turns_without_position"], 1);
+    assert!(alone["initial_main"]["input"].is_null());
     assert!(alone["integration"]["input"].is_null());
     let mut result = turn.clone();
     result["id"] = json!("e".repeat(32));
     result["from_result"] = json!(true);
+    result["initial"] = json!(true);
+    assert!(c.call("usage.turn", result.clone()).is_err());
+    result["initial"] = json!(false);
     for _ in 0..2 {
         c.call("usage.turn", result.clone()).unwrap();
     }
@@ -577,6 +614,9 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     assert_eq!(all["main"]["input"], 42);
     assert_eq!(all["integration"]["input"], 21);
     assert_eq!(all["integration"]["reports"], 1);
+    assert_eq!(all["later_main"]["input"], 21);
+    assert_eq!(all["turns_without_position"], 1);
+    assert!(all["initial_main"]["input"].is_null());
     assert_eq!(all["main_and_workers"]["input"], 103);
     assert_eq!(all["main_and_workers"]["output"], 35);
     assert_eq!(all["main_and_workers"]["credits"], 0.5);

@@ -632,6 +632,7 @@ impl Server {
             "batch_verify": true,
             // Older protocol 6 cores reject extra fields on usage.turn.
             "turn_origin": true,
+            "turn_position": true,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
     }

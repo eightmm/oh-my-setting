@@ -524,7 +524,13 @@ impl History {
         let since = tree(&self.root, &turn.since).await?;
         let index = Temp::new(&self.dir);
         let (now, skipped) = snapshot(&self.root, &index.0).await?;
-        let mut rows = self.rows(&since, &now).await?;
+        // Both trees were just resolved. Files outside them still need the
+        // checks below, and select() still validates stored undo objects.
+        let mut rows = if since == now {
+            Vec::new()
+        } else {
+            self.rows(&since, &now).await?
+        };
         // Whatever a tree lacks for another reason than a change of this turn
         // must not look made or deleted: taking that back would do harm.
         let hidden: HashSet<_> = unseen.iter().map(|name| unquote(name)).collect();

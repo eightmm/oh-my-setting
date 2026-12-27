@@ -52,6 +52,32 @@ function records(dir: string): Run[] {
 	});
 }
 
+/** Independent post-settlement check against the arm's own Rust accounting.
+ * Single-use state; never infer a root from the latest row of a shared ledger. */
+function accounting(oms: string, state: string, all: Run[]) {
+	const file = join(state, "oms/usage/runs.jsonl");
+	if (!existsSync(file)) return null;
+	try {
+		const stat = lstatSync(file);
+		if (!stat.isFile() || stat.size > 4 << 20) return null;
+		const roots = new Set<string>();
+		for (const line of readFileSync(file, "utf8").split("\n")) {
+			if (!line) continue;
+			const row = JSON.parse(line);
+			if (row.row !== "turn") continue;
+			if (typeof row.request_root !== "string" || !/^[a-f0-9]{32}$/.test(row.request_root)) return null;
+			roots.add(row.request_root);
+		}
+		const [root] = roots;
+		if (roots.size !== 1 || !root) return null;
+		const summary = JSON.parse(execFileSync(oms, ["status", "--usage", "--request", root, "--json"], {
+			env: { HOME: dirname(state), XDG_STATE_HOME: state }, timeout: 10_000, maxBuffer: 64 << 10, encoding: "utf8", stdio: "pipe",
+		}));
+		if (summary.request_root !== root || !summary.turns) return null;
+		return { summary, unlinked: all.filter(r => r.request_root !== root).length };
+	} catch { return null; } // Measurement unavailable, not a grading failure.
+}
+
 /** Only report a *candidate* for a later decision. A real launch and a new
  * fact seen by the main in an earlier reply are necessary, never sufficient
  * to credit a useful delegation. No free-form model output goes in a row. */
@@ -108,7 +134,8 @@ export class Trial {
 			this.answer = "";
 			for (const part of message.content) if (part.type === "text") this.answer += part.text;
 			const usage = message.usage;
-			if (usage?.input + usage?.output + usage?.cacheRead + usage?.cacheWrite > 0) {
+			const fields = [usage?.input, usage?.output, usage?.cacheRead, usage?.cacheWrite];
+			if (fields.every(n => Number.isSafeInteger(n) && n >= 0) && fields.some(n => n > 0)) {
 				this.reported++;
 				this.input += usage.input + usage.cacheRead + usage.cacheWrite;
 				if (this.requests === 1) this.firstInput = this.input;
@@ -336,7 +363,8 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
 			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
 			settledMs, wallMs, calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
-			requests: t.requests, firstInput: t.firstInput, main, total,
+			requests: t.requests, firstInput: t.firstInput, laterInput: main && t.firstInput !== null && t.requests > 1 ? main.input - t.firstInput : null,
+			missingReplies: t.requests - t.reported, main, total, accounting: revision ? accounting(oms, state, all) : null,
 			repeatedReads: t.repeatedReads, progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, incidentLines: Object.fromEntries(t.incidents())} : {}),
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
