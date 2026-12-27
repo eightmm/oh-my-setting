@@ -236,6 +236,32 @@ status events in whole seconds relative to A entering its queue. Billing,
 usage, exact output matches and absence of patches were checked without
 exporting reports or transcripts. These runs had no main model.
 
+## Cold receipt ordering
+
+[Rows](cold-receipts.jsonl) use `tests/rig.ts` RPC, temporary homes, real
+matching debug binaries and scripted local replies (90 input, 10 output).
+For each Pi version and condition, alternate `12947db90d13` and `1fd1983e302f`
+for three pairs, then replay the same conditions at `fdf2d69f2aea`. The latter
+adds crash and balance fixes. It reuses the reference observations, **not**
+a second independent baseline. Times include Pi startup. `rep` is zero-based.
+
+Use `read a.txt`, then Codex and Claude asks in one reply, then `done`. Allow
+two workers. Delay the real `serve` until `oms_agents` starts at 200 (`cold`)
+or 500 (`room`) tokens. `warm` uses 200 without a delay. For `broken`, make
+`usage/runs.jsonl` a directory through reply one, remove it before reply two.
+`cut` instead starts with two answers in a saved session, resumes with the
+core held until the manual compact response, switches models, then prompts
+again. Here `ms` measures only the resumed process through the next answer.
+
+`starts` counts fake invocations, checked against admissions. `turns` counts
+distinct ledger turn rows including compactions; `cliTurns` plus `compactions`
+sums the corresponding independent `status --usage --request ID --json`
+fields across roots. An initial analysis incorrectly expected CLI turns to
+include compactions; the harness stopped at the first retained cut, then
+continued with the corrected check. `initial` counts explicit first answers.
+`ok` checks expected starts and retained rows/positions, **not** completeness:
+`broken` must still lack the first report. No model or real job was started.
+
 ## Optional extensions and a main model change
 
 [Rows](optional-context.csv) are measurements of scripted loopback replies,
@@ -261,6 +287,18 @@ columns mean no such tool. Stability compares serialized ordered definitions
 and the original message prefix after each read. `systemApartFromModel`
 compares with the synthetic ID normalized; all other comparisons use original
 values. Raw messages, host paths and full tool schemas are not saved.
+
+[Projection switch](projection-switch.csv) repeats that setup with two
+unshipped builds. `prompt` 3 uses the second model. `same_tools` compares
+with the first request, `same_rules` compares the complete system text
+apart from the model ID, and `after_read` requires both tool stability and
+preservation of the message prefix. The remaining columns count local tokens
+as above. Plain, mobile and charts sessions shortened descriptions, kept the
+search guide and omitted four agent fields plus the optional search limit.
+Other tool providers and an already expanded catalog disabled the projection.
+The second build allowed an intervening system entry only if empty apart from
+a model-section update and with no added or removed tools. No live selection
+score, permission change or additional model turn is implied.
 
 ## Branch lookup and prompt continuity
 

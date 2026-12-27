@@ -987,6 +987,25 @@ run("a stalled repository cannot erase the goal and stop rule at compaction", as
 	} finally { slow.mock.restore(); }
 });
 
+run("a failed turn write cannot show the previous turn's remaining budget", async (r) => {
+	const call = Core.prototype.call;
+	let n = 0;
+	const writes = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "usage.turn") return ++n === 1 ? Promise.resolve({ recorded: true, budget: "previous balance" }) : Promise.reject(new Error("disk full"));
+		return call.apply(this, args);
+	});
+	try {
+		await r.emit("before_agent_start", { prompt: "check", messageType: "user" });
+		for (const toolName of ["read", "bash"]) {
+			await r.emit("turn_start", { timestamp: Date.now() });
+			const result = await r.emit("turn_end", { messageEntryId: toolName, message: { role: "assistant" },
+				outcome: "completed", entries: [], toolResults: [{ toolName, isError: toolName === "bash" }] });
+			assert.doesNotMatch(JSON.stringify(result ?? {}), /previous balance/);
+		}
+		assert.equal(n, 2);
+	} finally { writes.mock.restore(); }
+});
+
 run("only a saved manual compaction can start accounting without a prompt", async (r) => {
 	const start = (reason: string) => r.emit("session_before_compact", { reason, branchEntries: [],
 		preparation: { fileOps: { read: new Set(), written: new Set(), edited: new Set() } } });

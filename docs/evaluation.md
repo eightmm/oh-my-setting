@@ -1511,6 +1511,27 @@ the model change altered it as expected. These observations do not show a
 provider cache hit or a ten-percent live input ratio. No extension setting
 or default was changed.
 
+### Can a smaller introduction survive a model change?
+
+Two disposable builds shortened the same initial tools without inspecting the
+user's words. They kept direct agent actions, verification, provider and model,
+but did not advertise transcript, file pages, offsets or replies to a particular
+message until the full declarations returned. The first draft removed the
+search instructions and failed the existing discovery test. Keeping them cost
+1,828 extra UTF-16 units against Pi alone (three runs, down from 3,387).
+
+In the [loopback experiment](evidence/projection-switch.csv) a model switch
+made `fd8289ffbe02` abandon the short definitions in all 18 affected sessions.
+A second system message had changed **only** the model description. Treating
+that case separately in `7c34c40d8f3b` preserved the tool list in all 36
+switches without discarding the new model description. Every read kept its
+prefix in both builds. With Pi 1.12 the third plain prompt fell from 2,138 to
+1,804 local tokens; Pi alone used 1,383. The remaining 421-token premium
+(vs 755 before) was present on all three prompts. With LSP tools we left the
+full interface alone. These are not provider counts. Neither projection was
+adopted: it still hides options on a first call, and the local size reduction
+does not demonstrate the required live cost or tool-choice accuracy.
+
 ## Short tool descriptions: a failed selection gate (2026-12-27)
 
 We tested two disposable builds against Pi alone and `f65c351f05a9` in
@@ -1731,6 +1752,42 @@ setting a goal. Two misses made 20/21 impossible; the remaining four pairs
 were not submitted. These are proposed calls, not completed operations.
 
 ## Ledger rotation and recovery (2026-12-27)
+
+### A cold core can miss a read before the first worker
+
+With a 200-token request budget, two 100-token replies used the entire
+allowance. Delaying the core handshake through a read meant that only reply
+two was recorded before dispatch. A different reproduction failed the first
+ledger append, then repaired storage before the second reply. Both admitted
+workers they should have refused.
+
+`meter` now captures the saved ID, owner, position, timestamps and counts
+before waiting for capabilities. The 750 ms wait on the turn hook does not
+cancel a pending write. A budgeted worker checks earlier receipts on its
+request, then shares its own reply's write with parallel calls. A crash during
+a reply with no live workers also needs a reconnect; a failed write must not
+leave the preceding balance on screen. Tests caught both regressions in the
+first fix. A missing ID cannot be hashed as a receipt.
+
+[Loopback replay](evidence/cold-receipts.jsonl), six sessions per condition
+and build, Pi 1.10 and 1.12, real controller, **fake** providers:
+
+| Condition | Starts, BASE → revised | Median to settlement, ms |
+|---|---:|---:|
+| Cold, 200 tokens | 12 → 0 | 2,141 → 2,806 |
+| First write failed, 200 tokens | 12 → 0 | 592 → 351 |
+| Cold, 500 tokens | 12 → 12 | 2,141 → 2,882 |
+| Warm, 200 tokens | 0 → 0 | 492 → 502 |
+| Manual compact after resume, then model switch | 0 → 0 | 2,634 → 3,369 |
+
+Compaction receipts went from 0/6 to 6/6. The delayed fixtures release the
+core **after** tool start or the compact RPC response: they deliberately pay
+for the hook timeout. These are not measurements of typical cold latency.
+The failed append still loses a receipt. Its request is blocked in this Pi
+meter, not durably across clients or a restart. Up to 16 writes can be in
+flight; overflow counts as failure. At 256 distinct failed roots the meter
+refuses budgeted starts until restarted. A process exiting before a late
+write completes can still lose it. This is not a hard cap on all spending.
 
 ### A credit-only retry can leave both token counts unchanged
 
