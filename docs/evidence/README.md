@@ -300,6 +300,36 @@ The second build allowed an intervening system entry only if empty apart from
 a model-section update and with no added or removed tools. No live selection
 score, permission change or additional model turn is implied.
 
+## Tool loading by API
+
+[Adapter rows](wire-loading.csv) use the Pi RPC fixture above with a
+loopback HTTP event stream for each `api`. Three pairs per configuration
+and Pi version, reversing order on the second pair. No optional packages.
+Use the following synthetic model capabilities, **only** inside the isolated
+fixture. `chat`, `response` and `messages` omit all flags. `search`, `delta`
+and `inline` set `supportsMidConvoSystemMessages`. `search` adds
+`supportsToolSearch`; `delta` also adds `supportsAdditionalTools`.
+`inline` instead adds `supportsMidConvoToolChanges`.
+
+For both arms, send `Read a.txt.`. First emit a `read` call on that file,
+then `done`. For OMS only, send `List my earlier edits.`. Respond with
+`tool_search` for `undo`, `oms_changes` without arguments, then `done`.
+Send `Thank you.` and return `done`. Require settlement, no tool errors and
+zero workers. Each `n` counts one request, not one user prompt. In all OMS
+runs require exactly one definition of `oms_changes` at requests 4–6 and
+none before. Only the first two requests have native controls.
+
+Replace the temporary project path with `/fixture`. Count UTF-8 bytes of
+compact JSON after parsing. `top` counts the top-level tool list (`[]` when
+absent), `initial` the first `additional_tools` block's tool list or `top`.
+`system` counts the initial instructions, system field or first system or
+developer message. `same*` compares the corresponding ordered JSON with the
+first request of that session, not the whole cache key. `placeholder` counts
+the Messages adapter's deferred entry without the separating comma. `deltas`
+and `loads` count `additional_tools` and `tool_search_output` items.
+`position` locates the loaded schema, not a textual mention. These columns
+overlap. No request bodies or real provider settings are included.
+
 ## Branch lookup and prompt continuity
 
 [Branch and commit](git-ref-cost.jsonl) counts real Git processes per pair of
