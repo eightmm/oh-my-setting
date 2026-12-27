@@ -1589,6 +1589,28 @@ bash background parameter between two reads, without its waiting rules.
 and exposed both changes on the following prompt. This uses a loopback model,
 not paid inference or a cache-hit estimate.
 
+### Can wording alone avoid loading unrelated tools?
+
+These Astra probes changed descriptions, not the registered fields or
+permissions. No language or filename classifier was used. Each row compares
+`f65c351f05a9` with the candidate on the same prompts. Only the two rows
+for `c502f62914b9` test the same candidate. None was adopted.
+
+| Full schema | Correct choices | Input | Outside read cache | Replies | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Session index](evidence/discovery-directory.jsonl) | 20 → 21 / 21 | 117,114 → 83,754 | 78,534 → 45,006 | 39 → 39 | 9,258 → 10,334 |
+| [Shorter index](evidence/discovery-concise.jsonl) | 17 → 20 / 21 | 104,760 → 101,394 | 64,615 → 68,242 | 39 → 39 | 9,492 → 7,470 |
+| [Single term, development](evidence/discovery-quoted-dev.jsonl) | 16 → 21 / 21 | 96,280 → 80,972 | 58,562 → 47,825 | 36 → 39 | 7,138 → 8,028 |
+| [Single term, fresh](evidence/discovery-quoted-new.jsonl) | 13 → 15 / 17 | 82,780 → 64,422 | 51,929 → 35,156 | 30 → 31 | 11,311 → 10,327 |
+
+The session index added 192 input tokens across the first 21 replies.
+The shorter index saved 396 there but cost more outside the read cache.
+Asking for the quoted search word alone raised exact queries from 5 to 9
+on development prompts and from 4 to 9 on fresh ones. On the latter, Astra
+still proposed a shell command after searching instead of handing off or
+setting a goal. Two misses made 20/21 impossible; the remaining four pairs
+were not submitted. These are proposed calls, not completed operations.
+
 ## Ledger rotation and recovery (2026-12-27)
 
 ### Conflicting copies of one receipt

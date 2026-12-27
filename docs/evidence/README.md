@@ -587,6 +587,23 @@ an exact answer from each synthetic file. `ms` runs from prompt to settled.
 `uncached` excludes cache reads; p95 is nearest rank. These aren't extra
 cells of the final matrix.
 
+## Discovery without projecting the schema
+
+[Directory](discovery-directory.jsonl) `3735bfdb0daa`,
+[concise](discovery-concise.jsonl) `feb2d8e09e59` and quoted terms
+([development](discovery-quoted-dev.jsonl), [fresh](discovery-quoted-new.jsonl))
+`c502f62914b9` retained all fields. Pi 1.10 and 1.12 loopback measurements
+were stable after read, three each, at 3,439 / 3,304 / 3,358 JSON units
+respectively. The real Astra selection checks used fresh synthetic checkout
+and state per observation, alternating arm order by question, one English
+and two Korean requests per family, one requested action after at most
+three tool searches. Other calls were blocked. The same repeated development
+set was only used in the third comparison; all three independent sets were
+new. `first` is included in input. `exact_term` is null on earlier probes
+or if no search ran. For the two quoted-term probes it means one search
+with the intended single term after trimming and case folding. No raw
+query was kept. No failed pair was dropped or retried.
+
 ## Reusing a reported location
 
 [Checkout replay](citation-copy.jsonl) uses two release controllers, separate
