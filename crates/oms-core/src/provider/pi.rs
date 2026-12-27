@@ -913,9 +913,26 @@ fn parse_gauges(body: &str) -> Option<Load> {
         "vllm:generation_tokens_total",
     ];
     for line in body.lines() {
-        let Some((name, rest)) = line.split_once(['{', ' ']) else {
+        let Some((name, mut rest)) = line.split_once(['{', ' ', '\t']) else {
             continue;
         };
+        // An OpenMetrics exemplar has its own braces, value and timestamp.
+        // Remove it before finding the sample, not at a '#' inside a label.
+        if rest.contains('#') {
+            let (mut quoted, mut escaped) = (false, false);
+            for (i, byte) in rest.bytes().enumerate() {
+                match byte {
+                    _ if escaped => escaped = false,
+                    b'\\' if quoted => escaped = true,
+                    b'"' => quoted = !quoted,
+                    b'#' if !quoted => {
+                        rest = &rest[..i];
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
         let (labels, sample) = rest.rsplit_once('}').unwrap_or(("", rest));
         let mut fields = sample.split_whitespace();
         let Some(value) = fields.next().and_then(|s| s.parse::<f64>().ok()) else {
@@ -923,7 +940,7 @@ fn parse_gauges(body: &str) -> Option<Load> {
         };
         // A quick scrape can still return an old queue. Prometheus text uses
         // Unix milliseconds. Untimestamped vLLM samples use the live scrape.
-        if let Some(stamp) = fields.next().filter(|s| *s != "#")
+        if let Some(stamp) = fields.next()
             && !stamp
                 .parse::<i64>()
                 .is_ok_and(|at| (0..=2000).contains(&now.saturating_sub(at)))
@@ -1502,6 +1519,17 @@ vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
             ))
             .unwrap()
         };
+        // A counter exemplar describes one observation, not the sample.
+        for labels in ["", r#"{engine="0",model_name="a\" # b}"}"#] {
+            let scrape = |stamp: &str| {
+                format!(r#"vllm:generation_tokens_total{labels} 45{stamp} # {{trace_id="x"}} 1"#)
+            };
+            assert_eq!(
+                parse_gauges(&scrape("")).unwrap().generation_tokens_total,
+                Some(45)
+            );
+            assert_eq!(parse_gauges(&scrape(" 1600000000000")), None);
+        }
         let a = parse(0, 5, 1.0, 2.5, 45);
         let b = parse(0, 7, 1.5, 4.0, 145);
         assert_eq!(a.ttft_mean_ms, Some(500.0));
