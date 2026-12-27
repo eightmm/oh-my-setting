@@ -299,6 +299,31 @@ single matching tool and action within four requests. A failed attempt is not
 replaced. Usage columns sum reported replies **only**; `reported < requests`
 means the complete cost is unknown. Neither CSV measures production traffic.
 
+[Discovery terms](discovery-terms.csv) reuses the shell-card selection set.
+These are development prompts now. The first build ran all 21 pairs; the
+second stopped after seven because the required score had become impossible.
+`matched` includes the action when required; a matching tool name alone does
+not imply success.
+
+[Token sides](token-sides.jsonl) uses release servers, synthetic `usage.turn`
+reports and a fake Codex output-only worker. Both versions use the same fake
+CLI. Each turn was submitted twice with one ID; the measurements are request
+subtotals after restart. `correct` compares both input and output to the case
+oracle. Read the integer boundary values with a lossless JSON parser.
+
+[Admission timing](reserve.jsonl) directly times `request::reserve` in an
+isolated release test harness added to each source archive, not a live CLI.
+Per condition and build: four warmups and 31 timed fresh request IDs. A first
+worker reserves 530 of 1,000 tokens; a second is refused by the one-worker
+limit. Both paths include the shared lock, and the pending amount is checked
+after every pair. Time in ms, nearest-rank p95. RSS and CPU are for the whole
+process (including warmup and verification), shared by both rows. CPU is
+rounded to hundredths of a second. `local` is a private accounting snapshot,
+not a session log. `mixed` and `reordered` have 6,800 synthetic rows per file;
+`large` is a deliberately oversized archive. `loss-index` starts with 63,550
+unrelated rotated IDs, ignored by the older build. Row and byte counts exclude
+the index and new reservations. The first build alternates by condition.
+
 [Transcript reads](transcript-rpc.jsonl) replay the old and new Pi sequences
 on the same `f65c351f05a9` release server, with fake workers and no inference.
 `full` fetches `agent.result`; `direct` gets just the run or reuses the verdict

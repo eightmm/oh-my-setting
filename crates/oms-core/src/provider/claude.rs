@@ -191,18 +191,12 @@ pub fn events(row: &Value) -> Vec<Event> {
             .collect(),
         "result" => {
             let usage = row.get("usage").cloned().unwrap_or_default();
-            let cached = maybe_count(&usage, "cache_read_input_tokens");
-            let cache_write = maybe_count(&usage, "cache_creation_input_tokens");
-            let mut out = vec![Event::Usage(Usage {
-                input_tokens: count(&usage, "input_tokens")
-                    .saturating_add(cache_write.unwrap_or(0))
-                    .saturating_add(cached.unwrap_or(0)),
-                output_tokens: count(&usage, "output_tokens"),
-                cached_tokens: cached.unwrap_or(0),
-                cached_tokens_known: cached.is_some().then_some(true),
-                cache_write_tokens: cache_write,
-                ..Usage::default()
-            })];
+            let mut out = vec![Event::Usage(separate_cache(
+                maybe_count(&usage, "input_tokens"),
+                maybe_count(&usage, "output_tokens"),
+                usage.get("cache_read_input_tokens"),
+                usage.get("cache_creation_input_tokens"),
+            ))];
             let failed = row.get("is_error") == Some(&Value::Bool(true));
             out.push(if text(row, "subtype") == "success" && !failed {
                 Event::Done(Some(text(row, "result").into()))

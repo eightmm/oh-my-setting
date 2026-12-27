@@ -467,6 +467,12 @@ pub struct WorkspacePoint {
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// The numeric fields retain observed subtotals for admission. A missing
+    /// side or arithmetic overflow is not an exact count (even when zero).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub input_incomplete: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub output_incomplete: bool,
     pub cached_tokens: u64,
     /// Whether `cached_tokens` is a complete observed read count (including
     /// explicit `0`). Absent in older records, where positive counts within
@@ -482,6 +488,11 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// A zero-in, zero-out block (including credits only) is not a token report.
+    pub fn has_tokens(&self) -> bool {
+        self.input_tokens != 0 || self.output_tokens != 0
+    }
+
     /// Observed cache-read tokens when every contributing report had a valid
     /// reading. Positive counts in older records without `cached_tokens_known`
     /// stay known when within `input_tokens`; `0` without `Some(true)` stays
@@ -527,7 +538,8 @@ impl Usage {
 
     pub fn add(&mut self, more: &Usage) {
         let self_read_known = self.cached_read_tokens().is_some();
-        let more_read_known = more.cached_read_tokens().is_some();
+        let more_read_known = more.cached_read_tokens().is_some()
+            && self.cached_tokens.checked_add(more.cached_tokens).is_some();
         let self_write = self.valid_write();
         let more_write = more.valid_write();
 
@@ -539,6 +551,14 @@ impl Usage {
         if more.cached_tokens <= more.input_tokens {
             self.cached_tokens = self.cached_tokens.saturating_add(more.cached_tokens);
         }
+        // Missing attempts have their own count. They don't turn a later
+        // provider's reported subtotal into an unknown amount.
+        self.input_incomplete = self.has_tokens() && self.input_incomplete
+            || more.has_tokens() && more.input_incomplete
+            || self.input_tokens.checked_add(more.input_tokens).is_none();
+        self.output_incomplete = self.has_tokens() && self.output_incomplete
+            || more.has_tokens() && more.output_incomplete
+            || self.output_tokens.checked_add(more.output_tokens).is_none();
         self.input_tokens = self.input_tokens.saturating_add(more.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(more.output_tokens);
         self.cached_tokens_known = match (self_read_known, more_read_known) {
@@ -547,7 +567,7 @@ impl Usage {
             _ => None,
         };
         self.cache_write_tokens = match (self_write, more_write) {
-            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (Some(a), Some(b)) => a.checked_add(b),
             _ => None,
         };
         if let Some(credits) = more.credits {
@@ -978,6 +998,24 @@ mod tests {
     use super::RunStatus::{self, *};
 
     #[test]
+    fn an_empty_attempt_does_not_poison_the_reported_subtotal() {
+        let empty = super::Usage {
+            input_incomplete: true,
+            output_incomplete: true,
+            ..Default::default()
+        };
+        let known = super::Usage {
+            input_tokens: 10,
+            output_tokens: 5,
+            ..Default::default()
+        };
+        for (mut first, next) in [(empty.clone(), known.clone()), (known.clone(), empty)] {
+            first.add(&next);
+            assert_eq!(first, known);
+        }
+    }
+
+    #[test]
     fn usage_add_bounds_untrusted_counts() {
         let mut usage = super::Usage {
             input_tokens: u64::MAX,
@@ -995,6 +1033,7 @@ mod tests {
         });
         assert_eq!(usage.input_tokens, u64::MAX);
         assert_eq!(usage.output_tokens, u64::MAX);
+        assert!(usage.input_incomplete && usage.output_incomplete);
         assert_eq!(usage.cached_tokens, 4);
         assert_eq!(usage.cached_tokens_known, Some(false));
         assert_eq!(usage.cached_read_tokens(), None);
@@ -1010,6 +1049,19 @@ mod tests {
         assert_eq!(usage.cached_tokens_known, Some(false));
         assert_eq!(usage.cached_read_tokens(), None);
         assert_eq!(usage.credits, Some(2.0));
+
+        for reads in [false, true] {
+            let mut huge = super::Usage {
+                input_tokens: u64::MAX,
+                cached_tokens: if reads { u64::MAX } else { 0 },
+                cache_write_tokens: (!reads).then_some(u64::MAX),
+                ..Default::default()
+            };
+            huge.add(&huge.clone());
+            assert!(huge.input_incomplete);
+            assert_eq!(huge.cached_read_tokens(), None);
+            assert_eq!(huge.cache_write_tokens, None);
+        }
     }
 
     #[test]
@@ -1039,7 +1091,7 @@ mod tests {
             cached_tokens: 0,
             cached_tokens_known: Some(true),
             cache_write_tokens: Some(0),
-            credits: None,
+            ..Default::default()
         };
         let encoded = serde_json::to_value(&explicit_zero).unwrap();
         assert_eq!(
@@ -1068,7 +1120,7 @@ mod tests {
             cached_tokens: 6,
             cached_tokens_known: Some(true),
             cache_write_tokens: Some(4),
-            credits: None,
+            ..Default::default()
         };
         from_default.add(&known_pos);
         assert_eq!(from_default.input_tokens, 30);

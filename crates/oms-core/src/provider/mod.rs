@@ -784,8 +784,32 @@ fn text<'a>(row: &'a Value, key: &str) -> &'a str {
     row.get(key).and_then(Value::as_str).unwrap_or_default()
 }
 
-fn count(row: &Value, key: &str) -> u64 {
-    maybe_count(row, key).unwrap_or(0)
+/// Pi, Claude and AGY report prompt cache tokens outside their input field.
+/// Keep a lower bound for admission even if the full sum is not representable.
+fn separate_cache(
+    input: Option<u64>,
+    output: Option<u64>,
+    read: Option<&Value>,
+    write: Option<&Value>,
+) -> Usage {
+    // Older providers omit optional cache fields. An explicitly invalid
+    // counter, however, cannot be folded into the input as zero.
+    let malformed = [read, write].into_iter().flatten().any(|v| !v.is_u64());
+    let read = read.and_then(Value::as_u64);
+    let write = write.and_then(Value::as_u64);
+    let total = u128::from(input.unwrap_or_default())
+        + u128::from(read.unwrap_or_default())
+        + u128::from(write.unwrap_or_default());
+    Usage {
+        input_tokens: u64::try_from(total).unwrap_or(u64::MAX),
+        output_tokens: output.unwrap_or_default(),
+        input_incomplete: malformed || input.is_none() || total > u128::from(u64::MAX),
+        output_incomplete: output.is_none(),
+        cached_tokens: read.unwrap_or_default(),
+        cached_tokens_known: read.map(|_| true),
+        cache_write_tokens: write,
+        ..Usage::default()
+    }
 }
 
 fn maybe_count(row: &Value, key: &str) -> Option<u64> {
@@ -869,6 +893,7 @@ mod tests {
             assert_eq!(usage.cached_tokens_known, known);
             assert_eq!(usage.cache_write_tokens, write);
             assert_eq!(usage.output_tokens, 7);
+            assert!(usage.input_incomplete && !usage.output_incomplete);
         }
     }
 

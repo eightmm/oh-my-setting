@@ -675,6 +675,44 @@ fn request_budgets_reserve_before_a_cli_and_span_cores_retries_and_followups() {
             .contains("0 workers, 0 retries, 73 tokens"),
         "{remaining}"
     );
+    // Cache reads and writes are part of a single Pi input, not extra
+    // receipts. Even within one turn an overflow must remain unknown.
+    let mut over = turn("8", now, u64::MAX);
+    over["usage"]["cacheRead"] = json!(1);
+    c.call("usage.turn", over).unwrap();
+    let request = |server: &mut Client, n: &str| {
+        server
+            .call("usage.summary", json!({"request_root":n.repeat(32)}))
+            .unwrap()["summary"]["request"]
+            .clone()
+    };
+    let used = request(&mut c, "8");
+    assert!(used["main"]["input"].is_null(), "{used}");
+    assert!(used["main_and_workers"]["uncached"].is_null());
+    assert_eq!(used["main"]["cached"], 1);
+    assert_eq!(used["main"]["output"], 2);
+    assert_eq!(
+        c.finish("over", json!({"request_root":"8".repeat(32)}))["error"]["kind"],
+        "limit_reached"
+    );
+    for (id, usage, known, unknown) in [
+        (
+            "5",
+            json!({"input":7,"cacheRead":-1,"output":11}),
+            "output",
+            "input",
+        ),
+        ("6", json!({"output":11}), "output", "input"),
+        ("7", json!({"input":11,"output":-1}), "input", "output"),
+    ] {
+        let mut partial = turn(id, now, 1);
+        partial["usage"] = usage;
+        c.call("usage.turn", partial).unwrap();
+        let used = request(&mut c, id);
+        assert_eq!(used["main"][known], 11);
+        assert!(used["main"][unknown].is_null(), "{used}");
+        assert!(used["main_and_workers"][unknown].is_null());
+    }
     // A second receipt must not replenish the budget if the total overflows.
     let mut huge = turn("d", now, u64::MAX);
     huge["id"] = json!("e".repeat(32));
@@ -1090,6 +1128,28 @@ fn cross_file_symbol_hints_use_existing_changes_and_accepted_references_only() {
             && !sent.contains("call choose_value() here"),
         "{sent}"
     );
+}
+
+#[test]
+fn partial_worker_usage_keeps_the_known_side_across_restart() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\ntokens = 11\n");
+    let root = "2".repeat(32);
+    let args = json!({"provider":"codex", "request_root":root});
+    let run = rig.serve().finish("FAKE=partialusage", args.clone());
+    assert_eq!(run["status"], "succeeded", "{run}");
+    assert_eq!(run["usage"]["input_incomplete"], true);
+    let mut c = rig.serve();
+    let detail = c
+        .call("usage.summary", json!({"request_root":root}))
+        .unwrap();
+    let worker = &detail["summary"]["request"]["worker"];
+    assert!(worker["input"].is_null(), "{worker}");
+    assert_eq!(worker["output"], 11);
+    let by_login = c.call("usage.summary", json!({"by":"login"})).unwrap();
+    assert_eq!(by_login["summary"]["groups"][0]["input_incomplete"], true);
+    assert_eq!(c.finish("another", args)["error"]["kind"], "limit_reached");
+    assert_eq!(rig.model_calls().len(), 1);
 }
 
 #[test]
@@ -1967,7 +2027,11 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
     let second = second["run"]["id"].as_str().unwrap();
     assert_ne!(second, first);
     // Where the first choice runs out, the note is of the one that ran, once.
-    let fell = c.finish("FAKE=quota@agy check it again", verify(json!({})));
+    let root = "5".repeat(32);
+    let fell = c.finish(
+        "FAKE=quota@agy check it again",
+        verify(json!({"request_root":root})),
+    );
     assert_eq!(
         (&fell["status"], &fell["provider"]),
         (&json!("succeeded"), &json!("claude")),
@@ -1979,6 +2043,13 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
             "independent of {of}: another vendor than its author"
         )]
     );
+    let history = c
+        .call("usage.summary", json!({"request_root":root}))
+        .unwrap();
+    let usage = &history["summary"]["request"];
+    assert_eq!(usage["attempts_missing_tokens"], 1);
+    assert_eq!(usage["worker"]["input"], 10);
+    assert_eq!(usage["worker"]["output"], 5);
     // A run still working has no result to check yet.
     let mut early = verify(json!({}));
     early["of"] = json!(first);

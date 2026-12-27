@@ -342,6 +342,9 @@ test("a worker row reports patch presence, partial application and verification 
 	assert.equal(bare.retries, 0);
 	const overflow = worker({ usage: { input_tokens: Number.MAX_SAFE_INTEGER + 1, output_tokens: 5, cached_tokens: 0 } });
 	assert.equal(overflow.usage, null);
+	for (const side of ["input_incomplete", "output_incomplete"]) {
+		assert.equal(worker({ usage: { input_tokens: 8, output_tokens: 2, cached_tokens: 0, [side]: true } }).usage, null);
+	}
 	const drafted = worker({ patch: "diff --git a/packages/slug/index.mjs b/packages/slug/index.mjs", verdict: "partially_accepted", partially_applied: false });
 	assert.equal(drafted.hasPatch, true, "a patch is present");
 	assert.equal(drafted.partiallyApplied, false, "a verdict never infers partial application");

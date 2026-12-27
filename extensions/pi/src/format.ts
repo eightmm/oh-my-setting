@@ -36,16 +36,17 @@ export function seconds(run: Run, now = Date.now() / 1000): number {
 }
 
 /** Cache counts are included in normalized input. Legacy run zeros were ambiguous. */
-export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" | "cached_tokens" | "cache_read_input" | "cache_write_tokens" | "cache_write_input" | "credits"> & { cached_tokens_known?: boolean; unmeasured?: number }): string {
+export function spent(usage: Pick<UsageGroup, "input_tokens" | "output_tokens" | "input_incomplete" | "output_incomplete" | "cached_tokens" | "cache_read_input" | "cache_write_tokens" | "cache_write_input" | "credits"> & { cached_tokens_known?: boolean; unmeasured?: number }): string {
 	const { input_tokens: input, output_tokens: output, cached_tokens: read, credits } = usage;
 	const parts: string[] = [];
 	if (input !== undefined && output !== undefined && (input > 0 || output > 0)) {
-		parts.push(`${input} tokens in, ${output} out${usage.unmeasured ? ` (${usage.unmeasured} runs reported none)` : ""}`);
+		const count = (n: number, incomplete?: boolean) => !Number.isSafeInteger(n) ? "unknown" : incomplete ? (n ? `unknown (${n} observed)` : "unknown") : n;
+		parts.push(`${count(input, usage.input_incomplete)} tokens in, ${count(output, usage.output_incomplete)} out${usage.unmeasured ? ` (${usage.unmeasured} runs reported none)` : ""}`);
 		const partial = (n: number) => n < input ? ` (partial: ${n} of ${input} input covered)` : "";
 		const covered = usage.cache_read_input ?? input;
 		const known = usage.cached_tokens_known ?? (usage.cache_read_input != null || (read ?? 0) > 0);
 		if (known && read != null && read >= 0 && read <= covered && covered <= input) {
-			const share = covered ? ` (${(100 * read / covered).toFixed(1)}% of ${covered === input ? "input" : `${covered} reported input tokens`})` : partial(covered);
+			const share = covered && !usage.input_incomplete && Number.isSafeInteger(input) ? ` (${(100 * read / covered).toFixed(1)}% of ${covered === input ? "input" : `${covered} reported input tokens`})` : partial(covered);
 			parts.push(`reported cache reads ${read}${share}`);
 		} else parts.push("cache reads unknown");
 		if (usage.cache_write_tokens != null) {

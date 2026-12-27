@@ -292,9 +292,7 @@ impl Tokens {
         if let Some(amount) = u.credits {
             self.credits = Usage::add_credits(self.credits, amount);
         }
-        // A credits-only report, and a default initialized Pi usage block,
-        // both leave token counts unknown.
-        if u.input_tokens == 0 && u.output_tokens == 0 {
+        if !u.has_tokens() {
             self.missing += 1;
             return;
         }
@@ -302,8 +300,11 @@ impl Tokens {
             let before = if self.reports == 0 { 0 } else { prior? };
             before.checked_add(count?)
         };
-        self.input = sum(self.input, Some(u.input_tokens));
-        self.output = sum(self.output, Some(u.output_tokens));
+        self.input = sum(self.input, (!u.input_incomplete).then_some(u.input_tokens));
+        self.output = sum(
+            self.output,
+            (!u.output_incomplete).then_some(u.output_tokens),
+        );
         self.cached = sum(self.cached, u.cached_read_tokens());
         self.uncached = self.input.zip(self.cached).map(|(n, c)| n - c);
         self.cache_write = sum(self.cache_write, u.cache_write_tokens);
@@ -551,7 +552,7 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
                 None => summary.turns_without_origin += 1,
             }
         }
-        summary.main_and_workers.add(t.usage.as_ref());
+        summary.report(t.usage.as_ref());
     }
     for r in runs.values() {
         begin = begin.min(r.created.saturating_mul(1000));
@@ -572,13 +573,15 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         let usage = Usage {
             input_tokens: r.input_tokens,
             output_tokens: r.output_tokens,
+            input_incomplete: r.input_incomplete,
+            output_incomplete: r.output_incomplete,
             cached_tokens: r.cached_tokens.unwrap_or_default(),
             cached_tokens_known: r.cached_tokens.map(|_| true),
             cache_write_tokens: r.cache_write_tokens,
             credits: r.credits,
         };
         summary.worker.add(Some(&usage));
-        summary.main_and_workers.add(Some(&usage));
+        summary.report(Some(&usage));
         if r.continues.is_some() {
             summary.continuations += 1;
             summary.continuation.add(Some(&usage));
@@ -587,14 +590,6 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             summary.verification.add(Some(&usage));
         }
     }
-    let reported = &summary.main_and_workers;
-    // Once we have a token report, a missing sum means checked addition
-    // overflowed. Don't turn it back into a fresh allowance for new work.
-    summary.tokens = match (reported.input, reported.output) {
-        (Some(input), Some(output)) => input.saturating_add(output),
-        _ if reported.reports == 0 => 0,
-        _ => u64::MAX,
-    };
     let mut first = HashMap::new();
     admissions.extend(attempts.keys().cloned().map(|key| (key, None)));
     for (key @ (id, number), estimate) in &admissions {
@@ -629,10 +624,7 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
                 .saturating_add(usage.input_tokens)
                 .saturating_add(usage.output_tokens);
         }
-        if usage
-            .as_ref()
-            .is_none_or(|u| u.input_tokens == 0 && u.output_tokens == 0)
-        {
+        if !usage.as_ref().is_some_and(Usage::has_tokens) {
             summary.attempts_missing_tokens += 1;
         }
         if number > first[&id] {
@@ -654,6 +646,18 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
 }
 
 impl Summary {
+    // Admission uses observed amounts, even when one side is incomplete.
+    // Saturate here only: overflow cannot give a request a new allowance.
+    fn report(&mut self, usage: Option<&Usage>) {
+        self.main_and_workers.add(usage);
+        if let Some(u) = usage {
+            self.tokens = self
+                .tokens
+                .saturating_add(u.input_tokens)
+                .saturating_add(u.output_tokens);
+        }
+    }
+
     pub fn text(&self) -> String {
         let count = |n: Option<u64>| n.map_or_else(|| "unknown".into(), |n| n.to_string());
         let used = &self.main_and_workers;
