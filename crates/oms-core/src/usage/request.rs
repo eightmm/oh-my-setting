@@ -324,7 +324,8 @@ impl Tokens {
         );
         self.cached = sum(self.cached, u.cached_read_tokens());
         self.uncached = self.input.zip(self.cached).map(|(n, c)| n - c);
-        self.cache_write = sum(self.cache_write, u.cache_write_tokens);
+        // Spare input on another receipt cannot validate this write.
+        self.cache_write = sum(self.cache_write, u.valid_write());
         self.input_excluding_cache = self
             .uncached
             .zip(self.cache_write)

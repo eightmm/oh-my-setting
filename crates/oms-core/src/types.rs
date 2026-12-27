@@ -518,7 +518,7 @@ impl Usage {
         }
     }
 
-    fn valid_write(&self) -> Option<u64> {
+    pub(crate) fn valid_write(&self) -> Option<u64> {
         self.cache_write_tokens
             .filter(|&w| w <= self.input_tokens.saturating_sub(self.cached_tokens))
     }
