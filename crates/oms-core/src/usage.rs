@@ -585,14 +585,13 @@ fn percent(part: u64, whole: u64) -> u8 {
 
 /// The quality label of a run, if it has one: a partial or superseded judgment
 /// has none, and neither has a run that did not succeed.
-fn adoption(r: &Ran, verdict: Option<Verdict>, applied: bool) -> Option<bool> {
+fn adoption(r: &Ran, verdict: Option<Verdict>) -> Option<bool> {
     if r.status != RunStatus::Succeeded {
         return None;
     }
     match verdict {
         Some(Verdict::Accepted) => Some(true),
         Some(Verdict::Rejected) => Some(false),
-        None if applied && r.patch => Some(true),
         _ => None,
     }
 }
@@ -718,12 +717,11 @@ pub(crate) fn costs(recent: &Recent) -> RouteCosts {
     costs.into_iter().map(|(k, c)| (k, c.describe())).collect()
 }
 
-/// A reply alone is no evidence. Only explicit decisions or actual patch
-/// adoption count; a failed check may be infrastructure, not model quality.
+/// Only explicit decisions count. A patch can be applied just to test it.
 pub(crate) fn outcomes(recent: &Recent) -> HashMap<RouteKey, Share> {
     let mut out = HashMap::new();
-    for (r, verdict, applied) in recent.runs() {
-        let Some(accepted) = adoption(r, *verdict, *applied) else {
+    for (r, verdict, _) in recent.runs() {
+        let Some(accepted) = adoption(r, *verdict) else {
             continue;
         };
         let Some(key) = route_key(r) else { continue };
@@ -760,12 +758,12 @@ pub(crate) struct Evidence {
     pub(crate) fell_back: u32,
     /// Its patch was put in, whatever was judged of it.
     pub(crate) applied: u32,
-    /// Quality labels only: accepted or put in, of those and the rejected.
+    /// Explicit acceptances among successful runs marked accepted or rejected.
     pub(crate) adopted: Share,
     pub(crate) partial: u32,
     /// Explicit partial or superseded decisions among judged successes.
     pub(crate) partial_or_replaced: Share,
-    /// The whole patch was applied and had passed its own check. This
+    /// Of explicitly judged patches, those fully applied after a passing check. This
     /// cannot attest to CI after integration or work outside OMS.
     pub(crate) checked_and_applied: Share,
     /// `adopted` smoothed; missing without a judgment.
@@ -828,7 +826,7 @@ impl Observations {
                 self.elapsed.push(elapsed);
             }
             e.partial += u32::from(verdict == Some(Verdict::PartiallyAccepted));
-            if applied || verdict.is_some() {
+            if verdict.is_some() {
                 e.partial_or_replaced.count(matches!(
                     verdict,
                     Some(Verdict::PartiallyAccepted | Verdict::Superseded)
@@ -838,7 +836,7 @@ impl Observations {
                         .count(applied && r.verified == Some(true));
                 }
             }
-            if let Some(accepted) = adoption(r, verdict, applied) {
+            if let Some(accepted) = adoption(r, verdict) {
                 e.adopted.count(accepted);
             }
             if let Some(passed) = r.verified {
@@ -1083,7 +1081,7 @@ pub fn text(s: &Summary) -> String {
         }
         if g.patches > 0 {
             let adopted = share(&g.adopted).map_or("none judged or applied yet".into(), |a| {
-                format!("{a} adopted")
+                format!("{a} applied or accepted in whole or part")
             });
             let s = if g.patches == 1 { "" } else { "es" };
             parts.push(format!("{} patch{s}, {adopted}", g.patches));
@@ -1397,6 +1395,21 @@ mod tests {
             outcomes(&recent)[&("broad".into(), "model".into(), None)],
             Share { of: 2, yes: 1 }
         );
+        // Applying even eight patches is not a decision about quality.
+        for _ in 0..8 {
+            let id = add(&run, "installed", "bugfix", None);
+            applied(&store, &id);
+        }
+        let installed = ("installed".into(), "model".into(), None);
+        let recent = Recent::new(&store, Action::Delegate, Mode::Write);
+        assert!(!outcomes(&recent).contains_key(&installed));
+        let all = evidence(&store, Action::Delegate, Mode::Write, Some("bugfix"));
+        let e = &all[&installed];
+        assert_eq!((e.succeeded, e.applied), (8, 8));
+        assert_eq!(e.adopted, Share::default());
+        assert_eq!(e.checked_and_applied, Share::default());
+        assert_eq!(e.partial_or_replaced, Share::default());
+        assert_eq!(e.shadow(true), None);
         // Work without a quality label: unjudged, partial, superseded, trouble.
         add(&run, "unlabelled", "bugfix", None);
         let partial = Some(Verdict::PartiallyAccepted);

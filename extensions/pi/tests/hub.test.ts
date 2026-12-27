@@ -437,7 +437,7 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 	assert.doesNotMatch(h.text(), /28d/, "a late response cannot replace group details");
 	assert.doesNotMatch(h.text(), /else\/gpt-example|vllm\//, "the group details cannot pull in unrelated Pi models");
 	await h.press(ESC as string, DOWN as string, ENTER as string);
-	assert.match(h.text(), /codex: logged in[^]*28d · 5 runs · success 4\/5 · median run 12s · verified 1\/2 · adopted 0\/1/);
+	assert.match(h.text(), /codex: logged in[^]*28d · 5 runs · success 4\/5 · median run 12s · verified 1\/2 · applied or accepted \(incl part\) 0\/1/);
 	assert.match(h.text(), /pi: logged in[^]*28d · 7 runs · success 6\/7 · median run 20s/);
 	assert.match(h.text(), /second: logged in[^]*28d · 3 runs · success 1\/3 · median run unknown/);
 	assert.match(h.text(), /paid: logged in[^]*28d history unknown/);
@@ -445,7 +445,7 @@ test("the Hub merges model names, not logins, prices, limits or local health", a
 	assert.match(h.text(160), /reported cache reads 10 \(1\.0% of input\) · reported cache writes 0 \(partial: 100 of 1000 input covered\)/);
 	assert.match(h.text(), /4\.2 credits/);
 	assert.doesNotMatch(h.text(), /\b0 tokens in|NaN/);
-	assert.doesNotMatch(h.text(), /99 runs|verified 0\/0|adopted 0\/0/);
+	assert.doesNotMatch(h.text(), /99 runs|verified 0\/0|applied or accepted \(incl part\) 0\/0/);
 	await h.press(ESC as string);
 	for (const width of [25, 40, 80]) {
 		assert.match(h.text(width), /models/i);

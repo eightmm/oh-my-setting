@@ -667,8 +667,9 @@ be observed:
    applies, see [below](#routing-preferences-and-requirements)),
    compare outcomes for that exact login, model,
    action and read/write mode over the last 28 days. Only candidates with eight
-   distinct successful runs with a clear verdict or an otherwise unjudged patch
-   applied in OMS exchange positions. Unscored entries keep their places here.
+   distinct successful runs explicitly accepted or rejected exchange positions.
+   An applied patch without a verdict is neither a success nor a failure for
+   ranking, even if its worker check passed. Unscored entries keep their places.
    For this comparison, an effort suffix on a Gemini or versioned Claude slug
    does not change the model. Dotted and dashed Claude versions and their date
    stamps follow the served-model check. Provider-qualified names stay distinct.
@@ -820,7 +821,12 @@ that passed a check. `excluded` instead describes a refusal for the named route.
 In a detailed preview, `shadow_rank` compares subscription peers that already
 tied for first place. It never changes dispatch. It uses the same action, mode
 and exact task kind, with at least eight adoption judgments per scored route.
-Writes also need eight decided patches. First come adoption and, for writes,
+Writes also need eight explicitly judged patches. Unjudged applications
+count toward `applied`, not the shadow check or rework denominators. The
+legacy usage summary (`groups[].adopted`) describes patches put in or
+accepted in whole or part, not the routing signal (`evidence_28d.adopted`).
+Neither a check in the worker copy nor applying a patch proves integration
+checks passed. First come adoption and, for writes,
 the share of decided patches both checked and applied. Lower smoothed rates
 of partial or superseded decisions and shorter median wall times break ties.
 An unscored route keeps its position. At least two peers must qualify, and
