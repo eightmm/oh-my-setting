@@ -325,7 +325,9 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     let mut begin = i64::MAX;
     // Bounded by the two rotating ledger files. Keep the last observation per ID.
     lines(&place(store, "runs.jsonl"), |line| {
-        if !line.contains(root) {
+        // An escaped hex digit need not appear literally. The shortcut is
+        // only a negative filter; always compare the decoded ID below.
+        if !line.as_bytes().contains(&b'\\') && !line.contains(root) {
             return;
         }
         match Row::parse(line) {

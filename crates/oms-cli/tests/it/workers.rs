@@ -736,6 +736,14 @@ fn a_torn_ledger_tail_cannot_swallow_the_next_reservation() {
         "limit_reached"
     );
     assert_eq!(rig.model_calls().len(), 2);
+
+    // Identity is the decoded JSON value, even after rotation and re-encoding.
+    let archive = format!("{ledger}.1");
+    rig.put(&archive, &one.replace(&root, &r"\u0061".repeat(32)));
+    rig.put(ledger, "");
+    let req = json!({"request_root":root,"provider":"codex"});
+    assert_eq!(c.finish("escaped", req)["error"]["kind"], "limit_reached");
+    assert_eq!(rig.model_calls().len(), 2);
 }
 
 #[test]
