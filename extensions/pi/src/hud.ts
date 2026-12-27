@@ -3,7 +3,7 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { HARMLESS } from "./changes.ts";
-import { type Core, panelSnapshot } from "./core.ts";
+import { accountSnapshot, type Core } from "./core.ts";
 import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
 import { above, area, inTmux, type Look, mouseBack, mouseOn, Pane, place, tmuxColour } from "./pane.ts";
@@ -332,7 +332,7 @@ export class Hud {
 			await this.placed;
 			if (reading !== this.reading) return;
 			const core = this.host.core;
-			const data = await (this.pane ? panelSnapshot(core) : core.call("providers.list", {}));
+			const data = await accountSnapshot(core, !!this.pane);
 			if (reading !== this.reading) return;
 			this.view.providers = data.providers;
 			this.view.problem = undefined;

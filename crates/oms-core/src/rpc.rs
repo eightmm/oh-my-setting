@@ -120,6 +120,7 @@ struct Fit {
 struct Providers {
     refresh: bool,
     local_health: bool,
+    accounts_only: bool,
 }
 
 #[derive(Deserialize)]
@@ -633,6 +634,7 @@ impl Server {
             // Older protocol 6 cores reject extra fields on usage.turn.
             "turn_origin": true,
             "turn_position": true,
+            "accounts_only": true,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
     }
@@ -681,8 +683,20 @@ impl Server {
                 if p.local_health {
                     crate::provider::pi::panel_health(&mut providers).await;
                 }
-                let models = crate::catalog::shelves(&providers, &manager.cfg, crate::now());
-                json!({"providers": providers, "models": models, "scope": manager.cfg.worker_scope()})
+                let scope = manager.cfg.worker_scope();
+                if p.accounts_only {
+                    // The side pane also shows Pi endpoints and their health.
+                    // Never trim the shared probe cache or a full Hub reply.
+                    for account in &mut providers {
+                        if !p.local_health || account.provider != "pi" {
+                            account.models.clear();
+                        }
+                    }
+                    json!({"providers": providers, "scope": scope})
+                } else {
+                    let models = crate::catalog::shelves(&providers, &manager.cfg, crate::now());
+                    json!({"providers": providers, "models": models, "scope": scope})
+                }
             }
             "route.resolve" => {
                 let mut params = params;

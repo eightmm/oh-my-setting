@@ -6,7 +6,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { changes } from "./changes.ts";
 import { type Approval, Consent, denied, type SessionGuard } from "./consent.ts";
-import { Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
+import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Revision, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
@@ -951,7 +951,7 @@ export default function oms(pi: ExtensionAPI): void {
 
 	/** Uses an account for its provider until Pi quits; the provider's name goes back. */
 	async function use(ctx: ExtensionContext, id: string): Promise<void> {
-		const { providers } = await core.call("providers.list", {});
+		const { providers } = await accountSnapshot(core);
 		const account = providers.find((p) => p.id === id);
 		if (!account) return ctx.ui.notify(`Unknown account ${id}. There are: ${providers.map((p) => p.id).join(", ")}`, "warning");
 		if (account.billing === "metered") {

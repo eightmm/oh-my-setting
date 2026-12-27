@@ -2136,12 +2136,36 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     let listed = |c: &mut crate::rig::Client, params| {
         c.call("providers.list", params).unwrap()["providers"][4]["models"].clone()
     };
-    let plain = listed(&mut c, json!({}));
+    let full = c.call("providers.list", json!({})).unwrap();
+    let plain = &full["providers"][4]["models"];
     assert!(plain[4]["health"].is_null());
+    let brief = c
+        .call("providers.list", json!({"accounts_only":true}))
+        .unwrap();
+    assert!(brief.get("models").is_none());
+    let mut expected = full.clone();
+    expected.as_object_mut().unwrap().remove("models");
+    for account in expected["providers"].as_array_mut().unwrap() {
+        account["models"] = json!([]);
+    }
+    assert_eq!(brief, expected);
+    assert_eq!(listed(&mut c, json!({})), *plain, "cached catalog survives");
     let panel = listed(&mut c, json!({"local_health":true}));
     assert_eq!(panel[4]["health"]["up"], true, "{panel}");
     assert!(panel[4]["last_verified_at"].is_null());
     assert!(panel[5]["health"].is_null());
+    let pane = c
+        .call(
+            "providers.list",
+            json!({"accounts_only":true,"local_health":true}),
+        )
+        .unwrap();
+    assert!(pane.get("models").is_none());
+    assert_eq!(pane["providers"][4]["models"][4]["health"]["up"], true);
+    assert_eq!(
+        pane["providers"][4]["models"].as_array().unwrap().len(),
+        plain.as_array().unwrap().len()
+    );
     // A write goes to no model unasked before one has shown it can. The refusal names
     // the one that would take it.
     let write = json!({"action":"delegate","mode":"write","task":"x","cwd":rig.repo,"requirements":{"preference":"local-only"}});
