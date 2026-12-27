@@ -326,10 +326,22 @@ echo "$revision" >"$bundle/revision"
 # Never snapshot its contents or overwrite a concurrent change to those settings.
 if exists "$bin"; then cp -a "$bin" "$stage/previous"; fi
 if exists "$alias_bin"; then cp -a "$alias_bin" "$stage/alias"; fi
+# Pi runs outside this script. Compare identities and change times of the
+# commands and staged extension, never following links or reading settings.
+registration_files() {
+    LC_ALL=C find "$bin" "$alias_bin" "$pi_dir" -maxdepth 2 -printf '%D:%i:%C@:%s:%p\0' | sha256sum
+}
+registered_files=
 rollback() {
-    local rc=$?
+    local rc=$? current
     trap - EXIT
     set +e
+    if [ -n "$registered_files" ] && { ! current=$(registration_files) || [ "$current" != "$registered_files" ]; }; then
+        echo "OMS files changed during registration. Left them alone; check pi list." >&2
+        echo "Recovery directory: $stage" >&2
+        if exists "$bundle.old"; then echo "Previous extension kept at $bundle.old" >&2; fi
+        exit "$rc"
+    fi
     echo "Installation failed. Restoring OMS files. Check registration with pi list." >&2
     if exists "$bundle.old"; then
         if ! exists "$bundle"; then mv -T "$pi_dir" "$bundle"; fi
@@ -354,7 +366,10 @@ mv -fT "$stage/oms" "$bin"
 mv -fT "$stage/oms-v2" "$alias_bin"
 if exists "$pi_dir"; then mv -T "$pi_dir" "$bundle.old"; fi
 mv -T "$bundle" "$pi_dir"
-if [ "$register" = 1 ]; then pi install "$pi_dir"; fi
+if [ "$register" = 1 ]; then
+    registered_files=$(registration_files)
+    pi install "$pi_dir"
+fi
 trap 'rm -rf "$stage" "$bundle.old"' EXIT
 echo "Installed $("$bin" --version) to $bin"
 if [ "$register" != 1 ]; then echo "To use it in Pi: pi install $pi_dir"; fi

@@ -1423,6 +1423,43 @@ prefixes. The same development set scored 18/21 before and 19/21 after
 bash and one comparison to a single worker. Neither action executed. This
 still failed the 20/21 gate; it is not the default.
 
+A fourth projection (`ddc93e2789aa`) distinguished one worker from multiple
+opinions. On [12 simple triplets](evidence/worker-card.csv) all 36 were strict
+with no workers. The median paired input ratio to Native was 1.09545, but
+aggregate input rose from 57,874 to 66,748 and requests from 42 to 44.
+[Selection](evidence/worker-card-selection.csv) improved from 16 to 21 of 21
+on development prompts. On 21 new prompts composed independently before the
+probe it fell from 13 to 12. These are first non-search proposals, not task
+outcomes. A validation failure could also occur before the hook restoring the
+full interface. Restoring on errors and keeping more first-call options
+(`5756f599d`) raised the extra prefix from 875 to 974 units. Its one strict
+triplet used 3,984 / 5,986 / 4,474 input. Neither projection shipped.
+
+## Ledger rotation and recovery (2026-12-27)
+
+With a one-worker limit, an escaped JSON spelling of a request ID let a second
+worker through. Keeping only a started worker's terminal record also made the
+count drop to zero. The CLI regressions now require a refusal before another
+model call. A rejected first start does not count. This is a lower bound on
+retained work, not reconstruction of missing history.
+
+We rejected a [64 KiB filtered reader](evidence/request-reader.jsonl).
+Release builds `9285a44d21fd` and `99c15c2da3a3` alternated on identical
+snapshots, with two warm-ups then 21 samples per arm. On a local 1,295-row
+ledger `usage.turn` p50 went from 1.668 to 1.395 ms but p95 rose from 5.530
+to 6.888 ms. On 100,000 synthetic rows p50 fell from 26.418 to 16.563 ms
+but `agent.wait` rose from 303.467 to 320.909 ms, p95 346.481 to 394.614.
+Each fake worker had one admission. The wait includes dispatch and execution,
+not just reservation. We kept the escaped-ID fix without the block filter.
+
+[Offline upgrades](evidence/retained-install.jsonl) used temporary homes and
+real Pi 1.10 and 1.12. After preview, an injected registration exit 6, upgrade,
+reinstall and restoration, both commands and the extension matched their
+expected files, with one OMS command and unrelated settings and state intact.
+A separate fake registration changed both the alias and extension before
+failing. Rollback used to overwrite those edits; it now leaves recovery copies.
+No user installation, provider login or running service was changed.
+
 ## Repeated summaries and actual worker overlap (2026-12-27)
 
 On Pi 1.10, two compactions producing identical text reported the same

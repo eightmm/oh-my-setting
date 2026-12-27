@@ -57,6 +57,32 @@ printf 'old\0' >>"$home/.local/bin/oms"
 refute env PATH="$home/refuse:$PATH" scripts/install.sh --pi --binary "$binary" >/dev/null 2>&1
 test -f "$home/.local/share/oms/pi/marker"
 test "$(stat -Lc %s "$home/.local/bin/oms-v2")" -eq "$(( $(stat -c %s "$binary") + 4 ))"
+# Registration may fail after somebody changed the new files. Never roll
+# back over that change; keep the previous version available for recovery.
+(
+    export HOME=$home/racing
+    mkdir -p "$HOME/bin"
+    scripts/install.sh --binary "$binary" >/dev/null
+    echo old >"$HOME/.local/share/oms/pi/marker"
+    printf 'old\0' >>"$HOME/.local/bin/oms"
+    cat >"$HOME/bin/pi" <<'PI'
+#!/bin/sh
+set -eu
+printf 'user edit\n' >"$2/src/oms.ts"
+rm "$HOME/.local/bin/oms-v2"
+ln -s elsewhere "$HOME/.local/bin/oms-v2"
+exit 6
+PI
+    chmod +x "$HOME/bin/pi"
+    rc=0
+    out=$(PATH=$HOME/bin:$PATH scripts/install.sh --pi --binary "$binary" 2>&1) || rc=$?
+    [ "$rc" = 6 ]
+    grep -qx 'user edit' "$HOME/.local/share/oms/pi/src/oms.ts"
+    [ "$(readlink "$HOME/.local/bin/oms-v2")" = elsewhere ]
+    grep -qx old "$HOME"/.local/share/oms/pi.*.old/marker
+    [ "$(stat -c %s "$HOME"/.local/bin/oms.*/previous)" -eq "$(( $(stat -c %s "$binary") + 4 ))" ]
+    grep -Fq 'changed during registration' <<<"$out"
+)
 scripts/install.sh --binary "$binary" >/dev/null
 refute test -e "$home/.local/share/oms/pi/marker"
 # Packages, with a stand-in npm: the user's own stay untouched, ours are recorded.

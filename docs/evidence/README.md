@@ -202,6 +202,19 @@ of `scripts/install.sh`; those matched the source. It did **not** attest to
 reading every file. Input was 82,083 tokens, including 43,602 cached, for a
 narrow review. No full-coverage claim or efficiency win follows from this.
 
+## Rotation, installation and first-call experiments
+
+[Request reader](request-reader.jsonl) records alternating release RPC samples
+in milliseconds. `sent` and `received` are byte sums over the retained samples;
+RSS is a process peak, not an allocation per call. `local` is an accounting
+snapshot, `rotating` and `reordered` each use two synthetic 7,000-row files,
+and `large` is a synthetic 100,000-row archive, not normal retention.
+[Installation](retained-install.jsonl) contains only temporary-home checks.
+[Worker card](worker-card.csv) and [selection](worker-card-selection.csv)
+report unshipped live experiments. The build column identifies the candidate
+of each comparison; the OMS control was `f65c351f05a9`. These trials are not
+cells in the final evaluation.
+
 ## Repeated-usage and incident checks
 
 [Checkpoint replay](checkpoint-replay.jsonl) contains counts and hook timings,

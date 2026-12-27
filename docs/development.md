@@ -96,7 +96,11 @@ with any failure; do not count an interrupted run as 240 passing cases.
 For an installation preview add `--dry-run` to the install, package or removal
 command. It uses local ownership checks without running Pi or building OMS.
 It describes intended changes from the current state of each package.
-A failed Pi registration restores the prior command, alias and extension.
-Pi manages its own settings. Inspect `pi list` after a failure and retry
+A failed Pi registration restores the prior command, alias and extension
+if those files have not changed during registration. On a detected change,
+the installer leaves the live paths alone and prints recovery locations.
+Inspect `previous` and `alias` there and the separate old extension before
+restoring anything. Do not run two installers concurrently; this check does
+not lock out other writers. Pi manages its own settings. Inspect `pi list` after a failure and retry
 `scripts/install.sh --pi` after addressing the reported cause. Old state
 and configuration links still point to the original files.

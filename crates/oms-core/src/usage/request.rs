@@ -325,7 +325,9 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     let mut begin = i64::MAX;
     // Bounded by the two rotating ledger files. Keep the last observation per ID.
     lines(&place(store, "runs.jsonl"), |line| {
-        if !line.contains(root) {
+        // An escaped hex digit need not appear literally. The shortcut is
+        // only a negative filter; always compare the decoded ID below.
+        if !line.as_bytes().contains(&b'\\') && !line.contains(root) {
             return;
         }
         match Row::parse(line) {
@@ -510,7 +512,6 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             .and_modify(|n: &mut usize| *n = (*n).min(*number))
             .or_insert(*number);
     }
-    summary.admitted_workers = first.len();
     summary.admitted_retries = admissions.len().saturating_sub(first.len());
     for ((id, number), (usage, endpoint)) in attempts {
         let counts = &mut summary.worker_endpoints;
@@ -539,7 +540,15 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             summary.retry.add(usage.as_ref());
         }
     }
+    // A terminal record can outlast both admission and attempt rows. Its
+    // start proves one worker, not how many providers ran or retried.
     summary.admitted = admissions.into_keys().map(|(id, _)| id).collect();
+    for (id, run) in runs {
+        if run.started.is_some() && !matches!(run.action, Action::Job | Action::Remote) {
+            summary.admitted.insert(id);
+        }
+    }
+    summary.admitted_workers = summary.admitted.len();
     summary.first_ms = (begin != i64::MAX).then_some(begin);
     summary.wall_ms = (begin <= end).then(|| end.saturating_sub(begin));
     Ok(summary)
@@ -648,7 +657,9 @@ pub(crate) async fn reserve(
             .first_ms
             .get_or_insert(run.created_at.saturating_mul(1000));
         let remaining = summary.remaining(limits);
-        let retry = summary.admitted.contains(&run.id);
+        // A parked worker can outlive both ledger files. Skipped logins
+        // also populate `attempts`, but only an actual start sets this time.
+        let retry = run.started_at.is_some() || summary.admitted.contains(&run.id);
         if remaining.seconds == Some(0)
             || remaining.tokens == Some(0)
             || remaining

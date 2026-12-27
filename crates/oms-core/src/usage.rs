@@ -1386,6 +1386,37 @@ mod tests {
         let _ = fs::remove_dir_all(top);
     }
 
+    #[tokio::test]
+    async fn a_live_retry_stays_a_retry_without_its_old_ledger_rows() {
+        let top = std::env::temp_dir().join(format!(
+            "oms-retry-{}-{}",
+            std::process::id(),
+            crate::millis()
+        ));
+        fs::create_dir(&top).unwrap();
+        let store = Store::open(&top.join("state")).unwrap();
+        let mut run = RunRecord::new(
+            "active".into(),
+            Action::Ask,
+            Mode::ReadOnly,
+            "task".into(),
+            "/tmp".into(),
+        );
+        run.request_root = Some("a".repeat(32));
+        let limits = crate::config::RequestLimits {
+            retries: Some(0),
+            ..Default::default()
+        };
+        run.started_at = Some(crate::now());
+        let error = request::reserve(store.clone(), limits, run.clone(), None)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, FailureKind::LimitReached);
+        run.started_at = None;
+        request::reserve(store, limits, run, None).await.unwrap();
+        let _ = fs::remove_dir_all(top);
+    }
+
     #[test]
     fn evidence_backs_off_per_route_and_counts_each_run_once() {
         let top = std::env::temp_dir().join(format!(
