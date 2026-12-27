@@ -817,6 +817,20 @@ fn rotating_past_a_live_admission_cannot_reopen_its_budget() {
     rig.put(index, "torn");
     let denied = b.finish("not readable", json!({"request_root":"d".repeat(32)}));
     assert_ne!(denied["status"], "succeeded");
+    // Invalid loss metadata must not stop ordinary recording at the next rotation.
+    fs::OpenOptions::new()
+        .write(true)
+        .open(rig.home.join(ledger))
+        .unwrap()
+        .set_len(2 << 20)
+        .unwrap();
+    rig.config("");
+    let mut unlimited = rig.serve();
+    assert_eq!(observe(&mut unlimited, "f", 5)["recorded"], true);
+    assert!(rig.read(ledger).contains(&"f".repeat(32)));
+    assert_eq!(rig.read(index), "torn");
+    let denied = b.finish("still unreadable", json!({"request_root":"d".repeat(32)}));
+    assert_ne!(denied["status"], "succeeded");
     assert_eq!(rig.model_calls().len(), 2);
 }
 

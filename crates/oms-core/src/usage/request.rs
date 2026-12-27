@@ -35,13 +35,17 @@ fn rotated(path: &Path) -> io::Result<String> {
             .iter()
             .all(|row| row[32] == b'\n' && row[..32].iter().all(u8::is_ascii_hexdigit))
     {
-        return Err(io::Error::other("invalid rotated request IDs"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid rotated request IDs",
+        ));
     }
     Ok(ids)
 }
 
 /// Under the append lock, publish the loss before replacing the archive.
-/// A crash in between can conservatively close a budget, never replenish it.
+/// A crash in between can conservatively close a budget. Only the last
+/// KEEP distinct roots are protected; no recovery of lost counts.
 pub(super) fn before_discard(archive: &Path) -> io::Result<()> {
     let mut lost = HashSet::new();
     let mut order = Vec::new();
@@ -71,7 +75,13 @@ pub(super) fn before_discard(archive: &Path) -> io::Result<()> {
         return Ok(());
     }
     let path = archive.with_file_name(ROTATED);
-    let old = rotated(&path)?;
+    let old = match rotated(&path) {
+        Ok(ids) => ids,
+        // Invalid contents already block budgeted starts. Leave the file
+        // untouched for diagnosis but don't stall unrelated usage writes.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let mut ids = String::new();
     for id in old
         .lines()
