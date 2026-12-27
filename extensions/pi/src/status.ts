@@ -7,6 +7,7 @@ import * as format from "./format.ts";
 import { within } from "./jobs.ts";
 import { describe, inspect } from "./main.ts";
 import { type GitState, type Goal, type Hosted, isLive, type Methods, type Reading, type Provider, type RouteEvidence, type RouteRow, type Run, type RunRequest, undecided } from "./protocol.ts";
+import { savedCompaction } from "./usage.ts";
 import { OLD } from "./view.ts";
 
 export interface StatusHost {
@@ -327,14 +328,14 @@ function foldSummary(event: SessionBeforeCompactEvent): void {
 /** Only Pi's projected summary changes, never its stored transcript. Register
  * the projection lazily: Pi otherwise clones the transcript on every request. */
 export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (session: string) => Run[] | undefined): void {
-	let note: string | undefined;
-	let projecting = false;
+	let removeProjection: (() => void) | undefined;
 	let generation = 0;
 	// Keep only candidate ids during Pi's summary request. A verdict or a
 	// workspace observation prepared before a long compaction could be stale.
 	let prepared: { session: string; parent: string; ids: Set<string> } | undefined;
 	const clear = () => {
-		note = undefined;
+		removeProjection?.();
+		removeProjection = undefined;
 		prepared = undefined;
 		generation++;
 	};
@@ -347,13 +348,14 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 		const parent = event.branchEntries.at(-1)?.id;
 		prepared = parent && active(session) ? { session, parent, ids: branchPatches(event.branchEntries) } : undefined;
 	});
-	const discard = () => { prepared = undefined; };
-	pi.on("model_select", () => { discard(); generation++; });
-	pi.on("session_compact_failed", discard);
+	pi.on("model_select", clear);
+	pi.on("session_compact_failed", () => { prepared = undefined; });
 	// No change on a failed or cancelled compaction.
-	pi.on("session_compact", async ({ compactionEntry }, ctx) => {
+	pi.on("session_compact", async (event, ctx) => {
 		const snapshot = prepared;
 		clear();
+		const compactionEntry = savedCompaction(ctx, event.compactionEntry);
+		if (!compactionEntry) return;
 		const mine = generation;
 		const session = ctx.sessionManager.getSessionId();
 		const runs = active(session);
@@ -362,13 +364,15 @@ export function bridge(pi: ExtensionAPI, core: StatusHost["core"], active: (sess
 			? snapshot.ids : branchPatches(ctx.sessionManager.getBranch());
 		const state = await within(1500, compactState(core, ctx, runs, ids));
 		if (!state || mine !== generation) return;
-		note = `\n\n${state}`;
-		if (projecting) return;
-		projecting = true;
-		pi.on("context_with_system", ({ messages }) => {
-			if (!note) return;
-			const summary = messages.find((m) => m.role === "compactionSummary");
-			if (!summary || summary.summary.endsWith(note)) return;
+		// The checkpoint belongs to this summary, not whichever happens to
+		// be first after replay or another extension's context rewrite.
+		const original = compactionEntry.summary;
+		const timestamp = Date.parse(compactionEntry.timestamp);
+		const note = `\n\n${state}`;
+		removeProjection = pi.on("context_with_system", ({ messages }, current) => {
+			if (mine !== generation || current.sessionManager.getSessionId() !== session) return;
+			const summary = messages.findLast((m) => m.role === "compactionSummary");
+			if (!summary || summary.timestamp !== timestamp || summary.summary !== original || original.endsWith(note)) return;
 			summary.summary += note;
 			return { messages };
 		});

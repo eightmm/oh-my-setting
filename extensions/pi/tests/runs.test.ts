@@ -927,12 +927,12 @@ async function userTurn(r: Rig, prompt: string, goal: object, end: object = {}):
 
 run("only a successful Pi compaction bridges local goal state, once per projected summary", async (r) => {
 	await r.tool("oms_goal", { action: "set", objective: "keep the Korean notes", criteria: [{ text: "review" }], stop_when: "never upload" });
-	const messages = [{ role: "system", content: "unchanged" }, { role: "compactionSummary", summary: "Pi summary" }];
+	const messages = [{ role: "system", content: "unchanged" }, { role: "compactionSummary", summary: "Pi summary", timestamp: 42 }];
 	const projected = async () => (await r.emit("context_with_system", { messages: structuredClone(messages) }))?.messages ?? messages;
 	await r.emit("session_compact_failed", { aborted: true });
 	assert.deepEqual(await projected(), messages);
 	for (let i = 0; i < 10; i++) {
-		await r.emit("session_compact", { compactionEntry: { id: `c${i}` } });
+		await r.emit("session_compact", { compactionEntry: { id: `c${i}`, summary: "Pi summary", timestamp: new Date(42).toISOString() } });
 		const next = await projected();
 		assert.deepEqual(next[0], messages[0]);
 		assert.match(next[1].summary, /^Pi summary[^]*keep the Korean notes[^]*never upload/);
@@ -941,7 +941,14 @@ run("only a successful Pi compaction bridges local goal state, once per projecte
 		await r.emit("session_compact_failed", { aborted: false });
 		assert.deepEqual(await projected(), next);
 	}
-	const pending = r.emit("session_compact", { compactionEntry: { id: "late" } });
+	for (const [timestamp, summary] of [[42, "different history"], [41, "Pi summary"]]) {
+		const changed = [{ role: "compactionSummary", summary, timestamp }];
+		const old = await r.emit("context_with_system", { messages: structuredClone(changed) });
+		assert.deepEqual(old?.messages ?? changed, changed, "an unrelated summary never inherits this checkpoint");
+	}
+	await r.emit("model_select", {});
+	assert.deepEqual(await projected(), messages, "a model switch invalidates the projected checkpoint");
+	const pending = r.emit("session_compact", { compactionEntry: { id: "late", summary: "Pi summary", timestamp: new Date(42).toISOString() } });
 	await r.emit("session_tree", { oldLeafId: "a", newLeafId: "b" });
 	await pending;
 	assert.deepEqual(await projected(), messages);
@@ -1328,8 +1335,8 @@ run("a goal with criteria is met only by runs of the commands the user approved 
 	assert.match(said()[0] ?? "", /^goal: not met yet; continue toward: notes and a review\. Turn 2 of at most 20\. Criteria not verified: write the notes \(test -f notes\.md\); run each command in the background and tick it with oms_goal and the run's id\.$/);
 	await assert.rejects(r.tool("oms_goal", { action: "tick", item: 1, evidence: "notes.md exists", run: id }), /is no run of `test -f notes\.md`/);
 	const checkpoint = async () => {
-		await r.emit("session_compact", { compactionEntry: { id: "c" } });
-		const messages = [{ role: "compactionSummary", summary: "Pi summary" }];
+		await r.emit("session_compact", { compactionEntry: { id: "c", summary: "Pi summary", timestamp: new Date(42).toISOString() } });
+		const messages = [{ role: "compactionSummary", summary: "Pi summary", timestamp: 42 }];
 		return (await r.emit("context_with_system", { messages }))?.messages[0].summary ?? "";
 	};
 	assert.match(await checkpoint(), new RegExp(`valid: get a review .*${id}`));

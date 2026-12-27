@@ -1,10 +1,20 @@
 // Pi owns the boundaries of a request, the core owns the ledger. Never send
 // messages or a price inferred from Pi's catalog to the accounting method.
 import { createHash, randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { CompactionEntry, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { Core } from "./core.ts";
 import type { Group, Run } from "./protocol.ts";
 import { within } from "./jobs.ts";
+
+/** Pi can report the first saved entry with this summary, even on another
+ * branch. Use the latest matching save here for both its usage and its note. */
+export function savedCompaction(ctx: ExtensionContext, reported: CompactionEntry) {
+	const session = ctx.sessionManager;
+	const leaf = session.getLeafEntry?.();
+	if (!leaf) return reported;
+	const saved = leaf.type === "compaction" ? leaf : session.getBranch().findLast(e => e.type === "compaction");
+	return saved?.summary === reported.summary ? saved : undefined;
+}
 
 export function meter(pi: ExtensionAPI, core: Core) {
 	let current: string | undefined;
@@ -89,7 +99,8 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	pi.on("session_compact", ({ compactionEntry }, ctx) => {
 		const start = compact;
 		compact = undefined;
-		if (compactionEntry) return send(ctx, compactionEntry.id, start, true, "", compactionEntry.usage);
+		const saved = savedCompaction(ctx, compactionEntry);
+		if (saved) return send(ctx, saved.id, start, true, "", saved.usage);
 	});
 	return {
 		root,

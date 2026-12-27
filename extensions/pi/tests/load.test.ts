@@ -384,12 +384,17 @@ test("the real Pi projects a compact worker checkpoint without writing it into t
 		const id = /Started: (r\w+)/.exec(session.seen.out)?.[1];
 		assert.ok(id);
 		const settled = () => session.seen.out.split('"type":"agent_settled"').length;
+		const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
 		for (let pass = 1; pass <= 10; pass++) {
 			const previous = settled();
 			session.send({ type: "prompt", message: `keep this recent note ${pass} ` + "here ".repeat(200) });
 			await until("recent note settled", () => settled() > previous);
 			session.send({ id: `cut-${pass}`, type: "compact" });
 			await session.until(new RegExp(`"id":"cut-${pass}"[^\\n]*"success":true`));
+			// Pi can emit the first matching entry when identical text is saved again.
+			const cuts = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.row === "turn" && row.compaction);
+			assert.equal(cuts.length, pass);
+			assert.equal(new Set(cuts.map(row => row.id)).size, pass, "one distinct event per saved compaction");
 			const before = requests.length;
 			session.send({ type: "prompt", message: "continue now" });
 			await until("first turn after compaction", () => settled() > previous + 1);
