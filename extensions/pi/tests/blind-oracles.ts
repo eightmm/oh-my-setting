@@ -71,11 +71,18 @@ export async function node(files: Files, args: string[], timeout = 20_000): Prom
 		rmSync(dir, { recursive: true, force: true });
 	}
 }
+// Remains an assertion for the historical grade. A spawn error, a
+// timeout or a full pipe does not establish a wrong functional result.
+class Unmeasured extends AssertionError {}
 /** What a module in the project hands to `out`. */
 async function value(files: Files, code: string): Promise<unknown> {
 	const mark = "\u001e";
 	const module = `const out = (value) => console.log("${mark}" + JSON.stringify(value));\n${code}`;
-	const said = await node(files, ["--input-type=module", "-e", module]).catch((error) => assert.fail(`the code does not run: ${/^\w*Error.*$/m.exec(error.stderr)?.[0] ?? error.message.slice(-200)}`));
+	const said = await node(files, ["--input-type=module", "-e", module]).catch((error) => {
+		const message = `the code does not run: ${/^\w*Error.*$/m.exec(error.stderr)?.[0] ?? error.message.slice(-200)}`;
+		if (typeof error.code !== "number" || error.killed || error.signal) throw new Unmeasured({message});
+		assert.fail(message);
+	});
 	assert.ok(said.includes(mark), "the code ends before it answers");
 	return JSON.parse(said.slice(said.lastIndexOf(mark) + 1));
 }
@@ -94,7 +101,7 @@ const independent = (checks: Record<string, Check>, label?: (name: string) => st
 		} catch (error) {
 			if (error instanceof AssertionError) {
 				first ??= label ? new AssertionError({ message: label(name) }) : error;
-				results[name] = false;
+				results[name] = error instanceof Unmeasured ? null : false;
 			} else if (first) results[name] = null; // this probe used to be skipped
 			else throw error;
 		}
@@ -849,13 +856,15 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 			...(task.id === "v05" ? {comments: ["src/comments.mjs"]} : {}),
 		});
 	}
-	const { forecast = null, ...repairs } = results;
-	const outcomes = Object.values(repairs);
+	// Literal occurrence only. Even a negated number still needs review.
+	const forecastMention = task.id === "v06" ? /(?<![\w+−-]|\d[.,])(?:360175392|360,175,392)(?!\w|[.,]\d)/.test(answer) : null;
+	const outcomes = Object.values(results);
 	return { problems, quality: {
-		inScope: scopeViolations === 0, newTests, hidden, forecast,
-		repairs: outcomes.length ? repairs : null,
+		inScope: scopeViolations === 0, newTests, hidden, forecastMention,
+		repairs: outcomes.length ? results : null,
 		// A missing test or wrong forecast is not a failed repair.
-		functional: outcomes.length ? outcomes.every(Boolean) : task.id === "t31" || task.id === "v03" ? hidden : null,
+		functional: outcomes.length ? outcomes.includes(false) ? false : outcomes.includes(null) ? null : true
+			: task.id === "t31" || task.id === "v03" ? hidden : null,
 		catchesOriginal: Object.keys(catchesOriginal).length ? catchesOriginal : null,
 		suiteRequired: task.id === "v01" || task.id === "v04" || Object.keys(catchesOriginal).length > 0,
 		explanation: settlement || task.id === "v05" || task.id === "v06" ? (answer.trim() ? "needs_review" : "missing") : null,
@@ -946,7 +955,7 @@ const orders = { cart: oracles.t28!.check, billing: oracles.t29!.check };
 const orderTest = (files: Files) => assert.ok(Object.keys(files).some(p => /^tests\/[^/]+\.test\.mjs$/.test(p)));
 oracles.v06 = {
 	may: /^(src\/(cart|shop|billing)\.mjs|tests\/[^/]+\.test\.mjs)$/,
-	check: all(independent({ ...orders, forecast: says(/\b360,?175,?392\b/) }), orderTest),
+	check: all(independent(orders), says(/\b360,?175,?392\b/), orderTest),
 	right: { ...stock, answer: "품절 360,175,392일" },
 	wrong: { "partial forecast": { ...stock, answer: "36,012,354" }, "no repair": { answer: "360175392" } },
 };
