@@ -873,6 +873,20 @@ cargo test --locked --offline -p oms-cli --test it -- torn_ledger rotating_ rota
 
 ## Conflicting turn and attempt replays
 
+[Attempt order](cache-order.jsonl): 12 alternating pairs per condition on
+private synthetic ledgers, no model or worker calls. Each attempt has 10
+input, 5 output. Start with an impossible 11 reads and 1 write (`single`)
+or 0 writes (`zero`); `retry`, `reverse` and `retryZero` add 4 reads and 2
+writes in a second receipt. `reverse` reverses disk order, not hash order.
+`live` omits the stale 1/1 terminal. `exact`, `both` and `overflow` use 4
+reads with 6 writes, add a valid retry, or claim 7 writes, respectively.
+`split` puts the first row in the archive. Check `main_and_workers` via
+`usage.summary` (ms) and an independent `status --usage --request ID --json`.
+`match` compares full summaries, not just their write totals. The number of
+old mismatches varies. Deterministic regressions: `cargo test -p oms-core
+usage_add_bounds_untrusted_counts` and `cargo test -p oms-cli --test it --
+a_killed_core_cannot_give_back`.
+
 [Cache bounds](cache-bounds.jsonl) uses six alternating debug pairs per
 condition. In a temporary fake-provider project save two `usage.turn` rows
 (10 and 93 inclusive input, each 2 read and 1 written), and a successful fake

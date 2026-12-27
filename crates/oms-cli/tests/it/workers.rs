@@ -4620,6 +4620,24 @@ fn a_killed_core_cannot_give_back_the_tokens_of_a_finished_attempt() {
             assert!(used["worker"]["output"].is_null() && used["worker"]["cached"].is_null());
         }
     }
+    // If recovery has only one attempt and a stale terminal, clearing
+    // impossible reads must not resurrect the same receipt's write.
+    let mut bad = attempt;
+    bad["usage"]["cached_tokens"] = json!(11);
+    bad["usage"]["cache_write_tokens"] = json!(1);
+    terminal["input_tokens"] = json!(1);
+    terminal["output_tokens"] = json!(1);
+    rig.put(ledger, &format!("{bad}\n{terminal}\n"));
+    let mut c = rig.serve();
+    let report = c
+        .call("usage.summary", json!({"request_root":root}))
+        .unwrap();
+    let worker = &report["summary"]["request"]["worker"];
+    assert_eq!(worker["input"], 10);
+    assert!(
+        worker["cached"].is_null() && worker["cache_write"].is_null(),
+        "{worker}"
+    );
 }
 
 #[test]
