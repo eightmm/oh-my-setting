@@ -1443,6 +1443,42 @@ fn a_writer_cannot_start_from_citations_missing_in_its_copy() {
     let converted = sent(&mut c, "write");
     assert!(!converted.contains("unchanged locations"), "{converted}");
     assert!(sent(&mut c, "read_only").contains("a.txt:1"));
+
+    // Acceptance and an identical copy do not make line three exist.
+    // The report remains visible even if the location isn't reusable.
+    fs::remove_file(rig.repo.join(".gitignore")).unwrap();
+    fs::remove_file(rig.repo.join(".gitattributes")).unwrap();
+    for (text, exists) in [("a\nb\n", false), ("a\nb\nc", true), ("a\nb\n\n", true)] {
+        fs::write(rig.repo.join("b.txt"), text).unwrap();
+        let report = c.finish("FAKE=other", scope.clone());
+        assert_eq!(report["evidence"], json!(["a.txt:1", "b.txt:3"]));
+        c.call(
+            "agent.verdict",
+            json!({"id":report["id"],"verdict":"accepted"}),
+        )
+        .unwrap();
+        for mode in ["read_only", "write"] {
+            let prompt = sent(&mut c, mode);
+            assert!(prompt.contains("unchanged locations: a.txt:1"), "{prompt}");
+            assert_eq!(prompt.contains("b.txt:3"), exists, "{mode}: {prompt}");
+        }
+    }
+    // Six bad lines shouldn't hide the two useful ones. In place, even
+    // a large file can have a checkable line in its first 64 KiB.
+    fs::write(
+        rig.repo.join("b.txt"),
+        format!("a\nb\n{}", "x".repeat(65536)),
+    )
+    .unwrap();
+    let report = c.finish("FAKE=lateplace", scope.clone());
+    assert_eq!(report["evidence"].as_array().unwrap().len(), 8);
+    c.call(
+        "agent.verdict",
+        json!({"id":report["id"],"verdict":"accepted"}),
+    )
+    .unwrap();
+    assert!(sent(&mut c, "read_only").contains("unchanged locations: a.txt:1, b.txt:3."));
+    assert!(sent(&mut c, "write").contains("unchanged locations: a.txt:1."));
 }
 
 #[test]

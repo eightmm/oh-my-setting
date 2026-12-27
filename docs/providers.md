@@ -702,12 +702,13 @@ For an explicit symbol like `parse_value()` or a backtick-quoted identifier,
 it can also use citations on lines that mention that exact symbol. OMS
 keeps a short list of citations in memory and checks file identity and change
 time again. Links and private files are excluded. Only locations are shared.
-A report from a pinned copy doesn't seed the original's index. For a delegate
-in a separate copy, OMS also checks that the candidate file exists there and
-its bytes match the original. It compares up to six files of at most 64 KiB
-each, once per file. Missing, larger, converted or unreadable files get no
-location hint. An omitted hint never removes the original report.
-The report's `evidence` uses the same file checks. Of the first 128 citation
+A report from a pinned copy doesn't seed the original's index. OMS checks
+up to eight candidate locations in up to six files. It reads each file once
+per checkout, up to 64 KiB. In place, a line must exist in that prefix.
+For a separate copy, both files must fit and match byte for byte. Missing,
+unreadable, non-UTF-8 or NUL-containing data gets no hint. This can omit
+valid lines, including when the prefix ends inside a UTF-8 character.
+The report's `evidence` checks paths and metadata, not file contents. Of the first 128 citation
 matches, at most 20 distinct local file references with positive line numbers
 count. An initial `./` is normalized for display only. Only a citation
 without that prefix can supply a hint to a later delegate. The original
