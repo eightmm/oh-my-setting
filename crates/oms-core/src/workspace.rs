@@ -524,6 +524,9 @@ pub(crate) async fn projected(cwd: &Path, index: &Path) -> Result<Projection> {
         "diff-tree",
         "-r",
         "--no-renames",
+        // Count the gitlinks present in these trees, not the visibility of
+        // the submodules in this user's working-tree status.
+        "--ignore-submodules=none",
         "--name-status",
         head,
         &here,
