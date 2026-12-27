@@ -2,10 +2,12 @@
 """Compare `machines` with real Git, synthetic local records and fake SSH on Linux.
 
 Print JSONL. Each arm gets one separate syscall trace, an unreported warm-up
-and N timed observations. Run from a checkout containing the fixture commit.
+and N timed observations. CPU is the waited process tree, including the time
+wrapper and Git, not Python. Run from a checkout containing the fixture commit.
 """
 import argparse
 import json
+import resource
 import shutil
 import subprocess
 import tempfile
@@ -63,6 +65,7 @@ def measure(home, arms, fixture, repeats):
                 ssh.write_text('')
                 prefix = ['/usr/bin/time', '-f', '%M', '-o', rss] if i else [
                     '/usr/bin/strace', '-f', '-qq', '-o', trace, '-e', 'trace=openat,read', '-s', '4']
+                before = resource.getrusage(resource.RUSAGE_CHILDREN)
                 start = time.perf_counter_ns()
                 ended = json.loads(run(*prefix, cli, 'machines', '--json', at=at))['ended']
                 elapsed = (time.perf_counter_ns() - start) / 1e6
@@ -76,7 +79,10 @@ def measure(home, arms, fixture, repeats):
                     assert invocations <= (4 if mode == 'clean' else 3), (label, mode, invocations)
                 data = dict(files=files, history=count, mode=mode, arm=label, version=versions[label], git=invocations, ssh=0)
                 if i:
-                    data.update(i=i-1, ms=round(elapsed, 3), max_rss_kib=int(rss.read_text()))
+                    after = resource.getrusage(resource.RUSAGE_CHILDREN)
+                    data.update(i=i-1, ms=round(elapsed, 3), max_rss_kib=int(rss.read_text()),
+                                user_ms=round(1000 * (after.ru_utime - before.ru_utime), 3),
+                                system_ms=round(1000 * (after.ru_stime - before.ru_stime), 3))
                 else:
                     with trace.open() as lines:
                         reads = opens = 0
