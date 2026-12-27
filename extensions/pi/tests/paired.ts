@@ -101,6 +101,9 @@ export class Trial {
 	input = 0;
 	firstInput: number | null = null;
 	readonly tools = new Map<string, number>();
+	// Pi's recorded identity, not a claim about the provider's backend.
+	readonly mainModels = new Map<string, number>();
+	unidentifiedReplies = 0;
 	cached = 0;
 	write = 0;
 	output = 0;
@@ -168,6 +171,11 @@ export class Trial {
 		}
 		if (type === "message_end" && message?.role === "assistant") {
 			this.requests++;
+			const field = (s: unknown) => typeof s === "string" && /^[\w.-][\w./:-]{0,127}$/.test(s) && !s.includes("://");
+			if (field(message.provider) && field(message.model) && this.mainModels.size < 64) {
+				const identity = `${message.provider}/${message.model}`;
+				this.mainModels.set(identity, (this.mainModels.get(identity) ?? 0) + 1);
+			} else this.unidentifiedReplies++;
 			this.answer = "";
 			for (const part of message.content) if (part.type === "text") this.answer += part.text;
 			const usage = message.usage;
@@ -297,6 +305,10 @@ export class Trial {
 		};
 	}
 	incidents() { return this.seenFailure.entries(); }
+	// No inferred time for a useful result from a tool return alone.
+	firstEvidenceMs() {
+		return this.seenFailure.values().next().value?.ms ?? null;
+	}
 	// Match a request to a known job or agent. Neither a request nor a tool
 	// return proves cancellation; the final status is an independent fact.
 	cancelRequestedMs(id: string, group?: string | null) {
@@ -362,6 +374,14 @@ export function trialTotal(main: {input: number; output: number} | null, workers
 			s.main_and_workers?.missing !== 0 || s.main_and_workers.input !== total.input || s.main_and_workers.output !== total.output) return null;
 	}
 	return total;
+}
+
+// Keep strict and the old path-adjusted score separate from fulfillment.
+// An independent reader, not a word count, must verify settlement prose.
+export function fulfillment(task: string, eligible: boolean, verifiedMs: number | null) {
+	if (!eligible) return "failed";
+	if (["v05", "v06", "v07", "v08"].includes(task) && verifiedMs === null) return "suite_unconfirmed";
+	return task === "v08" ? "needs_review" : "graded";
 }
 
 async function pilot(task: Task, arm: typeof arms[number], root: string, model: string, seconds: number) {
@@ -500,11 +520,16 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		const gradedMs = Date.now() - start;
 		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
-		const main = t.reported === t.requests && t.requests > 0 ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
+		const observedMain = t.reported ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
+		const main = t.reported === t.requests ? observedMain : null;
+		const adjusted = !error && !issues.length;
+		const completion = fulfillment(task.id, adjusted, suite.verifiedMs);
 		const ledger = revision ? accounting(oms, state, all) : null;
 		const total = trialTotal(main, workers, ledger);
 		return {
-			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
+			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, adjusted, completion, passed: completion === "graded", error, issues: issues.length,
+			mainModels: Object.fromEntries(t.mainModels), unidentifiedReplies: t.unidentifiedReplies,
+			...(!main && observedMain ? {observedMain} : {}),
 			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
 			settledMs, wallMs, gradedMs, measuredMs: Date.now() - start, quality, suite,
 			calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
@@ -513,7 +538,8 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			repeatedReads: t.repeatedReads, sameReadResults: t.sameReadResults, sameReadBytes: t.sameReadBytes,
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, incidentLines: Object.fromEntries(t.incidents())} : {}),
-			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
+			firstIncidentMs: t.firstEvidenceMs(),
+			...(task.id === "v08" ? { answerDigest: hash(t.answer), contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
 			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, jobs: all.filter(r => r.action === "job").map(r => ({
 				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, cancelRequestedMs: t.cancelRequestedMs(r.id), startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,

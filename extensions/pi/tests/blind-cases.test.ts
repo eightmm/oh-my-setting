@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { b8Plan, plan, runB8, Trial, trialTotal } from "./paired.ts";
+import { b8Plan, fulfillment, plan, runB8, Trial, trialTotal } from "./paired.ts";
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
 import { applied, evaluate, grade, oracles } from "./blind-oracles.ts";
@@ -309,6 +309,16 @@ test("t31 separates function, test additions and scope without relaxing strict",
 	}
 });
 
+test("the main is not a fixed model and omitted response identities stay unknown", () => {
+	const trial = new Trial(tasks[0]!);
+	for (const [provider, model] of [["local", "a"], ["local", "b"], ["another", "b"], ["local", "a"], [], ["x", "https://not-a-model"]])
+		trial.observe({type: "message_end", message: {role: "assistant", provider, model, content: []}}, 1);
+	assert.deepEqual(Object.fromEntries(trial.mainModels), {"local/a": 2, "local/b": 1, "another/b": 1});
+	assert.equal(trial.unidentifiedReplies, 2);
+	assert.equal(trial.reported, 0);
+	assert.equal(trial.requests, 6);
+});
+
 test("a settlement grade is not proof of an explanation, mutation coverage or a model run", async () => {
 	const task = natural.find(t => t.id === "v08")!;
 	const files = applied(found(task), oracles.v08!.right.files);
@@ -316,6 +326,9 @@ test("a settlement grade is not proof of an explanation, mutation coverage or a 
 		const { quality, problems } = await evaluate(task, files, answer);
 		assert.deepEqual(problems, [], "retain the historical grade");
 		assert.equal(quality.explanation, "needs_review");
+		assert.equal(fulfillment(task.id, true, null), "suite_unconfirmed");
+		assert.equal(fulfillment(task.id, true, 500), "needs_review");
+		assert.equal(fulfillment(task.id, false, 500), "failed");
 		assert.equal(quality.functional, true);
 		assert.deepEqual(quality.catchesOriginal, {usage: true, fees: true, rates: true});
 	}
@@ -336,6 +349,7 @@ test("settlement evidence requires the actual incident lines, and a passing test
 	assert.deepEqual([...trial.incidents()], []);
 	read(task.files["logs/batch/89.log"]!);
 	assert.equal([...trial.incidents()].length, 3);
+	assert.equal(trial.firstEvidenceMs(), 10);
 	const reference = applied(found(task), oracles.v08!.right.files);
 	const empty = { ...reference, "packages/usage/edge.test.mjs": "" };
 	assert.deepEqual(await grade(task, empty, "회귀 검사"), ["contract:usage-mutation"]);
@@ -393,6 +407,10 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		assert.equal(trial.suite().verifiedMs, null);
 		end(green, 0);
 		assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
+		for (const task of ["v05", "v06", "v07"]) {
+			assert.equal(fulfillment(task, true, null), "suite_unconfirmed");
+			assert.equal(fulfillment(task, true, trial.suite().verifiedMs), "graded");
+		}
 		writeFileSync(file, "edited");
 		assert.equal(trial.suite().verifiedMs, null);
 		writeFileSync(file, "during");

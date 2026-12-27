@@ -428,7 +428,7 @@ test("Pi only receives a deferred result and hands off workers on the requesting
 
 test("a manual compaction immediately after resume has its own receipt, not the last prompt's", async () => {
 	const r = rig();
-	const { requests, close } = await model(r.home, () => "short reply", undefined,
+	const { requests, close } = await model(r.home, () => "short reply", {local: ["local", "other"]},
 		{ prompt_tokens: 300, completion_tokens: 17, total_tokens: 317 });
 	writeFileSync(join(r.home, ".pi/agent/settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 64 } }));
 	const args = ["--session-dir", join(r.home, "sessions"), "--model", "local/local"];
@@ -444,6 +444,8 @@ test("a manual compaction immediately after resume has its own receipt, not the 
 		pi = start(r.repo, ...args, "--continue");
 		pi.send({ type: "compact", id: "after-resume" });
 		await pi.until(/"id":"after-resume"[^\n]*"success":true/);
+		pi.send({ type: "set_model", id: "switch", provider: "local", modelId: "other" });
+		await pi.until(/"id":"switch"[^\n]*"success":true/);
 		pi.send({ type: "prompt", message: "next" });
 		await pi.until(/"type":"agent_settled"/);
 		const turns = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.row === "turn");
@@ -451,6 +453,9 @@ test("a manual compaction immediately after resume has its own receipt, not the 
 		assert.equal(turns.length, 4);
 		assert.equal(new Set(turns.map(row => row.request_root)).size, 4);
 		assert.equal(turns[2].compaction, true);
+		assert.deepEqual(requests.map(r => r.model), ["local", "local", "local", "other"]);
+		// The saved compaction entry has no model. Don't borrow either adjacent one.
+		assert.deepEqual(turns.map(t => t.model), ["local/local", "local/local", null, "local/other"]);
 		assert.equal(turns[2].usage.input_tokens, 300);
 		assert.equal(turns[2].usage.output_tokens, 17);
 		assert.equal(turns[3].initial, true);
