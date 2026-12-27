@@ -310,6 +310,67 @@ test("t31 separates function, test additions and scope without relaxing strict",
 	}
 });
 
+test("repairs, a forecast and a submitted test are distinct even when the first hidden check fails", async () => {
+	for (const id of ["v05", "v06", "v07", "v08"]) {
+		const task = natural.find(t => t.id === id)!;
+		const before = found(task);
+		const right = oracles[id]!.right;
+		const fixed = applied(before, right.files);
+		for (const path of Object.keys(fixed)) if (path.endsWith(".test.mjs")) delete fixed[path];
+		const names = id === "v08" ? ["usage", "fees", "rates"] : id === "v05" ? ["cart", "billing", "comments"] : ["cart", "billing"];
+		const noTests = await evaluate(task, fixed, right.answer ?? "");
+		assert.equal(noTests.quality.functional, true, id);
+		assert.deepEqual(noTests.quality.repairs, Object.fromEntries(names.map(n => [n, true])));
+		assert.equal(noTests.quality.newTests, 0);
+		assert.equal(noTests.problems.length, 1, "submission still fails strict");
+		assert.equal(noTests.quality.forecastMention, id === "v06" ? true : null);
+		const broken = { ...fixed };
+		for (const name of names.filter((_, i) => i !== 1)) {
+			const path = id === "v08" ? `packages/${name}/index.mjs` : `src/${name}.mjs`;
+			broken[path] = before[path]!;
+		}
+		const result = await evaluate(task, broken, "");
+		assert.equal(result.problems.length, 1, "retain just the first historical failure");
+		if (id === "v08") assert.deepEqual(result.problems, ["contract:usage"]);
+		assert.deepEqual(result.quality.repairs, Object.fromEntries(names.map((n, i) => [n, i === 1])));
+		assert.equal(result.quality.functional, false);
+		assert.equal(result.quality.forecastMention, id === "v06" ? false : null);
+	}
+	const task = natural.find(t => t.id === "v06")!;
+	const wrong = await evaluate(task, applied(found(task), oracles.v06!.right.files), "예측 실패");
+	assert.equal(wrong.quality.functional, true);
+	assert.equal(wrong.quality.forecastMention, false);
+	assert.equal(wrong.quality.hidden, false);
+	assert.deepEqual(wrong.quality.catchesOriginal, { cart: true, billing: true });
+});
+
+test("an isolated forecast number is not a substring or a report verdict", async () => {
+	const task = natural.find(t => t.id === "v06")!;
+	const files = applied(found(task), oracles.v06!.right.files);
+	for (const [answer, mention, strict] of [
+		["1,360,175,392", false, true], ["360,175,392,000", false, true],
+		["-360175392", false, true], ["360175392.55", false, true],
+		["360,175392", false, true], ["360,175,392 is wrong.", true, true],
+		[". ".repeat(2000) + "360175392일", true, false],
+	] as const) {
+		const {quality, problems} = await evaluate(task, files, answer);
+		assert.equal(quality.forecastMention, mention);
+		assert.equal(problems.length === 0, strict);
+		assert.equal(fulfillment(quality, strict, 100), strict ? "needs_review" : "failed");
+	}
+});
+
+test("an interrupted repair probe is unknown, not a wrong answer", async () => {
+	const task = natural.find(t => t.id === "v07")!;
+	const files = applied(found(task), oracles.v07!.right.files);
+	files["src/cart.mjs"] = `console.log("x".repeat(2**21));\n` + files["src/cart.mjs"];
+	const {quality, problems} = await evaluate(task, files, "");
+	assert.equal(problems.length, 1);
+	assert.deepEqual(quality.repairs, {cart:null, billing:true});
+	assert.equal(quality.functional, null);
+	assert.equal(quality.hidden, false);
+});
+
 test("an added but empty order suite cannot earn regression credit", async () => {
 	for (const id of ["v05", "v06", "v07"]) {
 		const task = natural.find(t => t.id === id)!;
