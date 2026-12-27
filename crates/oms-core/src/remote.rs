@@ -31,7 +31,7 @@ use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn
 pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
 pub use fetch::{Collected, fetch, file, kept, results};
-pub(crate) use fetch::{collection_ms, required_text};
+pub(crate) use fetch::{collection, required_text};
 pub use records::{forget, load, records};
 use records::{prune, save};
 pub(crate) use transport::Contact;
@@ -76,6 +76,9 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkout_place: Option<String>,
     pub command: String,
+    /// Controller wall clock on entry, before policy checks and snapshotting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_ms: Option<i64>,
     pub started_at: i64,
     /// Break ties among runs the controller launched during the same second.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -545,6 +548,7 @@ pub async fn start(
     asked: &Asked<'_>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<Record> {
+    let requested = crate::millis();
     if asked.optional_steps.len() > 32 || (!asked.optional_steps.is_empty() && !asked.submit) {
         return Err(Failure::invalid(
             "at most 32 optional step indices, only for Slurm",
@@ -718,6 +722,7 @@ pub async fn start(
             .filter(|key| *key != place),
         place,
         command: scrub::command(asked.command),
+        requested_ms: Some(requested),
         started_at: started / 1000,
         started_ms: Some(started),
         seen_at: started / 1000,

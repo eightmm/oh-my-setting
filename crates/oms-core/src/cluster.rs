@@ -712,6 +712,8 @@ pub struct Timing {
     pub collection_secs: Option<i64>,
     /// Five measured phases of this example, not wall time or verification.
     pub phase_sum_secs: Option<i64>,
+    /// Controller wall time, including waits and retries. Not a sixth phase.
+    pub through_collection_ms: Option<u64>,
     pub example: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     latest_failure: Option<FailedExample>,
@@ -735,6 +737,7 @@ struct History {
     execution: Range,
     collection: Range,
     phase_sum: Range,
+    through_collection: Range,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -798,7 +801,37 @@ impl Timing {
             let exact = |ms: &u64| *ms < 1 << 53;
             timing.preparation_ms = r.preparation_ms.filter(exact);
             timing.transfer_ms = r.transfer_ms.filter(exact);
-            timing.collection_ms = remote::collection_ms(store, r).filter(exact);
+            if let Some(receipt) = remote::collection(store, r) {
+                timing.collection_ms = receipt.collection_ms.filter(exact);
+                // Never subtract a remote or scheduler timestamp. Use one
+                // controller's endpoints even across attach and recovery.
+                timing.through_collection_ms = (|| {
+                    let (from, at, to) = (r.requested_ms?, r.started_ms?, receipt.completed_ms?);
+                    if from <= 0
+                        || from > at
+                        || at > to
+                        || to > crate::millis()
+                        || at / 1000 != r.started_at
+                        || r.slurm.is_some() && r.attempt().is_none_or(|t| t <= 0)
+                    {
+                        return None;
+                    }
+                    let before = from.abs_diff(at);
+                    let after = at.abs_diff(to);
+                    // Detect impossible backwards clock steps. The independent
+                    // duration clocks are monotonic and each is rounded down.
+                    if r.preparation_ms.unwrap_or(0) > before
+                        || r.transfer_ms
+                            .unwrap_or(0)
+                            .checked_add(timing.collection_ms?)?
+                            > after
+                    {
+                        return None;
+                    }
+                    Some(from.abs_diff(to))
+                })()
+                .filter(exact);
+            }
             timing.preparation_secs = timing.preparation_ms.map(seconds);
             timing.transfer_secs = timing.transfer_ms.map(seconds);
             timing.collection_secs = timing.collection_ms.map(seconds);
@@ -893,8 +926,14 @@ impl Timing {
             format!("latest {} {why}; ", f.id)
         });
         format!(
-            "{warning}{sample}, {basis}, not a prediction: {}",
-            parts.join(", ")
+            "{warning}{sample}, {basis}, not a prediction: {}; {}",
+            parts.join(", "),
+            phase(
+                "request to collection",
+                self.through_collection_ms.map(seconds),
+                self.through_collection_ms,
+                h.map(|v| &v.through_collection)
+            )
         )
     }
 
@@ -934,6 +973,7 @@ impl Timing {
             execution: Range::seconds(samples().filter_map(|t| t.execution_secs)),
             collection: Range::millis(samples().filter_map(|t| t.collection_ms)),
             phase_sum: Range::seconds(samples().filter_map(|t| t.phase_sum_secs)),
+            through_collection: Range::millis(samples().filter_map(|t| t.through_collection_ms)),
         })
     }
 

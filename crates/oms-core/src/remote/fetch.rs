@@ -125,6 +125,9 @@ pub struct Manifest {
     /// Last complete automatic collection, including retries within this call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection_ms: Option<u64>,
+    /// Controller wall clock at that same collection, not the remote file time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_ms: Option<i64>,
     pub files: Vec<Row>,
 }
 
@@ -302,6 +305,7 @@ impl Files {
             later_runs: Vec::new(),
             collected: Collected::None,
             collection_ms: None,
+            completed_ms: None,
             files: Vec::new(),
         };
         let aside = to.with_extension("part");
@@ -316,6 +320,7 @@ impl Files {
         }
         manifest.collected = old.as_ref().map_or(Collected::None, |m| m.collected);
         manifest.collection_ms = old.as_ref().and_then(|m| m.collection_ms);
+        manifest.completed_ms = old.as_ref().and_then(|m| m.completed_ms);
         let rows = old.into_iter().flat_map(|m| m.files);
         let rows: BTreeMap<_, _> = rows.map(|r| (r.from.clone(), r)).collect();
         let (mut parts, mut serial) = (BTreeMap::new(), 0);
@@ -690,13 +695,12 @@ fn manifest_at(to: &Path) -> Option<Manifest> {
 }
 
 /// Historical evidence for this exact attempt, not proof the files remain here.
-pub(crate) fn collection_ms(store: &Store, record: &Record) -> Option<u64> {
+pub(crate) fn collection(store: &Store, record: &Record) -> Option<Manifest> {
     if record.results.is_empty() {
         return None;
     }
-    let m = manifest_at(&directory(store, record).0)?;
-    m.collection_ms
-        .filter(|_| m.collected == Collected::Complete && m.belongs_to(record))
+    manifest_at(&directory(store, record).0)
+        .filter(|m| m.collected == Collected::Complete && m.belongs_to(record))
 }
 
 /// In how many seconds the named results of a run that has ended may be tried again by
@@ -1340,6 +1344,7 @@ async fn bring(
     let collected = by_itself.is_some() && files.manifest.collected == Collected::Complete;
     if collected {
         files.manifest.collection_ms = began_collecting.elapsed().as_millis().try_into().ok();
+        files.manifest.completed_ms = Some(crate::millis());
     }
     files.save()?;
     if collected
