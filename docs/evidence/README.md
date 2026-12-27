@@ -484,6 +484,14 @@ controller RSS; sweep elapsed time includes the Python client.
 [Restart guard](paging-integrated.jsonl) repeats the page and sweep pairs
 with `c7e57d2d4277`, including the first-admission changes in #1201.
 
+[Scheduler pressure](scheduler-pressure.jsonl) repeats and extends the
+conditions below on `ec2726313b78` and `dc8293c5a128`. Seven repetitions of
+25 conditions per build plus named and local-only timeouts. The `same_without_pid`
+case changes label order and adds a `pid`; it still identifies the same
+scheduler. `aggregate_only` substitutes an unlabeled zero for one engine's
+positive sample. It does not confirm recovery of that engine. Counts and
+latencies use the same definitions as below.
+
 [Pressure](pressure-confirm.jsonl) is a separate comparison of `d06e7e39d52b`
 and `05806812851c`, debug CLI RPC, synthetic Pi catalog, loopback `/metrics`
 and fake Pi and Codex. A successful local fixture run preceded 12 automatic
@@ -510,6 +518,26 @@ for a time already past) was deferred before submission. We stopped after
 nine other pairs, when two misses already precluded 20/21. No timer or
 worker launched. The submitted prompts were Korean; the English block was
 not reached.
+
+## Goal wording with an experimental file projection
+
+[Development](criteria-dev.jsonl) and [fresh selection](criteria-fresh.jsonl)
+used real Astra in Pi RPC, disposable Git, workers disabled. The second set
+was independently drafted after freezing `cfc40461ad41`: seven requests
+in Korean, seven English, seven Korean; some mentioned files, all goal
+requests gave commands. Allow at most three searches, then one correct
+proposal with its expected action where applicable. Stop before any other
+tool runs. Multiple proposals fail. `ms` includes launch; `missing` counts
+replies without usage and makes the cell totals null, not zero.
+
+[Simple](criteria-simple.jsonl) covers just the simple slice of the B8
+plan, 36 cells in a separate experimental ledger. `first` and `later`
+partition main input. `ms` is settlement; `wall_ms` includes process shutdown
+but stops before grading and fixture cleanup. [Successive prompts](criteria-multi.jsonl) used one session per
+arm and three read-only questions (Korean twice then English), requiring
+an exact answer from each synthetic file. `ms` runs from prompt to settled.
+`uncached` excludes cache reads; p95 is nearest rank. These aren't extra
+cells of the final matrix.
 
 ## Reusing a reported location
 

@@ -1557,6 +1557,31 @@ After nine pairs the candidate had 7 correct and the baseline 6. We stopped
 rather than retry or change the scoring. The six o'clock reminder was
 already in the past when testing started, so it was not submitted.
 
+Another experiment, `cfc40461ad41`, explained a goal's command and
+criteria in the deferred tool. It kept the explicit-file projection.
+[Development](evidence/criteria-dev.jsonl) scored 19/21 → 21/21 and a
+[new set](evidence/criteria-fresh.jsonl) 18/21 → 21/21. The new goal
+requests named their check commands; this doesn't resolve the earlier
+misses on requests without one. One baseline response had no token report.
+These tests stopped at a proposed action, not a finished task.
+
+[Simple work](evidence/criteria-simple.jsonl) was strict 12/12 in all
+three arms with no workers. The paired median input ratio to native fell
+from **1.500 to 1.095**, but five of twelve pairs still exceeded 1.10.
+The candidate kept the full prefix on all three `t09` repetitions.
+
+| Simple, Astra | Input | Outside read cache | Output | Requests | Settled total / p95 (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Native | 60,683 | 18,127 | 1,997 | 44 | 128.603 / 16.680 |
+| `f65c351f05a9` | 87,979 | 20,997 | 1,718 | 43 | 124.589 / 20.661 |
+| `cfc40461ad41` | 75,838 | 21,315 | 1,995 | 45 | 128.217 / 17.643 |
+
+[Three successive file questions](evidence/criteria-multi.jsonl) cost
+7,611 / 11,595 / 8,313 input with six replies per arm and all answers
+correct. The median gate alone masks extra calls and a higher uncached
+subtotal in the simple comparison. The projection also relied on language
+and filenames to guess which arguments to show. It is not the default.
+
 A [delayed-core test](evidence/late-bash.csv) on Pi 1.10 and 1.12 found
 another way to change the prefix. On `f65c351f05a9` a late reply added the
 bash background parameter between two reads, without its waiting rules.
@@ -1768,6 +1793,16 @@ the controlled load in 49/84 cases before and 84/84 after. Each arm made
 or local-only request never spilled to another provider. These are real
 OMS dispatches between **fake** CLIs with synthetic loopback metrics, not
 an experiment on a busy GPU. The four-worker limit was unchanged.
+
+[Scheduler changes](evidence/scheduler-pressure.jsonl) exposed another
+false recovery. An idle engine B could clear engine A's queue if A stopped
+reporting. The second scrape must now include the same gauge, engine and
+model for each positive signal. We kept the prior 12 conditions and added
+13 including reordered labels, missing hot and cold engines, stale samples
+and different model names. Automatic dispatch matched 119/175 → 175/175,
+with 336 reads per arm and a median confirmation gap of 151.85 → 151.88 ms.
+This cannot distinguish servers behind one address using identical labels,
+or tell which physical device served an engine.
 
 [Two-engine replay](evidence/engine-reset.jsonl), `oms models --try … --load`:
 one engine's generated count fell from 50 to 1 while the other's rose from
