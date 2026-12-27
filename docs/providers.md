@@ -649,13 +649,13 @@ the original, command results, verification requirements or readiness to apply.
 ## How one is chosen
 
 Pi can ask for another agent at any step. The background command receipt
-suggests using the wait for independent work. After a command or agent call
-fails, an agent call has live work or budget information to report, or the
-main model sees three distinct paths through reads or search matches,
-OMS adds a short update to Pi's next step. A file listing alone is not evidence
-of independent work. Shell search matches need not include line numbers. It lists up to six live run IDs
-and actions on this branch. Each kind of update appears at most once per
-request. It uses the existing tool results and Pi's turn boundary, asks for
+suggests using the wait for independent work. After a command fails or an
+agent tool returns, OMS can show the remaining admission budget and up to
+six live run IDs, actions and states on this branch. It skips empty or
+unchanged updates and shows at most six updates per request. Reads, listings
+and search matches are not evidence of independent work. Pi already sees
+the results: OMS neither parses paths nor repeats diagnostics as instructions.
+It uses the existing tool results and Pi's turn boundary, asks for
 no extra turn, and starts no worker itself. Choosing to continue alone,
 change instructions, cancel, or delegate newly discovered work stays with
 the main model.

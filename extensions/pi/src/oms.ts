@@ -1,7 +1,6 @@
 // Pi tools, commands and status for the OMS core. Nothing runs until a tool
 // or command needs it, and no policy is decided here.
 import { createHash } from "node:crypto";
-import { resolve } from "node:path";
 import { type AgentToolResult, defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
@@ -881,13 +880,13 @@ export default function oms(pi: ExtensionAPI): void {
 
 	// On an already necessary next turn, show what can be reconsidered. Never
 	// request a turn, include worker text or ask for another status poll here.
-	const opened = new Set<string>();
-	let searchHits = false;
-	const mentioned = new Set<string>();
+	let progressRoot: string | undefined;
+	let lastUpdate: string | undefined;
+	let updates = 0;
 	function reset() {
-		opened.clear();
-		searchHits = false;
-		mentioned.clear();
+		progressRoot = usage.root();
+		lastUpdate = undefined;
+		updates = 0;
 	}
 	pi.on("session_tree", reset);
 	pi.on("before_agent_start", ({ messageType }) => {
@@ -895,46 +894,24 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	pi.on("turn_end", ({ message, toolResults, entries, outcome }, ctx) => {
 		if (outcome !== "completed" || !toolResults?.length || message.role !== "assistant" || ctx.signal?.aborted) return;
-		const successful = new Set(toolResults.filter((r) => !r.isError).map((r) => r.toolCallId));
-		for (const call of message.content) {
-			if (opened.size === 3) break;
-			if (call.type !== "toolCall" || call.name !== "read" || !successful.has(call.id)) continue;
-			const path = call.arguments.path;
-			// Lexical aliases across read and search are not new evidence.
-			if (typeof path === "string" && path.length <= 512) opened.add(resolve(ctx.cwd, path));
-		}
-		// Native search and shell output often identify the affected files in
-		// one call. Count distinct paths only; never interpolate tool output.
-		for (const result of toolResults) {
-			if (opened.size === 3) break;
-			if (result.isError || !["grep", "bash"].includes(result.toolName)) continue;
-			const part = result.content[0];
-			if (part?.type !== "text") continue;
-			// A directory listing alone says nothing about the work. rg piped
-			// to a non-terminal usually omits line numbers but still gives path:match.
-			for (const [, path] of part.text.slice(0, 8192).matchAll(/^(?:\.\/)?([\w./+-]{1,384}\.\w{1,16}):(?=.)/gm)) {
-				if (!path) continue;
-				searchHits = true;
-				opened.add(resolve(ctx.cwd, path));
-				if (opened.size === 3) break;
-			}
-		}
-		const reason = toolResults.some((r) => r.isError && ["bash", "oms_agents", "oms_team"].includes(r.toolName)) ? "A command or agent call failed"
-			: toolResults.some((r) => r.toolName === "oms_agents" || r.toolName === "oms_team") ? "Agent update"
-			: opened.size === 3 ? (searchHits ? "Several paths surfaced" : "Several files inspected") : undefined;
-		if (!reason || mentioned.has(reason)) return;
-		mentioned.add(reason);
+		// The result itself carries the evidence. Add only state Pi did not
+		// already see, not an interpretation of paths, source or diagnostics.
+		if (!toolResults.some(r => r.toolName === "oms_agents" || r.toolName === "oms_team" || (r.toolName === "bash" && r.isError))) return;
+		if (progressRoot !== usage.root()) reset(); // queued follow-up
+		if (updates >= 6) return;
 		const running = onBranch(ctx.sessionManager.getSessionId());
 		const budget = usage.budget();
-		if (reason === "Agent update" && !budget && !running.length) return;
-		const names = running.slice(0, 6).map((r) => `${r.id} ${r.action}`);
+		if (!budget && !running.length) return;
+		const names = running.slice(0, 6).map((r) => `${r.id} ${r.action} ${r.status}`);
 		const active = names.length ? ` Running here: ${names.join(", ")}${running.length > names.length ? "…" : ""}.` : "";
+		const content = `Agent update.${active}${budget ? " " + budget : ""}`;
+		if (lastUpdate === content) return;
+		lastUpdate = content;
+		updates++;
 		return {
 			entries: [...entries, {
 				type: "custom_message", customType: "oms-progress", display: false,
-				content: `${reason}.${active}${budget ? " " + budget : ""}` + (running.length
-					? " Avoid duplicate work. Redirect or cancel if scope changed."
-					: reason === "Agent update" ? "" : " For substantial independent work, oms_agents(background:true) can investigate while you work. If a quick fix beats setup and review, continue directly."),
+				content,
 			}],
 		};
 	});
