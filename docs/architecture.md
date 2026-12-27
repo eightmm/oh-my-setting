@@ -712,6 +712,16 @@ verification are views of worker usage, not extra rows to add to its total.
 An admission can reserve estimated tokens before measured usage arrives.
 It doesn't cap the main model or terminate a running worker.
 
+Pi persists the tool-requesting assistant message before executing tools, but
+`turn_end` runs **after** those tools. For a token or elapsed-time threshold
+the core advertises `meter_before_workers`. With a linked request, Pi records
+the requesting reply before it submits an agent or group. Parallel calls share
+one write. If the entry can't be identified or the write isn't confirmed, the
+extension doesn't start those workers. It reads the remaining budget after the
+tools instead of appending the same turn again. Other replies still use
+`turn_end`. No additional model request is involved. Older cores keep the
+previous order and can miss the requesting reply at admission.
+
 Before replacing the previous runs log, the writer records the IDs of
 requests losing a turn, admission, attempt or run in `usage/rotated-roots`
 under the append lock. This private file keeps at most 63,550 distinct IDs
@@ -1778,7 +1788,8 @@ type `/reload` once they have finished.
 | `history.show` | `cwd`, `id` of a change or run, `files` | `files`, `left_out`, diff `text` |
 | `history.undo` | as `history.show`, `forward`, `dry_run`, `session`, optional `expected_tree` | the new `entry` and `new_modes`, or `conflicts` and no change; a dry run can return `review` if a checked batch is no longer covered |
 | `goal.get` | `session`, optional `cwd` | its `goal` or null; `elsewhere` if another session in that directory has an active goal touched in the past day |
-| `usage.turn` | `request_root` and turn `id` (32 hex digits each), `started_ms`, `finished_ms`, `model`, optional `compaction` and Pi `usage` counts, `from_result` for non-compaction turns if `initialize` advertises `turn_origin` | `recorded`, optional `budget` for new starts. Repeated IDs in one request count once. |
+| `usage.turn` | `request_root` and turn `id` (32 hex digits each), `started_ms`, `finished_ms`, `model`, optional `compaction` and Pi `usage` counts. For normal replies, `from_result` with `turn_origin`, `initial` with `turn_position`, `defer_budget` with `meter_before_workers`. | `recorded`, optional `budget` for new starts unless deferred. Repeated IDs in one request count once. |
+| `usage.budget` | `id` (request root) | Remaining admission `budget` or null without limits; read only. |
 | `usage.summary` | `since_secs` (a week by default, at most 90 days), `by` (`provider`, `login`, `model`, `route`, `action`), optional `request_root` | `summary` of ended agent runs and plan readings, and `text` for a reader. With an ID, `summary.request` also covers the retained request independently of the group window. |
 | `goal.update` | `session`, `op` (`start`, `update`, `pause`, `resume` with `model` when the model asks, `stop`, `clear` with `model` and `asked` when the user began the turn, `move`, `settle` with the check's `run`) and its fields | the `goal` after it, and `next`: `none`, `continue`, `met`, `capped`, `stopped` |
 | `memory.recall` | `cwd`, `query` (only the notes it matches) or `prefer` (those it matches first, then the rest; an older core ignores it), `obsolete`, `limit` | the notes seen from `cwd` as `entries`, closest first, `assessments` by returned ID (absent on older cores), and a `text` line for each that fits |

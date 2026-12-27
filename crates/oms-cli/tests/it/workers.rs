@@ -188,6 +188,11 @@ fn every_method_and_notification_keeps_its_contract() {
         if method == "initialize" {
             assert_eq!(reply["accounts_only"], true);
             assert_eq!(reply["route_pages"], true);
+            assert_eq!(reply["meter_before_workers"], false);
+        }
+        if method == "usage.budget" {
+            assert!(reply["budget"].is_null());
+            assert!(c.call(method, json!({"id":"not-a-request"})).is_err());
         }
         if method == "providers.list" {
             assert_eq!(keys(&reply["providers"][0]), names(&contract["provider"]));

@@ -105,6 +105,29 @@ test("the reply requesting a worker counts before admission, once even for paral
 	}
 });
 
+test("parallel workers cannot pass an unconfirmed early usage write", async () => {
+	const r = rig();
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\nseconds = 60\n");
+	mkdirSync(join(r.home, ".local/state/oms/usage/runs.jsonl"), { recursive: true });
+	const { requests, close } = await model(r.home, n => n === 1 ? [
+		["oms_agents", { action: "ask", task: "one", provider: "codex" }],
+		["oms_agents", { action: "ask", task: "two", provider: "claude" }],
+	] : "done");
+	const session = start(r.repo, "--model", "local/local");
+	try {
+		session.send({ type: "prompt", message: "check two things" });
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(requests.length, 2);
+		assert.equal(JSON.stringify(requests[1].messages).match(/could not confirm usage for this request/g)?.length, 2);
+		assert.equal(r.calls().length, 0);
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("without bash the first worker, steering and queued follow-up are charged to the right prompts", async () => {
 	const r = rig();
 	const first = Promise.withResolvers<void>();
@@ -761,9 +784,8 @@ test("the real Pi's turns are recorded, and its agent loop undoes one", async ()
 	}
 });
 
-test("a late core adds bash background and its rules together, not between reads", async () => {
-	const r = rig();
-	const slow = join(r.home, "core"), go = join(r.home, "go");
+function delayedCore(home: string) {
+	const slow = join(home, "core"), go = join(home, "go");
 	writeFileSync(slow, `#!/bin/sh
 		for n in $(seq 200); do
 			if [ -f "$HOME/go" ]; then exec "${binary}" "$@"; fi
@@ -771,9 +793,35 @@ test("a late core adds bash background and its rules together, not between reads
 		done
 		exit 1\n`, { mode: 0o755 });
 	process.env.OMS_BIN = slow;
+	return () => writeFileSync(go, "");
+}
+
+test("a late handshake cannot drop the root or skip the first worker's budget", async () => {
+	const r = rig();
+	const release = delayedCore(r.home);
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\ntokens = 100\n");
+	const { requests, close } = await model(r.home, turn => turn === 1 ?
+		[["oms_agents", { action: "ask", provider: "codex", task: "check" }]] : "done", undefined,
+		{ prompt_tokens: 90, completion_tokens: 10, total_tokens: 100 });
+	const session = start(r.repo, "--model", "local/local", "--tools", "read,oms_agents");
+	try {
+		session.send({ type: "prompt", message: "check" });
+		await session.until(/"type":"tool_execution_start"/);
+		release();
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(r.calls().length, 0, "the worker must wait for the handshake before taking its root");
+		assert.equal(requests.length, 2);
+		assert.match(JSON.stringify(requests[1].messages), /0 tokens/);
+	} finally { await session.stop(); close(); await r.close(); }
+});
+
+test("a late core adds bash background and its rules together, not between reads", async () => {
+	const r = rig();
+	const release = delayedCore(r.home);
 	const { requests, close } = await model(r.home, async turn => {
 		if (turn === 1) {
-			writeFileSync(go, "");
+			release();
 			await until("late core", () => existsSync(join(r.home, ".local/state/oms")));
 		}
 		if (turn <= 2) return [["read", { path: "a.txt" }]];

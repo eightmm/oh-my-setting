@@ -89,9 +89,17 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	}
 	// Pi persists the assistant before tools execute, but turn_end follows
 	// *all* the tools. Share one write across parallel worker requests.
-	async function beforeWorker(ctx: ExtensionContext, call: string) {
+	async function beforeWorker(ctx: ExtensionContext, call: string, original: string | undefined) {
+		// turn_start bounds its wait so ordinary replies can proceed. A start
+		// already needs the connection: finish negotiating before taking its ID.
+		const request = original ?? current;
+		if (request) {
+			await core.policy();
+			if (!core.started) throw new Error(core.problem ?? "No worker started: OMS is unavailable.");
+		}
 		const owner = root();
-		if (!core.meterBeforeWorkers || !owner) return;
+		if (request !== current || (original && original !== owner)) throw new Error("No worker started: the request changed.");
+		if (!core.meterBeforeWorkers || !owner) return owner;
 		if (!early) {
 			const session = ctx.sessionManager;
 			let entry = session.getLeafEntry();
@@ -108,6 +116,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		}
 		if (early.root !== owner || !await early.recorded || root() !== owner)
 			throw new Error("No worker started: could not confirm usage for this request.");
+		return owner;
 	}
 	pi.on("turn_start", async ({ timestamp }) => {
 		early = undefined;

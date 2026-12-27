@@ -194,6 +194,7 @@ pub(crate) fn turn(
 /// what remains after the tools finish. No second usage row is needed.
 pub(crate) fn budget(store: &Store, root: &str, limits: RequestLimits) -> Result<Option<String>> {
     if limits == RequestLimits::default() {
+        validate(root)?;
         return Ok(None);
     }
     let summary = read(store, root)?;

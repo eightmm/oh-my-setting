@@ -667,7 +667,7 @@ export default function oms(pi: ExtensionAPI): void {
 			}
 			const told = request.reply_to ? undefined : await tell(request, call);
 			if (told) return reply(told, live.get(id as string));
-			await usage.beforeWorker(ctx, call);
+			request.request_root = await usage.beforeWorker(ctx, call, request.request_root);
 			signal?.throwIfAborted();
 			const receipt = await ticket(core, ctx, call, leaf, !!detached);
 			const { run: started, duplicate } = await consent.start(ctx, request, (req) => start({ ...req, ...receipt }), signal);
@@ -799,10 +799,10 @@ export default function oms(pi: ExtensionAPI): void {
 			return value !== undefined && value !== false && !(Array.isArray(value) && !value.length);
 		});
 		if (stray.length) throw new Error(`${action} takes no ${stray.join(", ")}.`);
-		await usage.beforeWorker(ctx, call);
-		signal?.throwIfAborted();
 		const leaf = ctx.sessionManager.getLeafId?.() ?? null;
 		const failed = unconfirmed(ctx, leaf);
+		request.request_root = await usage.beforeWorker(ctx, call, request.request_root);
+		signal?.throwIfAborted();
 		const receipt = await ticket(core, ctx, call, leaf, !!detached);
 		const started =
 			action === "independent"

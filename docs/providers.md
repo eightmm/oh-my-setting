@@ -609,7 +609,12 @@ that already started still has to pass the retry check. This cannot recover
 lost attempt counts. A retry limit counts additional attempts
 on the same run, excluding providers skipped before starting. Main and worker
 tokens include cached input. The clock starts at the earliest recorded turn
-or admission. Progress updates show the remaining allowance.
+or admission. With a compatible core and a token or time threshold, the
+extension records the assistant reply requesting a worker **before** the
+start, not just after the worker returns. This includes a group or multiple
+calls in one reply. The main model may already have spent the allowance.
+Progress updates show what remains after the tools; they are not a guarantee
+that the next start will be admitted.
 
 With a request token limit, the core also reserves an estimate before each
 start. It uses the median reported input plus output of whole runs over the

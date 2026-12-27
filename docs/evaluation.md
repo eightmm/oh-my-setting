@@ -1518,6 +1518,22 @@ The follow-up tests require that reported subtotal and one missing attempt,
 not a claim that the failed attempt cost nothing. A worker reporting only 11
 output tokens cannot start another worker under an 11-token budget.
 
+[Before-worker accounting](evidence/turn-admission.jsonl) reproduced a timing
+hole on Pi 1.10 and 1.12. A reply reporting 90 input and 10 output could start
+two workers under a 100-token limit: Pi's turn ended only **after** its tools.
+The same problem occurred with a group and after a previous 100-token reply
+under a 200-token limit. Across 24 cases per build, `95efeec80b56` admitted
+36 extra fake calls. `603fcfe0a4d3` admitted none of those and all 12 allowed
+calls. Both recorded exactly 54 replies. With 200 tokens for the first reply
+and two 15-token workers, the following prompt correctly showed zero worker
+places and 70 tokens left. The early path splits one write-and-read RPC into
+a write before launch and a read after tools, not two ledger entries. A
+separate broken-ledger regression blocked both parallel starts. Delaying the
+handshake until tool execution exposed one more uncharged start. The combined
+fix waits for negotiation before taking the request ID and anchors the group
+to the branch from before that wait. The 48 trials predate these follow-ups.
+This is an admission check, not a hard cap on main-model or in-flight usage.
+
 [Direct reservation timings](evidence/reserve.jsonl) separate the locked
 admission step from provider work. On 1,304 local accounting rows, p50/p95
 went from 0.105/0.227 ms at `f65c351f05a9` to 0.127/0.227 at `446dda3adcb0`.

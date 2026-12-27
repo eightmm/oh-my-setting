@@ -311,6 +311,15 @@ CLI. Each turn was submitted twice with one ID; the measurements are request
 subtotals after restart. `correct` compares both input and output to the case
 oracle. Read the integer boundary values with a lossless JSON parser.
 
+[Before-worker accounting](turn-admission.jsonl) uses real Pi RPC with a
+loopback model reporting 90 prompt and 10 completion tokens each time, fake
+workers, and matching debug builds. Two Pi versions × four scenarios × three
+repeats × two arms. Order reverses on the middle repeat. `charged_before_start`
+means the requesting turn precedes every worker ledger entry. Each trial
+checked a single request root, unique turn IDs, the initial marker, token
+counts and actual fake invocations. The final assistant reply is included;
+`settled_ms` is diagnostic, not a production latency comparison.
+
 [Admission timing](reserve.jsonl) directly times `request::reserve` in an
 isolated release test harness added to each source archive, not a live CLI.
 Per condition and build: four warmups and 31 timed fresh request IDs. A first
