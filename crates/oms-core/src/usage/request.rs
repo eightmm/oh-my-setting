@@ -129,7 +129,7 @@ pub(crate) struct Observation {
     usage: Option<serde_json::Value>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct Turn {
     request_root: String,
     id: String,
@@ -201,10 +201,9 @@ pub(crate) fn budget(store: &Store, root: &str, limits: RequestLimits) -> Result
         return Ok(None);
     }
     let summary = read(store, root)?;
-    Ok(Some(if summary.rotated {
-        INCOMPLETE.to_owned()
-    } else {
-        summary.remaining(limits).text()
+    Ok(Some(match summary.unavailable() {
+        Some(reason) => reason.to_owned(),
+        None => summary.remaining(limits).text(),
     }))
 }
 
@@ -348,6 +347,7 @@ pub struct Summary {
     request_root: String,
     /// Positive evidence of lost rows; false is not a completeness guarantee.
     rotated: bool,
+    conflicting_receipts: bool,
     turns: usize,
     compactions: usize,
     pi_total_tokens: Option<u64>,
@@ -470,6 +470,22 @@ fn reported(r: &super::Ran, subtotal: Option<Usage>) -> Usage {
     }
 }
 
+// Turns and attempt receipts are immutable, unlike terminal corrections
+// or Slurm updates. Keep the first retained value for partial reporting.
+fn conflicts<K, V: PartialEq>(
+    entry: std::collections::hash_map::Entry<'_, K, V>,
+    value: V,
+) -> bool {
+    use std::collections::hash_map::Entry;
+    match entry {
+        Entry::Occupied(previous) => previous.get() != &value,
+        Entry::Vacant(slot) => {
+            slot.insert(value);
+            false
+        }
+    }
+}
+
 fn read_locked(store: &Store, root: &str) -> Result<Summary> {
     validate(root)?;
     let mut runs = HashMap::new();
@@ -480,7 +496,8 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
     let mut attempts = HashMap::new();
     let mut admissions = HashMap::new();
     let mut begin = i64::MAX;
-    // Bounded by the two rotating ledger files. Keep the last observation per ID.
+    let mut conflicting_receipts = false;
+    // Bounded by the two rotating ledger files.
     lines(&place(store, "runs.jsonl"), |line| {
         // An escaped hex digit need not appear literally. The shortcut is
         // only a negative filter; always compare the decoded ID below.
@@ -511,7 +528,7 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
                 collections.insert((id, attempt), collection_ms);
             }
             Some(Row::Turn(t)) if t.request_root == root => {
-                turns.insert(t.id.clone(), t);
+                conflicting_receipts |= conflicts(turns.entry(t.id.clone()), t);
             }
             Some(Row::Admission {
                 request_root,
@@ -531,7 +548,8 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
                 endpoint_location,
                 ..
             }) if request_root == root => {
-                attempts.insert((id, number), (usage, endpoint_location));
+                conflicting_receipts |=
+                    conflicts(attempts.entry((id, number)), (usage, endpoint_location));
             }
             _ => {}
         }
@@ -564,6 +582,7 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
     let mut summary = Summary {
         request_root: root.into(),
         rotated: lost,
+        conflicting_receipts,
         pi_total_tokens,
         pi_missing_totals,
         remote_runs: remote.len(),
@@ -686,7 +705,7 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
         // A refused request still waited, but no report was due. Older
         // rows and contradictory evidence are never proof of a refusal.
         if r.budget_denied_before_start
-            && !summary.rotated
+            && summary.unavailable().is_none()
             && !summary.admitted.contains(&r.id)
             && r.started.is_none()
             && r.login.is_empty()
@@ -714,6 +733,14 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
 }
 
 impl Summary {
+    fn unavailable(&self) -> Option<&'static str> {
+        if self.conflicting_receipts {
+            Some("Request budget unavailable: conflicting receipts. No new starts.")
+        } else {
+            self.rotated.then_some(INCOMPLETE)
+        }
+    }
+
     // Admission uses observed amounts, even when one side is incomplete.
     // Saturate here only: overflow cannot give a request a new allowance.
     fn report(&mut self, usage: Option<&Usage>) {
@@ -756,6 +783,11 @@ impl Summary {
         } else {
             ""
         };
+        let conflict = if self.conflicting_receipts {
+            " Conflicting receipts: partial counts use the first retained report."
+        } else {
+            ""
+        };
         let endpoints = if self.attempts == 0 {
             String::new()
         } else {
@@ -765,7 +797,7 @@ impl Summary {
             )
         };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{refused}{remote}{endpoints}{gap}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{refused}{remote}{endpoints}{gap}{conflict}",
             self.request_root,
             self.turns,
             self.workers,
@@ -833,8 +865,8 @@ pub(crate) async fn reserve(
     crate::blocking(move || {
         let _guard = store.hold("usage-runs.lock", "is recording usage")?;
         let mut summary = read_locked(&store, &root)?;
-        if summary.rotated {
-            return Err(Failure::new(FailureKind::LimitReached, INCOMPLETE));
+        if let Some(reason) = summary.unavailable() {
+            return Err(Failure::new(FailureKind::LimitReached, reason));
         }
         summary
             .first_ms

@@ -307,7 +307,7 @@ export class Trial {
 // A refused first admission owes no token report. Require both the run's
 // explicit receipt and matching request accounting before excluding it.
 export function trialTotal(main: {input: number; output: number} | null, workers: ReturnType<Trial["worker"]>[], ledger: ReturnType<typeof accounting>) {
-	if (!main) return null;
+	if (!main || ledger?.summary?.conflicting_receipts || ledger?.summary?.rotated) return null;
 	const total = { input: main.input, output: main.output };
 	let refused = 0;
 	for (const worker of workers) {

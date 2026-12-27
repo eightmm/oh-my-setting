@@ -812,6 +812,78 @@ fn a_torn_ledger_tail_cannot_swallow_the_next_reservation() {
 }
 
 #[test]
+fn a_conflicting_replay_cannot_reopen_a_request_budget() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\ntokens = 20\n");
+    let root = "a".repeat(32);
+    let args = json!({"request_root":root,"provider":"codex"});
+    let now = oms_core::millis();
+    let full = json!({"request_root":root, "id":"b".repeat(32), "model":"pi/test", "initial":true,
+        "started_ms":now, "finished_ms":now, "usage":{"input":18,"output":2}});
+    let mut c = rig.serve();
+    for _ in 0..2 {
+        c.call("usage.turn", full.clone()).unwrap();
+    }
+    let mut less = full.clone();
+    less["usage"] = Value::Null;
+    let budget = c.call("usage.turn", less).unwrap();
+    drop(c);
+    let mut c = rig.serve();
+    let denied = c.finish("not free", args);
+    assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert!(rig.model_calls().is_empty());
+    assert!(budget["budget"].as_str().unwrap().contains("conflicting"));
+    // A later copy of the original must not conceal the contradiction.
+    c.call("usage.turn", full.clone()).unwrap();
+    let view = |c: &mut Client, root: &str| {
+        c.call("usage.summary", json!({"request_root":root}))
+            .unwrap()["summary"]["request"]
+            .take()
+    };
+    let partial = view(&mut c, &root);
+    assert_eq!(partial["conflicting_receipts"], true);
+    assert_eq!(partial["rotated"], false);
+    assert_eq!(partial["turns"], 1);
+    assert_eq!(partial["main"]["input"], 18);
+    // Same local entry name in an unrelated request. An exact replay is harmless.
+    let other = "c".repeat(32);
+    let mut ok = full;
+    ok["request_root"] = json!(other);
+    ok["usage"]["input"] = json!(1);
+    for _ in 0..2 {
+        c.call("usage.turn", ok.clone()).unwrap();
+    }
+    let done = c.finish(
+        "permitted",
+        json!({"request_root":other,"provider":"codex"}),
+    );
+    assert_eq!(done["status"], "succeeded");
+    let before = view(&mut c, &other);
+    assert_eq!(before["main_and_workers"]["input"], 11);
+    assert_eq!(before["conflicting_receipts"], false);
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let raw = rig.read(ledger);
+    let mut attempt = raw
+        .lines()
+        .map(|s| serde_json::from_str::<Value>(s).unwrap())
+        .find(|r| r["row"] == "attempt" && r["id"] == done["id"])
+        .unwrap();
+    rig.put(ledger, &format!("{raw}{attempt}\n"));
+    assert_eq!(view(&mut c, &other), before);
+    attempt["usage"] = Value::Null;
+    rig.put(ledger, &format!("{raw}{attempt}\n"));
+    let after = view(&mut c, &other);
+    assert_eq!(after["attempts"], 1);
+    assert_eq!(after["conflicting_receipts"], true);
+    let denied = c.finish(
+        "attempt replay",
+        json!({"request_root":other,"provider":"codex"}),
+    );
+    assert_eq!(denied["error"]["kind"], "limit_reached");
+    assert_eq!(rig.model_calls().len(), 1);
+}
+
+#[test]
 fn rotating_past_a_live_admission_cannot_reopen_its_budget() {
     let rig = Rig::new();
     rig.config("[limits.request]\nworkers = 1\nretries = 1\ntokens = 100\n");
