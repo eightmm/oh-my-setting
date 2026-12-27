@@ -842,8 +842,8 @@ export default function oms(pi: ExtensionAPI): void {
 		if (transcript) {
 			// The transcript is a separate stream; don't fetch the report or its checks.
 			const { run } = judged ?? await core.call("agent.get", { id });
-			known(run);
 			const { page, more } = await output(run, offset);
+			known(run);
 			return reply(`${format.line(run)}\n${page}`, run, more === undefined ? next(run) : [{ tool: "oms_agents", args: { action: "result", id, transcript: true, offset: more }, why: "the next part" }]);
 		}
 		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, check_workspace: true });

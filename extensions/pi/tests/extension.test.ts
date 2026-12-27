@@ -103,6 +103,24 @@ run("a background result arrives once and wakes the agent", async (r) => {
 	assert.deepEqual(r.messages[0]?.options, { deliverAs: "steer", triggerTurn: true });
 });
 
+run("a failed transcript read does not consume the pending background result", async (r) => {
+	await r.emit("agent_start");
+	const { details: { run: { id } } } = await r.tool("oms_agents", { action: "ask", task: "FAKE=clean", background: true });
+	await until("terminal run", async () => body(await r.tool("oms_status", {})).includes(`${id} succeeded`));
+	assert.equal(r.messages.length, 0);
+	const call = Core.prototype.call;
+	const broken = mock.method(Core.prototype, "call", function (this: Core, ...args: Parameters<typeof call>) {
+		if (args[0] === "agent.output") return Promise.reject(new Error("unreadable transcript"));
+		return call.apply(this, args);
+	});
+	try {
+		await assert.rejects(r.tool("oms_agents", { action: "result", id, transcript: true }), /unreadable transcript/);
+	} finally { broken.mock.restore(); }
+	await r.emit("agent_settled", { aborted: false });
+	await until("unread report", () => r.messages.length === 1);
+	assert.match(r.messages[0]?.message.content, new RegExp(`${id}[^]*succeeded`));
+});
+
 run("independent answers come back labelled, with where they differ and no vote", async (r) => {
 	const result = await r.tool("oms_team", { action: "independent", task: "FAKE=other@claude is it right?", accounts: ["codex", "claude"] });
 	const text = body(result);
