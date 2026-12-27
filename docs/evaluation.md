@@ -1179,6 +1179,15 @@ from the discovery fixture before a later request naming the affected file.
 are rounded to seconds. `appliedMs` requires an observed successful apply
 and a run marked applied. None establishes why the model chose the worker.
 
+A later [offline fixture](evidence/offline-broker.jsonl) exercised 36 simulated
+submissions with the real OMS binary, fake SSH and fake Slurm. All 36 replays
+kept one submission each, rejected a changed command and returned a checked
+artifact. Separately, two Pi versions replayed those answers in 72 loopback
+trials across three arms, blocking the second tool request each time. These
+are two component checks, **zero real remote cells**. They don't demonstrate
+live placement, quota or a model choosing to submit. The real matrix still
+requires authorization and equivalent access for every arm.
+
 ### Separate prompt-cost experiment (2026-12-27)
 
 We repeated **only** the 12 simple pairs with a different candidate

@@ -50,6 +50,28 @@ for ref in ['native','baseline']:
 PY
 ```
 
+### Offline remote fixture, not part of the live matrix
+
+[Two separate rehearsals](offline-broker.jsonl) tested the transport and the
+Pi interface. Neither used a model account, external SSH, Slurm or a GPU.
+
+* A networkless `bwrap` ran release `95efeec80b56` with synthetic HOME, Git,
+  `tests/fake/ssh.sh` and `tests/fake/slurm.sh`. For slot *s* = 1…4, input
+  *i* = 0…50*s*−1 was `(97*i+17*s)%1009-400`. Each script computed one of:
+  sum, sum of squares, positive count or sum weighted by one-based position.
+  The driver ran the copied script and supplied fake scheduler transitions.
+  It checked the requested options (one node, task and CPU, 512 MiB, two
+  minutes), not actual resource enforcement. Reopening each receipt with the
+  same request ID had to keep the same tree, job, commit and run. Changed
+  work was refused. Fetch matched the attempt, tree, Git checksum and an
+  independently calculated answer. SHA-256 covers decimal output plus LF.
+* Pi RPC with a loopback responder replayed the already checked answers on
+  Pi 1.10 and 1.12, without OMS and with each listed extension. A test-only
+  no-argument tool used a single input dialog to receive a checked value and
+  digest. A second request was blocked. All arms saw identical tool schemas;
+  this doesn't prove equivalent permissions on real infrastructure. The
+  production pilot guard still blocks remote access.
+
 ## Following a discovery, without requiring a delegation
 
 `v05` is a separate Korean exercise, not an additional B8 cell. It starts
