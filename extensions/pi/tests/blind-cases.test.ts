@@ -138,6 +138,18 @@ test("each grader accepts its reference, rejects no work, unrelated changes and 
 	}
 });
 
+test("a missing first report never promotes a later input or adds an incomplete cache split", () => {
+	const trial = new Trial(tasks[0]!);
+	const reply = (usage: object) => trial.observe({ type: "message_end", message: { role: "assistant", content: [], usage } }, 10);
+	reply({ input: null, cacheRead: 2, cacheWrite: 0, output: 1 });
+	reply({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
+	reply({ input: 3, cacheRead: 4, cacheWrite: 2, output: 1 });
+	assert.equal(trial.requests, 3);
+	assert.equal(trial.reported, 1);
+	assert.equal(trial.firstInput, null);
+	assert.equal(trial.input, 9);
+});
+
 test("a trial separates a later discovery from an initial split and a queued request", () => {
 	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
 	const response = { type: "message_end", message: { role: "assistant", content: [], usage: { input: 8, cacheRead: 12, cacheWrite: 3, output: 4 } } };

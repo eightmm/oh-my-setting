@@ -30,6 +30,7 @@ pub(crate) struct Observation {
     #[serde(default)]
     compaction: bool,
     from_result: Option<bool>,
+    initial: Option<bool>,
     usage: Option<serde_json::Value>,
 }
 
@@ -43,6 +44,8 @@ pub(super) struct Turn {
     compaction: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     from_result: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    initial: Option<bool>,
     usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pi_total: Option<u64>,
@@ -61,6 +64,11 @@ pub(crate) fn turn(
     if input.compaction && input.from_result == Some(true) {
         return Err(Failure::invalid("a compaction is not a result turn"));
     }
+    if input.compaction && input.initial.is_some()
+        || input.initial == Some(true) && input.from_result == Some(true)
+    {
+        return Err(Failure::invalid("invalid main turn position"));
+    }
     let row = Turn {
         request_root: input.request_root,
         id: input.id,
@@ -69,6 +77,7 @@ pub(crate) fn turn(
         finished_ms: input.finished_ms,
         compaction: input.compaction,
         from_result: input.from_result,
+        initial: input.initial,
         // Same normalization as a Pi worker. Its price table is an estimate.
         usage: input.usage.as_ref().map(crate::provider::pi::tokens),
         pi_total: input
@@ -255,6 +264,10 @@ pub struct Summary {
     cancellations: usize,
     continuations: usize,
     main: Tokens,
+    /// Subsets of main. Never infer position from a rotating ledger's first row.
+    initial_main: Tokens,
+    later_main: Tokens,
+    turns_without_position: usize,
     /// Main turns started by a background result, not a claim of adoption.
     integration: Tokens,
     turns_without_origin: usize,
@@ -411,6 +424,12 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         ..Summary::default()
     };
     let mut end = 0;
+    let unique_first = turns
+        .values()
+        .filter(|t| t.initial == Some(true))
+        .take(2)
+        .count()
+        == 1;
     for t in turns.values() {
         begin = begin.min(t.started_ms);
         end = end.max(t.finished_ms);
@@ -420,6 +439,11 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
         } else {
             summary.turns += 1;
             summary.main.add(t.usage.as_ref());
+            match t.initial {
+                Some(true) if unique_first => summary.initial_main.add(t.usage.as_ref()),
+                Some(false) => summary.later_main.add(t.usage.as_ref()),
+                _ => summary.turns_without_position += 1,
+            }
             match t.from_result {
                 Some(true) => summary.integration.add(t.usage.as_ref()),
                 Some(false) => {}

@@ -506,6 +506,13 @@ that turn remains unattributed. Results delivered inside an ongoing turn do
 not split that turn's usage.
 
 `main_and_workers` includes main, compaction and ended worker reports.
+`initial_main` and `later_main` split the measured `main` turns by Pi's
+explicit first-reply marker. They are not additional costs. On older records
+and ambiguous first markers, `turns_without_position` counts unclassified
+turns. Rotation, retries and delayed reports do not promote the earliest
+remaining row to first. Pi sends the marker only to a core advertising
+`turn_position`. A queued correction during tool use stays on the existing
+request; a follow-up delivered after a final answer starts afresh.
 `integration` is the subset of main usage for turns started by a background
 result. It doesn't establish a review or adoption. `turns_without_origin`
 counts main turns without that information, including older Pi records.

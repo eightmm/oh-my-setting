@@ -15,15 +15,18 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let warned = false;
 	let budget: string | undefined;
 	let answered = false;
+	let initial: boolean | undefined;
 	const root = () => core.requestUsage ? current : undefined;
 	function begin() {
 		budget = undefined;
 		fromResult = answered = false;
+		initial = true;
 		previous = current;
 		current = randomUUID().replaceAll("-", "");
 	}
 	pi.on("session_tree", () => {
 		current = previous = budget = undefined;
+		initial = undefined;
 		fromResult = answered = false;
 	});
 	// Pi delivers queued prompts without another before_agent_start. A correction
@@ -38,6 +41,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		fromResult = answered = false;
 		if (event.message.customType === "oms-result") {
 			fromResult = true;
+			initial = false;
 			// A group can finish after a different prompt, and a retry can
 			// reuse members of another request. Never infer its owner from them.
 			const { runs, group } = (event.message.details ?? {}) as { runs?: Run[]; group?: Group };
@@ -51,12 +55,17 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	async function send(ctx: ExtensionContext, entry: string, from: number | undefined, compaction: boolean,
 		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number }) {
 		const request_root = root();
+		// Advance even if this turn cannot be recorded. Never promote a later
+		// reply to first just because negotiation or the first write failed.
+		const position = initial;
+		if (!compaction) initial = false;
 		if (!request_root || !entry) return;
 		const id = createHash("sha256").update(ctx.sessionManager.getSessionId()).update(":").update(entry).digest("hex").slice(0, 32);
 		const finished_ms = Date.now();
 		const saved = await within(750, core.call("usage.turn", {
 			request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms,
 			from_result: core.turnOrigin && !compaction ? fromResult : undefined,
+			initial: core.turnPosition && !compaction ? position : undefined,
 			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens },
 		}));
 		if (root() === request_root) budget = saved?.budget;
@@ -86,6 +95,6 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		root,
 		budget: () => budget,
 		recent: () => core.requestUsage ? previous ?? current : undefined,
-		inherit: (id: string) => { current = id; },
+		inherit: (id: string) => { current = id; initial = false; },
 	};
 }

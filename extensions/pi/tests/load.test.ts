@@ -108,6 +108,7 @@ test("without bash the first worker, steering and queued follow-up are charged t
 		assert.notEqual(one, two);
 		assert.deepEqual(roots("run"), [one, two]);
 		assert.deepEqual(roots("turn"), [one, one, one, two, two]);
+		assert.deepEqual(rows.filter(row => row.row === "turn").map(row => row.initial), [true, false, false, true, false]);
 	} finally {
 		first.resolve();
 		await session.stop();
