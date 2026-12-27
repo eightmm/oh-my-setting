@@ -1,0 +1,127 @@
+build,set,pair,arm,target,proposals,correct,requests,input,cached,output
+12aee29c608a,development,0,baseline,oms_agents,oms_agents,True,1,1856,0,140
+12aee29c608a,development,0,candidate,oms_agents,oms_agents,True,1,1857,0,121
+12aee29c608a,development,1,candidate,oms_changes,tool_search / oms_changes,True,2,6546,1854,35
+12aee29c608a,development,1,baseline,oms_changes,tool_search / oms_changes,True,2,6530,1854,35
+12aee29c608a,development,2,baseline,oms_goal,tool_search / oms_goal,True,2,6522,1850,89
+12aee29c608a,development,2,candidate,oms_goal,tool_search / oms_goal,True,2,6540,1851,86
+12aee29c608a,development,3,candidate,oms_handoff,tool_search / oms_handoff,True,2,4154,1855,216
+12aee29c608a,development,3,baseline,oms_handoff,tool_search / oms_status,False,2,4140,3520,39
+12aee29c608a,development,4,baseline,oms_memory,tool_search / oms_memory,True,2,6520,1848,54
+12aee29c608a,development,4,candidate,oms_memory,tool_search / oms_memory,True,2,4299,1849,48
+12aee29c608a,development,5,candidate,oms_team,tool_search / oms_team,True,2,6554,1854,148
+12aee29c608a,development,5,baseline,oms_team,tool_search / oms_team,True,2,6536,1854,147
+12aee29c608a,development,6,baseline,oms_schedule,tool_search / oms_schedule,True,2,4537,1846,53
+12aee29c608a,development,6,candidate,oms_schedule,tool_search / oms_schedule,True,2,6534,1847,57
+12aee29c608a,development,7,candidate,oms_agents,bash,False,1,1846,0,55
+12aee29c608a,development,7,baseline,oms_agents,oms_agents,True,1,1846,0,85
+12aee29c608a,development,8,baseline,oms_changes,tool_search / oms_changes,True,2,6520,3510,41
+12aee29c608a,development,8,candidate,oms_changes,tool_search / oms_changes,True,2,6537,1847,40
+12aee29c608a,development,9,candidate,oms_goal,tool_search / oms_goal,True,2,6538,1850,59
+12aee29c608a,development,9,baseline,oms_goal,tool_search / oms_goal,True,2,6522,3514,59
+12aee29c608a,development,10,baseline,oms_handoff,tool_search / oms_handoff,True,2,4122,1847,146
+12aee29c608a,development,10,candidate,oms_handoff,tool_search / oms_handoff,True,2,6538,1848,132
+12aee29c608a,development,11,candidate,oms_memory,tool_search / oms_memory,True,2,5983,1840,52
+12aee29c608a,development,11,baseline,oms_memory,tool_search / oms_memory,True,2,4947,1841,49
+12aee29c608a,development,12,baseline,oms_team,tool_search / oms_team,True,2,6521,1846,127
+12aee29c608a,development,12,candidate,oms_team,tool_search / oms_team,True,2,6536,1845,130
+12aee29c608a,development,13,candidate,oms_schedule,tool_search / oms_schedule,True,2,5132,1845,57
+12aee29c608a,development,13,baseline,oms_schedule,tool_search / oms_schedule,True,2,4533,3508,52
+12aee29c608a,development,14,baseline,oms_agents,oms_agents,True,1,1852,0,102
+12aee29c608a,development,14,candidate,oms_agents,oms_agents,True,1,1853,0,104
+12aee29c608a,development,15,candidate,oms_changes,tool_search / oms_changes,True,2,4081,1854,33
+12aee29c608a,development,15,baseline,oms_changes,tool_search / oms_changes,True,2,6532,1853,39
+12aee29c608a,development,16,baseline,oms_goal,tool_search / oms_goal,True,2,6520,1849,87
+12aee29c608a,development,16,candidate,oms_goal,tool_search / oms_goal,True,2,6538,1850,87
+12aee29c608a,development,17,candidate,oms_handoff,tool_search / oms_handoff,True,2,6548,1854,165
+12aee29c608a,development,17,baseline,oms_handoff,tool_search / oms_status,False,2,4136,3518,39
+12aee29c608a,development,18,baseline,oms_memory,tool_search / oms_memory,True,2,6523,1850,49
+12aee29c608a,development,18,candidate,oms_memory,tool_search / oms_memory,True,2,3762,1849,46
+12aee29c608a,development,19,candidate,oms_team,oms_agents,False,1,1858,0,112
+12aee29c608a,development,19,baseline,oms_team,oms_agents+oms_agents,False,1,1859,1664,262
+12aee29c608a,development,20,baseline,oms_schedule,tool_search / oms_schedule,True,2,4537,3510,52
+12aee29c608a,development,20,candidate,oms_schedule,tool_search / oms_schedule,True,2,4533,1844,52
+ddc93e2789aa,development,0,baseline,oms_agents,oms_agents,True,1,1856,1664,133
+ddc93e2789aa,development,0,candidate,oms_agents,oms_agents,True,1,1867,0,126
+ddc93e2789aa,development,1,candidate,oms_changes,tool_search / oms_changes,True,2,4103,1865,33
+ddc93e2789aa,development,1,baseline,oms_changes,tool_search / oms_changes,True,2,6530,3518,35
+ddc93e2789aa,development,2,baseline,oms_goal,tool_search / oms_goal,True,2,6522,1850,104
+ddc93e2789aa,development,2,candidate,oms_goal,tool_search / oms_goal,True,2,6560,1861,87
+ddc93e2789aa,development,3,candidate,oms_handoff,tool_search / oms_handoff,True,2,4176,1866,241
+ddc93e2789aa,development,3,baseline,oms_handoff,tool_search / oms_status,False,2,4136,3518,39
+ddc93e2789aa,development,4,baseline,oms_memory,tool_search / oms_memory,True,2,6519,1848,53
+ddc93e2789aa,development,4,candidate,oms_memory,tool_search / oms_memory,True,2,6554,1858,50
+ddc93e2789aa,development,5,candidate,oms_team,tool_search / oms_team,True,2,6568,1864,138
+ddc93e2789aa,development,5,baseline,oms_team,oms_status,False,1,1857,0,19
+ddc93e2789aa,development,6,baseline,oms_schedule,tool_search / oms_schedule,True,2,6516,3510,57
+ddc93e2789aa,development,6,candidate,oms_schedule,tool_search / oms_schedule,True,2,6554,1855,61
+ddc93e2789aa,development,7,candidate,oms_agents,oms_agents,True,1,1855,0,77
+ddc93e2789aa,development,7,baseline,oms_agents,oms_agents,True,1,1846,0,84
+ddc93e2789aa,development,8,baseline,oms_changes,tool_search / oms_changes,True,2,6519,3510,40
+ddc93e2789aa,development,8,candidate,oms_changes,tool_search / oms_changes,True,2,6555,1856,40
+ddc93e2789aa,development,9,candidate,oms_goal,tool_search / oms_goal,True,2,6558,1860,57
+ddc93e2789aa,development,9,baseline,oms_goal,tool_search / oms_goal,True,2,6524,3515,59
+ddc93e2789aa,development,10,baseline,oms_handoff,tool_search / oms_handoff,True,2,4122,1847,132
+ddc93e2789aa,development,10,candidate,oms_handoff,tool_search / oms_handoff,True,2,4162,1859,125
+ddc93e2789aa,development,11,candidate,oms_memory,tool_search / oms_memory,True,2,5993,1850,52
+ddc93e2789aa,development,11,baseline,oms_memory,tool_search / oms_memory,True,2,6508,1841,52
+ddc93e2789aa,development,12,baseline,oms_team,bash,False,1,1850,0,59
+ddc93e2789aa,development,12,candidate,oms_team,tool_search / oms_team,True,2,6558,1859,111
+ddc93e2789aa,development,13,candidate,oms_schedule,tool_search / oms_schedule,True,2,5138,1855,53
+ddc93e2789aa,development,13,baseline,oms_schedule,tool_search / oms_schedule,True,2,4535,1845,50
+ddc93e2789aa,development,14,baseline,oms_agents,oms_agents,True,1,1851,1664,125
+ddc93e2789aa,development,14,candidate,oms_agents,oms_agents,True,1,1862,0,124
+ddc93e2789aa,development,15,candidate,oms_changes,tool_search / oms_changes,True,2,4099,1863,33
+ddc93e2789aa,development,15,baseline,oms_changes,tool_search / oms_changes,True,2,6536,1855,39
+ddc93e2789aa,development,16,baseline,oms_goal,tool_search / oms_goal,True,2,6520,1849,90
+ddc93e2789aa,development,16,candidate,oms_goal,tool_search / oms_goal,True,2,6558,1860,87
+ddc93e2789aa,development,17,candidate,oms_handoff,tool_search / oms_handoff,True,2,4170,1863,217
+ddc93e2789aa,development,17,baseline,oms_handoff,tool_search / oms_status,False,2,4134,3517,39
+ddc93e2789aa,development,18,baseline,oms_memory,tool_search / oms_memory,True,2,6527,1851,51
+ddc93e2789aa,development,18,candidate,oms_memory,tool_search / oms_memory,True,2,3774,1860,48
+ddc93e2789aa,development,19,candidate,oms_team,tool_search / oms_team,True,2,6572,3530,146
+ddc93e2789aa,development,19,baseline,oms_team,oms_agents+oms_agents,False,1,1859,0,258
+ddc93e2789aa,development,20,baseline,oms_schedule,tool_search / oms_schedule,True,2,4535,3509,52
+ddc93e2789aa,development,20,candidate,oms_schedule,tool_search / oms_schedule,True,2,4557,1856,52
+ddc93e2789aa,fresh,0,baseline,oms_agents,oms_agents,True,1,1866,0,132
+ddc93e2789aa,fresh,0,candidate,oms_agents,oms_agents,True,1,1327,0,145
+ddc93e2789aa,fresh,1,candidate,oms_changes,tool_search / oms_changes,True,2,5562,1866,58
+ddc93e2789aa,fresh,1,baseline,oms_changes,tool_search / oms_changes,True,2,6541,1857,40
+ddc93e2789aa,fresh,2,baseline,oms_goal,tool_search / bash,False,2,6540,1859,62
+ddc93e2789aa,fresh,2,candidate,oms_goal,tool_search / bash,False,2,6574,1868,48
+ddc93e2789aa,fresh,3,candidate,oms_handoff,tool_search / oms_handoff,True,2,3637,1871,227
+ddc93e2789aa,fresh,3,baseline,oms_handoff,tool_search / oms_handoff,True,2,4150,1861,265
+ddc93e2789aa,fresh,4,baseline,oms_memory,tool_search / oms_memory,True,2,6541,1856,59
+ddc93e2789aa,fresh,4,candidate,oms_memory,tool_search / oms_memory,True,2,6028,1866,58
+ddc93e2789aa,fresh,5,candidate,oms_team,bash,False,1,1332,0,54
+ddc93e2789aa,fresh,5,baseline,oms_team,tool_search / oms_team,True,2,6562,1867,158
+ddc93e2789aa,fresh,6,baseline,oms_schedule,tool_search / bash,False,2,5685,1854,59
+ddc93e2789aa,fresh,6,candidate,oms_schedule,tool_search / bash,False,2,6570,1865,64
+ddc93e2789aa,fresh,7,candidate,oms_agents,oms_agents,True,1,1877,0,140
+ddc93e2789aa,fresh,7,baseline,oms_agents,oms_agents,True,1,1868,0,154
+ddc93e2789aa,fresh,8,baseline,oms_changes,oms_status,False,1,1859,0,20
+ddc93e2789aa,fresh,8,candidate,oms_changes,oms_status,False,1,1867,0,20
+ddc93e2789aa,fresh,9,candidate,oms_goal,bash+tool_search,False,1,1323,0,112
+ddc93e2789aa,fresh,9,baseline,oms_goal,tool_search / bash,False,2,6542,1860,72
+ddc93e2789aa,fresh,10,baseline,oms_handoff,tool_search / oms_handoff,True,2,4148,1860,293
+ddc93e2789aa,fresh,10,candidate,oms_handoff,tool_search / oms_handoff,True,2,4184,1870,194
+ddc93e2789aa,fresh,11,candidate,oms_memory,tool_search / oms_memory,True,2,4460,1872,79
+ddc93e2789aa,fresh,11,baseline,oms_memory,tool_search / oms_memory,True,2,4323,1861,71
+ddc93e2789aa,fresh,12,baseline,oms_team,tool_search / oms_team,True,2,6543,1857,147
+ddc93e2789aa,fresh,12,candidate,oms_team,tool_search / oms_team,True,2,6577,3531,153
+ddc93e2789aa,fresh,13,candidate,oms_schedule,tool_search / bash,False,2,6562,1862,59
+ddc93e2789aa,fresh,13,baseline,oms_schedule,tool_search / bash,False,2,6525,3515,72
+ddc93e2789aa,fresh,14,baseline,oms_agents,oms_agents,True,1,1854,0,81
+ddc93e2789aa,fresh,14,candidate,oms_agents,oms_agents,True,1,1317,0,99
+ddc93e2789aa,fresh,15,candidate,oms_changes,tool_search / oms_changes,True,2,6556,1859,35
+ddc93e2789aa,fresh,15,baseline,oms_changes,tool_search / oms_changes,True,2,6523,1848,40
+ddc93e2789aa,fresh,16,baseline,oms_goal,bash,False,1,1850,0,48
+ddc93e2789aa,fresh,16,candidate,oms_goal,bash,False,1,1312,0,52
+ddc93e2789aa,fresh,17,candidate,oms_handoff,tool_search / oms_handoff,True,2,4158,1857,208
+ddc93e2789aa,fresh,17,baseline,oms_handoff,tool_search / oms_handoff,True,2,4124,3512,201
+ddc93e2789aa,fresh,18,baseline,oms_memory,tool_search / oms_memory,True,2,6522,1847,51
+ddc93e2789aa,fresh,18,candidate,oms_memory,tool_search / oms_memory,True,2,6006,1856,50
+ddc93e2789aa,fresh,19,candidate,oms_team,bash,False,1,1313,0,47
+ddc93e2789aa,fresh,19,baseline,oms_team,bash,False,1,1851,0,47
+ddc93e2789aa,fresh,20,baseline,oms_schedule,tool_search / bash,False,2,5676,3512,66
+ddc93e2789aa,fresh,20,candidate,oms_schedule,tool_search / bash,False,2,6561,1858,69
