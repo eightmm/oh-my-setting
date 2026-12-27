@@ -1589,6 +1589,28 @@ bash background parameter between two reads, without its waiting rules.
 and exposed both changes on the following prompt. This uses a loopback model,
 not paid inference or a cache-hit estimate.
 
+### Can wording alone avoid loading unrelated tools?
+
+These Astra probes changed descriptions, not the registered fields or
+permissions. No language or filename classifier was used. Each row compares
+`f65c351f05a9` with the candidate on the same prompts. Only the two rows
+for `c502f62914b9` test the same candidate. None was adopted.
+
+| Full schema | Correct choices | Input | Outside read cache | Replies | p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [Session index](evidence/discovery-directory.jsonl) | 20 → 21 / 21 | 117,114 → 83,754 | 78,534 → 45,006 | 39 → 39 | 9,258 → 10,334 |
+| [Shorter index](evidence/discovery-concise.jsonl) | 17 → 20 / 21 | 104,760 → 101,394 | 64,615 → 68,242 | 39 → 39 | 9,492 → 7,470 |
+| [Single term, development](evidence/discovery-quoted-dev.jsonl) | 16 → 21 / 21 | 96,280 → 80,972 | 58,562 → 47,825 | 36 → 39 | 7,138 → 8,028 |
+| [Single term, fresh](evidence/discovery-quoted-new.jsonl) | 13 → 15 / 17 | 82,780 → 64,422 | 51,929 → 35,156 | 30 → 31 | 11,311 → 10,327 |
+
+The session index added 192 input tokens across the first 21 replies.
+The shorter index saved 396 there but cost more outside the read cache.
+Asking for the quoted search word alone raised exact queries from 5 to 9
+on development prompts and from 4 to 9 on fresh ones. On the latter, Astra
+still proposed a shell command after searching instead of handing off or
+setting a goal. Two misses made 20/21 impossible; the remaining four pairs
+were not submitted. These are proposed calls, not completed operations.
+
 ## Ledger rotation and recovery (2026-12-27)
 
 ### Conflicting copies of one receipt
@@ -1794,6 +1816,17 @@ sums and no displayed range. The 29 s queue / 9 s runtime replay has no
 collection measurement, so the sum stays unknown in CLI JSON, Pi text and
 structured output. This is a fake transport and recorded timing test, not
 a new Slurm submission or a measured speedup through verification.
+
+### A refused instruction is not a new request
+
+On `368329940173` a core refusal could become a second worker anyway.
+The Pi extension treated `rejected` like `unsupported`. In [six replay
+pairs](evidence/steering-rejection.jsonl) a different message under an
+acknowledged key started six extra fake Claude processes before, none on
+`5ec9d4a3b0be`. All six exact duplicates per build returned the receipt
+without sending a second instruction. On each build, six fake Codex and
+six fake agy runs without live steering still took their separate follow-up
+after success. This does not establish live steering in either provider.
 
 ## When counters and command returns mislead (2026-12-27)
 
@@ -2018,6 +2051,20 @@ The extra raw rows count against the capture limit. Live diffs now keep
 Git's quoted path spelling, including octal escapes for non-ASCII bytes.
 This check is about the paths in the supplied diff. It does not detect a
 secret copied into an already visible file or guarantee a stable checkout.
+
+### Checking what the review reader will actually see
+
+Redaction can consume a separator or increase the number of bytes.
+[Release builds](evidence/review-separators.jsonl) `fecfd53addc6` and
+`16cfed52e3d7` were given the same synthetic Git listings. Previously a
+multiline match collapsed two rows into one in all nine trials, and all
+nine oversized files were saved even though the reader would refuse them.
+The candidate stopped before dispatch in all 18 cases. Both builds kept
+two complete rows for a single masked value and accepted exactly 32 MiB
+in all nine pairs each. At that boundary p50 rose from 490.596 to 503.485 ms
+and peak controller memory from 142,016,512 to 147,550,208 bytes. The debug
+build also slowed at the boundary (3.67 to 5.43 seconds, three pairs).
+This prevents unreadable evidence rather than accelerating review.
 
 ### Following the review inventory
 

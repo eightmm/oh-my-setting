@@ -144,7 +144,9 @@ This does not freeze file contents or screen a later read by a worker.
 
 The prompt holds at most 60,000 bytes of diff and file summary together. A cut
 or excluded file makes the diff incomplete. The run records the scope in its
-route and saves `review.txt` with up to 100,000 file entries or 32 MiB. Ask for
+route and saves `review.txt` with up to 100,000 file entries or 32 MiB.
+If masking a value would merge inventory fields or rows, or push the
+file past the reader's size limit, the review stops before dispatch. Ask for
 100 at a time with `oms result ID --files 1` or `oms_agents` action `result`
 with `id` and `files: 1`. A running core remembers one next-page offset,
 not the contents. It reopens the list and checks the run, page, device,
@@ -347,6 +349,8 @@ instead; or `unsupported` where the provider reads no instruction during a run.
 Nothing is reported as received on a write alone. The same `key` (at most 128
 bytes) is delivered once: asked again, also after the run ended, it answers with
 the current delivery and `duplicate`, and with another text under it, `rejected`.
+Of the steering replies, only `unsupported` lets Pi fall back to a separate
+follow-up. A refusal is reported to the caller, not retried as a new run.
 When a fallback worker starts with the instruction in its prompt, its delivery becomes
 `in_prompt`. The previous attempt's `sent` or `acknowledged` stays in the event log;
 it does not establish what the new worker read. Once cancellation is observed, a run

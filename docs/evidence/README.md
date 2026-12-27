@@ -499,6 +499,27 @@ bilingual selection pairs. One timed-out candidate retains both requests
 but null usage. `calls` are proposals, not permission to run them: only
 search was allowed and no worker ran.
 
+## Rejected instructions and masked review rows
+
+[Steering](steering-rejection.jsonl) used the Pi extension test harness,
+debug core and fake CLIs. Six alternating pairs per case. Fake Claude
+waited at a gate after confirming one instruction. Under that call ID we
+repeated the original or changed its text. For Codex and agy a separate
+follow-up was expected. Released the gate, checked terminal notices,
+launch counts, continuation ID, read-only mode and the second prompt if
+started. `ms` measures the follow-up tool response, not task completion;
+`delivered` counts instructions on the first run, not understanding.
+
+[Review masks](review-separators.jsonl) used release CLI RPC, fake Codex
+and an injected `ls-files --others --exclude-standard` listing in disposable
+repositories. Nine alternating pairs per case. An artificial key header
+preceded another path, or a dummy six-character password value was masked.
+16,384 long paths expand by four bytes each, to exactly 32 MiB or one extra
+byte per path above that limit. `complete_lines` counts terminated entries.
+Missing stored size means no inventory and no provider invocation. `ms`
+spans submission to terminal response, `peak_bytes` is controller high-water
+RSS. No model, credential or user checkout was used.
+
 ## Review inputs during edits
 
 [Review screening](review-screen.jsonl) used two debug builds, real Git
@@ -586,6 +607,23 @@ arm and three read-only questions (Korean twice then English), requiring
 an exact answer from each synthetic file. `ms` runs from prompt to settled.
 `uncached` excludes cache reads; p95 is nearest rank. These aren't extra
 cells of the final matrix.
+
+## Discovery without projecting the schema
+
+[Directory](discovery-directory.jsonl) `3735bfdb0daa`,
+[concise](discovery-concise.jsonl) `feb2d8e09e59` and quoted terms
+([development](discovery-quoted-dev.jsonl), [fresh](discovery-quoted-new.jsonl))
+`c502f62914b9` retained all fields. Pi 1.10 and 1.12 loopback measurements
+were stable after read, three each, at 3,439 / 3,304 / 3,358 JSON units
+respectively. The real Astra selection checks used fresh synthetic checkout
+and state per observation, alternating arm order by question, one English
+and two Korean requests per family, one requested action after at most
+three tool searches. Other calls were blocked. The same repeated development
+set was only used in the third comparison; all three independent sets were
+new. `first` is included in input. `exact_term` is null on earlier probes
+or if no search ran. For the two quoted-term probes it means one search
+with the intended single term after trimming and case folding. No raw
+query was kept. No failed pair was dropped or retried.
 
 ## Reusing a reported location
 

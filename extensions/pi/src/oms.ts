@@ -417,7 +417,7 @@ export default function oms(pi: ExtensionAPI): void {
 		return `[While it ran, files of its repository changed, by it or by other work: ${format.clean(named)}${more}. Its result may not reflect them.]`;
 	}
 
-	/** Hands a follow-up to its run if that still works and takes instructions; otherwise it starts as a run of its own. */
+	/** A live instruction can fall back to a follow-up if unsupported, not if refused. */
 	async function tell(
 		{ continue_run: id, action, task, mode, provider, model, effort, profile, requirements, base, verify, timeout_secs, session }: RunRequest,
 		call: string,
@@ -428,13 +428,17 @@ export default function oms(pi: ExtensionAPI): void {
 		if ([provider, model, effort, profile, requirements, base, verify, timeout_secs].some((value) => value !== undefined)) return undefined;
 		// Pi's id of a call can be longer than a key may be, and two can differ in their last characters only.
 		const key = createHash("sha256").update(call).digest("hex");
-		const { run, delivery } = await core.call("agent.steer", { id: target.id, text: task, key, session });
-		return {
+		const { run, delivery, why } = await core.call("agent.steer", { id: target.id, text: task, key, session });
+		if (delivery === "unsupported") return undefined;
+		const receipt = {
 			queued: `Queued for ${run.id}, which has not started: its prompt will carry it.`,
 			in_prompt: `${run.id} has it in its prompt, written when it started.`,
 			sent: `Sent to ${run.id}, which has not confirmed reading it yet. It reads it after its current step; whether it did shows in its result.`,
 			acknowledged: `${run.id} acknowledged it: its CLI took it in for a turn. Whether the work used it shows in its result.`,
-		}[delivery as string];
+			rejected: undefined,
+		}[delivery];
+		if (!receipt) throw new Error(why ?? `No delivery confirmed for ${run.id}; no follow-up started.`);
+		return receipt;
 	}
 
 	function announce(id: string, leaf: string | null): void {
