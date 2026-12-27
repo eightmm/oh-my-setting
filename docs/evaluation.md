@@ -1451,6 +1451,17 @@ prefix on Pi 1.10 and 1.12. No such change occurred with Native or the
 starting OMS. All arms were stable within each prompt after a read. These are
 serialized requests captured on loopback, not measured cache charges.
 
+An experimental follow-up (`e5ec71d56db3`) kept the prefix through prompt
+two on both versions and restored the full interface for a status question
+at prompt three. In a [separate live session per arm](evidence/prefix-live.csv),
+Astra answered three consecutive file questions (Korean, Korean, English)
+correctly with one read each. Native / `f65c351f05a9` / experiment reported
+7,599 / 11,595 / 8,571 input, of which 6,235 / 9,565 / 7,045 were cache
+reads. Each reported 96 output and no cache writes. The extra 162 uncached
+input tokens over Native all came on the first reply. Total input still
+exceeded Native by 12.8%. This fixed-order diagnostic is not the paired
+simple gate. The experimental interface remains out of the default build.
+
 ## Ledger rotation and recovery (2026-12-27)
 
 With a one-worker limit, an escaped JSON spelling of a request ID let a second
@@ -1608,6 +1619,20 @@ Release `f65c351f05a9` and `6aa59a82e362` alternated in tiny disposable
 repositories with real Git and a fake `gh`. One warm-up populated the cache,
 then 25 pairs per case made no further `gh` calls. Clean p50 / p95 went
 from 8.402 / 9.105 to 7.266 / 8.059 ms. These are not model timings.
+
+### Route explanation pages
+
+Pi displays at most 16 explanation rows, but used to request and discard up
+to 240 more. Paging does not change the candidate set, rankings or automatic
+selection. The CLI and older clients can still request the bounded full list.
+[Release RPC measurements](evidence/route-pages.jsonl) compare `f65c351f05a9`
+to `444a8291010b` using fake provider catalogs. With 512 models, first-page
+reply bytes fell from 141,033 to 9,067 and p50/p95 from 3.548/4.498 ms to
+0.689/1.064 ms. The last accessible page also matched the full list. No
+extra provider probes occurred. With three models the reply grew by 37 bytes
+and p50/p95 went from 0.171/0.302 to 0.172/0.376 ms. Peak sampled core RSS
+was slightly higher in all fixtures. These are warm RPCs, not discovery time
+on a cold core or an improvement to model input.
 
 ### Account-only RPCs
 
