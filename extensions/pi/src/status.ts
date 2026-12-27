@@ -730,8 +730,8 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 		name: "oms_machines",
 		label: "OMS machines",
 		description:
-			"Read only. machines: other computers, project runs and how to submit or benchmark. " +
-			"clusters: Slurm jobs (machine, failed, since_hours) or fit by GPU (comma preferences), CPU, RAM, hours, data (SET@VERSION). local includes this computer; build_cache: ignored file.",
+			"Read only. machines: hosts, runs, submit/bench help. clusters: Slurm jobs or resource fit. " +
+			"GPU types comma ordered; data SET@VERSION; local adds this host; build_cache: ignored file. command: exact line for snapshot history only, no secrets.",
 		outputSchema: Type.Object({
 			text: Type.String(),
 			machines: Type.Array(Type.Unknown()),
@@ -747,7 +747,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 			gpu_type: Type.Optional(Type.String()),
 			vram_gb: Type.Optional(Type.Integer({ minimum: 1 })),
 			build_cache: Type.Optional(Type.String()),
-			command: Type.Optional(Type.String({ description: "Exact shell line for history on this snapshot. Never run here; no secrets." })),
+			command: Type.Optional(Type.String()),
 			cpus: Type.Optional(Type.Integer({ minimum: 1 })),
 			// Not "memory": that word must find oms_memory alone.
 			ram_gb: Type.Optional(Type.Integer({ minimum: 1 })),
