@@ -224,6 +224,22 @@ with the immediately preceding request from the same synthetic session.
 The first request is the reference. Sizes are JSON UTF-16 units, not tokens.
 The two compact declarations were experimental and did not ship.
 
+[Rotation guard](rotation-guard.jsonl) times a budgeted `usage.turn` in two
+release cores, two warm-ups and 21 alternating measurements each. `empty`
+starts without log rows, `retained` reads the previous file, `discard`
+forces two full generations so the append must replace that file. `ids`
+counts preloaded loss markers, `paired_ids` identifies the paired fixture
+(the old build has no marker file). `evicted` counts affected roots, not
+rows. Times are ms; `rss_peak` is sampled core RSS in bytes. Inputs were
+synthetic, with no model or remote call.
+
+[Delayed core](late-bash.csv) gates the real core until the first loopback
+model request, then gives Pi two ordinary file reads and a reply. Prompt two
+is a separate follow-up. `background` is the presence of the bash option;
+the two lengths are serialized JSON UTF-16 units. Stability compares to the
+preceding call, or to the first call itself. `e5ec71d56db3` is a rejected
+compact-schema experiment, not part of the idle-boundary fix.
+
 [Live prefix diagnostic](prefix-live.csv) contains per-reply provider token
 counts for three fresh sessions with synthetic file questions. Inclusive input
 is uncached plus cache reads and writes. Correctness and prompt-to-settled
