@@ -974,6 +974,39 @@ fn a_retained_worker_start_still_counts_after_its_admission_rotates_out() {
 }
 
 #[test]
+fn a_request_read_cannot_straddle_a_ledger_rotation() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\ntokens = 10\n");
+    let mut c = rig.serve();
+    let root = "d".repeat(32);
+    let turn = json!({"request_root":root,"id":"a".repeat(32),"started_ms":1,"finished_ms":2,
+        "usage":{"input":9,"output":1},"model":"main"});
+    let written = c.call("usage.turn", turn).unwrap();
+    let dir = rig.home.join(".local/state/oms");
+    let writer = fs::File::open(dir.join("usage-runs.lock")).unwrap();
+    writer.lock().unwrap();
+    // A reader opening the old archive before this rename and the new
+    // current file after it would report unused tokens. Wait or refuse.
+    let id = c.send("usage.budget", json!({"id":root}));
+    fs::rename(dir.join("usage/runs.jsonl"), dir.join("usage/runs.jsonl.1")).unwrap();
+    let response = c.reply(id.into());
+    assert!(
+        response["error"]["message"]
+            .as_str()
+            .is_some_and(|s| s.contains("recording usage")),
+        "{response}"
+    );
+    writer.unlock().unwrap();
+    let after = c.call("usage.budget", json!({"id":root})).unwrap();
+    assert!(written["budget"].is_string());
+    assert_eq!(after["budget"], written["budget"]);
+    let status = c
+        .call("usage.summary", json!({"request_root":root}))
+        .unwrap();
+    assert_eq!(status["summary"]["request"]["main"]["input"], 9);
+}
+
+#[test]
 fn a_budget_cannot_assume_an_unreadable_rotated_ledger_is_empty() {
     let rig = Rig::new();
     rig.config("[limits.request]\nworkers = 1\n");

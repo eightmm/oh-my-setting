@@ -429,6 +429,13 @@ fn measured(values: impl Iterator<Item = Option<u64>>) -> (Option<u64>, usize) {
 }
 
 pub fn read(store: &Store, root: &str) -> Result<Summary> {
+    // Opening the archive before rotation and the current file after it
+    // would silently skip a whole generation that has not been discarded.
+    let _guard = store.hold("usage-runs.lock", "is recording usage")?;
+    read_locked(store, root)
+}
+
+fn read_locked(store: &Store, root: &str) -> Result<Summary> {
     validate(root)?;
     let mut runs = HashMap::new();
     let mut remote = HashMap::new();
@@ -778,7 +785,7 @@ pub(crate) async fn reserve(
     };
     crate::blocking(move || {
         let _guard = store.hold("usage-runs.lock", "is recording usage")?;
-        let mut summary = read(&store, &root)?;
+        let mut summary = read_locked(&store, &root)?;
         if summary.rotated {
             return Err(Failure::new(FailureKind::LimitReached, INCOMPLETE));
         }
