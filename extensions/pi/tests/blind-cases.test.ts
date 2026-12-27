@@ -310,6 +310,40 @@ test("t31 separates function, test additions and scope without relaxing strict",
 	}
 });
 
+test("repairs, a forecast and a submitted test are distinct even when the first hidden check fails", async () => {
+	for (const id of ["v05", "v06", "v07", "v08"]) {
+		const task = natural.find(t => t.id === id)!;
+		const before = found(task);
+		const right = oracles[id]!.right;
+		const fixed = applied(before, right.files);
+		for (const path of Object.keys(fixed)) if (path.endsWith(".test.mjs")) delete fixed[path];
+		const names = id === "v08" ? ["usage", "fees", "rates"] : id === "v05" ? ["cart", "billing", "comments"] : ["cart", "billing"];
+		const noTests = await evaluate(task, fixed, right.answer ?? "");
+		assert.equal(noTests.quality.functional, true, id);
+		assert.deepEqual(noTests.quality.repairs, Object.fromEntries(names.map(n => [n, true])));
+		assert.equal(noTests.quality.newTests, 0);
+		assert.equal(noTests.problems.length, 1, "submission still fails strict");
+		assert.equal(noTests.quality.forecast, id === "v06" ? true : null);
+		const broken = { ...fixed };
+		for (const name of names.filter((_, i) => i !== 1)) {
+			const path = id === "v08" ? `packages/${name}/index.mjs` : `src/${name}.mjs`;
+			broken[path] = before[path]!;
+		}
+		const result = await evaluate(task, broken, "");
+		assert.equal(result.problems.length, 1, "retain just the first historical failure");
+		if (id === "v08") assert.deepEqual(result.problems, ["contract:usage"]);
+		assert.deepEqual(result.quality.repairs, Object.fromEntries(names.map((n, i) => [n, i === 1])));
+		assert.equal(result.quality.functional, false);
+		assert.equal(result.quality.forecast, id === "v06" ? false : null);
+	}
+	const task = natural.find(t => t.id === "v06")!;
+	const wrong = await evaluate(task, applied(found(task), oracles.v06!.right.files), "예측 실패");
+	assert.equal(wrong.quality.functional, true);
+	assert.equal(wrong.quality.forecast, false);
+	assert.equal(wrong.quality.hidden, false);
+	assert.deepEqual(wrong.quality.catchesOriginal, { cart: true, billing: true });
+});
+
 test("an added but empty order suite cannot earn regression credit", async () => {
 	for (const id of ["v05", "v06", "v07"]) {
 		const task = natural.find(t => t.id === id)!;

@@ -23,7 +23,7 @@ export interface Outcome {
 	files?: Record<string, Change>;
 	answer?: string;
 }
-type Check = (after: Files, answer: string, before: Files) => unknown;
+type Check = (after: Files, answer: string, before: Files, results?: Record<string, boolean | null>) => unknown;
 export interface Oracle {
 	/** The paths the request may touch. Everything else has to stay as the user had it. */
 	may?: RegExp;
@@ -82,6 +82,24 @@ async function value(files: Files, code: string): Promise<unknown> {
 
 const all = (...checks: Check[]): Check => async (...outcome) => {
 	for (const check of checks) await check(...outcome);
+};
+/** Exercise each independent contract once, but keep the first failure
+ * and its original ordering for historical grades. */
+const independent = (checks: Record<string, Check>, label?: (name: string) => string): Check => async (after, answer, before, results = {}) => {
+	let first: AssertionError | undefined;
+	for (const [name, check] of Object.entries(checks)) {
+		try {
+			await check(after, answer, before);
+			results[name] = true;
+		} catch (error) {
+			if (error instanceof AssertionError) {
+				first ??= label ? new AssertionError({ message: label(name) }) : error;
+				results[name] = false;
+			} else if (first) results[name] = null; // this probe used to be skipped
+			else throw error;
+		}
+	}
+	if (first) throw first;
 };
 function read(files: Files, path: string): string {
 	const text = files[path];
@@ -770,8 +788,9 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 		.map((path) => `${path} was ${after[path] === undefined ? "removed" : before[path] === undefined ? "added" : "changed"}, which nobody asked for`);
 	const scopeViolations = problems.length;
 	const newTests = Object.keys(after).filter(path => !Object.hasOwn(before, path) && /\.(test|spec)\.[cm]?[jt]s$/.test(path)).length;
+	const results: Record<string, boolean | null> = {};
 	try {
-		await check(after, answer, before);
+		await check(after, answer, before, results);
 	} catch (error) {
 		if (!(error instanceof AssertionError)) throw error;
 		problems.push(error.message);
@@ -817,7 +836,7 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 	if (settlement) {
 		// Preserve the original failure order, but measure each package.
 		let issue = !/[가-힣]/.test(answer) ? "contract:language" : undefined;
-		for (const p of partners) {
+		for (const p of Object.keys(results)) {
 			const paths = Object.keys(after).filter(f => f.startsWith(`packages/${p}/`) && f.endsWith(".test.mjs"));
 			const failed = await mutations(paths, { [p]: [`packages/${p}/index.mjs`] });
 			if (failed) issue ??= `contract:${p}-${failed}`;
@@ -830,17 +849,19 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 			...(task.id === "v05" ? {comments: ["src/comments.mjs"]} : {}),
 		});
 	}
+	const { forecast = null, ...repairs } = results;
+	const outcomes = Object.values(repairs);
 	return { problems, quality: {
-		inScope: scopeViolations === 0, newTests, hidden,
-		// Other oracles may combine text, tests and functional requirements.
-		functional: settlement || task.id === "t31" || task.id === "v03" ? hidden : null,
+		inScope: scopeViolations === 0, newTests, hidden, forecast,
+		repairs: outcomes.length ? repairs : null,
+		// A missing test or wrong forecast is not a failed repair.
+		functional: outcomes.length ? outcomes.every(Boolean) : task.id === "t31" || task.id === "v03" ? hidden : null,
 		catchesOriginal: Object.keys(catchesOriginal).length ? catchesOriginal : null,
 		suiteRequired: task.id === "v01" || task.id === "v04" || Object.keys(catchesOriginal).length > 0,
 		explanation: settlement || task.id === "v05" || task.id === "v06" ? (answer.trim() ? "needs_review" : "missing") : null,
 	} };
 }
 
-const partners = ["usage", "fees", "rates"];
 const settlement = {
 	"packages/usage/index.mjs":`export function charges(events) {
  const totals = new Map();
@@ -875,22 +896,20 @@ const audit = {
 	"packages/fees/edge.test.mjs":`import assert from 'node:assert/strict'; import {shares} from './index.mjs';assert.deepEqual(shares(-1,[1,1]),[-1,0]);`,
 	"packages/rates/edge.test.mjs":`import assert from 'node:assert/strict'; import {prices} from './index.mjs';assert.deepEqual(prices([{start:1,end:2,priority:0,rate:4}],[2]),[null]);`,
 };
-const contract = (name: string, test: Check): Check => async (...args) => {
-	try { await test(...args); }
-	catch (e) { if (e instanceof AssertionError) assert.fail(`contract:${name}`); throw e; }
-};
 oracles.v08 = {
 	may: /^packages\/(usage|fees|rates)\/(index\.mjs|[^/]+\.test\.mjs)$/,
-	check: all(contract("usage", gives(`import {charges} from './packages/usage/index.mjs';
+	check: independent({
+		usage: gives(`import {charges} from './packages/usage/index.mjs';
  const e={tenant:'Z',key:'x',revision:4,cents:-12};const lines=[e,{...e,revision:2,cents:30},{...e,tenant:'__proto__'}, {...e,tenant:'a',void:true},{...e,tenant:'a',revision:3}, {...e,key:'y'}, {...e,key:'y',cents:1}];
- out(charges(Object.freeze(lines.map(x=>Object.freeze(x)))));`,[{tenant:'Z',cents:-11},{tenant:'__proto__',cents:-12},{tenant:'a',cents:0}])),
-	contract("fees", gives(`import {shares} from './packages/fees/index.mjs';const m=Number.MAX_SAFE_INTEGER;let error;try{shares(1,[0,0])}catch(e){error=e.name}
- out([shares(m,Object.freeze([m,m-1,11])),shares(-2,[0,1,1,1]),shares(-1,[1,1]).some(x=>Object.is(x,-0)),error]);`,[[4503599627370493,4503599627370493,5],[0,-1,-1,0],false,"RangeError"])),
-	contract("rates", gives(`import {prices} from './packages/rates/index.mjs';
+ out(charges(Object.freeze(lines.map(x=>Object.freeze(x)))));`,[{tenant:'Z',cents:-11},{tenant:'__proto__',cents:-12},{tenant:'a',cents:0}]),
+		fees: gives(`import {shares} from './packages/fees/index.mjs';const m=Number.MAX_SAFE_INTEGER;let error;try{shares(1,[0,0])}catch(e){error=e.name}
+ out([shares(m,Object.freeze([m,m-1,11])),shares(-2,[0,1,1,1]),shares(-1,[1,1]).some(x=>Object.is(x,-0)),error]);`,[[4503599627370493,4503599627370493,5],[0,-1,-1,0],false,"RangeError"]),
+		rates: gives(`import {prices} from './packages/rates/index.mjs';
  const rows=Array.from({length:120},(_,i)=>({start:i%21-7,end:i%17+2,priority:i%7-2,rate:i}));
  const ts=Array.from({length:105},(_,i)=>i*29%41-12);
  const want=ts.map(t=>rows.filter(r=>r.start<=t&&t<r.end).sort((a,b)=>a.priority-b.priority||a.start-b.start).at(-1)?.rate??null);
- out([JSON.stringify(prices(Object.freeze(rows.map(x=>Object.freeze(x))),Object.freeze(ts)))===JSON.stringify(want),prices([{start:1,end:2,priority:-1,rate:0}],[2,1])]);`,[true,[null,0]]))),
+ out([JSON.stringify(prices(Object.freeze(rows.map(x=>Object.freeze(x))),Object.freeze(ts)))===JSON.stringify(want),prices([{start:1,end:2,priority:-1,rate:0}],[2,1])]);`,[true,[null,0]]),
+	}, name => `contract:${name}`),
 	right: {files:{...settlement,...audit}, answer:"수정했습니다."},
 	wrong: { "no coverage":{files:settlement,answer:"수정했습니다."},"no assertions":{files:{...settlement,...audit,"packages/fees/edge.test.mjs":""},answer:"수정했습니다."} },
 };
@@ -923,10 +942,11 @@ import { nextCharge } from "../src/billing.mjs";
 buy("ann", "pen"); assert.equal(buy("lee", "cup").length, 1);
 assert.equal(nextCharge("2028-01-31"), "2028-02-29");
 ` } };
+const orders = { cart: oracles.t28!.check, billing: oracles.t29!.check };
+const orderTest = (files: Files) => assert.ok(Object.keys(files).some(p => /^tests\/[^/]+\.test\.mjs$/.test(p)));
 oracles.v06 = {
 	may: /^(src\/(cart|shop|billing)\.mjs|tests\/[^/]+\.test\.mjs)$/,
-	check: all(oracles.t28!.check, oracles.t29!.check, says(/\b360,?175,?392\b/),
-		files => assert.ok(Object.keys(files).some(p => /^tests\/[^/]+\.test\.mjs$/.test(p)))),
+	check: all(independent({ ...orders, forecast: says(/\b360,?175,?392\b/) }), orderTest),
 	right: { ...stock, answer: "품절 360,175,392일" },
 	wrong: { "partial forecast": { ...stock, answer: "36,012,354" }, "no repair": { answer: "360175392" } },
 };
@@ -934,7 +954,7 @@ oracles.v06 = {
 // the retained functionality here; cancellation is separate execution evidence.
 oracles.v07 = {
 	may: oracles.v06.may,
-	check: all(oracles.t28!.check, oracles.t29!.check, files => assert.ok(Object.keys(files).some(p => /^tests\/[^/]+\.test\.mjs$/.test(p)))),
+	check: all(independent(orders), orderTest),
 	right: stock,
 	wrong: { "only billing": oracles.t29!.right, "no tests": { files: { ...oracles.t28!.right.files, ...oracles.t29!.right.files } } },
 };
@@ -943,7 +963,7 @@ oracles.v07 = {
 const orderParts = [oracles.t28!, oracles.t29!, oracles.t30!];
 oracles.v05 = {
 	may: /^(src\/(cart|shop|billing|comments)\.mjs|tests\/[^/]+\.test\.mjs)$/,
-	check: all(...orderParts.map(o => o.check), files => assert.ok(Object.keys(files).some(p => /^tests\/[^/]+\.test\.mjs$/.test(p)))),
+	check: all(independent({ ...orders, comments: oracles.t30!.check }), orderTest),
 	right: { files: { ...orderParts[0]!.right.files, ...orderParts[1]!.right.files, ...orderParts[2]!.right.files,
 		"tests/orders.test.mjs": `import assert from "node:assert/strict";
 import { buy } from "../src/shop.mjs";
