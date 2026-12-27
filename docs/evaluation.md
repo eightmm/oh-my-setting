@@ -1916,6 +1916,30 @@ already included. No retry; no separate result-triggered turn. The ongoing
 turn's integration effort is not isolated. Total input grew even though this
 one incident finished sooner. **No joint productivity win.**
 
+### A manual compaction without a preceding prompt
+
+Pi can resume a saved branch and immediately compact it. There has been no
+new `turn_start`, so the previous implementation could miss that usage.
+On Pi 1.10 and 1.12 a loopback regression checks two prompts, a restart,
+a manual cut and a new prompt: four model responses and four distinct
+accounting roots, not three. A failed cut, changed branch or unowned
+automatic retry doesn't start a new account.
+
+[Real Astra, synthetic sessions](evidence/manual-summary.jsonl) confirmed
+the gap on `ac76ed860583`. Neither successful manual cut appeared in the
+ledger. On `4b5c76d5c4ad` both did: the separate CLI readings matched Pi's
+14,428 input / 400 output and 20,544 / 427 exactly, with zero cache reads
+and writes. No ordinary turn or worker was added. Manual RPC times were
+10.665 → 10.076 s and 10.097 → 11.525 s; this is an accounting fix.
+
+A separate [shorter guidance trial](evidence/synthetic-summary.jsonl)
+saved 24 input tokens per cut but took 10.235 → 10.693 s and 11.020 →
+11.069 s. It was not adopted. Both trials kept the corrected accent and
+panel limit, upload and remote-command ban, isolated unapproved patch ID,
+failing check and exact next command. The inputs were deliberately repetitive
+migration logs, not private sessions or reproductions of the historic
+379/449-second delays. No speedup on those delays has been established.
+
 ### Which files count as recent
 
 A directory listing or grep could displace a recent file just by having a

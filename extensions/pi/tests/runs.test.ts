@@ -944,6 +944,31 @@ run("a stalled repository cannot erase the goal and stop rule at compaction", as
 	} finally { slow.mock.restore(); }
 });
 
+run("only a saved manual compaction can start accounting without a prompt", async (r) => {
+	const start = (reason: string) => r.emit("session_before_compact", { reason, branchEntries: [],
+		preparation: { fileOps: { read: new Set(), written: new Set(), edited: new Set() } } });
+	const saved = (id: string) => r.emit("session_compact", { compactionEntry: {
+		id, timestamp: new Date().toISOString(), summary: "cut", usage: { input: 12, output: 5, cacheRead: 3, cacheWrite: 0 },
+	} });
+	await start("manual");
+	await r.emit("session_compact_failed", { aborted: true });
+	await saved("late");
+	await start("manual");
+	await r.emit("session_tree", { oldLeafId: "other" });
+	await saved("moved");
+	await start("overflow");
+	await saved("retry");
+	await start("manual");
+	await saved("ok");
+	await saved("repeated");
+	const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
+	const turns = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.row === "turn");
+	assert.equal(turns.length, 1);
+	assert.equal(turns[0].compaction, true);
+	assert.equal(turns[0].usage.input_tokens, 15);
+	assert.equal(r.calls().length, 0);
+});
+
 run("an empty compaction checkpoint does not inspect the workspace", async (r) => {
 	await r.command("quota"); // The core is already running but no work needs a bridge.
 	const calls = mock.method(Core.prototype, "call");
