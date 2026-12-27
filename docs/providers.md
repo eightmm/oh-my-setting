@@ -161,7 +161,10 @@ advertised `loadSession` and session resume, not mid-turn steering. Codex
 App Server initialized too. Neither probe authenticated or ran a model.
 For Kiro it is unknown. For these the instruction
 is `unsupported`, and Pi's extension starts it as a follow-up that waits for the
-run. Pi sets `after_success` on a follow-up requested while that run was live.
+run. In contrast, a `rejected` instruction (for example, a different message
+under an acknowledged key) returns the refusal. Pi does not silently start a
+second worker. If appropriate, request a separate follow-up explicitly.
+Pi sets `after_success` on a follow-up requested while that run was live.
 If the predecessor fails or is cancelled between the steering reply and
 admission, the follow-up does not run. An older core that does not know this
 condition rejects the request rather than silently dropping it. You can still

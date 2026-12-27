@@ -203,11 +203,14 @@ run("a follow-up arrives under any id Pi gives a call, once for each", async (r)
 	const { id } = (await r.tool("oms_agents", { action: "ask", task: "FAKE=listen", provider: "claude", background: true })).details.run;
 	await until("it reads", () => r.status.some((s) => s?.includes("listening")));
 	// Of OpenAI's Responses Pi joins the ids of the call and the item, which can have over 400 characters. Two can share all but the end.
-	const tell = (end: string, task: string) =>
-		r.tools.oms_agents.execute(`call_${"c".repeat(24)}|${"i".repeat(420)}${end}`, { action: "ask", task, id }, undefined, undefined, r.ctx);
+	const tell = (end: string, task: string, background = false) =>
+		r.tools.oms_agents.execute(`call_${"c".repeat(24)}|${"i".repeat(420)}${end}`, { action: "ask", task, id, background }, undefined, undefined, r.ctx);
 	for (const [end, task] of [["1", "and b.txt"], ["2", "and c.txt"], ["2", "and c.txt"]] as const) {
 		assert.match(body(await tell(end, task)), new RegExp(`^${id} acknowledged it: its CLI took it in`));
 	}
+	// A different instruction under an acknowledged key is a refusal,
+	// not permission to open another worker when the first one ends.
+	await assert.rejects(tell("2", "replace the earlier instruction", true), /another instruction with the key/);
 	const { details } = await r.tool("oms_agents", { action: "result", id });
 	assert.deepEqual(details.run.instructions.map(({ text }: { text: string }) => text), ["and b.txt", "and c.txt"]);
 	assert.equal(r.calls().length, 1);
