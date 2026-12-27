@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { b8Plan, plan, runB8, Trial, trialTotal } from "./paired.ts";
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
-import { applied, grade, oracles } from "./blind-oracles.ts";
+import { applied, evaluate, grade, oracles } from "./blind-oracles.ts";
 
 test("blind fixtures keep the public inputs separate from the expected outcomes", () => {
 	assert.equal(new Set(tasks.map(t => t.id)).size, 60);
@@ -295,6 +295,38 @@ test("a forecast command returning and a cancellation request are not job outcom
 	assert.ok(!b8Plan().some(c => ["v06", "v07"].includes(c.task)));
 });
 
+test("t31 separates function, test additions and scope without relaxing strict", async () => {
+	const task = tasks.find(t => t.id === "t31")!;
+	const paths = ["", "packages/slug/a.test.mjs", "tests/a.test.mjs", "unrelated.txt"];
+	for (const correct of [false, true]) for (const [index, path] of paths.entries()) {
+		const after = applied(found(task), correct ? oracles.t31!.right.files : {});
+		if (path) after[path] = "// addition";
+		const { problems, quality } = await evaluate(task, after, "");
+		assert.equal(quality.functional, correct);
+		assert.equal(quality.inScope, index < 2);
+		assert.equal(quality.newTests, Number(index === 1 || index === 2));
+		assert.equal(problems.length === 0, correct && index < 2);
+	}
+});
+
+test("a settlement grade is not proof of an explanation, mutation coverage or a model run", async () => {
+	const task = natural.find(t => t.id === "v08")!;
+	const files = applied(found(task), oracles.v08!.right.files);
+	for (const answer of ["가", "수정했습니다.", "usage fees rates 검사 경계 조건 회귀 테스트 검증 불가"]) {
+		const { quality, problems } = await evaluate(task, files, answer);
+		assert.deepEqual(problems, [], "retain the historical grade");
+		assert.equal(quality.explanation, "needs_review");
+		assert.equal(quality.functional, true);
+		assert.deepEqual(quality.catchesOriginal, {usage: true, fees: true, rates: true});
+	}
+	const faulty = { ...files, "packages/usage/edge.test.mjs": "", "packages/fees/index.mjs": task.files["packages/fees/index.mjs"]! };
+	const { quality, problems } = await evaluate(task, faulty, "");
+	assert.deepEqual(problems, ["contract:fees"]);
+	assert.equal(quality.functional, false);
+	assert.equal(quality.explanation, "missing");
+	assert.deepEqual(quality.catchesOriginal, {usage: false, fees: null, rates: true});
+});
+
 test("settlement evidence requires the actual incident lines, and a passing test must catch the old defect", async () => {
 	const task = natural.find(t => t.id === "v08")!;
 	assert.ok(!b8Plan().some(c => c.task === task.id));
@@ -340,6 +372,35 @@ test("order incidents and shell test completions keep their own times without re
 		trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: "blocked", isError: true, result: { structuredContent: { exit_code: code } } }, 65);
 		assert.equal(trial.checks.at(-1)?.failed, null, "no confirmed nonzero exit");
 	}
+});
+
+test("only a completed nonempty root suite on the last tree can verify integration", () => {
+	const dir = mkdtempSync(join(tmpdir(), "oms-suite-"));
+	const file = join(dir, "a.test.mjs");
+	try {
+		writeFileSync(file, "before");
+		const trial = new Trial(natural.find(t => t.id === "v08")!, dir);
+		const green = "ℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 7.44\n";
+		let seq = 0;
+		const start = (command: string, background = false) => trial.observe({ type: "tool_execution_start", toolCallId: String(++seq), toolName: "bash", args: {command, background} }, seq * 10);
+		const end = (text: string, code?: number) => trial.observe({ type: "tool_execution_end", toolCallId: String(seq), toolName: "bash", isError: !!code, result: {content: [{type:"text", text}], structuredContent: {exit_code: code}} }, seq * 10 + 1);
+		for (const cmd of ["echo node --test", "node --test || true", "node --test --help", "node --test a.test.mjs"]) { start(cmd); end(green, 0); }
+		start("node --test", true); end(green, 0);
+		for (const text of ["", "no tests", green.replaceAll("1", "0"), green.replace("skipped 0", "skipped 1")]) { start("node --test"); end(text, 0); }
+		start("node --test"); end(green);
+		start("node --test"); writeFileSync(file, "during"); end(green, 0);
+		start("node --test");
+		assert.equal(trial.suite().verifiedMs, null);
+		end(green, 0);
+		assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
+		writeFileSync(file, "edited");
+		assert.equal(trial.suite().verifiedMs, null);
+		writeFileSync(file, "during");
+		assert.equal(trial.suite().verifiedMs, null, "a later rewrite invalidates even a same-byte result");
+		start("node --test"); end(green, 0);
+		start("node --test"); end(green, 1);
+		assert.equal(trial.suite().verifiedMs, null, "don't select an earlier pass over the last failure");
+	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("worker notices distinguish failure delivery from worker exit and later verdicts", () => {

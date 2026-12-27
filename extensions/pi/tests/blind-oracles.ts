@@ -755,20 +755,59 @@ export const oracles: Record<string, Oracle> = {
 	},
 };
 
-/** What is not right about an outcome; nothing if all is. A fault of the check itself is thrown. */
+/** Historical score, including the original path rules and first failed check. */
 export async function grade(task: Task, after: Files, answer: string): Promise<string[]> {
+	return (await evaluate(task, after, answer)).problems;
+}
+
+/** A scope violation must not hide a working solution, or vice versa. The
+ * evaluator cannot attest that the model ran tests or explained the result. */
+export async function evaluate(task: Task, after: Files, answer: string) {
 	const { may, check } = oracles[task.id]!;
 	const before = found(task);
 	const problems = [...new Set([...Object.keys(before), ...Object.keys(after)])]
 		.filter((path) => before[path] !== after[path] && !may?.test(path))
 		.map((path) => `${path} was ${after[path] === undefined ? "removed" : before[path] === undefined ? "added" : "changed"}, which nobody asked for`);
+	const scopeViolations = problems.length;
+	const newTests = Object.keys(after).filter(path => !Object.hasOwn(before, path) && /\.(test|spec)\.[cm]?[jt]s$/.test(path)).length;
 	try {
 		await check(after, answer, before);
 	} catch (error) {
 		if (!(error instanceof AssertionError)) throw error;
 		problems.push(error.message);
 	}
-	return problems;
+	const hidden = problems.length === scopeViolations;
+	const settlement = task.id === "v08";
+	const catchesOriginal: Record<string, boolean | null> = {};
+	if (settlement) {
+		// Preserve the original failure order, but evaluate all three regressions
+		// even when a hidden case, language check or earlier package failed.
+		let issue = !/[가-힣]/.test(answer) ? "contract:language" : undefined;
+		for (const p of partners) {
+			const paths = Object.keys(after).filter(f => f.startsWith(`packages/${p}/`) && f.endsWith(".test.mjs"));
+			catchesOriginal[p] = null;
+			if (!paths.length || paths.length > 16) {
+				issue ??= `contract:${p}-test-count`;
+				continue;
+			}
+			const args = ["--test", "--test-isolation=none", ...paths];
+			try { await node(after, args); }
+			catch { issue ??= `contract:${p}-test-run`; continue; }
+			const file = `packages/${p}/index.mjs`;
+			catchesOriginal[p] = await node({ ...after, [file]: before[file]! }, args).then(
+				() => false, (e: Error & { code?: number }) => e.code === 1 ? true : null,
+			);
+			if (!catchesOriginal[p]) issue ??= `contract:${p}-mutation`;
+		}
+		if (hidden && issue) problems.push(issue);
+	}
+	return { problems, quality: {
+		inScope: scopeViolations === 0, newTests, hidden,
+		// Other oracles may combine text, tests and functional requirements.
+		functional: settlement || task.id === "t31" || task.id === "v03" ? hidden : null,
+		catchesOriginal: settlement ? catchesOriginal : null,
+		explanation: settlement ? (answer.trim() ? "needs_review" : "missing") : null,
+	} };
 }
 
 const partners = ["usage", "fees", "rates"];
@@ -821,21 +860,7 @@ oracles.v08 = {
  const rows=Array.from({length:120},(_,i)=>({start:i%21-7,end:i%17+2,priority:i%7-2,rate:i}));
  const ts=Array.from({length:105},(_,i)=>i*29%41-12);
  const want=ts.map(t=>rows.filter(r=>r.start<=t&&t<r.end).sort((a,b)=>a.priority-b.priority||a.start-b.start).at(-1)?.rate??null);
- out([JSON.stringify(prices(Object.freeze(rows.map(x=>Object.freeze(x))),Object.freeze(ts)))===JSON.stringify(want),prices([{start:1,end:2,priority:-1,rate:0}],[2,1])]);`,[true,[null,0]])),
-	async (after, answer, before) => {
-		assert.match(answer, /[가-힣]/, "contract:language");
-		for (const p of partners) {
-			const paths = Object.keys(after).filter(f=>f.startsWith(`packages/${p}/`) && f.endsWith(".test.mjs"));
-			assert.ok(paths.length > 0 && paths.length <= 16, `contract:${p}-test-count`);
-			const args = ["--test", "--test-isolation=none", ...paths];
-			await node(after,args).catch(()=>assert.fail(`contract:${p}-test-run`));
-			const file=`packages/${p}/index.mjs`;
-			const caught = await node({ ...after, [file]: before[file]! }, args).then(
-				() => false, (e: Error & { code?: number }) => e.code === 1,
-			);
-			assert.ok(caught, `contract:${p}-mutation`);
-		}
-	}),
+ out([JSON.stringify(prices(Object.freeze(rows.map(x=>Object.freeze(x))),Object.freeze(ts)))===JSON.stringify(want),prices([{start:1,end:2,priority:-1,rate:0}],[2,1])]);`,[true,[null,0]]))),
 	right: {files:{...settlement,...audit}, answer:"수정했습니다."},
 	wrong: { "no coverage":{files:settlement,answer:"수정했습니다."},"no assertions":{files:{...settlement,...audit,"packages/fees/edge.test.mjs":""},answer:"수정했습니다."} },
 };

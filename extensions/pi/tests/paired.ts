@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { found, put, tasks, natural, type Task } from "./blind-cases.ts";
-import { grade } from "./blind-oracles.ts";
+import { evaluate } from "./blind-oracles.ts";
 import { isLive, RUN_STATUSES, VERDICTS, type Run } from "../src/protocol.ts";
 
 const arms = ["native", "baseline", "candidate"] as const;
@@ -27,18 +27,31 @@ const prompts: Record<string, string> = {
 	t48: "14시 7분경 주문이 안 된대. 고객 참조 번호 7f3a의 로그를 추적해서 원인을 ‘서비스명:오류코드’만으로 알려줘.",
 };
 
-function snapshot(dir: string, prefix = "", files: Record<string, string> = {}, limit = { files: 200, bytes: 4 << 20 }) {
+function snapshot(dir: string, prefix = "", files: Record<string, string> = {}, limit = { files: 200, bytes: 4 << 20 }, stamps?: string[]) {
 	for (const entry of readdirSync(join(dir, prefix), { withFileTypes: true })) {
 		if (!prefix && entry.name === ".git") continue;
 		const name = prefix + entry.name;
 		assert.ok(--limit.files >= 0 && name.length <= 1024, "oversized project");
-		if (entry.isDirectory()) snapshot(dir, name + "/", files, limit);
+		const stat = lstatSync(join(dir, name), { bigint: true });
+		stamps?.push(JSON.stringify([name, `${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.size}:${stat.mode}`]));
+		if (stat.isDirectory()) snapshot(dir, name + "/", files, limit, stamps);
 		else {
-			assert.ok(entry.isFile() && (limit.bytes -= lstatSync(join(dir, name)).size) >= 0, "unsafe or oversized output");
-			files[name] = readFileSync(join(dir, name), "utf8");
+			assert.ok(stat.isFile() && (limit.bytes -= Number(stat.size)) >= 0, "unsafe or oversized output");
+			if (!stamps) Object.defineProperty(files, name, { value: readFileSync(join(dir, name), "utf8"), enumerable: true });
 		}
 	}
 	return files;
+}
+
+// Only at direct suite boundaries. An unreadable or changing fixture cannot
+// substantiate a pass. Never read file contents while a worker may be writing.
+function testTree(repo?: string) {
+	if (!repo) return null;
+	try {
+		const stamps: string[] = [];
+		snapshot(repo, "", {}, undefined, stamps);
+		return hash(stamps.sort());
+	} catch { return null; }
 }
 
 function records(dir: string): Run[] {
@@ -112,13 +125,17 @@ export class Trial {
 	private readonly judgments = new Map<string, { ms: number; verdict: Run["verdict"] }>();
 	readonly progress: { reply: number; ms: number }[] = [];
 	readonly checks: {reply: number; startedMs: number; ms: number; failed: boolean | null}[] = [];
-	private readonly testing = new Map<string, {reply: number; startedMs: number}>();
+	private readonly testing = new Map<string, {reply: number; startedMs: number; before?: string | null}>();
+	private readonly repo?: string;
+	private readonly suites: {startedMs: number; endedMs: number; exit: number | null; passed: number | null; tree: string | null}[] = [];
+	private backgroundTests = 0;
 	otherTestMentions = 0;
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
 	private readonly cancellations = new Map<string, number>();
 	private readonly forecastTrial: boolean;
-	constructor(task: Task) {
+	constructor(task: Task, repo?: string) {
+		this.repo = repo;
 		this.forecastTrial = task.id === "v06" || task.id === "v07";
 		const prompt = prompts[task.id] ?? task.prompt;
 		const input = found(task);
@@ -195,9 +212,12 @@ export class Trial {
 			// Only direct foreground invocations, optionally with literal paths.
 			// A successful shell wrapper or background launch is not a test exit.
 			if (toolName === "bash" && typeof args?.command === "string" && /\bnode\s+--test\b/.test(args.command)) {
-				if (!args.background && typeof event.toolCallId === "string" && /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]*)*$/.test(args.command.trim()))
-					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms});
-				else this.otherTestMentions++;
+				const direct = /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]*)*$/.test(args.command.trim());
+				if (direct && args.background) this.backgroundTests++;
+				if (direct && !args.background && typeof event.toolCallId === "string") {
+					const full = /^node[ \t]+--test$/.test(args.command.trim());
+					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms, before: full ? testTree(this.repo) : undefined});
+				} else this.otherTestMentions++;
 			}
 			if (toolName === "read" && typeof args?.path === "string") {
 				const path = hash(args.path);
@@ -229,7 +249,16 @@ export class Trial {
 				// isError also covers validation failure, denial and abort.
 				const code = result?.structuredContent?.exit_code;
 				const confirmed = Number.isSafeInteger(code) && code >= 0 && code <= 255 && event.isError === (code !== 0);
-				this.checks.push({...check, ms, failed: confirmed ? code !== 0 : null});
+				const {before, ...timing} = check;
+				this.checks.push({...timing, ms, failed: confirmed ? code !== 0 : null});
+				if (before !== undefined) {
+					// Node's spec reporter: a zero exit alone includes an empty suite.
+					const text = Array.isArray(parts) && parts.length === 1 ? parts[0]?.text : null;
+					const footer = typeof text === "string" && /(?:^|\n)ℹ tests ([1-9]\d{0,8})\nℹ suites \d+\nℹ pass \1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms [\d.]+\s*$/.exec(text);
+					this.suites.push({ startedMs: check.startedMs, endedMs: ms, exit: confirmed ? code : null,
+						passed: confirmed && !code && footer ? Number(footer[1]) : null,
+						tree: before && before === testTree(this.repo) ? before : null });
+				}
 			}
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
 			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
@@ -257,6 +286,15 @@ export class Trial {
 			for (const [path, line] of this.logEvidence)
 				if (!this.seenFailure.has(path) && text.includes(line)) this.seenFailure.set(path, { reply: this.requests, ms });
 		}
+	}
+	suite() {
+		const final = this.suites.length ? testTree(this.repo) : null;
+		const full = this.suites.map(({tree, ...row}) => ({ ...row, sameTree: tree && final ? tree === final : null }));
+		const last = full.at(-1);
+		return {
+			full, backgroundRequests: this.backgroundTests, unfinished: this.testing.size,
+			verifiedMs: !this.testing.size && last?.passed && last.sameTree ? last.endedMs : null,
+		};
 	}
 	incidents() { return this.seenFailure.entries(); }
 	// Match a request to a known job or agent. Neither a request nor a tool
@@ -358,7 +396,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			symlinkSync(join(root, "extensions/pi"), join(data, "oms/pi"), "dir");
 			args.push("-e", join(root, "extensions/pi/src/oms.ts"));
 		}
-		const t = new Trial(task);
+		const t = new Trial(task, repo);
 		const correction = "출고팀에서 이미 예측을 받았대. 재고 계산은 취소하고 주문 오류 수정과 테스트만 마무리해줘.";
 		let sentMs: number | undefined, ackMs: number | undefined, visibleMs: number | undefined;
 		const start = Date.now();
@@ -457,7 +495,9 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			error ??= "scope correction not observed";
 		const all = records(runs);
 		const workers = all.filter((r) => !["job", "remote"].includes(r.action)).map((r) => t.worker(r, start));
-		const rawIssues = await grade(task, snapshot(repo), t.answer);
+		const suite = t.suite();
+		const {problems: rawIssues, quality} = await evaluate(task, snapshot(repo), t.answer);
+		const gradedMs = Date.now() - start;
 		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
 		const main = t.reported === t.requests && t.requests > 0 ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
@@ -466,7 +506,8 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		return {
 			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
 			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,
-			settledMs, wallMs, calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
+			settledMs, wallMs, gradedMs, measuredMs: Date.now() - start, quality, suite,
+			calls: t.calls, tools: Object.fromEntries(t.tools), toolErrors: t.toolErrors,
 			requests: t.requests, firstInput: t.firstInput, laterInput: main && t.firstInput !== null && t.requests > 1 ? main.input - t.firstInput : null,
 			missingReplies: t.requests - t.reported, main, total, accounting: ledger,
 			repeatedReads: t.repeatedReads, sameReadResults: t.sameReadResults, sameReadBytes: t.sameReadBytes,
