@@ -859,6 +859,13 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	const reads = connections();
 	assert.deepEqual((await compare()).structuredContent.machines[0].timing, timing);
 	assert.equal(connections(), reads, "formatting the history adds no SSH");
+	const preview = (command: string, gpus = 1) => r.tool("oms_machines", { machine: "lab", command, gpus });
+	const match = await preview(saved.remote.command);
+	assert.match(body(match), /History filtered by command and snapshot/);
+	assert.deepEqual(match.structuredContent.machines[0].timing, timing);
+	assert.equal((await preview(saved.remote.command, 0)).structuredContent.machines[0].timing, null);
+	assert.equal((await preview("echo not-run")).structuredContent.machines[0].timing, null);
+	assert.equal(connections(), reads, "looking up commands reuses the same cluster observation");
 	assert.deepEqual([r.messages.length, r.calls().length], sent);
 });
 

@@ -143,7 +143,7 @@ impl<'a> Link<'a> {
     }
 
     /// The device that the machine's `tailscale` means, once it was seen.
-    pub(super) fn device(&self) -> Option<String> {
+    pub(crate) fn device(&self) -> Option<String> {
         machines::device(self.store, self.name, self.machine.tailscale.as_ref()?)
     }
 

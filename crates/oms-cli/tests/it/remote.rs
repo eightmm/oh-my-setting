@@ -4728,6 +4728,58 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
 }
 
 #[test]
+fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
+    let rig = rig();
+    let command = "echo sample";
+    let good = id(&rig.cli(&["on", "lab", "--", command]));
+    let failed = id(&rig.cli(&["on", "lab", "--", command]));
+    let path = format!(".local/state/oms/runs/{failed}/run.json");
+    let mut run: Value = serde_json::from_str(&rig.read(&path)).unwrap();
+    run["remote"]["progress"] = json!({"state":"ended", "code":9});
+    rig.put(&path, &run.to_string());
+    let other = id(&rig.cli(&["on", "lab", "--", "echo unrelated"]));
+    let timing = |cmd| {
+        let all = rig.json(&["jobs", "--machine", "lab", "--command", cmd]);
+        all["machines"][0]["timing"].clone()
+    };
+    let seen = timing(command);
+    assert_eq!(seen["example"], good, "{seen}");
+    assert_eq!(seen["history"]["execution"]["samples"], 1);
+    assert_eq!(seen["latest_failure"], json!({"id":failed,"exit":9}));
+    let shown = rig.cli(&["jobs", "--machine", "lab", "--command", command]);
+    let text = String::from_utf8(shown.stdout).unwrap();
+    assert!(
+        text.contains(&good) && text.contains(&failed) && text.contains("exit code 9"),
+        "{text}"
+    );
+    assert!(!text.contains("unrelated"));
+    assert_eq!(timing("echo unrelated")["example"], other);
+    let older = format!(".local/state/oms/runs/{good}/run.json");
+    let original = rig.read(&older);
+    let mut changed: Value = serde_json::from_str(&original).unwrap();
+    changed["remote"]["computer"] = json!("a-different-computer");
+    rig.put(&older, &changed.to_string());
+    let unrelated = timing(command);
+    assert!(unrelated["example"].is_null(), "{unrelated}");
+    assert_eq!(unrelated["latest_failure"]["exit"], 9);
+    rig.put(&older, &original);
+    assert!(timing("touch preview-must-not-run")["example"].is_null());
+    assert!(!rig.repo.join("preview-must-not-run").exists());
+    assert!(!rig.read("ssh-calls").contains("preview-must-not-run"));
+    rig.put("repo/new-file", "different snapshot\n");
+    assert!(timing(command)["example"].is_null());
+    fs::remove_file(rig.repo.join("new-file")).unwrap();
+    assert_eq!(timing(command)["example"], good);
+    results(&rig, &["out"]);
+    assert!(timing(command)["example"].is_null());
+    let calls = rig.read("ssh-calls");
+    for bad in ["", "two\nlines", &"x".repeat(500)] {
+        assert!(!rig.cli(&["jobs", "--command", bad]).status.success());
+    }
+    assert_eq!(calls, rig.read("ssh-calls"));
+}
+
+#[test]
 fn timing_compares_result_rules_before_expanding_the_run_id() {
     let rig = rig();
     let config = rig.read(".config/oms/config.toml");

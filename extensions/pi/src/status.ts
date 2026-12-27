@@ -747,6 +747,7 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 			gpu_type: Type.Optional(Type.String()),
 			vram_gb: Type.Optional(Type.Integer({ minimum: 1 })),
 			build_cache: Type.Optional(Type.String()),
+			command: Type.Optional(Type.String({ description: "Exact shell line for history on this snapshot. Never run here; no secrets." })),
 			cpus: Type.Optional(Type.Integer({ minimum: 1 })),
 			// Not "memory": that word must find oms_memory alone.
 			ram_gb: Type.Optional(Type.Integer({ minimum: 1 })),
