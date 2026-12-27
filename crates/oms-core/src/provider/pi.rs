@@ -744,7 +744,7 @@ async fn served(base: &str) -> std::result::Result<Vec<String>, String> {
 
 /// Load gauges read from a loopback server's `/metrics` endpoint. Requests are those of
 /// the whole server, as `[local] workers` is; the KV cache is that of its fullest engine.
-#[derive(Default, Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Default, Debug, Clone, PartialEq, Serialize)]
 pub struct Load {
     running: Option<usize>,
     waiting: Option<usize>,
@@ -761,11 +761,14 @@ pub struct Load {
 
 // A histogram average needs both components on exactly the same schedulers.
 // Duplicate or mixed levels of aggregation are ambiguous, so omit the reading.
-#[derive(Default, Debug, Clone, Copy, PartialEq)]
+#[derive(Default, Debug, Clone, PartialEq)]
 struct Counters {
     schedulers: u64,
     queue: Option<(f64, usize)>,
     ttft: Option<(f64, usize)>,
+    // Only needed when one scheduler can hide another's reset. Sorted by
+    // scheduler, bounded by the scrape, kept without the labels.
+    parts: Vec<[Option<f64>; 5]>,
 }
 
 fn mean_ms((secs, n): (f64, usize)) -> Option<f64> {
@@ -780,17 +783,28 @@ impl Load {
         if self.counters.schedulers != old.counters.schedulers || elapsed.is_zero() {
             return None;
         }
-        let mean = |new: Option<(f64, usize)>, old: Option<(f64, usize)>| {
+        let monotone = |i: usize| {
+            self.counters
+                .parts
+                .iter()
+                .zip(&old.counters.parts)
+                .all(|(a, b)| a[i] >= b[i])
+        };
+        let mean = |i, new: Option<(f64, usize)>, old: Option<(f64, usize)>| {
             let (a, b) = (new?, old?);
+            if !monotone(i) || !monotone(i + 1) {
+                return None;
+            }
             mean_ms((a.0 - b.0, a.1.checked_sub(b.1)?))
         };
         let output = self
             .generation_tokens_total
             .zip(old.generation_tokens_total)
+            .filter(|_| monotone(4))
             .and_then(|(a, b)| a.checked_sub(b));
         Some(serde_json::json!({
-            "queue_mean_ms": mean(self.counters.queue, old.counters.queue),
-            "ttft_mean_ms": mean(self.counters.ttft, old.counters.ttft),
+            "queue_mean_ms": mean(0, self.counters.queue, old.counters.queue),
+            "ttft_mean_ms": mean(2, self.counters.ttft, old.counters.ttft),
             "generation_tokens_per_second": output.map(|n| n as f64 / elapsed.as_secs_f64())
         }))
     }
@@ -824,14 +838,14 @@ pub async fn gauges(endpoint: &str) -> Option<Load> {
 /// retain labels, or infer capacity from the name of a model.
 pub async fn pressure(endpoint: &str, workers: usize, confirm: bool) -> Option<&'static str> {
     let first = gauges(endpoint).await?;
-    let reason = pressure_of(first, workers)?;
+    let reason = pressure_of(&first, workers)?;
     // Only a queued request or high KV reading that would change the choice
     // merits a second look. Never defer a hard worker limit.
     if !confirm || first.running.is_some_and(|n| n >= workers) {
         return Some(reason);
     }
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    pressure_of(gauges(endpoint).await.unwrap_or(first), workers)
+    pressure_of(gauges(endpoint).await.as_ref().unwrap_or(&first), workers)
 }
 
 fn whole(value: f64) -> Option<usize> {
@@ -885,10 +899,14 @@ fn summarize(samples: Samples<'_>, out: &mut Load) {
         schedulers: identity.finish(),
         queue: pair(0),
         ttft: pair(2),
+        parts: Vec::new(),
     };
     out.queue_mean_ms = out.counters.queue.and_then(mean_ms);
     out.ttft_mean_ms = out.counters.ttft.and_then(mean_ms);
     out.generation_tokens_total = total(4).and_then(whole);
+    if samples.len() > 1 {
+        out.counters.parts = samples.into_values().collect();
+    }
 }
 
 fn parse_gauges(body: &str) -> Option<Load> {
@@ -985,7 +1003,7 @@ fn parse_gauges(body: &str) -> Option<Load> {
     (out != Load::default()).then_some(out)
 }
 
-fn pressure_of(load: Load, workers: usize) -> Option<&'static str> {
+fn pressure_of(load: &Load, workers: usize) -> Option<&'static str> {
     // `running` already includes OMS requests. Adding the slot count again
     // would throttle the same client twice.
     if load.running.is_some_and(|n| n >= workers) {
@@ -1001,7 +1019,7 @@ fn pressure_of(load: Load, workers: usize) -> Option<&'static str> {
 
 #[cfg(test)]
 fn load(body: &str, workers: usize) -> Option<&'static str> {
-    pressure_of(parse_gauges(body)?, workers)
+    pressure_of(&parse_gauges(body)?, workers)
 }
 
 /// The most of an answer that is read.
@@ -1539,6 +1557,40 @@ vllm:generation_tokens_total{{engine="{engine}"}} {generated}"#
         assert!(a.interval(&b, elapsed).unwrap()["generation_tokens_per_second"].is_null());
         assert!(a.interval(&a, elapsed).unwrap()["ttft_mean_ms"].is_null());
         assert!(a.interval(&parse(1, 5, 1.0, 2.5, 45), elapsed).is_none());
+        // Progress on the second engine must not hide resets on the first.
+        let engines = |first, count, tokens, other| {
+            parse_gauges(&format!(
+                r#"vllm:request_queue_time_seconds_sum{{engine="0"}} {first}
+vllm:request_queue_time_seconds_count{{engine="0"}} {count}
+vllm:time_to_first_token_seconds_sum{{engine="0"}} 2
+vllm:time_to_first_token_seconds_count{{engine="0"}} 5
+vllm:generation_tokens_total{{engine="0"}} {tokens}
+vllm:request_queue_time_seconds_sum{{engine="1"}} {other}
+vllm:request_queue_time_seconds_count{{engine="1"}} {other}
+vllm:time_to_first_token_seconds_sum{{engine="1"}} {other}
+vllm:time_to_first_token_seconds_count{{engine="1"}} {other}
+vllm:generation_tokens_total{{engine="1"}} {other}"#
+            ))
+            .unwrap()
+        };
+        let old = engines(2, 4, 50, 100);
+        let delta = |sum, n, tokens| {
+            engines(sum, n, tokens, 200)
+                .interval(&old, elapsed)
+                .unwrap()
+        };
+        assert_eq!(
+            delta(2, 4, 50),
+            json!({"queue_mean_ms":1000.0,"ttft_mean_ms":1000.0,"generation_tokens_per_second":50.0})
+        );
+        for mixed in [delta(1, 4, 50), delta(2, 3, 50)] {
+            assert!(mixed["queue_mean_ms"].is_null(), "{mixed}");
+            assert_eq!(mixed["ttft_mean_ms"], 1000.0);
+            assert_eq!(mixed["generation_tokens_per_second"], 50.0);
+        }
+        let restarted = delta(2, 4, 1);
+        assert!(restarted["generation_tokens_per_second"].is_null());
+        assert_eq!(restarted["queue_mean_ms"], 1000.0);
         let duplicate =
             parse_gauges("vllm:generation_tokens_total 3\nvllm:generation_tokens_total 3").unwrap();
         assert!(duplicate.generation_tokens_total.is_none());
