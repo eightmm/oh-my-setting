@@ -1907,6 +1907,23 @@ The paired grader withholds a final total while any attempt has no terminal
 record, even if the reported amounts match. This change does not estimate
 a running model's unreported usage.
 
+[One RPC, two answers](evidence/history-cut.jsonl). While a writer corrected
+one run, `usage.summary` returned 10 input tokens by provider and 27 for the
+same request in 8/8 trials. The first single-pass reader fixed that but still
+lost the group in 8/8 trials when the correction crossed a second boundary.
+`5a6e15821c6a` pins both files under the writer lock and takes its cutoff
+**after** waiting. Both views reported 27 in 16/16 trials, half with rotation.
+This does not make unrelated queries or external edits atomic.
+
+[Release measurements](evidence/history-cost.jsonl) agreed on all 70 quiet
+pairs apart from the rolling start time. On a private 1,413-line ledger copy,
+median bytes read fell from 895,930 to 448,027 and median/p95 elapsed time
+from 1.526/1.729 to 1.359/1.550 ms. On 100k synthetic lines outside normal
+retention, median CPU fell from 50 to 40 ms and elapsed time from 48.100 to
+42.395 ms. Not uniformly faster: empty median rose 0.320 → 0.336 ms and
+mixed p95 rose 8.946 → 14.252 ms. Median sampled RSS grew by 0.58 MiB on
+mixed and 1.04 MiB on reordered input. No worker or model speedup inferred.
+
 [First admission refusals](evidence/budget-refusal.jsonl) previously
 appeared as missing token reports. In 16 refusals after a main reply or
 another worker, the new core recorded 16 decisions and no missing reports.

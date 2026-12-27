@@ -895,10 +895,10 @@ impl Server {
                 let p: UsageAsk = parse(params)?;
                 let store = manager.store.clone();
                 blocking(move || {
-                    let mut summary = crate::usage::summary(&store, p.since_secs, p.by);
-                    if let Some(id) = p.request_root {
-                        summary.request = Some(crate::usage::request::read(&store, &id)?);
-                    }
+                    let summary = match p.request_root {
+                        Some(id) => crate::usage::with_request(&store, p.since_secs, p.by, &id)?,
+                        None => crate::usage::summary(&store, p.since_secs, p.by),
+                    };
                     Ok(json!({"summary": summary, "text": crate::usage::text(&summary)}))
                 })
                 .await?

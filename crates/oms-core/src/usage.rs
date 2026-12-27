@@ -235,19 +235,35 @@ fn lines(file: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
     scan(&file.with_extension("jsonl.1"), &mut accept).and(scan(file, accept))
 }
 
-fn scan(path: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
+// Rotation renames files and appends to a new one. Pin both the inode and
+// the end of this generation so a later append cannot extend this read.
+fn snapshot(path: &Path) -> io::Result<Option<io::Take<fs::File>>> {
+    match ledger(path, OFlags::RDONLY) {
+        Ok((file, len)) => Ok(Some(file.take(len))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn scan(path: &Path, accept: impl FnMut(&str)) -> io::Result<()> {
+    if let Some(input) = snapshot(path)? {
+        scan_open(input, accept)?;
+    }
+    Ok(())
+}
+
+fn scan_open(open: io::Take<fs::File>, mut accept: impl FnMut(&str)) -> io::Result<()> {
     let mut line = Vec::new();
-    let (open, _) = match ledger(path, OFlags::RDONLY) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e),
-    };
     let mut input = BufReader::new(open);
     loop {
         line.clear();
         let mut bounded = (&mut input).take(MOST_ROW as u64 + 1);
         if bounded.read_until(b'\n', &mut line)? == 0 {
-            return Ok(());
+            return if input.get_ref().limit() == 0 {
+                Ok(())
+            } else {
+                Err(io::Error::other("usage ledger shortened during read"))
+            };
         }
         if line.len() > MOST_ROW && line.last() != Some(&b'\n') {
             input.skip_until(b'\n')?;
@@ -529,28 +545,48 @@ fn history(
     since: i64,
     keep: impl Fn(&Ran) -> bool,
 ) -> impl Iterator<Item = Observation> {
-    // Keep large records out of the hash buckets. During growth both old and
-    // new tables coexist, even though each ID needs only one current record.
-    let mut runs: HashMap<String, Box<Ran>> = HashMap::new();
-    let mut verdicts: HashMap<String, Verdict> = HashMap::new();
-    let mut applied: HashSet<String> = HashSet::new();
+    let mut h = History::default();
     let _ = lines(&place(store, "runs.jsonl"), |text| {
-        // Skip canonical request-only rows. Old spellings and reordered fields
-        // still go through the general reader.
-        if let Some((tag, _)) = text
-            .strip_prefix(r#"{"row":""#)
-            .and_then(|s| s.split_once('"'))
-            && matches!(
-                tag,
-                "turn" | "attempt" | "admission" | "remote" | "collection"
-            )
+        if !request_only(text)
+            && let Some(row) = Row::parse(text)
         {
-            return;
+            h.add(row, since, &keep);
         }
-        match Row::parse(text) {
+    });
+    h.observations()
+}
+
+// Old spellings and reordered fields still go through the general reader.
+fn request_only(text: &str) -> bool {
+    matches!(
+        text.strip_prefix(r#"{"row":""#)
+            .and_then(|s| s.split_once('"')),
+        Some((
+            "turn" | "attempt" | "admission" | "remote" | "collection",
+            _
+        ))
+    )
+}
+
+#[derive(Default)]
+struct History {
+    // Keep large records out of the hash buckets while the table grows.
+    runs: HashMap<String, Box<Ran>>,
+    verdicts: HashMap<String, Verdict>,
+    applied: HashSet<String>,
+}
+
+impl History {
+    fn add(&mut self, row: Row, since: i64, keep: impl Fn(&Ran) -> bool) {
+        let Self {
+            runs,
+            verdicts,
+            applied,
+        } = self;
+        match row {
             // A run settled twice, as after a recovery, counts once, as it was last.
             // Its ID is only the key until every row is read.
-            Some(Row::Run(mut r)) => {
+            Row::Run(mut r) => {
                 // Every scope check, including the time window, applies to the
                 // last observation. A correction may retire an archived row.
                 if r.finished >= since && r.action != Action::Job && !r.login.is_empty() && keep(&r)
@@ -560,31 +596,36 @@ fn history(
                     runs.remove(&r.id);
                 }
             }
-            Some(
-                Row::Turn(_)
-                | Row::Remote { .. }
-                | Row::Collection { .. }
-                | Row::Admission { .. }
-                | Row::Attempt { .. },
-            )
-            | None => {}
-            Some(Row::Verdict { id, verdict, .. }) => {
+            Row::Turn(_)
+            | Row::Remote { .. }
+            | Row::Collection { .. }
+            | Row::Admission { .. }
+            | Row::Attempt { .. } => {}
+            Row::Verdict { id, verdict, .. } => {
                 verdicts.insert(id, verdict);
             }
-            Some(Row::Applied { id, .. }) => {
+            Row::Applied { id, .. } => {
                 applied.insert(id);
             }
-            Some(Row::Undone { id, .. }) => {
+            Row::Undone { id, .. } => {
                 applied.remove(&id);
             }
         }
-    });
-    runs.into_iter().map(move |(id, mut r)| {
-        let judged = verdicts.get(&id).copied();
-        let used = applied.contains(&id);
-        r.id = id;
-        (r, judged, used)
-    })
+    }
+
+    fn observations(self) -> impl Iterator<Item = Observation> {
+        let Self {
+            runs,
+            verdicts,
+            applied,
+        } = self;
+        runs.into_iter().map(move |(id, mut r)| {
+            let judged = verdicts.get(&id).copied();
+            let used = applied.contains(&id);
+            r.id = id;
+            (r, judged, used)
+        })
+    }
 }
 
 /// Measurements for an explicit dry run only. Include unsuccessful requests
@@ -984,13 +1025,53 @@ pub(crate) fn evidence(recent: &Recent, task_kind: Option<&str>) -> HashMap<Rout
         .collect()
 }
 
+fn ended(r: &Ran, now: i64) -> bool {
+    r.finished <= now && !r.status.is_live() && r.task_kind.as_deref() != Some(TRIAL)
+}
+
 pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
     let now = crate::now();
     let since = now - since_secs.clamp(60, LONGEST);
+    grouped(
+        store,
+        since,
+        now,
+        by,
+        history(store, since, |r| ended(r, now)),
+    )
+}
+
+/// The request and ended-run groups must see the same ledger generation.
+pub(crate) fn with_request(
+    store: &Store,
+    since_secs: i64,
+    by: By,
+    root: &str,
+) -> crate::types::Result<Summary> {
+    // A terminal correction can arrive in a later second while we wait
+    // for the writer. Use a cutoff at least as recent as the snapshot.
+    let pinned = request::pin(store, root)?;
+    let now = crate::now();
+    let since = now - since_secs.clamp(60, LONGEST);
+    let mut history = History::default();
+    let report = request::collect(
+        pinned,
+        Some(&mut |row| history.add(row, since, |r| ended(r, now))),
+    )?;
+    let mut summary = grouped(store, since, now, by, history.observations());
+    summary.request = Some(report);
+    Ok(summary)
+}
+
+fn grouped(
+    store: &Store,
+    since: i64,
+    now: i64,
+    by: By,
+    runs: impl Iterator<Item = Observation>,
+) -> Summary {
     let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
-    for (r, verdict, applied) in history(store, since, |r| {
-        r.finished <= now && !r.status.is_live() && r.task_kind.as_deref() != Some(TRIAL)
-    }) {
+    for (r, verdict, applied) in runs {
         let key = match by {
             By::Provider => r.provider.into(),
             By::Login => r.login,
@@ -1284,6 +1365,23 @@ mod tests {
             };
             assert_eq!(seen, want, "{len}");
         }
+        // A later append and even a rotation cannot change an open reading.
+        fs::write(&file, "old\n").unwrap();
+        let pinned = snapshot(&file).unwrap().unwrap();
+        fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap()
+            .write_all(b"later\n")
+            .unwrap();
+        fs::rename(&file, file.with_extension("jsonl.1")).unwrap();
+        fs::write(&file, "new\n").unwrap();
+        let mut seen = Vec::new();
+        scan_open(pinned, |line| seen.push(line.to_owned())).unwrap();
+        assert_eq!(seen, ["old\n"]);
+        let short = snapshot(&file).unwrap().unwrap();
+        fs::write(&file, "").unwrap();
+        assert!(scan_open(short, |_| ()).is_err());
         let _ = fs::remove_dir_all(top);
     }
 

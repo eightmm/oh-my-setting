@@ -1,6 +1,6 @@
 //! Per-user-request reading of the rotating usage ledger. Main turns have
 //! separate IDs. Run and attempt rows describe the same worker usage.
-use super::{Row, append, identifier, lines, place, record};
+use super::{Row, append, identifier, place, record};
 use crate::{
     config::RequestLimits,
     provider::Location,
@@ -434,10 +434,20 @@ fn measured(values: impl Iterator<Item = Option<u64>>) -> (Option<u64>, usize) {
 }
 
 pub fn read(store: &Store, root: &str) -> Result<Summary> {
-    // Opening the archive before rotation and the current file after it
-    // would silently skip a whole generation that has not been discarded.
+    collect(pin(store, root)?, None)
+}
+
+pub(super) struct Pinned<'a> {
+    root: &'a str,
+    files: [Option<io::Take<std::fs::File>>; 2],
+    lost: bool,
+}
+
+// Standalone readers release the lock as soon as both files are pinned.
+// Admission holds its lock through collection and reservation instead.
+pub(super) fn pin<'a>(store: &Store, root: &'a str) -> Result<Pinned<'a>> {
     let _guard = store.hold("usage-runs.lock", "is recording usage")?;
-    read_locked(store, root)
+    pin_locked(store, root)
 }
 
 // The attempt is logged before collection and verification. Recovery can
@@ -507,8 +517,22 @@ fn conflicts<K, V: PartialEq>(
     }
 }
 
-fn read_locked(store: &Store, root: &str) -> Result<Summary> {
+fn pin_locked<'a>(store: &Store, root: &'a str) -> Result<Pinned<'a>> {
     validate(root)?;
+    let file = place(store, "runs.jsonl");
+    let files = [
+        super::snapshot(&file.with_extension("jsonl.1"))?,
+        super::snapshot(&file)?,
+    ];
+    let mut lost = false;
+    rotated(&place(store, ROTATED), |id| lost |= id == root.as_bytes())?;
+    Ok(Pinned { root, files, lost })
+}
+
+pub(super) fn collect(
+    Pinned { root, files, lost }: Pinned<'_>,
+    mut history: Option<&mut dyn FnMut(Row)>,
+) -> Result<Summary> {
     let mut runs = HashMap::new();
     let mut remote = HashMap::new();
     let mut collections = HashMap::new();
@@ -519,62 +543,75 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
     let mut begin = i64::MAX;
     let mut conflicting_receipts = false;
     // Bounded by the two rotating ledger files.
-    lines(&place(store, "runs.jsonl"), |line| {
-        // An escaped hex digit need not appear literally. The shortcut is
-        // only a negative filter; always compare the decoded ID below.
-        if !line.as_bytes().contains(&b'\\') && !line.contains(root) {
-            return;
-        }
-        match Row::parse(line) {
-            Some(Row::Run(r)) if r.request_root.as_deref() == Some(root) => {
-                runs.insert(r.id.clone(), (r, None));
+    for file in files.into_iter().flatten() {
+        super::scan_open(file, |line| {
+            // A grouped reading also needs unrelated runs and verdicts. Skip
+            // canonical request-only rows only when the ID cannot match.
+            if (history.is_none() || super::request_only(line))
+                && !line.as_bytes().contains(&b'\\')
+                && !line.contains(root)
+            {
+                return;
             }
-            Some(Row::Remote {
-                request_root,
-                id,
-                times,
-                allocations,
-            }) if request_root == root => {
-                for task in allocations {
-                    observed.insert((id.clone(), task.task, task.submitted), task.gpu_seconds);
+            match Row::parse(line) {
+                Some(Row::Run(r)) if r.request_root.as_deref() == Some(root) => {
+                    if let Some(accept) = &mut history {
+                        accept(Row::Run(r.clone()));
+                    }
+                    runs.insert(r.id.clone(), (r, None));
                 }
-                remote.insert(id, times);
+                Some(Row::Remote {
+                    request_root,
+                    id,
+                    times,
+                    allocations,
+                }) if request_root == root => {
+                    for task in allocations {
+                        observed.insert((id.clone(), task.task, task.submitted), task.gpu_seconds);
+                    }
+                    remote.insert(id, times);
+                }
+                Some(Row::Collection {
+                    request_root,
+                    id,
+                    attempt,
+                    collection_ms,
+                }) if request_root == root => {
+                    collections.insert((id, attempt), collection_ms);
+                }
+                Some(Row::Turn(t)) if t.request_root == root => {
+                    conflicting_receipts |= conflicts(turns.entry(t.id.clone()), t);
+                }
+                Some(Row::Admission {
+                    request_root,
+                    id,
+                    number,
+                    created,
+                    estimated_tokens,
+                }) if request_root == root => {
+                    begin = begin.min(created.saturating_mul(1000));
+                    admissions.insert((id, number), estimated_tokens);
+                }
+                Some(Row::Attempt {
+                    request_root,
+                    id,
+                    number,
+                    usage,
+                    endpoint_location,
+                    ..
+                }) if request_root == root => {
+                    conflicting_receipts |=
+                        conflicts(attempts.entry((id, number)), (usage, endpoint_location));
+                }
+                Some(row) => {
+                    if let Some(accept) = &mut history {
+                        accept(row);
+                    }
+                }
+                None => {}
             }
-            Some(Row::Collection {
-                request_root,
-                id,
-                attempt,
-                collection_ms,
-            }) if request_root == root => {
-                collections.insert((id, attempt), collection_ms);
-            }
-            Some(Row::Turn(t)) if t.request_root == root => {
-                conflicting_receipts |= conflicts(turns.entry(t.id.clone()), t);
-            }
-            Some(Row::Admission {
-                request_root,
-                id,
-                number,
-                created,
-                estimated_tokens,
-            }) if request_root == root => {
-                begin = begin.min(created.saturating_mul(1000));
-                admissions.insert((id, number), estimated_tokens);
-            }
-            Some(Row::Attempt {
-                request_root,
-                id,
-                number,
-                usage,
-                endpoint_location,
-                ..
-            }) if request_root == root => {
-                conflicting_receipts |=
-                    conflicts(attempts.entry((id, number)), (usage, endpoint_location));
-            }
-            _ => {}
-        }
-    })?;
+        })?;
+    }
     let (remote_gpu_seconds, remote_missing_gpu_seconds) =
         measured(remote.values().map(|r| r.gpu_seconds));
     let (remote_queue_seconds, remote_missing_queue_seconds) =
@@ -598,8 +635,6 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
     let (job_execution_seconds, jobs_missing_execution_seconds) =
         measured(jobs.map(|r| r.finished.checked_sub(r.started?)?.try_into().ok()));
     let (pi_total_tokens, pi_missing_totals) = measured(turns.values().map(|t| t.pi_total));
-    let mut lost = false;
-    rotated(&place(store, ROTATED), |id| lost |= id == root.as_bytes())?;
     let mut summary = Summary {
         request_root: root.into(),
         rotated: lost,
@@ -897,7 +932,7 @@ pub(crate) async fn reserve(
     };
     crate::blocking(move || {
         let _guard = store.hold("usage-runs.lock", "is recording usage")?;
-        let mut summary = read_locked(&store, &root)?;
+        let mut summary = collect(pin_locked(&store, &root)?, None)?;
         if let Some(reason) = summary.unavailable() {
             return Err(Failure::new(FailureKind::LimitReached, reason));
         }

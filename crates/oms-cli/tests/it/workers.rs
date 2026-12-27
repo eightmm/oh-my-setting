@@ -677,6 +677,16 @@ fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     assert_eq!(all["main_and_workers"]["output"], 35);
     assert_eq!(all["main_and_workers"]["credits"], 0.5);
     assert_eq!(all["retry"]["input"], 10);
+    // The same scan supplies both views. Request filters must not drop
+    // another root's run from the groups, nor count it in this request.
+    for by in ["login", "provider", "model", "action", "route"] {
+        let combined = c
+            .call("usage.summary", json!({"request_root": root, "by":by}))
+            .unwrap();
+        let separate = c.call("usage.summary", json!({"by":by})).unwrap();
+        assert_eq!(combined["summary"]["request"], all);
+        assert_eq!(combined["summary"]["groups"], separate["summary"]["groups"]);
+    }
     assert!(
         !rig.read(".local/state/oms/usage/runs.jsonl")
             .contains("do not save this")
