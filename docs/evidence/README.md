@@ -430,6 +430,33 @@ connection while held. `corrupt` changed the held time limit above policy.
 Each submitted and stopped exactly once; only the first two cases released.
 No remote jobs, result artifacts or B8 cells.
 
+## Denied before first dispatch or missing a report?
+
+[Live receipts](live-receipts.jsonl) are two separate Astra triplets from
+`paired.ts --live --cases v07,v08 --seconds 600` with the pinned Pi and
+clean `f65c351f05a9` and `44f5a5f1b324` checkouts. Times are milliseconds
+from launch; `Rounded` uses a worker clock at whole seconds. `reported` is
+a retained subtotal, not the trial total. `checks` are direct foreground
+observations only, independent of the fixture grade. Neither OMS build
+recorded the reason for non-dispatch separately from an ordinary limit.
+
+[Budget replay](budget-refusal.jsonl) compares `02953a690b65` with
+`cadd86b533b7`, debug builds, real CLI RPC and fake providers, eight pairs
+in alternating order. Two deliveries of one reply, three worker places,
+no retries, 34-token admission threshold. `queue` launches two distinct
+requests to one AGY slot: 20+4 main and 10+5 worker tokens, then refusal.
+`trial` uses the same new evaluator with each build's run records and
+request summary after restart. `denied` uses a 33+4 reply, `retry` a quota
+failure after dispatch, `partial` an output-only worker. Removing the new
+marker, adding a conflicting admission, attempt or incomplete side, and
+marking a rotated request each kept the report missing. These last five
+checks use disposable ledger mutations. No prior live evidence was rewritten.
+
+[Short-file selection](short-file.jsonl) records the first 15 of 21 new
+bilingual selection pairs. One timed-out candidate retains both requests
+but null usage. `calls` are proposals, not permission to run them: only
+search was allowed and no worker ran.
+
 ## Reusing a reported location
 
 [Checkout replay](citation-copy.jsonl) uses two release controllers, separate

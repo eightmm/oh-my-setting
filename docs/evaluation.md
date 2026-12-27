@@ -1541,6 +1541,13 @@ memory calls instead of one. Input on the latter set fell from 112,064 to
 per arm. First input **rose** by 143 tokens across those 21 prompts.
 We rejected the change despite the aggregate savings.
 
+A [short file request variant](evidence/short-file.jsonl) kept the full
+interface for most prompts. On new prompts the baseline scored 14/15 and
+`aea74a7bebbe` 13/15. One search timed out before a proposal; a request for
+another person to check uncommitted code led to a shell proposal instead
+of review. We counted both misses, did not retry and stopped: 20/21 was
+out of reach. No latency or token win inferred from incomplete responses.
+
 A [delayed-core test](evidence/late-bash.csv) on Pi 1.10 and 1.12 found
 another way to change the prefix. On `f65c351f05a9` a late reply added the
 bash background parameter between two reads, without its waiting rules.
@@ -1561,6 +1568,13 @@ a failed attempt without usage hid the next provider's 10 input and 5 output.
 The follow-up tests require that reported subtotal and one missing attempt,
 not a claim that the failed attempt cost nothing. A worker reporting only 11
 output tokens cannot start another worker under an 11-token budget.
+
+[First admission refusals](evidence/budget-refusal.jsonl) previously
+appeared as missing token reports. In 16 refusals after a main reply or
+another worker, the new core recorded 16 decisions and no missing reports.
+A denied retry after an unreported quota failure still showed a missing
+report in all eight cases. A worker that reported only output still left
+total input unknown. This changes neither the admission limits nor billing.
 
 [Before-worker accounting](evidence/turn-admission.jsonl) reproduced a timing
 hole on Pi 1.10 and 1.12. A reply reporting 90 input and 10 output could start
@@ -1773,6 +1787,25 @@ choice followed from it.
 12 failures, equally split between tool responses and notices. Each of the
 12 explicit acceptances followed delivery. Scripted replies, fake workers,
 no measure of autonomous delegation.
+
+[Live Astra triplets](evidence/live-receipts.jsonl) on `44f5a5f1b324` and
+`f65c351f05a9` passed all six independent fixture grades. On `v07` the
+candidate saw the narrowed scope at 10.06 s and asked to stop the forecast
+at 16.85 s. It ended cancelled. On `v08` both OMS arms requested two
+workers but only one ran. In the candidate the incident was visible at
+7.27 s, the requests came at 19.19 s, the AGY result at 105.69 s, the
+other failure notice at 108.46 s and the patch application at 110.76 s.
+No explicit verdict or worker-specific check was recorded. The candidate
+had five other mentions of tests but no confirmed direct test exit. The
+independent fixture grade is not evidence of that missing step.
+
+Native, baseline and candidate settled in 140.45, 218.27 and 205.81 s.
+Native used 59,722 input tokens. The candidate reported 250,632 main plus
+146,890 AGY input, 397,522 in known subtotals. Both OMS trials lacked a
+report on the second worker. A `limit_reached` error without a start and
+only one recorded admission are consistent with refusal before dispatch,
+but not the explicit receipt added since. We left both totals **unknown**.
+This is not a productivity improvement or a cell in the 180-run comparison.
 
 ## Repeated summaries and actual worker overlap (2026-12-27)
 
