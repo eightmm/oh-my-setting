@@ -510,12 +510,7 @@ impl Manager {
                 drop((_slots, permit));
                 if run.patch.is_some() {
                     // Only what the run before it left; it stays with that one.
-                    self.store.uncopied(id);
-                    self.update(id, |run| {
-                        run.root = None;
-                        (run.patch, run.patch_identity) = (None, None);
-                        run.changed_files.clear();
-                    });
+                    self.forget_copy(id);
                 }
                 match self
                     .park(id, (&req, named), &mut e, &mut parked, &mut cancelled)

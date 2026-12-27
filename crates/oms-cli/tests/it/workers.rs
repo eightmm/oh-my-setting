@@ -4235,19 +4235,21 @@ fn a_project_can_withdraw_permission_while_the_worker_copy_is_prepared() {
     ] {
         let rig = Rig::new();
         // Change only the original's policy after the worker tree is pinned.
-        rig.put("changed-policy", policy);
         rig.program(
             "bin/git",
             r#"#!/bin/sh
 /usr/bin/git "$@" || exit
-case "$*" in *'worktree add'*) cp "$HOME/changed-policy" "$HOME/repo/.oms.toml" ;; esac
+case "$*" in *'worktree add'*) if test -f "$HOME/changed-policy"; then cp "$HOME/changed-policy" "$HOME/repo/.oms.toml"; fi ;; esac
 "#,
         );
         let mut c = rig.serve();
-        let run = c.finish("FAKE=edit", json!({"provider":"codex","mode":"write"}));
+        let first = c.finish("FAKE=edit", json!({"provider":"codex","mode":"write"}));
+        assert!(!first["patch"].is_null(), "{first}");
+        rig.put("changed-policy", policy);
+        let run = c.finish("go on", json!({"continue_run":first["id"]}));
         assert_eq!(rig.read("repo/.oms.toml"), policy);
         assert!(
-            rig.model_calls().is_empty(),
+            rig.model_calls().len() == 1,
             "a worker saw the task after policy changed"
         );
         assert_eq!(run["error"]["kind"], kind, "{run}");
@@ -4257,6 +4259,15 @@ case "$*" in *'worktree add'*) cp "$HOME/changed-policy" "$HOME/repo/.oms.toml" 
             .join(".local/state/oms/runs")
             .join(run["id"].as_str().unwrap());
         assert!(!dir.join("base").exists(), "no unfinished copy to recover");
+        fs::remove_file(rig.home.join("changed-policy")).unwrap();
+        fs::remove_file(rig.home.join("repo/.oms.toml")).unwrap();
+        let last = c.finish("FAKE=put PUT=new/b", json!({"continue_run":run["id"]}));
+        assert_eq!(last["status"], "succeeded", "{last}");
+        assert_eq!(
+            last["changed_files"],
+            json!(["M\ta.txt", "A\tmade-by-codex", "A\tnew/b"]),
+            "{last}"
+        );
         assert_eq!(rig.git(&["worktree", "list"]).lines().count(), 1);
         assert_eq!(
             fs::read_dir(rig.home.join(".local/state/oms/worktrees"))

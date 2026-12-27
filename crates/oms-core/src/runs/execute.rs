@@ -255,9 +255,12 @@ impl Manager {
         // A denial added meanwhile belongs to the original, not the pinned
         // copy. Check again before opening the worker's input or spawning it.
         let original = call.req.cwd.clone();
-        let policy = crate::blocking(move || crate::config::Project::load(Path::new(&original)))
-            .await
-            .and_then(|project| {
+        let policy =
+            crate::blocking(move || crate::config::Project::load(Path::new(&original))).await;
+        let allowed = if self.stopping(call.id) {
+            Err(Failure::new(FailureKind::Cancelled, "cancelled on request"))
+        } else {
+            policy.and_then(|project| {
                 let provider = call.login.kind.id();
                 if project.denies(provider, &call.choice.model.id) {
                     return Err(Failure::new(
@@ -265,16 +268,14 @@ impl Manager {
                         format!("this project denies the selected {provider} worker"),
                     ));
                 }
-                if self.stopping(call.id) {
-                    return Err(Failure::new(FailureKind::Cancelled, "cancelled on request"));
-                }
                 Ok(())
-            });
-        if let Err(why) = policy {
+            })
+        };
+        if let Err(why) = allowed {
             if let Some(copy) = checkout {
                 copy.remove().await;
                 if mode == Mode::Write {
-                    self.store.uncopied(call.id);
+                    self.forget_copy(call.id);
                 }
             }
             return Err(why);
