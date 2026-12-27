@@ -12,7 +12,10 @@ use std::{
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
 };
 
 /// How long ago a file was last written; none when nobody can tell.
@@ -26,6 +29,8 @@ pub(crate) fn age(entry: &fs::DirEntry) -> Option<std::time::Duration> {
 }
 
 const MAX_TRANSCRIPT: u64 = 4 * 1024 * 1024;
+pub(crate) const REVIEW_BYTES: usize = 32 << 20;
+pub(crate) const REVIEW_FILES: usize = 100_000;
 /// A command says what matters at its end, so its log keeps the first part and
 /// then two files that take turns as the last part.
 const JOB_TAIL: u64 = 512 * 1024;
@@ -42,6 +47,21 @@ const EVENTS_RESERVE: u64 = 64 * 1024;
 #[derive(Clone)]
 pub struct Store {
     root: PathBuf,
+    next_review: Arc<Mutex<Option<ReviewPage>>>,
+}
+
+/// A file's identity and last inode change, even if size and mtime were restored.
+pub(crate) fn stamp(m: &fs::Metadata) -> (u64, u64, i64, i64) {
+    (m.dev(), m.ino(), m.ctime(), m.ctime_nsec())
+}
+
+/// One cursor, not a file index. Never hold the mutex during I/O.
+struct ReviewPage {
+    id: String,
+    page: usize,
+    stamp: (u64, u64, i64, i64),
+    size: u64,
+    offset: u64,
 }
 
 /// Remove the marker while still holding its lock. A crashed process leaves
@@ -151,7 +171,10 @@ impl Store {
         ] {
             private_dir(&state.join(dir))?;
         }
-        Ok(Self { root: state.into() })
+        Ok(Self {
+            root: state.into(),
+            next_review: Arc::default(),
+        })
     }
 
     /// Sortable by creation time and unique across processes.
@@ -324,34 +347,84 @@ impl Store {
     /// Review inventory as it was at run start. Read at most 100 complete
     /// lines, even if the original worktree or branch no longer exists.
     pub fn review_files(&self, id: &str, page: usize) -> Result<(String, Option<usize>)> {
+        use rustix::fs::{Mode, OFlags};
         use std::io::{BufRead, BufReader};
         const PER_PAGE: usize = 100;
-        if !(1..=1000).contains(&page) {
+        const PAGES: usize = REVIEW_FILES / PER_PAGE;
+        if !(1..=PAGES).contains(&page) {
             return Err(Failure::invalid(
                 "give a review files page between 1 and 1000",
             ));
         }
         let file = self.checked(id)?.join("review.txt");
-        let file = fs::File::open(file)
+        let flags =
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let mut file = rustix::fs::open(file, flags, Mode::empty())
+            .map(fs::File::from)
             .map_err(|e| Failure::invalid(format!("no review files for {id}: {e}")))?;
-        let start = (page - 1) * PER_PAGE;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > REVIEW_BYTES as u64 {
+            return Err(Failure::invalid(
+                "expected a regular review file list up to 32 MiB",
+            ));
+        }
+        let version = stamp(&meta);
+        let offset = {
+            let last = crate::runs::lock(&self.next_review);
+            match last.as_ref().filter(|c| c.id == id && c.page == page) {
+                None => None,
+                Some(c) if c.stamp == version && c.size == meta.len() => Some(c.offset),
+                // A live review can be prepared again after a quota wait.
+                Some(_) => {
+                    return Err(Failure::invalid(
+                        "review file list changed; restart at page 1",
+                    ));
+                }
+            }
+        };
+        if let Some(at) = offset {
+            file.seek(SeekFrom::Start(at))?;
+        }
+        let mut input = BufReader::new(&file).take(meta.len() - offset.unwrap_or(0));
+        // With no matching cursor, skip earlier pages without copying their lines.
+        let skip = if offset.is_some() {
+            0
+        } else {
+            (page - 1) * PER_PAGE
+        };
+        for _ in 0..skip {
+            if input.skip_until(b'\n')? == 0 {
+                return Err(Failure::invalid("no such page of review files"));
+            }
+        }
         let mut text = String::new();
-        let mut line = String::new();
-        let mut input = BufReader::new(file.take(32 << 20));
-        for n in 0..start + PER_PAGE {
-            line.clear();
-            if input.read_line(&mut line)? == 0 {
-                if n <= start && page > 1 {
+        for _ in 0..PER_PAGE {
+            if input.read_line(&mut text)? == 0 {
+                if text.is_empty() && page > 1 {
                     return Err(Failure::invalid("no such page of review files"));
                 }
                 break;
             }
-            if n >= start {
-                text.push_str(&line);
-            }
         }
-        let next = (!input.fill_buf()?.is_empty()).then_some(page + 1);
-        Ok((text, next))
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(Failure::invalid("incomplete review file entry"));
+        }
+        let more = !input.fill_buf()?.is_empty();
+        if more && page == PAGES {
+            return Err(Failure::invalid("review file list exceeds 100000 files"));
+        }
+        let after = file.metadata()?;
+        if stamp(&after) != version || after.len() != meta.len() {
+            return Err(Failure::invalid("review file list changed while reading"));
+        }
+        *crate::runs::lock(&self.next_review) = more.then(|| ReviewPage {
+            id: id.into(),
+            page: page + 1,
+            stamp: version,
+            size: meta.len(),
+            offset: meta.len() - input.limit(),
+        });
+        Ok((text, more.then_some(page + 1)))
     }
 
     fn run_ids(&self) -> Result<impl Iterator<Item = String>> {
@@ -1424,6 +1497,7 @@ mod tests {
     fn allocation_reports_storage_failure_instead_of_exhausting_collision_retries() {
         let store = Store {
             root: std::env::current_exe().unwrap(),
+            next_review: Arc::default(),
         };
         let reason = fs::metadata(store.dir("missing")).unwrap_err().to_string();
         for error in [

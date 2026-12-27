@@ -1537,6 +1537,70 @@ fn a_range_review_reads_the_pinned_target_and_reports_the_unseen_tail() {
 }
 
 #[test]
+fn a_review_page_never_offers_an_unreadable_tail_as_complete() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let run = c.finish("FAKE=ok", json!({"action":"review","provider":"codex"}));
+    let id = run["id"].as_str().unwrap();
+    let file = format!(".local/state/oms/runs/{id}/review.txt");
+    let page = |c: &mut Client, n: usize| c.call("agent.result", json!({"id":id,"files":n}));
+    let line = "unreviewed\tM\t경로/file.txt\n";
+    let mut text = line.repeat(99_999);
+    text.push_str("binary\tM\tlast.png\n");
+    rig.put(&file, &text);
+    let last = page(&mut c, 1000).unwrap();
+    assert_eq!(
+        last["text"],
+        format!("{}binary\tM\tlast.png\n", line.repeat(99))
+    );
+    assert!(last["next_page"].is_null());
+    text.push_str(line);
+    rig.put(&file, &text);
+    assert!(
+        page(&mut c, 1000).is_err(),
+        "page 1001 is not a valid continuation"
+    );
+    rig.put(&file, &format!("{}unreviewed\tM\tcut", line.repeat(100)));
+    assert!(
+        page(&mut c, 2).is_err(),
+        "a torn last line is not an inventory"
+    );
+    rig.put(&file, &line.repeat(100));
+    assert!(page(&mut c, 2).is_err());
+    assert!(page(&mut c, 1).unwrap()["next_page"].is_null());
+    // Same-size rewrite moves a byte across the page boundary. A cursor
+    // keyed only by page or mtime would silently lose the first character.
+    let path = rig.home.join(&file);
+    let earlier = format!("{}diff\tA\tlong\ndiff\tA\tx\n", line.repeat(99));
+    let later = format!("{}diff\tA\tlon\ndiff\tA\txx\n", line.repeat(99));
+    rig.put(&file, &earlier);
+    let old = fs::metadata(&path).unwrap().modified().unwrap();
+    assert_eq!(page(&mut c, 1).unwrap()["next_page"], 2);
+    rig.put(&file, &later);
+    fs::File::open(&path).unwrap().set_modified(old).unwrap();
+    assert!(page(&mut c, 2).unwrap_err().to_string().contains("page 1"));
+    assert_eq!(page(&mut c, 1).unwrap()["next_page"], 2);
+    assert_eq!(page(&mut c, 2).unwrap()["text"], "diff\tA\txx\n");
+    assert_eq!(page(&mut c, 1).unwrap()["next_page"], 2);
+    fs::remove_file(&path).unwrap();
+    rig.put(&file, &earlier);
+    assert!(page(&mut c, 2).unwrap_err().to_string().contains("page 1"));
+    assert_eq!(page(&mut c, 1).unwrap()["next_page"], 2);
+    assert_eq!(page(&mut c, 2).unwrap()["text"], "diff\tA\tx\n");
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len((32 << 20) + 1)
+        .unwrap();
+    assert!(page(&mut c, 1).is_err());
+    fs::remove_file(&path).unwrap();
+    rig.put("not-review", line);
+    std::os::unix::fs::symlink(rig.home.join("not-review"), path).unwrap();
+    assert!(page(&mut c, 1).is_err());
+}
+
+#[test]
 fn a_review_shows_no_secret_however_it_is_named_moved_or_nested() {
     use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
     let rig = Rig::new();

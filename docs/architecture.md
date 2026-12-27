@@ -141,7 +141,16 @@ The prompt holds at most 60,000 bytes of diff and file summary together. A cut
 or excluded file makes the diff incomplete. The run records the scope in its
 route and saves `review.txt` with up to 100,000 file entries or 32 MiB. Ask for
 100 at a time with `oms result ID --files 1` or `oms_agents` action `result`
-with `id` and `files: 1`. A row marked `diff` lists the old and new line
+with `id` and `files: 1`. A running core remembers one next-page offset,
+not the contents. It reopens the list and checks the run, page, device,
+inode, size and change time before seeking. If the remembered next page
+would belong to a new version, start again from page 1. A different page
+skips lines from the beginning. Separate CLI processes do not share this
+cursor. This is a local filesystem change check, not a content hash or a
+snapshot across readers. A quota wait can cause a live review to be
+prepared again; for a stable list, read after the review ends.
+
+A row marked `diff` lists the old and new line
 ranges from each supplied Git hunk. `unreviewed` includes a file cut in the
 middle. `private`, `binary` and `untracked` identify files without content
 in the diff. On another review of the same named range in this worktree

@@ -457,6 +457,49 @@ bilingual selection pairs. One timed-out candidate retains both requests
 but null usage. `calls` are proposals, not permission to run them: only
 search was allowed and no worker ran.
 
+## Paging reviews and painting a terminal
+
+[Scan only](review-scan.jsonl) and [one cursor](review-next.jsonl) are
+separate release comparisons to `02953a690b65`. Linux CPUs 0–1, warm
+persistent CLI RPC, fake Codex review, replaced inventory in disposable
+state, no model or extra provider calls. Each page query checked every
+line, ID and continuation. Four warmups plus 31 alternating pairs at
+page 1 and the final page, then one sweep except on the 31 MB stress
+case. [Repeated sweeps](review-sweep.jsonl) start from page 1 each time;
+one warmup and 21 alternating pairs. CPU from `/proc/PID/stat` can round
+short intervals to zero. `read_bytes` is the controller's `rchar` delta,
+including RPC reads, **not** physical disk traffic. `peak_bytes` samples
+controller RSS; sweep elapsed time includes the Python client.
+[Restart guard](paging-integrated.jsonl) repeats the page and sweep pairs
+with `c7e57d2d4277`, including the first-admission changes in #1201.
+
+[Pressure](pressure-confirm.jsonl) is a separate comparison of `d06e7e39d52b`
+and `05806812851c`, debug CLI RPC, synthetic Pi catalog, loopback `/metrics`
+and fake Pi and Codex. A successful local fixture run preceded 12 automatic
+`fast` conditions repeated seven times per build. Queue 2 → 0 and KV 98%
+→ 30% signal recovery. Missing, stale or only partially cleared readings
+do not. `hard_cap` uses four running requests and needs no confirmation.
+`delay_ms` is the median gap between scrapes when two were called for.
+Two additional constrained cases per build used a persistent queue and
+one-second limits. No physical device data, model traffic or GPU allocation.
+
+[Terminal latency](terminal-latency.jsonl) used the pinned Pi in a 166×55
+PTY under `bwrap --unshare-all`, a new temporary home each time, fake
+providers and an in-namespace HTTP fixture. One warmup pair then 11
+alternating pairs: `f65c351f05a9` vs `02953a690b65`, release cores.
+Raw PTY reads after stripping terminal codes had to show a running agent,
+a completion and the third scripted reply. `lag_ms` is from the terminal
+`run.json` mtime to observing the completion text, on the same host clock.
+Git counts exclude fixture setup. CPU is child usage including descendants;
+RSS is the largest child high-water mark, not the sum of concurrent RSS.
+
+[Explicit file reference](selection-file-ref.jsonl) uses new bilingual
+selection questions and the search-only guard. The seventh pair (a reminder
+for a time already past) was deferred before submission. We stopped after
+nine other pairs, when two misses already precluded 20/21. No timer or
+worker launched. The submitted prompts were Korean; the English block was
+not reached.
+
 ## Reusing a reported location
 
 [Checkout replay](citation-copy.jsonl) uses two release controllers, separate
