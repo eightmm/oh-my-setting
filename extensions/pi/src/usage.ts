@@ -16,6 +16,18 @@ export function savedCompaction(ctx: ExtensionContext, reported: CompactionEntry
 	return saved?.summary === reported.summary ? saved : undefined;
 }
 
+// Session metadata may have been saved by a later hook. A tool result is
+// transparent only when looking up the assistant whose tools are running.
+function latestEntry({ sessionManager: session }: ExtensionContext, tools: boolean) {
+	let entry = session.getLeafEntry?.();
+	for (let i = 0; i < 512 && entry?.parentId; i++) {
+		if (!["custom", "thinking_level_change", "label", "session_info", "usage"].includes(entry.type) &&
+			!(tools && entry.type === "message" && entry.message.role === "toolResult")) break;
+		entry = session.getEntry(entry.parentId);
+	}
+	return entry;
+}
+
 export function meter(pi: ExtensionAPI, core: Core) {
 	let current: string | undefined;
 	let previous: string | undefined;
@@ -23,7 +35,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let fromResult = false;
 	let active = false;
 	let compact: { started: number; session: string; owner?: string; manual: boolean; beforePrompt: boolean } | undefined;
-	let setup: { session: string; entry: string; usage: CompactionEntry["usage"]; start: number; end: number } | undefined;
+	let setup: { session: string; entry: string; usage: CompactionEntry["usage"]; start: number; end: number } | { session: string } | undefined;
 	let early: { root: string; entry: string; recorded: Promise<boolean> } | undefined;
 	// The turn hook can time out while initialize or the ledger write is
 	// still in flight. A budgeted worker must not overtake that receipt.
@@ -38,6 +50,10 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let answered = false;
 	let initial: boolean | undefined;
 	const root = () => core.requestUsage ? current : undefined;
+	const incomplete = () => !!current && (failed.size >= maxFailures || failed.has(current) || [...pending.values()].includes(current));
+	function gap(id: string) {
+		if (failed.size < maxFailures) failed.add(id);
+	}
 	function begin() {
 		budget = undefined;
 		fromResult = answered = false;
@@ -51,8 +67,9 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	}
 	pi.on("agent_settled", clear);
 	// The TUI can flush queued input between compaction and prompt startup.
-	pi.on("input", ({ streamingBehavior }) => { if (!streamingBehavior) setup = undefined; });
-	pi.on("model_select", () => { setup = undefined; });
+	// A concurrent RPC prompt also emits input before Pi rejects it as busy.
+	pi.on("input", ({ streamingBehavior }, ctx) => { if (setup && !streamingBehavior && ctx.isIdle()) setup = undefined; });
+	pi.on("model_select", () => { if (setup) setup = { session: setup.session }; });
 	pi.on("session_shutdown", clear);
 	pi.on("session_tree", () => {
 		clear();
@@ -85,8 +102,10 @@ export function meter(pi: ExtensionAPI, core: Core) {
 				current = runs.every((r) => r.request_root === first) ? first : undefined;
 			}
 		}
-		if (cut && cut.session === ctx.sessionManager.getSessionId() && cut.entry === ctx.sessionManager.getLeafEntry?.()?.id)
-			await send(ctx, cut.entry, cut.start, true, "", cut.usage, false, cut.end);
+		if (cut && cut.session === ctx.sessionManager.getSessionId()) {
+			if ("entry" in cut && cut.entry === latestEntry(ctx, false)?.id) await send(ctx, cut.entry, cut.start, true, "", cut.usage, false, cut.end);
+			else if (current) gap(current);
+		}
 	});
 	async function send(ctx: ExtensionContext, entry: string, from: number | undefined, compaction: boolean,
 		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number }, deferBudget?: boolean, finished_ms = Date.now()) {
@@ -98,7 +117,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		budget = undefined;
 		if (!request_root || (core.started && core.protocol !== undefined && !core.requestUsage)) return false;
 		if (!entry) {
-			if (failed.size < maxFailures) failed.add(request_root);
+			gap(request_root);
 			return false;
 		}
 		const id = createHash("sha256").update(ctx.sessionManager.getSessionId()).update(":").update(entry).digest("hex").slice(0, 32);
@@ -121,7 +140,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		pending.set(write, request_root);
 		void write.then(ok => {
 			pending.delete(write);
-			if (!ok && failed.size < maxFailures) failed.add(request_root);
+			if (!ok) gap(request_root);
 		});
 		const saved = await within(750, write);
 		if (!saved && !warned && (core.requestUsage || (core.started && core.protocol === undefined))) {
@@ -151,13 +170,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		}
 		// Parallel tools can reach this point together after the same wait.
 		if (!early) {
-			const session = ctx.sessionManager;
-			let entry = session.getLeafEntry();
-			// Earlier tools in the reply may have finished or saved metadata.
-			for (let i = 0; i < 512 && entry?.parentId; i++) {
-				if (entry.type !== "custom" && !(entry.type === "message" && entry.message.role === "toolResult")) break;
-				entry = session.getEntry(entry.parentId);
-			}
+			const entry = latestEntry(ctx, true);
 			const m = entry?.type === "message" ? entry.message : undefined;
 			// Nested calls use their parent's id followed by / and a number.
 			if (!entry || m?.role !== "assistant" || !m.content.some(p => p.type === "toolCall" && (p.id === call || call.startsWith(`${p.id}/`))))
@@ -214,8 +227,14 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	});
 	return {
 		root, beforeWorker,
-		budget: () => current && failed.size < maxFailures && !failed.has(current) && ![...pending.values()].includes(current) ? budget : undefined,
+		budget: () => current && !incomplete() ? budget : undefined,
 		recent: () => core.requestUsage ? previous ?? current : undefined,
-		inherit: (id: string) => { current = id; initial = false; },
+		// A new session cannot wait on the old controller's outstanding writes.
+		handoff: () => current && { id: current, incomplete: incomplete() },
+		inherit: ({ id, incomplete }: { id: string; incomplete: boolean }) => {
+			current = id;
+			initial = false;
+			if (incomplete) gap(id);
+		},
 	};
 }

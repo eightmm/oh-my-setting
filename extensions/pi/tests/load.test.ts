@@ -652,6 +652,32 @@ test("in the real Pi a goal the model starts goes on by itself until a command v
 	}
 });
 
+test("an unrecorded turn still closes the budget after a handoff to another model", async () => {
+	const r = rig();
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\ntokens = 200\n");
+	const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
+	mkdirSync(ledger, { recursive: true });
+	const { requests, close } = await model(r.home, n => {
+		if (n === 1) return [["oms_handoff", { goal: "test", next: "check", model: "two" }]];
+		if (n === 2) rmSync(ledger, { recursive: true });
+		if (n === 2 || n === 4) return [["oms_agents", { action: "ask", provider: "codex", task: "check" }]];
+		return "done";
+	}, { local: ["one", "two"] }, { prompt_tokens: 90, completion_tokens: 10, total_tokens: 100 });
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/one");
+	try {
+		session.send({ type: "prompt", message: "continue on two" });
+		await until("the session after handoff", () => session.seen.out.split('"type":"agent_settled"').length === 3);
+		assert.deepEqual(requests.map(m => m.model), ["one", "two", "two"]);
+		assert.equal(r.calls().length, 0, "the missing first receipt must still block this request");
+		assert.match(JSON.stringify(requests[2].messages), /could not confirm earlier usage/);
+		session.seen.out = "";
+		session.send({ type: "prompt", message: "new request" });
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(r.calls().length, 1);
+	} finally { await session.stop(); close(); await r.close(); }
+});
+
 test("a handoff opens a new session on the chosen model and its agents follow", async () => {
 	const r = rig();
 	/** What the model calls when the last message says so. */

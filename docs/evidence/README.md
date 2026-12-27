@@ -474,6 +474,41 @@ warm-ups. `prior_lookups` and `after_jump` count calls to a stubbed recall
 RPC before and after a real branch jump and `session_tree` event. Checked
 that only one new offer appeared. No user notes, model or network.
 
+## Receipts at session boundaries
+
+[Live automatic cuts](threshold-live.jsonl) used synthetic RPC session files,
+not personal text. The two repetitive migration histories are from the manual
+test below. Insert a short recent exchange with a synthetic assistant input
+8,000 below the selected model's reported window, output 1. Enable compaction
+with 16,384 reserve and 128 kept tokens in a process-local settings mount.
+Resume on the same model. Ask for a short text handover with no tools. The
+Pi guard checked subscription status, model, threshold reason, prior digest,
+first kept ID and two user messages before allowing one summary. Allow one
+subsequent answer only after a successful cut. No worker, retry or warmup.
+
+`cut_ms` spans the before/after hooks. `settled_ms` starts at the RPC prompt
+and **includes** that interval. Sum only the two new saved usages; `accounted`
+is a separate CLI reading for the single new request. `missing: 0` does not
+rule out a response entirely absent from the ledger. `matched_terms` counts
+nine expected strings in summary prose and answer separately. `readback`
+records a manual comparison of each pair of texts with the fixture, including
+negation, the corrected choice and the exact failing check. Not blind grading.
+Only hashes, counts and verdicts are published.
+
+[Failure injection](gap-crossing.jsonl): three repetitions per Pi version
+(1.10 and 1.12), alternating two debug builds. Loopback only, 300 input and
+17 output per ordinary response and cut. Use a 634-token start threshold or
+900 for `room` and `extra`. `broken` blocks the ledger with a directory for
+the handoff reply and repairs storage before the new model asks for a worker.
+`exact` and `room` use a working ledger. The other cases resume a session
+after a synthetic 52,017-token response with automatic compaction re-enabled.
+`plain` is uninterrupted. `metadata` and `extra` append two custom entries
+at the cut. `rejected` sends an extra RPC prompt while a hook waits 200 ms;
+check that Pi rejects it. `starts` counts fake CLI invocations, checked against
+admissions. `ms` covers startup to settlement including any fake work. Median
+`room` rose 574 → 584 ms; `plain` 523 → 524. Fewer starts in failure cases
+are not evidence of faster model calls.
+
 ## Manual compaction after resuming Pi
 
 [Pre-prompt cuts](automatic-cost.jsonl) use the two loopback Pi versions and
