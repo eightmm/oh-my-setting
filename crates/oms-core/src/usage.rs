@@ -8,11 +8,13 @@ use crate::{
     store::Store,
     types::{Action, FailureKind, Mode, RunRecord, RunStatus, Usage, Verdict},
 };
+use rustix::fs::{Mode as FileMode, OFlags};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
 };
 
@@ -147,24 +149,49 @@ fn record(store: &Store, row: &Row) -> bool {
     append(&place(store, "runs.jsonl"), row)
 }
 
+fn ledger(path: &Path, flags: OFlags) -> io::Result<fs::File> {
+    let flags = flags | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let file = fs::File::from(rustix::fs::open(
+        path,
+        flags,
+        FileMode::RUSR | FileMode::WUSR,
+    )?);
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("expected a regular usage ledger"));
+    }
+    Ok(file)
+}
+
 fn append(file: &Path, row: &impl Serialize) -> bool {
     let Ok(mut line) = serde_json::to_vec(row) else {
         return false;
     };
+    if line.len() > MOST_ROW {
+        return false;
+    }
     line.push(b'\n');
     if let Some(dir) = file.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    if fs::metadata(file).is_ok_and(|m| m.len() >= MOST_BYTES)
+    if fs::symlink_metadata(file).is_ok_and(|m| m.is_file() && m.len() >= MOST_BYTES)
         && fs::rename(file, file.with_extension("jsonl.1")).is_err()
     {
         return false;
     }
-    fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file)
-        .and_then(|mut out| out.write_all(&line))
+    ledger(file, OFlags::RDWR | OFlags::APPEND | OFlags::CREATE)
+        .and_then(|mut out| {
+            // Under the same lock as rotation, keep a torn final row from
+            // swallowing this one. Never truncate a valid row lacking its LF.
+            let len = out.metadata()?.len();
+            if len > 0 {
+                let mut last = [0];
+                out.read_exact_at(&mut last, len - 1)?;
+                if last[0] != b'\n' {
+                    out.write_all(b"\n")?;
+                }
+            }
+            out.write_all(&line)
+        })
         .is_ok()
 }
 
@@ -183,7 +210,7 @@ impl Row {
 
 /// The rows of both files, the older first; a line that does not parse is skipped.
 fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
-    lines(file, |text| {
+    let _ = lines(file, |text| {
         if let Ok(row) = serde_json::from_str(text) {
             accept(row);
         }
@@ -192,28 +219,31 @@ fn rows<T: for<'a> Deserialize<'a>>(file: &Path, mut accept: impl FnMut(T)) {
 
 /// The lines of both files, the older first, read one at a time. A line that is too
 /// long or not UTF-8 is skipped.
-fn lines(file: &Path, mut accept: impl FnMut(&str)) {
+fn lines(file: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
     let mut line = Vec::new();
-    for path in [file.with_extension("jsonl.1").as_path(), file] {
-        let Ok(open) = fs::File::open(path) else {
-            continue;
+    let mut scan = |path: &Path| -> io::Result<()> {
+        let open = match ledger(path, OFlags::RDONLY) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(e),
         };
         let mut input = BufReader::new(open);
         loop {
             line.clear();
             let mut bounded = (&mut input).take(MOST_ROW as u64 + 1);
-            if !matches!(bounded.read_until(b'\n', &mut line), Ok(1..)) {
-                break;
+            if bounded.read_until(b'\n', &mut line)? == 0 {
+                return Ok(());
             }
             if line.len() > MOST_ROW && line.last() != Some(&b'\n') {
-                if input.skip_until(b'\n').is_err() {
-                    break;
-                }
+                input.skip_until(b'\n')?;
             } else if let Ok(text) = std::str::from_utf8(&line) {
                 accept(text);
             }
         }
-    }
+    };
+    // Best-effort history can still use the other file. A request budget
+    // needs both reads to succeed before it can admit another worker.
+    scan(&file.with_extension("jsonl.1")).and(scan(file))
 }
 
 /// Keep identifiers only, never a path, an address, or free text from a provider.
@@ -488,7 +518,7 @@ fn history(
     let mut runs: HashMap<String, Box<Ran>> = HashMap::new();
     let mut verdicts: HashMap<String, Verdict> = HashMap::new();
     let mut applied: HashSet<String> = HashSet::new();
-    lines(&place(store, "runs.jsonl"), |text| {
+    let _ = lines(&place(store, "runs.jsonl"), |text| {
         // Skip canonical request-only rows. Old spellings and reordered fields
         // still go through the general reader.
         if let Some((tag, _)) = text

@@ -376,7 +376,7 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
             }
             _ => {}
         }
-    });
+    })?;
     let (remote_gpu_seconds, remote_missing_gpu_seconds) =
         measured(remote.values().map(|r| r.gpu_seconds));
     let (remote_queue_seconds, remote_missing_queue_seconds) =
