@@ -4,9 +4,8 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { resolve } from "node:path";
 import { inspect } from "../src/main.ts";
 import { inside } from "../src/worker.ts";
-import { rootSuite, testTree } from "./pilot-files.ts";
+import { pilotCommand, rootSuite, testTree } from "./pilot-files.ts";
 
-const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 export default function pilot(pi: ExtensionAPI) {
 	pi.registerCommand("pilot-ready", { description: "Evaluation guard loaded", handler: async () => {} });
 	let requests = 0;
@@ -38,13 +37,7 @@ export default function pilot(pi: ExtensionAPI) {
 				if (tree) checking.set(event.toolCallId, tree);
 			}
 			// Same tool in all arms, including the background path of OMS.
-			const args = ["bwrap", "--die-with-parent", "--unshare-all", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
-				"--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-				"--symlink", "usr/lib64", "/lib64", "--ro-bind", process.env.OMS_PILOT_NODE!, "/usr/bin/node",
-				"--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", ctx.cwd, "/work",
-				"--ro-bind", resolve(ctx.cwd, ".git"), "/work/.git", "--chdir", "/work",
-				"bash", "-c", input.command];
-			input.command = `exec ${args.map(quote).join(" ")}`;
+			input.command = pilotCommand(ctx.cwd, process.env.OMS_PILOT_NODE!, input.command);
 			return;
 		}
 		if (["read", "write", "edit", "ls", "grep", "find"].includes(toolName)) {

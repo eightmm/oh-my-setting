@@ -10,7 +10,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { found, put, tasks, natural, type Task } from "./blind-cases.ts";
 import { evaluate } from "./blind-oracles.ts";
-import { rootSuite, snapshot, testTree } from "./pilot-files.ts";
+import { pilotCommand, rootSuite, snapshot, testTree } from "./pilot-files.ts";
 import { isLive, RUN_STATUSES, VERDICTS, type Run } from "../src/protocol.ts";
 
 const arms = ["native", "baseline", "candidate"] as const;
@@ -66,6 +66,14 @@ function accounting(oms: string, state: string, all: Run[]) {
 	} catch { return null; } // Measurement unavailable, not a grading failure.
 }
 
+const directTest = (command: string) => /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]*)*$/.test(command.trim());
+
+// A zero exit alone includes an empty suite. Require Node's spec footer.
+function passedTests(text: unknown) {
+	const footer = typeof text === "string" && /(?:^|\n)ℹ tests ([1-9]\d{0,8})\nℹ suites \d+\nℹ pass \1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms [\d.]+\s*$/.exec(text);
+	return footer ? Number(footer[1]) : null;
+}
+
 /** Only report a *candidate* for a later decision. A real launch and a new
  * fact seen by the main in an earlier reply are necessary, never sufficient
  * to credit a useful delegation. No free-form model output goes in a row. */
@@ -106,7 +114,9 @@ export class Trial {
 	private readonly testing = new Map<string, {reply: number; startedMs: number; full: boolean}>();
 	private readonly repo?: string;
 	private readonly suites: {startedMs: number; endedMs: number; exit: number | null; passed: number | null; tree: string | null}[] = [];
-	private backgroundTests = 0;
+	private readonly backgroundTests = new Map<string, {
+		requestedMs: number; full: boolean; digest: string | null; returnedMs?: number; id?: string; foregroundExit?: number; refused?: boolean;
+	}>();
 	otherTestMentions = 0;
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
@@ -195,8 +205,12 @@ export class Trial {
 			// Only direct foreground invocations, optionally with literal paths.
 			// A successful shell wrapper or background launch is not a test exit.
 			if (toolName === "bash" && typeof args?.command === "string" && /\bnode\s+--test\b/.test(args.command)) {
-				const direct = /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]*)*$/.test(args.command.trim());
-				if (direct && args.background) this.backgroundTests++;
+				const direct = directTest(args.command);
+				if (direct && args.background && typeof event.toolCallId === "string") {
+					assert.ok(!this.backgroundTests.has(event.toolCallId), "duplicate background check id");
+					this.backgroundTests.set(event.toolCallId, { requestedMs: ms, full: rootSuite(args.command),
+						digest: this.repo ? hash(pilotCommand(this.repo, process.execPath, args.command)) : null });
+				}
 				if (direct && !args.background && typeof event.toolCallId === "string") {
 					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms, full: rootSuite(args.command)});
 				} else this.otherTestMentions++;
@@ -225,6 +239,16 @@ export class Trial {
 				this.lastRead.set(range, digest);
 			}
 			if (this.forecasts.delete(event.toolCallId)) this.timeline.push({ event: event.isError ? "forecast-tool-error" : "forecast-tool-return", reply: this.requests, ms });
+			const job = this.backgroundTests.get(event.toolCallId);
+			if (job && toolName === "bash" && job.returnedMs === undefined) {
+				job.returnedMs = ms;
+				job.refused = event.isError === true;
+				if (event.isError === false && typeof parts?.[0]?.text === "string")
+					job.id = /^Started in the background: (r[a-z0-9]{1,64})\. /.exec(parts[0].text)?.[1];
+				// A native bash tool can ignore an extra argument and run in
+				// the foreground instead. This is not a background receipt.
+				if (!job.id && event.isError === false && result?.structuredContent?.exit_code === 0) job.foregroundExit = 0;
+			}
 			const check = this.testing.get(event.toolCallId);
 			this.testing.delete(event.toolCallId);
 			if (check && toolName === "bash") {
@@ -234,11 +258,9 @@ export class Trial {
 				const {full, ...timing} = check;
 				this.checks.push({...timing, ms, failed: confirmed ? code !== 0 : null});
 				if (full) {
-					// Node's spec reporter: a zero exit alone includes an empty suite.
 					const text = Array.isArray(parts) && parts.length === 1 ? parts[0]?.text : null;
-					const footer = typeof text === "string" && /(?:^|\n)ℹ tests ([1-9]\d{0,8})\nℹ suites \d+\nℹ pass \1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms [\d.]+\s*$/.exec(text);
 					this.suites.push({ startedMs: check.startedMs, endedMs: ms, exit: confirmed ? code : null,
-						passed: confirmed && !code && footer ? Number(footer[1]) : null,
+						passed: confirmed && !code ? passedTests(text) : null,
 						tree: result?.details?.pilotTree ?? null });
 				}
 			}
@@ -269,13 +291,29 @@ export class Trial {
 				if (!this.seenFailure.has(path) && text.includes(line)) this.seenFailure.set(path, { reply: this.requests, ms });
 		}
 	}
-	suite() {
+	suite(runs: Run[] = [], start = 0) {
+		const background = Array.from(this.backgroundTests.values(), ({digest, id, ...call}) => {
+			const job = id && digest ? runs.find(r => r.action === "job" && r.id === id && hash(r.task) === digest) : undefined;
+			const terminal = job && !isLive(job) && job.finished_at != null;
+			const exit = terminal && Number.isSafeInteger(job.exit_code) ? job.exit_code : null;
+			return { ...call, id: job?.id ?? null, status: job?.status ?? null,
+				registeredMsRounded: job?.started_at == null ? null : job.started_at * 1000 - start,
+				finishMsRounded: terminal ? job.finished_at! * 1000 - start : null, exit,
+				receipt: terminal ? this.receipts.get(`${job.id}:${job.status}`) ?? null : null,
+				passed: job?.status === "succeeded" && exit === 0 ? passedTests(job.summary) : null };
+		});
 		const final = this.suites.length ? testTree(this.repo) : null;
 		const full = this.suites.map(({tree, ...row}) => ({ ...row, sameTree: tree && final ? tree === final : null }));
 		const last = full.at(-1);
+		// Background launches have no end-of-process tree stamp. A later
+		// foreground suite must start after delivery of the job's result.
+		const clear = background.every(j => {
+			const seen = j.foregroundExit === 0 ? j.returnedMs : j.receipt?.ms;
+			return j.refused || (last && seen !== undefined && seen < last.startedMs);
+		});
 		return {
-			full, backgroundRequests: this.backgroundTests, unfinished: this.testing.size,
-			verifiedMs: !this.testing.size && last?.passed && last.sameTree ? last.endedMs : null,
+			full, backgroundRequests: background.length, background, unfinished: this.testing.size,
+			verifiedMs: clear && !this.testing.size && last?.passed && last.sameTree ? last.endedMs : null,
 		};
 	}
 	incidents() { return this.seenFailure.entries(); }
@@ -317,6 +355,8 @@ export class Trial {
 			failure: run.error && /^[a-z_]{1,64}$/.test(run.error.kind) ? run.error.kind : null, served: run.served_model ?? null,
 			// Only the fact of each, never its text: no patch, no verify command, no output tail.
 			hasPatch: run.patch != null, partiallyApplied: !!run.partially_applied, verified: run.verified?.passed ?? null,
+			verification: run.verified ? { exit: run.verified.exit_code, direct: directTest(run.verified.command),
+				passed: run.verified.passed && run.verified.exit_code === 0 && directTest(run.verified.command) ? passedTests(run.verified.tail) : null } : null,
 			requestedMs: launch?.ms, startMsRounded: began, reply: launch?.reply,
 			finishMsRounded: run.finished_at == null ? null : Math.max(0, run.finished_at * 1000 - start),
 			afterDiscovery: earlier(this.observations), afterIncident: earlier(this.seenFailure),
@@ -490,7 +530,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			error ??= "scope correction not observed";
 		const all = records(runs);
 		const workers = all.filter((r) => !["job", "remote"].includes(r.action)).map((r) => t.worker(r, start));
-		const suite = t.suite();
+		const suite = t.suite(all, start);
 		const {problems: rawIssues, quality} = await evaluate(task, snapshot(repo), t.answer);
 		const gradedMs = Date.now() - start;
 		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
