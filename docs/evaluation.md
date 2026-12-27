@@ -1542,6 +1542,29 @@ scheduler, model, credentials or real remote equipment were involved.
 This measures avoided scans, not faster transfers. The run and project
 locks, capacity check at transfer and per-attempt validation still apply.
 
+### Due retries with and without local room
+
+[Debug samples](evidence/due-collection.jsonl) compare `6dc763d8a95b` and
+`e9cefd1e4693` on four fake SSH hosts, five runs each. Each retry lacked
+one required file; a verified log remained in place. Each run also had
+12 partial files from another attempt. The full case added a separate
+10 GiB sparse partial. Restore manifests and missing files, not verified
+logs: copying the latter changed their identity and invalidated an early
+fixture. Alternate arms for six rounds, drop the first, trace separately.
+
+| Case | Median ms | Maximum ms | statx | getdents64 | SSH per arm |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Due | 2,143.812 → 2,090.145 | 2,568.722 → 2,580.615 | 17,139 → 9,859 | 7,942 → 4,264 | 20 |
+| Full | 69.487 → 16.575 | 82.955 → 16.963 | 7,969 → 792 | 3,942 → 226 | 0 |
+
+All 20 records returned, with correct file contents when there was room,
+no replacements of verified logs and no immediate retry. The benefit is
+fewer scans, especially when full, not faster network transfer. An earlier
+variant (`11be547b3`) instead raised the full median from 69.680 to 108.232 ms
+in its own pair. The retained version shares only the plain SSH preflight
+within one lookup. The actual transfer rechecks under both locks. Slurm
+retains fresh per-job checks before scheduler contact; no real job submitted.
+
 ## Retaining worker history for routing
 
 On 2026-12-26, `scripts/route-bench.py --baseline OLD --candidate NEW --repeats N`

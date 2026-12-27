@@ -876,6 +876,7 @@ pub async fn work(
     let mut all = records(store);
     let mut names = std::collections::BTreeMap::new();
     let mut next_look = None;
+    let mut due = Vec::new();
     for r in all.iter().filter(|r| of(r)) {
         let Some(machine) = cfg.machines.get(&r.machine) else {
             continue;
@@ -892,14 +893,21 @@ pub async fn work(
                 continue;
             }
         }
+        // A live command may have ended by the time its record is reloaded.
+        if r.slurm.is_none() {
+            due.push(r.id.clone());
+        }
         let (_, live, ids) = names
             .entry(r.machine.clone())
             .or_insert_with(|| (machine.clone(), false, Vec::new()));
         *live |= r.live();
         ids.push(r.id.clone());
     }
+    let due = std::sync::Arc::new(due);
+    let capacity = std::sync::Arc::new(tokio::sync::OnceCell::new());
     let mut looks = Vec::new();
     for (name, (machine, live, ids)) in names {
+        let (due, capacity) = (due.clone(), capacity.clone());
         let store = store.clone();
         let (place, cwd) = (place.to_string(), cwd.to_path_buf());
         looks.push(tokio::spawn(async move {
@@ -922,7 +930,27 @@ pub async fn work(
                 if record.place != place || record.machine != name || !link.holds(&record) {
                     continue;
                 }
-                let mut wait = fetch::owed(&store, &record);
+                // A Slurm retry can contact the scheduler before the locked
+                // transfer, so it still needs a fresh capacity check here.
+                let mut wait = if record.slurm.is_some() {
+                    fetch::owed(&store, &record)
+                } else {
+                    fetch::retry_in(&store, &record)
+                };
+                if wait == Some(0) && record.slurm.is_none() {
+                    let available = capacity
+                        .get_or_init(|| async {
+                            let (store, place, due) = (store.clone(), place.clone(), due.clone());
+                            crate::blocking(move || Ok(fetch::capacity(&store, &place, &due))).await
+                        })
+                        .await;
+                    let Ok(room) = available else {
+                        return Some(PACE);
+                    };
+                    if !room(&id) {
+                        continue;
+                    }
+                }
                 if wait == Some(0) {
                     // Nobody has seen its output for that.
                     let quiet = &mut |_: Event| {};

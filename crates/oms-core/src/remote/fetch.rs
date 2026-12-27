@@ -727,10 +727,33 @@ pub(super) fn retry_in(store: &Store, record: &Record) -> Option<i64> {
     (collected(store, record)? != Collected::Complete).then_some((next - now).max(0))
 }
 
-/// Scan the project only for a due transfer. This is a preflight, not a
-/// reservation: named() rechecks capacity under both locks before fetching.
 pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
     retry_in(store, record).filter(|&delay| delay > 0 || remaining(store, record) > 0)
+}
+
+/// Share only the preflight of one project's plain SSH retries. named()
+/// rechecks under both locks. The sender counts its own partial bytes, so
+/// credit just those directories, never a different Slurm submission.
+pub(super) fn capacity(
+    store: &Store,
+    place: &str,
+    due: &[String],
+) -> impl Fn(&str) -> bool + use<> {
+    let root = home(store);
+    let mut own: BTreeMap<_, u64> = due.iter().map(|id| (root.join(id), 0)).collect();
+    let used = inventory(store, Some(place), None, |path, size| {
+        if let Some(n) = own.get_mut(path) {
+            *n = n.saturating_add(size);
+        }
+    })
+    .bytes;
+    move |id| {
+        used < MOST_KEPT
+            || (used != u64::MAX
+                && own
+                    .get(&root.join(id))
+                    .is_some_and(|n| used.saturating_sub(*n) < MOST_KEPT))
+    }
 }
 
 /// One fetch of a run at a time. A display's look may have begun one just now.
@@ -769,14 +792,18 @@ pub struct Usage {
 }
 
 pub fn kept(store: &Store) -> Inventory {
-    inventory(store, None)
+    inventory(store, None, None, |_, _| {})
 }
 
 /// Count completed and partial directories once. For a retry, exclude its own
 /// directory because the sender already deducts that attempt's existing bytes.
-fn inventory(store: &Store, retry: Option<&Record>) -> Inventory {
+fn inventory(
+    store: &Store,
+    place: Option<&str>,
+    current: Option<PathBuf>,
+    mut count: impl FnMut(&Path, u64),
+) -> Inventory {
     let mut all = Inventory::default();
-    let current = retry.map(|r| directory(store, r).0);
     for entry in fs::read_dir(home(store)).into_iter().flatten().flatten() {
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
@@ -796,7 +823,7 @@ fn inventory(store: &Store, retry: Option<&Record>) -> Inventory {
                     .flatten()
             })
             .unwrap_or_else(|| "unknown".into());
-        if retry.is_some_and(|r| project != r.place) {
+        if place.is_some_and(|p| project != p) {
             continue;
         }
         let usage = all.projects.entry(project).or_default();
@@ -815,6 +842,7 @@ fn inventory(store: &Store, retry: Option<&Record>) -> Inventory {
                 }
             }
         }
+        count(&to, size);
         if size > usage.largest_bytes {
             usage.largest_bytes = size;
             usage.largest = root;
@@ -827,7 +855,15 @@ fn inventory(store: &Store, retry: Option<&Record>) -> Inventory {
 }
 
 fn remaining(store: &Store, record: &Record) -> u64 {
-    MOST_KEPT.saturating_sub(inventory(store, Some(record)).bytes)
+    MOST_KEPT.saturating_sub(
+        inventory(
+            store,
+            Some(&record.place),
+            Some(directory(store, record).0),
+            |_, _| {},
+        )
+        .bytes,
+    )
 }
 
 /// Find the exact, verified checkpoint of the last Slurm attempt. The
