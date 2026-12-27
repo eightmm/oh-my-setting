@@ -148,7 +148,7 @@ impl Manager {
             None => call.req.cwd.clone().into(),
         };
         let mut prompt = call.prompt.to_string();
-        let cited = self.relevant_locations(&call).map(|places| {
+        let cited = self.relevant_locations(&call, &cwd).await.map(|places| {
             let names = places.join(", ");
             prompt.push_str(&format!(
                 "\n\nEarlier accepted reports cited these unchanged locations: {names}. \
@@ -365,7 +365,8 @@ impl Manager {
         }
         run.child = None;
         describe(&mut run, &text);
-        let reusable = (outcome.is_ok() && call.req.base.is_none()).then_some(began);
+        let reusable =
+            (outcome.is_ok() && call.req.base.is_none() && checkout.is_none()).then_some(began);
         self.report_locations(&mut run, &text, reusable);
         // Worker-written code runs only inside the OMS sandbox, in the copy.
         let verify = match (&call.req.verify, &checkout) {

@@ -1047,6 +1047,44 @@ fn only_accepted_unchanged_locations_in_this_request_reach_a_delegate() {
 }
 
 #[test]
+fn a_writer_cannot_start_from_citations_missing_in_its_copy() {
+    let rig = Rig::new();
+    fs::write(rig.repo.join(".gitignore"), "b.txt\n").unwrap();
+    fs::write(rig.repo.join("b.txt"), "a\nb\nc\n").unwrap();
+    let mut c = rig.serve();
+    let root = "c".repeat(32);
+    let scope = json!({"provider":"codex","session":"s","request_root":root});
+    let survey = c.finish("FAKE=other", scope.clone());
+    assert_eq!(survey["evidence"], json!(["a.txt:1", "b.txt:3"]));
+    c.call(
+        "agent.verdict",
+        json!({"id":survey["id"],"verdict":"accepted"}),
+    )
+    .unwrap();
+    let sent = |c: &mut Client, mode: &str| {
+        let mut req = scope.clone();
+        req["action"] = json!("delegate");
+        req["mode"] = json!(mode);
+        let run = c.finish("look at a.txt and b.txt", req);
+        assert_eq!(run["status"], "succeeded", "{run}");
+        rig.read("task.codex")
+    };
+    let same = sent(&mut c, "read_only");
+    assert!(
+        same.contains("unchanged locations: a.txt:1, b.txt:3"),
+        "{same}"
+    );
+    let copy = sent(&mut c, "write");
+    assert!(!copy.contains("b.txt:3"), "{copy}");
+    assert!(copy.contains("unchanged locations: a.txt:1."), "{copy}");
+    // The original stays unchanged, but Git converts its line endings in the copy.
+    fs::write(rig.repo.join(".gitattributes"), "a.txt text eol=crlf\n").unwrap();
+    let converted = sent(&mut c, "write");
+    assert!(!converted.contains("unchanged locations"), "{converted}");
+    assert!(sent(&mut c, "read_only").contains("a.txt:1"));
+}
+
+#[test]
 fn only_normal_checkout_files_count_as_report_evidence() {
     let rig = Rig::new();
     let mut c = rig.serve();
