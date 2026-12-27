@@ -64,9 +64,9 @@ fn stamp(m: &std::fs::Metadata) -> Option<Version> {
     })
 }
 
-// A Git copy may omit ignored files or convert their contents. Only compare
-// the short list of candidate source files, never retain or send their bytes.
-fn same_copy(cwd: &Path, copy: &Path, file: &str, source: &Version) -> Option<bool> {
+// A Git copy may omit ignored files or convert their contents. Check each
+// candidate file once. Retain only the line count, never the contents.
+fn checked_lines(cwd: &Path, worker: &Path, file: &str, source: &Version) -> Option<usize> {
     use rustix::fs::{Mode, OFlags, open, openat};
     const MAX: u64 = 64 << 10;
     let bytes = |dir: &Path, original: Option<&Version>| {
@@ -79,14 +79,26 @@ fn same_copy(cwd: &Path, copy: &Path, file: &str, source: &Version) -> Option<bo
         let f = std::fs::File::from(fd);
         let meta = f.metadata().ok()?;
         let expected = stamp(&meta)?;
-        if original.is_some_and(|v| v != &expected) || meta.len() > MAX {
+        // In place, a prefix proves the existence of early lines. For
+        // a separate copy, compare both files in full or omit the hint.
+        if original.is_some_and(|v| v != &expected) || (worker != cwd && meta.len() > MAX) {
             return None;
         }
-        let mut data = Vec::with_capacity(meta.len() as usize);
-        (&f).take(MAX + 1).read_to_end(&mut data).ok()?;
-        (data.len() as u64 == meta.len() && stamp(&f.metadata().ok()?)? == expected).then_some(data)
+        let len = meta.len().min(MAX);
+        let mut data = Vec::with_capacity(len as usize);
+        (&f).take(len).read_to_end(&mut data).ok()?;
+        (data.len() as u64 == len && stamp(&f.metadata().ok()?)? == expected).then_some(data)
     };
-    Some(bytes(copy, None)? == bytes(cwd, Some(source))?)
+    let copy = if worker == cwd {
+        None
+    } else {
+        Some(bytes(worker, None)?)
+    };
+    let data = bytes(cwd, Some(source))?;
+    if copy.is_some_and(|other| other != data) || data.contains(&0) {
+        return None;
+    }
+    Some(std::str::from_utf8(&data).ok()?.lines().count())
 }
 
 // Explicit code references only. Never propagate text from an earlier
@@ -258,7 +270,7 @@ impl Manager {
             return None;
         }
         let mut cited = Vec::new();
-        let mut versions = std::collections::HashMap::new();
+        let mut files = std::collections::HashMap::new();
         let cwd = Path::new(&req.cwd);
         let words = |c: char| !c.is_alphanumeric() && !"_./+-".contains(c);
         let wanted = req
@@ -316,39 +328,47 @@ impl Manager {
                     && !cited.contains(place)
                     && version(cwd, place).as_ref() == Some(stamp)
                 {
-                    if worker != cwd {
-                        let (name, _) = place.rsplit_once(':')?;
-                        if versions
-                            .entry(name.to_owned())
-                            .or_insert_with(|| stamp.clone())
-                            != stamp
-                        {
-                            return None; // changed between two checks of the same file
-                        }
+                    let (name, _) = place.rsplit_once(':')?;
+                    if files.len() == 6 && !files.contains_key(name) {
+                        continue;
+                    }
+                    let (seen, _) = files
+                        .entry(name.to_owned())
+                        .or_insert_with(|| (stamp.clone(), None));
+                    if seen != stamp {
+                        return None; // changed between two checks of the same file
                     }
                     cited.push(place.clone());
-                    if cited.len() == 6 {
+                    if cited.len() == MAX_CITATIONS {
                         break;
                     }
                 }
             }
-            if cited.len() == 6 {
+            if cited.len() == MAX_CITATIONS {
                 break;
             }
         }
-        if !versions.is_empty() {
-            let (cwd, worker) = (cwd.to_owned(), worker.to_owned());
-            cited = crate::blocking(move || {
-                versions.retain(|file, stamp| same_copy(&cwd, &worker, file, stamp) == Some(true));
-                cited.retain(|p| {
-                    p.rsplit_once(':')
-                        .is_some_and(|(file, _)| versions.contains_key(file))
-                });
-                Ok(cited)
-            })
-            .await
-            .ok()?;
+        if cited.is_empty() {
+            return None;
         }
-        (!cited.is_empty()).then_some(cited)
+        let (cwd, worker) = (cwd.to_owned(), worker.to_owned());
+        crate::blocking(move || {
+            for (file, (stamp, count)) in &mut files {
+                *count = checked_lines(&cwd, &worker, file, stamp);
+            }
+            cited.retain(|place| {
+                let Some((file, line)) = place.rsplit_once(':') else {
+                    return false;
+                };
+                let Some((_, Some(count))) = files.get(file) else {
+                    return false;
+                };
+                line.parse::<usize>().is_ok_and(|n| n <= *count)
+            });
+            cited.truncate(6);
+            Ok((!cited.is_empty()).then_some(cited))
+        })
+        .await
+        .ok()?
     }
 }

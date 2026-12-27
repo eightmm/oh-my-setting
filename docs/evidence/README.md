@@ -604,6 +604,28 @@ warm-ups. `prior_lookups` and `after_jump` count calls to a stubbed recall
 RPC before and after a real branch jump and `session_tree` event. Checked
 that only one new offer appeared. No user notes, model or network.
 
+## Saved cut lookup
+
+[Lookup](cut-lookup.csv): Pi 1.10.0 and 1.12.0 `SessionManager.inMemory`,
+two equal summaries with different usage separated by `entries` custom
+records. Return the first event to `savedCompaction` with the second cut
+at the leaf or under 2, 512 or 513 custom records or one user message.
+`accepted` means the second cut, never the first. `visits` counts getEntry
+calls, `branches` counts whole-branch reads. µs per lookup, one warmup then
+12 alternating pairs; sub-µs timings are noisy. The old lookup accepted
+the earlier cut across the message; the new one withholds it. Regression:
+`node --test --test-name-pattern='a saved cut never' tests/runs.test.ts`.
+
+[Threshold](cut-limit.csv): real Pi RPC on both versions with scripted
+local replies and a fake Codex. Compare the same two extensions on one
+`4c5af7c775c1` debug controller build (Rust unchanged). Switch the model
+window from 131,072 to 65,536 after a 52,017-token reply; an earlier hook
+appends `n` custom entries at `session_compact`. Three pairs at each depth.
+Time from next prompt through settled in ms includes the worker if started.
+The 900-token admission threshold allows a 317-token cut and first reply.
+Check the independent CLI, fake starts and distinct ledger records. Blank
+`cut` means unconfirmed, not free. No live model or private session.
+
 ## Receipts at session boundaries
 
 [Live automatic cuts](threshold-live.jsonl) used synthetic RPC session files,
@@ -1114,6 +1136,20 @@ we alternated the launch order, discarded two warmups, then measured 21
 keep the ignored file, but the latter removes the CRLF rule and replaces the
 tracked source while preserving size and mtime. Prompt sizes are bytes sent
 to a fake CLI, not token counts. No live inference.
+
+[Initial](line-first.csv) and [revised](line-checked.csv) line checks use
+`route-bench.py` fixtures, two release controllers and fake Codex. Accept
+`FAKE=other` on `a.txt:1` and `b.txt:3`, then delegate in place and in a Git
+copy. `retained` counts the first location and `propagated` the second.
+Vary `b.txt`: empty, two terminated lines, NUL or invalid UTF-8, three lines
+with no final LF, final blank, CRLF, 65,536 and 65,537 bytes, ignored or
+changed after acceptance with size and mtime restored. The revised replay
+adds line three starting beyond byte 65,536 and `FAKE=lateplace` (six
+out-of-range lines before the two valid ones; `overrun` counts those six).
+The 128 nonexistent hints are 32 from empty/short plus 96 from `lateplace`.
+One warmup, eight alternating pairs per condition and mode. Milliseconds
+cover `agent.run` through `agent.wait`, RSS and prompt sizes are bytes.
+Regression: `cargo test --locked -p oms-cli --test it -- a_writer_cannot_start_from_citations`.
 
 [Three alternating pairs](citation.csv), not autonomous decisions or B8 cells.
 For each arm a fresh `oms serve` ran two read-only calls in the same session,
