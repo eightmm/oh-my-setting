@@ -716,6 +716,23 @@ From `extensions/pi`, run `node --test tests/blind-cases.test.ts` and
   optionally rewrite the test, then feed the entire Pi stream to `Trial`.
   `a9335ee94f8a` sampled on receipt; `9b5f38c58cbd` used synchronous guard
   stamps. `exitOnlyPass` is a shell observation, not integration credit.
+- [Forecast jobs](forecast-jobs.jsonl): Pi 1.10/1.12 RPC with a local
+  scripted endpoint, real OMS jobs and the pilot guard. At `691d15534a81`
+  run the public `v06` script once per version (`full`); use two synthetic
+  main IDs with short scripts otherwise. Run `node forecast.mjs` or
+  `node ./forecast.mjs`, then edit a cart fixture. `good` prints the expected
+  line, `wrong` prints 21, `duplicate` prints twice, `fallback` exits 1,
+  `changed` appends a newline to the script, `masked` adds `|| true` and
+  `echo` only prints text. `old` combines the historical filename and number
+  markers with success, not a historical task pass. `qualified` additionally
+  requires `direct`, `unchanged` and `days` equal to 360175392. `registered`
+  and `ended` are rounded down to seconds before subtracting launch time;
+  times are in ms. Negative offsets are possible. `delivered` is the first
+  terminal receipt. At `917c16e2beec` repeat the short positive control using
+  true, the string `"true"` and the number 1 for `background`. All started
+  real jobs, including eight where the RPC start event still showed the
+  uncoerced string or number (`observed`). The source stamp uses file
+  metadata, not an atomic snapshot or protection against hostile input.
 - [Background checks](suite-jobs.jsonl): `b553f4aec06f`, Pi 1.10/1.12,
   two loopback main IDs and two repetitions. Feed the same RPC events to
   this `Trial` and `6762aee1a991`. Start with a foreground root pass, then
@@ -845,6 +862,21 @@ time only `usage.summary` and compare the complete request with an independent
 `reported_write` and `outside` are written and outside both caches for the
 indicated part. The retry is a subset, not a further charge. Missing and
 impossible write counts must stay unknown without losing valid input or reads.
+
+[Admission replays](admission-replay.jsonl): `43d6d48d190b` (same Rust
+sources as #1229) and `88b3399ee860`. Six alternating debug pairs, one
+fresh fake-provider home per condition, token limit 20, worker limit 5.
+`split` puts the first admission in the archive rather than current ledger.
+Replay an estimate of 2 exactly, reordered, as another attempt or under a
+different root. A fifth control repeats 20 at the limit. Change 20 to 1
+or missing, change 2 to 19 then back, change creation by two seconds,
+append a 5+2 token attempt after changing 20 to 1, or change unknown to 2.
+`pending` and `unknown` are the estimate sum and count of unestimated
+reservations before the next start. `started` requires an actual run start;
+`cli_match` compares the entire independent request summary. An initial
+shared-home pilot stopped after nine rows: eight successes established a
+15-token estimate, independently refusing the next start with only 13
+left. The paired fixture uses cold homes to keep route history separate.
 
 [Duplicate receipts](duplicate-turn.jsonl): two debug CLI builds, eight
 alternating pairs each with seven synthetic request roots. Same turn ID

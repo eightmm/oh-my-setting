@@ -47,11 +47,13 @@ export function snapshot(dir: string) {
 
 export const rootSuite = (command: string) => /^node[ \t]+--test$/.test(command.trim());
 
+export const fileStamp = (s: BigIntStats) => `${s.dev}:${s.ino}:${s.ctimeNs}:${s.size}:${s.mode}`;
+
 export function testTree(repo?: string) {
 	if (!repo) return null;
 	try {
 		const stamps: string[] = [];
-		walk(repo, (name, s) => stamps.push(JSON.stringify([name, `${s.dev}:${s.ino}:${s.ctimeNs}:${s.size}:${s.mode}`])));
+		walk(repo, (name, s) => stamps.push(JSON.stringify([name, fileStamp(s)])));
 		return createHash("sha256").update(JSON.stringify(stamps.sort())).digest("hex");
 	} catch { return null; }
 }

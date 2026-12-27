@@ -1150,6 +1150,23 @@ isolated amount, even in a long report. It does not establish that the
 calculation ran or that the author endorsed rather than disputed the number.
 For `v07` it is null because the user withdrew the forecast.
 
+A job name containing `forecast.mjs` and a result containing digits were
+also too weak. In [42 scripted Pi runs](evidence/forecast-jobs.jsonl),
+38 met those conditions with a successful status. Twenty of those 38
+were wrappers, a different number, duplicate results or changed source.
+The trial now links the direct command to the returned job ID and saved
+sandbox command, checks source identity separately and records the exact
+safe-integer result on success. Require all three and the expected amount.
+`forecastDays` alone does not certify the script. No task score changes.
+
+Only two controls ran the full forecast. Both reported 360,175,392; their
+results arrived 34.439 and 34.672 s after launch. Neither establishes work
+overlap: the scripted order edit landed within the uncertainty of the first
+rounded second. `orderWork` is a successful source edit or write observed
+via RPC, not a failed call, a patch listing or proof of CPU concurrency.
+The recorded start is job registration, not process start. These controls
+are not evidence of a model deciding to overlap or cancel work.
+
 `strict` preserves the historical oracle. `adjusted` preserves the former
 `passed` calculation. A new `passed` additionally requires a confirmed
 full suite for `v01`, `v04` and `v05`–`v08`, plus regression checks for the
@@ -2055,6 +2072,18 @@ exact replays, refused all eight exact replays at the limit and recognized
 eight separate retries. Summary RPC p50/p95 changed from 1.269/1.535 ms
 to 1.274/1.653 ms. Conflicting and rotated evidence is not enough for a
 paired total. This is not recovery of a receipt that was never recorded.
+
+The same problem affected [admission estimates](evidence/admission-replay.jsonl).
+With a 20-token limit, replaying a reservation for 20 as 1 or dropping the
+estimate let 12/12 extra fake workers start. Keeping the first reservation
+and checking for conflicts before retiring estimates reduced this to 0/12.
+Across six conflicting conditions, starts fell from 36 to zero. Not all 36
+would have exceeded the limit: the conservative rule also refuses conflicting
+creation times and contradictions followed by a real attempt receipt.
+All 24 eligible controls still started and six full-budget controls still
+stopped. Summary RPC p50/p95 went from 1.099/1.267 to 1.121/1.223 ms.
+Independent CLI and RPC summaries agreed in 132/132 readings. These are
+injected ledger rows, not evidence of how often conflicts occur in use.
 
 [Nine restart cases](evidence/token-sides.jsonl) compared `f65c351f05a9`
 with `d61f7c7511be`. Missing input, negative output, an invalid separate cache

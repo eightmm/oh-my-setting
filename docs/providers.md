@@ -564,10 +564,12 @@ A null count is unknown. Reported sums can be partial when a provider omitted
 usage, a write failed, results are still pending or older rows rotated out.
 Even a failed attempt can have missing tokens. Pi's price estimate is excluded.
 
-Replaying the same turn or worker attempt within one request counts once.
+Replaying the same turn, admission or worker attempt within one request
+counts once. An admission is identified by run ID and attempt number. Its
+creation time and token estimate must agree, including missing estimates.
 If retained copies disagree, `conflicting_receipts` is true. Read these as
 **partial figures**, not a total: the first retained copy is shown, not
-necessarily the correct one. No new worker starts on that request. This is
+necessarily the correct one. No new budgeted worker starts on that request. This is
 separate from rotation, terminal corrections and scheduler updates.
 
 `damaged_receipts` means a retained row named this request but could not
