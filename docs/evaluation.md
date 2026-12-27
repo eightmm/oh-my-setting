@@ -2044,6 +2044,18 @@ eight separate retries. Summary RPC p50/p95 changed from 1.269/1.535 ms
 to 1.274/1.653 ms. Conflicting and rotated evidence is not enough for a
 paired total. This is not recovery of a receipt that was never recorded.
 
+The same problem affected [admission estimates](evidence/admission-replay.jsonl).
+With a 20-token limit, replaying a reservation for 20 as 1 or dropping the
+estimate let 12/12 extra fake workers start. Keeping the first reservation
+and checking for conflicts before retiring estimates reduced this to 0/12.
+Across six conflicting conditions, starts fell from 36 to zero. Not all 36
+would have exceeded the limit: the conservative rule also refuses conflicting
+creation times and contradictions followed by a real attempt receipt.
+All 24 eligible controls still started and six full-budget controls still
+stopped. Summary RPC p50/p95 went from 1.099/1.267 to 1.121/1.223 ms.
+Independent CLI and RPC summaries agreed in 132/132 readings. These are
+injected ledger rows, not evidence of how often conflicts occur in use.
+
 [Nine restart cases](evidence/token-sides.jsonl) compared `f65c351f05a9`
 with `d61f7c7511be`. Missing input, negative output, an invalid separate cache
 read, input overflow within one receipt, and an output-only worker all gave
