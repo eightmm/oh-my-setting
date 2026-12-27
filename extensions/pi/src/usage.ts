@@ -21,7 +21,9 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let previous: string | undefined;
 	let started: number | undefined;
 	let fromResult = false;
-	let compact: { started: number; session: string; owner?: string; manual: boolean } | undefined;
+	let active = false;
+	let compact: { started: number; session: string; owner?: string; manual: boolean; beforePrompt: boolean } | undefined;
+	let setup: { session: string; entry: string; usage: CompactionEntry["usage"]; start: number; end: number } | undefined;
 	let early: { root: string; entry: string; recorded: Promise<boolean> } | undefined;
 	// The turn hook can time out while initialize or the ledger write is
 	// still in flight. A budgeted worker must not overtake that receipt.
@@ -43,8 +45,16 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		previous = current;
 		current = randomUUID().replaceAll("-", "");
 	}
+	function clear() {
+		active = false;
+		compact = setup = undefined;
+	}
+	pi.on("agent_settled", clear);
+	pi.on("input", () => { setup = undefined; });
+	pi.on("model_select", () => { setup = undefined; });
+	pi.on("session_shutdown", clear);
 	pi.on("session_tree", () => {
-		compact = undefined;
+		clear();
 		current = previous = budget = undefined;
 		initial = undefined;
 		fromResult = answered = false;
@@ -55,11 +65,14 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	pi.on("message_start", ({ message }) => {
 		if (answered && (message.role === "user" || (message.role === "custom" && message.customType === "oms-schedule"))) begin();
 	});
-	pi.on("before_agent_start", (event) => {
-		if (event.messageType === "user" || event.message.customType === "oms-schedule") return begin();
+	pi.on("before_agent_start", async (event, ctx) => {
+		active = true;
+		const cut = setup;
+		setup = undefined;
 		budget = undefined;
 		fromResult = answered = false;
-		if (event.message.customType === "oms-result") {
+		if (event.messageType === "user" || event.message.customType === "oms-schedule") begin();
+		else if (event.message.customType === "oms-result") {
 			fromResult = true;
 			initial = false;
 			// A group can finish after a different prompt, and a retry can
@@ -71,9 +84,11 @@ export function meter(pi: ExtensionAPI, core: Core) {
 				current = runs.every((r) => r.request_root === first) ? first : undefined;
 			}
 		}
+		if (cut && cut.session === ctx.sessionManager.getSessionId() && cut.entry === ctx.sessionManager.getLeafEntry?.()?.id)
+			await send(ctx, cut.entry, cut.start, true, "", cut.usage, false, cut.end);
 	});
 	async function send(ctx: ExtensionContext, entry: string, from: number | undefined, compaction: boolean,
-		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number }, deferBudget?: boolean) {
+		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number }, deferBudget?: boolean, finished_ms = Date.now()) {
 		// Capture ownership, position and timing before waiting for initialize.
 		// A later prompt, tree switch or model change cannot own this receipt.
 		const request_root = current;
@@ -87,7 +102,6 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		}
 		const id = createHash("sha256").update(ctx.sessionManager.getSessionId()).update(":").update(entry).digest("hex").slice(0, 32);
 		latest = id;
-		const finished_ms = Date.now();
 		const receipt = { request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms, defer_budget: deferBudget,
 			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens } };
 		const record = async () => {
@@ -173,10 +187,11 @@ export function meter(pi: ExtensionAPI, core: Core) {
 			if (sent.root === root()) budget = left?.budget ?? undefined;
 		} else if (message.role === "assistant") await send(ctx, messageEntryId, started, false, `${message.provider}/${message.model}`, message.usage);
 	});
-	pi.on("session_before_compact", async ({ reason }, ctx) => {
-		compact = { started: Date.now(), session: ctx.sessionManager.getSessionId(), owner: current, manual: reason === "manual" };
-		// A manual /compact can be the first action after resume, without turn_start.
-		if (current || compact.manual) await negotiate();
+	pi.on("session_before_compact", async ({ reason, willRetry }, ctx) => {
+		setup = undefined;
+		compact = { started: Date.now(), session: ctx.sessionManager.getSessionId(), owner: current, manual: reason === "manual",
+			beforePrompt: !active && reason === "threshold" && !willRetry };
+		if (current || compact.manual || compact.beforePrompt) await negotiate();
 	});
 	pi.on("session_compact_failed", () => { compact = undefined; });
 	pi.on("session_compact", async ({ compactionEntry }, ctx) => {
@@ -185,6 +200,12 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		if (!pending || pending.session !== ctx.sessionManager.getSessionId() || pending.owner !== current) return;
 		const saved = savedCompaction(ctx, compactionEntry);
 		if (!saved) return;
+		// Pi may compact during prompt preparation, before the new owner
+		// is known. Hold only this saved receipt until before_agent_start.
+		if (pending.beforePrompt) {
+			setup = { session: pending.session, entry: saved.id, usage: saved.usage, start: pending.started, end: Date.now() };
+			return;
+		}
 		// Don't guess which earlier prompt owned this branch, or start a new
 		// request on a failed cut or an unattributed automatic retry.
 		if (!current && pending.manual) begin();
