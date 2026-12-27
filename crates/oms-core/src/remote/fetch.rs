@@ -125,7 +125,8 @@ pub struct Manifest {
     /// Last complete automatic collection, including retries within this call.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collection_ms: Option<u64>,
-    /// Controller wall clock at that same collection, not the remote file time.
+    /// First complete automatic collection of this attempt, by controller clock.
+    /// A later repair can update collection_ms but must not move this endpoint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub completed_ms: Option<i64>,
     pub files: Vec<Row>,
@@ -1343,8 +1344,13 @@ async fn bring(
     }
     let collected = by_itself.is_some() && files.manifest.collected == Collected::Complete;
     if collected {
+        if files.manifest.collection_ms.is_none() {
+            files
+                .manifest
+                .completed_ms
+                .get_or_insert_with(crate::millis);
+        }
         files.manifest.collection_ms = began_collecting.elapsed().as_millis().try_into().ok();
-        files.manifest.completed_ms = Some(crate::millis());
     }
     files.save()?;
     if collected

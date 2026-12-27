@@ -818,8 +818,8 @@ impl Timing {
                     }
                     let before = from.abs_diff(at);
                     let after = at.abs_diff(to);
-                    // Detect impossible backwards clock steps. The independent
-                    // duration clocks are monotonic and each is rounded down.
+                    // Catch only clock steps inconsistent with these monotonic
+                    // durations. A longer repair can also make this unknown.
                     if r.preparation_ms.unwrap_or(0) > before
                         || r.transfer_ms
                             .unwrap_or(0)
@@ -926,7 +926,7 @@ impl Timing {
             format!("latest {} {why}; ", f.id)
         });
         format!(
-            "{warning}{sample}, {basis}, not a prediction: {}; {}",
+            "{warning}{sample}, {basis}, not a prediction: {}; {} (includes waits for checks and retries)",
             parts.join(", "),
             phase(
                 "request to collection",

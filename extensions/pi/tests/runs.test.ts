@@ -853,6 +853,8 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	assert.equal(timing.phase_sum_secs, null, "no result receipt to include");
 	assert.deepEqual(timing.history.phase_sum, { samples: 0, range_secs: null });
 	assert.match(body(compared), /phase sum unknown \(n=0\)/);
+	assert.equal(timing.through_collection_ms, null);
+	assert.match(body(compared), /request to collection unknown \(n=0\)/);
 	assert.equal(timing.history.transfer.samples, 1);
 	assert.equal(timing.history.transfer.range_secs, null);
 	assert.match(body(compared), new RegExp(`${id}, history as of ${timing.history.latest_at} .*transfer ${timing.transfer_secs}s \\(n=1\\)`));
@@ -873,7 +875,26 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 		writeFileSync(file, JSON.stringify({...saved, remote: {...saved.remote, slurm: {...saved.remote.slurm, ...change}}}));
 		assert.equal((await preview(saved.remote.command)).structuredContent.machines[0].timing, null, JSON.stringify(Object.keys(change)));
 	}
+	// Replay separate controller endpoints for that exact Slurm attempt.
+	const remote = saved.remote;
+	const ended = Date.now() - 1000;
+	remote.requested_ms = ended - 60_123;
+	remote.started_ms = remote.requested_ms + 500;
+	remote.started_at = Math.floor(remote.started_ms / 1000);
+	remote.results = ["result.csv"];
 	writeFileSync(file, JSON.stringify(saved));
+	const dir = join(r.home, ".local/state/oms/remote/files");
+	mkdirSync(dir, {recursive: true});
+	writeFileSync(join(dir, `${id}-100.json`), JSON.stringify({schema: 2, run: id, machine: "lab", project: remote.place,
+		tree: remote.tree, attempt: 100, collected: "complete", collection_ms: 365, completed_ms: ended, later_runs: [], files: []}));
+	const collected = await compare();
+	const observed = collected.structuredContent.machines[0].timing;
+	assert.equal(observed.through_collection_ms, 60_123);
+	assert.equal(observed.phase_sum_secs, 41);
+	assert.match(body(collected), /request to collection 60s \(n=1\)/);
+	assert.equal(connections(), reads, "observing the receipt adds no SSH");
+	const cli = JSON.parse(execFileSync(binary, ["jobs", "--cpus", "1", "--json"], { cwd: r.repo, encoding: "utf8" }));
+	assert.deepEqual(cli.machines[0].timing, observed);
 	assert.deepEqual([r.messages.length, r.calls().length], sent);
 });
 

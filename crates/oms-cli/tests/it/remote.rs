@@ -2318,6 +2318,7 @@ fn a_lost_required_result_holds_its_copy_from_the_next_run() {
     assert_eq!(all["collected"], "complete", "{all}");
     let path = format!("out/{one}/result.json");
     assert_eq!(came(&all, &path), "123\n");
+    let completed = all["completed_ms"].as_i64().unwrap();
     // The user loses that local copy; the receipt remains.
     fs::remove_file(Path::new(all["path"].as_str().unwrap()).join(&path)).unwrap();
     assert!(
@@ -2340,6 +2341,10 @@ fn a_lost_required_result_holds_its_copy_from_the_next_run() {
     let all = manifest(&rig, &one);
     assert_eq!(all["collected"], "complete", "{all}");
     assert_eq!(came(&all, &path), "123\n");
+    assert_eq!(
+        all["completed_ms"], completed,
+        "repair is not the first collection"
+    );
     let third = rig.cli(&["on", "lab", "--", script]);
     assert!(third.status.success(), "{third:?}");
     assert_eq!(place(&third), place(&first), "{third:?}");
@@ -2604,6 +2609,7 @@ fn a_job_brings_its_log_and_results_for_each_time_it_ran() {
     let (state, read, all) = attach(submitted);
     assert_eq!((state, read), (json!("partial"), false));
     assert_eq!(file(&all, "out/r.json")["provisional"], true);
+    assert!(all["completed_ms"].is_null());
     fs::remove_file(rig.home.join(squeue)).unwrap();
     write("one");
     let (state, read, all) = attach(submitted);
@@ -2618,6 +2624,15 @@ fn a_job_brings_its_log_and_results_for_each_time_it_ran() {
     assert_eq!((state, read), (json!("complete"), true));
     assert_eq!(came(&next, "out/r.json"), "two");
     assert_eq!(came(&all, "out/r.json"), "one");
+    let completed = next["completed_ms"].as_i64().unwrap();
+    assert!(completed > all["completed_ms"].as_i64().unwrap());
+    let saved: Value =
+        serde_json::from_str(&rig.read(&format!(".local/state/oms/runs/{job}/run.json"))).unwrap();
+    let requested = saved["remote"]["requested_ms"].as_i64().unwrap();
+    let fits = rig.json(&["jobs", "--machine", "lab", "--cpus", "1"]);
+    let timing = &fits["machines"][0]["timing"];
+    assert_eq!(timing["example"], job);
+    assert_eq!(timing["through_collection_ms"], completed - requested);
 }
 
 /// Slurm names the directory of a job without the links on the way to it, and nobody
