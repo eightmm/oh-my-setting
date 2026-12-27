@@ -751,6 +751,76 @@ fn a_torn_ledger_tail_cannot_swallow_the_next_reservation() {
 }
 
 #[test]
+fn rotating_past_a_live_admission_cannot_reopen_its_budget() {
+    let rig = Rig::new();
+    rig.config("[limits.request]\nworkers = 1\nretries = 1\ntokens = 100\n");
+    let request = json!({"request_root":"a".repeat(32),"provider":"codex"});
+    let mut a = rig.serve();
+    let first = a.run("FAKE=gate", request.clone());
+    a.until(|n| n["method"] == "agent.started" && n["params"]["run"]["id"] == *first);
+    let mut b = rig.serve();
+    let now = oms_core::millis();
+    let observe = |client: &mut Client, root: &str, input| {
+        client.call("usage.turn", json!({"request_root":root.repeat(32), "id":"e".repeat(32),
+            "model":"pi/test", "started_ms":now, "finished_ms":now, "usage":{"input":input,"output":2}})).unwrap()
+    };
+    observe(&mut b, "c", 100);
+    // Use real rotation, not manual removal, for both generations.
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    for _ in 0..2 {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(rig.home.join(ledger))
+            .unwrap();
+        f.set_len(2 << 20).unwrap();
+        assert_eq!(observe(&mut b, "b", 1)["recorded"], true);
+    }
+    drop(b);
+    let mut b = rig.serve();
+    let denied = b.finish("cannot fit", request.clone());
+    rig.put("open", "");
+    assert_eq!(a.wait(&first)["status"], "succeeded");
+    assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("rotated")
+    );
+    assert_eq!(
+        b.finish("still limited", request)["error"]["kind"],
+        "limit_reached"
+    );
+    let report = b
+        .call("usage.summary", json!({"request_root":"a".repeat(32)}))
+        .unwrap();
+    assert_eq!(report["summary"]["request"]["rotated"], true);
+    assert!(report["text"].as_str().unwrap().contains("rotated"));
+    let late = observe(&mut b, "c", 1);
+    assert!(
+        late["budget"].as_str().unwrap().contains("rotated"),
+        "{late}"
+    );
+    assert_eq!(
+        b.finish("expired turn", json!({"request_root":"c".repeat(32)}))["error"]["kind"],
+        "limit_reached"
+    );
+    assert_eq!(
+        b.finish("fresh", json!({"request_root":"b".repeat(32)}))["status"],
+        "succeeded"
+    );
+    let index = ".local/state/oms/usage/rotated-roots";
+    assert_eq!(
+        rig.read(index),
+        format!("{}\n{}\n", "a".repeat(32), "c".repeat(32))
+    );
+    rig.put(index, "torn");
+    let denied = b.finish("not readable", json!({"request_root":"d".repeat(32)}));
+    assert_ne!(denied["status"], "succeeded");
+    assert_eq!(rig.model_calls().len(), 2);
+}
+
+#[test]
 fn a_retained_worker_start_still_counts_after_its_admission_rotates_out() {
     let rig = Rig::new();
     rig.config("[limits.request]\nworkers = 1\n");

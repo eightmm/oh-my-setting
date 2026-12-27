@@ -8,7 +8,87 @@ use crate::{
     types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus, Usage},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    io::{self, Read},
+    path::Path,
+};
+
+// Remember loss, not a second copy of usage. A row per root in order of
+// eviction, at most one ledger file's worth. Keep IDs case sensitive.
+const ROTATED: &str = "rotated-roots";
+const KEEP: usize = super::MOST_BYTES as usize / 33;
+
+fn rotated(path: &Path) -> io::Result<String> {
+    let (file, len) = match super::ledger(path, super::OFlags::RDONLY) {
+        Ok(found) => found,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) => return Err(e),
+    };
+    let mut ids = String::new();
+    file.take(super::MOST_BYTES + 1).read_to_string(&mut ids)?;
+    let (rows, tail) = ids.as_bytes().as_chunks::<33>();
+    if len > super::MOST_BYTES
+        || ids.len() as u64 != len
+        || !tail.is_empty()
+        || !rows
+            .iter()
+            .all(|row| row[32] == b'\n' && row[..32].iter().all(u8::is_ascii_hexdigit))
+    {
+        return Err(io::Error::other("invalid rotated request IDs"));
+    }
+    Ok(ids)
+}
+
+/// Under the append lock, publish the loss before replacing the archive.
+/// A crash in between can conservatively close a budget, never replenish it.
+pub(super) fn before_discard(archive: &Path) -> io::Result<()> {
+    let mut lost = HashSet::new();
+    let mut order = Vec::new();
+    super::scan(archive, |line| {
+        if order.len() > KEEP {
+            return;
+        }
+        let id = match Row::parse(line) {
+            Some(Row::Admission { request_root, .. } | Row::Attempt { request_root, .. }) => {
+                Some(request_root)
+            }
+            Some(Row::Turn(t)) => Some(t.request_root),
+            Some(Row::Run(r)) => r.request_root,
+            _ => None,
+        };
+        if let Some(id) = id
+            && validate(&id).is_ok()
+            && lost.insert(id.clone())
+        {
+            order.push(id);
+        }
+    })?;
+    if order.len() > KEEP {
+        return Err(io::Error::other("oversized request archive"));
+    }
+    if order.is_empty() {
+        return Ok(());
+    }
+    let path = archive.with_file_name(ROTATED);
+    let old = rotated(&path)?;
+    let mut ids = String::new();
+    for id in old
+        .lines()
+        .filter(|id| !lost.contains(*id))
+        .chain(order.iter().map(String::as_str))
+    {
+        ids.push_str(id);
+        ids.push('\n');
+    }
+    crate::store::write_atomic(
+        &path,
+        &ids.as_bytes()[ids.len().saturating_sub(KEEP * 33)..],
+    )
+    .map_err(io::Error::other)
+}
+
+const INCOMPLETE: &str = "Request budget unavailable: earlier usage rotated out. No new starts.";
 
 pub(crate) fn validate(id: &str) -> Result<()> {
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -91,7 +171,11 @@ pub(crate) fn turn(
     let mut response = serde_json::json!({"recorded":recorded});
     if recorded && limits != RequestLimits::default() {
         let summary = read(store, &root)?;
-        response["budget"] = serde_json::json!(summary.remaining(limits).text());
+        response["budget"] = serde_json::json!(if summary.rotated {
+            INCOMPLETE.to_owned()
+        } else {
+            summary.remaining(limits).text()
+        });
     }
     Ok(response)
 }
@@ -233,6 +317,8 @@ struct Endpoints {
 #[derive(Clone, Default, PartialEq, Debug, Serialize)]
 pub struct Summary {
     request_root: String,
+    /// Positive evidence of lost rows; false is not a completeness guarantee.
+    rotated: bool,
     turns: usize,
     compactions: usize,
     pi_total_tokens: Option<u64>,
@@ -402,6 +488,9 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     let (pi_total_tokens, pi_missing_totals) = measured(turns.values().map(|t| t.pi_total));
     let mut summary = Summary {
         request_root: root.into(),
+        rotated: rotated(&place(store, ROTATED))?
+            .lines()
+            .any(|id| id == root),
         pi_total_tokens,
         pi_missing_totals,
         remote_runs: remote.len(),
@@ -576,6 +665,11 @@ impl Summary {
             )
         };
         let e = &self.worker_endpoints;
+        let gap = if self.rotated {
+            " Earlier request records rotated out."
+        } else {
+            ""
+        };
         let endpoints = if self.attempts == 0 {
             String::new()
         } else {
@@ -585,7 +679,7 @@ impl Summary {
             )
         };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{remote}{endpoints}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{remote}{endpoints}{gap}",
             self.request_root,
             self.turns,
             self.workers,
@@ -653,6 +747,9 @@ pub(crate) async fn reserve(
     crate::blocking(move || {
         let _guard = store.hold("usage-runs.lock", "is recording usage")?;
         let mut summary = read(&store, &root)?;
+        if summary.rotated {
+            return Err(Failure::new(FailureKind::LimitReached, INCOMPLETE));
+        }
         summary
             .first_ms
             .get_or_insert(run.created_at.saturating_mul(1000));
