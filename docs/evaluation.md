@@ -1416,6 +1416,56 @@ development prompts scored 17/21 before and 18/21 after (37/39 requests,
 98,929/98,676 input). It also missed the gate. No remaining simple cells
 were run for that control.
 
+A third projection (`12aee29c6`) kept the full interface on more explicit
+requests. Three context runs measured 875 extra units with stable read
+prefixes. The same development set scored 18/21 before and 19/21 after
+(38 requests each, 103,611 / 104,767 input). One candidate review went to
+bash and one comparison to a single worker. Neither action executed. This
+still failed the 20/21 gate; it is not the default.
+
+## Repeated summaries and actual worker overlap (2026-12-27)
+
+On Pi 1.10, two compactions producing identical text reported the same
+entry ID. Even if the next request was distinct, the second observation
+could carry the first one's usage. With the saved branch entry, ten equal
+summaries produce ten distinct ledger IDs. The real Pi 1.10 and 1.12 tests
+use loopback replies. They check a single projected checkpoint per summary,
+no extra request and no checkpoint in stored messages. A rewritten summary,
+a different save time or a model or branch switch cannot reuse that note.
+
+[Private session replay, numeric results only](evidence/checkpoint-replay.jsonl)
+compares `f65c351f05a9` with `9f4d9a11f`. Each of two prior summaries went
+through 25 preparations per build. Both preserved the full bodies (83,130
+and 49,245 characters), kept the existing size guidance and yielded 26,356
+and 23,008 local tokenizer tokens respectively. No model received the sessions.
+This is **not** a reduction in the earlier 379/449-second model times.
+
+[Separate Astra trials](evidence/incident-followup.jsonl) used `--cases v07,v08
+--seconds 600`, one run per arm, isolated fixtures, no specified worker or
+machine in the prompts. These are not B8 cells. All six passed strict grading.
+
+| Case | Native Pi | `f65c351f05a9` | `6dc763d8a95b` |
+| --- | ---: | ---: | ---: |
+| Scope narrowed: total input / settlement seconds | 29,499 / 42.352 | 54,956 / 46.462 | 40,140 / 47.070 |
+| Incident: total input / settlement seconds | 55,485 / 160.118 | 354,068 / 173.209 | 423,887 / 143.625 |
+
+In v07 the candidate saw the correction at 10.697 s, requested cancellation
+at 15.377 s and finished the remaining tests. One forecast job was cancelled;
+this does not show selection between two simultaneous jobs. In v08, incident
+lines arrived at 7.780 s, before requests for two isolated writers at 17.713
+and 24.433 s. Codex and Claude overlapped for about 55 seconds. Codex did not
+report a served model. Claude reported `claude-sonnet-5-6`. Both patches were
+applied at 93.938 and 96.679 s. A later test command failed; the last one
+succeeded. Neither worker had a recorded verdict or verification. Baseline
+workers also overlapped. The sequence does not establish why the model chose
+to delegate or that either patch was individually correct.
+
+The candidate ledger matched the independent sum: 179,253 main (1,915 first)
++ 112,918 Codex + 131,716 Claude. Cache reads 384,846 and writes 14,264 are
+already included. No retry; no separate result-triggered turn. The ongoing
+turn's integration effort is not isolated. Total input grew even though this
+one incident finished sooner. **No joint productivity win.**
+
 ## Workspace and Hub measurements (2026-12-27)
 
 [Workspace observations](evidence/equal-trees.jsonl) compare release binaries

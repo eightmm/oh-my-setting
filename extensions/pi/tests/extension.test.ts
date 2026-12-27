@@ -211,8 +211,8 @@ run("a background batch arrives as one message and its parts go in together, nam
 	const told = r.messages[0]?.message.content;
 	// After a compaction the parts are still named as one batch.
 	r.ctx.sessionManager.getBranch = () => [{ type: "custom_message", customType: "oms-result", details: r.messages[0]?.message.details }];
-	await r.emit("session_compact", { compactionEntry: { id: "c" } });
-	const summary = (await r.emit("context_with_system", { messages: [{ role: "compactionSummary", summary: "Pi summary" }] }))?.messages[0].summary;
+	await r.emit("session_compact", { compactionEntry: { id: "c", summary: "Pi summary", timestamp: new Date(42).toISOString() } });
+	const summary = (await r.emit("context_with_system", { messages: [{ role: "compactionSummary", summary: "Pi summary", timestamp: 42 }] }))?.messages[0].summary;
 	const batch = new RegExp(`r\\w+, r\\w+ \\(batch ${id}\\)`);
 	assert.match(summary ?? "", batch);
 	assert.match(body(await r.tool("oms_status", { about: "recap" })), batch);
@@ -376,8 +376,8 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	// A historical tool result alone is not evidence that it is still pending.
 	const pending = { type: "message", message: { role: "toolResult", toolName: "oms_agents", details: result.details } };
 	const compact = async () => {
-		await r.emit("session_compact", { compactionEntry: { id: "c" } });
-		const messages = [{ role: "compactionSummary", summary: "Pi summary" }];
+		await r.emit("session_compact", { compactionEntry: { id: "c", summary: "Pi summary", timestamp: new Date(42).toISOString() } });
+		const messages = [{ role: "compactionSummary", summary: "Pi summary", timestamp: 42 }];
 		return (await r.emit("context_with_system", { messages }))?.messages[0].summary ?? "Pi summary";
 	};
 	assert.equal(await compact(), "Pi summary", "not on this branch");

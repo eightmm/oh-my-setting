@@ -161,7 +161,12 @@ export function rig(options: { bin?: string } = {}): Rig {
 		},
 		registerShortcut: () => {},
 		on: (event: string, handler: Any) => {
-			(handlers[event] ??= []).push(handler);
+			const list = handlers[event] ??= [];
+			list.push(handler);
+			return () => {
+				const i = list.indexOf(handler);
+				if (i !== -1) list.splice(i, 1);
+			};
 		},
 		getActiveTools: () => [...active],
 		setActiveTools: (names: string[]) => {
