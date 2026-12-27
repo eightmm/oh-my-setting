@@ -4613,6 +4613,18 @@ fn placement_reports_observed_phases_only_for_the_matching_run_and_attempt() {
             row[format!("{key}_ms")].as_u64().unwrap() / 1000
         );
     }
+    run["remote"]["preparation_ms"] = json!(0);
+    run["remote"]["transfer_ms"] = json!(1);
+    rig.put(&path, &run.to_string());
+    let short = timing();
+    assert_eq!(short["preparation_ms"], 0);
+    assert_eq!(short["transfer_ms"], 1);
+    let text = rig.cli(&["jobs", "--cpus", "1", "--local"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(
+        text.contains("prepare 0s (n=1), transfer 1ms (n=1)"),
+        "{text}"
+    );
     receipt["collection_ms"] = json!(3712);
     rig.put(&log, &receipt.to_string());
     assert_eq!(timing()["collection_secs"], 3);
@@ -4693,10 +4705,13 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
     let data = history();
     assert_eq!(data["transfer"]["range_secs"], json!([3, 7]));
     assert_eq!(data["collection"]["samples"], 3);
+    assert_eq!(data["collection"]["range_ms"], json!([399, 399]));
+    assert_eq!(data["transfer"]["range_ms"], json!([3400, 7400]));
     assert_eq!(data["phase_sum"]["range_secs"], json!([14, 18]));
     let text = rig.cli(&["jobs", "--cpus", "1", "--local"]);
     let text = String::from_utf8(text.stdout).unwrap();
     assert!(text.contains("phase sum 16s (n=3, 14-18s)"), "{text}");
+    assert!(text.contains("collect 399ms (n=3, 399-399ms)"), "{text}");
     assert!(data["latest_at"].is_number());
     fs::remove_file(
         rig.home
@@ -4709,6 +4724,7 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
     assert_eq!(fewer["phase_sum"]["samples"], 2);
     assert!(fewer["phase_sum"]["range_secs"].is_null());
     assert!(fewer["collection"]["range_secs"].is_null());
+    assert!(fewer["collection"]["range_ms"].is_null());
 }
 
 #[test]

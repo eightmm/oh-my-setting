@@ -236,6 +236,32 @@ status events in whole seconds relative to A entering its queue. Billing,
 usage, exact output matches and absence of patches were checked without
 exporting reports or transcripts. These runs had no main model.
 
+## Optional extensions and a main model change
+
+[Rows](optional-context.csv) are measurements of scripted loopback replies,
+not external model calls. For each build and Pi version use three fresh
+`tests/rig.ts` projects per configuration, reversing order on repetition two.
+Run Pi over RPC inside `bwrap --unshare-all --clearenv` with local loopback,
+empty HOME, the matching debug binary, `builtin:tool-search`, no context
+files, skills, prompt templates or MCP. Load extension entry points only:
+`@ian-pascoe/pi-lsp` 0.15.6, `@howaboua/pi-unicode-charts` 0.1.7 and
+`pi-mobile` 0.4.0 separately, together or not at all. No language server,
+`/remote`, Tailscale, GPU inference or worker runs are involved.
+
+Use `model(home, n => n % 2 ? [["read", {path:"a.txt"}]] : "done",
+{loop:["one","two"]})`. Ask `a.txt를 읽어줘.`, `Read the file again.`,
+then switch to `loop/two` via `set_model` before `한 번 더 확인해줘.`.
+Require six requests, the right model and a successful read each time.
+`body` and `nextBody` are compact JSON of the parsed request and follow-up,
+not transport lengths. `fixed_` replaces the random fixture directory for
+comparison only. Units are JavaScript UTF-16, UTF-8 bytes and local token
+counts (Qwen tokenizer snapshot `96ea0a8503ca`, no special tokens, offline).
+The component columns overlap; do not add them to the full body. Missing
+columns mean no such tool. Stability compares serialized ordered definitions
+and the original message prefix after each read. `systemApartFromModel`
+compares with the synthetic ID normalized; all other comparisons use original
+values. Raw messages, host paths and full tool schemas are not saved.
+
 ## Branch lookup and prompt continuity
 
 [Branch and commit](git-ref-cost.jsonl) counts real Git processes per pair of
@@ -826,6 +852,30 @@ for kind in plain many-kinds mixed reordered; do
     --repeats 10 --ledger "$kind" > "history-$kind.jsonl"
 done
 ```
+
+## Subsecond placement observations
+
+[60 CLI measurements](placement-ms.jsonl): `12947db90d13` vs `278a6151c4ec`,
+debug, six alternating pairs per case. Isolated Git repository and fake SSH,
+not real compute. Run `cargo test -p oms-cli --test it remote::placement_`
+and, from `extensions/pi`, `node --test --test-name-pattern='a job on a cluster is seen' tests/runs.test.ts`.
+For the replay, run ten identical fixture commands writing
+`out/$OMS_RUN/result.json`, require that output and retain each automatic
+collection receipt. Set execution to 12 seconds. Stamp the first nine runs'
+prepare, transfer and collect times to 80001, 80002, 1, 999, 3, 44, 1500,
+500 and 2500 ms respectively. On the last, set those three fields to all
+zero, 1/399/999, 763/2000/3500, all absent or u64::MAX/1/0. Compare
+`oms jobs --cpus 1 --local --json` and the same command without `--json`.
+
+`matched` requires all three exact controller observations, independent
+sample counts and ranges over the latest eight, and their text. The template
+includes both zero and unknown, so matching the whole-second value alone is
+not sufficient. `wallMs` and `bytes` cover the JSON invocation only. `ssh`
+counts fake calls for JSON and text separately. An initial expectation of
+zero SSH was wrong even after priming: the CLI requests **fresh** readings
+each time. Each arm used one call per invocation, plus one priming call.
+The Pi test separately checks that reformatting cached cluster facts adds no
+SSH, model call or message. Nothing here estimates future verification time.
 
 ## GPU contention and remote recovery
 

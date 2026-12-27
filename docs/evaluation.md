@@ -1324,6 +1324,19 @@ controlled local template captures, overhead fell from 936 to 912 tokens;
 those are not subscription token counts. No speed or quality trend follows
 from single trials with fixed arm order and variable background load.
 
+## Subsecond transfer, preparation and collection (2026-12-27)
+
+At `12947db90d13`, a 399 ms transfer and a measured zero both showed `0s`.
+[Replaying five timing cases](evidence/README.md#subsecond-placement-observations)
+against `278a6151c4ec`, exact controller values, ranges and text agreed in
+30/30 comparisons, up from 0/30. Each explicit CLI query still used one
+fake SSH call. The extra fields cost bytes: median JSON grew from 2,129 to
+2,537 bytes. JSON invocation p50 was 81.052 → 80.537 ms and p95 worsened
+from 82.964 to 85.969 ms. This is not a speedup or a new placement policy.
+Older consumers can still read whole seconds. No stored run needs migration.
+Queue and execution remain second-resolution; a zero there is not proof of
+no wait or no work. This fixture did not submit a real job.
+
 ## Work on other computers (2026-12-26)
 
 What ran is `tests/fixtures/compute`: numbers prepared and checked by several CPU threads, then
@@ -1446,6 +1459,36 @@ here, which takes about a dozen calls of Git and no connection. The 30 ms are of
 files; it is 47 ms in this repository and 84 ms with 20,000 files. The list in what `oms_machines`
 returns grew from 1,008 to 1,395 characters for ten runs, and from 1,022 to 1,409 for a hundred, as
 ten are named and the rest counted; the how-to before it grew from 867 to 1,189.
+
+## Is the extra input coming from optional extensions? (2026-12-27)
+
+[216 paired prompt observations](evidence/README.md#optional-extensions-and-a-main-model-change)
+separate the first request, a new prompt in the same session, a main model
+change, and the request following each read. Counts below use a local Qwen
+tokenizer on compact request JSON, with just the random project path replaced
+by `/fixture`. They are **not** chat-template, invoice or cache statistics.
+The comparison base `12947db90d13` and grading head `b7e6a2fdac65` agreed
+on every normalized count. Both used the same two synthetic main IDs.
+
+| First request | Pi 1.10 | Pi 1.12 | Extra over plain OMS |
+|---|---:|---:|---:|
+| Pi without OMS | 1,213 | 1,207 | −755 |
+| Plain OMS | 1,968 | 1,962 | 0 |
+| OMS + mobile, inactive | 1,968 | 1,962 | 0 |
+| OMS + charts | 2,039 | 2,033 | 71 |
+| OMS + LSP | 3,714 | 3,708 | 1,746 |
+| OMS + all three | 3,785 | 3,779 | 1,817 |
+
+The mobile-only combination matches the optional package selection on the
+measurement host, not the rest of its private profile. Disabling that package
+would not solve the overhead. Even without optional extensions, the extra
+755 consists of 213 system and 542 tool tokens in this representation. The
+three extra tools cost 280 (`oms_agents`), 110 (`oms_status`) and 140
+(`tool_search`); the bash wrapper added 12. The tools and prior messages
+stayed identical across each read. Prompt two retained the initial system;
+the model change altered it as expected. These observations do not show a
+provider cache hit or a ten-percent live input ratio. No extension setting
+or default was changed.
 
 ## Short tool descriptions: a failed selection gate (2026-12-27)
 

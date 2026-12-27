@@ -414,10 +414,13 @@ run used for the comparison. Phase times are observations, not an estimate or an
 end-to-end total. OMS measures snapshot preparation and the Git push here, and
 the last complete automatic result collection for that attempt (including retries
 within that call). A manual `attach --get` is not an automatic collection. The
-controller records milliseconds; `timing` shows whole seconds, so a subsecond
-operation or a commit already present can show 0. Missing measurements, including
-older runs without these fields, stay null. Queue and execution times come from
-remote observations, not the controller's clock.
+controller records milliseconds. `timing.preparation_ms`, `transfer_ms` and
+`collection_ms` preserve those readings. The older `_secs` fields still round
+down. For example, `transfer 399ms` and `transfer 0s` both have `transfer_secs: 0`;
+only the second has `transfer_ms: 0`. A zero reading doesn't rule out work
+below the clock's resolution. Missing or unsafe millisecond integers stay
+unknown. Queue and execution come from remote observations in whole seconds;
+OMS does not invent millisecond readings for them.
 
 `timing.history` is about that example, **not** a forecast for a new job.
 It includes the latest launch timestamp and up to eight successful runs of the
@@ -429,7 +432,10 @@ records without these rules are compared literally, not reverse-engineered.
 Slurm comparisons require one complete task and matching account, task index
 and reported allocation fields. Redacted or possibly truncated
 commands are excluded. Each phase shows its own sample count; its observed
-min/max in seconds is null below three readings. Do not sum these ranges.
+min/max in seconds is null below three readings. With three or more samples,
+controller phases also include `range_ms`. Text uses milliseconds for positive
+subsecond values and ranges starting below one second unless both ends are
+zero. Do not sum these ranges.
 `phase_sum_secs` instead adds the five measured phases of one run, combining
 controller milliseconds before rounding down. `history.phase_sum` ranges over
 such sums only. Missing any phase (including a collection receipt), multiple

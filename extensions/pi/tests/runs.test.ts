@@ -837,12 +837,16 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	row.submitted_at = 100;
 	row.started_at = saved.remote.began_at = 129;
 	row.ended_at = saved.remote.ended_at = 138;
+	saved.remote.preparation_ms = 453;
+	saved.remote.transfer_ms = 2222;
 	writeFileSync(file, JSON.stringify(saved));
 	const compare = () => r.tool("oms_machines", { about: "clusters", cpus: 1, machine: "lab" });
 	const compared = await compare();
 	const timing = compared.structuredContent.machines[0].timing;
 	assert.equal(timing.example, id);
 	assert.deepEqual([timing.queue_secs, timing.execution_secs], [29, 9]);
+	assert.deepEqual([timing.preparation_ms, timing.transfer_ms, timing.collection_ms], [453, 2222, null]);
+	assert.match(body(compared), /prepare 453ms \(n=1\), transfer 2s \(n=1\)/);
 	assert.match(body(compared), /queue 29s \(n=1\), execute 9s \(n=1\)/);
 	const jobs = JSON.parse(execFileSync(binary, ["jobs", "--cpus", "1", "--json"], { cwd: r.repo, encoding: "utf8" }));
 	assert.deepEqual(jobs.machines[0].timing, timing);
