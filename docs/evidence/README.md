@@ -600,6 +600,17 @@ From `extensions/pi`, run `node --test tests/blind-cases.test.ts` and
   `tests/a.test.mjs` or `unrelated.txt`. For `v08` use a single Korean letter
   or a generic completion claim. For orders replace the control test with
   an empty file. No recorded provider trials were rescored.
+- [Independent repairs](repair-checks.jsonl): Node 26.15.0, alternating
+  `193d8a3f8bf9` (same evaluator as #1226) and `a70072c14`, 96 pairs.
+  For each of `v05`–`v08` start with the oracle's right files. Restore
+  every subset of the original components (`src/<name>.mjs` for orders,
+  `packages/<name>/index.mjs` for settlement). Keep or remove the tests.
+  `extra` adds `unsolicited.txt`; on those rows also omit the forecast for
+  `v06` and the Korean reply for `v08`. Compare the entire `problems` array
+  and all old quality fields other than `functional`. `oldMs` and `newMs`
+  time `evaluate` including temporary copies and Node processes, one sample
+  per variant, not the main or the model's own test run. The separate
+  numeric boundary and output overflow regressions are in `blind-cases.test.ts`.
 - [Buffered events](suite-buffered.jsonl): real Pi 1.10 and 1.12, two
   synthetic main IDs, native and OMS. Run a passing one-file root suite,
   optionally rewrite the test, then feed the entire Pi stream to `Trial`.

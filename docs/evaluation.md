@@ -1135,6 +1135,21 @@ failure and `ERR_ASSERTION` it is now `null` (unconfirmed) for regression
 credit. This deliberately misses some custom checks. Even a real assertion
 failure does not prove the author tested the intended cause.
 
+For `v05`–`v08`, `quality.repairs` records each hidden functional check,
+including those after the first failure. `functional` summarizes just those
+checks. An interrupted probe is `null`; a known failure still makes the
+summary false. In [96 offline pairs](evidence/repair-checks.jsonl) all
+historical problem lists matched, including 40 cases with multiple broken
+components. All repairs worked in 16 cases, but only four passed `strict`.
+The additional probes cost time: grading p50/p95 rose from 50/202 to
+66/214 ms. A failed case can now incur two more 20-second probe timeouts.
+
+`v06` reports `forecastMention` separately. The old score can match part
+of a larger number such as `1,360,175,392`. The new field looks for the
+isolated amount, even in a long report. It does not establish that the
+calculation ran or that the author endorsed rather than disputed the number.
+For `v07` it is null because the user withdrew the forecast.
+
 `strict` preserves the historical oracle. `adjusted` preserves the former
 `passed` calculation. A new `passed` additionally requires a confirmed
 full suite for `v01`, `v04` and `v05`–`v08`, plus regression checks for the
