@@ -115,6 +115,51 @@ test("idle agent lists back off, a live notification wakes them and a close stop
 	assert.equal(await tick(10_000), idle + 3);
 });
 
+test("idle polling leaves time to read an external change inside eight seconds", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const replies: Record<string, unknown> = {};
+	const h = open([], replies);
+	t.after(() => h.hub.dispose());
+	for (const ms of [0, 1000, 2000, 4000]) {
+		t.mock.timers.tick(ms);
+		await new Promise<void>(resolve => setImmediate(resolve));
+	}
+	const changed = Promise.withResolvers<{ runs: Run[] }>();
+	replies["agent.list"] = changed.promise;
+	t.mock.timers.tick(7500);
+	assert.equal(h.calls.length, 5);
+	t.mock.timers.tick(500);
+	changed.resolve({ runs: [base] });
+	await new Promise<void>(resolve => setImmediate(resolve));
+	assert.match(h.text(), /succeeded/);
+});
+
+test("a notice replaces a pending agents poll, but another notice still forces a fresh read", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const replies: Record<string, unknown> = {};
+	const h = open([], replies);
+	t.after(() => h.hub.dispose());
+	const advance = async (ms: number) => {
+		t.mock.timers.tick(ms);
+		await new Promise<void>(resolve => setImmediate(resolve));
+	};
+	await advance(0);
+	for (const again of [false, true]) {
+		const n = h.calls.length;
+		await advance(950);
+		const slow = Promise.withResolvers<{runs: Run[]}>();
+		replies["agent.list"] = slow.promise;
+		const load = h.hub.load();
+		await advance(100); // The previous timer would have fired during the RPC.
+		if (again) await h.hub.load();
+		replies["agent.list"] = { runs: [{ ...base, status: "cancelled" }] };
+		slow.resolve({runs: [base]});
+		await load;
+		assert.equal(h.calls.length - n, again ? 2 : 1);
+		assert.match(h.text(), again ? /cancelled/ : /succeeded/);
+	}
+});
+
 test("run reports distinguish selected, reported and unknown models", () => {
 	const selected = { ...base, model: "openai/gpt-9" };
 	const matched = facts({ ...selected, served_model: selected.model });
