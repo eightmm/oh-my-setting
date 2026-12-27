@@ -202,6 +202,15 @@ of `scripts/install.sh`; those matched the source. It did **not** attest to
 reading every file. Input was 82,083 tokens, including 43,602 cached, for a
 narrow review. No full-coverage claim or efficiency win follows from this.
 
+## Account reader RPC costs
+
+[Account RPCs](accounts-rpc.jsonl) report 50 retained RPC times per row,
+median request and response bytes, sampled peak core RSS in bytes and summed
+core CPU milliseconds at process tick resolution. Zero CPU ticks are below
+that resolution. `fixture` is the number of replacement Codex models, zero
+for the default fake catalog. `models` counts all visible models. See the
+[setup and results](../evaluation.md#account-only-rpcs).
+
 ## Rotation, installation and first-call experiments
 
 [Request reader](request-reader.jsonl) records alternating release RPC samples

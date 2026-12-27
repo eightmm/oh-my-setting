@@ -1553,6 +1553,32 @@ separate trace at 10k counted 10,001 openat and 10,000 statx on each side.
 The optimization bounds retained records, not disk reads. Project filtering
 still precedes truncation. This is not a full terminal, HUD or GPU test.
 
+### Account-only RPCs
+
+The HUD, account switcher and work summary do not display model shelves.
+With a core advertising `accounts_only`, these readers skip shelves and model
+lists, except Pi models in the side pane. Hub catalog calls still get the
+complete response. A cold or older connection can still return the full list.
+
+[Release measurements](evidence/accounts-rpc.jsonl) compare `f65c351f05a9`
+and `d8980a451dc8` using the real RPC with fake CLIs, four warm-ups and 50
+alternating samples per arm. The fixture had 11, 136 or 520 visible models.
+An initial generator gave the synthetic names numeric suffixes, so the
+catalog grouped them as releases. Those oversized fixtures stopped before
+measurement; the two larger sizes use distinct alphabetic family names.
+
+| Models | Widget median bytes | Widget p50 / p95 ms | Side pane median bytes | Side pane p50 / p95 ms |
+| ---: | ---: | ---: | ---: | ---: |
+| 11 | 8,632 → 5,404 | 0.616 / 0.758 → 0.440 / 0.547 | 8,632 → 5,641 | 0.559 / 0.659 → 0.401 / 0.477 |
+| 136 | 38,520 → 5,404 | 1.073 / 1.486 → 0.252 / 0.494 | 38,520 → 5,641 | 1.005 / 1.205 → 0.281 / 0.400 |
+| 520 | 130,680 → 5,404 | 2.754 / 3.963 → 0.572 / 0.897 | 130,680 → 5,641 | 2.841 / 3.790 → 0.523 / 0.840 |
+
+No extra provider calls were observed. The full Hub response at 136 models
+kept its size; p95 rose from 0.957 to 1.173 ms. This is a cached RPC test,
+not elapsed terminal painting or model speed. Separate integration tests
+compared account fields, the retained cache and loopback health. The Pi
+subset passed on 1.10 and 1.12 (182 each), plus three older-core checks.
+
 ## Idle agent and collection queries (2026-12-27)
 
 New reference `f65c351f05a9`, distinct from the December 26 comparison.
