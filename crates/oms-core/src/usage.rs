@@ -245,14 +245,23 @@ fn snapshot(path: &Path) -> io::Result<Option<io::Take<fs::File>>> {
     }
 }
 
-fn scan(path: &Path, accept: impl FnMut(&str)) -> io::Result<()> {
+fn scan(path: &Path, mut accept: impl FnMut(&str)) -> io::Result<()> {
     if let Some(input) = snapshot(path)? {
-        scan_open(input, accept)?;
+        scan_open(input, |line| {
+            if let Ok(text) = line {
+                accept(text);
+            }
+        })?;
     }
     Ok(())
 }
 
-fn scan_open(open: io::Take<fs::File>, mut accept: impl FnMut(&str)) -> io::Result<()> {
+// Errors carry only the bounded prefix. Never count it as a receipt;
+// it may still identify a request whose budget cannot be recovered.
+fn scan_open(
+    open: io::Take<fs::File>,
+    mut accept: impl FnMut(Result<&str, &[u8]>),
+) -> io::Result<()> {
     let mut line = Vec::new();
     let mut input = BufReader::new(open);
     loop {
@@ -267,8 +276,9 @@ fn scan_open(open: io::Take<fs::File>, mut accept: impl FnMut(&str)) -> io::Resu
         }
         if line.len() > MOST_ROW && line.last() != Some(&b'\n') {
             input.skip_until(b'\n')?;
-        } else if let Ok(text) = std::str::from_utf8(&line) {
-            accept(text);
+            accept(Err(&line[..MOST_ROW]));
+        } else {
+            accept(std::str::from_utf8(&line).map_err(|_| line.as_slice()));
         }
     }
 }
@@ -1377,7 +1387,7 @@ mod tests {
         fs::rename(&file, file.with_extension("jsonl.1")).unwrap();
         fs::write(&file, "new\n").unwrap();
         let mut seen = Vec::new();
-        scan_open(pinned, |line| seen.push(line.to_owned())).unwrap();
+        scan_open(pinned, |line| seen.push(line.unwrap().to_owned())).unwrap();
         assert_eq!(seen, ["old\n"]);
         let short = snapshot(&file).unwrap().unwrap();
         fs::write(&file, "").unwrap();

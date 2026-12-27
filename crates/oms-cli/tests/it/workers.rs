@@ -865,6 +865,61 @@ fn a_torn_ledger_tail_cannot_swallow_the_next_reservation() {
     let req = json!({"request_root":root,"provider":"codex"});
     assert_eq!(c.finish("escaped", req)["error"]["kind"], "limit_reached");
     assert_eq!(rig.model_calls().len(), 2);
+
+    // A complete ID can survive a torn row even when no amount is safe
+    // to count. Losing the rest must not return the slot on restart.
+    let damaged = "c".repeat(32);
+    let header = format!(r#"{{"row":"admission","request_root":"{damaged}","id":"cut"#);
+    let next = json!({"request_root":damaged,"provider":"codex"});
+    rig.put(ledger, &header);
+    drop(c);
+    let mut c = rig.serve();
+    let denied = c.finish("not another worker", next.clone());
+    assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert!(
+        denied["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("damaged")
+    );
+    assert_eq!(rig.model_calls().len(), 2);
+    let view = |c: &mut Client| {
+        c.call("usage.summary", json!({"request_root":damaged}))
+            .unwrap()["summary"]["request"]
+            .take()
+    };
+    for bytes in [
+        header.as_bytes().to_vec(),
+        header.replace(&damaged, &r"\u0063".repeat(32)).into_bytes(),
+        [header.as_bytes(), &[0xff]].concat(),
+        format!("{header}{}", "x".repeat(5000)).into_bytes(),
+    ] {
+        fs::write(rig.home.join(ledger), bytes).unwrap();
+        let facts = view(&mut c);
+        assert_eq!(facts["damaged_receipts"], true, "{facts}");
+        assert_eq!(facts["admitted_workers"], 0);
+    }
+    let other = "d".repeat(32);
+    rig.put(
+        &archive,
+        &format!(
+            r#"{{"details":{{"request_root":"{other}"}},"request_root":"{damaged}","id":"cut"#
+        ),
+    );
+    rig.put(ledger, &" ".repeat(2 << 20));
+    assert_eq!(
+        c.finish(
+            "unrelated",
+            json!({"request_root":other,"provider":"codex"})
+        )["status"],
+        "succeeded"
+    );
+    assert_eq!(view(&mut c)["rotated"], true);
+    assert_eq!(
+        c.finish("after rotation", next)["error"]["kind"],
+        "limit_reached"
+    );
+    assert_eq!(rig.model_calls().len(), 3);
 }
 
 #[test]
