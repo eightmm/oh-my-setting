@@ -224,6 +224,22 @@ with the immediately preceding request from the same synthetic session.
 The first request is the reference. Sizes are JSON UTF-16 units, not tokens.
 The two compact declarations were experimental and did not ship.
 
+[Intermediate release comparison](release-bb47df6c70a2.csv) uses
+`f65c351f05a9` as baseline and Git fixture and `bb47df6c70a2` as candidate.
+`git-bench.py --repeats 8` gave 53 conditions, one separate syscall trace and
+eight timings per arm. `route-bench.py --repeats 10` gave 18 conditions for
+each of plain, mixed, many-kinds and reordered; `ledger` is row count.
+Across both, 2,394 observations including traces. Times are ms; nearest-rank
+p95 is the maximum for these small samples. The ratio is the median of
+matched candidate/baseline times. RSS is the maximum of the available
+per-trial peaks in MiB, sampled for RPCs. Sent and received are median bytes.
+
+[Observed ranking](observed-ranking.csv) contains only ranked rows from four
+`run --dry-run --candidates` previews on `e2a7c370505d`. Harness names, not
+account names. Empty `task_kind` is unspecified, empty `shadow` unavailable.
+Counts describe the displayed 28-day evidence scope, not the user's entire
+history. No worker was launched for this measurement.
+
 [Rotation guard](rotation-guard.jsonl) times a budgeted `usage.turn` in two
 release cores, two warm-ups and 21 alternating measurements each. `empty`
 starts without log rows, `retained` reads the previous file, `discard`

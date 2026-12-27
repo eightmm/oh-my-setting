@@ -1760,6 +1760,27 @@ in its own pair. The retained version shares only the plain SSH preflight
 within one lookup. The actual transfer rechecks under both locks. Slurm
 retains fresh per-job checks before scheduler contact; no real job submitted.
 
+## Release cross-check and observed routing (2026-12-27)
+
+[125 conditions](evidence/release-bb47df6c70a2.csv) compare `f65c351f05a9`
+with intermediate main `bb47df6c70a2` before route paging and the rotation
+guard. Of 125 paired median time ratios, 67 were below one. This is not a
+consistent speedup. For 100,000 files and one matching previous run, clean
+and untracked lookups each used three Git processes and zero SSH calls on
+both builds. Clean p50 rose from 45.776 to 51.547 ms; with an untracked
+file it rose from 47.752 to 55.317 ms. On a 100,000-row mixed ledger the
+plain route RPC p50 went from 35.102 to 36.317 ms, p95 from 48.537 to
+37.284 ms. These synthetic cases are not live remote or model trials.
+
+[Four dry previews](evidence/observed-ranking.csv) on `e2a7c370505d` used
+real retained local history. The ranked write routes for Codex, Claude and
+AGY had 26, 5 and 54 applied runs, but respectively 0/1, 9/9 and 3/3
+explicit acceptances among accepted or rejected results. Counts of applied
+and judged work may overlap. Neither a generic request nor adding `bugfix`
+supplied two exact, sufficiently judged write routes. The read-only previews
+also lacked comparable pairs. No advisory rank was reported. These are not
+matched outcomes, and give no evidence that reordering would improve quality.
+
 ## Retaining worker history for routing
 
 On 2026-12-26, `scripts/route-bench.py --baseline OLD --candidate NEW --repeats N`

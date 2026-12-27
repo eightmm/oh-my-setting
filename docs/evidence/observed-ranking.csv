@@ -1,0 +1,15 @@
+action,mode,task_kind,harness,rank,shadow,scope,runs,succeeded,applied,partial,adopted_yes,adopted_of,checked_and_applied_yes,checked_and_applied_of,verified_yes,verified_of
+ask,read_only,,codex,1,,action_mode,1,1,0,0,0,0,0,0,0,0
+ask,read_only,,claude,2,,action_mode,55,55,0,0,0,0,0,0,0,0
+ask,read_only,,agy,3,,action_mode,94,93,0,2,3,4,0,0,0,0
+ask,read_only,,pi,4,,action_mode,7,7,0,0,0,0,0,0,0,0
+delegate,write,,codex,1,,action_mode,56,55,26,0,0,1,0,1,0,0
+delegate,write,,claude,2,,action_mode,66,66,5,0,9,9,0,9,9,12
+delegate,write,,agy,3,,action_mode,105,104,54,1,3,3,0,4,2,3
+ask,read_only,analysis,codex,1,,action_mode,1,1,0,0,0,0,0,0,0,0
+ask,read_only,analysis,claude,2,,action_mode,55,55,0,0,0,0,0,0,0,0
+ask,read_only,analysis,agy,3,,action_mode,94,93,0,2,3,4,0,0,0,0
+ask,read_only,analysis,pi,4,,action_mode,7,7,0,0,0,0,0,0,0,0
+delegate,write,bugfix,codex,1,,action_mode,56,55,26,0,0,1,0,1,0,0
+delegate,write,bugfix,claude,2,,action_mode,66,66,5,0,9,9,0,9,9,12
+delegate,write,bugfix,agy,3,,action_mode,105,104,54,1,3,3,0,4,2,3
