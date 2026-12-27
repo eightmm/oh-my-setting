@@ -519,18 +519,19 @@ impl Usage {
     }
 
     pub(crate) fn valid_write(&self) -> Option<u64> {
-        self.cache_write_tokens
-            .filter(|&w| w <= self.input_tokens.saturating_sub(self.cached_tokens))
+        let room = self.input_tokens.checked_sub(self.cached_tokens)?;
+        self.cache_write_tokens.filter(|&w| w <= room)
     }
 
     fn normalize(&mut self) {
+        // Validate the pair before discarding impossible reads, as in add().
+        self.cache_write_tokens = self.valid_write();
         if self.cached_tokens > self.input_tokens {
             self.cached_tokens = 0;
             self.cached_tokens_known = None;
         } else if self.cached_tokens == 0 && self.cached_tokens_known == Some(false) {
             self.cached_tokens_known = None;
         }
-        self.cache_write_tokens = self.valid_write();
         if let Some(credits) = self.credits {
             self.credits = Self::add_credits(None, credits);
         }
@@ -1054,6 +1055,32 @@ mod tests {
         assert_eq!(usage.cached_tokens_known, Some(false));
         assert_eq!(usage.cached_read_tokens(), None);
         assert_eq!(usage.credits, Some(2.0));
+
+        // An impossible read must not make room for a write when it
+        // happens to be the first event folded into an attempt subtotal.
+        let good = super::Usage {
+            input_tokens: 10,
+            cached_tokens: 4,
+            cache_write_tokens: Some(2),
+            ..Default::default()
+        };
+        for write in [0, 1] {
+            let bad = super::Usage {
+                cached_tokens: 11,
+                cache_write_tokens: Some(write),
+                ..good.clone()
+            };
+            for events in [[bad.clone(), good.clone()], [good.clone(), bad]] {
+                let mut total = None;
+                for event in events {
+                    super::Usage::record(&mut total, event);
+                }
+                let total = total.unwrap();
+                assert_eq!(total.input_tokens, 20);
+                assert_eq!(total.cached_read_tokens(), None);
+                assert_eq!(total.cache_write_tokens, None);
+            }
+        }
 
         for reads in [false, true] {
             let mut huge = super::Usage {

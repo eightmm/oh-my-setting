@@ -2053,6 +2053,23 @@ All 144 CLI summaries matched their RPC counterparts. Median/p95 summary RPC
 time was 1.197/1.375 → 1.167/1.329 ms. These very small injected ledgers test
 accounting, not a throughput gain or a provider's report quality.
 
+### Cache recovery should not depend on which retry comes first
+
+When the first attempt claimed 11 reads in 10 input tokens, normalizing
+it discarded the impossible reads **before** checking its write. Later
+attempts used a different order. Two independent readers could report
+different costs from the same ledger because attempt iteration order is
+not fixed. Validate the pair first, even when the write says zero. Preserve
+input and output but withhold both cache counts on an impossible read.
+
+[Alternating replay](evidence/cache-order.jsonl) `761abbab4fde` →
+`98c628e0d30e`: CLI/RPC discrepancies 13/108 → 0/108, wrong write fields
+101/216 → 0/216 across both readers. All 36 control pairs per build with
+valid, exactly full or excessive writes and valid reads behaved as expected.
+Summary RPC median/p95 increased from 0.713/0.938 to 0.786/1.020 ms. These
+are synthetic receipts, not actual charges. Already normalized data may
+no longer show the original contradiction.
+
 ### When only the request ID survives (2026-12-28)
 
 A torn admission with an intact request ID let another fake worker start
@@ -2540,6 +2557,23 @@ succeed later; conservatively the new session cannot start a budgeted
 worker on that request. This flag does not repair a failed ledger write or
 protect an independent process. Inspecting that ledger alone can undercount.
 
+### Locating a saved cut after another extension writes metadata
+
+The later prompt check was bounded, but at the save event both the meter
+and the checkpoint could still copy the entire branch. They now follow
+at most 512 metadata parents, never past a message, context edit or model
+change. With two metadata entries above a cut in a 100,000-entry synthetic
+history, [one lookup](evidence/cut-lookup.csv) took 3,501/4,843 µs median/p95
+at `7cd4e5256a1a` and 0.62/2.24 µs at `4c5af7c775c1`. With the cut at the
+leaf the median was about 0.15 µs on both. This is not the cost of summary
+generation or looking up earlier patches.
+
+In [48 loopback prompts](evidence/cut-limit.csv), each version attributed
+18/18 cuts through depth 512. At 513, both withheld the six receipts and
+blocked all six budgeted fake starts. The missing usage is **unknown** to
+an independent reader. Total prompt median/p95 rose from 183/203 to
+200/221 ms. No end-to-end speedup is claimed.
+
 ### A manual compaction without a preceding prompt
 
 Pi can resume a saved branch and immediately compact it. There has been no
@@ -2624,6 +2658,24 @@ With an ignored file, median launch-through-result time went from 196.059 to
 207.903 ms; the prompt fell from 664 to 655 bytes. With conversion the
 prompt fell to 540 bytes but p95 grew from 236.922 to 238.056 ms. The earlier
 live citation result is unchanged.
+
+### An accepted citation can point past EOF
+
+An accepted `b.txt:3` in a two-line file reached both kinds of delegate.
+The first fix dropped all in-place hints above 64 KiB, including eight
+verifiable early lines in a [352-call replay](evidence/line-first.csv).
+It also let six bad references crowd out the next two. The revised check
+reads at most 64 KiB in place, still requires complete equality in a copy,
+and filters up to eight candidates before returning six. It does not change
+the report. A line in the prefix says nothing about the rest of the file.
+
+In [416 calls](evidence/line-checked.csv), `c52f837a1584` → `45ffbfdfa39d`,
+nonexistent lines forwarded fell from 128 to zero. All eight early in-place
+lines in oversized files survived. A deeper, real line outside the prefix
+was omitted eight times, a deliberate coverage cost. With six invalid
+lines first, both valid references now reached all 16 delegates. Read-only
+median/p95 was 134.505/202.533 → 133.997/195.676 ms, write 203.006/275.724
+→ 196.890/284.559 ms. No model ran. This does not show fewer model reads.
 
 ### A path change between screening and review
 
