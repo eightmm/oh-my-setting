@@ -70,6 +70,23 @@ async fn an_edit_of_a_private_file_is_not_sent_and_still_tells_runs_apart() {
     assert_ne!(source.tree, source.here);
     let show = format!("git show {}:credentials.py {0}:train.env", source.commit);
     assert_eq!(sh(&repo, &show), "two\none\n");
+
+    // Ignoring a submodule in local diffs does not make a staged gitlink
+    // disappear from the projected tree, even with private edits to filter.
+    sh(&repo, "git init -q lib; git -C lib config user.name t; git -C lib config user.email t@example.invalid
+        git -C lib commit --allow-empty -qm first
+        git config -f .gitmodules submodule.lib.path lib
+        git config -f .gitmodules submodule.lib.ignore all
+        git add credentials.py .gitmodules lib; git commit -qm link
+        git -C lib commit --allow-empty -qm second; git add lib");
+    let link = sendable(&repo, &index).await.unwrap();
+    assert_eq!(link.tree, id(&link.commit).await);
+    assert_eq!((link.changed, link.edited), (1, 3));
+    assert_eq!(link.submodules, ["lib"]);
+    assert_eq!(
+        sh(&repo, &format!("git show {}:train.env", link.commit)),
+        "one\n"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

@@ -1345,6 +1345,41 @@ call. Every CLI query used one fake SSH call. These are debug builds and
 small fixtures, not predictions of performance on real clusters. Omit
 `--command` to use the previous project-wide display.
 
+### Dirty history without transfer preparation (2026-12-28)
+
+`bench::identify` and dirty command lookups now use the same filtered trees
+as a transfer, but skip the transfer commit, LFS pointer search and final
+submodule listing. They can still write local Git blobs and trees. A transfer
+still checks pointers and submodules and makes a commit if its filtered tree
+differs from HEAD. A benchmark sees edits to tracked private files; the
+transfer does not. Both exclude new private files.
+
+[Debug CLI, fake SSH](evidence/README.md#projected-trees) on dirty trees,
+24 queries per size and build. The comparator `a42ec9dd1502` has the command
+filter; the original BASE does not. The middle build alternated with it; the
+last is a separate repeat after the gitlink correction, not another pair.
+
+| Files | Build | Git calls | Wall p50/p95 ms | CPU p50/p95 ms |
+|---:|---|---:|---:|---:|
+| 20k | `a42ec9dd1502` | 15–19 | 155/189 | 237/281 |
+| | `dba4acfef6a9` | 11–14 | 133/155 | 210/237 |
+| | `89455020b434` | 11–14 | 142/165 | 221/249 |
+| 100k | `a42ec9dd1502` | 15–19 | 296/392 | 556/672 |
+| | `dba4acfef6a9` | 11–14 | 236/333 | 465/587 |
+| | `89455020b434` | 11–14 | 246/331 | 480/580 |
+
+All 168 decisions, including the clean controls, agreed with the expected
+snapshot. Clean cases took three Git calls. Every explicit query used one
+fake SSH connection. These fixtures include an LFS pointer; they are not the
+smaller repository in the preceding experiment.
+
+A review raised a separate issue with submodules hidden from local diffs.
+[Transfer replay](evidence/link-check.jsonl) reproduced three mismatches in
+three runs with both a staged hidden gitlink and a private edit. The recorded
+tree had the new link, but the remote commit still pointed to the old one.
+The revised build selected the right commit and counted the change in all
+12 runs. No submodule contents or local private edits were transferred.
+
 ## Subsecond transfer, preparation and collection (2026-12-27)
 
 At `12947db90d13`, a 399 ms transfer and a measured zero both showed `0s`.

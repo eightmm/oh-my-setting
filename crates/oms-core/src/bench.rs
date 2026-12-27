@@ -581,8 +581,8 @@ pub async fn identify(cwd: &Path, store: &Store) -> Result<(String, usize, Strin
     // As it goes to another machine, without the new private files, so that a run
     // there and here on the same code have the same tree. An edit of a private file
     // stays here but was used here: it is part of the code of a run here.
-    let sent = remote::snapshot(store, cwd).await?;
-    Ok((sent.head, sent.changed + sent.edited, sent.here))
+    let sent = remote::projected(store, cwd).await?;
+    Ok((sent.revision.head, sent.changed + sent.edited, sent.here))
 }
 
 fn file(store: &Store, key: &str) -> std::path::PathBuf {
