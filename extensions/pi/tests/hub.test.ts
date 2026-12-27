@@ -8,6 +8,9 @@ import type { Run } from "../src/protocol.ts";
 test("worker cache shares exclude unreported inputs and keep reported zeroes", () => {
 	const usage = { input_tokens: 100, output_tokens: 2, cached_tokens: 0 };
 	assert.match(spent(usage), /cache reads unknown/);
+	assert.match(spent({ input_tokens: 0, input_incomplete: true, output_tokens: 11 }), /^unknown tokens in, 11 out/);
+	assert.match(spent({ input_tokens: 11, output_tokens: 0, output_incomplete: true }), /^11 tokens in, unknown out/);
+	assert.doesNotMatch(spent({ input_tokens: 11, input_incomplete: true, output_tokens: 1, cached_tokens: 3 }), /%/);
 	assert.match(spent({ ...usage, cached_tokens_known: true, cache_write_tokens: 0 }), /reads 0 \(0\.0% of input\) · reported cache writes 0/);
 	assert.match(spent({ ...usage, cached_tokens: 10, cache_read_input: 40 }), /25\.0% of 40 reported input tokens/);
 	assert.match(spent({ ...usage, cached_tokens: 3, cached_tokens_known: false }), /cache reads unknown/);

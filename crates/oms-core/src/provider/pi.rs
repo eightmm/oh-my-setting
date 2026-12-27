@@ -118,18 +118,12 @@ pub fn command(job: &Job<'_>) -> Command {
 }
 
 pub(crate) fn tokens(usage: &Value) -> Usage {
-    let cached = maybe_count(usage, "cacheRead");
-    let write = maybe_count(usage, "cacheWrite");
-    Usage {
-        input_tokens: count(usage, "input")
-            .saturating_add(write.unwrap_or_default())
-            .saturating_add(cached.unwrap_or_default()),
-        output_tokens: count(usage, "output"),
-        cached_tokens: cached.unwrap_or_default(),
-        cached_tokens_known: cached.map(|_| true),
-        cache_write_tokens: write,
-        ..Usage::default()
-    }
+    separate_cache(
+        maybe_count(usage, "input"),
+        maybe_count(usage, "output"),
+        usage.get("cacheRead"),
+        usage.get("cacheWrite"),
+    )
 }
 
 pub fn events(row: &Value) -> Vec<Event> {

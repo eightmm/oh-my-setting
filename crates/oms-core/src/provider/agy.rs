@@ -83,15 +83,12 @@ pub fn events(row: &Value) -> Vec<Event> {
         "result" => {
             let result = row.get("result").cloned().unwrap_or_default();
             let usage = result.get("usage").cloned().unwrap_or_default();
-            // Unlike the others, agy counts cached input separately.
-            let cached = maybe_count(&usage, "cache_read_tokens");
-            out.push(Event::Usage(Usage {
-                input_tokens: count(&usage, "input_tokens").saturating_add(cached.unwrap_or(0)),
-                output_tokens: count(&usage, "output_tokens"),
-                cached_tokens: cached.unwrap_or(0),
-                cached_tokens_known: cached.is_some().then_some(true),
-                ..Usage::default()
-            }));
+            out.push(Event::Usage(separate_cache(
+                maybe_count(&usage, "input_tokens"),
+                maybe_count(&usage, "output_tokens"),
+                usage.get("cache_read_tokens"),
+                None,
+            )));
             out.push(if text(&result, "status") == "SUCCESS" {
                 Event::Done(Some(text(&result, "response").into()))
             } else {

@@ -148,6 +148,7 @@ case $mode in
 crash) begin; say "half done"; echo "segfault in worker" >&2; kill -SEGV $$ ;;
 garbage) echo "this is not json"; echo "{broken"; exit 0 ;;
 empty) exit 0 ;;
+partialusage) begin; say "done"; echo '{"type":"turn.completed","usage":{"output_tokens":11}}' ;;
 quota)
     begin
     # Claude's recorded allowed event, with the status of a refusal.

@@ -240,7 +240,7 @@ export class Trial {
 			finishMsRounded: run.finished_at == null ? null : Math.max(0, run.finished_at * 1000 - start),
 			afterDiscovery: earlier(this.observations), afterIncident: earlier(this.seenFailure),
 			appliedMs: run.applied_at == null ? null : this.applied.get(run.id) ?? null,
-			usage: usage && (usage.input_tokens || usage.output_tokens) &&
+			usage: usage && !usage.input_incomplete && !usage.output_incomplete && (usage.input_tokens || usage.output_tokens) &&
 				[usage.input_tokens, usage.output_tokens, usage.cached_tokens, usage.cache_write_tokens ?? 0]
 					.every(n => Number.isSafeInteger(n) && n >= 0) ? usage : null,
 		};

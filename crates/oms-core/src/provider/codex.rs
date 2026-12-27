@@ -86,13 +86,16 @@ pub fn events(row: &Value) -> Vec<Event> {
         "turn.completed" => {
             let usage = row.get("usage").cloned().unwrap_or_default();
             let input = maybe_count(&usage, "input_tokens");
+            let output = maybe_count(&usage, "output_tokens");
             let cached = input.and_then(|input| {
                 maybe_count(&usage, "cached_input_tokens").filter(|&c| c <= input)
             });
             vec![
                 Event::Usage(Usage {
                     input_tokens: input.unwrap_or(0),
-                    output_tokens: count(&usage, "output_tokens"),
+                    output_tokens: output.unwrap_or_default(),
+                    input_incomplete: input.is_none(),
+                    output_incomplete: output.is_none(),
                     cached_tokens: cached.unwrap_or(0),
                     cached_tokens_known: cached.is_some().then_some(true),
                     cache_write_tokens: input.and_then(|n| {

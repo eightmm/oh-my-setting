@@ -121,6 +121,10 @@ struct Ran {
     patch: bool,
     input_tokens: u64,
     output_tokens: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    input_incomplete: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    output_incomplete: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     cached_tokens: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -347,6 +351,8 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         patch: run.patch.is_some(),
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
+        input_incomplete: usage.input_incomplete,
+        output_incomplete: usage.output_incomplete,
         cached_tokens: usage.cached_read_tokens(),
         cache_write_tokens: usage
             .cache_write_tokens
@@ -472,6 +478,10 @@ pub struct Group {
     pub patches: u32,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub input_incomplete: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub output_incomplete: bool,
     /// Runs whose provider reported no tokens, as after a timeout: unknown, not none.
     pub unmeasured: u32,
     /// Cache counts are part of input. None means no reports, not zero.
@@ -741,6 +751,8 @@ impl Recent {
         let mut samples = HashMap::new();
         for (key, r, _, _) in self.routes() {
             if r.input_tokens > 0
+                && !r.input_incomplete
+                && !r.output_incomplete
                 && let Some(n) = r.input_tokens.checked_add(r.output_tokens)
             {
                 samples.entry(key).or_insert_with(Vec::new).push(n);
@@ -768,7 +780,7 @@ pub(crate) fn costs(recent: &Recent) -> RouteCosts {
         cost.elapsed.push((r.finished - r.created) as u64);
         cost.unsuccessful += usize::from(r.status != RunStatus::Succeeded);
         // Older rows used zero for an absent provider report.
-        if r.input_tokens != 0 {
+        if r.input_tokens != 0 && !r.input_incomplete {
             cost.input.push(r.input_tokens);
         }
     }
@@ -1028,7 +1040,12 @@ pub fn summary(store: &Store, since_secs: i64, by: By) -> Summary {
                 g.adopted.yes += u32::from(taken || applied);
             }
         }
-        g.unmeasured += u32::from(r.input_tokens == 0 && r.output_tokens == 0);
+        let empty = r.input_tokens == 0 && r.output_tokens == 0;
+        g.unmeasured += u32::from(empty);
+        g.input_incomplete |=
+            !empty && (r.input_incomplete || g.input_tokens.checked_add(r.input_tokens).is_none());
+        g.output_incomplete |= !empty
+            && (r.output_incomplete || g.output_tokens.checked_add(r.output_tokens).is_none());
         g.input_tokens = g.input_tokens.saturating_add(r.input_tokens);
         g.output_tokens = g.output_tokens.saturating_add(r.output_tokens);
         let read = r.cached_tokens.filter(|n| *n <= r.input_tokens);
@@ -1153,9 +1170,17 @@ pub fn text(s: &Summary) -> String {
             parts.push(format!("{} patch{s}, {adopted}", g.patches));
         }
         if g.input_tokens > 0 || g.output_tokens > 0 {
+            let count = |n: u64, partial| {
+                if partial {
+                    format!("unknown ({n} observed)")
+                } else {
+                    n.to_string()
+                }
+            };
             parts.push(format!(
                 "{} tokens in, {} out as providers reported",
-                g.input_tokens, g.output_tokens
+                count(g.input_tokens, g.input_incomplete),
+                count(g.output_tokens, g.output_incomplete)
             ));
             if g.unmeasured > 0 {
                 parts.push(format!("{} of {} runs reported none", g.unmeasured, g.runs));
