@@ -769,7 +769,10 @@ impl Server {
                 let p: ResultRequest = parse(params)?;
                 let run = manager.get(&p.id)?;
                 let (text, next) = match p.files {
-                    Some(page) => manager.store.review_files(&p.id, page)?,
+                    Some(page) => {
+                        let store = manager.store.clone();
+                        blocking(move || store.review_files(&p.id, page)).await?
+                    }
                     None => (manager.store.result(&p.id)?, None),
                 };
                 let mut result = json!({"run": view(&run), "text": text});

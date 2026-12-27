@@ -26,6 +26,8 @@ pub(crate) fn age(entry: &fs::DirEntry) -> Option<std::time::Duration> {
 }
 
 const MAX_TRANSCRIPT: u64 = 4 * 1024 * 1024;
+pub(crate) const REVIEW_BYTES: usize = 32 << 20;
+pub(crate) const REVIEW_FILES: usize = 100_000;
 /// A command says what matters at its end, so its log keeps the first part and
 /// then two files that take turns as the last part.
 const JOB_TAIL: u64 = 512 * 1024;
@@ -324,34 +326,51 @@ impl Store {
     /// Review inventory as it was at run start. Read at most 100 complete
     /// lines, even if the original worktree or branch no longer exists.
     pub fn review_files(&self, id: &str, page: usize) -> Result<(String, Option<usize>)> {
+        use rustix::fs::{Mode, OFlags};
         use std::io::{BufRead, BufReader};
         const PER_PAGE: usize = 100;
-        if !(1..=1000).contains(&page) {
+        const PAGES: usize = REVIEW_FILES / PER_PAGE;
+        if !(1..=PAGES).contains(&page) {
             return Err(Failure::invalid(
                 "give a review files page between 1 and 1000",
             ));
         }
         let file = self.checked(id)?.join("review.txt");
-        let file = fs::File::open(file)
+        let flags =
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+        let file = rustix::fs::open(file, flags, Mode::empty())
+            .map(fs::File::from)
             .map_err(|e| Failure::invalid(format!("no review files for {id}: {e}")))?;
-        let start = (page - 1) * PER_PAGE;
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.len() > REVIEW_BYTES as u64 {
+            return Err(Failure::invalid(
+                "expected a regular review file list up to 32 MiB",
+            ));
+        }
+        let mut input = BufReader::new(file.take(REVIEW_BYTES as u64));
+        // Don't copy or decode every preceding page to return the next 100 lines.
+        for _ in 0..(page - 1) * PER_PAGE {
+            if input.skip_until(b'\n')? == 0 {
+                return Err(Failure::invalid("no such page of review files"));
+            }
+        }
         let mut text = String::new();
-        let mut line = String::new();
-        let mut input = BufReader::new(file.take(32 << 20));
-        for n in 0..start + PER_PAGE {
-            line.clear();
-            if input.read_line(&mut line)? == 0 {
-                if n <= start && page > 1 {
+        for _ in 0..PER_PAGE {
+            if input.read_line(&mut text)? == 0 {
+                if text.is_empty() && page > 1 {
                     return Err(Failure::invalid("no such page of review files"));
                 }
                 break;
             }
-            if n >= start {
-                text.push_str(&line);
-            }
         }
-        let next = (!input.fill_buf()?.is_empty()).then_some(page + 1);
-        Ok((text, next))
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err(Failure::invalid("incomplete review file entry"));
+        }
+        let more = !input.fill_buf()?.is_empty();
+        if more && page == PAGES {
+            return Err(Failure::invalid("review file list exceeds 100000 files"));
+        }
+        Ok((text, more.then_some(page + 1)))
     }
 
     fn run_ids(&self) -> Result<impl Iterator<Item = String>> {

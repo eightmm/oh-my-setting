@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     cache, scrub,
-    store::Store,
+    store::{REVIEW_BYTES, REVIEW_FILES, Store},
     types::{Action, Failure, FailureKind, Result, RunRecord, RunStatus},
 };
 use std::{
@@ -452,7 +452,7 @@ pub(crate) async fn review_input(cwd: &Path, base: Option<&str>) -> Result<Revie
             name,
         );
     }
-    if input.files.len() > 32 << 20 || count > 100_000 {
+    if input.files.len() > REVIEW_BYTES || count > REVIEW_FILES {
         return Err(Failure::invalid(
             "review file list exceeds 100000 files or 32 MiB; narrow the range",
         ));
