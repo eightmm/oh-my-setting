@@ -107,6 +107,7 @@ export class Hub implements Component {
 	private input = 0;
 	private follow = true;
 	private timer: NodeJS.Timeout | undefined;
+	private pollMs = 1000;
 	private busy = false;
 	private again = false;
 	private closed = false;
@@ -120,7 +121,8 @@ export class Hub implements Component {
 	}
 
 	/** Runs started elsewhere send no notification here, so an open list is polled. */
-	async load(): Promise<void> {
+	async load(poll = false): Promise<void> {
+		if (!poll) this.pollMs = 1000;
 		if (this.busy) this.again = true;
 		if (this.busy || this.closed) return;
 		this.busy = true;
@@ -133,6 +135,14 @@ export class Hub implements Component {
 					limit: 50, ...(scoped ? { session: this.host.session } : {}), ...(only ? { cwd: only.root } : {}),
 				});
 				if (scoped === this.sessionOnly && only === this.only) {
+					// Only back off on an idle list. A notice calls load directly; it
+					// never waits for this timer, even if a refresh is in flight.
+					const idle = poll && !this.reader && this.runs.length === runs.length && runs.every((run, i) => {
+						const last = this.runs[i];
+						return !isLive(run) && last?.id === run.id && last.status === run.status && last.seq === run.seq &&
+							last.verdict === run.verdict && last.applied_at === run.applied_at;
+					});
+					this.pollMs = idle ? Math.min(8000, 2 * this.pollMs) : 1000;
 					this.runs = runs;
 					for (const id of this.cancelling) {
 						const shown = runs.find((run) => run.id === id);
@@ -181,7 +191,7 @@ export class Hub implements Component {
 			return this.load();
 		}
 		clearTimeout(this.timer);
-		if (this.tab === "agents") this.timer = setTimeout(() => void this.load(), 1000).unref();
+		if (this.tab === "agents") this.timer = setTimeout(() => void this.load(true), this.pollMs).unref();
 		if (this.tab === "projects") this.timer = setTimeout(() => void this.load(), PROJECTS_MS).unref();
 		// Fires come from other processes too.
 		if (this.tab === "schedules") this.timer = setTimeout(() => void this.load(), 5000).unref();

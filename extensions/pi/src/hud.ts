@@ -2,6 +2,7 @@
 // the core's cache and Git is read after something may have changed a file.
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
+import { HARMLESS } from "./changes.ts";
 import { type Core, panelSnapshot } from "./core.ts";
 import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
@@ -466,7 +467,7 @@ export class Hud {
 		pi.on("tool_execution_end", (event) => {
 			tools.delete(event.toolCallId);
 			doing([...tools.values()].at(-1) ?? "thinking");
-			if (!["read", "grep", "find", "ls"].includes(event.toolName)) this.touched();
+			if (!HARMLESS.test(event.toolName)) this.touched();
 			if (published.delete(event.toolCallId)) void this.remote(true);
 			if (sent.delete(event.toolCallId)) void this.elsewhere();
 		});

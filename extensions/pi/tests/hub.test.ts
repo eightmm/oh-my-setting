@@ -87,8 +87,36 @@ function open(runs: Run[], replies: Record<string, unknown> = {}, tint = false, 
 
 const [UP, DOWN, ENTER, ESC, TAB, END] = ["\u001b[A", "\u001b[B", "\r", "\u001b", "\t", "\u001b[F"];
 
+test("idle agent lists back off, a live notification wakes them and a close stops them", async t => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const replies = { "agent.list": { runs: [] as Run[] } };
+	const h = open([], replies);
+	t.after(() => h.hub.dispose());
+	const tick = async (ms: number) => {
+		t.mock.timers.tick(ms);
+		await new Promise<void>(resolve => setImmediate(resolve));
+		return h.calls.filter(([name]) => name === "agent.list").length;
+	};
+	assert.equal(await tick(0), 1);
+	for (let elapsed = 1; elapsed <= 60; elapsed++) await tick(1000);
+	const idle = await tick(0);
+	assert.ok(idle >= 8 && idle <= 12, `idle reads: ${idle}`);
+	replies["agent.list"].runs = [{ ...base, status: "running", finished_at: null }];
+	await h.hub.load();
+	assert.equal(await tick(0), idle + 1);
+	assert.equal(await tick(1000), idle + 2);
+	replies["agent.list"].runs = [{ ...base, status: "cancelled" }];
+	assert.equal(await tick(1000), idle + 3);
+	assert.match(h.text(), /cancelled/);
+	h.hub.dispose();
+	assert.equal(await tick(10_000), idle + 3);
+});
+
 test("run reports distinguish selected, reported and unknown models", () => {
 	const selected = { ...base, model: "openai/gpt-9" };
+	const matched = facts({ ...selected, served_model: selected.model });
+	assert.equal(matched.split(selected.model).length, 2);
+	assert.match(matched, /Provider confirmed the selected model\./);
 	const reported = facts({ ...selected, served_model: "gpt-9-mini" });
 	assert.match(reported, /Selected model: openai\/gpt-9\nProvider-reported model: gpt-9-mini/);
 	assert.match(facts(selected), /Provider-reported model: not reported/);

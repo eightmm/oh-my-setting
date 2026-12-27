@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 import { queryObjects } from "node:v8";
 import { Core } from "../src/core.ts";
+import { Hud } from "../src/hud.ts";
 import { clock } from "../src/format.ts";
 import type { Hub, Revision } from "../src/hub.ts";
 import type { Methods } from "../src/protocol.ts";
@@ -1539,6 +1540,24 @@ async function turn(r: Rig, prompt: string, calls: [tool: string, input: object,
 	}
 	await r.emit("agent_settled");
 }
+
+run("discovery and read-only LSP calls skip both undo and HUD worktree probes", async (r) => {
+	r.ctx.mode = "rpc";
+	r.bash = "extension";
+	const touched = mock.method(Hud.prototype, "touched");
+	try {
+		await r.emit("before_agent_start", { prompt: "question", messageType: "user" });
+		const end = (toolName: string) => r.emit("tool_execution_end", { toolName, toolCallId: toolName });
+		for (const toolName of ["tool_search", "lsp_goto_definition", "lsp_hover", "lsp_diagnostics", "read"]) {
+			await r.emit("tool_call", { toolName, input: {} });
+			await end(toolName);
+		}
+		assert.equal(touched.mock.callCount(), 0);
+		assert.equal(existsSync(join(r.home, ".local/state/oms")), false);
+		for (const tool of ["bash", "oms_changes", "lsp_rename", "edit", "unknown"]) await end(tool);
+		assert.equal(touched.mock.callCount(), 5);
+	} finally { touched.mock.restore(); }
+});
 
 run("one turn is undone by itself, found by its request, and brought back", async (r) => {
 	r.ctx.mode = "rpc";
