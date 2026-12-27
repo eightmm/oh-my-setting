@@ -12,7 +12,7 @@ import { OLD } from "./view.ts";
 
 export interface StatusHost {
 	recent?(): string | undefined;
-	core: Pick<Core, "call">;
+	core: Pick<Core, "call"> & { routePages?: boolean };
 	/** Throws where the core kept over /reload speaks an older protocol. */
 	fresh(): void;
 	/** What every run request of this session carries. */
@@ -656,8 +656,10 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 				if (write !== undefined && mode !== undefined) throw new Error("Use write or mode, not both.");
 				if (id && (of || continue_run)) throw new Error("Use one run ID.");
 				if (!Number.isSafeInteger(offset) || offset < 0) throw new Error("Use a nonnegative route offset.");
+				const paged = host.core.routePages;
 				const plan = await host.core.call("route.resolve", {
 					...host.base(ctx), action, task, provider, model, profile, effort, base, requirements, details: true,
+					...(paged ? { offset } : {}),
 					mode: write === undefined ? mode : write ? "write" : "read_only",
 					of: of ?? (action === "verify" ? id : undefined),
 					continue_run: continue_run ?? (action !== "verify" ? id : undefined),
@@ -665,11 +667,12 @@ export function status(pi: ExtensionAPI, host: StatusHost) {
 				if (!plan.routes) throw new Error("Update the core to preview routes.");
 				const lines = plan.refusal ? [plan.refusal] : format.why(plan.candidates).slice(0, 12);
 				if (plan.parallel_peers?.length) lines.unshift(`Parallel workers spread across free places: ${plan.parallel_peers.join(", ")}.`);
-				for (const c of plan.routes.slice(offset, offset + 16)) {
-					lines.push(model ? JSON.stringify(c) : routeRow(c));
-				}
-				if (plan.routes.length > offset + 16) lines.push(`More: offset ${offset + 16}`);
-				if ((plan.total ?? 0) > plan.routes.length) lines.push("Narrow by provider and model for remaining routes.");
+				// Older protocol-6 cores only serve a bounded full catalog.
+				const rows = paged ? plan.routes : plan.routes.slice(offset, offset + 16);
+				for (const c of rows) lines.push(model ? JSON.stringify(c) : routeRow(c));
+				const next = paged ? plan.next_offset : plan.routes.length > offset + 16 ? offset + 16 : null;
+				if (next != null) lines.push(`More: offset ${next}`);
+				if (paged ? plan.truncated : (plan.total ?? 0) > plan.routes.length) lines.push("Narrow by provider and model for remaining routes.");
 				return { content: [{ type: "text", text: lines.map(format.flat).join("\n") }], details: { about } };
 			}
 			if (revoke_paid) {

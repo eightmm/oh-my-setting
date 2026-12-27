@@ -635,6 +635,7 @@ impl Server {
             "turn_origin": true,
             "turn_position": true,
             "accounts_only": true,
+            "route_pages": true,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
         }))
     }
@@ -706,11 +707,15 @@ impl Server {
                     .map(parse::<bool>)
                     .transpose()?
                     .unwrap_or(false);
-                let req: RunRequest = parse(params)?;
                 if details {
-                    manager.routes(&req).await?
+                    let offset = params
+                        .as_object_mut()
+                        .and_then(|m| m.remove("offset"))
+                        .map(parse::<usize>)
+                        .transpose()?;
+                    manager.route_details(&parse(params)?, offset).await?
                 } else {
-                    manager.route(&req).await?.0.json()
+                    manager.route(&parse(params)?).await?.0.json()
                 }
             }
             "agent.run" => {
