@@ -23,8 +23,13 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let fromResult = false;
 	let compact: { started: number; session: string; owner?: string; manual: boolean } | undefined;
 	let early: { root: string; entry: string; recorded: Promise<boolean> } | undefined;
+	// The turn hook can time out while initialize or the ledger write is
+	// still in flight. A budgeted worker must not overtake that receipt.
+	const pending = new Map<Promise<boolean>, string>();
+	let failed: string | undefined;
 	let warned = false;
 	let budget: string | undefined;
+	let latest: string | undefined;
 	let answered = false;
 	let initial: boolean | undefined;
 	const root = () => core.requestUsage ? current : undefined;
@@ -66,27 +71,42 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	});
 	async function send(ctx: ExtensionContext, entry: string, from: number | undefined, compaction: boolean,
 		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number }, deferBudget?: boolean) {
-		const request_root = root();
-		// Advance even if this turn cannot be recorded. Never promote a later
-		// reply to first just because negotiation or the first write failed.
-		const position = initial;
+		// Capture ownership, position and timing before waiting for initialize.
+		// A later prompt, tree switch or model change cannot own this receipt.
+		const request_root = current;
+		const position = initial, result = fromResult;
 		if (!compaction) initial = false;
-		if (!request_root || !entry) return false;
+		if (!request_root || !entry || (core.protocol !== undefined && !core.requestUsage)) return false;
 		const id = createHash("sha256").update(ctx.sessionManager.getSessionId()).update(":").update(entry).digest("hex").slice(0, 32);
+		latest = id;
 		const finished_ms = Date.now();
-		const saved = await within(750, core.call("usage.turn", {
-			request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms,
-			from_result: core.turnOrigin && !compaction ? fromResult : undefined,
-			initial: core.turnPosition && !compaction ? position : undefined,
-			defer_budget: deferBudget,
-			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens },
-		}));
-		if (root() === request_root) budget = saved?.budget;
-		if (!saved?.recorded && !warned) {
+		const receipt = { request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms, defer_budget: deferBudget,
+			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens } };
+		const record = async () => {
+			if (core.protocol === undefined && core.started) await core.policy();
+			if (!core.started || !core.requestUsage) return false;
+			const saved = await core.call("usage.turn", {
+				...receipt,
+				from_result: core.turnOrigin && !compaction ? result : undefined,
+				initial: core.turnPosition && !compaction ? position : undefined,
+			});
+			if (root() === request_root && latest === id) budget = saved.budget;
+			return saved.recorded;
+		};
+		const write = pending.size < 16 ? record().catch(() => false) : undefined;
+		if (write) {
+			pending.set(write, request_root);
+			void write.then(ok => {
+				pending.delete(write);
+				if (!ok && current === request_root) failed = request_root;
+			});
+		} else failed = request_root;
+		const saved = await within(750, write);
+		if (!saved && !warned && (core.protocol === undefined || core.requestUsage)) {
 			warned = true;
 			ctx.ui.notify("OMS could not confirm the request's usage record. Totals may be incomplete.", "warning");
 		}
-		return saved?.recorded === true;
+		return saved === true;
 	}
 	// Pi persists the assistant before tools execute, but turn_end follows
 	// *all* the tools. Share one write across parallel worker requests.
@@ -101,6 +121,12 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		const owner = root();
 		if (request !== current || (original && original !== owner)) throw new Error("No worker started: the request changed.");
 		if (!core.meterBeforeWorkers || !owner) return owner;
+		if (!early) {
+			const prior = [...pending].filter(([, id]) => id === owner).map(([write]) => write);
+			if ((prior.length && !(await within(750, Promise.all(prior)))?.every(Boolean)) || failed === owner || root() !== owner)
+				throw new Error("No worker started: could not confirm earlier usage for this request.");
+		}
+		// Parallel tools can reach this point together after the same wait.
 		if (!early) {
 			const session = ctx.sessionManager;
 			let entry = session.getLeafEntry();

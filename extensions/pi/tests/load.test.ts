@@ -128,6 +128,31 @@ test("parallel workers cannot pass an unconfirmed early usage write", async () =
 	}
 });
 
+test("repairing the ledger does not reopen the current request after a missing read receipt", async () => {
+	const r = rig();
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\ntokens = 200\n");
+	const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
+	mkdirSync(ledger, { recursive: true });
+	const { requests, close } = await model(r.home, n => {
+		if (n === 1) return [["read", { path: "a.txt" }]];
+		if (n === 2) rmSync(ledger, { recursive: true });
+		if (n === 2 || n === 4) return [["oms_agents", { action: "ask", task: "check", provider: "codex" }]];
+		return "done";
+	}, undefined, { prompt_tokens: 90, completion_tokens: 10, total_tokens: 100 });
+	const session = start(r.repo, "--model", "local/local", "--tools", "read,oms_agents");
+	try {
+		for (const message of ["read then check", "new request"]) {
+			session.seen.out = "";
+			session.send({ type: "prompt", message });
+			await session.until(/"type":"agent_settled"/);
+			assert.equal(r.calls().length, message === "new request" ? 1 : 0);
+		}
+		assert.equal(requests.length, 5);
+		assert.match(JSON.stringify(requests[2].messages), /could not confirm earlier usage/);
+	} finally { await session.stop(); close(); await r.close(); }
+});
+
 test("without bash the first worker, steering and queued follow-up are charged to the right prompts", async () => {
 	const r = rig();
 	const first = Promise.withResolvers<void>();
@@ -426,7 +451,7 @@ test("Pi only receives a deferred result and hands off workers on the requesting
 	}
 });
 
-test("a manual compaction immediately after resume has its own receipt, not the last prompt's", async () => {
+for (const late of [false, true]) test(`a manual compaction immediately after resume has its own receipt, not the last prompt's (late core: ${late})`, async () => {
 	const r = rig();
 	const { requests, close } = await model(r.home, () => "short reply", {local: ["local", "other"]},
 		{ prompt_tokens: 300, completion_tokens: 17, total_tokens: 317 });
@@ -441,9 +466,11 @@ test("a manual compaction immediately after resume has its own receipt, not the 
 			await pi.until(/"type":"agent_settled"/);
 		}
 		await pi.stop();
+		const release = late ? delayedCore(r.home) : undefined;
 		pi = start(r.repo, ...args, "--continue");
 		pi.send({ type: "compact", id: "after-resume" });
 		await pi.until(/"id":"after-resume"[^\n]*"success":true/);
+		release?.();
 		pi.send({ type: "set_model", id: "switch", provider: "local", modelId: "other" });
 		await pi.until(/"id":"switch"[^\n]*"success":true/);
 		pi.send({ type: "prompt", message: "next" });
@@ -831,6 +858,30 @@ function delayedCore(home: string) {
 	process.env.OMS_BIN = slow;
 	return () => writeFileSync(go, "");
 }
+
+test("a read before the handshake counts against the next worker's budget", async () => {
+	const r = rig();
+	const release = delayedCore(r.home);
+	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
+	writeFileSync(join(r.home, ".config/oms-v2/config.toml"), "[limits.request]\ntokens = 200\n");
+	const { requests, close } = await model(r.home, turn => turn === 1 ? [["read", { path: "a.txt" }]] : turn === 2 ?
+		[["oms_agents", { action: "ask", provider: "codex", task: "check" }]] : "done", undefined,
+		{ prompt_tokens: 90, completion_tokens: 10, total_tokens: 100 });
+	const session = start(r.repo, "--model", "local/local", "--tools", "read,oms_agents");
+	try {
+		session.send({ type: "prompt", message: "read then check" });
+		await session.until(/"type":"tool_execution_start"[^\n]*"toolName":"oms_agents"/);
+		release();
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(requests.length, 3);
+		assert.equal(r.calls().length, 0, "two replies already consumed the worker budget");
+		assert.match(JSON.stringify(requests[2].messages), /0 tokens/);
+		const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
+		const turns = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.row === "turn");
+		assert.equal(new Set(turns.map(t => t.request_root)).size, 1);
+		assert.deepEqual(turns.map(t => t.initial), [true, false, false]);
+	} finally { await session.stop(); close(); await r.close(); }
+});
 
 test("a late handshake cannot drop the root or skip the first worker's budget", async () => {
 	const r = rig();
