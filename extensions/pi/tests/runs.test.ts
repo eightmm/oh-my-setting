@@ -866,6 +866,14 @@ run("a job on a cluster is seen without asking, and oms_status says how to send 
 	assert.equal((await preview(saved.remote.command, 0)).structuredContent.machines[0].timing, null);
 	assert.equal((await preview("echo not-run")).structuredContent.machines[0].timing, null);
 	assert.equal(connections(), reads, "looking up commands reuses the same cluster observation");
+	for (const change of [
+		{ optional_steps: [1] }, { parent: { run: "m123", attempt: null, condition: "verified" } },
+		{ rows: [{...row, partition: "absent"}] }, { rows: [{...row, limit: 5 * 3600}] },
+	]) {
+		writeFileSync(file, JSON.stringify({...saved, remote: {...saved.remote, slurm: {...saved.remote.slurm, ...change}}}));
+		assert.equal((await preview(saved.remote.command)).structuredContent.machines[0].timing, null, JSON.stringify(Object.keys(change)));
+	}
+	writeFileSync(file, JSON.stringify(saved));
 	assert.deepEqual([r.messages.length, r.calls().length], sent);
 });
 

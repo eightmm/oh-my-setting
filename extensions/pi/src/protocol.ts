@@ -458,7 +458,7 @@ type PlacementTiming = Record<`${Phase}_secs`, number | null> & {
 	transfer_ms?: number | null;
 	collection_ms?: number | null;
 	example: string | null;
-	latest_failure?: { id: string; exit: number };
+	latest_failure?: { id: string; status: RunStatus; exit: number | null };
 	history?: { latest_at: number } & Record<Phase, { samples: number; range_secs: [number, number] | null; range_ms?: [number, number] }>;
 };
 

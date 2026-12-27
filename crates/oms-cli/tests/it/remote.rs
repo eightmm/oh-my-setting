@@ -4751,7 +4751,10 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     assert!(calls.lines().count() <= 3, "{calls}");
     assert_eq!(seen["example"], good, "{seen}");
     assert_eq!(seen["history"]["execution"]["samples"], 1);
-    assert_eq!(seen["latest_failure"], json!({"id":failed,"exit":9}));
+    assert_eq!(
+        seen["latest_failure"],
+        json!({"id":failed,"exit":9,"status":"failed"})
+    );
     let shown = rig.cli(&["jobs", "--machine", "lab", "--command", command]);
     let text = String::from_utf8(shown.stdout).unwrap();
     assert!(
@@ -4769,7 +4772,28 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     assert!(unrelated["example"].is_null(), "{unrelated}");
     assert_eq!(unrelated["latest_failure"]["exit"], 9);
     rig.put(&older, &original);
+    for (progress, cancelled, status) in [
+        (json!({"state":"lost"}), false, "interrupted"),
+        (json!({"state":"never"}), false, "failed"),
+        (json!({"state":"ended", "code":0}), true, "cancelled"),
+    ] {
+        let mut newer = run.clone();
+        newer["remote"]["progress"] = progress;
+        newer["remote"]["cancelled"] = json!(cancelled);
+        rig.put(&path, &newer.to_string());
+        let t = timing(command);
+        assert_eq!(t["example"], good);
+        assert_eq!(t["latest_failure"]["status"], status, "{t}");
+        assert_eq!(t["history"]["transfer"]["samples"], 1);
+    }
+    rig.put(&path, &run.to_string());
+    rig.put("preview-git", "");
     assert!(timing("touch preview-must-not-run")["example"].is_null());
+    assert_eq!(
+        rig.read("preview-git").lines().count(),
+        1,
+        "no candidate, no snapshot"
+    );
     assert!(!rig.repo.join("preview-must-not-run").exists());
     assert!(!rig.read("ssh-calls").contains("preview-must-not-run"));
     rig.put("repo/new-file", "different snapshot\n");
