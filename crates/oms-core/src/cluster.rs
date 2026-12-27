@@ -698,6 +698,11 @@ pub struct Fit {
 /// are historical samples, never a claim about a future queue start.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Timing {
+    // Only these three phases come from millisecond clocks. Keep whole
+    // seconds on the wire for existing readers, but don't infer ms from them.
+    pub preparation_ms: Option<u64>,
+    pub transfer_ms: Option<u64>,
+    pub collection_ms: Option<u64>,
     pub preparation_secs: Option<i64>,
     pub transfer_secs: Option<i64>,
     pub queue_secs: Option<i64>,
@@ -725,6 +730,45 @@ struct History {
 struct Range {
     samples: usize,
     range_secs: Option<[i64; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    range_ms: Option<[u64; 2]>,
+}
+
+impl Range {
+    fn bounds<T: Ord + Copy>(mut values: impl Iterator<Item = T>) -> (usize, Option<[T; 2]>) {
+        let Some(first) = values.next() else {
+            return (0, None);
+        };
+        let (mut lo, mut hi, mut count) = (first, first, 1);
+        for v in values {
+            lo = lo.min(v);
+            hi = hi.max(v);
+            count += 1;
+        }
+        (count, (count >= 3).then_some([lo, hi]))
+    }
+
+    fn seconds(values: impl Iterator<Item = i64>) -> Self {
+        let (samples, range_secs) = Self::bounds(values);
+        Self {
+            samples,
+            range_secs,
+            range_ms: None,
+        }
+    }
+
+    fn millis(values: impl Iterator<Item = u64>) -> Self {
+        let (samples, range_ms) = Self::bounds(values);
+        Self {
+            samples,
+            range_secs: range_ms.map(|pair| pair.map(seconds)),
+            range_ms,
+        }
+    }
+}
+
+fn seconds(ms: u64) -> i64 {
+    (ms / 1000) as i64
 }
 
 fn single_task(job: &remote::Submitted) -> bool {
@@ -739,11 +783,14 @@ impl Timing {
         };
         if let Some(r) = last.filter(|r| r.progress == Progress::Ended(0)) {
             timing.example = Some(r.id.clone());
-            let seconds = |ms: u64| (ms / 1000) as i64;
-            timing.preparation_secs = r.preparation_ms.map(seconds);
-            timing.transfer_secs = r.transfer_ms.map(seconds);
-            let collected = remote::collection_ms(store, r);
-            timing.collection_secs = collected.map(seconds);
+            // An unsafe JSON integer cannot be read exactly by Pi.
+            let exact = |ms: &u64| *ms < 1 << 53;
+            timing.preparation_ms = r.preparation_ms.filter(exact);
+            timing.transfer_ms = r.transfer_ms.filter(exact);
+            timing.collection_ms = remote::collection_ms(store, r).filter(exact);
+            timing.preparation_secs = timing.preparation_ms.map(seconds);
+            timing.transfer_secs = timing.transfer_ms.map(seconds);
+            timing.collection_secs = timing.collection_ms.map(seconds);
             timing.execution_secs = r.ran_for();
             if let Some(job) = &r.slurm {
                 timing.queue_secs = job
@@ -756,10 +803,10 @@ impl Timing {
             // complete observations, rounding the controller's durations once.
             if r.slurm.as_ref().is_none_or(single_task) {
                 timing.phase_sum_secs = (|| {
-                    let ms = r
+                    let ms = timing
                         .preparation_ms?
-                        .checked_add(r.transfer_ms?)?
-                        .checked_add(collected?)?;
+                        .checked_add(timing.transfer_ms?)?
+                        .checked_add(timing.collection_ms?)?;
                     seconds(ms)
                         .checked_add(timing.queue_secs?)?
                         .checked_add(timing.execution_secs?)
@@ -770,12 +817,18 @@ impl Timing {
     }
 
     fn line(&self) -> String {
-        let phase = |name: &str, secs: Option<i64>, range: Option<&Range>| {
-            let mut value = secs.map_or_else(|| "unknown".to_string(), |s| format!("{s}s"));
+        let phase = |name: &str, secs: Option<i64>, ms: Option<u64>, range: Option<&Range>| {
+            let mut value = match (secs, ms) {
+                (_, Some(n @ 1..=999)) => format!("{n}ms"),
+                (Some(s), _) => format!("{s}s"),
+                _ => "unknown".to_string(),
+            };
             if let Some(r) = range {
-                let span = r
-                    .range_secs
-                    .map_or(String::new(), |[lo, hi]| format!(", {lo}-{hi}s"));
+                let span = match (r.range_secs, r.range_ms) {
+                    (_, Some([lo, hi])) if lo < 1000 && hi > 0 => format!(", {lo}-{hi}ms"),
+                    (Some([lo, hi]), _) => format!(", {lo}-{hi}s"),
+                    _ => String::new(),
+                };
                 value.push_str(&format!(" (n={}{span})", r.samples));
             }
             format!("{name} {value}")
@@ -787,12 +840,37 @@ impl Timing {
             |h| format!("history as of {} UTC epoch", h.latest_at),
         );
         let parts = [
-            phase("prepare", self.preparation_secs, h.map(|v| &v.preparation)),
-            phase("transfer", self.transfer_secs, h.map(|v| &v.transfer)),
-            phase("queue", self.queue_secs, h.map(|v| &v.queue)),
-            phase("execute", self.execution_secs, h.map(|v| &v.execution)),
-            phase("collect", self.collection_secs, h.map(|v| &v.collection)),
-            phase("phase sum", self.phase_sum_secs, h.map(|v| &v.phase_sum)),
+            phase(
+                "prepare",
+                self.preparation_secs,
+                self.preparation_ms,
+                h.map(|v| &v.preparation),
+            ),
+            phase(
+                "transfer",
+                self.transfer_secs,
+                self.transfer_ms,
+                h.map(|v| &v.transfer),
+            ),
+            phase("queue", self.queue_secs, None, h.map(|v| &v.queue)),
+            phase(
+                "execute",
+                self.execution_secs,
+                None,
+                h.map(|v| &v.execution),
+            ),
+            phase(
+                "collect",
+                self.collection_secs,
+                self.collection_ms,
+                h.map(|v| &v.collection),
+            ),
+            phase(
+                "phase sum",
+                self.phase_sum_secs,
+                None,
+                h.map(|v| &v.phase_sum),
+            ),
         ];
         format!("{sample}, {basis}, not a prediction: {}", parts.join(", "))
     }
@@ -853,27 +931,15 @@ impl Timing {
             .take(7)
             .map(|r| Self::remote(store, r.slurm.is_some(), Some(r)))
             .collect();
-        let range = |phase: fn(&Self) -> Option<i64>| {
-            let values: Vec<_> = std::iter::once(self)
-                .chain(&previous)
-                .filter_map(phase)
-                .collect();
-            let samples = values.len();
-            let range_secs = (samples >= 3)
-                .then(|| [*values.iter().min().unwrap(), *values.iter().max().unwrap()]);
-            Range {
-                samples,
-                range_secs,
-            }
-        };
+        let samples = || std::iter::once(self).chain(&previous);
         Some(History {
             latest_at: last.started_at,
-            preparation: range(|t| t.preparation_secs),
-            transfer: range(|t| t.transfer_secs),
-            queue: range(|t| t.queue_secs),
-            execution: range(|t| t.execution_secs),
-            collection: range(|t| t.collection_secs),
-            phase_sum: range(|t| t.phase_sum_secs),
+            preparation: Range::millis(samples().filter_map(|t| t.preparation_ms)),
+            transfer: Range::millis(samples().filter_map(|t| t.transfer_ms)),
+            queue: Range::seconds(samples().filter_map(|t| t.queue_secs)),
+            execution: Range::seconds(samples().filter_map(|t| t.execution_secs)),
+            collection: Range::millis(samples().filter_map(|t| t.collection_ms)),
+            phase_sum: Range::seconds(samples().filter_map(|t| t.phase_sum_secs)),
         })
     }
 }
@@ -1130,6 +1196,8 @@ async fn local(store: &Store, choices: &[Want], ask: &Ask<'_>) -> Option<Fit> {
     }
     fit.eligible = fit.verdict();
     fit.timing = Some(Timing {
+        transfer_ms: Some(0),
+        collection_ms: Some(0),
         transfer_secs: Some(0),
         queue_secs: Some(0),
         collection_secs: Some(0),

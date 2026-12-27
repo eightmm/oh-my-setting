@@ -454,8 +454,11 @@ export type Support = "supported" | "unsupported" | "experimental" | "unknown" |
 
 type Phase = "preparation" | "transfer" | "queue" | "execution" | "collection" | "phase_sum";
 type PlacementTiming = Record<`${Phase}_secs`, number | null> & {
+	preparation_ms?: number | null;
+	transfer_ms?: number | null;
+	collection_ms?: number | null;
 	example: string | null;
-	history?: { latest_at: number } & Record<Phase, { samples: number; range_secs: [number, number] | null }>;
+	history?: { latest_at: number } & Record<Phase, { samples: number; range_secs: [number, number] | null; range_ms?: [number, number] }>;
 };
 
 export interface RunRequest {
