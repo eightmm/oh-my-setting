@@ -256,7 +256,11 @@ impl Manager {
                         Err(_) => {
                             let why = Failure::new(
                                 FailureKind::LimitReached,
-                                format!("timed out waiting for a place on {name}"),
+                                if server {
+                                    busy
+                                } else {
+                                    format!("timed out waiting for a place on {name}")
+                                },
                             );
                             return finish(snapshot(), RunStatus::Failed, Some(why));
                         }
