@@ -389,6 +389,23 @@ not session text. [Incident follow-up](incident-followup.jsonl) records v07/v08
 on the three arms, with local identifiers removed. The two series use different
 candidate revisions. See [measurement limits](../evaluation.md#repeated-summaries-and-actual-worker-overlap-2026-12-27).
 
+## Manual compaction after resuming Pi
+
+[Usage receipts](manual-summary.jsonl) compare `ac76ed860583` with
+`4b5c76d5c4ad`. [Guidance only](synthetic-summary.jsonl) compares the
+round baseline with `a4e330aa8d37`. Each trial used the same two synthetic
+Pi sessions in opposite arm order by case. Pi 1.12 RPC, manual `compact`,
+verified Astra subscription, no ordinary turn, workers, external tools or
+private session content. One summary per cell. The prior prose had 58,610
+or 85,710 characters plus native file lists. Two subsequent user messages
+retired the list of completed migrations and corrected active requirements.
+A separate large recent message was retained, not summarized. The guard
+checked model, billing, prior hash, message count, cut point and no split.
+`ms` spans RPC send through response. `usage` is Pi's report; `charge` is
+the separately looked-up compaction subtotal, null if the receipt was absent.
+`found` checks literal facts in the prose; negations, approval and failed
+status were also checked in the returned text. No timing extrapolation.
+
 ## File selection, delivery and explicit decisions
 
 [Inventory](one-list.jsonl) compares `ddcc5f8b2597` and `8df3bc37be81`.

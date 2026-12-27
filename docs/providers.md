@@ -512,6 +512,10 @@ Identical text can be saved in two different Pi compactions. OMS uses the
 current branch's matching saved entry for both usage and the checkpoint,
 not a previous event with the same text. The checkpoint is added to the
 matching summary only in model context; a branch or model change clears it.
+A manual `/compact` before the first prompt after a resume can have no
+current request. A successful save then starts its own accounting record;
+it doesn't guess an owner from the last session. A cancelled compaction
+creates none. An automatic cut without a known request stays unattributed.
 
 `main_and_workers` includes main, compaction and ended worker reports.
 `initial_main` and `later_main` split the measured `main` turns by Pi's
