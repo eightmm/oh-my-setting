@@ -487,7 +487,14 @@ with `oms status --usage --request ID --json`. The same rotating ledger now
 groups main turns, compactions, worker runs, provider attempts, verifications
 and background commands. The ID goes along with an accepted session handoff.
 A new user prompt or a scheduled notice that starts its own turn starts a
-new request. A worker continuing a previous run keeps the original request ID
+new request. Pi can deliver more input without another run-start event.
+A correction between tool calls keeps the current request and its budget.
+User or schedule messages delivered together after a completed final answer
+start one new request when Pi reads them, not when they are queued. A queued
+message removed before delivery spends nothing. This distinction follows the
+answer boundary, not the label the sender put on a message.
+
+A worker continuing a previous run keeps the original request ID
 when available, even across a later prompt. A background group starting a
 turn on completion uses the request that launched the group, not the last
 prompt or the owners of reused parts. If an older group has no request ID,

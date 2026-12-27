@@ -73,6 +73,49 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 	}
 });
 
+test("without bash the first worker, steering and queued follow-up are charged to the right prompts", async () => {
+	const r = rig();
+	const first = Promise.withResolvers<void>();
+	const { requests, close } = await model(r.home, async (turn) => {
+		if (turn === 1) {
+			await first.promise;
+			return [["read", { path: "a.txt" }]];
+		}
+		if (turn === 2 || turn === 4) return [["oms_agents", { action: "ask", provider: "codex", task: `FAKE=ok task ${turn}` }]];
+		return "done";
+	});
+	const session = start(r.repo, "--model", "local/local", "--tools", "read,oms_agents");
+	try {
+		session.send({ type: "prompt", message: "first question" });
+		await until("first request", () => requests.length === 1);
+		for (const [type, message] of [["follow_up", "another question"], ["steer", "a correction"]]) {
+			session.send({ type, id: type, message });
+			await session.until(new RegExp(`"id":"${type}"[^\\n]*"disposition":"queued"`));
+		}
+		first.resolve();
+		await session.until(/"type":"agent_settled"/);
+		assert.equal(requests.length, 5);
+		assert.match(JSON.stringify(requests[1].messages), /a correction/);
+		assert.doesNotMatch(JSON.stringify(requests[2].messages), /another question/);
+		assert.match(JSON.stringify(requests[3].messages), /another question/);
+		const ledger = readFileSync(join(r.home, ".local/state/oms/usage/runs.jsonl"), "utf8");
+		assert.doesNotMatch(ledger, /question|correction|FAKE=/);
+		const rows = ledger.trim().split("\n").map(line => JSON.parse(line));
+		const roots = (tag: string) => rows.filter(row => row.row === tag).map(row => row.request_root);
+		const [one, two] = roots("run");
+		assert.match(one, /^[a-f0-9]{32}$/);
+		assert.match(two, /^[a-f0-9]{32}$/);
+		assert.notEqual(one, two);
+		assert.deepEqual(roots("run"), [one, two]);
+		assert.deepEqual(roots("turn"), [one, one, one, two, two]);
+	} finally {
+		first.resolve();
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("a broad investigation gets one opportunity to reconsider, with no extra model turn", async () => {
 	const r = rig();
 	mkdirSync(join(r.home, ".config/oms-v2"), { recursive: true });
