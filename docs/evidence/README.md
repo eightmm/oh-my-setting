@@ -202,6 +202,28 @@ of `scripts/install.sh`; those matched the source. It did **not** attest to
 reading every file. Input was 82,083 tokens, including 43,602 cached, for a
 narrow review. No full-coverage claim or efficiency win follows from this.
 
+## Controller and provider concurrency
+
+[Live provider slots](provider-places.jsonl) has one row per request root,
+with A/B/C local labels instead of run IDs. Timeline milliseconds are from
+launch of that controller. `reserved` is the driver's pre-call record,
+`agent.started` is a start notification, `end` the wait reply and
+`agent.finished` the completion notice. `observed` is three consecutive
+reads in A/B/C order. `states_s` comes independently from the persisted
+status events in whole seconds relative to A entering its queue. Billing,
+usage, exact output matches and absence of patches were checked without
+exporting reports or transcripts. These runs had no main model.
+
+## Branch lookup and prompt continuity
+
+[Branch and commit](git-ref-cost.jsonl) counts real Git processes per pair of
+workspace and cached GitHub RPCs. The two RPCs share neither a snapshot nor a
+mutable index. [Multiple prompts](multiple-prompts.csv) compares the ordered
+system message, tools and previous message prefix in each loopback request
+with the immediately preceding request from the same synthetic session.
+The first request is the reference. Sizes are JSON UTF-16 units, not tokens.
+The two compact declarations were experimental and did not ship.
+
 ## Account reader RPC costs
 
 [Account RPCs](accounts-rpc.jsonl) report 50 retained RPC times per row,

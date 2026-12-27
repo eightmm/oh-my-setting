@@ -4616,9 +4616,21 @@ fn placement_reports_observed_phases_only_for_the_matching_run_and_attempt() {
     receipt["collection_ms"] = json!(3712);
     rig.put(&log, &receipt.to_string());
     assert_eq!(timing()["collection_secs"], 3);
+    run["remote"]["preparation_ms"] = json!(u64::MAX);
+    run["remote"]["transfer_ms"] = json!(1);
+    rig.put(&path, &run.to_string());
+    assert!(
+        timing()["phase_sum_secs"].is_null(),
+        "overflow is not a zero-length phase"
+    );
+    run["remote"]["preparation_ms"] = json!(1000);
+    rig.put(&path, &run.to_string());
+    assert!(timing()["phase_sum_secs"].is_number());
     receipt["attempt"] = json!(777);
     rig.put(&log, &receipt.to_string());
-    assert!(timing()["collection_secs"].is_null());
+    let mismatched = timing();
+    assert!(mismatched["collection_secs"].is_null());
+    assert!(mismatched["phase_sum_secs"].is_null());
     // Older records with no samples remain unknown, not measured zeros.
     let remote = run["remote"].as_object_mut().unwrap();
     remote.remove("preparation_ms");
@@ -4658,18 +4670,33 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
         let id = run(command);
         let path = format!(".local/state/oms/runs/{id}/run.json");
         let mut r: Value = serde_json::from_str(&rig.read(&path)).unwrap();
-        r["remote"]["transfer_ms"] = json!(n * 1000);
+        // No sample is as short as the sum of the individual minima.
+        // Round once, after adding the three local millisecond readings.
+        r["remote"]["preparation_ms"] = json!((10 - n) * 1000 + 500);
+        r["remote"]["transfer_ms"] = json!(n * 1000 + 400);
+        r["remote"]["began_at"] = json!(120);
+        r["remote"]["ended_at"] = json!(120 + n);
         rig.put(&path, &r.to_string());
+        let log = format!(".local/state/oms/remote/files/{id}.json");
+        let mut receipt: Value = serde_json::from_str(&rig.read(&log)).unwrap();
+        receipt["collection_ms"] = json!(399);
+        rig.put(&log, &receipt.to_string());
         ids.push(id);
         let data = history();
         assert_eq!(data["transfer"]["samples"], ids.len(), "{data}");
+        assert_eq!(data["phase_sum"]["samples"], ids.len(), "{data}");
         if ids.len() < 3 {
+            assert!(data["phase_sum"]["range_secs"].is_null());
             assert!(data["transfer"]["range_secs"].is_null());
         }
     }
     let data = history();
     assert_eq!(data["transfer"]["range_secs"], json!([3, 7]));
     assert_eq!(data["collection"]["samples"], 3);
+    assert_eq!(data["phase_sum"]["range_secs"], json!([14, 18]));
+    let text = rig.cli(&["jobs", "--cpus", "1", "--local"]);
+    let text = String::from_utf8(text.stdout).unwrap();
+    assert!(text.contains("phase sum 16s (n=3, 14-18s)"), "{text}");
     assert!(data["latest_at"].is_number());
     fs::remove_file(
         rig.home
@@ -4679,6 +4706,8 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
     let fewer = history();
     assert_eq!(fewer["transfer"], data["transfer"]);
     assert_eq!(fewer["collection"]["samples"], 2);
+    assert_eq!(fewer["phase_sum"]["samples"], 2);
+    assert!(fewer["phase_sum"]["range_secs"].is_null());
     assert!(fewer["collection"]["range_secs"].is_null());
 }
 
