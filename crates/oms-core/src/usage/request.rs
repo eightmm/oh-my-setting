@@ -389,6 +389,9 @@ pub struct Summary {
     integration: Tokens,
     turns_without_origin: usize,
     worker: Tokens,
+    /// Retained attempts without a terminal run, already in main_and_workers.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unsettled_attempts: Option<Tokens>,
     continuation: Tokens,
     /// Subsets of worker usage, never added to the total a second time.
     verification: Tokens,
@@ -684,16 +687,19 @@ fn read_locked(store: &Store, root: &str) -> Result<Summary> {
         if number > first[&id] {
             summary.retry.add(usage.as_ref());
         }
-        if let Some(usage) = usage {
-            if let Some((_, subtotal)) = runs.get_mut(&id) {
+        if let Some((_, subtotal)) = runs.get_mut(&id) {
+            if let Some(usage) = usage {
                 Usage::record(subtotal, usage);
-            } else {
-                // A failed attempt can consume tokens before its run finishes.
-                summary.tokens = summary
-                    .tokens
-                    .saturating_add(usage.input_tokens)
-                    .saturating_add(usage.output_tokens);
             }
+        } else {
+            // During verification or a retry there may be no terminal yet.
+            // Use these reports for both display and admission, never both
+            // these and the terminal subtotal in the same reading.
+            summary
+                .unsettled_attempts
+                .get_or_insert_default()
+                .add(usage.as_ref());
+            summary.report(usage.as_ref());
         }
     }
     summary.admitted = admissions.into_keys().map(|(id, _)| id).collect();
@@ -806,6 +812,15 @@ impl Summary {
         } else {
             ""
         };
+        let unsettled = self
+            .unsettled_attempts
+            .as_ref()
+            .map_or_else(String::new, |u| {
+                format!(
+                    " Partial: includes attempts without a terminal run ({} reported, {} missing).",
+                    u.reports, u.missing
+                )
+            });
         let endpoints = if self.attempts == 0 {
             String::new()
         } else {
@@ -815,7 +830,7 @@ impl Summary {
             )
         };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{refused}{remote}{endpoints}{gap}{conflict}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{unsettled}{refused}{remote}{endpoints}{gap}{conflict}",
             self.request_root,
             self.turns,
             self.workers,
