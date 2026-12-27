@@ -458,6 +458,21 @@ connection while held. `corrupt` changed the held time limit above policy.
 Each submitted and stopped exactly once; only the first two cases released.
 No remote jobs, result artifacts or B8 cells.
 
+## A terminal snapshot and a retry at equal token counts
+
+[Retry sides](retry-sides.jsonl) contains eight alternating pairs per
+case on debug builds `12947db90d13` and `69440b6ce2b7`. Start one fake
+Codex run (10 in, 5 out), then replay eight isolated synthetic ledger
+variants across controller restarts. `control` is unchanged. Insert a
+credit-only retry of two before terminal totals of absent, two, four or
+one (`lost`, `equal`, `covered`, `suffix`). Alternatively mark one side
+incomplete on the first attempt, or give it 12 in, 3 out and two credits
+against the old terminal (`conflict`). Check `usage.summary` against an
+independent `oms status --usage --request ID --json`. `missing` counts
+attempts without tokens. Time just the controller summary RPC. The CLI
+regression is `cargo test -p oms-cli --test it an_older_terminal`.
+No real provider spend, power failure or service restart.
+
 ## Conflicting turn and attempt replays
 
 [Duplicate receipts](duplicate-turn.jsonl): two debug CLI builds, eight
