@@ -1804,6 +1804,21 @@ and RPC views agreed. Summary p50/p95 rose from 3.50/6.17 to 4.18/7.09 ms;
 this is an accounting correction, not a performance win. Reverting the
 change requires no ledger migration but loses the extra observations.
 
+### An impossible cache write can look valid after summation
+
+A retained receipt reported 10 input tokens including 2 reads and 9 writes.
+A separate receipt with 93 input, 2 reads and 1 write made the impossible
+split look plausible: 103 input, 4 read, 10 written, 89 outside both caches.
+Request sums now check the per-receipt bound already used when recording
+worker totals. The result is still 103 input and 99 outside the read cache,
+but both written and outside-both counts are unknown.
+
+[Fixture replay](evidence/cache-bounds.jsonl) compared `12947db90d13` and
+`9aef28418b87`: 54/72 → 72/72 correct across main, worker and retry views.
+All 144 CLI summaries matched their RPC counterparts. Median/p95 summary RPC
+time was 1.197/1.375 → 1.167/1.329 ms. These very small injected ledgers test
+accounting, not a throughput gain or a provider's report quality.
+
 ### Conflicting copies of one receipt
 
 In a [two-process replay](evidence/duplicate-turn.jsonl), a 20-token

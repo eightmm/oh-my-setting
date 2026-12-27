@@ -570,6 +570,18 @@ No real provider spend, power failure or service restart.
 
 ## Conflicting turn and attempt replays
 
+[Cache bounds](cache-bounds.jsonl) uses six alternating debug pairs per
+condition. In a temporary fake-provider project save two `usage.turn` rows
+(10 and 93 inclusive input, each 2 read and 1 written), and a successful fake
+Codex worker (10 input). Inject 2 reads and a write of 0, 8, 9 or missing on
+the first main receipt, terminal worker or a second attempt. Test each row
+kind separately, reversing ledger order on odd repeats. Reopen with `serve`,
+time only `usage.summary` and compare the complete request with an independent
+`status --usage --request ID --json`. `write` is the injected field;
+`reported_write` and `outside` are written and outside both caches for the
+indicated part. The retry is a subset, not a further charge. Missing and
+impossible write counts must stay unknown without losing valid input or reads.
+
 [Duplicate receipts](duplicate-turn.jsonl): two debug CLI builds, eight
 alternating pairs each with seven synthetic request roots. Same turn ID
 across roots, each delivered twice via RPC. The second was identical below
