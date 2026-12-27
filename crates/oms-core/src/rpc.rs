@@ -897,6 +897,9 @@ impl Server {
             "machines.status" => {
                 let p: Looked = parse(params)?;
                 let (store, cfg, cwd) = (&manager.store, &manager.cfg, Path::new(&p.cwd));
+                if cfg.machines.is_empty() && p.machine.is_none() {
+                    return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
+                }
                 let project = workspace::project(cwd).await;
                 let project = project.map(|(name, common)| {
                     let place = remote::place(&name, &common);
@@ -908,9 +911,6 @@ impl Server {
                     Some(name) => machines::detail(store, cfg, name, cwd).await?,
                     None => Vec::new(),
                 };
-                if cfg.machines.is_empty() {
-                    return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
-                }
                 let (work, again) = remote::work(store, cfg, cwd, &place, one, p.refresh).await;
                 let started = work.iter().map(|r| r.machine.clone()).collect();
                 let mut all = machines::list(store, cfg, Some(&project), &started, cwd).await;

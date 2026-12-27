@@ -706,13 +706,9 @@ pub(crate) fn collection_ms(store: &Store, record: &Record) -> Option<u64> {
 /// In how many seconds the named results of a run that has ended may be tried again by
 /// themselves, 0 for now; None when they are here or are given up after a day. Each try
 /// waits as long as all before it took together.
-pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
+pub(super) fn retry_in(store: &Store, record: &Record) -> Option<i64> {
     let now = crate::now();
-    if record.live() || record.seen_at < now - 86_400 {
-        return None;
-    }
-    let state = collected(store, record)?;
-    if state == Collected::Complete || remaining(store, record) == 0 {
+    if record.live() || record.results.is_empty() || record.seen_at < now - 86_400 {
         return None;
     }
     // They came once, and whoever removed them since did not want them back.
@@ -728,7 +724,13 @@ pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
         None if record.slurm.is_none() => record.seen_at + 60,
         None => now,
     };
-    Some((next - now).max(0))
+    (collected(store, record)? != Collected::Complete).then_some((next - now).max(0))
+}
+
+/// Scan the project only for a due transfer. This is a preflight, not a
+/// reservation: named() rechecks capacity under both locks before fetching.
+pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
+    retry_in(store, record).filter(|&delay| delay > 0 || remaining(store, record) > 0)
 }
 
 /// One fetch of a run at a time. A display's look may have begun one just now.

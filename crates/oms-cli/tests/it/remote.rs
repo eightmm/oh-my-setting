@@ -2107,6 +2107,44 @@ fn checksums_cover_both_sides_of_the_old_limit_and_a_large_resume() {
 }
 
 #[test]
+fn looking_during_collection_backoff_preserves_the_retry_and_honours_a_later_ack() {
+    let rig = rig();
+    let text = rig.read(".config/oms/config.toml");
+    rig.config(&format!(
+        "{text}\n[projects.repo.results]\nrequired = ['out/$OMS_RUN/report']"
+    ));
+    let run = rig.cli(&[
+        "on",
+        "lab",
+        "--",
+        "mkdir -p out/$OMS_RUN; echo ok > out/$OMS_RUN/report",
+    ]);
+    assert!(run.status.success());
+    let id = id(&run);
+    let receipt = manifest(&rig, &id);
+    let path = Path::new(receipt["path"].as_str().unwrap()).join(format!("out/{id}/report"));
+    fs::remove_file(&path).unwrap();
+    let read = format!(".local/state/oms/remote/{id}.read");
+    fs::remove_file(rig.home.join(&read)).unwrap();
+    let before = connections(&rig);
+    let mut server = rig.serve();
+    let mut ask = || {
+        server
+            .call("machines.status", json!({"cwd": rig.repo}))
+            .unwrap()
+    };
+    let waiting = ask();
+    assert_eq!(waiting["work"][0]["id"], id);
+    assert!(waiting["again_secs"].as_i64().unwrap() > 0);
+    rig.put(&read, "");
+    let seen = ask();
+    assert_eq!(seen["work"][0]["id"], id);
+    assert!(seen["again_secs"].is_null());
+    assert!(!path.exists());
+    assert_eq!(connections(&rig), before);
+}
+
+#[test]
 fn a_schedule_needs_the_requested_outcome_and_a_current_verified_artifact() {
     let rig = rig();
     let text = rig.read(".config/oms/config.toml");
