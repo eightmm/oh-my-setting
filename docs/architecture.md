@@ -743,6 +743,14 @@ tools instead of appending the same turn again. Other replies still use
 `turn_end`. No additional model request is involved. Older cores keep the
 previous order and can miss the requesting reply at admission.
 
+Within a request, the normalized turn (including times and origin) is
+immutable by turn ID. Attempt usage and endpoint class are immutable by
+run ID and attempt number. Exact duplicates count once. A disagreement
+sets `conflicting_receipts`, keeps the first retained values for inspection
+and blocks reservation even if the original event is replayed again.
+Terminal corrections, admissions, verdicts and Slurm observations are not
+these receipts. The check needs both rows in the retained ledger.
+
 Before replacing the previous runs log, the writer records the IDs of
 requests losing a turn, admission, attempt, run, remote observation or
 collection receipt in `usage/rotated-roots` under the append lock. This private file keeps at most 63,550 distinct IDs

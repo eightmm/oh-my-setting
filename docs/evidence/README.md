@@ -447,6 +447,20 @@ connection while held. `corrupt` changed the held time limit above policy.
 Each submitted and stopped exactly once; only the first two cases released.
 No remote jobs, result artifacts or B8 cells.
 
+## Conflicting turn and attempt replays
+
+[Duplicate receipts](duplicate-turn.jsonl): two debug CLI builds, eight
+alternating pairs each with seven synthetic request roots. Same turn ID
+across roots, each delivered twice via RPC. The second was identical below
+or at the 20-token cap, absent usage, smaller usage or a different turn
+kind. Two more cases injected synthetic in-flight attempt rows between
+controllers: 12 input + 4 output alongside a 4-token turn, then missing
+usage under the same or next attempt number. The fresh controller read
+each request before trying one fake Codex call. `started` uses the run's
+start time, not a queued acknowledgement. Null `conflict` means the old
+build did not report that field. These partial event readings are not
+model benchmark totals.
+
 ## Denied before first dispatch or missing a report?
 
 [Live receipts](live-receipts.jsonl) are two separate Astra triplets from

@@ -388,7 +388,11 @@ test("only a confirmed budget refusal before any dispatch can close a trial with
 	assert.equal(pair[0]!.usage, null);
 	assert.deepEqual(trialTotal(main, pair, ledger), {input: 109, output: 22});
 	assert.equal(trialTotal(main, pair, null), null);
-	for (const change of [{rotated: true}, {attempts: 2}, {admitted_retries: 1}, {attempts_missing_tokens: 1}, {budget_denied_before_start: 0},
+	for (const change of [{rotated: true}, {conflicting_receipts: true}]) {
+		assert.equal(trialTotal(main, [other], {summary: {...summary, ...change}, unlinked: 0}), null);
+		assert.equal(trialTotal(main, pair, {summary: {...summary, ...change}, unlinked: 0}), null);
+	}
+	for (const change of [{attempts: 2}, {admitted_retries: 1}, {attempts_missing_tokens: 1}, {budget_denied_before_start: 0},
 		{main_and_workers: { input: 108, output: 22, missing: 0 }}])
 		assert.equal(trialTotal(main, pair, {summary: {...summary, ...change}, unlinked: 0}), null);
 	for (const change of [{budget_denied_before_start: false}, {started_at: 1}, {provider: "codex"}, {usage: {input_tokens: 0, output_tokens: 0, cached_tokens: 0}}])

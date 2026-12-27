@@ -1591,6 +1591,20 @@ not paid inference or a cache-hit estimate.
 
 ## Ledger rotation and recovery (2026-12-27)
 
+### Conflicting copies of one receipt
+
+In a [two-process replay](evidence/duplicate-turn.jsonl), a 20-token
+request could be reopened by sending the same turn ID with missing or
+smaller usage, or by replacing a retained in-flight attempt with an empty
+report. On `cf7a56757e25` those three cases started 24/24 extra fake
+workers after restart. On `6dffe3734289` they started none. A further
+eight contradictory compaction flags were identified without changing
+the count of ordinary replies. Both builds admitted all eight low-cost
+exact replays, refused all eight exact replays at the limit and recognized
+eight separate retries. Summary RPC p50/p95 changed from 1.269/1.535 ms
+to 1.274/1.653 ms. Conflicting and rotated evidence is not enough for a
+paired total. This is not recovery of a receipt that was never recorded.
+
 [Nine restart cases](evidence/token-sides.jsonl) compared `f65c351f05a9`
 with `d61f7c7511be`. Missing input, negative output, an invalid separate cache
 read, input overflow within one receipt, and an output-only worker all gave
