@@ -1678,6 +1678,38 @@ in the tool brought both counts to zero. That cost space: the plain overhead
 rose from 521 to 716 JSON units. These are fixture results, not cache hits,
 permission changes or evidence of good model choices.
 
+### Passing the median, losing a project constraint (2026-12-28)
+
+`43d6d48d190b` matched BASE on a [fresh proposal block](evidence/field-choice.jsonl):
+21/21 each, 39 replies each, no missing reports. Input fell from 110,500 to
+63,355 tokens (outside read cache 76,787 to 39,293), output from 1,827 to
+1,803. Median time rose from 5,425 to 5,510 ms; p95 fell from 7,512 to 6,837.
+This measured the next proposed tool, not whether a worker did good work.
+
+In a separate [36-cell simple run](evidence/field-simple.jsonl), every arm
+passed all 12 strict checks with no workers. The median of paired input
+ratios to native Pi was 1.505 for BASE and **1.097** for the experiment.
+
+| Arm | First + later input | Read cache | Outside cache | Output | Replies | Settled total / p50 / p95 (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Pi | 14,559 + 44,677 | 41,214 | 18,022 | 1,883 | 43 | 113,212 / 9,597 / 14,511 |
+| BASE | 22,536 + 68,288 | 64,363 | 26,461 | 2,093 | 44 | 120,698 / 8,372 / 19,532 |
+| Experiment | 16,106 + 50,365 | 46,798 | 19,673 | 1,905 | 44 | 110,804 / 9,025 / 13,596 |
+
+The median hides a 1.86× pair: on the second `t02`, Pi used three replies
+and the experiment used five. Aggregate input was still 12.2% above Pi, and
+uncached input 9.2% above. One block cannot establish a speed advantage.
+The projection shortened Pi's own descriptions too, not just OMS text.
+
+**Not adopted.** In [loopback controls](evidence/tool-overrides.csv), an
+earlier extension's parameter instructions disappeared on 30 of 30 changed
+requests. Replacing just the background guidelines still left the short
+advice in place on 12/12. This is a loss of guidance, not evidence of a
+permission bypass. `f6667e10c29a` left the request intact for all those
+cases by checking the exact definitions and applicable rules before any
+rewrite. The new guard and restored descriptions cost 15 more offline
+tokens in the plain fixture. The live numbers above do not apply to it.
+
 ## Short tool descriptions: a failed selection gate (2026-12-27)
 
 We tested two disposable builds against Pi alone and `f65c351f05a9` in

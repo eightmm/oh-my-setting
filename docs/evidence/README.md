@@ -344,6 +344,35 @@ path and excluding the tools directory and the two OMS guidelines folded
 into the tool descriptions. `system` and `tools` count compact JSON UTF-16
 units. These are controls for compatibility, not model ability to choose.
 
+### Parameter and rule changes
+
+[Third block](field-choice.jsonl) uses the same guard as the first two,
+with 21 fresh Korean/English/Korean prompts: changes, goal, recall, review,
+session transfer with a next step, reminder and two independent opinions.
+[Simple tasks](field-simple.jsonl) use `openai-codex/gpt-6.3-astra`, Node
+26.15.0, Pi 1.12.0 and a separate private checkpoint at `43d6d48d190b`:
+`node tests/paired.ts --b8 --live --baseline "$BASE" --model "$MODEL" --ledger "$LEDGER" --limit 3`
+then limits 9, 12, 12 on that same ledger. BASE was `12947db90d13`.
+These were diagnostic runs, not the final matrix. `first` and `later` sum
+to `input`; `cached` counts reads, `write` was zero throughout. `additional`
+counts replies after the first. `settled`, `wall`, `graded` and `measured`
+are elapsed milliseconds from launch, not additive phases. We verified all
+36 reservations, main identities, total reports and OMS request summaries.
+The two BASE tool errors are included. No prompt, argument or reply text.
+
+[Tool overrides](tool-overrides.csv) use the two loopback Pi versions and
+three consecutive prompts. Load a fixture ahead of OMS. At `context_with_system`
+(`inject`), add a build-directory constraint to the edit path (`top`),
+`oldText` (`nested`), an extra property (`added`), agent file listing
+(`later`), write path (`last`) or the directory text (`guidance`). At
+`before_agent_start` (`guide`) instead replace only the agent or shell
+background guidelines. `plain` changes nothing. `instruction` checks whether
+the request still includes the constraint; `short` detects the short agent
+description. The guideline text itself survived, but short tool descriptions
+could still advise background work. `tool_bytes` counts serialized tools.
+[Plain input](field-prefix.csv) uses the [optional extension](#optional-extensions-and-a-main-model-change)
+fixture, local tokenizer and normalized paths, not provider billing.
+
 ## Tool loading by API
 
 [Adapter rows](wire-loading.csv) use the Pi RPC fixture above with a
