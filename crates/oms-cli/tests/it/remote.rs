@@ -2142,6 +2142,30 @@ fn looking_during_collection_backoff_preserves_the_retry_and_honours_a_later_ack
     assert!(seen["again_secs"].is_null());
     assert!(!path.exists());
     assert_eq!(connections(&rig), before);
+
+    // An overdue SSH retry must not contact the host when an earlier
+    // attempt of this project fills the allowance. Its own directory is
+    // excluded, but not that of another attempt or its partial download.
+    fs::remove_file(rig.home.join(&read)).unwrap();
+    let dest = Path::new(receipt["path"].as_str().unwrap());
+    let old = dest.with_file_name(format!("{id}-1.part"));
+    fs::create_dir(&old).unwrap();
+    let fill = old.join("1");
+    fs::File::create(&fill).unwrap().set_len(10 << 30).unwrap();
+    fs::File::open(dest.with_extension("json"))
+        .unwrap()
+        .set_modified(std::time::SystemTime::UNIX_EPOCH)
+        .unwrap();
+    assert!(ask()["again_secs"].is_null());
+    assert_eq!(connections(&rig), before);
+    assert!(!path.exists());
+    fs::remove_file(&fill).unwrap();
+    let _ = ask();
+    assert_eq!(fs::read_to_string(&path).unwrap(), "ok\n");
+    assert!(connections(&rig) > before);
+    let done = connections(&rig);
+    assert!(ask()["again_secs"].is_null());
+    assert_eq!(connections(&rig), done);
 }
 
 #[test]
