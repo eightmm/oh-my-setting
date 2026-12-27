@@ -369,10 +369,19 @@ impl Store {
             ));
         }
         let version = stamp(&meta);
-        let offset = crate::runs::lock(&self.next_review)
-            .as_ref()
-            .filter(|c| c.id == id && c.page == page && c.stamp == version && c.size == meta.len())
-            .map(|c| c.offset);
+        let offset = {
+            let last = crate::runs::lock(&self.next_review);
+            match last.as_ref().filter(|c| c.id == id && c.page == page) {
+                None => None,
+                Some(c) if c.stamp == version && c.size == meta.len() => Some(c.offset),
+                // A live review can be prepared again after a quota wait.
+                Some(_) => {
+                    return Err(Failure::invalid(
+                        "review file list changed; restart at page 1",
+                    ));
+                }
+            }
+        };
         if let Some(at) = offset {
             file.seek(SeekFrom::Start(at))?;
         }
@@ -408,15 +417,13 @@ impl Store {
         if stamp(&after) != version || after.len() != meta.len() {
             return Err(Failure::invalid("review file list changed while reading"));
         }
-        if more {
-            *crate::runs::lock(&self.next_review) = Some(ReviewPage {
-                id: id.into(),
-                page: page + 1,
-                stamp: version,
-                size: meta.len(),
-                offset: meta.len() - input.limit(),
-            });
-        }
+        *crate::runs::lock(&self.next_review) = more.then(|| ReviewPage {
+            id: id.into(),
+            page: page + 1,
+            stamp: version,
+            size: meta.len(),
+            offset: meta.len() - input.limit(),
+        });
         Ok((text, more.then_some(page + 1)))
     }
 

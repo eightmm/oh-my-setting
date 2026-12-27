@@ -1578,10 +1578,14 @@ fn a_review_page_never_offers_an_unreadable_tail_as_complete() {
     assert_eq!(page(&mut c, 1).unwrap()["next_page"], 2);
     rig.put(&file, &later);
     fs::File::open(&path).unwrap().set_modified(old).unwrap();
+    assert!(page(&mut c, 2).unwrap_err().to_string().contains("page 1"));
+    assert_eq!(page(&mut c, 1).unwrap()["next_page"], 2);
     assert_eq!(page(&mut c, 2).unwrap()["text"], "diff\tA\txx\n");
     assert_eq!(page(&mut c, 1).unwrap()["next_page"], 2);
     fs::remove_file(&path).unwrap();
     rig.put(&file, &earlier);
+    assert!(page(&mut c, 2).unwrap_err().to_string().contains("page 1"));
+    assert_eq!(page(&mut c, 1).unwrap()["next_page"], 2);
     assert_eq!(page(&mut c, 2).unwrap()["text"], "diff\tA\tx\n");
     fs::OpenOptions::new()
         .write(true)
