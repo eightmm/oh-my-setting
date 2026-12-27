@@ -536,6 +536,16 @@ run("a long report is paged and a verdict is recorded", async (r) => {
 		assert.match(body(judged), /line 3999/);
 		assert.deepEqual(calls.mock.calls.map(c => c.arguments[0]).filter(m => m.startsWith("agent.")),
 			["agent.get", "agent.output", "agent.get", "agent.output", "agent.verdict", "agent.output"], "do not read the full report to page a transcript");
+		const id = details.run.id;
+		const saved = await r.tool("oms_agents", { action: "result", id, verdict: "partially_accepted" });
+		assert.deepEqual(calls.mock.calls.slice(6).map(c => c.arguments[0]).filter(m => m.startsWith("agent.")), ["agent.verdict"]);
+		assert.equal(saved.details.run.verdict, "partially_accepted");
+		assert.equal(saved.details.verdict_only, true);
+		assert.match(body(saved), /partially_accepted[^]*offset 0/);
+		assert.doesNotMatch(body(saved), /line 1 of a long report/);
+		const again = await r.tool("oms_agents", { action: "result", id, offset: 0, verdict: "accepted" });
+		assert.match(body(again), /line 1 of a long report/);
+		assert.equal(again.details.verdict_only, undefined);
 	} finally { calls.mock.restore(); }
 	// A verify's id names the run whose result it checks; it follows up nothing.
 	const checked = await r.tool("oms_agents", { action: "verify", task: "FAKE=clean is it so", write: false, id: details.run.id });

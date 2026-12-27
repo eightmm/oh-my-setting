@@ -854,6 +854,13 @@ export default function oms(pi: ExtensionAPI): void {
 			known(run);
 			return reply(`${format.line(run)}\n${page}`, run, more === undefined ? next(run) : [{ tool: "oms_agents", args: { action: "result", id, transcript: true, offset: more }, why: "the next part" }]);
 		}
+		if (judged && offset === undefined && judged.run.action !== "job" && judged.run.status === "succeeded" && !judged.run.error) {
+			// A verdict receipt is not a read. Don't cancel a pending delivery or
+			// replay up to PAGE characters of worker text to record a decision.
+			const { run } = judged;
+			const saved = reply(`${format.facts(run)}\nVerdict: ${run.verdict}. For the report and checks use oms_agents result with id ${id}, offset 0.`, run);
+			return { ...saved, details: { ...saved.details, verdict_only: true } };
+		}
 		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, check_workspace: true });
 		known(run);
 		if (isLive(run)) {
