@@ -524,6 +524,52 @@ fn main_position_does_not_depend_on_ledger_order_or_retaining_the_first_turn() {
 }
 
 #[test]
+fn another_turn_cannot_make_an_impossible_cache_write_fit() {
+    let rig = Rig::new();
+    let root = "e".repeat(32);
+    let mut c = rig.serve();
+    for (id, input) in [("a", 7), ("b", 90)] {
+        c.call(
+            "usage.turn",
+            json!({"request_root":root,"id":id.repeat(32),
+            "started_ms":1,"finished_ms":2,"model":"local/test",
+            "usage":{"input":input,"output":1,"cacheRead":2,"cacheWrite":1}}),
+        )
+        .unwrap();
+    }
+    drop(c);
+    let ledger = ".local/state/oms/usage/runs.jsonl";
+    let mut rows: Vec<Value> = rig
+        .read(ledger)
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    // The first receipt has ten input tokens including two cache reads.
+    for (write, sum, outside) in [
+        (8, json!(9), json!(90)),
+        (9, Value::Null, Value::Null),
+        (0, json!(1), json!(98)),
+    ] {
+        rows[0]["usage"]["cache_write_tokens"] = json!(write);
+        rig.put(
+            ledger,
+            &rows.iter().map(|r| format!("{r}\n")).collect::<String>(),
+        );
+        let report = rig
+            .serve()
+            .call("usage.summary", json!({"request_root":root}))
+            .unwrap();
+        for part in ["main", "main_and_workers"] {
+            let tokens = &report["summary"]["request"][part];
+            assert_eq!(tokens["input"], 103);
+            assert_eq!(tokens["uncached"], 99);
+            assert_eq!(tokens["cache_write"], sum, "{part}, write={write}");
+            assert_eq!(tokens["input_excluding_cache"], outside);
+        }
+    }
+}
+
+#[test]
 fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     let root = "a".repeat(32);
     let (rig, command) = crate::remote::collected_job(&root);

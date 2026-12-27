@@ -357,9 +357,7 @@ pub fn ran(store: &Store, run: &RunRecord, provider: &str) {
         input_incomplete: usage.input_incomplete,
         output_incomplete: usage.output_incomplete,
         cached_tokens: usage.cached_read_tokens(),
-        cache_write_tokens: usage
-            .cache_write_tokens
-            .filter(|n| *n <= usage.input_tokens.saturating_sub(usage.cached_tokens)),
+        cache_write_tokens: usage.valid_write(),
         credits: usage.credits,
     });
     record(store, &row);

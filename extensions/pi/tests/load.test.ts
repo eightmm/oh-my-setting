@@ -489,6 +489,43 @@ for (const late of [false, true]) test(`a manual compaction immediately after re
 	} finally { await pi.stop(); close(); await r.close(); }
 });
 
+for (const reason of ["threshold", "overflow"]) test(`${reason} compaction on resume belongs to the prompt that triggered it`, async () => {
+	const r = rig();
+	const usage = { prompt_tokens: 52_000, completion_tokens: 17, total_tokens: 52_017 };
+	const { requests, close } = await model(r.home, () => "short reply", undefined, usage);
+	const settings = join(r.home, ".pi/agent/settings.json");
+	const models = join(r.home, ".pi/agent/models.json");
+	const config = JSON.parse(readFileSync(models, "utf8"));
+	config.providers.local.models[0].contextWindow = reason === "overflow" ? 49_152 : 65_536;
+	writeFileSync(models, JSON.stringify(config));
+	writeFileSync(settings, JSON.stringify({ compaction: { enabled: false } }));
+	const args = ["--session-dir", join(r.home, "sessions"), "--model", "local/local"];
+	let pi = start(r.repo, ...args);
+	try {
+		for (const message of ["earlier real fixture text ".repeat(2_000), "recent ".repeat(400)]) {
+			pi.seen.out = "";
+			pi.send({ type: "prompt", message });
+			await pi.until(/"type":"agent_settled"/);
+		}
+		await pi.stop();
+		assert.equal(requests.length, 2);
+		Object.assign(usage, { prompt_tokens: 300, total_tokens: 317 });
+		writeFileSync(settings, JSON.stringify({ compaction: { enabled: true, keepRecentTokens: 64, reserveTokens: 16_384 } }));
+		pi = start(r.repo, ...args, "--continue");
+		pi.send({ type: "prompt", message: "next" });
+		await pi.until(/"type":"agent_settled"/);
+		assert.equal(requests.length, 4);
+		assert.match(pi.seen.out, new RegExp(`"type":"compaction_start"[^\\n]*"reason":"${reason}"`));
+		const ledger = join(r.home, ".local/state/oms/usage/runs.jsonl");
+		const turns = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(row => row.row === "turn");
+		assert.equal(turns.length, 4);
+		assert.equal(turns[2].compaction, true);
+		assert.equal(turns[2].request_root, turns[3].request_root);
+		assert.equal(new Set(turns.map(row => row.request_root)).size, 3);
+		assert.equal(turns[3].initial, true);
+	} finally { await pi.stop(); close(); await r.close(); }
+});
+
 test("the real Pi projects a compact worker checkpoint without writing it into the session", async () => {
 	const r = rig();
 	const { requests, close } = await model(r.home, (turn) => turn === 1

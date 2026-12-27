@@ -1804,6 +1804,21 @@ and RPC views agreed. Summary p50/p95 rose from 3.50/6.17 to 4.18/7.09 ms;
 this is an accounting correction, not a performance win. Reverting the
 change requires no ledger migration but loses the extra observations.
 
+### An impossible cache write can look valid after summation
+
+A retained receipt reported 10 input tokens including 2 reads and 9 writes.
+A separate receipt with 93 input, 2 reads and 1 write made the impossible
+split look plausible: 103 input, 4 read, 10 written, 89 outside both caches.
+Request sums now check the per-receipt bound already used when recording
+worker totals. The result is still 103 input and 99 outside the read cache,
+but both written and outside-both counts are unknown.
+
+[Fixture replay](evidence/cache-bounds.jsonl) compared `12947db90d13` and
+`9aef28418b87`: 54/72 → 72/72 correct across main, worker and retry views.
+All 144 CLI summaries matched their RPC counterparts. Median/p95 summary RPC
+time was 1.197/1.375 → 1.167/1.329 ms. These very small injected ledgers test
+accounting, not a throughput gain or a provider's report quality.
+
 ### Conflicting copies of one receipt
 
 In a [two-process replay](evidence/duplicate-turn.jsonl), a 20-token
@@ -1919,6 +1934,13 @@ to 6.888 ms. On 100,000 synthetic rows p50 fell from 26.418 to 16.563 ms
 but `agent.wait` rose from 303.467 to 320.909 ms, p95 346.481 to 394.614.
 Each fake worker had one admission. The wait includes dispatch and execution,
 not just reservation. We kept the escaped-ID fix without the block filter.
+
+[Extended installation checks](evidence/upgrade-cycle.jsonl) from `12947db90d13`
+through `c50297c3de5c` and separately `72487a0fa81c` also exercised uninstall
+preview, removal and fresh install with both Pi versions. The installed package
+exposed one OMS command, zero after removal and one after reinstall. Settings,
+config and an unrelated state marker survived. This did not upgrade, inspect
+credentials on or restart a user's installation.
 
 [Offline upgrades](evidence/retained-install.jsonl) used temporary homes and
 real Pi 1.10 and 1.12. After preview, an injected registration exit 6, upgrade,
@@ -2153,6 +2175,26 @@ The candidate ledger matched the independent sum: 179,253 main (1,915 first)
 already included. No retry; no separate result-triggered turn. The ongoing
 turn's integration effort is not isolated. Total input grew even though this
 one incident finished sooner. **No joint productivity win.**
+
+### Automatic compaction before a prompt
+
+Pi can compact a resumed conversation **before** it announces the triggering
+prompt. No turn has started yet. On a threshold or overflow cut, `meter` now
+holds only the saved entry ID, session, usage and times until it can check
+that the entry remains at the tip and identify the request. A tree change,
+model change, new unqueued input or settlement discards the pending association.
+Queued steering and follow-ups do not. A cut within an active run stays on
+that request. A cut with no identifiable owner is not charged to a guessed one.
+
+[Scripted Pi replays](evidence/automatic-cost.jsonl) across two Pi versions
+used 48,000 and 96,000 characters of synthetic history. Resume receipts on
+the correct root were 0/32 at `12947db90d13`, 32/32 at `63be0e2656d6`.
+At a 634-token budget, the 317-token cut plus the 317-token worker-requesting
+reply already used the full allowance: extra **fake** worker starts went from
+16 to zero. Both builds retained all eight active-run controls. Without workers,
+median resumed threshold time increased from 344 to 355 ms; overflow changed
+from 353 to 344 ms. These times include Pi startup and settlement, not real
+model inference. No summary quality, private history or live cost claim.
 
 ### A manual compaction without a preceding prompt
 
