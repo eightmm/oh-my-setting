@@ -1579,14 +1579,14 @@ async function turn(r: Rig, prompt: string, calls: [tool: string, input: object,
 	await r.emit("agent_settled");
 }
 
-run("discovery and read-only LSP calls skip both undo and HUD worktree probes", async (r) => {
+run("discovery, read-only LSP and project-neutral OMS calls skip both undo and HUD worktree probes", async (r) => {
 	r.ctx.mode = "rpc";
 	r.bash = "extension";
 	const touched = mock.method(Hud.prototype, "touched");
 	try {
 		await r.emit("before_agent_start", { prompt: "question", messageType: "user" });
 		const end = (toolName: string) => r.emit("tool_execution_end", { toolName, toolCallId: toolName });
-		for (const toolName of ["tool_search", "lsp_goto_definition", "lsp_hover", "lsp_diagnostics", "read"]) {
+		for (const toolName of ["tool_search", "lsp_goto_definition", "lsp_hover", "lsp_diagnostics", "read", "oms_team", "oms_memory", "oms_schedule"]) {
 			await r.emit("tool_call", { toolName, input: {} });
 			await end(toolName);
 		}
@@ -1595,6 +1595,20 @@ run("discovery and read-only LSP calls skip both undo and HUD worktree probes", 
 		for (const tool of ["bash", "oms_changes", "lsp_rename", "edit", "unknown"]) await end(tool);
 		assert.equal(touched.mock.callCount(), 5);
 	} finally { touched.mock.restore(); }
+});
+
+run("edits made by the user during a project-neutral turn are not offered for undo", async (r) => {
+	r.ctx.mode = "rpc";
+	r.bash = "extension";
+	const file = join(r.repo, "a.txt");
+	for (const name of ["oms_team", "oms_memory", "oms_schedule"]) {
+		await turn(r, name, [[name, {}, () => writeFileSync(file, `external ${name}\n`)]]);
+	}
+	assert.match(body(await r.tool("oms_changes", {})), /^No changes are recorded yet/);
+	await turn(r, "mixed", [["oms_memory", {}, () => writeFileSync(file, "by hand\n")], ["edit", { path: "a.txt" }, () => writeFileSync(file, "by tool\n")]]);
+	const [id] = body(await r.tool("oms_changes", {})).split(" ");
+	assert.match(body(await r.tool("oms_changes", { action: "undo", id })), /^Undone/);
+	assert.equal(readFileSync(file, "utf8"), "by hand\n");
 });
 
 run("one turn is undone by itself, found by its request, and brought back", async (r) => {
