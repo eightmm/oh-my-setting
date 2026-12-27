@@ -890,6 +890,8 @@ fn a_torn_ledger_tail_cannot_swallow_the_next_reservation() {
     };
     for bytes in [
         header.as_bytes().to_vec(),
+        format!(r#"{{"row":"future","request_root":"{damaged}"}}"#).into_bytes(),
+        format!(r#"{{"request\u005froot":"{damaged}","broken":"#).into_bytes(),
         header.replace(&damaged, &r"\u0063".repeat(32)).into_bytes(),
         [header.as_bytes(), &[0xff]].concat(),
         format!("{header}{}", "x".repeat(5000)).into_bytes(),

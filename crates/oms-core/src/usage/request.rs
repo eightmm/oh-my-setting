@@ -50,6 +50,13 @@ fn rotated(path: &Path, mut visit: impl FnMut(&[u8])) -> io::Result<()> {
 /// owner from a nested field, free text or a partial identifier.
 fn roots(bytes: &[u8], visit: &mut dyn FnMut(String)) {
     use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
+    #[derive(Deserialize)]
+    #[serde(field_identifier, rename_all = "snake_case")]
+    enum Key {
+        RequestRoot,
+        #[serde(other)]
+        Other,
+    }
     struct Roots<'a>(&'a mut dyn FnMut(String));
     impl<'de> Visitor<'de> for Roots<'_> {
         type Value = ();
@@ -57,8 +64,8 @@ fn roots(bytes: &[u8], visit: &mut dyn FnMut(String)) {
             f.write_str("usage row")
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
-            while let Some(key) = map.next_key::<String>()? {
-                if key == "request_root" {
+            while let Some(key) = map.next_key::<Key>()? {
+                if matches!(key, Key::RequestRoot) {
                     if let Some(id) = map.next_value::<Option<String>>()? {
                         (self.0)(id);
                     }
@@ -364,6 +371,7 @@ pub struct Summary {
     /// Positive evidence of lost rows; false is not a completeness guarantee.
     rotated: bool,
     conflicting_receipts: bool,
+    /// Unreadable rows with a recoverable owner. Earlier damage can hide the ID itself.
     damaged_receipts: bool,
     turns: usize,
     compactions: usize,
@@ -817,7 +825,7 @@ pub(super) fn collect(
 impl Summary {
     fn unavailable(&self) -> Option<&'static str> {
         if self.damaged_receipts {
-            Some("Request budget unavailable: damaged receipts. No new starts.")
+            Some("Request budget unavailable: damaged or unsupported receipts. No new starts.")
         } else if self.conflicting_receipts {
             Some("Request budget unavailable: conflicting receipts. No new starts.")
         } else {
@@ -868,7 +876,7 @@ impl Summary {
             ""
         };
         let damage = if self.damaged_receipts {
-            " Damaged receipts: partial counts exclude unreadable rows."
+            " Damaged or unsupported receipts: partial counts exclude unreadable rows."
         } else {
             ""
         };
