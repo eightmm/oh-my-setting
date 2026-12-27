@@ -1249,6 +1249,30 @@ with an empty or near-2 MiB archive. Four warmups then 31 alternating pairs.
 No worker requests. The delay includes waiting for the lock and reading a
 full retained file instead of skipping it.
 
+[Grouped request race](history-cut.jsonl) uses debug `oms serve` and one
+fake Codex worker. Under the ledger lock, send `usage.summary` with its root
+and `by: provider`. Wait 220 ms (`lock`) or 1,080 ms (`clock`), then append
+a corrected run with input 27 instead of 10 before unlocking. `clock` also
+updates `finished` to the current second. Odd trials rename the current file
+to the archive before appending. `groups: null` means the group disappeared.
+Check the same RPC before and after the race. `6762aee1a991` read twice;
+`cd135f3be570` pinned lengths but sampled time too early. `5a6e15821c6a`
+fixes both. The caller holding the admission lock still retains it through
+reservation. Standalone group-only reports are still best effort.
+
+[Grouped request cost](history-cost.jsonl) compares `6762aee1a991` and
+`5a6e15821c6a` on live release controllers, `usage.summary` by model with a
+root. One warmup then ten alternating pairs per case. Compare the whole
+summary except `since`. `local` copies only retained files into disposable
+homes; no private rows published. For 11,600 lines, duplicate a 5,800-line
+`scripts/route-bench.py` seed across current and archive. `plain` has runs
+only; `mixed` includes admissions, remote and collection rows; `reordered`
+puts the root first. Query the matching event root for mixed and reordered,
+an absent root for `miss` and `large` (one 100,000-line mixed archive beyond
+normal rotation). `reads` and `rchar` are Linux process `syscr` and `rchar`
+deltas including RPC, not physical disk I/O. `rss` is sampled peak bytes,
+CPU uses 10 ms ticks. Nearest-rank p95 is the maximum here.
+
 [Workspace probes](pi-worktree.jsonl) compare `f65c351f05a9` with
 `f83d0dca0ace` over real Pi RPC with loopback replies, fake workers and
 release cores, four alternating pairs per condition. `git`, `trees` and
