@@ -1891,6 +1891,22 @@ fallback cases per build. Ten uninterrupted controls per build also kept
 the same totals. All readings survived two restarts. This protects retained
 receipts, not losses before either write or an in-flight spending cap.
 
+A separate [read during verification](evidence/unsettled-check.jsonl)
+found that the budget already counted a reported attempt while the CLI and
+RPC left it out until the terminal record. On `2f0d641badde`, 0/16 live
+readings included the 10 input and 5 output tokens. On `8b8260c1c801`,
+16/16 included them and marked the result partial. Both builds retained
+those counts after controller loss and two restarts. No excess starts.
+The median/p95 RPC time during verification rose from 1.150/1.408 to
+1.208/1.501 ms. These are local debug builds and fake providers.
+
+[Mixed-ledger readings](evidence/unsettled-mixed.jsonl) matched the
+observed totals in 4/36 → 36/36 cases, including reordered rows, duplicate
+receipts, credit-only attempts and overflow. A missing attempt is not zero.
+The paired grader withholds a final total while any attempt has no terminal
+record, even if the reported amounts match. This change does not estimate
+a running model's unreported usage.
+
 [First admission refusals](evidence/budget-refusal.jsonl) previously
 appeared as missing token reports. In 16 refusals after a main reply or
 another worker, the new core recorded 16 decisions and no missing reports.

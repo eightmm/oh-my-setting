@@ -681,6 +681,28 @@ a retained subtotal, not the trial total. `checks` are direct foreground
 observations only, independent of the fixture grade. Neither OMS build
 recorded the reason for non-dispatch separately from an ordinary limit.
 
+[Before and after verification](unsettled-check.jsonl) compares debug builds
+`2f0d641badde` and `8b8260c1c801` with fake providers and a 15-token limit.
+Eight repetitions alternating the order per fixture. For `verify` and
+`fallback`, check the marker from the isolated verification command and the
+attempt on disk. Compare `usage.summary` to the separate `status --usage
+--request ID --json` before stopping the identified fixture controller. `live`
+is that pre-stop subtotal and `unsettled` is the presence of the new field.
+`finished` has no pre-stop read. Check totals twice after reopening, then try
+a new worker. `live_ms` and `summary_ms` time the live and second reopened
+summary RPCs, not verification or inference.
+
+[Mixed receipts](unsettled-mixed.jsonl) use the same binaries, four pairs
+per case. Record one main turn (100 input including 19 cache reads, 2 output)
+and two fake Codex runs (10/5 each). Withhold the second terminal except in
+`terminal`. Replay a duplicate, a new retry, a missing or credit-only report,
+an incomplete output side or an overflowing input sum. `rotated` splits the
+records across both retained files with no discard. Reverse the row order on
+odd repetitions. Require RPC/CLI agreement, unchanged ended-worker subtotal
+and explicit partial indication on the revised build. `matched` compares the
+reported input, output, credits and missing count against the known receipts.
+Median/p95 RPC ms: 1.153/1.275 → 1.166/1.280. No model calls.
+
 [Recovered attempts](recovered-attempt.jsonl) compares `ec2726313b78`
 with `67764f17fe80`. Each of ten alternating debug CLI pairs used three
 fresh temporary homes and real Git worktrees per arm. `verify` and

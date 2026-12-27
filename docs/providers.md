@@ -520,7 +520,12 @@ current request. A successful save then starts its own accounting record;
 it doesn't guess an owner from the last session. A cancelled compaction
 creates none. An automatic cut without a known request stays unattributed.
 
-`main_and_workers` includes main, compaction and ended worker reports.
+`main_and_workers` includes main, compaction and ended worker reports, plus
+retained attempts that have no terminal run yet. When present, the latter
+also appear in `unsettled_attempts`. The total is then **partial**, for
+example while a worker's patch is being checked. Do not add these attempts
+again. Once a terminal record appears, the reconciled worker report replaces
+its attempts. `worker` and `workers` still describe ended workers only.
 `initial_main` and `later_main` split the measured `main` turns by Pi's
 explicit first-reply marker. They are not additional costs. On older records
 and ambiguous first markers, `turns_without_position` counts unclassified
