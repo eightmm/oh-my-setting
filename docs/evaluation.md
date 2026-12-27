@@ -1516,6 +1516,12 @@ after searching for a reminder. We counted both misses even though a tool
 might not be necessary in an empty history. We stopped before the remaining
 14 pairs: 20/21 was no longer possible. The projection was not adopted.
 
+An experiment [giving the local time on schedule discovery](evidence/discovery-clock.jsonl)
+(`b050577f22c2`) also stopped at 5/7 per arm on a new first block.
+Both missed the goal and the reminder. Requests fell from 13 to 12,
+input from 36,887 to 32,952, but input outside cache reads **rose**
+from 22,339 to 23,698. We did not ship that projection.
+
 A [delayed-core test](evidence/late-bash.csv) on Pi 1.10 and 1.12 found
 another way to change the prefix. On `f65c351f05a9` a late reply added the
 bash background parameter between two reads, without its waiting rules.
@@ -1616,6 +1622,22 @@ expected files, with one OMS command and unrelated settings and state intact.
 A separate fake registration changed both the alias and extension before
 failing. Rollback used to overwrite those edits; it now leaves recovery copies.
 No user installation, provider login or running service was changed.
+
+### What a discarded remote observation costs
+
+A request may lose a remote allocation or collection receipt even when
+no turn or worker for it leaves the ledger. Those roots were missing from
+`rotated-roots`. After rotation and restart the request now reports the
+loss; it does not invent the missing time or discard surviving observations.
+A configured request budget refuses new starts on known loss.
+
+In the [release replay](evidence/remote-loss.jsonl), all 17,189 allocation
+roots, 16,384 collection roots and 5,638 mixed roots were marked, up from
+zero. This costs time under the append lock. With a full prior index the
+mixed median rose from 13.9 to 41.1 ms. Packing IDs helped most medians in a
+separate comparison, but on one pinned CPU the mixed empty-index median
+went from 11.9 to 12.4 ms and peak RSS rose in **all six** cases. We kept
+the correctness fix, not the packing experiment.
 
 ### A queued account and a free controller slot
 
@@ -1826,6 +1848,22 @@ put the 10k global median at 241.5 → 77.2 ms and sampled peak RSS at
 separate trace at 10k counted 10,001 openat and 10,000 statx on each side.
 The optimization bounds retained records, not disk reads. Project filtering
 still precedes truncation. This is not a full terminal, HUD or GPU test.
+
+### External edits during a tool call
+
+A memory lookup, schedule listing or team comparison does not edit the
+original project. OMS no longer takes undo or HUD snapshots for those
+tools. A subsequent edit still takes its own snapshot. This does not
+separate simultaneous user edits from arbitrary shell commands.
+
+[Pi on 20k and 100k files](evidence/pi-worktree.jsonl) put an external
+edit in undo 112/112 times before, 0/112 after. With 100k clean files on
+Pi 1.10, median schedule time fell from 811 to 384 ms and Git calls from
+22 to zero. A memory lookup still made one Git call. Background jobs on
+the same tree made six trees both ways; three equal-tree diffs went away,
+but Pi 1.10 median time **rose** from 1,410 to 1,551 ms. On Pi 1.12 it fell
+from 1,823 to 1,665 ms. This is a comparison to the round start, not a
+speed claim for an individual change.
 
 ### Looking up the branch for GitHub
 

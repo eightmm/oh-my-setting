@@ -681,6 +681,33 @@ measure --meta out/local/report.json -- ./measure.sh
 oms --json bench reproduction --baseline "$ID" --candidate "$LOCAL" --target exact=min:1
 ```
 
+## During checkout, model calls and ledger rotation
+
+[Ledger rotation](remote-loss.jsonl) times `usage.turn` with `defer_budget`
+in release servers. Synthetic remote-only, collection-only or mixed (three
+rows per root except the tail) archives nearly filled 2 MiB. We rotated
+with either no index or 63,550 prior IDs, compared exact retained order
+and checked first and last roots and the new root separately. Four warmups,
+31 alternating pairs per case, nearest-rank p95. `loss` compares `5088a7ab011e`
+with `8f864bc33725`. `pack` and `pinned` compare that fix with a discarded
+layout (`abd38fbbaf55`), unpinned and on CPU 0 respectively. Compare only
+within a series. No remote or provider calls.
+
+[Workspace probes](pi-worktree.jsonl) compare `f65c351f05a9` with
+`f83d0dca0ace` over real Pi RPC with loopback replies, fake workers and
+release cores, four alternating pairs per condition. `git`, `trees` and
+`diffs` are distinct counts observed per trial, not totals. We measured
+through settlement, including extension and job work but not the separate
+history query. That query checked whether undo attributed an external edit
+to a project-neutral turn. Jobs instead ran a harmless background command
+without an external edit. Schedule and job covered all five states; memory
+and two independent answers ran in clean checkouts only. We checked HEAD,
+index and worktree separately. Four repeats are not a tail estimate.
+
+[Clock](discovery-clock.jsonl) is a stopped Astra selection test with the
+same search-only guard, seven new paired prompts and no execution of the
+proposed action. `input` includes `cached` and `write`. Not a B8 sample.
+
 ## Refused work and checkout boundaries
 
 With `OMS_DEPTH=1` and the default depth limit, requesting two independent
