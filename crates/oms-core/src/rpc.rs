@@ -41,6 +41,7 @@ pub const METHODS: &[&str] = &[
     "agent.group",
     "projects.overview",
     "usage.turn",
+    "usage.budget",
     "usage.summary",
     "job.start",
     "workspace.changes",
@@ -634,6 +635,7 @@ impl Server {
             // Older protocol 6 cores reject extra fields on usage.turn.
             "turn_origin": true,
             "turn_position": true,
+            "meter_before_workers": manager.cfg.limits.request.tokens.is_some() || manager.cfg.limits.request.seconds.is_some(),
             "accounts_only": true,
             "route_pages": true,
             "paid_approval_minutes": manager.cfg.billing.paid_approval_minutes,
@@ -874,6 +876,16 @@ impl Server {
                 let store = manager.store.clone();
                 let limits = manager.cfg.limits.request;
                 blocking(move || crate::usage::request::turn(&store, p, limits)).await?
+            }
+            "usage.budget" => {
+                let p: Id = parse(params)?;
+                let store = manager.store.clone();
+                let limits = manager.cfg.limits.request;
+                blocking(move || {
+                    let budget = crate::usage::request::budget(&store, &p.id, limits)?;
+                    Ok(json!({"budget": budget}))
+                })
+                .await?
             }
             "usage.summary" => {
                 let p: UsageAsk = parse(params)?;

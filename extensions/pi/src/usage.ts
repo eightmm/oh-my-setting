@@ -22,6 +22,7 @@ export function meter(pi: ExtensionAPI, core: Core) {
 	let started: number | undefined;
 	let fromResult = false;
 	let compact: number | undefined;
+	let early: { root: string; entry: string; recorded: Promise<boolean> } | undefined;
 	let warned = false;
 	let budget: string | undefined;
 	let answered = false;
@@ -63,19 +64,20 @@ export function meter(pi: ExtensionAPI, core: Core) {
 		}
 	});
 	async function send(ctx: ExtensionContext, entry: string, from: number | undefined, compaction: boolean,
-		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number }) {
+		model: string, usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number }, deferBudget?: boolean) {
 		const request_root = root();
 		// Advance even if this turn cannot be recorded. Never promote a later
 		// reply to first just because negotiation or the first write failed.
 		const position = initial;
 		if (!compaction) initial = false;
-		if (!request_root || !entry) return;
+		if (!request_root || !entry) return false;
 		const id = createHash("sha256").update(ctx.sessionManager.getSessionId()).update(":").update(entry).digest("hex").slice(0, 32);
 		const finished_ms = Date.now();
 		const saved = await within(750, core.call("usage.turn", {
 			request_root, id, model, compaction, started_ms: from ?? finished_ms, finished_ms,
 			from_result: core.turnOrigin && !compaction ? fromResult : undefined,
 			initial: core.turnPosition && !compaction ? position : undefined,
+			defer_budget: deferBudget,
 			usage: usage && { input: usage.input, output: usage.output, cacheRead: usage.cacheRead, cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens },
 		}));
 		if (root() === request_root) budget = saved?.budget;
@@ -83,27 +85,66 @@ export function meter(pi: ExtensionAPI, core: Core) {
 			warned = true;
 			ctx.ui.notify("OMS could not confirm the request's usage record. Totals may be incomplete.", "warning");
 		}
+		return saved?.recorded === true;
+	}
+	// Pi persists the assistant before tools execute, but turn_end follows
+	// *all* the tools. Share one write across parallel worker requests.
+	async function beforeWorker(ctx: ExtensionContext, call: string, original: string | undefined) {
+		// turn_start bounds its wait so ordinary replies can proceed. A start
+		// already needs the connection: finish negotiating before taking its ID.
+		const request = original ?? current;
+		if (request) {
+			await core.policy();
+			if (!core.started) throw new Error(core.problem ?? "No worker started: OMS is unavailable.");
+		}
+		const owner = root();
+		if (request !== current || (original && original !== owner)) throw new Error("No worker started: the request changed.");
+		if (!core.meterBeforeWorkers || !owner) return owner;
+		if (!early) {
+			const session = ctx.sessionManager;
+			let entry = session.getLeafEntry();
+			// Earlier tools in the reply may have finished or saved metadata.
+			for (let i = 0; i < 512 && entry?.parentId; i++) {
+				if (entry.type !== "custom" && !(entry.type === "message" && entry.message.role === "toolResult")) break;
+				entry = session.getEntry(entry.parentId);
+			}
+			const m = entry?.type === "message" ? entry.message : undefined;
+			// Nested calls use their parent's id followed by / and a number.
+			if (!entry || m?.role !== "assistant" || !m.content.some(p => p.type === "toolCall" && (p.id === call || call.startsWith(`${p.id}/`))))
+				throw new Error("No worker started: cannot identify the requesting reply for its budget.");
+			early = { root: owner, entry: entry.id, recorded: send(ctx, entry.id, started, false, `${m.provider}/${m.model}`, m.usage, true) };
+		}
+		if (early.root !== owner || !await early.recorded || root() !== owner)
+			throw new Error("No worker started: could not confirm usage for this request.");
+		return owner;
 	}
 	pi.on("turn_start", async ({ timestamp }) => {
+		early = undefined;
 		started = timestamp;
 		// Print mode and sessions without bash may not have negotiated usage.turn
 		// yet. Do it before even the first tool can spend this request's budget.
 		if (current && (!core.started || core.protocol === undefined)) await within(750, core.policy());
 	});
-	pi.on("turn_end", ({ messageEntryId, message, outcome, toolResults }, ctx) => {
+	pi.on("turn_end", async ({ messageEntryId, message, outcome, toolResults }, ctx) => {
 		answered = outcome === "completed" && !toolResults.length && message.role === "assistant" && message.stopReason === "stop";
-		if (message.role === "assistant") return send(ctx, messageEntryId, started, false, `${message.provider}/${message.model}`, message.usage);
+		const sent = early;
+		early = undefined;
+		if (sent && sent.entry === messageEntryId) {
+			if (sent.root !== root() || !await sent.recorded) return;
+			const left = await within(750, core.call("usage.budget", { id: sent.root }));
+			if (sent.root === root()) budget = left?.budget ?? undefined;
+		} else if (message.role === "assistant") await send(ctx, messageEntryId, started, false, `${message.provider}/${message.model}`, message.usage);
 	});
 	pi.on("session_before_compact", () => { compact = Date.now(); });
 	pi.on("session_compact_failed", () => { compact = undefined; });
-	pi.on("session_compact", ({ compactionEntry }, ctx) => {
+	pi.on("session_compact", async ({ compactionEntry }, ctx) => {
 		const start = compact;
 		compact = undefined;
 		const saved = savedCompaction(ctx, compactionEntry);
-		if (saved) return send(ctx, saved.id, start, true, "", saved.usage);
+		if (saved) await send(ctx, saved.id, start, true, "", saved.usage);
 	});
 	return {
-		root,
+		root, beforeWorker,
 		budget: () => budget,
 		recent: () => core.requestUsage ? previous ?? current : undefined,
 		inherit: (id: string) => { current = id; initial = false; },

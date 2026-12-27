@@ -19,28 +19,30 @@ use std::{
 const ROTATED: &str = "rotated-roots";
 const KEEP: usize = super::MOST_BYTES as usize / 33;
 
-fn rotated(path: &Path) -> io::Result<String> {
+/// Check every fixed-width record, even after finding the requested ID.
+/// The caller must discard observations if any later record is malformed.
+fn rotated(path: &Path, mut visit: impl FnMut(&[u8])) -> io::Result<()> {
     let (file, len) = match super::ledger(path, super::OFlags::RDONLY) {
         Ok(found) => found,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let mut ids = String::new();
-    file.take(super::MOST_BYTES + 1).read_to_string(&mut ids)?;
-    let (rows, tail) = ids.as_bytes().as_chunks::<33>();
-    if len > super::MOST_BYTES
-        || ids.len() as u64 != len
-        || !tail.is_empty()
-        || !rows
-            .iter()
-            .all(|row| row[32] == b'\n' && row[..32].iter().all(u8::is_ascii_hexdigit))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "invalid rotated request IDs",
-        ));
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid rotated request IDs");
+    if len > super::MOST_BYTES || !len.is_multiple_of(33) {
+        return Err(invalid());
     }
-    Ok(ids)
+    let mut ids = Vec::with_capacity(len as usize + 1);
+    file.take(len + 1).read_to_end(&mut ids)?;
+    if ids.len() as u64 != len {
+        return Err(invalid());
+    }
+    for row in ids.as_chunks::<33>().0 {
+        if row[32] != b'\n' || !row[..32].iter().all(u8::is_ascii_hexdigit) {
+            return Err(invalid());
+        }
+        visit(&row[..32]);
+    }
+    Ok(())
 }
 
 /// Under the append lock, publish the loss before replacing the archive.
@@ -63,7 +65,7 @@ pub(super) fn before_discard(archive: &Path) -> io::Result<()> {
         };
         if let Some(id) = id
             && validate(&id).is_ok()
-            && lost.insert(id.clone())
+            && lost.insert(id.as_bytes().to_vec())
         {
             order.push(id);
         }
@@ -75,27 +77,25 @@ pub(super) fn before_discard(archive: &Path) -> io::Result<()> {
         return Ok(());
     }
     let path = archive.with_file_name(ROTATED);
-    let old = match rotated(&path) {
-        Ok(ids) => ids,
+    let mut ids = Vec::new();
+    match rotated(&path, |id| {
+        if !lost.contains(id) {
+            ids.extend_from_slice(id);
+            ids.push(b'\n');
+        }
+    }) {
+        Ok(()) => {}
         // Invalid contents already block budgeted starts. Leave the file
         // untouched for diagnosis but don't stall unrelated usage writes.
         Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(()),
         Err(e) => return Err(e),
     };
-    let mut ids = String::new();
-    for id in old
-        .lines()
-        .filter(|id| !lost.contains(*id))
-        .chain(order.iter().map(String::as_str))
-    {
-        ids.push_str(id);
-        ids.push('\n');
+    for id in order {
+        ids.extend_from_slice(id.as_bytes());
+        ids.push(b'\n');
     }
-    crate::store::write_atomic(
-        &path,
-        &ids.as_bytes()[ids.len().saturating_sub(KEEP * 33)..],
-    )
-    .map_err(io::Error::other)
+    crate::store::write_atomic(&path, &ids[ids.len().saturating_sub(KEEP * 33)..])
+        .map_err(io::Error::other)
 }
 
 const INCOMPLETE: &str = "Request budget unavailable: earlier usage rotated out. No new starts.";
@@ -121,6 +121,8 @@ pub(crate) struct Observation {
     compaction: bool,
     from_result: Option<bool>,
     initial: Option<bool>,
+    #[serde(default)]
+    defer_budget: bool,
     usage: Option<serde_json::Value>,
 }
 
@@ -179,15 +181,28 @@ pub(crate) fn turn(
     let root = row.request_root.clone();
     let recorded = record(store, &Row::Turn(row));
     let mut response = serde_json::json!({"recorded":recorded});
-    if recorded && limits != RequestLimits::default() {
-        let summary = read(store, &root)?;
-        response["budget"] = serde_json::json!(if summary.rotated {
-            INCOMPLETE.to_owned()
-        } else {
-            summary.remaining(limits).text()
-        });
+    if recorded
+        && !input.defer_budget
+        && let Some(text) = budget(store, &root, limits)?
+    {
+        response["budget"] = text.into();
     }
     Ok(response)
+}
+
+/// Pi can record the assistant reply before its workers start, then ask
+/// what remains after the tools finish. No second usage row is needed.
+pub(crate) fn budget(store: &Store, root: &str, limits: RequestLimits) -> Result<Option<String>> {
+    if limits == RequestLimits::default() {
+        validate(root)?;
+        return Ok(None);
+    }
+    let summary = read(store, root)?;
+    Ok(Some(if summary.rotated {
+        INCOMPLETE.to_owned()
+    } else {
+        summary.remaining(limits).text()
+    }))
 }
 
 /// A single terminal Slurm task; a requeued array member gets a new submit time.
@@ -497,11 +512,11 @@ pub fn read(store: &Store, root: &str) -> Result<Summary> {
     let (job_execution_seconds, jobs_missing_execution_seconds) =
         measured(jobs.map(|r| r.finished.checked_sub(r.started?)?.try_into().ok()));
     let (pi_total_tokens, pi_missing_totals) = measured(turns.values().map(|t| t.pi_total));
+    let mut lost = false;
+    rotated(&place(store, ROTATED), |id| lost |= id == root.as_bytes())?;
     let mut summary = Summary {
         request_root: root.into(),
-        rotated: rotated(&place(store, ROTATED))?
-            .lines()
-            .any(|id| id == root),
+        rotated: lost,
         pi_total_tokens,
         pi_missing_totals,
         remote_runs: remote.len(),

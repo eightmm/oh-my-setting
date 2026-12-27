@@ -822,8 +822,9 @@ export interface Methods {
 	/** Each benchmark of the project here in a line: runs and the last record; empty without any. */
 	"bench.recent": [{ cwd: string }, { text: string }];
 	/** Runs that ended and plan readings, from OMS's ledger, which outlives the runs; `text` for a reader. */
+	"usage.budget": [{ id: string }, { budget: string | null }];
 	"usage.turn": [
-		{ request_root: string; id: string; started_ms: number; finished_ms: number; model: string; compaction: boolean; from_result?: boolean; initial?: boolean;
+		{ request_root: string; id: string; started_ms: number; finished_ms: number; model: string; compaction: boolean; from_result?: boolean; initial?: boolean; defer_budget?: boolean;
 			usage?: { input: number; output: number; cacheRead: number; cacheWrite: number; totalTokens?: number } },
 		{ recorded: boolean; budget?: string },
 	];

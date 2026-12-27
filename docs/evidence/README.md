@@ -311,6 +311,15 @@ CLI. Each turn was submitted twice with one ID; the measurements are request
 subtotals after restart. `correct` compares both input and output to the case
 oracle. Read the integer boundary values with a lossless JSON parser.
 
+[Before-worker accounting](turn-admission.jsonl) uses real Pi RPC with a
+loopback model reporting 90 prompt and 10 completion tokens each time, fake
+workers, and matching debug builds. Two Pi versions × four scenarios × three
+repeats × two arms. Order reverses on the middle repeat. `charged_before_start`
+means the requesting turn precedes every worker ledger entry. Each trial
+checked a single request root, unique turn IDs, the initial marker, token
+counts and actual fake invocations. The final assistant reply is included;
+`settled_ms` is diagnostic, not a production latency comparison.
+
 [Admission timing](reserve.jsonl) directly times `request::reserve` in an
 isolated release test harness added to each source archive, not a live CLI.
 Per condition and build: four warmups and 31 timed fresh request IDs. A first
@@ -323,6 +332,13 @@ not a session log. `mixed` and `reordered` have 6,800 synthetic rows per file;
 `large` is a deliberately oversized archive. `loss-index` starts with 63,550
 unrelated rotated IDs, ignored by the older build. Row and byte counts exclude
 the index and new reservations. The first build alternates by condition.
+
+[Marker validation](marker-validation.jsonl) compares release `446dda3adcb0`
+and `f5ab58010f55` on identical ledgers and ID files. Each block alternates
+build order, with four warmups then 41 retained samples per arm and condition.
+The table in the evaluation pools the two blocks. Times are milliseconds;
+RSS is sampled process peak in bytes. Each forced discard checked marker
+order, uniqueness, count and a subsequent `rotated` response. No models ran.
 
 [Transcript reads](transcript-rpc.jsonl) replay the old and new Pi sequences
 on the same `f65c351f05a9` release server, with fake workers and no inference.

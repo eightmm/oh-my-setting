@@ -176,6 +176,7 @@ fn every_method_and_notification_keeps_its_contract() {
             "usage.turn",
             json!({"request_root": "a".repeat(32), "id":"b".repeat(32), "started_ms":1, "finished_ms":2,"model":"p/m"}),
         ),
+        ("usage.budget", json!({"id": "1".repeat(32)})),
         ("usage.summary", json!({"by": "model"})),
     ] {
         let reply = c.call(method, params).unwrap();
@@ -187,6 +188,11 @@ fn every_method_and_notification_keeps_its_contract() {
         if method == "initialize" {
             assert_eq!(reply["accounts_only"], true);
             assert_eq!(reply["route_pages"], true);
+            assert_eq!(reply["meter_before_workers"], false);
+        }
+        if method == "usage.budget" {
+            assert!(reply["budget"].is_null());
+            assert!(c.call(method, json!({"id":"not-a-request"})).is_err());
         }
         if method == "providers.list" {
             assert_eq!(keys(&reply["providers"][0]), names(&contract["provider"]));
@@ -852,6 +858,17 @@ fn rotating_past_a_live_admission_cannot_reopen_its_budget() {
         rig.read(index),
         format!("{}\n{}\n", "a".repeat(32), "c".repeat(32))
     );
+    // Even a match in the first record cannot hide a malformed later ID.
+    for bad in [
+        format!("{}\n", "x".repeat(32)),
+        format!("{} ", "1".repeat(32)),
+    ] {
+        rig.put(index, &format!("{}\n{bad}", "a".repeat(32)));
+        assert!(
+            b.call("usage.summary", json!({"request_root":"a".repeat(32)}))
+                .is_err()
+        );
+    }
     rig.put(index, "torn");
     let denied = b.finish("not readable", json!({"request_root":"d".repeat(32)}));
     assert_ne!(denied["status"], "succeeded");
