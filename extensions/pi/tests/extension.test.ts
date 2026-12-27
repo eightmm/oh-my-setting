@@ -57,6 +57,20 @@ run("loading starts no process and says nothing", async (r) => {
 	assert.throws(() => readFileSync(join(r.home, "calls")), "not even a probe ran");
 });
 
+run("a main model switch rechecks the endpoint even under the same login", async (r) => {
+	const plan = r.ctx.model;
+	const next = { ...plan, id: "other", baseUrl: "http://chatgpt.com/backend-api" };
+	for (const model of [plan, next, plan]) {
+		r.ctx.model = model;
+		await r.emit("model_select", { model });
+		const stopped = model === next;
+		assert.equal((await r.emit("input", { text: "question", source: "rpc" }))?.action === "handled", stopped);
+		assert.equal((await r.emit("cache_warming_decision"))?.action === "stop", stopped);
+	}
+	assert.ok(r.notes.some(note => note.includes("unknown billing")));
+	assert.equal(r.calls().length, 0);
+});
+
 run("a missing core is a clear tool error, not a crash", async (r) => {
 	await assert.rejects(r.tool("oms_status", {}), /OMS core not found .* Pi works without it/);
 	await r.command("agents");

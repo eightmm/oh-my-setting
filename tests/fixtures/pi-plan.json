@@ -1,0 +1,17 @@
+[
+  ["https://chatgpt.com/backend-api", true],
+  ["https://api.chatgpt.com/route?x=1", true],
+  ["https://api-2.chatgpt.com", true],
+  ["http://chatgpt.com/backend-api", false],
+  ["https://chatgpt.com:8443/backend-api", false],
+  ["https://chatgpt.com:443/backend-api", false],
+  ["https://chatgpt.com.example.invalid/", false],
+  ["https://example.invalid/chatgpt.com", false],
+  ["https://example.invalid\\.chatgpt.com/", false],
+  ["https://api..chatgpt.com/", false],
+  ["https://.chatgpt.com/", false],
+  ["https://%63hatgpt.com/", false],
+  ["https://chatgpt.com/route\\more", false],
+  ["https://chatgpt.com/route with spaces", false],
+  ["https://chatgpt.com./", false]
+]

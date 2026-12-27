@@ -34,13 +34,18 @@ export function inspect(ctx: Pick<ExtensionContext, "model" | "modelRegistry">):
 		model: clean(`${provider}/${model.id}`), provider, billing, why: clean(why),
 	});
 	if ((model.api as string) === "pi-virtual") return as("unknown_billing", "a virtual model can use any provider");
+	// URL normalizes ambiguous spellings, including backslashes, short IPs
+	// and default ports. Compare the original authority before trusting it.
 	let host = "";
-	try {
-		host = new URL(model.baseUrl).hostname;
-	} catch {
-		// Left empty, so it matches no plan below.
+	const raw = /^(https?):\/\/([^/?#]+)/.exec(model.baseUrl);
+	if (raw && !/[\\\s\p{Cc}]/u.test(model.baseUrl)) {
+		const url = URL.parse(model.baseUrl);
+		const authority = raw[2]!;
+		if (url && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && authority.toLowerCase().replace(/:\d+$/, "") === url.hostname)
+			return as("local", "runs on this machine");
+		if (raw[1] === "https" && authority === url?.hostname && authority.length <= 253 &&
+			authority.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) host = authority;
 	}
-	if (["localhost", "127.0.0.1", "[::1]"].includes(host)) return as("local", "runs on this machine");
 	if (registry.isUsingOAuth(model)) {
 		if (provider === "anthropic") return as("verified_metered", "Anthropic bills a Claude login in Pi per token");
 		if (provider === "openai")

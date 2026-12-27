@@ -1184,10 +1184,27 @@ fn listed(answer: &[u8]) -> std::result::Result<Vec<String>, String> {
 
 /// Whether a URL is on `host` or below it, over TLS.
 fn is_at(url: &str, host: &str) -> bool {
-    let rest = url.strip_prefix("https://").unwrap_or_default();
-    let name = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    name.strip_suffix(host)
-        .is_some_and(|sub| sub.is_empty() || sub.ends_with('.') && !sub.contains(['@', ':']))
+    let Some(endpoint) = address(url) else {
+        return false;
+    };
+    // Require the advertised HTTPS authority itself, not a spelling that
+    // a URL parser may repair, strip a port from or interpret as a path.
+    let name = endpoint.host.as_str();
+    endpoint.tls
+        && url
+            .strip_prefix("https://")
+            .and_then(|s| s.split(['/', '?', '#']).next())
+            == Some(name)
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+        && name
+            .strip_suffix(host)
+            .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
 }
 
 /// The levels a model really has. In Pi's map null means unsupported, a missing
