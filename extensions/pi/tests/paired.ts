@@ -224,12 +224,15 @@ export class Trial {
 			if (toolName === "bash" && typeof args?.command === "string") {
 				const test = directTest(args.command);
 				const forecast = this.forecastTrial && /^node[ \t]+(?:\.\/)?forecast\.mjs$/.test(args.command.trim());
-				if ((test || forecast) && args.background === true && typeof event.toolCallId === "string") {
+				// The start event can precede Pi's boolean coercion ("true"/1,
+				// "false"/0). A launch still needs the returned ID and saved job.
+				const background = args.background && args.background !== "false";
+				if ((test || forecast) && background && typeof event.toolCallId === "string") {
 					assert.ok(!this.background.has(event.toolCallId), "duplicate background check id");
 					this.background.set(event.toolCallId, { requestedMs: ms, kind: test ? "test" : "forecast", full: rootSuite(args.command),
 						digest: this.repo ? hash(pilotCommand(this.repo, process.execPath, args.command)) : null });
 				}
-				if (test && !args.background && typeof event.toolCallId === "string") {
+				if (test && !background && typeof event.toolCallId === "string") {
 					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms, full: rootSuite(args.command)});
 				} else if (/\bnode\s+--test\b/.test(args.command)) this.otherTestMentions++;
 			}

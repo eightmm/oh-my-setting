@@ -569,7 +569,7 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		const green = "ℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 7.44\n";
 		let seq = 0;
 		let before: string | null;
-		const start = (command: string, background = false) => {
+		const start = (command: string, background: boolean | number | string = false) => {
 			before = testTree(dir);
 			trial.observe({ type: "tool_execution_start", toolCallId: String(++seq), toolName: "bash", args: {command, background} }, seq * 10);
 		};
@@ -611,6 +611,10 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		assert.equal(trial.suite([job]).verifiedMs, null, "the integration check preceded delivery");
 		start("node --test"); end(green, 0);
 		assert.equal(trial.suite([job]).verifiedMs, seq * 10 + 1);
+		for (const background of [0, "false"]) {
+			start("node --test", background); end(green, 0);
+			assert.equal(trial.suite([job]).verifiedMs, seq * 10 + 1);
+		}
 		for (const other of [{task: "echo node --test"}, {id: "r2"}, {action: "ask" as const}, {status: "running" as const}, {finished_at: null}]) {
 			const changed = trial.suite([{...job, ...other}]);
 			assert.equal(changed.background.at(-1)?.passed, null);
@@ -619,6 +623,13 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		assert.equal(trial.suite([{...job, summary: "0 tests"}]).background.at(-1)?.passed, null);
 		assert.equal(trial.suite([{...job, exit_code: 1}]).background.at(-1)?.passed, null);
 		assert.ok(!JSON.stringify(trial.suite([job])).includes(dir));
+		for (const background of ["true", 1]) {
+			const count = trial.suite([job]).backgroundRequests;
+			start("node --test", background); end(`Started in the background: r${seq}. Pending.`);
+			assert.equal(trial.suite([job]).backgroundRequests, count + 1);
+			start("node --test"); end(green, 0);
+			assert.equal(trial.suite([job]).verifiedMs, null);
+		}
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
