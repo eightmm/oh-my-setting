@@ -604,6 +604,28 @@ warm-ups. `prior_lookups` and `after_jump` count calls to a stubbed recall
 RPC before and after a real branch jump and `session_tree` event. Checked
 that only one new offer appeared. No user notes, model or network.
 
+## Saved cut lookup
+
+[Lookup](cut-lookup.csv): Pi 1.10.0 and 1.12.0 `SessionManager.inMemory`,
+two equal summaries with different usage separated by `entries` custom
+records. Return the first event to `savedCompaction` with the second cut
+at the leaf or under 2, 512 or 513 custom records or one user message.
+`accepted` means the second cut, never the first. `visits` counts getEntry
+calls, `branches` counts whole-branch reads. µs per lookup, one warmup then
+12 alternating pairs; sub-µs timings are noisy. The old lookup accepted
+the earlier cut across the message; the new one withholds it. Regression:
+`node --test --test-name-pattern='a saved cut never' tests/runs.test.ts`.
+
+[Threshold](cut-limit.csv): real Pi RPC on both versions with scripted
+local replies and a fake Codex. Compare the same two extensions on one
+`4c5af7c775c1` debug controller build (Rust unchanged). Switch the model
+window from 131,072 to 65,536 after a 52,017-token reply; an earlier hook
+appends `n` custom entries at `session_compact`. Three pairs at each depth.
+Time from next prompt through settled in ms includes the worker if started.
+The 900-token admission threshold allows a 317-token cut and first reply.
+Check the independent CLI, fake starts and distinct ledger records. Blank
+`cut` means unconfirmed, not free. No live model or private session.
+
 ## Receipts at session boundaries
 
 [Live automatic cuts](threshold-live.jsonl) used synthetic RPC session files,
