@@ -1034,8 +1034,11 @@ above `[local] workers`, or KV cache at least 95% full can send an automatic
 choice to the next eligible route. Before switching for queue or KV pressure,
 OMS waits 150 ms and looks once more. The worker cap still applies immediately.
 If the second look fails or omits a queue or KV reading, the first reading
-for that gauge stands for this decision. An explicit zero can clear a queue;
-a missing or stale sample cannot. Like `workers`, requests are counted for the
+for that gauge stands for this decision. The fresh reading must cover the
+same `engine` and `model_name` as each earlier pressure signal. An explicit
+zero can clear that queue; stale data or a zero from another engine cannot.
+This two-scrape check uses temporary fingerprints, not retained labels or
+a physical GPU identity. Like `workers`, requests are counted for the
 whole server: all its engines and models together, told apart by vLLM's `engine`
 and `model_name` labels alone. A repeated sample, or one that differs only in
 another label such as an exporter's `pid` or a `replica`, may be the same
