@@ -32,8 +32,11 @@ test("only a documented plan login at its own endpoint is a subscription", () =>
 		assert.equal(account.billing, expected ? "verified_subscription" : "unknown_billing", url);
 		assert.equal(allowed(account, strict), expected, url);
 	}
-	for (const url of ["ftp://localhost/", "http:127.0.0.1", "http://localhost\\\\other.test", "http://127.1/"]) {
-		assert.equal(allowed(look("local", url)!, strict), false, url);
+	const local = JSON.parse(readFileSync(new URL("../../../tests/fixtures/pi-loopback.json", import.meta.url), "utf8"));
+	for (const [url, expected] of local) {
+		const account = look("local", url)!;
+		assert.equal(account.billing === "local", expected, url);
+		assert.equal(allowed(account, strict), expected, url);
 	}
 	assert.equal(billing("github-copilot", "https://api.business.githubcopilot.com", { oauth: true }), "verified_subscription");
 	assert.equal(billing("openai-codex", "https://chatgpt.com.example.net/x", { oauth: true }), "unknown_billing");

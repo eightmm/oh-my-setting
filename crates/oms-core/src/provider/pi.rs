@@ -1329,14 +1329,24 @@ mod tests {
     #[test]
     fn where_an_endpoint_is_and_who_pays_for_it() {
         let own = ["gpu-box".to_string()];
+        let cases: Vec<(String, bool)> =
+            serde_json::from_str(include_str!("../../../../tests/fixtures/pi-loopback.json"))
+                .unwrap();
+        for (url, local) in cases {
+            assert_eq!(
+                location(&url, &own),
+                if local {
+                    Location::Local
+                } else {
+                    Location::Cloud
+                },
+                "{url}"
+            );
+        }
         for (url, at) in [
-            ("http://localhost:11434/v1", Location::Local),
-            ("http://127.0.0.1:8080", Location::Local),
-            ("http://[::1]:8080/v1", Location::Local),
             ("http://GPU-box:8000/v1", Location::Remote),
             ("http://user@gpu-box/v1", Location::Remote),
             ("https://gpu-box.evil.test/v1", Location::Cloud),
-            ("https://localhost.evil.test", Location::Cloud),
             ("", Location::Cloud),
             ("http://127.8.9.10:1/v1", Location::Local),
             // An IPv4 loopback address written inside IPv6 is this computer too.
@@ -1347,14 +1357,7 @@ mod tests {
             ("http://evil.test\\@127.0.0.1/v1", Location::Cloud),
             ("http://evil.test%2f@127.0.0.1/v1", Location::Local),
             ("http://127.0.0.1%2e/v1", Location::Cloud),
-            ("http://localhost./v1", Location::Cloud),
             ("http://gpu-box.:8000/v1", Location::Cloud),
-            ("http://[::1/v1", Location::Cloud),
-            ("http://127.0.0.1:99999/v1", Location::Cloud),
-            ("ftp://127.0.0.1/v1", Location::Cloud),
-            // Any address, not this computer by name: Pi may be told so, OMS is not.
-            ("http://0.0.0.0:8000/v1", Location::Cloud),
-            ("http://[::]:8000/v1", Location::Cloud),
         ] {
             assert_eq!(location(url, &own), at, "{url}");
         }

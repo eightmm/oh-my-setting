@@ -13,5 +13,9 @@
   ["https://%63hatgpt.com/", false],
   ["https://chatgpt.com/route\\more", false],
   ["https://chatgpt.com/route with spaces", false],
-  ["https://chatgpt.com./", false]
+  ["https://chatgpt.com./", false],
+  ["https://evilchatgpt.com/", false],
+  ["https://user@chatgpt.com/", false],
+  ["https://CHATGPT.COM/", false],
+  ["HTTPS://chatgpt.com/", false]
 ]

@@ -37,12 +37,14 @@ export function inspect(ctx: Pick<ExtensionContext, "model" | "modelRegistry">):
 	// URL normalizes ambiguous spellings, including backslashes, short IPs
 	// and default ports. Compare the original authority before trusting it.
 	let host = "";
-	const raw = /^(https?):\/\/([^/?#]+)/.exec(model.baseUrl);
+	const raw = /^(https?):\/\/([^/?#]+)/i.exec(model.baseUrl);
 	if (raw && !/[\\\s\p{Cc}]/u.test(model.baseUrl)) {
 		const url = URL.parse(model.baseUrl);
 		const authority = raw[2]!;
-		if (url && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) && authority.toLowerCase().replace(/:\d+$/, "") === url.hostname)
-			return as("local", "runs on this machine");
+		// A bracketed IPv6 literal can spell ::1 in long form. Do not
+		// accept shortened or non-decimal IPv4 via URL normalization.
+		if (url && /^(?:localhost|127\.0\.0\.1|\[[0-9a-f:.]+\])(?::\d*)?$/i.test(authority) &&
+			["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)) return as("local", "loopback endpoint");
 		if (raw[1] === "https" && authority === url?.hostname && authority.length <= 253 &&
 			authority.split(".").every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) host = authority;
 	}
