@@ -499,6 +499,27 @@ bilingual selection pairs. One timed-out candidate retains both requests
 but null usage. `calls` are proposals, not permission to run them: only
 search was allowed and no worker ran.
 
+## Rejected instructions and masked review rows
+
+[Steering](steering-rejection.jsonl) used the Pi extension test harness,
+debug core and fake CLIs. Six alternating pairs per case. Fake Claude
+waited at a gate after confirming one instruction. Under that call ID we
+repeated the original or changed its text. For Codex and agy a separate
+follow-up was expected. Released the gate, checked terminal notices,
+launch counts, continuation ID, read-only mode and the second prompt if
+started. `ms` measures the follow-up tool response, not task completion;
+`delivered` counts instructions on the first run, not understanding.
+
+[Review masks](review-separators.jsonl) used release CLI RPC, fake Codex
+and an injected `ls-files --others --exclude-standard` listing in disposable
+repositories. Nine alternating pairs per case. An artificial key header
+preceded another path, or a dummy six-character password value was masked.
+16,384 long paths expand by four bytes each, to exactly 32 MiB or one extra
+byte per path above that limit. `complete_lines` counts terminated entries.
+Missing stored size means no inventory and no provider invocation. `ms`
+spans submission to terminal response, `peak_bytes` is controller high-water
+RSS. No model, credential or user checkout was used.
+
 ## Review inputs during edits
 
 [Review screening](review-screen.jsonl) used two debug builds, real Git
