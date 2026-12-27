@@ -956,6 +956,24 @@ run("an empty compaction checkpoint does not inspect the workspace", async (r) =
 	} finally { calls.mock.restore(); }
 });
 
+run("only Pi file operations refresh a path during compaction, including nested calls", async (r) => {
+	const names = (dir: string) => Array.from({ length: 54 }, (_, i) => `${dir}/${i}`);
+	const read = new Set([...names("src"), "out/3"]), written = new Set(names("out").slice(0, 30)), edited = new Set(names("out").slice(25));
+	const op = (name: string, path: string) => ({ type: "toolCall", name, arguments: { path } });
+	const branchEntries = [
+		{ type: "message", message: { role: "assistant", content: [op("read", "src/1"), op("write", "out/1")] } },
+		{ type: "message", message: { role: "toolResult", nestedCalls: { calls: [op("read", "src/2"), op("edit", "out/2"), op("read", "out/3")] } } },
+		{ type: "message", message: { role: "assistant", content: [op("grep", "src/0"), op("ls", "out/25")] } },
+	];
+	await r.emit("session_before_compact", { preparation: { fileOps: { read, written, edited } }, branchEntries });
+	assert.equal(read.size, 50);
+	assert.equal(new Set([...written, ...edited]).size, 50);
+	assert.ok(read.has("src/1") && read.has("src/2") && !read.has("out/3"));
+	assert.ok(written.has("out/1") && written.has("out/2") && written.has("out/3"));
+	assert.ok(!read.has("src/0"), "grep must not revive an older read");
+	assert.ok(!written.has("out/25") && !edited.has("out/25"), "a directory listing is not a file operation");
+});
+
 run("only a successful Pi compaction bridges local goal state, once per projected summary", async (r) => {
 	await r.tool("oms_goal", { action: "set", objective: "keep the Korean notes", criteria: [{ text: "review" }], stop_when: "never upload" });
 	const messages = [{ role: "system", content: "unchanged" }, { role: "compactionSummary", summary: "Pi summary", timestamp: 42 }];

@@ -1532,6 +1532,15 @@ missed the same handoff and parallel review: **19/21**, below the gate.
 Search choices varied. We did not adopt this version (`5f6d99a69eb7`).
 It targets repeated results, not first-call cost.
 
+A [session-action index](evidence/discovery-index.jsonl) plus shorter
+receipts (`9258b6b53017`) passed the development set, 18/21 → 20/21, but
+fell from 20/21 to 19/21 on independently written prompts. Both asked for
+status instead of handing off once. The candidate also proposed three
+memory calls instead of one. Input on the latter set fell from 112,064 to
+81,782 (73,645 to 48,232 outside cache reads), with 39 calls to the model
+per arm. First input **rose** by 143 tokens across those 21 prompts.
+We rejected the change despite the aggregate savings.
+
 A [delayed-core test](evidence/late-bash.csv) on Pi 1.10 and 1.12 found
 another way to change the prefix. On `f65c351f05a9` a late reply added the
 bash background parameter between two reads, without its waiting rules.
@@ -1749,6 +1758,22 @@ request time on the matching run, including its group; actual outcome
 still comes from the run record. Historical trials below keep their original
 shell-return observations, not reconstructed start times or verified exits.
 
+### When a worker result reaches Pi
+
+Exit time alone cannot establish whether the main agent knew about a
+failure. The paired observer now records the first matching terminal result
+or completion notice and, separately, a successful verdict request whose
+value matches the final record. A subsequent lookup, a claimed verdict in
+text or applying the patch is not such a request. Worker rows also preserve
+the selected model if it differs from the reported one, and distinguish
+continuations, checks and groups. A delivery is **not** proof that a new
+choice followed from it.
+
+[Pi RPC replays](evidence/worker-receipt.jsonl) observed 12 successes and
+12 failures, equally split between tool responses and notices. Each of the
+12 explicit acceptances followed delivery. Scripted replies, fake workers,
+no measure of autonomous delegation.
+
 ## Repeated summaries and actual worker overlap (2026-12-27)
 
 On Pi 1.10, two compactions producing identical text reported the same
@@ -1792,6 +1817,21 @@ already included. No retry; no separate result-triggered turn. The ongoing
 turn's integration effort is not isolated. Total input grew even though this
 one incident finished sooner. **No joint productivity win.**
 
+### Which files count as recent
+
+A directory listing or grep could displace a recent file just by having a
+`path` argument. The compaction hook now scans backwards for Pi's file
+operations only, including nested calls, and stops once the two 50-file
+lists are determined. Imported paths without calls keep their prior order.
+
+In a [local replay](evidence/recent-private.jsonl) of two branches, both
+builds preserved the earlier summary bodies and selected the same files.
+With 24,027 entries, median hook time fell from 1.16 to 0.32 ms; with
+2,218 and no list to trim it was about 7 µs both ways. A [synthetic
+100k-entry branch](evidence/recent-cost.jsonl) with enough recent files
+fell from 8.39 ms to 11 µs. Neither test timed a model compaction. No
+private session text was sent to a model or saved with the measurements.
+
 ### Only inspect the workspace for a checkpoint that needs it
 
 The old 1.5-second timeout discarded even a known goal and stop rule if Git
@@ -1823,6 +1863,17 @@ With an ignored file, median launch-through-result time went from 196.059 to
 207.903 ms; the prompt fell from 664 to 655 bytes. With conversion the
 prompt fell to 540 bytes but p95 grew from 236.922 to 238.056 ms. The earlier
 live citation result is unchanged.
+
+### Listing files for read-only AGY
+
+Git returned an unresolved path once per conflict stage. The AGY prompt
+could therefore list a file three times, displacing other paths from its
+bounded inventory. One tagged `ls-files` now supplies both indexed and
+missing paths; we drop missing names and collapse adjacent stages. In
+[release trials](evidence/one-list.jsonl) the listing changed only in the
+conflict case, Git calls went from two to one and the 100k mixed median
+went from 206 to 192 ms. With 50 clean files p95 **rose** from 127 to
+143 ms. These are fake CLI times, not evidence of faster AGY reasoning.
 
 ### Reading a transcript without the report
 

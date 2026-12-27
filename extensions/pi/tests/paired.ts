@@ -9,7 +9,7 @@ import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { found, put, tasks, natural, type Task } from "./blind-cases.ts";
 import { grade } from "./blind-oracles.ts";
-import { isLive, type Run } from "../src/protocol.ts";
+import { isLive, RUN_STATUSES, VERDICTS, type Run } from "../src/protocol.ts";
 
 const arms = ["native", "baseline", "candidate"] as const;
 const limits = "[limits]\nmax_global_workers=2\nmax_provider_workers=1\ntimeout_secs=300\n";
@@ -107,6 +107,9 @@ export class Trial {
 	private readonly logEvidence = new Map<string, string>();
 	private readonly seenFailure = new Map<string, { reply: number; ms: number }>();
 	private readonly applied = new Map<string, number>();
+	private readonly receipts = new Map<string, { reply: number; ms: number; via: "tool" | "notice" }>();
+	private readonly judging = new Map<string, { id: string; verdict: Run["verdict"] }>();
+	private readonly judgments = new Map<string, { ms: number; verdict: Run["verdict"] }>();
 	readonly progress: { reply: number; ms: number }[] = [];
 	readonly checks: {reply: number; startedMs: number; ms: number; failed: boolean | null}[] = [];
 	private readonly testing = new Map<string, {reply: number; startedMs: number}>();
@@ -129,12 +132,23 @@ export class Trial {
 			}
 		}
 	}
+	// First observed delivery, not the exit time or proof of model reasoning.
+	// Keep only structured terminal facts; never infer a result from printed text.
+	private delivered(run: Run | undefined, ms: number, via: "tool" | "notice") {
+		if (!run || typeof run.id !== "string" || !/^r[a-z0-9]{1,64}$/.test(run.id) ||
+			!RUN_STATUSES.includes(run.status) || isLive(run) || this.receipts.size >= 512) return;
+		const key = `${run.id}:${run.status}`;
+		if (!this.receipts.has(key)) this.receipts.set(key, {reply: this.requests, ms, via});
+	}
 	// Pi RPC wire events. The event stream is discarded as it arrives.
 	// biome-ignore lint: Only named RPC fields are inspected.
 	observe(event: any, ms: number) {
 		const { type, message, result, args, toolName } = event;
 		if (type === "entry_appended" && event.entry?.customType === "oms-progress" && this.progress.length < 64)
 			this.progress.push({ reply: this.requests, ms });
+		if (type === "message_end" && message?.role === "custom" && message.customType === "oms-result" && Array.isArray(message.details?.runs)) {
+			for (const run of message.details.runs.slice(0, 512)) this.delivered(run, ms, "notice");
+		}
 		if (type === "message_end" && message?.role === "assistant") {
 			this.requests++;
 			this.answer = "";
@@ -175,6 +189,9 @@ export class Trial {
 			if (typeof event.toolCallId === "string" && (toolName === "oms_agents" || toolName === "oms_team") &&
 				args?.action && !["result", "cancel"].includes(args.action))
 				this.pending.set(event.toolCallId, { reply: this.requests, ms });
+			if (toolName === "oms_agents" && typeof event.toolCallId === "string" && args?.action === "result" &&
+				typeof args.id === "string" && /^r[a-z0-9]{1,64}$/.test(args.id) && VERDICTS.includes(args.verdict))
+				this.judging.set(event.toolCallId, { id: args.id, verdict: args.verdict });
 			// Only direct foreground invocations, optionally with literal paths.
 			// A successful shell wrapper or background launch is not a test exit.
 			if (toolName === "bash" && typeof args?.command === "string" && /\bnode\s+--test\b/.test(args.command)) {
@@ -217,6 +234,14 @@ export class Trial {
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
 			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
 				this.applied.set(id, ms);
+			const judgment = this.judging.get(event.toolCallId);
+			this.judging.delete(event.toolCallId);
+			if (event.isError === false && toolName === "oms_agents" && result?.details?.run?.id === id) {
+				const run = result?.details?.run;
+				this.delivered(run, ms, "tool");
+				if (judgment && judgment.id === id && judgment.verdict === run.verdict)
+					this.judgments.set(id, {ms, verdict: judgment.verdict});
+			}
 			const launch = this.pending.get(event.toolCallId);
 			this.pending.delete(event.toolCallId);
 			if (launch && id && !event.isError && !this.launches.has(id)) this.launches.set(id, launch);
@@ -252,8 +277,13 @@ export class Trial {
 			return null;
 		};
 		const usage = run.usage;
+		const judgment = this.judgments.get(run.id);
 		return {
 			id: run.id, action: run.action, provider: run.provider, model: run.served_model ?? run.model,
+			selected: run.model ?? null, mismatch: run.served_mismatch ?? null, mode: run.mode,
+			continues: run.continues ?? null, of: run.of ?? null, group: run.group ?? null,
+			receipt: this.receipts.get(`${run.id}:${run.status}`) ?? null,
+			verdictMs: judgment && judgment.verdict === run.verdict ? judgment.ms : null,
 			status: run.status, cancelRequestedMs: this.cancelRequestedMs(run.id, run.group), verdict: run.verdict, applied: run.applied_at != null,
 			// Misses include logins passed over without starting. For the
 			// observed retry subtotal use the core's request accounting.

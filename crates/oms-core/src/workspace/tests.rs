@@ -625,6 +625,16 @@ async fn a_conflict_whose_file_became_something_else_is_no_trouble() {
     ] {
         let clean = format!("git reset -q --hard {}; git clean -qffd", copy.base.trim());
         sh(&copy.path, &format!("{clean}; {merge}; {script}"));
+        let listed = super::files(&copy.path).await.unwrap();
+        let seen = listed.lines().collect::<std::collections::HashSet<_>>();
+        assert_eq!(
+            seen.len(),
+            listed.lines().count(),
+            "one name per file, not per stage: {listed}"
+        );
+        if script == "rm both gone" {
+            assert!(seen.contains("d/f") && !seen.contains("both") && !seen.contains("gone"));
+        }
         let index = tmp.join("index");
         let seen = changes(&copy.path, None, &index).await.unwrap();
         let change = copy.change(&tmp.join("p")).await.unwrap();

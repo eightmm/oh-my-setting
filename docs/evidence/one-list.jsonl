@@ -1,0 +1,14 @@
+{"build":"ddcc5f8b2597","state":"clean","files":50,"samples":21,"git":[2],"lists":2,"list_bytes":1350,"p50":83.283,"p95":126.951,"max_ms":129.347,"rss_peak_bytes":16097280}
+{"build":"8df3bc37be81","state":"clean","files":50,"samples":21,"git":[1],"lists":1,"list_bytes":1350,"p50":81.539,"p95":143.41,"max_ms":234.252,"rss_peak_bytes":15872000}
+{"build":"ddcc5f8b2597","state":"mixed","files":50,"samples":21,"git":[2],"lists":2,"list_bytes":1445,"p50":83.484,"p95":121.549,"max_ms":129.862,"rss_peak_bytes":16097280}
+{"build":"8df3bc37be81","state":"mixed","files":50,"samples":21,"git":[1],"lists":1,"list_bytes":1445,"p50":81.329,"p95":112.959,"max_ms":114.487,"rss_peak_bytes":15867904}
+{"build":"ddcc5f8b2597","state":"conflict","files":50,"samples":21,"git":[2],"lists":2,"list_bytes":1463,"p50":82.816,"p95":124.232,"max_ms":128.91,"rss_peak_bytes":16101376}
+{"build":"8df3bc37be81","state":"conflict","files":50,"samples":21,"git":[1],"lists":1,"list_bytes":1451,"p50":81.564,"p95":115.666,"max_ms":116.307,"rss_peak_bytes":15855616}
+{"build":"ddcc5f8b2597","state":"clean","files":20000,"samples":21,"git":[2],"lists":2,"list_bytes":8129,"p50":111.762,"p95":141.984,"max_ms":146.345,"rss_peak_bytes":16969728}
+{"build":"8df3bc37be81","state":"clean","files":20000,"samples":21,"git":[1],"lists":1,"list_bytes":8129,"p50":104.16,"p95":142.032,"max_ms":142.681,"rss_peak_bytes":16764928}
+{"build":"ddcc5f8b2597","state":"mixed","files":20000,"samples":21,"git":[2],"lists":2,"list_bytes":8116,"p50":108.959,"p95":145.875,"max_ms":149.098,"rss_peak_bytes":16965632}
+{"build":"8df3bc37be81","state":"mixed","files":20000,"samples":21,"git":[1],"lists":1,"list_bytes":8116,"p50":107.057,"p95":146.865,"max_ms":151.67,"rss_peak_bytes":17022976}
+{"build":"ddcc5f8b2597","state":"clean","files":100000,"samples":21,"git":[2],"lists":2,"list_bytes":8129,"p50":196.146,"p95":229.999,"max_ms":232.105,"rss_peak_bytes":20410368}
+{"build":"8df3bc37be81","state":"clean","files":100000,"samples":21,"git":[1],"lists":1,"list_bytes":8129,"p50":195.533,"p95":219.32,"max_ms":231.813,"rss_peak_bytes":20365312}
+{"build":"ddcc5f8b2597","state":"mixed","files":100000,"samples":21,"git":[2],"lists":2,"list_bytes":8116,"p50":206.43,"p95":240.169,"max_ms":246.719,"rss_peak_bytes":21196800}
+{"build":"8df3bc37be81","state":"mixed","files":100000,"samples":21,"git":[1],"lists":1,"list_bytes":8116,"p50":192.117,"p95":234.069,"max_ms":235.575,"rss_peak_bytes":20369408}

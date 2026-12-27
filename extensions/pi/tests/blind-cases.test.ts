@@ -342,6 +342,37 @@ test("order incidents and shell test completions keep their own times without re
 	}
 });
 
+test("worker notices distinguish failure delivery from worker exit and later verdicts", () => {
+	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
+	const row = (status: Run["status"], more: Partial<Run> = {}) => trial.worker({
+		id: "r1", task: "private", started_at: 1, finished_at: 2, action: "ask", attempts: [], status, ...more,
+	} as unknown as Run, 0);
+	const message = (runs: unknown[], customType = "oms-result") => ({ type: "message_end", message: { role: "custom", customType, details: { runs }, content: "untrusted body" } });
+	trial.observe(message([{id: "r1", status: "failed"}], "unrelated"), 2100);
+	trial.observe(message([{id: "r1", status: "running"}]), 2200);
+	assert.equal(row("failed").receipt, null, "the exit timestamp does not tell us when the controller learned of failure");
+	trial.observe({type: "message_end", message: {role: "assistant", content: []}}, 2300);
+	trial.observe(message([{id: "r1", status: "failed", summary: "private"}]), 2400);
+	trial.observe(message([{id: "r1", status: "failed"}]), 2500);
+	assert.deepEqual(row("failed").receipt, {reply: 1, ms: 2400, via: "notice"});
+	assert.equal(row("succeeded").receipt, null, "do not transfer a notice to a different final state");
+	const result = {details: {id: "r2", run: {id: "r2", status: "succeeded", verdict: "accepted"}}};
+	const call = {type: "tool_execution_end", toolName: "oms_agents", toolCallId: "join", result};
+	trial.observe({...call, isError: true}, 2800);
+	trial.observe({...call, isError: false}, 3100);
+	const joined = row("succeeded", {id: "r2", verdict: "accepted"});
+	assert.deepEqual(joined.receipt, {reply: 1, ms: 3100, via: "tool"});
+	assert.equal(joined.verdictMs, null, "a verdict already present is not an observed decision");
+	const intent = {type: "tool_execution_start", toolName: "oms_agents", args: {action: "result", id: "r2", verdict: "accepted"}};
+	trial.observe({...intent, toolCallId: "failed"}, 3200);
+	trial.observe({...call, toolCallId: "failed", isError: true}, 3300);
+	assert.equal(row("succeeded", {id: "r2", verdict: "accepted"}).verdictMs, null);
+	trial.observe({...intent, toolCallId: "decision"}, 3400);
+	trial.observe({...call, toolCallId: "decision", isError: false}, 3500);
+	assert.equal(row("succeeded", {id: "r2", verdict: "accepted"}).verdictMs, 3500);
+	assert.equal(row("succeeded", {id: "r2", verdict: "rejected"}).verdictMs, null);
+});
+
 test("a worker row reports patch presence, partial application and verification as plain facts, never their texts", () => {
 	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
 	const worker = (more: Partial<Run>) => trial.worker({
@@ -353,6 +384,16 @@ test("a worker row reports patch presence, partial application and verification 
 	const refused = worker({ model: "requested", error: { kind: "limit_reached", message: "private reason" } });
 	assert.equal(refused.failure, "limit_reached");
 	assert.equal(refused.served, null, "not the requested model");
+	assert.equal(refused.selected, "requested");
+	const routed = worker({model: "requested", served_model: "actual", served_mismatch: true, continues: "r2", mode: "read_only"});
+	assert.equal(routed.selected, "requested", "a different served model must not erase the original selection");
+	assert.equal(routed.served, "actual");
+	assert.equal(routed.mismatch, true);
+	assert.equal(routed.continues, "r2");
+	assert.equal(routed.mode, "read_only");
+	assert.equal(worker({action: "verify", of: "r2"}).of, "r2");
+	assert.equal(worker({group: "g1"}).group, "g1");
+	assert.equal(bare.continues, null);
 	assert.ok(!JSON.stringify(refused).includes("private reason"));
 	assert.equal(bare.partiallyApplied, false, "an absent field stays false");
 	assert.equal(bare.verified, null, "nothing was verified");
