@@ -2216,9 +2216,9 @@ one incident finished sooner. **No joint productivity win.**
 Pi can compact a resumed conversation **before** it announces the triggering
 prompt. No turn has started yet. On a threshold or overflow cut, `meter` now
 holds only the saved entry ID, session, usage and times until it can check
-that the entry remains at the tip and identify the request. A tree change,
-model change, new unqueued input or settlement discards the pending association.
-Queued steering and follow-ups do not. A cut within an active run stays on
+that the entry is still the last substantive entry and identify the request.
+A tree change, model change, new idle input or settlement discards the pending
+association. Queued input and a rejected concurrent prompt do not. A cut within an active run stays on
 that request. A cut with no identifiable owner is not charged to a guessed one.
 
 [Scripted Pi replays](evidence/automatic-cost.jsonl) across two Pi versions
@@ -2230,6 +2230,43 @@ reply already used the full allowance: extra **fake** worker starts went from
 median resumed threshold time increased from 344 to 355 ms; overflow changed
 from 353 to 344 ms. These times include Pi startup and settlement, not real
 model inference. No summary quality, private history or live cost claim.
+
+### Two main models on resumed synthetic histories (2026-12-28)
+
+[Real subscription responses](evidence/threshold-live.jsonl), Pi 1.12.0.
+One matched pair per fixture, in opposite orders. A synthetic previous
+usage count triggered Pi's threshold check. That count is not a measurement
+and is **not** included below. The summary and subsequent answer were both
+real, with no cache reads or writes reported. Each arm used the same main
+model within a pair; these are not head-to-head model scores.
+
+| Main / prior characters | Build | Cut seconds | Through settlement | Observed input / output | CLI input / output |
+|---|---|---:|---:|---:|---:|
+| Astra / 68,514 | `12947db90d13` | 10.614 | 16.123 | 18,102 / 519 | 3,674 / 168 |
+| | `acb1b2bf454a` | 12.450 | 17.798 | 18,187 / 600 | 18,187 / 600 |
+| Sol / 101,444 | `12947db90d13` | 6.263 | 11.568 | 24,169 / 404 | 3,625 / 151 |
+| | `acb1b2bf454a` | 7.244 | 11.445 | 24,207 / 441 | 24,207 / 441 |
+
+The old ledger omitted both summaries; the new one included each exactly
+once. Both cuts took longer on the newer build. In all four summaries and
+four subsequent replies the corrected design, panel limit, restrictions,
+unapproved patch and isolation, unresolved failure and exact next command
+survived. These short, repetitive fixtures do not explain long personal
+session delays. This is evidence for attribution, not lower latency.
+
+### Missing receipts at a session boundary
+
+A second [loopback replay](evidence/README.md#receipts-at-session-boundaries)
+exercised failure paths left open at `2f0d641badde`. A handoff to another
+model forgot the failed write. A metadata append or a second prompt rejected
+as busy hid a successful cut. At `87f5af0190f7` the same over-budget fake
+starts fell from 18 to zero. All 12 within-budget starts survived. The
+metadata check walks at most 512 parents and does not cross a message or
+context edit. The handoff carries the current request's missing or pending
+write flag only when the brief and model match. A pending write can still
+succeed later; conservatively the new session cannot start a budgeted
+worker on that request. This flag does not repair a failed ledger write or
+protect an independent process. Inspecting that ledger alone can undercount.
 
 ### A manual compaction without a preceding prompt
 
