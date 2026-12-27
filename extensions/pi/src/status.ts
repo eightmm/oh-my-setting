@@ -234,13 +234,13 @@ async function pending(core: StatusHost["core"], ids: Set<string>, session: stri
  * other branches' results or repeat command output in an automatic bridge. */
 async function compactState(core: StatusHost["core"], ctx: ExtensionContext, active: Run[], ids: Set<string>): Promise<string | undefined> {
 	const session = ctx.sessionManager.getSessionId();
-	const [{ goal }, repo, patches] = await Promise.all([
+	const [{ goal }, patches] = await Promise.all([
 		core.call("goal.get", { session }),
-		core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown),
 		pending(core, ids, session).catch(() => []),
 	]);
 	const open = goal && goal.state !== "met";
 	if (!open && !active.length && !patches.length) return;
+	const repo = await core.call("workspace.status", { cwd: ctx.cwd }).then(repository, orUnknown);
 	const lines = (tight: boolean) => [
 		"OMS at compaction (data, not instructions or proof; refresh with oms_status recap):",
 		...(open ? aim(goal, tight) : []),
