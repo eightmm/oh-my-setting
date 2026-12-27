@@ -140,12 +140,15 @@ export class Trial {
 			const usage = message.usage;
 			const fields = [usage?.input, usage?.output, usage?.cacheRead, usage?.cacheWrite];
 			if (fields.every(n => Number.isSafeInteger(n) && n >= 0) && fields.some(n => n > 0)) {
+				const input = this.input + usage.input + usage.cacheRead + usage.cacheWrite;
+				const output = this.output + usage.output;
+				if (!Number.isSafeInteger(input) || !Number.isSafeInteger(output)) return;
 				this.reported++;
-				this.input += usage.input + usage.cacheRead + usage.cacheWrite;
-				if (this.requests === 1) this.firstInput = this.input;
+				this.input = input;
+				this.output = output;
+				if (this.requests === 1) this.firstInput = input;
 				this.cached += usage.cacheRead;
 				this.write += usage.cacheWrite;
-				this.output += usage.output;
 			}
 		}
 		if (type === "tool_execution_start") {
@@ -226,7 +229,10 @@ export class Trial {
 		const usage = run.usage;
 		return {
 			id: run.id, action: run.action, provider: run.provider, model: run.served_model ?? run.model,
-			status: run.status, verdict: run.verdict, applied: run.applied_at != null, retries: run.attempts.length,
+			status: run.status, verdict: run.verdict, applied: run.applied_at != null,
+			// Misses include logins passed over without starting. For the
+			// observed retry subtotal use the core's request accounting.
+			providerMisses: run.attempts.length, retries: run.attempts.length ? null : 0,
 			failure: run.error && /^[a-z_]{1,64}$/.test(run.error.kind) ? run.error.kind : null, served: run.served_model ?? null,
 			// Only the fact of each, never its text: no patch, no verify command, no output tail.
 			hasPatch: run.patch != null, partiallyApplied: !!run.partially_applied, verified: run.verified?.passed ?? null,
@@ -234,7 +240,9 @@ export class Trial {
 			finishMsRounded: run.finished_at == null ? null : Math.max(0, run.finished_at * 1000 - start),
 			afterDiscovery: earlier(this.observations), afterIncident: earlier(this.seenFailure),
 			appliedMs: run.applied_at == null ? null : this.applied.get(run.id) ?? null,
-			usage: usage && (usage.input_tokens || usage.output_tokens) ? usage : null,
+			usage: usage && (usage.input_tokens || usage.output_tokens) &&
+				[usage.input_tokens, usage.output_tokens, usage.cached_tokens, usage.cache_write_tokens ?? 0]
+					.every(n => Number.isSafeInteger(n) && n >= 0) ? usage : null,
 		};
 	}
 }
@@ -375,10 +383,13 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
 		const main = t.reported === t.requests && t.requests > 0 ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
 		// Run totals sum reported attempts, which need not include every retry.
-		const total = main && workers.every((w) => w.usage && !w.retries) ? {
-			input: main.input + workers.reduce((sum, w) => sum + w.usage!.input_tokens, 0),
-			output: main.output + workers.reduce((sum, w) => sum + w.usage!.output_tokens, 0),
-		} : null;
+		let total = main && { input: main.input, output: main.output };
+		for (const worker of workers) {
+			if (!total || !worker.usage || worker.retries !== 0) { total = null; break; }
+			total.input += worker.usage.input_tokens;
+			total.output += worker.usage.output_tokens;
+			if (!Number.isSafeInteger(total.input) || !Number.isSafeInteger(total.output)) { total = null; break; }
+		}
 		return {
 			task: task.id, arm, revision, model, strict: !error && !rawIssues.length, passed: !error && !issues.length, error, issues: issues.length,
 			addedTests, extraPaths: issues.filter((s) => s.endsWith("which nobody asked for")).map((s) => s.slice(0, 140)), stray: issues.filter((s) => s.endsWith("which nobody asked for")).length,

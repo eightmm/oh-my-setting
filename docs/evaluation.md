@@ -1074,6 +1074,14 @@ asymptotic complexity, full coverage or language quality. See the
 [separate pilot timings](evidence/README.md#settlement-discrepancies).
 These opt-in cases are not part of the 180-cell plan.
 
+Paired accounting leaves a total unknown on unsafe integer addition, a
+missing report or a possible unreported retry. `providerMisses` counts
+entries in the run's fallback list. Those include logins skipped before a
+start, so a nonempty list leaves `retries` null rather than pretending that
+every missed login ran. Older trials used the list length. For observed
+attempts and the retry subtotal see the separate Rust request summary; do
+not add them again to worker totals.
+
 Paired results keep two different read counts. `repeatedReads` counts a
 second or later main `read` call on the same literal path. `sameReadResults`
 counts only successful text replies matching the preceding successful text

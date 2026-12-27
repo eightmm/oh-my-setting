@@ -186,6 +186,19 @@ test("a missing first report never promotes a later input or adds an incomplete 
 	assert.equal(trial.input, 9);
 });
 
+test("unsafe totals are unknown even with individually safe fields", () => {
+	const trial = new Trial(tasks[0]!);
+	const reply = (input: number, cacheRead = 0, output = 1) => trial.observe({ type: "message_end", message: { role: "assistant", content: [], usage: { input, output, cacheRead, cacheWrite: 0 } } }, 1);
+	reply(Number.MAX_SAFE_INTEGER, 1);
+	assert.equal(trial.reported, 0);
+	assert.equal(trial.firstInput, null);
+	reply(Number.MAX_SAFE_INTEGER, 0, Number.MAX_SAFE_INTEGER);
+	reply(1);
+	assert.equal(trial.reported, 1);
+	assert.equal(trial.input, Number.MAX_SAFE_INTEGER);
+	assert.equal(trial.output, Number.MAX_SAFE_INTEGER);
+});
+
 test("repeat evidence distinguishes matching read ranges and replies from repeated paths", () => {
 	const trial = new Trial(tasks[0]!);
 	const start = (toolCallId: string, offset: number, limit = 3) => trial.observe({ type: "tool_execution_start", toolName: "read", toolCallId, args: { path: "a", offset, limit } }, 1);
@@ -323,6 +336,12 @@ test("a worker row reports patch presence, partial application and verification 
 	assert.equal(bare.verified, null, "nothing was verified");
 	assert.equal(bare.applied, false, "applied keeps its meaning");
 	assert.equal(bare.verdict, null, "verdict keeps its meaning");
+	const skipped = worker({ attempts: [{ provider: "other", model: null, error: { kind: "auth_required", message: "not started" } }] });
+	assert.equal(skipped.retries, null, "passing over a login does not establish a retry");
+	assert.equal(skipped.providerMisses, 1);
+	assert.equal(bare.retries, 0);
+	const overflow = worker({ usage: { input_tokens: Number.MAX_SAFE_INTEGER + 1, output_tokens: 5, cached_tokens: 0 } });
+	assert.equal(overflow.usage, null);
 	const drafted = worker({ patch: "diff --git a/packages/slug/index.mjs b/packages/slug/index.mjs", verdict: "partially_accepted", partially_applied: false });
 	assert.equal(drafted.hasPatch, true, "a patch is present");
 	assert.equal(drafted.partiallyApplied, false, "a verdict never infers partial application");
