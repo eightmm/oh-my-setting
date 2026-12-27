@@ -2041,6 +2041,23 @@ All 144 CLI summaries matched their RPC counterparts. Median/p95 summary RPC
 time was 1.197/1.375 → 1.167/1.329 ms. These very small injected ledgers test
 accounting, not a throughput gain or a provider's report quality.
 
+### Cache recovery should not depend on which retry comes first
+
+When the first attempt claimed 11 reads in 10 input tokens, normalizing
+it discarded the impossible reads **before** checking its write. Later
+attempts used a different order. Two independent readers could report
+different costs from the same ledger because attempt iteration order is
+not fixed. Validate the pair first, even when the write says zero. Preserve
+input and output but withhold both cache counts on an impossible read.
+
+[Alternating replay](evidence/cache-order.jsonl) `761abbab4fde` →
+`98c628e0d30e`: CLI/RPC discrepancies 13/108 → 0/108, wrong write fields
+101/216 → 0/216 across both readers. All 36 control pairs per build with
+valid, exactly full or excessive writes and valid reads behaved as expected.
+Summary RPC median/p95 increased from 0.713/0.938 to 0.786/1.020 ms. These
+are synthetic receipts, not actual charges. Already normalized data may
+no longer show the original contradiction.
+
 ### When only the request ID survives (2026-12-28)
 
 A torn admission with an intact request ID let another fake worker start
