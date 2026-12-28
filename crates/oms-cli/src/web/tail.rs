@@ -434,3 +434,40 @@ fn reread(server: &Server, id: &str, known: &mut Known, sweep: bool) -> Option<R
     let before = std::mem::replace(&mut known.status, run.as_ref().map(|r| r.status));
     run.filter(|r| !same || before != Some(r.status))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::Semaphore;
+
+    #[tokio::test]
+    async fn who_does_not_read_is_dropped_and_old_events_are_forgotten() {
+        let tail = Tail::new(Arc::default()).unwrap();
+        let places = Arc::new(Semaphore::new(2));
+        let follow = |last: Option<&str>| {
+            let place = places.clone().try_acquire_owned().unwrap();
+            tail.follow(last, None, || true, place).ok().unwrap()
+        };
+        let mut slow = follow(None);
+        let news = |n: usize| News::Gone { id: n.to_string() };
+        tail.publish((0..RING + 10).map(news).collect());
+        assert!(tail.hub().readers.is_empty());
+        let mut got = 0;
+        while std::future::poll_fn(|cx| slow.poll_next(cx))
+            .await
+            .is_some()
+        {
+            got += 1;
+        }
+        // Its first piece has only a number.
+        assert_eq!(got, BEHIND + 1);
+
+        let first = |last: u64| {
+            let mut stream = follow(Some(&format!("{}.{last}", tail.boot)));
+            (stream.first.len(), stream.first.pop_front().unwrap())
+        };
+        assert_eq!(first(10).0, RING);
+        let (n, text) = first(9);
+        assert!(n == 1 && text.ends_with(b"event: reset\ndata: {}\n\n"));
+    }
+}

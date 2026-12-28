@@ -364,6 +364,96 @@ fn foreign_requests_are_refused() {
 }
 
 #[test]
+fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
+    let mut rig = Rig::new();
+    // The path of a socket must be short.
+    let state = rig.home.join("s");
+    rig.env
+        .push(("XDG_STATE_HOME".into(), state.display().to_string()));
+    rig.program(
+        "bin/tailscale",
+        "echo \"$@\" >>$HOME/asked; cat $HOME/net.json",
+    );
+    let net = |backend: &str| {
+        let me = json!({"ID": "nMe", "DNSName": "Desk.t.example.", "Online": true, "UserID": 1});
+        json!({"BackendState": backend, "Self": me, "Peer": {}}).to_string()
+    };
+    rig.put("net.json", &net("Stopped"));
+    let refused = rig.cli(&["web", "--port", "0", "--tailscale"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(
+        text(&refused).contains("it is Stopped"),
+        "{}",
+        text(&refused)
+    );
+
+    rig.put("net.json", &net("Running"));
+    let mut web = Web::with(&rig, &["--tailscale"]);
+    let link = rig.json(&["web", "link"]);
+    let code = link["code"].as_str().unwrap();
+    let there = format!("https://desk.t.example/#login={code}");
+    assert_eq!(link["tailnet_url"], there);
+    let socket = state.join("oms/web/serve.sock");
+    let ask = |web: &Web, method: &str, path: &str, headers: &str, body: &str| {
+        // As Serve sends it: the name of the socket is no address.
+        let headers = format!("Host: desk.t.example\r\n{headers}");
+        let io = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        exchange(io, &web.request(method, path, &headers, body))
+    };
+    let ours = "X-Forwarded-Host: desk.t.example\r\n";
+    assert_eq!(ask(&web, "GET", "/", ours, "").status, 200);
+    assert_eq!(ask(&web, "GET", "/", "", "").status, 200);
+    let local = format!("X-Forwarded-Host: 127.0.0.1:{}\r\n", web.port);
+    for wrong in ["X-Forwarded-Host: evil.example\r\n", &local] {
+        let got = ask(&web, "GET", "/", wrong, "");
+        assert_eq!((got.status, got.kind().as_str()), (421, "wrong_host"));
+    }
+    // And that name is none of the port on this computer.
+    let got = web.send("GET", "/", "Host: desk.t.example\r\n", "");
+    assert_eq!(got.status, 421);
+
+    // Who Tailscale says it is does not log in: any account here can be told that.
+    let named = format!("{ours}Tailscale-User-Login: me@example.invalid\r\n");
+    let overview = "/api/v1/overview";
+    assert_eq!(ask(&web, "GET", overview, &named, "").status, 401);
+    let login =
+        format!("{ours}Content-Type: application/json\r\nOrigin: https://desk.t.example\r\n");
+    let body = json!({"code": code}).to_string();
+    let got = ask(&web, "POST", "/api/v1/login", &login, &body);
+    assert_eq!(got.status, 200, "{}", got.body);
+    assert!(got.head.contains("; secure"), "{}", got.head);
+    // The session is for this way in only.
+    web.cookie = cookie(&got);
+    assert_eq!(ask(&web, "GET", overview, ours, "").status, 200);
+    assert_eq!(web.get(overview).status, 401);
+
+    // Asked once for the name, and nothing was changed there.
+    let asked = rig.read("asked");
+    assert!(asked.lines().all(|l| l == "status --json"), "{asked}");
+    let stopped = rig.cli(&["web", "stop"]);
+    assert!(text(&stopped).contains("tailscale serve --https=443 off"));
+    assert!(!socket.exists());
+
+    // Other accounts can read what a browser is started with: that code is no use to them.
+    rig.program(
+        "bin/xdg-open",
+        "#!/bin/sh\necho \"$1\" >$HOME/opened.new; mv $HOME/opened.new $HOME/opened",
+    );
+    let web = Web::with(&rig, &["--tailscale", "--open"]);
+    let body = json!({"code": web.code}).to_string();
+    assert_eq!(
+        ask(&web, "POST", "/api/v1/login", &login, &body).status,
+        401
+    );
+    assert_eq!(web.log_in_with(&web.code).status, 200);
+    let url = format!("http://{}/#login={}", web.host(), web.code);
+    eventually("the browser is started", || {
+        rig.home.join("opened").exists()
+    });
+    assert_eq!(rig.read("opened").trim(), url);
+}
+
+#[test]
 fn a_connection_that_says_nothing_is_ended_and_one_in_use_is_not() {
     let rig = Rig::new();
     let web = Web::known(&rig);
@@ -822,12 +912,18 @@ fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
     fs::create_dir(store.dir("r2")).unwrap();
     std::thread::sleep(Duration::from_millis(1500));
     save(&store, &new);
-    let (id, name, data) = page.next();
+    let (_, name, data) = page.next();
     assert_eq!(name, "run");
     let said = json!({"id": "r2", "project_id": project, "status": "running", "seq": 7});
     assert_eq!(data, said);
-    // What a snapshot shows after an event is not older than the event.
     assert_eq!(web.read("/overview")["counts"]["running"], 1);
+    // What is shown after an event is not older than the event, however new it is.
+    new.status = RunStatus::Succeeded;
+    new.finished_at = Some(oms_core::now());
+    save(&store, &new);
+    let (id, _, data) = page.next();
+    assert_eq!(data["status"], "succeeded");
+    assert_eq!(web.read("/overview")["counts"]["running"], 0);
 
     // While nobody looks: a verdict from another process, and a run that is dropped.
     drop(page);
@@ -836,7 +932,12 @@ fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
     save(&store, &old);
     fs::remove_dir_all(store.dir("r2")).unwrap();
     let mut page = Page::open(&web, "", Some(&id));
+    let began = Instant::now();
     let mut missed = [page.next(), page.next()];
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "not looked for at once"
+    );
     missed.sort_by(|a, b| a.1.cmp(&b.1));
     assert_eq!(
         (missed[0].1.as_str(), &missed[0].2),
@@ -848,7 +949,7 @@ fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
     );
     // All of it once more for one that saw none of it, and then nothing old.
     let mut from = Page::open(&web, "", Some(&start));
-    let names: Vec<_> = (0..3).map(|_| from.next().1).collect();
+    let names: Vec<_> = (0..4).map(|_| from.next().1).collect();
     assert_eq!(names[0], "run");
     assert_eq!(names.iter().filter(|n| *n == "gone").count(), 1);
 
