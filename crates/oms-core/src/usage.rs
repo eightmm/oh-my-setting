@@ -210,10 +210,16 @@ impl Row {
     /// are runs, written with the tag in front, so read those as they are; anything
     /// else goes the general way.
     fn parse(text: &str) -> Option<Self> {
-        if text.starts_with(r#"{"row":"run","#) {
-            serde_json::from_str(text).ok().map(Row::Run)
+        let row = if text.starts_with(r#"{"row":"run","#) {
+            Row::Run(serde_json::from_str(text).ok()?)
         } else {
-            serde_json::from_str(text).ok()
+            serde_json::from_str(text).ok()?
+        };
+        // `ran` never writes remote work: it has a separate receipt and
+        // clock. An inconsistent tag cannot settle a local reservation.
+        match row {
+            Row::Run(r) if r.action == Action::Remote => None,
+            row => Some(row),
         }
     }
 }

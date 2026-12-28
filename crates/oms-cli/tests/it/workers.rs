@@ -610,6 +610,25 @@ fn a_request_does_not_invent_local_phase_times() {
     assert_eq!(huge["queue_sum_secs"], 6);
     assert!(huge["execution_sum_secs"].is_null() && huge["wall_ms"].is_null());
     assert_eq!(huge["local_missing_phases"], 0);
+    let reserve = |t: i64| json!({"row":"admission", "id":"r3", "number":1, "request_root":root, "created":t});
+    let done = row("r2", 10, Some(11), 15);
+    let mut impossible = done.clone();
+    impossible["action"] = json!("remote");
+    impossible["id"] = json!("m1");
+    let remote = json!({"row":"remote", "id":"m1", "request_root":root, "execution_seconds":71});
+    let mixed = read(&[done.clone(), impossible, remote]);
+    let replayed = [1, -1, i64::MAX].map(|t| {
+        let q = read(&[reserve(8), done.clone(), reserve(t)]);
+        assert_eq!(q["conflicting_receipts"], true);
+        q["wall_ms"].clone()
+    });
+    assert!(read(&[reserve(0)])["wall_ms"].is_null());
+    assert_eq!(replayed, [7000, 7000, 7000]);
+    assert_eq!(mixed["execution_sum_secs"], 4);
+    assert_eq!(mixed["workers"], 0);
+    assert_eq!(mixed["remote_execution_seconds"], 71);
+    assert_eq!(mixed["damaged_receipts"], true);
+    assert_eq!(read(&[row("r1", 0, Some(0), 0)])["wall_ms"], 0);
 }
 
 #[test]

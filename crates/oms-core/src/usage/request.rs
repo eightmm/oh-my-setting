@@ -624,12 +624,15 @@ pub(super) fn collect(
                     created,
                     estimated_tokens,
                 }) if request_root == root => {
-                    wall_known &= created >= 0 && created.checked_mul(1000).is_some();
-                    begin = begin.min(created.saturating_mul(1000));
-                    conflicting_receipts |= conflicts(
+                    if conflicts(
                         admissions.entry((id, number)),
                         Some((created, estimated_tokens)),
-                    );
+                    ) {
+                        conflicting_receipts = true;
+                    } else {
+                        wall_known &= created >= 0 && created.checked_mul(1000).is_some();
+                        begin = begin.min(created.saturating_mul(1000));
+                    }
                 }
                 Some(Row::Attempt {
                     request_root,
@@ -707,7 +710,8 @@ pub(super) fn collect(
         attempts: attempts.len(),
         ..Summary::default()
     };
-    let mut end = 0;
+    // An admission at epoch zero does not prove a finish at epoch zero.
+    let mut end = i64::MIN;
     let unique_first = turns
         .values()
         .filter(|t| t.initial == Some(true))
@@ -795,7 +799,7 @@ pub(super) fn collect(
     for (id, (r, subtotal)) in runs {
         // A terminal row may outlast the attempt and admission. Its start
         // proves one worker, not how many providers ran or retried.
-        if r.started.is_some() && !matches!(r.action, Action::Job | Action::Remote) {
+        if r.started.is_some() && r.action != Action::Job {
             summary.admitted.insert(id);
         }
         wall_known &=
