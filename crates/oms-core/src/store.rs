@@ -123,10 +123,19 @@ pub fn plain_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
-fn read_record(id: &str, dir: PathBuf) -> Result<RunRecord> {
-    let text = fs::read(dir.join("run.json"))?;
-    let mut run: RunRecord = serde_json::from_slice(&text)
+// A misplaced but well-formed record must not redirect recovery, retention
+// or a result lookup. Never quote identifiers taken from damaged contents.
+fn record_identity(id: &str, run: &RunRecord) -> Result<()> {
+    if run.id != id || run.remote.as_ref().is_some_and(|r| r.id != id) {
+        return Err(Failure::invalid("it is of another run"));
+    }
+    Ok(())
+}
+
+fn parse_record(id: &str, text: &[u8]) -> Result<RunRecord> {
+    let mut run: RunRecord = serde_json::from_slice(text)
         .map_err(|e| Failure::new(FailureKind::Unknown, format!("run {id}: {e}")))?;
+    record_identity(id, &run)?;
     // Older records kept the sandbox refusal but lost the command.
     if run.verified.is_none()
         && run.pending_verify.is_none()
@@ -182,7 +191,7 @@ impl Store {
         Self::allocate('r', |id| self.dir(id))
     }
 
-    /// The directory of a run whose id was given elsewhere, as a remote job's.
+    #[cfg(test)]
     pub(crate) fn make_dir(&self, id: &str) -> Result<()> {
         if !plain_id(id) {
             return Err(Failure::invalid(format!("not a run id: `{id}`")));
@@ -319,12 +328,15 @@ impl Store {
     }
     /// `sync` is false for what a crash may lose, such as the latest activity.
     pub(crate) fn put_record(&self, run: &RunRecord, sync: bool) -> Result<()> {
+        Self::write_record(&self.dir(&run.id), run, sync)
+    }
+    pub(crate) fn write_record(dir: &Path, run: &RunRecord, sync: bool) -> Result<()> {
         let text = serde_json::to_vec_pretty(run)
             .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
-        replace(&self.dir(&run.id).join("run.json"), &text, sync)
+        replace(&dir.join("run.json"), &text, sync)
     }
     pub fn load(&self, id: &str) -> Result<RunRecord> {
-        read_record(id, self.checked(id)?)
+        parse_record(id, &fs::read(self.checked(id)?.join("run.json"))?)
     }
     /// Only a missing run directory means the record is gone. A read failure alone
     /// says nothing about whether the run is still at work.
@@ -446,9 +458,21 @@ impl Store {
         // Directory order is arbitrary. Read every matching record but keep
         // at most two pages during selection, without allocating from user input.
         let batch = limit.saturating_mul(2);
+        // Reuse space, never the record. Read the common case without a
+        // length probe. A larger record continues from the same open file.
+        const CHUNK: usize = 8192;
+        let mut buf = Vec::with_capacity(CHUNK);
+        let mut read = |id: &str| -> Result<RunRecord> {
+            let mut file = fs::File::open(self.dir(id).join("run.json"))?;
+            buf.clear();
+            if (&mut file).take(CHUNK as u64).read_to_end(&mut buf)? == CHUNK {
+                file.read_to_end(&mut buf)?;
+            }
+            parse_record(id, &buf)
+        };
         for run in ids
             .filter(|id| plain_id(id))
-            .filter_map(|id| read_record(&id, self.dir(&id)).map_err(|_| unread(id)).ok())
+            .filter_map(|id| read(&id).map_err(|_| unread(id)).ok())
             .filter(keep)
         {
             runs.push(run);
@@ -623,7 +647,10 @@ impl Store {
             Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return None,
             Err(e) => return Some(e.to_string()),
         };
-        let e = serde_json::from_slice::<RunRecord>(&text).err()?;
+        let e = match serde_json::from_slice::<RunRecord>(&text) {
+            Ok(run) => return record_identity(id, &run).err().map(|e| e.message),
+            Err(e) => e,
+        };
         let gist = serde_json::from_slice::<Gist>(&text);
         if gist.is_ok_and(|g| !lost(g.action == "remote", g.status, g.owner.as_ref())) {
             return None;
@@ -734,7 +761,7 @@ impl Store {
             })?
             && run.status.is_live()
         {
-            if run.action != Action::Job || run.id != old {
+            if run.action != Action::Job {
                 return Err(Failure::invalid(format!(
                     "cannot verify the watch job {old}; nothing was cancelled"
                 )));
@@ -1675,6 +1702,24 @@ mod tests {
             store.dir("bad-id").join("run.json"),
         )
         .unwrap();
+        // A valid record restored to the wrong directory cannot speak for
+        // another run or turn its live record into a pruning candidate.
+        store.make_dir("rwrong").unwrap();
+        let mut misplaced = rb.clone();
+        misplaced.id = rv.id.clone();
+        store
+            .put(
+                "rwrong",
+                "run.json",
+                &serde_json::to_string(&misplaced).unwrap(),
+            )
+            .unwrap();
+        assert!(store.load("rwrong").is_err());
+        assert!(store.known("rwrong").is_err());
+        assert_eq!(
+            store.unreadable("rwrong").as_deref(),
+            Some("it is of another run")
+        );
         let ids = |runs: Vec<RunRecord>| runs.into_iter().map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(ids(store.list().unwrap()), ["rv", "rb", "ra"]);
         assert_eq!(ids(store.recent(0)), ["rv", "rb", "ra"]);
@@ -1683,6 +1728,18 @@ mod tests {
         assert_eq!(ids(store.page(1, |_| true).unwrap()), ["rv"]);
         assert_eq!(ids(store.page(1, |r| !r.status.is_live()).unwrap()), ["rb"]);
         assert_eq!(ids(store.page(2, |_| true).unwrap()), ["rv", "rb"]);
+        // Never stop at the scratch-buffer boundary, even if the prefix
+        // alone parses. The next scan must see the shorter replacement.
+        let mut text = serde_json::to_string(&rv).unwrap();
+        text.push_str(&" ".repeat(8192 - text.len()));
+        for (suffix, first) in [("", "rv"), ("  ", "rv"), ("?", "rb")] {
+            store
+                .put("rv", "run.json", &format!("{text}{suffix}"))
+                .unwrap();
+            assert_eq!(ids(store.page(1, |_| true).unwrap()), [first]);
+        }
+        store.save(&rv).unwrap();
+        assert_eq!(ids(store.page(1, |_| true).unwrap()), ["rv"]);
         for id in ["rf", "bad-id", "rmissing"] {
             assert_eq!(
                 store.load(id).unwrap_err().message,

@@ -109,7 +109,9 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
     // What it did not come to, the next look does. A machine that did not answer is left
     // alone for longer each time, as by the look.
     let error = match tokio::time::timeout(BRIEF, done).await {
-        Ok(Err(e)) if e.kind != FailureKind::CommandFailed => e,
+        // Local records, user limits and command outcomes say nothing
+        // about whether the machine will answer an unrelated attach.
+        Ok(Err(e)) if matches!(e.kind, FailureKind::TransportError | FailureKind::Timeout) => e,
         Ok(_) => return,
         Err(_) => Failure::new(FailureKind::Timeout, "no answer in time"),
     };
@@ -333,13 +335,6 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
             format!("{} is on hold, as nobody could check it{why}", record.id),
         ));
     };
-    let ours = records(link.store);
-    let ours = ours
-        .iter()
-        .filter(|r| r.live() && r.machine == record.machine);
-    let ours: Vec<_> = ours
-        .filter_map(|r| r.slurm.as_ref()?.job.as_ref())
-        .collect();
     // With what that look found out about this one.
     *record = load(link.store, &record.id)?;
     let slurm = record.slurm.get_or_insert_default();
@@ -368,10 +363,6 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
             record.id
         )));
     }
-    let jobs = seen
-        .jobs
-        .iter()
-        .filter(|j| j.live() && ours.contains(&&j.id));
     let over = record
         .slurm
         .as_ref()
@@ -383,7 +374,19 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
     let why = match stopping {
         true => Some("you stopped it".into()),
         false if over => Some("time limit exceeds remaining resume budget".into()),
-        false => slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>()),
+        false => {
+            let all = super::records::scan(link.store, true)?;
+            let ours: Vec<_> = all
+                .iter()
+                .filter(|r| r.live() && r.machine == record.machine)
+                .filter_map(|r| r.slurm.as_ref()?.job.as_ref())
+                .collect();
+            let jobs = seen
+                .jobs
+                .iter()
+                .filter(|j| j.live() && ours.contains(&&j.id));
+            slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>())
+        }
     };
     if let Some(why) = why {
         control(link, record, "scancel").await?;

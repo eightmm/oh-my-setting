@@ -570,6 +570,68 @@ fn another_turn_cannot_make_an_impossible_cache_write_fit() {
 }
 
 #[test]
+fn a_request_does_not_invent_local_phase_times() {
+    let rig = Rig::new();
+    let root = "b".repeat(32);
+    let row = |id: &str, created: i64, started: Option<i64>, finished: i64| {
+        json!({"row":"run", "id":id,"request_root":root,"login":"","provider":"",
+            "action":"job","mode":"read_only","status":"succeeded","created":created,
+            "started":started,"finished":finished,"fallbacks":0,"patch":false,
+            "input_tokens":0,"output_tokens":0})
+    };
+    let read = |rows: &[Value]| {
+        let text = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
+        rig.put(".local/state/oms/usage/runs.jsonl", &text);
+        rig.json(&["status", "--usage", "--request", &root])
+    };
+    for started in [None, Some(9), Some(22)] {
+        let bad = row("r1", 10, started, 20);
+        let one = read(std::slice::from_ref(&bad));
+        assert_eq!(one["wall_ms"], 10_000);
+        for field in [
+            "queue_sum_secs",
+            "execution_sum_secs",
+            "job_execution_seconds",
+        ] {
+            assert!(one[field].is_null(), "{field}: {}", one[field]);
+        }
+        let mixed = read(&[bad, row("r2", 13, Some(15), 15)]);
+        assert_eq!(mixed["queue_sum_secs"], 2);
+        assert_eq!(mixed["execution_sum_secs"], 0);
+        assert_eq!(mixed["local_missing_phases"], 1);
+        assert_eq!(mixed["jobs_missing_execution_seconds"], 1);
+        assert_eq!(mixed["wall_ms"], 10_000);
+    }
+    let huge = read(&[
+        row("r1", 0, Some(1), i64::MAX),
+        row("r2", 0, Some(2), i64::MAX),
+        row("r3", 0, Some(3), i64::MAX),
+    ]);
+    assert_eq!(huge["queue_sum_secs"], 6);
+    assert!(huge["execution_sum_secs"].is_null() && huge["wall_ms"].is_null());
+    assert_eq!(huge["local_missing_phases"], 0);
+    let reserve = |t: i64| json!({"row":"admission", "id":"r3", "number":1, "request_root":root, "created":t});
+    let done = row("r2", 10, Some(11), 15);
+    let mut impossible = done.clone();
+    impossible["action"] = json!("remote");
+    impossible["id"] = json!("m1");
+    let remote = json!({"row":"remote", "id":"m1", "request_root":root, "execution_seconds":71});
+    let mixed = read(&[done.clone(), impossible, remote]);
+    let replayed = [1, -1, i64::MAX].map(|t| {
+        let q = read(&[reserve(8), done.clone(), reserve(t)]);
+        assert_eq!(q["conflicting_receipts"], true);
+        q["wall_ms"].clone()
+    });
+    assert!(read(&[reserve(0)])["wall_ms"].is_null());
+    assert_eq!(replayed, [7000, 7000, 7000]);
+    assert_eq!(mixed["execution_sum_secs"], 4);
+    assert_eq!(mixed["workers"], 0);
+    assert_eq!(mixed["remote_execution_seconds"], 71);
+    assert_eq!(mixed["damaged_receipts"], true);
+    assert_eq!(read(&[row("r1", 0, Some(0), 0)])["wall_ms"], 0);
+}
+
+#[test]
 fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     let root = "a".repeat(32);
     let (rig, command) = crate::remote::collected_job(&root);
@@ -1030,6 +1092,25 @@ fn replaying_an_admission_cannot_return_its_estimate() {
     assert_eq!(damaged["pending_estimated_tokens"], 20);
     assert_eq!(damaged["admitted_workers"], 1);
     assert_eq!(damaged["admitted_retries"], 0);
+
+    // A displayed sum at the limit is different from a sum that did not
+    // fit. Neither overflow nor another small estimate grants new room.
+    let mut second = admission.clone();
+    second["id"] = json!("r123456789abcdef1");
+    second["estimated_tokens"] = json!(u64::MAX - 20);
+    rig.put(ledger, &format!("{second}\n"));
+    assert_eq!(report(&mut c)["pending_estimated_tokens"], u64::MAX);
+    let mut third = cheaper.clone();
+    third["id"] = json!("r123456789abcdef2");
+    rig.put(ledger, &format!("{second}\n{third}\n"));
+    let over = report(&mut c);
+    assert_eq!(over["pending_estimated_tokens"], Value::Null);
+    assert_eq!(over["pending_estimates_overflow"], true);
+    assert_eq!(over["pending_without_estimate"], 0);
+    assert_eq!(over["admitted_workers"], 3);
+    let denied = c.finish("no refund", json!({"request_root":root,"provider":"codex"}));
+    assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert!(rig.model_calls().is_empty());
 }
 
 #[test]
@@ -1393,6 +1474,14 @@ fn only_accepted_unchanged_locations_in_this_request_reach_a_delegate() {
     };
     assert_eq!(by_path(&mut c, "Fix ./a.txt."), 1);
     assert_eq!(by_path(&mut c, "Fix ../a.txt or /a.txt or other/a.txt."), 0);
+    // Keep what the caller supplied verbatim. Only add evidence it lacks.
+    for task in ["Fix a.txt:1.", "Check `./a.txt:1`.", "a.txt:1:4 is failing"] {
+        assert_eq!(by_path(&mut c, task), 1, "{task}");
+        let prompt = rig.read("task.codex");
+        assert!(prompt.contains(task) && !prompt.contains("unchanged locations"));
+    }
+    assert_eq!(by_path(&mut c, "Check a.txt:10."), 2);
+    assert_eq!(by_path(&mut c, "Compare other/a.txt:1 with a.txt."), 2);
     // Other reports are too new to have been accepted. They shouldn't
     // crowd the relevant one out before we even check which file was cited.
     fs::write(rig.repo.join("b.txt"), "b\n").unwrap();
@@ -1430,6 +1519,13 @@ fn a_writer_cannot_start_from_citations_missing_in_its_copy() {
         assert_eq!(run["status"], "succeeded", "{run}");
         rig.read("task.codex")
     };
+    let mut partial = scope.clone();
+    partial["action"] = json!("delegate");
+    let checked = c.finish("Start at a.txt:1, compare with b.txt", partial);
+    let text = rig.read("task.codex");
+    assert_eq!(checked["status"], "succeeded");
+    assert!(text.contains("unchanged locations: b.txt:3."), "{text}");
+    assert_eq!(text.matches("a.txt:1").count(), 1);
     let same = sent(&mut c, "read_only");
     assert!(
         same.contains("unchanged locations: a.txt:1, b.txt:3"),
@@ -2675,6 +2771,10 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
     assert_eq!(usage["attempts_missing_tokens"], 1);
     assert_eq!(usage["worker"]["input"], 10);
     assert_eq!(usage["worker"]["output"], 5);
+    assert_eq!(usage["main_and_workers"]["missing"], 0);
+    let text = history["text"].as_str().unwrap();
+    assert!(text.contains("token counts are partial"), "{text}");
+    assert!(!text.contains("0 missing reports"), "{text}");
     // A run still working has no result to check yet.
     let mut early = verify(json!({}));
     early["of"] = json!(first);
@@ -2687,6 +2787,11 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
         "{refused}"
     );
     c.wait(second);
+    let shown = rig.cli(&["status", "--usage", "--request", &root]);
+    assert!(
+        String::from_utf8_lossy(&shown.stdout).contains("token counts are partial"),
+        "{shown:?}"
+    );
     // Files that are not the author's are never checked in its name.
     let dir = Path::new(other["patch"].as_str().unwrap())
         .parent()

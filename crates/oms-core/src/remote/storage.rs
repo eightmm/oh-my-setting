@@ -140,17 +140,18 @@ async fn one(
     asked: &Asked<'_>,
     note: &mut (dyn FnMut(&str) + Send),
 ) -> Place {
-    let mine: BTreeMap<String, Record> = records(store)
-        .into_iter()
-        .filter(|r| r.machine == link.name)
-        .map(|r| (r.id.clone(), r))
-        .collect();
-    let done = done(store, link.name, |place| match want {
+    let all = records(store);
+    let done = done(store, &all, link.name, |place| match want {
         None => true,
         Some(w) => {
             place.len() == w.len() + 9 && place.starts_with(w) && place[w.len()..].starts_with('-')
         }
     });
+    let mine: BTreeMap<String, Record> = all
+        .into_iter()
+        .filter(|r| r.machine == link.name)
+        .map(|r| (r.id.clone(), r))
+        .collect();
     let vouched: BTreeSet<&str> = done.split(' ').collect();
     let vars = [
         ("DO", "storage"),
@@ -259,7 +260,9 @@ pub(crate) async fn build_cache(
     if until <= tokio::time::Instant::now() {
         return None;
     }
-    let done = done(link.store, link.name, |p| p == project);
+    let done = done(link.store, &records(link.store), link.name, |p| {
+        p == project
+    });
     let vars = [
         ("DO", "build_cache"),
         ("PROJECT", project),
@@ -292,10 +295,14 @@ pub(crate) async fn build_cache(
 
 /// The runs that have ended and whose output reached the user here, of every
 /// machine: only what they left may be removed, or taken by another run.
-pub(super) fn done(store: &Store, machine: &str, of: impl Fn(&str) -> bool) -> String {
+pub(super) fn done(
+    store: &Store,
+    all: &[Record],
+    machine: &str,
+    of: impl Fn(&str) -> bool,
+) -> String {
     let here = |m: &str, place: &str| m == machine && of(place);
-    let all = records(store);
-    let known: BTreeSet<_> = all.iter().map(|r| r.id.clone()).collect();
+    let known: BTreeSet<_> = all.iter().map(|r| r.id.as_str()).collect();
     let read = |id: &str| store.remote().join(format!("{id}.read")).exists();
     let mut done: Vec<String> = all
         .iter()
@@ -313,7 +320,10 @@ pub(super) fn done(store: &Store, machine: &str, of: impl Fn(&str) -> bool) -> S
         .flatten();
     for file in files {
         let name = file.file_name().to_string_lossy().into_owned();
-        let Some(id) = name.strip_suffix(".read").filter(|id| !known.contains(*id)) else {
+        let Some(id) = name
+            .strip_suffix(".read")
+            .filter(|id| !known.contains(*id) && super::records::dropped(store, id))
+        else {
             continue;
         };
         let age = crate::store::age(&file).unwrap_or(FORGOTTEN);

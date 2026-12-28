@@ -302,6 +302,54 @@ If both builds lack the core, a comparison can still pass. Record the binary and
 extension revisions separately; the reports do not identify them. A lower number is a smaller request in this
 fixture, not a saving in billed tokens, cache hits or time, for any model.
 
+### What a short worker request actually cost (2026-12-28)
+
+At `d00827bf819a`, a 71-byte arithmetic question with **no tools** still
+used thousands of reported input tokens. These are actual subscription CLI
+runs with named providers and an automatically resolved fast model. They
+measure the whole worker exchange, not a separately billed system prompt.
+They exclude a main model, integration, independent review and grading.
+A separate local arm named the model explicitly and permitted no cloud route.
+
+| Provider | Task | Exact / 3 | Median input | Median ms | Tool count per run |
+|---|---|---:|---:|---:|---|
+| Claude | no tools | 3 | 6,940 | 3,393 | 0,0,0 |
+| Claude | read log | 1 | 21,367 | 5,394 | 2,2,2 |
+| Claude | read source | 2 | 21,332 | 4,731 | 1,2,2 |
+| AGY | no tools | 3 | 13,141 | 7,851 | 0,0,0 |
+| AGY | read log | 3 | 26,455 | 10,337 | 1,1,1 |
+| AGY | read source | 3 | 26,440 | 10,247 | 1,1,1 |
+| Pi local | no tools | 3 | 1,456 | 3,143 | 0,0,0 |
+| Pi local | read log | 3 | 3,004 | 2,915 | 1,1,2 |
+| Pi local | read source | 3 | 2,975 | 3,276 | 2,1,1 |
+
+[The 18 subscription observations](evidence/worker-floor.csv) include three strict
+failures despite successful exits. Only equality after trimming whitespace
+was recorded; a formatting failure can't be distinguished from a wrong
+number. Tool counts don't establish duplicate reads. Input includes reported
+cache activity. AGY did not report writes, so input excluding both cache
+operations is unknown. No reruns, fallbacks or changes to provider ranks.
+The first local preflight stopped before admission because the GPU was in
+other use. A subsequent preview failed because a launcher needed `readlink`
+in the fixture. The [nine local runs](evidence/worker-local.csv) used Pi's
+installed CLI entry directly once the GPU was available. All nine matched.
+These separately timed Qwen4 observations use a different tokenizer, host
+resources and tool stack. They don't establish an automatic routing rule.
+`1a421f123` distinguishes server compute from plan usage. `0616319fd` fixes
+a separate reporting ambiguity: after a successful fallback the worker can
+report tokens even if one attempt didn't. CLI and RPC now label this partial;
+the missing-attempt count and reported lower bound are unchanged.
+
+In [a separate fake-CLI comparison](evidence/worker-locations.csv),
+`2762eeeaf716` omitted accepted `path:line` hints already in the caller's
+task. Across 144 pairs it appended 96 instead of 192 locations. Prompt
+bytes fell 84,648 → 78,696; stdin 90,112 → 84,096. Median 162.25 →
+160.35 ms, p95 317.53 → 312.66 ms. No other prompt text changed. This is
+not evidence of reduced real worker token use or file reads. An additional
+[buffer experiment](evidence/prompt-copies.csv) at `90e921ec1235` kept the
+wire bytes, summary and usage identical, but median peak RSS rose in 8/9
+cells and total time rose 6,273 → 6,303 ms. Reverted in `a308e9f43`.
+
 ### Worker instructions
 
 The fake Codex CLI captured the task text for `Check a.txt.` before and after
@@ -2063,6 +2111,36 @@ and RPC views agreed. Summary p50/p95 rose from 3.50/6.17 to 4.18/7.09 ms;
 this is an accounting correction, not a performance win. Reverting the
 change requires no ledger migration but loses the extra observations.
 
+### When outstanding reservations exceed the counter (2026-12-28)
+
+[Local clock checks](evidence/local-clocks.jsonl) found that a job created
+at second 20 and finished at 40 with no observed start was reported as 20 s
+waiting and 0 s executing. The new result is two unknowns and 20,000 ms
+wall. Older readings could also claim more job execution than the whole
+request or report zero wall on overflow. `4793af414fc6` shares the grouped
+run clock check with request accounting. On 13 synthetic cases in each
+retained ledger, incorrect readings in at least one pre-existing field fell
+from 22/26 to 0/26. RPC and CLI matched throughout. These are reporting
+checks, not a change to the admission clock or actual workload timings.
+
+[Admission and remote clocks](evidence/replay-clocks.jsonl) caught three
+more cases. An admission at epoch zero looked like a completed request.
+Replaying an earlier admission with the same ID and attempt turned a
+7-second span into 14 seconds despite the conflict warning. A remote action
+wrongly tagged as a local run doubled execution from 4 to 8 seconds beside
+a separate 71-second remote receipt. Incorrect readings fell from 16/28 to
+0/28. The invalid run now marks the affected request damaged, blocking new
+starts. The valid remote receipt remains visible.
+
+The budget correctly refused new starts but reported the same exact pending
+estimate for the largest representable total and every larger total. In
+[72 offline cases](evidence/pending-overflow.jsonl) `d00827bf819a` →
+`084062f27ddc` changed 16/16 overflowing totals from a saturated number to
+`null` with an explicit flag. The exact maximum, zero, missing and resolved
+controls stayed distinct. No overflowing request gained a start. Each arm
+started 16 fake workers in allowed cases. CLI and RPC agreed on all rows.
+These are deliberately extreme synthetic ledger values, not observed costs.
+
 ### An impossible cache write can look valid after summation
 
 A retained receipt reported 10 input tokens including 2 reads and 9 writes.
@@ -2961,6 +3039,129 @@ calls during measurement. A [separate trace](evidence/hub-files.jsonl)
 confirms each list still opens every record. This avoids one race, not the
 linear scan. These are Hub component measurements, not whole-terminal HUD
 costs or a general CPU improvement.
+
+## Run identity and the cost of listing a page (2026-12-28)
+
+An otherwise valid `run.json` restored to a different directory could show
+one job twice. Looking up the wrong ID returned a result on **6/6** trials
+against `d00827bf819a`, **0/6** against `7e96953c040b`.
+[Truncated and repaired controls](evidence/run-identity.csv) kept their
+expected behavior. Reads left both files unchanged. Store lookups and scans
+now check the directory and embedded remote observation together. A remote
+refresh no longer treats a read error like a new run. The first version
+failed the CI watch regression because it lost the existing diagnostic.
+We moved that message to the shared check, removed duplicate checks and
+reran the gate. This detects misplaced records, not tampering that preserves
+all IDs. Repair still requires the correct record; changing its ID alone
+cannot establish what ran.
+
+Each listing still opens and parses every record. `69daf66ac58d` reused one
+buffer per scan, reading the first 8 KiB without asking each file's length,
+then continuing to EOF on the same descriptor. No index, other copy of the
+record or cross-request cache. A [syscall trace](evidence/scan-files.csv)
+found 10,000 → 0 `statx` calls on a 10,000-record page request, with the
+same 10,000 record opens and 20,001 reads. This was before the message fix.
+
+[Release RPC trials](evidence/scan-pages.csv), 20 alternating pairs per
+condition after warm-up, `d00827bf819a` → `69daf66ac58d`. Both controllers
+returned identical ordered pages of 50 on the same store. Times in ms:
+
+| Records | Scope | p50 | p95 | Core CPU sum |
+| ---: | --- | ---: | ---: | ---: |
+| 200 | All | 9.219 → 9.082 | 10.760 → 9.721 | 130 → 130 |
+| 200 | Session | 9.397 → 9.077 | 9.867 → 9.324 | 140 → 140 |
+| 1,000 | All | 5.445 → 5.224 | 9.147 → 9.591 | 100 → 120 |
+| 1,000 | Session | 8.476 → 8.446 | 12.882 → 14.939 | 160 → 150 |
+| 10,000 | All | 46.474 → 43.267 | 46.996 → 43.611 | 910 → 850 |
+| 10,000 | Session | 46.332 → 43.227 | 47.079 → 43.661 | 910 → 850 |
+
+Both p95s for 1,000 records rose. The first controller also created the
+fixture job; RSS is not a matched startup comparison. CPU steps are 10 ms.
+These local measurements do not show a general UI speedup. The same-file
+controls included replacement at equal size and mtime, permissions, damage,
+repair, deletion and reuse. The unit test also rejects trailing garbage
+after an exactly 8 KiB valid prefix.
+
+### Does the page change help a running Hub?
+
+[Six paired-size sessions](evidence/hub-groups.jsonl) kept the Pi side at
+`d00827bf819a` and compared its release core with `24496ea6077e`. Six local
+jobs per session, alternating success and cancellation, all 36 rendered.
+
+| Records | Idle lists in 60 s | Idle core CPU ms | Idle core RSS KiB | Lists during jobs | Worst notice to redraw ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 200 | 11 → 11 | 70 → 70 | 16,976 → 17,348 | 16 → 17 | 16.36 → 14.82 |
+| 1,000 | 11 → 11 | 100 → 100 | 17,328 → 18,096 | 15 → 16 | 17.30 → 19.70 |
+| 10,000 | 10 → 10 | 570 → 500 | 16,184 → 16,992 | 12 → 12 | 85.73 → 71.13 |
+
+Closed for 60 s: no lists in any run, but 809 bytes on core stdout in
+the original 200-record session (not attributed). All 18 forced overlaps
+used two lists each. External changes took 7.508–7.555 s. One session per
+size and arm, no general improvement: at 10,000 records the candidate still
+read 180.6 MB idle, and at smaller sizes the extra active lists cost more.
+
+### A missing observation is not free capacity
+
+The identity fix above also exposed a regression: a list that skipped an
+unreadable job was used to decide that another submission would fit. Its
+old `.read` receipt could separately mark the source copy safe to reuse.
+Both reproduced in tests. At `cac6f21937f7` the submit and release paths
+require a readable inventory. A receipt alone now needs evidence that the
+run directory was removed. Storage and launch also reuse the records just
+read for that decision, not another directory scan. Release checks again.
+
+[48 network-isolated fake Slurm trials](evidence/remote-identity.jsonl)
+compared three builds. On ten damaged cases per build, extra submissions /
+releases were 6 / 4 at `d00827bf819a`, 10 / 10 at `24496ea6077e`, and
+**0 / 0** after the fix. All ten final refusals made zero calls to fake SSH
+and left the evidence untouched. All builds allowed both different-job
+controls and refused all four duplicates with healthy or repaired records.
+A separate restart test kept a job on hold, released it after repair and
+still honored an explicit stop during damage. This checks local decisions,
+not a real cluster. A controller cannot count jobs that left no record or
+whose entire directory disappeared. It also cannot assign a broken record
+to a machine reliably: submissions elsewhere can be blocked until repair.
+
+### Forget during a final attach save
+
+[Lock ordering checks](evidence/attach-lock.csv) used a real binary, fake SSH
+inside a networkless sandbox and a barrier immediately before opening the second
+record lock during attach. The first save is best-effort. A completed concurrent
+forget caused a spurious ENOENT in all three baseline trials. With `ef0821fe4d27`,
+the absent directory plus retirement marker stopped the late save in six of six;
+no directory returned. Removing only `run.json` instead kept all six damaged
+directories and failed the save rather than recreating a record. Six untouched
+controls completed normally. The fixture command ran once per trial, not again on
+attach. This does not test a shared filesystem or a real scheduler.
+
+### An interrupted first observation
+
+The stricter inventory also made an existing race costly. A failed initial
+write could leave a visible directory without a record, blocking later
+submissions. At `26071517def4` the first event and record are prepared
+under a private non-run name and published together without replacing an
+existing directory. Forget moves the directory out of view before removing
+files. Refresh refuses to recreate a record inside a damaged directory.
+The held-job regression also caught a local inventory error being saved
+as a machine failure. Background recovery now backs off on transport or
+timeout failures, not a local inventory refusal.
+
+[Eight disk-full injections](evidence/remote-publication.jsonl) at first
+event or record sync. No initial submission in either version. Partial run
+directories went from 4/4 to 0/4 and a later independent fake job from
+0/4 to 4/4 released. [The 48-case identity test](evidence/remote-retained.jsonl)
+still observed zero extra submissions or releases in all ten damaged
+cases on the new build. A process death can leave hidden staging files;
+this is not a power-loss guarantee or a repair for older damaged records.
+
+Some filesystems can rename directories but reject the exclusive flag.
+[24 simulated syscall results](evidence/rename-injected.jsonl) reproduced
+six refused starts with that limitation. At `afa34f800ce5`, all six started
+and released once; all six duplicate attempts were refused. Existence,
+permission and I/O errors still prevented all six starts. This is not a
+measurement on NFS. On the fallback, a non-OMS process can create an empty
+directory between the absence check and rename. A populated directory
+cannot be replaced, and OMS starts still hold the request ID claim.
 
 ## Idle agent and collection queries (2026-12-27)
 

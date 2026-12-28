@@ -272,6 +272,14 @@ there. Where that lock holds only on one computer (Lustre with `localflock`, NFS
 `local_lock`), starts and cleanups through different login nodes do not exclude each other: run
 `cleanup` through the login node you start from.
 
+**Damaged local records.** If OMS says it cannot check submission limits, stop
+submitting and reconcile the named run with the scheduler, including held or
+requeued jobs. A record with no readable identity can block other machines too.
+Do not delete the directory, manufacture a `run.json`, or use `--forget` to clear
+that error. Preserve the damaged state, recover the matching record from a known
+good backup with writers stopped and check the job ID, machine and results before
+resuming. If they cannot be reconciled, leave submission blocked.
+
 **A broken connection is not a failure.** A command goes on there without the connection, and
 `on` and `attach` take up the output where it stopped. If nobody can tell how something stands, OMS says
 that. It never starts it again, here or on another machine.

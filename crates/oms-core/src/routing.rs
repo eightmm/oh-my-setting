@@ -455,23 +455,17 @@ pub(crate) fn plan(
             Ok(options) => {
                 for mut choice in options {
                     let first = prefer || want.profile == Profile::Fast;
-                    choice.reasons.push(
-                    if prefer {
-                        "local preference: this choice uses no subscription"
-                    } else if first {
-                        "it costs nothing and uses no plan, so it ranks first for fast work"
-                    } else {
-                        "it costs nothing and uses no plan: the fallback when the plans are spent \
-                         or fail"
-                    }
-                    .into(),
-                );
                     let shaky = shaky(&status.id);
-                    if shaky {
-                        choice
-                            .reasons
-                            .push("failed recently, so it ranks last".into());
-                    }
+                    let reason = if shaky {
+                        "failed recently, so it ranks last"
+                    } else if prefer {
+                        "local preference"
+                    } else if first {
+                        "ranks first for fast work"
+                    } else {
+                        "fallback if plans run out or fail"
+                    };
+                    choice.reasons.push(reason.into());
                     let tier = if first { 0 } else { 2 };
                     ranked.push(((shaky, tier, false, false, 0, true), ids.len(), choice));
                 }
