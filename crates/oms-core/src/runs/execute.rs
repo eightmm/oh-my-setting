@@ -121,14 +121,13 @@ impl Manager {
                 }
                 self.store.copied(call.id, &copy.base)?;
                 let skipped = copy.skipped.join(", ");
-                self.update(call.id, |run| {
+                if let Some(run) = self.update(call.id, |run| {
                     run.root = copy.repo.as_ref().map(|r| r.display().to_string());
                     if !skipped.is_empty() {
                         run.route
                             .push(format!("not copied for the worker: {skipped}"));
                     }
-                });
-                if let Some(run) = self.update(call.id, |_| {}) {
+                }) {
                     let notes = self.overlaps(&run, false).await;
                     self.update(call.id, |run| run.route.extend(notes));
                 }
