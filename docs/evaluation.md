@@ -3097,6 +3097,18 @@ not a real cluster. A controller cannot count jobs that left no record or
 whose entire directory disappeared. It also cannot assign a broken record
 to a machine reliably: submissions elsewhere can be blocked until repair.
 
+### Forget during a final attach save
+
+[Lock ordering checks](evidence/attach-lock.csv) used a real binary, fake SSH
+inside a networkless sandbox and a barrier immediately before opening the second
+record lock during attach. The first save is best-effort. A completed concurrent
+forget caused a spurious ENOENT in all three baseline trials. With `ef0821fe4d27`,
+the absent directory plus retirement marker stopped the late save in six of six;
+no directory returned. Removing only `run.json` instead kept all six damaged
+directories and failed the save rather than recreating a record. Six untouched
+controls completed normally. The fixture command ran once per trial, not again on
+attach. This does not test a shared filesystem or a real scheduler.
+
 ### An interrupted first observation
 
 The stricter inventory also made an existing race costly. A failed initial
