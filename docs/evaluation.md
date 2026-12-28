@@ -2853,6 +2853,27 @@ regrade past runs.
   not detect activity Pi never reports. See `tests/paired-stop.test.ts`
   and `tests/blind-cases.test.ts` under `extensions/pi`.
 
+### Cancellation confirmation is not result delivery (2026-12-28)
+
+A correction can arrive while a background job is running. In the pilot,
+`cancelRequestedMs` marks the request. `cancelConfirmedMs` requires a
+successful `oms_agents cancel` reply on the same call, matching run ID and
+cancelled status in both the envelope and run, and a cancelled final record.
+Neither produces `receipt`. An unrelated job, a group cancellation or an
+unmatched tool reply cannot confirm that individual cancellation. A null
+confirmation alone does not mean the job kept running.
+
+[Two-job controls](evidence/cancel-observation.csv) used real Pi 1.10 and
+1.12, **loopback** responses, and controllers `d00827bf819a` and
+`2d94178a66a2`. The scripted model requested cancellation of a synthetic
+timer after a scope correction and left a second timer alone. The next
+model context contained the terminal reply in all eight trials. The driver
+at `7a1f7543d7e1` recorded no separate confirmation time; `ddebc9516`
+recorded it in all four follow-ups. Neither driver counted the status as
+a result. The other job succeeded and delivered a notice in all eight.
+These checks exercise attribution, not a model's choice to cancel, and
+do not supply missing receipts for old trials.
+
 ### A deadline without a reply (2026-12-28)
 
 `requests` in the pilot counts observed assistant `message_end` events, not

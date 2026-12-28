@@ -1,0 +1,9 @@
+pi,product,observer,correction_sent_ms,visible_ms,cancel_requested_ms,terminal_reply_in_next_context,cancel_confirmation_ms,cancelled_result_received,unrelated_status,unrelated_notice_ms,assistant_ends
+1.10.0,baseline,before,460,495,498,1,,0,succeeded,3393,5
+1.10.0,baseline,after,314,348,351,1,426,0,succeeded,3269,5
+1.10.0,candidate,before,311,348,352,1,,0,succeeded,3263,5
+1.10.0,candidate,after,308,371,381,1,496,0,succeeded,3272,5
+1.12.0,baseline,before,547,594,601,1,,0,succeeded,3494,5
+1.12.0,baseline,after,522,549,553,1,616,0,succeeded,3453,5
+1.12.0,candidate,before,537,567,569,1,,0,succeeded,3481,5
+1.12.0,candidate,after,505,559,565,1,671,0,succeeded,3470,5
