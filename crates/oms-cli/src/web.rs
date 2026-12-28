@@ -217,17 +217,21 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         manager,
     });
     let work = async {
-        let code = login::new_code(&dir, web.open)?;
+        // Other accounts can read what the browser is started with. Only on Linux the code
+        // in it is of no use to them.
+        let told = web.open && cfg!(target_os = "linux");
+        let code = login::new_code(&dir, told)?;
         keep(
             &dir.join("server.json"),
             json!(record).to_string().as_bytes(),
         )?;
-        announce(&record, &code, web.open, json);
+        announce(&record, &code, told, json);
         if record.tailscale.is_some() && !json {
             explain(&dir);
         }
         if web.open {
-            open(&login_at(&record.url(), &code));
+            let url = record.url();
+            open(&if told { login_at(&url, &code) } else { url });
         }
         tokio::join!(
             server.tail.work(server.clone()),
