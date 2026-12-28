@@ -269,9 +269,9 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
     for file in fs::read_dir(ui).unwrap().flatten() {
         let name = file.file_name().into_string().unwrap();
         let (path, kind) = match name.rsplit_once('.').unwrap().1 {
-            "html" => ("/".to_string(), "text/html"),
-            "css" => (format!("/{name}"), "text/css"),
-            "js" => (format!("/{name}"), "text/javascript"),
+            "html" => ("/".to_string(), "text/html; charset=utf-8"),
+            "css" => (format!("/{name}"), "text/css; charset=utf-8"),
+            "js" => (format!("/{name}"), "text/javascript; charset=utf-8"),
             "webmanifest" => (format!("/{name}"), "application/manifest+json"),
             "png" => (format!("/{name}"), "image/png"),
             other => panic!("the page has a file of a kind that is not served: {other}"),
@@ -279,7 +279,7 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
         let got = web.get(&path);
         assert_eq!(got.status, 200, "{name}");
         assert!(
-            got.head.contains(&format!("content-type: {kind}")),
+            got.head.contains(&format!("content-type: {kind}\r\n")),
             "{name}"
         );
         assert!(got.bytes == fs::read(file.path()).unwrap(), "{name}");
