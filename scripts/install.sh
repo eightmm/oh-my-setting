@@ -306,7 +306,7 @@ fi
 if [ -z "$built" ]; then
     features=()
     if [ "$web" = 1 ]; then features=(--features web); fi
-    cargo build --release --locked --manifest-path "$root/Cargo.toml" -p oms-cli "${features[@]}"
+    cargo build --release --locked --manifest-path "$root/Cargo.toml" -p oms-cli ${features[@]+"${features[@]}"}
     built=${CARGO_TARGET_DIR:-$root/target}/release/oms
 fi
 core "$built" || { echo "not an OMS build: $built" >&2; exit 1; }
