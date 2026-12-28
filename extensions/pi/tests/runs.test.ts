@@ -2065,6 +2065,49 @@ run("a result appended during recovery is not delivered twice or found by walkin
 	} finally { core.mock.restore(); }
 });
 
+for (const move of ["missing ancestor", "shifted window", "sibling"]) {
+	run(`a receipt stays tied to its saved suffix: ${move}`, async (r) => {
+		const file = () => join(r.home, "saved.jsonl");
+		const asked = { id: "asked", parentId: move === "missing ancestor" ? "missing" : null };
+		const entries = new Map<string, { id: string; parentId: string | null }>([[asked.id, asked]]);
+		let leaf = asked.id;
+		const session = { getSessionFile: file, getLeafId: () => leaf, getEntry: (id: string) => entries.get(id), getBranch: () => [...entries.values()] };
+		Object.assign(r.ctx.sessionManager, session);
+		await r.tool("oms_agents", { action: "ask", task: "FAKE=ok", background: true });
+		await until("initial delivery", () => r.messages.length === 1);
+		const { details } = r.messages.pop()!.message;
+		await r.replace("resume", "session-1");
+		const append = (id: string) => {
+			entries.set(id, { id, parentId: leaf });
+			leaf = id;
+		};
+		append("result");
+		Object.assign(entries.get(leaf)!, { type: "custom_message", customType: "oms-result", details });
+		if (move === "shifted window") for (let i = 2; i < 4096; i++) append(String(i));
+		Object.assign(r.ctx.sessionManager, session);
+		const call = Core.prototype.call;
+		let returned = false;
+		const core = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+			const answer = await call.apply(this, args);
+			if (args[0] === "delivery.pending") {
+				if (move === "shifted window") { append("more"); append("later"); }
+				if (move === "sibling") { leaf = asked.id; append("other"); }
+				returned = true;
+			}
+			return answer;
+		});
+		try {
+			await r.emit("session_tree");
+			await until("pending receipt lookup", () => returned);
+			await new Promise((go) => setImmediate(go));
+			const methods = core.mock.calls.map((c) => c.arguments[0]);
+			assert.equal(methods.includes("delivery.ack"), move !== "sibling");
+			assert.ok(!methods.includes("agent.get"));
+			assert.equal(r.messages.length, 0);
+		} finally { core.mock.restore(); }
+	});
+}
+
 run("a Hub revision rechecks the selected hunk and starts a continuation only after input", async (r) => {
 	const first = await r.tool("oms_agents", { action: "delegate", provider: "codex", write: true, task: "FAKE=edit" });
 	const id = first.details.id;

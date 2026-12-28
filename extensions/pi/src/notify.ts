@@ -82,14 +82,15 @@ export function deliveries(pi: ExtensionAPI, core: Core, busy: (id: string) => b
 		generation++;
 		offered.clear();
 	});
-	function branch({ sessionManager: session }: ExtensionContext) {
+	function branch({ sessionManager: session }: ExtensionContext, until?: string) {
 		// Walk only the receipt window, not the entire session before slicing it.
 		const leaves: string[] = [];
 		const seen = new Set<string>();
 		let id = session.getLeafId();
-		while (id && leaves.length < 4096) {
+		while (id && id !== until && leaves.length < 4096) {
 			const entry = session.getEntry(id);
-			if (!entry || entry.id !== id) return;
+			if (!entry) break; // As in Pi's getBranch, keep the readable suffix.
+			if (entry.id !== id) return;
 			leaves.push(id);
 			id = entry.parentId;
 			if (entry.type !== "custom_message" || entry.customType !== "oms-result") continue;
@@ -97,6 +98,7 @@ export function deliveries(pi: ExtensionAPI, core: Core, busy: (id: string) => b
 			if (details?.group?.id) seen.add(details.group.id);
 			if (Array.isArray(details?.runs)) for (const run of details.runs.slice(0, 128)) if (run?.id) seen.add(run.id);
 		}
+		if (until && id !== until) return;
 		return { seen, leaves: leaves.reverse() };
 	}
 	async function reconcile(ctx: ExtensionContext, resume: boolean) {
@@ -104,35 +106,38 @@ export function deliveries(pi: ExtensionAPI, core: Core, busy: (id: string) => b
 		const stamp = generation;
 		if (!core.receipts) await core.policy();
 		if (stamp !== generation || !core.receipts) return;
-		let page = branch(ctx);
+		const page = branch(ctx);
 		const anchor = page?.leaves.at(-1);
 		if (!page || !anchor) return;
 		const params = { session: ctx.sessionManager.getSessionId(), cwd: ctx.cwd, leaves: page.leaves };
+		let tail = page;
+		const seen = (id: string) => page.seen.has(id) || tail.seen.has(id);
 		// A result can become durable while pending/get is in flight. Never
 		// redeliver it or acknowledge the old branch from a sibling.
 		const current = () => {
 			if (stamp !== generation || ctx.sessionManager.getSessionId() !== params.session) return false;
-			if (ctx.sessionManager.getLeafId() === page?.leaves.at(-1)) return true;
-			const next = branch(ctx);
-			if (!next?.leaves.includes(anchor)) return false;
-			page = next;
+			if (ctx.sessionManager.getLeafId() === tail.leaves.at(-1)) return true;
+			const next = branch(ctx, anchor);
+			if (!next) return false;
+			tail = next.leaves.length ? next : page;
 			return true;
 		};
 		const { events } = await core.call("delivery.pending", params);
 		if (!events.length || !current()) return;
-		const ids = events.filter((id) => page?.seen.has(id));
+		const ids = events.filter(seen);
 		for (let i = 0; i < ids.length; i += 128) {
 			if (!current()) return;
 			await core.call("delivery.ack", { ...params, ids: ids.slice(i, i + 128) });
 		}
 		if (!resume) return;
-		for (const id of events.filter((id) => !page?.seen.has(id) && !offered.has(id) && !busy(id)).slice(0, 32)) {
+		const skip = (id: string) => seen(id) || offered.has(id) || busy(id);
+		for (const id of events.filter((id) => !skip(id)).slice(0, 32)) {
 			if (!current()) return;
-			if (page.seen.has(id)) continue;
+			if (skip(id)) continue;
 			const group = id.startsWith("g") ? (await core.call("agent.group", { id })).group : undefined;
 			const run = group ? undefined : (await core.call("agent.get", { id })).run;
 			if (!current()) return;
-			if (page.seen.has(id) || busy(id) || offered.has(id)) continue;
+			if (skip(id)) continue;
 			if (run ? isLive(run) || run.session !== params.session : group?.status === "running" || group?.session !== params.session) continue;
 			// Use short links even for a large number of old completions.
 			const content = run ? format.line(run) : `Group ${id} ${group?.status}. Ask oms_team for its result.`;
