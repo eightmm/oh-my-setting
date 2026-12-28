@@ -30,7 +30,12 @@ pub(super) fn save_with_request(
     let known = match store.load(&record.id) {
         Ok(run) if run.action == Action::Remote => Some(run),
         Ok(_) => return Err(Failure::invalid(format!("{} is no remote job", record.id))),
-        Err(_) => None,
+        // Only an absent record can be initialized. Leave unreadable or
+        // conflicting evidence in place, including on a later refresh.
+        Err(e) => match store.dir(&record.id).join("run.json").symlink_metadata() {
+            Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => None,
+            _ => return Err(e),
+        },
     };
     // The log says what was last logged, also when a look died before it saved
     // the record: that is not logged again.

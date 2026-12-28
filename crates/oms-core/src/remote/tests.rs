@@ -244,6 +244,20 @@ fn local_pruning_and_recovery_leave_remote_jobs_alone() {
     assert!(store.scan_orphans(|_| {}).unwrap().is_empty());
     store.prune(0);
     assert!(store.load("m1").is_ok() && store.load("m2").is_ok());
+
+    // Restoring only the embedded observation to a different run must
+    // neither supply a foreign result nor let a refresh erase the conflict.
+    run.remote = store.load("m2").unwrap().remote;
+    let wrong = serde_json::to_string(&run).unwrap();
+    store.put("m1", "run.json", &wrong).unwrap();
+    assert!(load(&store, "m1").is_err());
+    assert_eq!(records(&store).len(), 1);
+    assert!(save(&store, &job("m1", Progress::Ended(1))).is_err());
+    assert_eq!(
+        std::fs::read_to_string(store.dir("m1").join("run.json")).unwrap(),
+        wrong
+    );
+    assert_eq!(moves(&store, "m1"), [Running]);
 }
 
 #[test]

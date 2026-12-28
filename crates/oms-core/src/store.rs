@@ -123,10 +123,20 @@ pub fn plain_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric())
 }
 
+// A misplaced but well-formed record must not redirect recovery, retention
+// or a result lookup. Never quote identifiers taken from damaged contents.
+fn record_identity(id: &str, run: &RunRecord) -> Result<()> {
+    if run.id != id || run.remote.as_ref().is_some_and(|r| r.id != id) {
+        return Err(Failure::invalid("run id does not match directory"));
+    }
+    Ok(())
+}
+
 fn read_record(id: &str, dir: PathBuf) -> Result<RunRecord> {
     let text = fs::read(dir.join("run.json"))?;
     let mut run: RunRecord = serde_json::from_slice(&text)
         .map_err(|e| Failure::new(FailureKind::Unknown, format!("run {id}: {e}")))?;
+    record_identity(id, &run)?;
     // Older records kept the sandbox refusal but lost the command.
     if run.verified.is_none()
         && run.pending_verify.is_none()
@@ -623,7 +633,10 @@ impl Store {
             Err(e) if matches!(e.kind(), NotFound | NotADirectory) => return None,
             Err(e) => return Some(e.to_string()),
         };
-        let e = serde_json::from_slice::<RunRecord>(&text).err()?;
+        let e = match serde_json::from_slice::<RunRecord>(&text) {
+            Ok(run) => return record_identity(id, &run).err().map(|e| e.message),
+            Err(e) => e,
+        };
         let gist = serde_json::from_slice::<Gist>(&text);
         if gist.is_ok_and(|g| !lost(g.action == "remote", g.status, g.owner.as_ref())) {
             return None;
@@ -1675,6 +1688,24 @@ mod tests {
             store.dir("bad-id").join("run.json"),
         )
         .unwrap();
+        // A valid record restored to the wrong directory cannot speak for
+        // another run or turn its live record into a pruning candidate.
+        store.make_dir("rwrong").unwrap();
+        let mut misplaced = rb.clone();
+        misplaced.id = rv.id.clone();
+        store
+            .put(
+                "rwrong",
+                "run.json",
+                &serde_json::to_string(&misplaced).unwrap(),
+            )
+            .unwrap();
+        assert!(store.load("rwrong").is_err());
+        assert!(store.known("rwrong").is_err());
+        assert_eq!(
+            store.unreadable("rwrong").as_deref(),
+            Some("run id does not match directory")
+        );
         let ids = |runs: Vec<RunRecord>| runs.into_iter().map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(ids(store.list().unwrap()), ["rv", "rb", "ra"]);
         assert_eq!(ids(store.recent(0)), ["rv", "rb", "ra"]);

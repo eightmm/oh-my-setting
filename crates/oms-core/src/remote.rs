@@ -654,8 +654,6 @@ pub async fn start(
             .filter(|r| {
                 intent.is_some()
                     && old.action == crate::types::Action::Remote
-                    && old.id == id
-                    && r.id == id
                     && r.intent == intent
                     && r.machine == asked.machine
                     && r.place == place
@@ -692,7 +690,7 @@ pub async fn start(
         .collect();
     let parent = std::env::var(crate::process::RUN_ENV)
         .ok()
-        .and_then(|id| store.load(&id).ok().filter(|r| r.id == id))
+        .and_then(|id| store.load(&id).ok())
         .filter(|r| {
             r.action == crate::types::Action::Job
                 && r.status.is_live()
