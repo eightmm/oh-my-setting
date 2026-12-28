@@ -1621,6 +1621,21 @@ fn the_next_oms_settles_what_a_dead_one_left() {
     rig.put(&file, &run(&rig, &id).to_string());
     assert_eq!(look(&id, 100)["slurm"]["held"], true);
     assert_eq!((calls("scontrol release"), calls("scancel")), (0, 0));
+    // A damaged local record is not a machine outage. An unrelated attach
+    // must not inherit a failed scheduler reading from this attempt.
+    for entry in fs::read_dir(rig.home.join(".local/state/oms/cache")).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("machine-")
+            && path.extension().is_some_and(|x| x == "json")
+        {
+            let reading: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert!(reading["error"].is_null(), "{}", reading["error"]);
+        }
+    }
     fs::remove_dir_all(rig.home.join(misplaced)).unwrap();
     assert_eq!(look(&id, 100)["slurm"]["held"], false);
     look(&id, 100);

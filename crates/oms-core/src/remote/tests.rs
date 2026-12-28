@@ -269,6 +269,11 @@ fn local_pruning_and_recovery_leave_remote_jobs_alone() {
     assert!(done().is_empty());
     std::fs::remove_file(store.dir("m1").join("run.json")).unwrap();
     assert!(done().is_empty());
+    // A stale refresh must not reinitialize a damaged directory without
+    // the original request root, stop flag, or history of allocations.
+    assert!(save(&store, &job("m1", Progress::Running)).is_err());
+    assert!(!store.dir("m1").join("run.json").exists());
+    assert!(records::scan(&store, true).is_err());
     std::fs::remove_dir_all(store.dir("m1")).unwrap();
     assert_eq!(done(), "m1");
 }

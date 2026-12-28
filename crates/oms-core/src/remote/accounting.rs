@@ -109,7 +109,9 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
     // What it did not come to, the next look does. A machine that did not answer is left
     // alone for longer each time, as by the look.
     let error = match tokio::time::timeout(BRIEF, done).await {
-        Ok(Err(e)) if e.kind != FailureKind::CommandFailed => e,
+        // Local records, user limits and command outcomes say nothing
+        // about whether the machine will answer an unrelated attach.
+        Ok(Err(e)) if matches!(e.kind, FailureKind::TransportError | FailureKind::Timeout) => e,
         Ok(_) => return,
         Err(_) => Failure::new(FailureKind::Timeout, "no answer in time"),
     };

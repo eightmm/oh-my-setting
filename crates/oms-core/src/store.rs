@@ -191,7 +191,7 @@ impl Store {
         Self::allocate('r', |id| self.dir(id))
     }
 
-    /// The directory of a run whose id was given elsewhere, as a remote job's.
+    #[cfg(test)]
     pub(crate) fn make_dir(&self, id: &str) -> Result<()> {
         if !plain_id(id) {
             return Err(Failure::invalid(format!("not a run id: `{id}`")));
@@ -328,9 +328,12 @@ impl Store {
     }
     /// `sync` is false for what a crash may lose, such as the latest activity.
     pub(crate) fn put_record(&self, run: &RunRecord, sync: bool) -> Result<()> {
+        Self::write_record(&self.dir(&run.id), run, sync)
+    }
+    pub(crate) fn write_record(dir: &Path, run: &RunRecord, sync: bool) -> Result<()> {
         let text = serde_json::to_vec_pretty(run)
             .map_err(|e| Failure::new(FailureKind::Unknown, e.to_string()))?;
-        replace(&self.dir(&run.id).join("run.json"), &text, sync)
+        replace(&dir.join("run.json"), &text, sync)
     }
     pub fn load(&self, id: &str) -> Result<RunRecord> {
         parse_record(id, &fs::read(self.checked(id)?.join("run.json"))?)
