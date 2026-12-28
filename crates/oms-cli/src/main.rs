@@ -202,7 +202,8 @@ enum Command {
         #[arg(long, requires = "submit", value_name = "INDEX")]
         optional_step: Vec<u32>,
         /// Check on the execution node first. Repeat for program, file, dir, dataset,
-        /// gpu, gpus, vram_mb, scratch_mb or results_mb.
+        /// scratch_mb or results_mb. Without --submit gpus=N, gpu=KIND, vram_mb=N, cpus=N and
+        /// ram_mb=N are reserved for the command instead; with it the first three are checked.
         #[arg(long, value_name = "KEY=VALUE")]
         require: Vec<String>,
         /// A preceding OMS run. Same cluster: afterok, afternotok or aftercorr.

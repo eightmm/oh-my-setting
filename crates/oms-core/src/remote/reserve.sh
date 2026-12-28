@@ -2,6 +2,10 @@
 # for. A reservation is a file that the run itself keeps locked: its shell opened it, all
 # that the run starts inherits it, and the kernel lets it go with the last of them. So no
 # clock and no other process decides when it ends. Comes after hardware.sh.
+unreserved() {
+	printf 'OMS reservation on %s: %s\n' "${HOSTNAME:-this machine}" "$*" >&2
+	exit 78
+}
 # One place for all of OMS on this machine, whoever starts the run and whatever its login
 # files set. The kernel's own number keeps machines apart that share a home.
 place_of() { printf '%s' "$HOME/.local/state/oms-reserved/$(cat /proc/sys/kernel/random/boot_id)"; }
@@ -215,4 +219,76 @@ judge() {
 		if (lack) print "wait " given " " names " " runs hint
 		else print "take " given
 	}'
+}
+# A new name in the place, in the order of arrival.
+reserve_file() {
+	local spot
+	spot=$(place_of)
+	(umask 077 && mkdir -p "$spot") 2>/dev/null || unreserved "cannot write to $spot"
+	printf '%s' "$spot/$(date +%s%N)-$$"
+}
+# FILE and its open descriptor, then KEY=VALUE. Prints the GPUs it got. It waits only for
+# what other reservations hold, a day at most; for anything else nobody knows an end.
+reserve() {
+	local file=$1 fd=$2 one answer cards why= told= turn= until=$((SECONDS + 86400))
+	local count= mb=all kind=- cpus=0 ram=0
+	local run=${OMS_RUN-}
+	shift 2
+	# A word of its line, by which others know what they wait for.
+	case $run in '' | *[!A-Za-z0-9_-]*) run=pid$$ ;; esac
+	[ -z "${OMS_RESERVED-}" ] || unreserved "this command runs within a reservation already; ask for all of it at once"
+	[ -z "${SLURM_JOB_ID-}" ] || unreserved "Slurm gave this job what it has"
+	for one; do
+		case $one in
+		gpus=*) count=${one#*=} ;;
+		vram_mb=*) mb=${one#*=} count=${count:-1} ;;
+		gpu=*) kind=$(printf '%s' "${one#*=}" | tr 'A-Z' 'a-z' | tr -cd 'a-z0-9') count=${count:-1} ;;
+		cpus=*) cpus=${one#*=} ;;
+		ram_mb=*) ram=${one#*=} ;;
+		esac
+	done
+	command -v flock >/dev/null || unreserved "flock is not installed"
+	flock -w 5 "$fd" 2>/dev/null || unreserved "no lock can be taken in ${file%/*}"
+	# One that stood still for a minute before this may have lost its file to another start.
+	[ "$file" -ef "/proc/self/fd/$fd" ] || unreserved "$file is gone; start it again"
+	exec 8>"${file%/*}/lock" || unreserved "cannot write to ${file%/*}"
+	while :; do
+		until flock -w 60 8 2>/dev/null; do
+			[ -n "$told" ] || unreserved "others have been looking at this machine for a minute"
+		done
+		answer=$({
+			[ $cpus$ram = 00 ] || hardware
+			[ -z "$count" ] || graphics
+			reservations 1
+		} 8>&- {fd}>&- | judge "${file##*/}" "$count" "$mb" "$kind" "$cpus" "$ram")
+		case $answer in
+		'take '*)
+			cards=${answer#take }
+			printf '%s\n' "holds $run ${count:-0} $mb $kind $cpus $ram $cards" >"$file" ||
+				unreserved "cannot write to $file"
+			[ "$cards" = none ] || printf '%s' "$cards"
+			exit 0
+			;;
+		'wait '*) read -r _ cards turn why <<<"$answer" ;;
+		# A place in the queue is not lost to a reading that fails or a program that came;
+		# until that is over it keeps nothing from others but a GPU that it could use.
+		*)
+			[ -n "$told" ] || unreserved "$([[ $answer = 'no '* ]] && printf '%s' "${answer#no }" || echo 'nobody can tell what is free')"
+			cards=-
+			;;
+		esac
+		printf '%s\n' "waits $run ${count:-0} $mb $kind $cpus $ram $cards" >"$file" ||
+			unreserved "cannot write to $file"
+		flock -u 8
+		[ $SECONDS -lt $until ] || unreserved "waited a day for ${why:-room}"
+		[ -n "$told" ] || printf 'OMS reservation on %s: waits for %s\n' "${HOSTNAME:-this machine}" "${why:-room}" >&2
+		told=1
+		# Whoever waits only to start a shell that was killed waits for nobody.
+		kill -0 $$ 2>/dev/null || exit 78
+		# Until the first of them ends; a look every ten seconds sees the rest.
+		one=$SECONDS
+		[ ! -e "${file%/*}/${turn%%,*}" ] || flock -s -w 10 "${file%/*}/${turn%%,*}" true 2>/dev/null
+		# At once if there was nothing to wait on, as where only a mark is left.
+		if [ $((SECONDS - one)) -gt 0 ]; then sleep 0.2; else sleep 3; fi
+	done
 }

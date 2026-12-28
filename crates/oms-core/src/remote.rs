@@ -32,6 +32,7 @@ pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
 pub use fetch::{Collected, fetch, file, kept, results};
 pub(crate) use fetch::{collection, required_text};
+pub(crate) use preflight::reserves;
 pub use records::{forget, load, records};
 use records::{prune, save};
 pub(crate) use transport::Contact;
@@ -583,6 +584,12 @@ pub async fn start(
         return Err(Failure::invalid(
             "jobs go there with --submit: what follows -- is then what sbatch gets",
         ));
+    } else if machine.scheduler.is_some() && preflight::wants_gpu(asked.requirements) {
+        return Err(Failure::invalid(format!(
+            "{} hands out GPUs through Slurm, and this would run on its login node: \
+             use --submit with --gpus=N after --",
+            asked.machine
+        )));
     }
     let mut preparation_ms = None;
     let code = match asked.within {

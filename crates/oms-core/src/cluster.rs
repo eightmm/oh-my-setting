@@ -836,6 +836,10 @@ impl Timing {
             timing.transfer_secs = timing.transfer_ms.map(seconds);
             timing.collection_secs = timing.collection_ms.map(seconds);
             timing.execution_secs = r.ran_for();
+            if remote::reserves(&r.requirements) {
+                // It may have waited for others there, and nobody counted how long.
+                timing.queue_secs = None;
+            }
             if let Some(job) = &r.slurm {
                 timing.queue_secs = job
                     .rows

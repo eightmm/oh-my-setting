@@ -6,6 +6,7 @@ mod github;
 mod history;
 mod jobs;
 mod remote;
+mod reserve;
 mod rig;
 mod schedule;
 mod session;

@@ -115,8 +115,9 @@ between replies. A relayed pong still proves reachability, not permission to run
 driver and the newest CUDA it runs, the CUDA toolkit (`nvcc`), programs, the room in `root`, `data` and
 `scratch` and, with Slurm, the partitions, their free processors and GPUs and your accounts. Behind a login node
 its own hardware is named as that and not as the cluster's. What could not be read is
-`unknown`, never 0; a GPU counts as free when no program computes on it and at most 1 GB of its
-memory is in use. The answer is kept: for a
+`unknown`, never 0; a GPU counts as free when no program computes on it, no run of OMS has
+[reserved it](#reserve-what-a-run-needs) and at most 1 GB of its memory is in use. Of one that is
+not free it says how much memory can still be reserved. The answer is kept: for a
 minute another call does not connect again, `--refresh` does, and `oms machines
 --refresh` asks every machine that may be used. When a machine does not answer, its last answer is shown with its
 age, and load, free memory and free GPUs as they were `then`; the command then ends with
@@ -222,7 +223,8 @@ benchmarks keep the name. Runs of the same commit with another dataset or versio
 code, so what a project prepares beside its code from one is not taken for the other.
 
 **Check the execution environment.** Repeat `--require KEY=VALUE` to check the
-command host or the allocated Slurm batch node before the work starts.
+command host or the allocated Slurm batch node before the work starts. Without Slurm
+`gpus`, `gpu`, `vram_mb`, `cpus` and `ram_mb` [reserve](#reserve-what-a-run-needs) instead.
 
 ```bash
 oms on lab --require program=g++ --require file=config.toml --require dir=vendor/pkg -- make
@@ -234,8 +236,8 @@ oms on hpc --submit --data samples@1 --require dataset=x --require results_mb=10
 `--data` and a relative path that resolves inside the selected dataset. For a file
 elsewhere use `file=PATH`. `dir` expects a nonempty
 directory. `scratch_mb` checks free MiB on `$OMS_SCRATCH` (otherwise `$TMPDIR` or
-`/tmp`), `results_mb` on the current directory. Only GPU checks (`gpu=MODEL`,
-`gpus=COUNT`, `vram_mb=FREE`) need Python 3 and a loadable CUDA driver and runtime.
+`/tmp`), `results_mb` on the current directory. In a Slurm job `gpu=MODEL`,
+`gpus=COUNT` and `vram_mb=FREE` need Python 3 and a loadable CUDA driver and runtime.
 They check the first COUNT visible devices (one by default) through the runtime.
 A failed check exits 78 before the payload starts. The checks share a 30 second limit.
 
@@ -350,6 +352,40 @@ resuming. If they cannot be reconciled, leave submission blocked.
 **A broken connection is not a failure.** A command goes on there without the connection, and
 `on` and `attach` take up the output where it stopped. If nobody can tell how something stands, OMS says
 that. It never starts it again, here or on another machine.
+
+### Reserve what a run needs
+
+Where no Slurm shares out a machine, a run that says what it needs has it for itself until it ends:
+
+```bash
+oms on lab --require gpus=1 -- python train.py          # all that is left of one GPU
+oms on lab --require vram_mb=20000 --require cpus=4 -- python train.py   # shares a GPU
+```
+
+- `gpus=N`, `gpu=KIND` and `vram_mb=N` (each implies one GPU) choose the cards with most memory left and set
+  `CUDA_VISIBLE_DEVICES` to their UUIDs. With `vram_mb` a card is shared when that much is left on each. Without
+  it the run gets all that is left of a card that no other reservation is on; programs outside OMS may be there.
+- `cpus=N` and `ram_mb=N` are counted against what the login may use. They limit nothing.
+- What other reservations hold, a run waits for, first come first served and at most a day, and says for whom. One
+  that waits for a GPU does not hold up work without one. For anything else nobody knows an end: too much, used
+  by programs outside OMS, or not readable. That is refused at once with the reason and exit code 78.
+- The run's own processes keep the reservation, so it ends with the last of them, however that ends, and also outlives
+  OMS and its connection. A daemon that the command leaves behind keeps it too. OMS never ends a program for it.
+- `CUDA_VISIBLE_DEVICES` of your login files or `setup` limits the choice when it has whole UUIDs, or numbers
+  where there is one card or `CUDA_DEVICE_ORDER=PCI_BUS_ID`; otherwise the run is refused.
+
+What to know about it:
+
+- Only runs that say what they need are kept apart. Others count by the memory they use already, and
+  one that starts a moment later can take what was free. A run that uses more than it said is not stopped.
+- The checks of `file`, `dir` and the like come before the wait. Time spent waiting is not running time, and
+  how long it was is not known afterwards.
+- Reserved GPUs are not tried through CUDA: a broken CUDA installation shows as the program's own error. A card
+  that is divided (MIG), a machine without `nvidia-smi` or `flock`, and a login node (there use `--submit`) are refused.
+- It needs `flock` on the file system of the home there. Runs of different users, or with different homes,
+  do not see each other's reservations, only the memory in use.
+- Many that wait look one after the other, each about every ten seconds. Where `nvidia-smi` is slow, a new run may be
+  refused after a minute because others are looking.
 
 ## Slurm
 
