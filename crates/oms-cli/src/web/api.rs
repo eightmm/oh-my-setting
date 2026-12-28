@@ -234,9 +234,16 @@ async fn read(
                     return Err(Refusal::missing(format!("run {id} has no patch")));
                 }
                 let patch = Handle::current().block_on(server.manager.patch(id))?;
-                // It is as the worker wrote it, to be applied; here it is only looked at.
+                // It is as the worker wrote it, and is applied so; here it is looked at.
                 let text = scrub::redact(&patch.text);
-                Ok(json!({"files": patch.files, "text": text, "cut": patch.cut}))
+                Ok(json!({
+                    "files": patch.files,
+                    "text": text,
+                    "cut": patch.cut,
+                    "redacted": text != patch.text,
+                    // Names what is shown here to whoever applies it.
+                    "tree": patch.tree,
+                }))
             })
             .await
         }

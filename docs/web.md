@@ -56,15 +56,24 @@ Such a login can
   machine is not cancelled.
 - accept or reject a result that nobody has decided on. A decision made meanwhile stands, by
   whom ever; to change one, use Pi.
+- put a patch, or some of its files, into the checkout that the run was made for. It is the
+  patch that was shown: another one is refused. Your edits stay, and where one is in the same
+  place nothing is changed. A run whose check failed can be applied too, and stays one whose
+  check failed. Nothing is committed, pushed or merged. To take a patch out again, ask Pi.
+
+A patch goes only where OMS knows the repository that it was made in: not into a clone at the
+same path, also after you moved the original. A project that is new to OMS takes a minute or two
+until then.
 
 It starts, retries and instructs nothing: that is done in Pi. An action goes on to its end when
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
 15 seconds for one.
 
 Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
-after: when, which login (by a name that opens nothing), what, for which run, and what came
-of it. Where the first cannot be written nothing is done. At 1 MiB it begins anew and the one
-before is kept as `actions.old.jsonl`.
+after: when, which login (by a name that opens nothing), what, for which run, and what came of
+it. A look at what a patch would do is not among them, though it counts for the limits. Where
+the first cannot be written nothing is done. At 1 MiB it begins anew and the one before is kept
+as `actions.old.jsonl`.
 
 ## On your phone, with Tailscale
 
@@ -89,26 +98,28 @@ opens the login page to the internet.
 
 ## What it shows, and what not
 
-- Projects are those of `oms projects list --all`, with the names, pins and places they
-  have there; an archived one is shown on request. A new one, or a new name, takes a minute or two to
+- Projects are those of `oms projects list --all`, with the names, pins and places they have
+  there; an archived one is shown on request. A new one, or a new name, takes a minute or two to
   appear.
 - An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
-- Other machines are shown as OMS last saw them, with the time. The page connects to none
-  and does not ask Tailscale. One with `tailscale` set is therefore `unknown` where it
-  would be available. Jobs there are as old as `seen_at` says.
-- Patches are shown with keys that OMS recognizes left out. The patch itself is unchanged.
-- An open page is told of changes, about a second later. Without one the server reads
-  nothing.
+- Other machines are shown as OMS last saw them, with the time. The page connects to none and
+  does not ask Tailscale. One with `tailscale` set is therefore `unknown` where it would be
+  available. Jobs there are as old as `seen_at` says.
+- Patches are shown with keys that OMS recognizes left out. The patch itself is unchanged, and
+  is applied with them.
+- An open page is told of changes, about a second later. Without one the server reads nothing.
 
 ## Limits
 
 64 connections with a login, 24 open pages and 8 agents whose output is followed at once; more
 get "busy". Of connections without a login the oldest ends when a 13th comes, here and through
-Tailscale each. 4 actions are under way at once and 30 begin within a minute. A report is cut after 256 KiB and a patch
-after 512 KiB; `oms result ID` and `oms result ID --patch` print all of it.
+Tailscale each. 4 actions are under way at once and 30 begin within a minute. A report is cut
+after 256 KiB and a patch after 512 KiB; `oms result ID` and `oms result ID --patch` print all
+of it.
 
-Its files are in `web/` of the [state directory](architecture.md#state), readable by you
-alone: the logins, the code, where the server runs, and the log of actions. Besides these it
-writes by itself only `projects.json` and `projects.lock` there, as `oms projects list` does when
-it finds something new; an action also changes the run it is for. To log out every browser, stop it
-and delete `web/sessions.json`.
+Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
+the logins, the code, where the server runs, and the log of actions. Besides these it writes by
+itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
+something new; an action also changes the run it is for, and one that applies a patch the files
+of its repository and the list of changes. To log out every browser, stop it and delete
+`web/sessions.json`.

@@ -12,8 +12,11 @@ use hyper::{
     header::{self, HeaderName},
 };
 use oms_core::{
+    history,
+    projects::registry::{self, Presence},
     scrub,
-    types::{Failure, FailureKind, RunStatus, Verdict},
+    store::Store,
+    types::{Failure, FailureKind, RunRecord, RunStatus, Verdict},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -27,6 +30,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    runtime::Handle,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
     time::timeout,
 };
@@ -36,6 +40,8 @@ const BODY: usize = 64 * 1024;
 const PLACES: u32 = 4;
 const MOST: usize = 30;
 const MINUTE: Duration = Duration::from_secs(60);
+/// Names in one request; more are asked for as all of them.
+const FILES: usize = 200;
 /// How long the end of the server waits for what is under way.
 const LAST: Duration = Duration::from_secs(15);
 /// From this size on the log begins anew, and the one before it is kept.
@@ -53,6 +59,7 @@ pub struct Acts {
 pub enum Verb {
     Cancel,
     Verdict,
+    Apply,
 }
 
 /// The action that a path below `/api/v1/` stands for, and the run it is for.
@@ -61,6 +68,7 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
     let verb = match verb {
         "cancel" => Verb::Cancel,
         "verdict" => Verb::Verdict,
+        "apply" => Verb::Apply,
         _ => return None,
     };
     Some((verb, id))
@@ -70,6 +78,7 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
 enum Act {
     Cancel,
     Verdict(Verdict),
+    Apply(Apply),
 }
 
 #[derive(Deserialize)]
@@ -90,6 +99,28 @@ enum Said {
     Rejected,
 }
 
+/// Some files of a patch or all, as the page showed it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Apply {
+    /// What `/runs/{id}` said.
+    project: Option<String>,
+    /// What `/runs/{id}/patch` said.
+    tree: String,
+    files: Option<Vec<String>>,
+    #[serde(default)]
+    dry_run: bool,
+}
+
+impl Apply {
+    fn sound(&self) -> bool {
+        let hash = |t: &str| matches!(t.len(), 40 | 64) && t.bytes().all(|b| b.is_ascii_hexdigit());
+        // The core takes none for all of them.
+        let some = |f: &Vec<String>| (1..=FILES).contains(&f.len());
+        hash(&self.tree) && self.files.as_ref().is_none_or(some)
+    }
+}
+
 impl Verb {
     fn read(self, body: &[u8]) -> Result<Act, Refusal> {
         match self {
@@ -102,6 +133,15 @@ impl Verb {
                     Said::Rejected => Verdict::Rejected,
                 }))
             }
+            Self::Apply => {
+                let form = "{\"project\": ID, \"tree\": TREE, \"files\": 1 to 200 names, or none \
+                            for all, \"dry_run\": true or false}";
+                let apply: Apply = parse(body, form)?;
+                match apply.sound() {
+                    true => Ok(Act::Apply(apply)),
+                    false => Err(expected(form)),
+                }
+            }
         }
     }
 }
@@ -110,7 +150,11 @@ fn parse<T: DeserializeOwned>(body: &[u8], form: &str) -> Result<T, Refusal> {
     // An array would pass for the fields in their order.
     let object = body.trim_ascii_start().starts_with(b"{");
     let read = object.then(|| serde_json::from_slice(body).ok()).flatten();
-    read.ok_or_else(|| Refusal::bad(format!("expected {form}")))
+    read.ok_or_else(|| expected(form))
+}
+
+fn expected(form: &str) -> Refusal {
+    Refusal::bad(format!("expected {form}"))
 }
 
 impl Act {
@@ -119,6 +163,10 @@ impl Act {
         match self {
             Self::Cancel => json!({"act": "cancel"}),
             Self::Verdict(verdict) => json!({"act": "verdict", "verdict": verdict}),
+            Self::Apply(apply) => {
+                let files = apply.files.as_ref().map(Vec::len);
+                json!({"act": "apply", "tree": apply.tree, "files": files})
+            }
         }
     }
 }
@@ -144,7 +192,12 @@ pub async fn act(
     line["run"] = id.into();
     let (server, id) = (server.clone(), id.to_string());
     let work = tokio::task::spawn_blocking(move || {
-        let done = logged(&server, line, || run(&server, &id, &act));
+        let run = || Handle::current().block_on(run(&server, &id, &act));
+        let done = match &act {
+            // It changes nothing.
+            Act::Apply(apply) if apply.dry_run => run(),
+            _ => logged(&server, line, run),
+        };
         // Held until the reply is on its way: the server does not end before.
         (done, place)
     });
@@ -279,10 +332,11 @@ fn refused(e: Failure) -> Refusal {
     }
 }
 
-fn run(server: &Server, id: &str, act: &Act) -> Done {
+async fn run(server: &Server, id: &str, act: &Act) -> Done {
     match act {
         Act::Cancel => cancel(server, id),
         Act::Verdict(verdict) => judge(server, id, *verdict),
+        Act::Apply(what) => apply(server, id, what).await,
     }
 }
 
@@ -316,4 +370,84 @@ fn judge(server: &Server, id: &str, verdict: Verdict) -> Done {
     };
     let body = json!({"result": result, "verdict": verdict});
     Ok((StatusCode::OK, body))
+}
+
+/// Puts a patch into the files of the user, or says what that would do.
+async fn apply(server: &Server, id: &str, what: &Apply) -> Done {
+    let manager = &server.manager;
+    let run = manager.get(id).map_err(refused)?;
+    if run.patch.is_none() {
+        return Err(Refusal::missing(format!("run {id} has no patch")));
+    }
+    // Without a root the core refuses by itself.
+    let cwd = run.root.clone().unwrap_or_else(|| run.cwd.clone());
+    placed(&manager.store, &run, &cwd, what.project.as_deref())?;
+    let ask = history::Request {
+        cwd,
+        id: id.into(),
+        files: what.files.clone().unwrap_or_default(),
+        expected_tree: Some(what.tree.clone()),
+        forward: true,
+        dry_run: what.dry_run,
+        session: None,
+    };
+    let done = manager.revert(&ask).await.map_err(refused)?;
+    if let Some(entry) = &done.entry {
+        // Another patch that waits may be in place by this as well.
+        manager.note_moved(&ask.cwd, entry).await;
+    }
+    let (status, result) = if !done.conflicts.is_empty() {
+        (StatusCode::CONFLICT, "conflict")
+    } else if done.already {
+        (StatusCode::OK, "already")
+    } else if what.dry_run {
+        (StatusCode::OK, "fits")
+    } else {
+        (StatusCode::OK, "applied")
+    };
+    let body = json!({
+        "result": result,
+        "files": done.files,
+        "total": done.total,
+        "left_out": done.left_out,
+        "conflicts": done.conflicts,
+        "directory": ask.cwd,
+    });
+    Ok((status, body))
+}
+
+/// Refuses unless the repository that the run worked in is known to be at `root` now. The core
+/// goes by the path, and a clone that was put there has the same objects. Asked of what is saved
+/// and of the disks as they are now: the board's answers may be old.
+fn placed(
+    store: &Store,
+    run: &RunRecord,
+    root: &str,
+    project: Option<&str>,
+) -> Result<(), Refusal> {
+    let known = registry::load(store).map_err(refused)?;
+    let own = known.of(run).filter(|e| Some(&*e.id) == project);
+    let own = own.ok_or_else(|| {
+        let why = "this run belongs to another project, or to one that OMS has not listed yet, \
+                   which takes a minute or two; reload the page then";
+        Refusal::new(StatusCode::CONFLICT, "refused", why)
+    })?;
+    // The project may have been listed only after a clone took its place: then its Git
+    // directory was made after the run.
+    let ident = own.ident.as_deref();
+    let earlier = ident.is_some_and(|ident| {
+        let born = ident.split(':').nth(2).and_then(|n| n.parse::<i64>().ok());
+        born.is_none_or(|nanos| nanos / 1_000_000_000 <= run.created_at)
+    });
+    // It can be here and yet not at the path of the run, which another one has by now.
+    let here = known.presence(own) == (Presence::Here, false);
+    let owner = known.owner(Path::new(root), oms_core::now());
+    if earlier && here && owner.is_some_and(|o| o.id == own.id) {
+        return Ok(());
+    }
+    let why = format!(
+        "what is at {root} now is not known to be the repository that this patch was made in; \
+         nothing was changed"
+    );
+    Err(Refusal::new(StatusCode::CONFLICT, "refused", why))
 }

@@ -798,6 +798,8 @@ fn a_run_is_shown_with_its_project_events_output_and_a_patch_without_keys() {
         "{said}"
     );
     assert_eq!(patch["files"][0]["path"], "a.txt");
+    assert_eq!(patch["redacted"], true);
+    assert_eq!(patch["tree"].as_str().unwrap().len(), 40);
     let inbox = web.read("/inbox");
     assert_eq!(
         (&inbox["total"], &inbox["items"][0]["run"]),
@@ -1807,4 +1809,497 @@ fn every_action_is_in_the_log_and_none_is_done_without_it() {
     assert_eq!(actions(&rig).len(), 2 + 52);
     // It is a limit of actions and not of the page.
     assert_eq!(web.get("/api/v1/overview").status, 200);
+}
+
+/// A worker's patch as the page knows it, in a project that OMS has listed.
+#[cfg(target_os = "linux")]
+struct Offer {
+    id: String,
+    said: Value,
+}
+
+#[cfg(target_os = "linux")]
+impl Offer {
+    fn of(web: &Web, id: &str) -> Self {
+        // Listed when the server started.
+        web.read("/overview");
+        let project = web.read(&format!("/runs/{id}"))["project_id"].take();
+        assert!(project.is_string(), "{project}");
+        let tree = web.read(&format!("/runs/{id}/patch"))["tree"].take();
+        Self {
+            id: id.into(),
+            said: json!({"project": project, "tree": tree}),
+        }
+    }
+    /// What is sent with it, with something more or other.
+    fn with(&self, more: Value) -> Value {
+        let mut said = self.said.clone();
+        for (key, value) in more.as_object().unwrap() {
+            said[key] = value.clone();
+        }
+        said
+    }
+    fn send(&self, web: &Web, more: Value) -> Got {
+        web.act(&format!("{}/apply", self.id), &self.with(more))
+    }
+    /// Its status and result.
+    fn result(&self, web: &Web, more: Value) -> (u16, String) {
+        let got = self.send(web, more);
+        let result = got.json()["result"].as_str().unwrap_or(&got.body).into();
+        (got.status, result)
+    }
+}
+
+/// A write run by the same login each time, so that equal tasks make equal patches.
+#[cfg(target_os = "linux")]
+fn patched(client: &mut Client, task: &str, more: Value) -> String {
+    let mut how = json!({"action": "delegate", "mode": "write", "provider": "claude"});
+    for (key, value) in more.as_object().unwrap() {
+        how[key] = value.clone();
+    }
+    let run = client.finish(task, how);
+    assert_eq!(run["status"], "succeeded", "{run}");
+    assert!(run["patch"].is_string(), "{run}");
+    run["id"].as_str().unwrap().into()
+}
+
+#[cfg(target_os = "linux")]
+fn changes(client: &mut Client, cwd: &Path) -> Vec<Value> {
+    let list = client.call("history.list", json!({"cwd": cwd})).unwrap();
+    list["entries"].as_array().unwrap().clone()
+}
+
+/// The lock of the one repository that something was tried on.
+#[cfg(target_os = "linux")]
+fn locked(rig: &Rig) -> fs::File {
+    let all = fs::read_dir(rig.home.join(STATE).join("history")).unwrap();
+    let all = all.flatten().map(|e| e.path());
+    let locks: Vec<_> = all
+        .filter(|p| p.extension().is_some_and(|x| x == "lock"))
+        .collect();
+    assert_eq!(locks.len(), 1, "{locks:?}");
+    let lock = fs::File::options().write(true).open(&locks[0]).unwrap();
+    lock.lock().unwrap();
+    lock
+}
+
+#[cfg(target_os = "linux")]
+fn repo(rig: &Rig, name: &str) -> String {
+    fs::read_to_string(rig.repo.join(name)).unwrap_or_default()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_patch_is_applied_once_as_it_was_shown() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=edit", json!({}));
+    // The same once more, by another worker.
+    let twin = patched(&mut client, "FAKE=edit", json!({}));
+    let store = store(&rig);
+    let checked = json!({"command": "make", "passed": false, "exit_code": 2, "tail": "no"});
+    let mut run = store.load(&id).unwrap();
+    run.verified = Some(serde_json::from_value(checked.clone()).unwrap());
+    store.save(&run).unwrap();
+    let web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    assert_eq!(web.read(&format!("/runs/{id}/patch"))["redacted"], false);
+    assert_eq!(web.read("/inbox")["total"], 2);
+    let git = || {
+        (
+            rig.git(&["log", "--oneline"]),
+            rig.git(&["ls-files", "-s"]),
+            rig.git(&["branch", "-a"]),
+        )
+    };
+    let before = git();
+    let untouched = |client: &mut Client| {
+        assert_eq!(
+            (repo(&rig, "a.txt").as_str(), git()),
+            ("hello\n", before.clone())
+        );
+        assert_eq!(rig.git(&["status", "--porcelain"]), "");
+        assert_eq!(changes(client, &rig.repo), Vec::<Value>::new());
+        assert_eq!(store.load(&id).unwrap().applied_at, None);
+    };
+
+    let look = offer.send(&web, json!({"dry_run": true}));
+    let said = look.json();
+    assert_eq!(
+        (look.status, &said["result"], &said["total"]),
+        (200, &json!("fits"), &json!(2))
+    );
+    assert_eq!(said["directory"], rig.repo.display().to_string());
+    assert_eq!(said["files"][0]["path"], "a.txt", "{said}");
+    untouched(&mut client);
+    assert!(!rig.home.join(ACTIONS).exists(), "it only looked");
+
+    // What is sent is what was shown, and all of it is said.
+    let sixty = |c: &str| c.repeat(40);
+    let refused = |more: Value, kind: &str, why: &str| {
+        let status = if kind == "refused" { 409 } else { 400 };
+        assert_eq!(
+            offer.send(&web, more).refused(),
+            (status, kind.into(), why.into())
+        );
+    };
+    let form = "expected {\"project\": ID, \"tree\": TREE, \"files\": 1 to 200 names, or none for \
+                all, \"dry_run\": true or false}";
+    for more in [
+        json!({"files": []}),
+        json!({"files": vec!["a.txt"; 201]}),
+        json!({"tree": null}),
+        json!({"tree": "HEAD"}),
+        json!({"tree": sixty("g")}),
+        json!({"directory": "/tmp"}),
+    ] {
+        refused(more, "invalid_request", form);
+    }
+    let other = "the patch changed, reopen its diff before selecting files";
+    refused(json!({"tree": sixty("0")}), "refused", other);
+    let unknown = "`b.txt` is not among the files of this change";
+    refused(json!({"files": ["b.txt"]}), "refused", unknown);
+    let mine = "this run belongs to another project, or to one that OMS has not listed yet, which \
+                takes a minute or two; reload the page then";
+    for project in [json!("p00000000"), Value::Null] {
+        refused(json!({"project": project}), "refused", mine);
+    }
+    untouched(&mut client);
+
+    assert_eq!(offer.result(&web, json!({})), (200, "applied".into()));
+    assert_eq!(
+        (repo(&rig, "a.txt").as_str(), git()),
+        ("changed\n", before.clone())
+    );
+    let run = store.load(&id).unwrap();
+    assert!(run.applied_at.is_some() && run.verdict.is_none());
+    assert_eq!(json!(run.verified), checked, "a failed check stays one");
+    // Its twin is in place by the same.
+    assert!(store.load(&twin).unwrap().applied_at.is_some());
+    assert_eq!(web.read("/inbox")["total"], 0);
+    assert_eq!(offer.result(&web, json!({})), (200, "already".into()));
+    assert_eq!(changes(&mut client, &rig.repo).len(), 1);
+    let log = actions(&rig);
+    let applied = log.iter().find(|l| l["result"] == "applied").unwrap();
+    assert_eq!(
+        (&applied["tree"], &applied["files"]),
+        (&offer.said["tree"], &Value::Null)
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_patch_that_is_not_there_to_apply_is_refused_in_the_words_of_the_core() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=edit", json!({}));
+    let live = client.run("FAKE=hang", json!({"action": "delegate", "mode": "write"}));
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    let bare = |id: &str| web.act(&format!("{id}/apply"), &offer.said).refused();
+    assert_eq!(
+        bare("r1"),
+        (404, "not_found".into(), "run r1 has no patch".into())
+    );
+    let kept = store.load(&id).unwrap();
+    let as_if = |change: &dyn Fn(&mut RunRecord)| {
+        let mut run = kept.clone();
+        change(&mut run);
+        store.save(&run).unwrap();
+        let (status, kind, why) = bare(&id);
+        assert_eq!((status, kind.as_str()), (409, "refused"));
+        why
+    };
+    let replaced = as_if(&|run| run.verdict = Some(oms_core::types::Verdict::Superseded));
+    assert_eq!(
+        replaced,
+        "a newer run replaced this patch, open its diff instead"
+    );
+    let check = as_if(&|run| run.of = Some("r1".into()));
+    let why = "checked run r1: what it wrote is a by-product of the check, not a change to put in or take out";
+    assert_eq!(check, format!("run {id} {why}"));
+    let nowhere = as_if(&|run| run.root = None);
+    assert_eq!(
+        nowhere,
+        "this patch has no recorded worktree; inspect its run before using it"
+    );
+    let forged = as_if(&|run| run.patch_identity.as_mut().unwrap().base = "0".repeat(40));
+    assert_eq!(
+        forged,
+        "the worker patch no longer matches its recorded change"
+    );
+    let mut run = kept.clone();
+    (run.status, run.finished_at, run.owner) =
+        (RunStatus::Running, None, store.load(&live).unwrap().owner);
+    store.save(&run).unwrap();
+    let why = format!("run {id} has not ended; its patch can be applied once it has");
+    assert_eq!(bare(&id), (409, "refused".into(), why));
+    assert_eq!(repo(&rig, "a.txt"), "hello\n");
+    assert_eq!(changes(&mut client, &rig.repo), Vec::<Value>::new());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_clicks_apply_a_patch_once_and_an_apply_goes_on_when_the_browser_leaves() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=edit", json!({}));
+    let web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    assert_eq!(offer.result(&web, json!({"dry_run": true})).1, "fits");
+    let lock = locked(&rig);
+    // Longer than an action waits for another OMS.
+    let late = offer.send(&web, json!({}));
+    let why = "another OMS is changing files of this repository; nothing was changed";
+    assert_eq!(late.refused(), (503, "busy".into(), why.into()));
+    assert_eq!(repo(&rig, "a.txt"), "hello\n");
+    let begun = actions(&rig).len();
+
+    // The page that asked is closed before anything has happened.
+    let path = format!("/api/v1/runs/{id}/apply");
+    let mut gone = web.connect();
+    let ask = web.request("POST", &path, &web.ours(), &offer.said.to_string());
+    gone.write_all(ask.as_bytes()).unwrap();
+    eventually("it began", || actions(&rig).len() == begun + 1);
+    drop(gone);
+    std::thread::sleep(Duration::from_millis(300));
+    drop(lock);
+    eventually("it ended", || actions(&rig).len() == begun + 2);
+    assert_eq!(actions(&rig)[begun + 1]["result"], "applied");
+    assert_eq!(repo(&rig, "a.txt"), "changed\n");
+    assert!(store(&rig).load(&id).unwrap().applied_at.is_some());
+    assert_eq!(changes(&mut client, &rig.repo).len(), 1);
+
+    let twice = Rig::new();
+    let mut client = twice.serve();
+    let id = patched(&mut client, "FAKE=edit", json!({}));
+    let web = Web::acting(&twice);
+    let offer = Offer::of(&web, &id);
+    let mut both = std::thread::scope(|s| {
+        let click = || s.spawn(|| offer.result(&web, json!({})));
+        [click(), click()].map(|t| t.join().unwrap())
+    });
+    both.sort();
+    assert_eq!(
+        both,
+        [(200, "already".to_string()), (200, "applied".to_string())]
+    );
+    assert_eq!(changes(&mut client, &twice.repo).len(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_edit_of_the_user_stays() {
+    let rig = Rig::new();
+    let lines = "one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nlast\n";
+    fs::write(rig.repo.join("a.txt"), lines).unwrap();
+    rig.git(&["commit", "-qam", "lines"]);
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=firstline", json!({}));
+    let web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    // The same line is the user's by now: that is no patch to put in, and nothing is lost.
+    let mine = lines.replace("one\n", "mine\n");
+    fs::write(rig.repo.join("a.txt"), &mine).unwrap();
+    fs::write(rig.repo.join("new.txt"), "untracked\n").unwrap();
+    for more in [json!({"dry_run": true}), json!({})] {
+        let got = offer.send(&web, more);
+        let said = got.json();
+        assert_eq!((got.status, &said["result"]), (409, &json!("conflict")));
+        assert_eq!(
+            (&said["conflicts"], &said["error"]),
+            (&json!(["a.txt"]), &Value::Null)
+        );
+    }
+    assert_eq!(
+        (repo(&rig, "a.txt"), changes(&mut client, &rig.repo).len()),
+        (mine, 0)
+    );
+    // An edit elsewhere in it, a commit since, and a file that Git does not know.
+    fs::write(rig.repo.join("a.txt"), lines.replace("last", "edited")).unwrap();
+    fs::write(rig.repo.join("b.txt"), "b\n").unwrap();
+    rig.git(&["add", "b.txt"]);
+    rig.git(&["commit", "-qm", "b", "--", "b.txt"]);
+    assert_eq!(offer.result(&web, json!({})), (200, "applied".into()));
+    let both = lines.replace("last", "edited").replace("one\n", "first\n");
+    assert_eq!(repo(&rig, "a.txt"), both);
+    assert_eq!(
+        (repo(&rig, "new.txt"), repo(&rig, "b.txt")),
+        ("untracked\n".into(), "b\n".into())
+    );
+    assert_eq!(rig.git(&["log", "-1", "--format=%s"]), "b\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_selection_leaves_the_rest_of_a_patch_to_decide() {
+    let rig = Rig::new();
+    let linked = rig.home.join("linked");
+    rig.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "--detach",
+        linked.to_str().unwrap(),
+    ]);
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=edit", json!({"cwd": linked}));
+    let web = Web::acting(&rig);
+    let store = store(&rig);
+    let offer = Offer::of(&web, &id);
+    let there = |name: &str| fs::read_to_string(linked.join(name)).unwrap_or_default();
+    // Only the worktree that it was made in is changed.
+    let some = json!({"files": ["made-by-claude"]});
+    assert_eq!(offer.result(&web, some), (200, "applied".into()));
+    assert_eq!(
+        (there("made-by-claude"), there("a.txt")),
+        ("by claude\n".into(), "hello\n".into())
+    );
+    let run = store.load(&id).unwrap();
+    assert!(run.partially_applied && run.applied_at.is_none());
+    assert_eq!(web.read("/inbox")["total"], 1);
+    assert_eq!(actions(&rig)[1]["files"], 1);
+    assert_eq!(offer.result(&web, json!({})), (200, "applied".into()));
+    let run = store.load(&id).unwrap();
+    assert!(!run.partially_applied && run.applied_at.is_some());
+    assert_eq!(
+        (there("a.txt"), repo(&rig, "a.txt")),
+        ("changed\n".into(), "hello\n".into())
+    );
+    assert_eq!(web.read("/inbox")["total"], 0);
+    assert_eq!(rig.git(&["status", "--porcelain"]), "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_patch_does_not_go_into_another_repository() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=edit", json!({}));
+    let web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    let moved = rig.home.join("moved");
+    let root = rig.repo.display();
+    let why = format!(
+        "what is at {root} now is not known to be the repository that this patch was made in; \
+         nothing was changed"
+    );
+    // A clone has the same objects, so nothing else tells it from the repository.
+    let clone = || {
+        fs::rename(&rig.repo, &moved).unwrap();
+        let (from, to) = (moved.to_str().unwrap(), rig.repo.to_str().unwrap());
+        let git = std::process::Command::new("git")
+            .args(["clone", "-q", from, to])
+            .status();
+        assert!(git.unwrap().success());
+    };
+    let stays_out = |client: &mut Client, web: &Web, offer: &Offer| {
+        for more in [json!({"dry_run": true}), json!({})] {
+            assert_eq!(
+                offer.send(web, more).refused(),
+                (409, "refused".into(), why.clone())
+            );
+        }
+        assert_eq!(rig.git(&["status", "--porcelain"]), "");
+        assert_eq!(repo(&rig, "a.txt"), "hello\n");
+        assert_eq!(changes(client, &rig.repo), Vec::<Value>::new());
+    };
+    // Its Git directory is made after the run, to the second.
+    std::thread::sleep(Duration::from_millis(1100));
+    clone();
+    stays_out(&mut client, &web, &offer);
+    // The project is where the user says, and the clone still where the run was.
+    let project = offer.said["project"].as_str().unwrap();
+    rig.json(&["projects", "relink", project, moved.to_str().unwrap()]);
+    stays_out(&mut client, &web, &offer);
+
+    // Listed only after that: the clone is all that OMS ever saw there.
+    fs::remove_dir_all(&rig.repo).unwrap();
+    fs::rename(&moved, &rig.repo).unwrap();
+    drop(web);
+    let id = patched(&mut client, "FAKE=edit", json!({}));
+    fs::remove_file(rig.home.join(STATE).join("projects.json")).unwrap();
+    std::thread::sleep(Duration::from_millis(1100));
+    clone();
+    let web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    stays_out(&mut client, &web, &offer);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_apply_that_was_cut_is_finished_by_the_next() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=edit", json!({}));
+    let store = store(&rig);
+    let web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    assert_eq!(offer.result(&web, json!({})), (200, "applied".into()));
+    // As one leaves it that is killed between two files: its entry is made first, the run
+    // is marked last.
+    fs::write(rig.repo.join("a.txt"), "hello\n").unwrap();
+    let mut run = store.load(&id).unwrap();
+    run.applied_at = None;
+    store.save(&run).unwrap();
+    assert_eq!(offer.result(&web, json!({})), (200, "applied".into()));
+    assert_eq!(
+        (repo(&rig, "a.txt"), repo(&rig, "made-by-claude")),
+        ("changed\n".into(), "by claude\n".into())
+    );
+    assert!(store.load(&id).unwrap().applied_at.is_some());
+    assert_eq!(changes(&mut client, &rig.repo).len(), 2);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_waits_for_an_action_and_lets_none_begin() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=edit", json!({}));
+    let mut web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    assert_eq!(offer.result(&web, json!({"dry_run": true})).1, "fits");
+    let cancel = web.request(
+        "POST",
+        &format!("/api/v1/runs/{id}/cancel"),
+        &web.ours(),
+        "{}",
+    );
+    let mut kept = BufReader::new(web.connect());
+    let mut ask = || {
+        kept.get_mut().write_all(cancel.as_bytes()).unwrap();
+        read(&mut kept, false)
+    };
+    assert_eq!(ask().status, 200);
+    let done = actions(&rig).len();
+    let lock = locked(&rig);
+    let stop = std::thread::scope(|s| {
+        let all: Vec<_> = (0..4)
+            .map(|_| s.spawn(|| offer.result(&web, json!({}))))
+            .collect();
+        eventually("four are under way", || actions(&rig).len() == done + 4);
+        let full = "4 actions are under way; wait for one to end";
+        assert_eq!(ask().refused(), (503, "busy".into(), full.into()));
+        let stop = s.spawn(|| rig.cli(&["web", "stop"]));
+        eventually("nobody is let in", || {
+            TcpStream::connect(web.host()).is_err()
+        });
+        assert_eq!(
+            ask().refused(),
+            (503, "busy".into(), "the server stops".into())
+        );
+        drop(lock);
+        let mut all: Vec<_> = all.into_iter().map(|t| t.join().unwrap().1).collect();
+        all.sort();
+        assert_eq!(all, ["already", "already", "already", "applied"]);
+        stop.join().unwrap()
+    });
+    assert!(stop.status.success(), "{}", text(&stop));
+    assert_eq!(web.child.wait().unwrap().code(), Some(0));
+    assert_eq!(repo(&rig, "a.txt"), "changed\n");
+    assert_eq!(changes(&mut client, &rig.repo).len(), 1);
+    assert_eq!(actions(&rig).len(), done + 8);
 }
