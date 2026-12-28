@@ -210,10 +210,16 @@ impl Row {
     /// are runs, written with the tag in front, so read those as they are; anything
     /// else goes the general way.
     fn parse(text: &str) -> Option<Self> {
-        if text.starts_with(r#"{"row":"run","#) {
-            serde_json::from_str(text).ok().map(Row::Run)
+        let row = if text.starts_with(r#"{"row":"run","#) {
+            Row::Run(serde_json::from_str(text).ok()?)
         } else {
-            serde_json::from_str(text).ok()
+            serde_json::from_str(text).ok()?
+        };
+        // `ran` never writes remote work: it has a separate receipt and
+        // clock. An inconsistent tag cannot settle a local reservation.
+        match row {
+            Row::Run(r) if r.action == Action::Remote => None,
+            row => Some(row),
         }
     }
 }
@@ -738,6 +744,16 @@ pub(crate) type RouteKey = (String, String, Option<String>);
 type RouteCosts = HashMap<RouteKey, String>;
 
 impl Ran {
+    /// Wait and execution share one boundary. Neither is observable if
+    /// start is missing or outside the recorded local interval.
+    fn phases(&self) -> Option<(i64, i64)> {
+        let start = self.started?;
+        if self.created < 0 || !(self.created..=self.finished).contains(&start) {
+            return None;
+        }
+        Some((start - self.created, self.finished - start))
+    }
+
     fn route_model(&self) -> Option<&str> {
         self.unconfirmed_selection
             .as_deref()
@@ -1082,6 +1098,7 @@ fn grouped(
 ) -> Summary {
     let mut groups: BTreeMap<String, (Group, Vec<i64>, i64)> = BTreeMap::new();
     for (r, verdict, applied) in runs {
+        let phases = r.phases();
         let key = match by {
             By::Provider => r.provider.into(),
             By::Login => r.login,
@@ -1110,12 +1127,9 @@ fn grouped(
             }
         }
         g.fell_back += u32::from(r.fallbacks > 0);
-        if let Some(started) = r.started
-            && r.created >= 0
-            && (r.created..=r.finished).contains(&started)
-        {
-            took.push(r.finished - started);
-            *waited += started - r.created;
+        if let Some((queue, execution)) = phases {
+            took.push(execution);
+            *waited += queue;
         }
         if let Some(passed) = r.verified {
             g.verified.of += 1;

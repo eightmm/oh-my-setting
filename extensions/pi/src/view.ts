@@ -428,6 +428,7 @@ export const lives = ({ phase, progress }: Work): boolean => phase === "queued" 
 
 /** A machine that does not answer says nothing about what runs there. */
 export function silent(work: Work, machines: Machine[]): string {
+	if (work.saved_only && lives(work)) return "saved only";
 	const state = machines.find((m) => m.name === work.machine)?.state;
 	return state && !["available", "registered"].includes(state) && lives(work) ? state.replace("_", " ") : "";
 }

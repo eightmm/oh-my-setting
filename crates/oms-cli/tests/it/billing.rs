@@ -1019,6 +1019,27 @@ fn unreadable_records_are_reported_without_blocking_other_dead_workers() {
     let mut c = rig.serve();
     assert_eq!(listed(&mut c).len(), 7);
     assert_eq!(store.load(&id).unwrap().status, RunStatus::Cancelled);
+
+    // A complete record copied to the wrong directory is still unreadable.
+    let other = store.new_id().unwrap();
+    let text = read(&id);
+    fs::write(file(&other), &text).unwrap();
+    let out = rig.cli(&["--json", "agents"]);
+    assert!(out.status.success());
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        said.contains(&format!("cannot recover run {other}:")),
+        "{said}"
+    );
+    assert!(said.contains("it is of another run"), "{said}");
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&out.stdout)
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(read(&other), text);
+    assert_eq!(read(&id), text);
     assert!(rig.model_calls().is_empty());
 }
 
@@ -2357,6 +2378,11 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     );
     let route = fast["route"].to_string();
     assert!(route.contains("local: up, verified"), "{route}");
+    assert!(
+        route.contains("server compute") && route.contains("no plan"),
+        "{route}"
+    );
+    assert!(!route.contains("costs nothing"), "{route}");
     // A local run whose failure lets another try passes the run on, and says why.
     let failed = c.finish("FAKE=quota@pi", json!({"profile": "fast"}));
     assert_eq!(failed["status"], "succeeded", "{failed}");

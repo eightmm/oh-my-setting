@@ -121,14 +121,13 @@ impl Manager {
                 }
                 self.store.copied(call.id, &copy.base)?;
                 let skipped = copy.skipped.join(", ");
-                self.update(call.id, |run| {
+                if let Some(run) = self.update(call.id, |run| {
                     run.root = copy.repo.as_ref().map(|r| r.display().to_string());
                     if !skipped.is_empty() {
                         run.route
                             .push(format!("not copied for the worker: {skipped}"));
                     }
-                });
-                if let Some(run) = self.update(call.id, |_| {}) {
+                }) {
                     let notes = self.overlaps(&run, false).await;
                     self.update(call.id, |run| run.route.extend(notes));
                 }
@@ -578,15 +577,24 @@ impl Collector<'_> {
 
     /// Progress is a hint: throttled, and dropped when the client is behind.
     fn tell(&mut self, activity: String, always: bool) {
+        let due = always
+            || self
+                .told
+                .is_none_or(|t| t.elapsed() > Duration::from_millis(250));
+        let tx = self.manager.notices.as_ref().filter(|_| due);
+        // Most deltas change nothing and tell nobody. `update` would still
+        // copy the whole record for each of them.
+        if tx.is_none()
+            && lock(&self.manager.live)
+                .get(self.call.id)
+                .is_some_and(|live| live.run.activity.as_ref() == Some(&activity))
+        {
+            return;
+        }
         let run = self
             .manager
             .update(self.call.id, |run| run.activity = Some(activity));
-        let due = self
-            .told
-            .is_none_or(|t| t.elapsed() > Duration::from_millis(250));
-        if (always || due)
-            && let (Some(tx), Some(run)) = (&self.manager.notices, run)
-        {
+        if let (Some(tx), Some(run)) = (tx, run) {
             self.told = Some(Instant::now());
             let _ = tx.try_send(Notice::progress(&run));
         }

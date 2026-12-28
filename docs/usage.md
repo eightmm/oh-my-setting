@@ -238,8 +238,10 @@ oms status --usage --request ID --json
 
 [Request usage](providers.md#usage-of-one-request) includes cache reads and
 writes in input. Don't add `integration` to main usage or `continuation`,
-`verification` and `retry` to worker usage. Check missing counts before
-comparing totals. A local command that waits for Slurm can overlap both
+`verification` and `retry` to worker usage. Check both `main_and_workers.missing`
+and `attempts_missing_tokens` before comparing totals. A successful fallback
+can provide a worker subtotal without covering its failed first attempt.
+The two missing counts can overlap; don't add them. A local command that waits for Slurm can overlap both
 scheduler queue time and execution; use `wall_ms` for the observed span.
 A separate terminal's `oms on` isn't automatically charged to a Pi request.
 

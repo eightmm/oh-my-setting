@@ -329,8 +329,8 @@ pub fn state(cfg: &Config, status: &Status) -> State {
 pub fn caveat(cfg: &Config, status: &Status, model: &ModelInfo) -> Option<&'static str> {
     if source(status, model) == Source::Local {
         return Some(match &model.health {
-            Some(h) if h.up => "runs on a computer of the user's",
-            _ => "runs on a computer of the user's; nothing has checked that it answers",
+            Some(h) if h.up => "uses your server compute, no plan",
+            _ => "uses your server compute, no plan; availability unconfirmed",
         });
     }
     match state_for(cfg, status, model, crate::now()) {

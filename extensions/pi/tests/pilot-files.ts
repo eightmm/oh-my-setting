@@ -9,11 +9,17 @@ import { join, resolve } from "node:path";
 // a display name, a shell fragment or text printed by a different command.
 export function pilotCommand(cwd: string, node: string, command: string) {
 	const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
-	const args = ["bwrap", "--die-with-parent", "--unshare-all", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+	// A tool-cache install need not have a mount point in read-only /usr.
+	const system = lstatSync("/usr/bin/node", { throwIfNoEntry: false })?.isFile();
+	const args = ["bwrap", "--die-with-parent", "--unshare-all", "--clearenv", "--setenv", "PATH", system ? "/usr/bin:/bin" : "/runtime:/usr/bin:/bin",
 		"--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
-		"--symlink", "usr/lib64", "/lib64", "--ro-bind", node, "/usr/bin/node",
+		"--symlink", "usr/lib64", "/lib64", "--ro-bind", node, system ? "/usr/bin/node" : "/runtime/node",
 		"--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", cwd, "/work",
-		"--ro-bind", resolve(cwd, ".git"), "/work/.git", "--chdir", "/work",
+		"--ro-bind", resolve(cwd, ".git"), "/work/.git",
+		// Pi reports the host cwd. Alias it inside the private tmpfs only,
+		// pointing at the same mount (including its read-only .git).
+		...(cwd.startsWith("/tmp/") && resolve(cwd) === cwd ? ["--symlink", "/work", cwd] : []),
+		"--chdir", "/work",
 		"bash", "-c", command];
 	return `exec ${args.map(quote).join(" ")}`;
 }

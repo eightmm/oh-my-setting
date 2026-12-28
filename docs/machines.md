@@ -80,6 +80,27 @@ Inspection does not create `ROOT/.oms-v2`. A `missing` root reports the nearest 
 parent's space when measurable; `uncreatable` means a file, link or permission blocks creation.
 A writable parent is not a guarantee of quota or future access.
 
+**After editing the configuration.** A running core reads machine and project settings
+again when answering `machines.status`, `machines.jobs` or `machines.fit`. The HUD can
+request status too. Invalid machine settings fail the query, rather than reusing old
+limits. A status check can normally resume a held submission or fetch results. If a
+machine's settings or this project's result rules differ from startup, the affected
+runs show saved state only. Review the new settings before reloading OMS. This does not
+restart workers, reload their provider policy or change existing grants. When adding the
+first machine, reload Pi to expose the tool if it was hidden at startup.
+
+If status fails, the HUD labels previously seen live jobs `saved only` and retries.
+A job pinned to a Tailscale device stays unverified if you remove `tailscale`.
+Restore its original stable device ID only after confirming the machine. Reloading
+without a pin is not a way to transfer ownership. `attach --forget` removes the local
+record, not the remote job; account for the job and its results first.
+
+Watches, remote waits and goal checks recheck access before fresh observations.
+Unattended result collection also checks the machine and project rules after waiting
+for file locks and before opening a connection. A scheduler check can take time:
+OMS reads the limits again before releasing or cancelling a held submission. These
+checks don't interrupt existing connections or make editing a file atomic with SSH.
+
 `oms machines` also lists the last ten runs of the project you are in: machine, how it ended, age,
 the code (`the files here now` when nothing changed since) and where its results are here.
 This comparison reads local Git metadata, falling back to a fresh snapshot for
@@ -271,6 +292,14 @@ removal never meet; removing is Git's `worktree remove`, and the commits stay in
 there. Where that lock holds only on one computer (Lustre with `localflock`, NFS with
 `local_lock`), starts and cleanups through different login nodes do not exclude each other: run
 `cleanup` through the login node you start from.
+
+**Damaged local records.** If OMS says it cannot check submission limits, stop
+submitting and reconcile the named run with the scheduler, including held or
+requeued jobs. A record with no readable identity can block other machines too.
+Do not delete the directory, manufacture a `run.json`, or use `--forget` to clear
+that error. Preserve the damaged state, recover the matching record from a known
+good backup with writers stopped and check the job ID, machine and results before
+resuming. If they cannot be reconciled, leave submission blocked.
 
 **A broken connection is not a failure.** A command goes on there without the connection, and
 `on` and `attach` take up the output where it stopped. If nobody can tell how something stands, OMS says
@@ -787,5 +816,6 @@ computer.
 | `available` | the last connection worked |
 | `offline` | Tailscale has not seen it since, and nothing connected after that |
 | `unreachable`, `login_required` | what `ssh` said last |
-| `expired`, `disabled` | `until` is over, `enabled = false`: nothing new starts, what runs can still be followed |
+| `expired` | `until` is over: nothing new starts, existing jobs can still be followed |
+| `disabled` | `enabled = false`: no new starts or automatic probes; use explicit `attach` for an existing job |
 | `archived` | no longer in the configuration; the records of what ran there stay |
