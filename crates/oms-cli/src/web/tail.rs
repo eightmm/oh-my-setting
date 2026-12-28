@@ -206,6 +206,15 @@ impl Tail {
         }
         // First: whoever hears of a change must not be shown the time before it.
         self.generation.fetch_add(1, SeqCst);
+        self.send(news);
+    }
+
+    /// Has every page read again what it shows, though nothing else has changed.
+    pub fn again(&self) {
+        self.send(vec![News::Reset]);
+    }
+
+    fn send(&self, news: Vec<News>) {
         let mut hub = self.hub();
         for new in news {
             let number = hub.next;
@@ -213,10 +222,10 @@ impl Tail {
             let text = self.event(number, name, &data);
             hub.next += 1;
             let ended = matches!(&new, News::Run { live: false, .. });
-            let (News::Run { id, .. } | News::Output { id, .. } | News::Gone { id }) = new;
+            let id = new.of();
             let output = name == "output";
             hub.readers.retain_mut(|r| {
-                let mine = r.run.as_ref() == Some(&id);
+                let mine = id.is_some() && r.run == id;
                 r.over |= mine && ended;
                 // One that is full is closed, and comes back with what it saw last.
                 (output && !mine) || r.to.try_send(text.clone()).is_ok()
@@ -226,7 +235,7 @@ impl Tail {
             }
             hub.ring.push_back(Event {
                 number,
-                output_of: output.then_some(id),
+                output_of: id.filter(|_| output),
                 text,
             });
         }
@@ -282,6 +291,8 @@ enum News {
     Gone {
         id: String,
     },
+    /// What was read before may be old.
+    Reset,
 }
 
 impl News {
@@ -299,6 +310,15 @@ impl News {
             ),
             Self::Output { id, end } => ("output", json!({"id": id, "end": end})),
             Self::Gone { id } => ("gone", json!({"id": id})),
+            Self::Reset => ("reset", json!({})),
+        }
+    }
+
+    /// The run that it is about.
+    fn of(self) -> Option<String> {
+        match self {
+            Self::Run { id, .. } | Self::Output { id, .. } | Self::Gone { id } => Some(id),
+            Self::Reset => None,
         }
     }
 }
@@ -335,6 +355,10 @@ impl Index {
     fn look(&mut self, server: &Server, sweep: bool, watched: &HashMap<String, bool>) -> Vec<News> {
         let first = self.listed.is_none();
         let mut news = self.list(server, sweep);
+        if first && self.listed.is_some() {
+            // What it finds now may have changed since pages were made.
+            news.push(News::Reset);
+        }
         let mut changed = Vec::new();
         for (id, known) in &mut self.runs {
             if !sweep && !known.live() {

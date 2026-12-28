@@ -34,7 +34,8 @@ pub struct Snapshot {
     pub rows: Vec<Row>,
     pub inbox: Vec<Waiting>,
     pub inbox_total: usize,
-    began: Instant,
+    /// When it was ready: one that took long is as good as another then.
+    done: Instant,
     /// Of what is known to have changed before it began.
     generation: u64,
 }
@@ -46,7 +47,7 @@ impl Snapshot {
     }
 
     fn good(&self, generation: u64) -> bool {
-        self.generation >= generation && self.began.elapsed() < FRESH
+        self.generation >= generation && self.done.elapsed() < FRESH
     }
 }
 
@@ -57,6 +58,8 @@ struct State {
     error: Option<(Instant, Failure)>,
     /// Since when the one that is worked out now is.
     since: Option<Instant>,
+    /// The generation that somebody waited for in vain: pages show what was before it.
+    owed: Option<u64>,
 }
 
 pub struct Board {
@@ -66,14 +69,19 @@ pub struct Board {
 }
 
 impl Board {
-    /// `generation` counts the changes that somebody saw.
-    pub fn start(store: Store, generation: Arc<AtomicU64>) -> Self {
+    /// `generation` counts the changes that somebody saw. `late` is called when one is ready
+    /// that somebody had to go without.
+    pub fn start(
+        store: Store,
+        generation: Arc<AtomicU64>,
+        late: impl Fn() + Send + 'static,
+    ) -> Self {
         let state = Arc::new(watch::Sender::default());
         // One more waits at most: it serves all who ask while it does.
         let (ask, asked) = sync_channel(1);
         let _ = ask.try_send(());
         let (to, count) = (state.clone(), generation.clone());
-        std::thread::spawn(move || work(&store, &asked, &count, &to));
+        std::thread::spawn(move || work(&store, &asked, &count, &to, late));
         Self {
             state,
             ask,
@@ -116,13 +124,27 @@ impl Board {
                 return Ok(found);
             }
         }
-        self.last().ok_or_else(|| {
+        let mut last = None;
+        self.state.send_if_modified(|s| {
+            last = s.last.clone();
+            if last.as_ref().is_none_or(|l| l.generation < wanted) {
+                s.owed = s.owed.max(Some(wanted));
+            }
+            false
+        });
+        last.ok_or_else(|| {
             Refusal::busy("the projects are not read yet; a file system may not answer")
         })
     }
 }
 
-fn work(store: &Store, asked: &Receiver<()>, generation: &AtomicU64, to: &watch::Sender<State>) {
+fn work(
+    store: &Store,
+    asked: &Receiver<()>,
+    generation: &AtomicU64,
+    to: &watch::Sender<State>,
+    late: impl Fn(),
+) {
     let mut discovered = None;
     while asked.recv().is_ok() {
         let now = generation.load(SeqCst);
@@ -133,13 +155,20 @@ fn work(store: &Store, asked: &Receiver<()>, generation: &AtomicU64, to: &watch:
         let began = Instant::now();
         to.send_modify(|s| s.since = Some(began));
         let read = read(store, &mut discovered, began, now);
+        let mut owed = None;
         to.send_modify(|s| {
             s.since = None;
             match read {
-                Ok(new) => s.last = Some(Arc::new(new)),
+                Ok(new) => {
+                    owed = s.owed.take_if(|g| *g <= new.generation);
+                    s.last = Some(Arc::new(new));
+                }
                 Err(e) => s.error = Some((Instant::now(), e)),
             }
         });
+        if owed.is_some() {
+            late();
+        }
     }
 }
 
@@ -166,7 +195,7 @@ fn read(
         rows,
         inbox,
         inbox_total,
-        began,
+        done: Instant::now(),
         generation,
     })
 }

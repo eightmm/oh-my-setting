@@ -94,7 +94,7 @@ pub struct Server {
     tailscale: Option<String>,
     manager: Arc<Manager>,
     board: snapshot::Board,
-    tail: tail::Tail,
+    tail: Arc<tail::Tail>,
     /// Places to read files at once, and for open pages.
     reads: Arc<Semaphore>,
     streams: Arc<Semaphore>,
@@ -204,12 +204,14 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         tailscale: tailscale.clone(),
     };
     let generation = Arc::default();
+    let tail = Arc::new(tail::Tail::new(Arc::clone(&generation))?);
+    let pages = tail.clone();
     let server = Arc::new(Server {
         logins: Logins::open(&dir),
         port: record.port,
         tailscale,
-        board: snapshot::Board::start(manager.store.clone(), Arc::clone(&generation)),
-        tail: tail::Tail::new(generation)?,
+        board: snapshot::Board::start(manager.store.clone(), generation, move || pages.again()),
+        tail,
         reads: Arc::new(Semaphore::new(READS)),
         streams: Arc::new(Semaphore::new(STREAMS)),
         manager,

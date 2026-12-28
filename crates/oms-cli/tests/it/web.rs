@@ -1012,6 +1012,14 @@ impl Page {
     }
 }
 
+/// The first page of a server, which has yet to look at the runs.
+fn first_page(web: &Web, query: &str) -> Page {
+    let mut page = Page::open(web, query, None);
+    page.next();
+    assert_eq!(page.next().1, "reset");
+    page
+}
+
 /// Owned by this process, so that it counts as at work.
 fn at_work(rig: &Rig, id: &str) -> RunRecord {
     let mut run = record(rig, id, 5, RunStatus::Running);
@@ -1028,8 +1036,10 @@ fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
     let web = Web::known(&rig);
     let project = project(&web, &rig);
     let mut page = Page::open(&web, "", None);
-    let (start, name, _) = page.next();
+    let (_, name, _) = page.next();
     assert_eq!(name, "", "nothing has happened");
+    let (start, name, _) = page.next();
+    assert_eq!(name, "reset", "it had not looked before");
     let mut new = at_work(&rig, "r2");
     new.seq = 7;
     // As when a run starts: first its directory, then its record.
@@ -1089,6 +1099,38 @@ fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
 }
 
 #[test]
+fn a_page_hears_of_a_change_that_it_was_not_shown_in_time() {
+    let rig = Rig::new();
+    // Only what shows all projects asks for the sessions.
+    rig.program(
+        "bin/tmux",
+        "#!/bin/sh\n[ -e \"$HOME/slow\" ] && sleep 5\nexit 1\n",
+    );
+    let store = store(&rig);
+    let mut run = at_work(&rig, "r1");
+    save(&store, &run);
+    let web = Web::known(&rig);
+    let running = || web.read("/overview")["counts"]["running"].clone();
+    assert_eq!(running(), 1);
+    // Ended before the first page came: whoever looks then finds nothing new.
+    run.status = RunStatus::Succeeded;
+    run.finished_at = Some(oms_core::now());
+    save(&store, &run);
+    let mut page = first_page(&web, "");
+    assert_eq!(running(), 0);
+
+    rig.put("slow", "");
+    save(&store, &at_work(&rig, "r2"));
+    assert_eq!(page.next().1, "run");
+    assert_eq!(running(), 0, "the last one there is");
+    assert_eq!(page.next().1, "reset");
+    // It serves all who ask now, however long it took.
+    let began = Instant::now();
+    assert_eq!(running(), 1);
+    assert!(began.elapsed() < Duration::from_secs(1));
+}
+
+#[test]
 fn a_page_hears_of_the_last_output_before_the_end() {
     let rig = Rig::new();
     let store = store(&rig);
@@ -1102,10 +1144,9 @@ fn a_page_hears_of_the_last_output_before_the_end() {
     say("one");
     let web = Web::known(&rig);
     let end = || web.read("/runs/r1/output?tail=1")["next"].clone();
+    let mut other = first_page(&web, "");
     let mut page = Page::open(&web, "?run=r1", None);
-    let mut other = Page::open(&web, "", None);
     page.next();
-    other.next();
     let (_, name, data) = page.next();
     assert_eq!((name.as_str(), &data["end"]), ("output", &end()));
     // Both between two looks.
@@ -1219,9 +1260,7 @@ fn a_page_hears_that_the_owner_of_a_run_died() {
     run.owner = oms_core::process::identify(owner.id() as i32);
     save(&store(&rig), &run);
     let web = Web::known(&rig);
-    let mut page = Page::open(&web, "", None);
-    page.next();
-    std::thread::sleep(Duration::from_millis(500));
+    let mut page = first_page(&web, "");
     owner.kill().unwrap();
     owner.wait().unwrap();
     let (_, name, data) = page.next();
