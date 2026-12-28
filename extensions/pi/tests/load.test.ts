@@ -1251,8 +1251,9 @@ test("the pilot shell sees Pi's project path but not the surrounding files", { s
 		writeFileSync(join(base, "other"), "private");
 		writeFileSync(join(cwd, ".git/HEAD"), "original");
 		const run = (command: string) => spawnSync("bash", ["-c", pilotCommand(cwd, process.execPath, command)], { cwd, timeout: 5000, encoding: "utf8" });
-		const check = run(`cd "${cwd}" && test . -ef /work && test ! -e ../other && test ! -e "${base}/other" && echo visible > local`);
+		const check = run(`cd "${cwd}" && test . -ef /work && test ! -e ../other && test ! -e "${base}/other" && echo visible > local && node -v`);
 		assert.equal(check.status, 0, check.stderr);
+		assert.equal(check.stdout.trim(), process.version);
 		assert.equal(readFileSync(join(cwd, "local"), "utf8"), "visible\n");
 		for (const path of [cwd, "/work"]) {
 			const denied = run(`echo changed > "${path}/.git/HEAD"`);

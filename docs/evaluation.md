@@ -1127,6 +1127,12 @@ that canonical temporary path to `/work`. No additional host directory
 is mounted. The read-only Git mount is shared by both names. This does not
 alias custom temporary locations outside `/tmp`.
 
+A separate nested bubblewrap check gave the outer environment a tool-cache
+Node but no `/usr/bin/node`. The guard couldn't create the mount point in
+read-only `/usr`. It now uses `/runtime/node` first on PATH if the ordinary
+mount point isn't a regular file. Both layouts returned the pinned v26.15.0.
+This simulates the filesystem layout, not the contents of any CI image.
+
 In [80 loopback trials](evidence/pilot-paths.csv), entering the project by
 its absolute name and testing a file by absolute path went from 0/8 to
 8/8 successful runs. Four `cd … && node --test` failures now showed the
