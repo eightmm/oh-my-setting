@@ -551,8 +551,9 @@ export default function oms(pi: ExtensionAPI): void {
 
 	function lost(reason: string): void {
 		context?.ui.notify(`${reason}. Its running agents and commands are stopped; the next call starts a new core.`, "warning");
-		// Workers outlive a killed core until the next one finds and stops them.
-		if (live.size) core.call("agent.list", { limit: 1 }).catch(() => {});
+		// Reconnect now to stop orphaned workers. Initialization already
+		// scans the store; read a setting from its reply, not another list.
+		if (live.size) void core.policy();
 		if (groups.size) context?.ui.notify(`Groups ${[...groups].join(", ")} end without a message; oms_team result shows what they did.`, "warning");
 		groups.clear();
 		for (const run of live.values()) {

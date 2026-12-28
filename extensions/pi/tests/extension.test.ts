@@ -541,12 +541,18 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 	await r.tool("oms_agents", { action: "ask", task: "FAKE=hang", background: true });
 	const pid = join(r.home, "detached");
 	await until("worker", () => existsSync(pid) && readFileSync(pid, "utf8").endsWith("\n"));
-	crashCore();
-	await until("message", () => r.messages.length > 0);
-	assert.match(r.messages[0]?.message.content, /interrupted/);
-	assert.match(r.notes[0] ?? "", /core stopped \(SIGKILL\)/);
-	const worker = readFileSync(pid, "utf8").trim();
-	await until("the orphan's end without another call", () => !alive(worker));
+	const calls = mock.method(Core.prototype, "call");
+	try {
+		crashCore();
+		await until("message", () => r.messages.length > 0);
+		assert.match(r.messages[0]?.message.content, /interrupted/);
+		assert.match(r.notes[0] ?? "", /core stopped \(SIGKILL\)/);
+		const worker = readFileSync(pid, "utf8").trim();
+		await until("the orphan's end without another call", () => !alive(worker));
+		assert.ok(!calls.mock.calls.some(c => c.arguments[0] === "agent.list"), "recovery already scans the store");
+	} finally {
+		calls.mock.restore();
+	}
 	assert.match(body(await r.tool("oms_agents", { action: "ask", task: "go on" })), /succeeded/);
 	assert.match(body(await r.tool("oms_status", {})), /interrupted/);
 	assert.equal(r.messages.length, 1);
