@@ -988,9 +988,10 @@ that has used tools, then the larger context window.
 
 ### Models on your computers
 
-A model that Pi reaches on this computer or on one in `own_hosts` costs nothing and
-uses no plan, so OMS also picks it unnamed, through Pi's own login, when all of
-these hold:
+A model that Pi reaches on this computer or on one in `own_hosts` uses no
+subscription allowance. It still competes for compute, memory and server
+slots. The local billing label does not imply spare GPU capacity or zero
+operating cost. OMS may pick it unnamed through Pi when all of these hold:
 
 - its server lists it: `GET {baseUrl}/models` answers within 1 s, over plain
   HTTP and without a key, in at most 256 KiB. Routing checks up to 8 distinct

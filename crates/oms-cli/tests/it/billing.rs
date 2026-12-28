@@ -2357,6 +2357,11 @@ fn pi_shows_every_login_and_endpoint_it_has_and_routes_only_its_plans() {
     );
     let route = fast["route"].to_string();
     assert!(route.contains("local: up, verified"), "{route}");
+    assert!(
+        route.contains("server compute") && route.contains("no plan"),
+        "{route}"
+    );
+    assert!(!route.contains("costs nothing"), "{route}");
     // A local run whose failure lets another try passes the run on, and says why.
     let failed = c.finish("FAKE=quota@pi", json!({"profile": "fast"}));
     assert_eq!(failed["status"], "succeeded", "{failed}");
