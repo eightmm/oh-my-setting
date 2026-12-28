@@ -318,6 +318,7 @@ async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
                 "backend": net.backend,
                 "devices": devices,
                 "others": net.others,
+                "health": net.health,
             })
         );
         return Ok(ExitCode::SUCCESS);

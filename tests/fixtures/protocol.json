@@ -95,7 +95,7 @@
     "threads", "unresolved", "url"
   ],
   "machine": [
-    "barred", "data", "hardware", "last", "line", "looked_at", "name", "network", "notes", "role", "scheduler", "state", "submit",
+    "barred", "data", "hardware", "key_notice", "last", "line", "looked_at", "name", "network", "notes", "role", "scheduler", "state", "submit",
     "until", "uses"
   ],
   "work": [

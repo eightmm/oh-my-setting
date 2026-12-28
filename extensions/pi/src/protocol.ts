@@ -590,6 +590,8 @@ export interface Machine {
 	scheduler: "slurm" | null;
 	submit: { max_gpus: number; max_hours: number; max_jobs: number; partitions: string[]; account: string | null } | null;
 	last: { at: number; detail: string | null } | null;
+	/** That its key in Tailscale has expired or is about to. */
+	key_notice?: string | null;
 	until: string | null;
 	notes: string | null;
 	/** What this project does there. */

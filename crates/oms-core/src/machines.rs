@@ -19,6 +19,8 @@ use std::{
     time::Duration,
 };
 
+/// Seconds before a device's key ends in which its machine says so.
+const KEY_ENDS: i64 = 7 * 24 * 3600;
 /// Seconds that Tailscale's answer counts.
 const FRESH: i64 = 30;
 const MOST_DEVICES: usize = 10_000;
@@ -91,6 +93,8 @@ pub struct View {
     /// What OMS may submit there; none without it.
     pub submit: Option<Submit>,
     pub last: Option<Last>,
+    /// That its key in Tailscale has expired or is about to, when it is known to.
+    pub key_notice: Option<String>,
     pub until: Option<String>,
     pub notes: Option<String>,
     /// What this project does there.
@@ -114,6 +118,7 @@ struct Answer {
     #[serde(rename = "Self")]
     own: Option<Peer>,
     peer: Option<BTreeMap<String, Peer>>,
+    health: Option<Vec<serde::de::IgnoredAny>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -135,6 +140,13 @@ struct Peer {
     tags: Option<Vec<String>>,
     /// Someone else's, here only because a device of the user is shared with them.
     sharee_node: Option<bool>,
+    relay: Option<String>,
+    cur_addr: Option<String>,
+    last_handshake: Option<String>,
+    rx_bytes: Option<u64>,
+    tx_bytes: Option<u64>,
+    key_expiry: Option<String>,
+    expired: Option<bool>,
 }
 
 /// A device of the user's Tailscale network, as Tailscale tells it. What it does not
@@ -149,6 +161,15 @@ pub struct Device {
     pub addresses: Vec<String>,
     pub online: Option<bool>,
     pub last_seen: Option<String>,
+    /// Its relay's region, also while the path is direct.
+    pub relay: Option<String>,
+    /// The direct address in use. An idle device has none and may be online all the same.
+    pub cur_addr: Option<String>,
+    pub last_handshake: Option<String>,
+    pub rx_bytes: Option<u64>,
+    pub tx_bytes: Option<u64>,
+    pub key_expiry: Option<String>,
+    pub expired: Option<bool>,
     /// This computer itself.
     pub local: bool,
     /// Shared with the user by someone else.
@@ -165,6 +186,8 @@ impl Device {
             let t = t.trim_end_matches('.').trim();
             (!t.is_empty()).then(|| t.to_string())
         };
+        // It says year 1 when nobody told.
+        let time = |t| text(t).filter(|t| t.as_str() > "0002");
         let tagged = peer.tags.is_some_and(|t| !t.is_empty());
         Self {
             id: text(peer.id),
@@ -173,8 +196,14 @@ impl Device {
             os: text(peer.os),
             addresses: peer.addresses.unwrap_or_default(),
             online: peer.online,
-            // It says year 1 when nobody told.
-            last_seen: text(peer.last_seen).filter(|t| t.as_str() > "0002"),
+            last_seen: time(peer.last_seen),
+            relay: text(peer.relay),
+            cur_addr: text(peer.cur_addr),
+            last_handshake: time(peer.last_handshake),
+            rx_bytes: peer.rx_bytes,
+            tx_bytes: peer.tx_bytes,
+            key_expiry: time(peer.key_expiry),
+            expired: peer.expired,
             local,
             foreign: !tagged && me.is_some() && peer.user.is_some() && peer.user != me,
             owned: !tagged
@@ -196,6 +225,17 @@ impl Device {
             || self.dns_name.as_deref().is_some_and(same)
             || same(self.name())
             || self.addresses.iter().any(|a| a == wanted)
+    }
+    fn key_notice(&self, now: i64) -> Option<String> {
+        let ends = self.key_expiry.as_deref().and_then(quota::epoch);
+        let day = self.key_expiry.as_deref().unwrap_or_default();
+        if self.expired == Some(true) || ends.is_some_and(|at| at <= now) {
+            Some("its Tailscale key has expired".into())
+        } else if ends.is_some_and(|at| at - now <= KEY_ENDS) {
+            Some(format!("its Tailscale key expires {day}"))
+        } else {
+            None
+        }
     }
     fn net(&self) -> Net {
         match (self.local, self.online, &self.last_seen) {
@@ -219,6 +259,8 @@ pub struct Tailnet {
     pub devices: Vec<Device>,
     /// Devices of other people, which only see one of the user's.
     pub others: usize,
+    /// How many troubles it tells of itself; their text may name anything.
+    pub health: Option<usize>,
 }
 
 impl Tailnet {
@@ -242,6 +284,7 @@ impl Tailnet {
             backend: answer.backend_state,
             devices,
             others: theirs.len(),
+            health: answer.health.map(|all| all.len()),
         }
     }
 
@@ -745,6 +788,14 @@ pub async fn list(
         .iter()
         .map(|(name, machine)| {
             let network = seen(store, name, machine, net.as_ref());
+            let device = match (&network, &net, &machine.tailscale) {
+                // The one that has its name is not it.
+                (Net::Replaced { .. }, ..) => None,
+                (_, Ok(net), Some(wanted)) if net.connected().is_ok() => {
+                    net.meant(wanted, device(store, name, wanted).as_deref())
+                }
+                _ => None,
+            };
             let last = last(store, name);
             let state = if let Some((state, _)) = closed(machine) {
                 state
@@ -768,6 +819,7 @@ pub async fn list(
                 scheduler: machine.scheduler,
                 submit: machine.submit.clone(),
                 last,
+                key_notice: device.and_then(|d| d.key_notice(crate::now())),
                 until: machine.until.clone(),
                 notes: machine.notes.clone(),
                 uses: here.collect(),
@@ -791,6 +843,7 @@ pub async fn list(
                 scheduler: None,
                 submit: None,
                 last: last(store, name),
+                key_notice: None,
                 until: None,
                 notes: None,
                 uses: Vec::new(),
@@ -868,6 +921,7 @@ fn line(m: &View) -> String {
         Net::Unknown => Some("unknown to Tailscale".into()),
         Net::NotConfigured => None,
     });
+    out.extend(m.key_notice.clone());
     // What OMS may submit, not what runs there: the user's own jobs may hold GPUs all the same.
     out.extend(match &m.submit {
         Some(s) => {
@@ -1124,6 +1178,43 @@ mod tests {
     }
 
     #[test]
+    fn tailscale_tells_more_of_a_device_and_nothing_of_it_means_offline() {
+        let text = r#"{"BackendState":"Running","Health":["you@example.invalid must log in"],
+            "Peer":{
+              "a":{"ID":"nA","DNSName":"idle.t.example.","HostName":"ubuntu","Online":true,"CurAddr":"","Relay":"tok",
+                   "LastHandshake":"0001-01-01T00:00:00Z","RxBytes":0,"TxBytes":7,
+                   "TailscaleIPs":["100.64.0.2"],"KeyExpiry":"2026-01-08T00:00:00Z"},
+              "b":{"ID":"nB","DNSName":"old.t.example.","Online":true,"CurAddr":"192.0.2.1:41641",
+                   "LastHandshake":"2020-01-01T00:00:00Z","Expired":true},
+              "c":{"DNSName":"mute.t.example."}}}"#;
+        let net = Tailnet::new(serde_json::from_str(text).unwrap(), false);
+        assert_eq!(net.health, Some(1));
+        assert!(!serde_json::to_string(&net).unwrap().contains("you@"));
+        for name in ["idle", "old"] {
+            assert_eq!(net.sees(name, None), Net::Online, "{name}");
+        }
+        let idle = net.find("idle").unwrap();
+        assert_eq!((&idle.cur_addr, &idle.last_handshake), (&None, &None));
+        assert_eq!(idle.relay.as_deref(), Some("tok"));
+        assert_eq!((idle.rx_bytes, idle.tx_bytes), (Some(0), Some(7)));
+        let at = |time: &str| idle.key_notice(quota::epoch(time).unwrap());
+        assert_eq!(at("2025-12-31T23:59:59Z"), None);
+        let soon = "its Tailscale key expires 2026-01-08T00:00:00Z";
+        assert_eq!(at("2026-01-01T00:00:00Z").as_deref(), Some(soon));
+        let over = Some("its Tailscale key has expired");
+        assert_eq!(at("2026-01-08T00:00:00Z").as_deref(), over);
+        assert_eq!(net.find("old").unwrap().key_notice(0).as_deref(), over);
+        let mute = net.find("mute").unwrap();
+        assert_eq!((mute.rx_bytes, mute.expired), (None, None));
+        assert_eq!(mute.key_notice(crate::now()), None);
+        let none = Tailnet::new(
+            serde_json::from_str(r#"{"BackendState":"Running"}"#).unwrap(),
+            false,
+        );
+        assert_eq!(none.health, None);
+    }
+
+    #[test]
     fn a_ping_tells_the_last_path_and_nothing_it_is_unsure_of() {
         let pongs = |out: &str| super::pongs(out, "100.64.0.2".parse().unwrap());
         let relayed = "pong from lab (100.64.0.2) via DERP(nyc) in 1.5s\n";
@@ -1152,6 +1243,7 @@ mod tests {
                 account: None,
             }),
             last: None,
+            key_notice: None,
             until: None,
             notes: Some("shared".into()),
             uses: vec!["train".into()],

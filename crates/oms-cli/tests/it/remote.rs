@@ -1243,6 +1243,35 @@ fn a_computer_without_tailscale_still_reaches_its_machines() {
 }
 
 #[test]
+fn a_key_about_to_end_is_told_with_its_machine() {
+    let rig = rig();
+    rig.program("bin/tailscale", TAILSCALE);
+    rig.config("[machines.lab]\nhost = \"lab.invalid\"\ntailscale = \"lab\"\n");
+    let told = |days: &str| {
+        let day = std::process::Command::new("date")
+            .args(["-u", "+%FT%TZ", "-d", days])
+            .output()
+            .unwrap();
+        let day = out(&day).trim().to_string();
+        let mut net = knows("nLab");
+        net["Peer"]["a"]["KeyExpiry"] = json!(day);
+        rig.put("net.json", &net.to_string());
+        rig.json(&["machines", "--discover"]);
+        (rig.json(&["machines"])["machines"][0].take(), day)
+    };
+    let (lab, _) = told("8 days");
+    assert_eq!(lab["key_notice"], Value::Null);
+    let plain = "not tried yet; development; online in Tailscale";
+    assert_eq!(lab["line"], plain);
+    let (lab, day) = told("6 days");
+    let line = format!("{plain}; its Tailscale key expires {day}");
+    assert_eq!(lab["line"], json!(line));
+    let (lab, _) = told("1 day ago");
+    let line = format!("{plain}; its Tailscale key has expired");
+    assert_eq!(lab["line"], json!(line));
+}
+
+#[test]
 fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
     let rig = rig();
     rig.config(
