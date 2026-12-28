@@ -402,6 +402,31 @@ right. The fake workers answer every task with the same text about other files, 
 asking again may be a fair reaction to that reply; the harness cannot tell. Seven
 requests are a small sample: the counts show the kind of fault, not its rate.
 
+## Inventory and CPU placement (2026-12-28)
+
+`scripts/size.py REV --json` counts physical lines in tracked blobs at a trusted Git
+commit, not uncommitted changes. It includes blanks and comments, separates external
+tests, `tests.rs` and literal `#[cfg(test)]` items, and ranks production files without
+those items. It is a heuristic for this tree, not a Rust parser: nested comments,
+conditional attributes or attributes inside literals can mislead it. Submodules are skipped.
+At `12947db90d13` → `d00827bf819a`, tracked files rose from 308 to 363, total lines
+132,166 → 141,762, production 63,011 → 63,775 and tests/fixtures 53,834 → 55,420.
+These are two earlier revisions, not a reduction attributed to this patch.
+
+A live `oms machines --ping NAME --json` pass at `a505337b6` returned five pongs
+from five individually selected Linux peers. Of three advertised online, two were
+direct (1 and 2 ms) and one relayed (71 ms). Of two advertised offline, one was direct
+(2 ms), one relayed (68 ms). These are last replies, not averages. Separate pinned SSH
+checks retrieved Slurm capacity from two peers; two lacked a trusted key and one login
+was refused. No job was submitted. No claim about available allocations or speedup.
+
+Offline, `cpu_placement_counts_only_qualifying_and_capped_nodes` covers small nodes,
+caps, missing counts, drained nodes and rank. `work_goes_where_its_data_and_room_are`
+checks that a barred build-cache lookup makes neither an SSH connection nor a Git
+commit. `a_machine_says_what_it_has_once_and_what_nobody_could_read` checks that
+inspection leaves the remote work root absent. Both CLI assertions failed before the fix
+and passed with the real CLI and fake SSH. The latter is not a live network test.
+
 ## Without a model
 
 Fake provider CLIs, release build, n = 10 unless noted.

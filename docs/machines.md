@@ -43,7 +43,8 @@ max_mb = 20                       # of one run; a larger file stays there and is
 
 Logins are `ssh`'s business: host, user, key and jump host belong in `~/.ssh/config`. OMS asks for
 no password, stores none, and cannot use a machine that wants a one-time code each time. Only
-machines listed here are ever contacted.
+registered machines are contacted over SSH. Omitting `submit` blocks scheduler submissions,
+not ordinary shell commands. Use `enabled = false` for inventory only.
 
 **Finding them.** `oms machines --discover` lists the devices of your Tailscale network as
 `tailscale status --json` on this computer names them: system, online or not, its id and which
@@ -54,6 +55,15 @@ that it first belonged to: a renamed device stays that machine, and one that tak
 name does not become it. Commands to that machine are then refused until you write
 the new id. Without Tailscale, or while it does not answer, all else works as before, and `ssh`
 and its host keys alone decide.
+
+**Testing a route.** `oms machines --ping lab` explicitly sends up to five Tailscale pings
+(two seconds each) to one uniquely named device of your own, even if `online` is false.
+Use the name from `--discover`, not an SSH alias, address or device ID. This requires a fresh
+Tailscale response, an untagged owner matching this computer and an unambiguous peer address.
+It does not require registration, enable a machine, change ranking, send code or test SSH.
+`--json` reports `online` separately from `result` (`pong`, `timeout` or `error`), the last
+reply's `path` (`direct`, `derp` or `unknown`) and `latency_ms` if known. A path can change
+between replies. A relayed pong still proves reachability, not permission to run work.
 
 **What a machine has.** `oms machines lab` connects and shows system, processors, memory, GPUs, the
 driver and the newest CUDA it runs, the CUDA toolkit (`nvcc`), programs, the room in `root`, `data` and
@@ -66,6 +76,9 @@ minute another call does not connect again, `--refresh` does, and `oms machines
 age, and load, free memory and free GPUs as they were `then`; the command then ends with
 exit code 1. `fresh` in the JSON says which part still counts: hardware for a day, programs
 for 6 hours, room for 5 minutes, the rest for a minute. `oms machines` alone never connects.
+Inspection does not create `ROOT/.oms-v2`. A `missing` root reports the nearest existing
+parent's space when measurable; `uncreatable` means a file, link or permission blocks creation.
+A writable parent is not a guarantee of quota or future access.
 
 `oms machines` also lists the last ten runs of the project you are in: machine, how it ended, age,
 the code (`the files here now` when nothing changed since) and where its results are here.
@@ -395,6 +408,8 @@ not count, as nothing queues there, and a `scratch` or `data` that is missing is
 then exclusions. Within a tier it prefers enough free now, then a machine
 whose data was checked, then one where it is only registered, then GPU preference,
 a requested build cache marker, free GPUs (or processors) and finally machine name.
+For placement, CPU totals and the smallest memory size describe only nodes that can hold
+the request, after per-node partition limits. The unrestricted inventory can be larger.
 A busy partition may still fit later.
 
 `oms jobs --local --cpus 4 --command 'python report.py'` (Pi `oms_machines`
@@ -414,7 +429,8 @@ requires a Git repository. If no record could match, it skips the snapshot.
 Otherwise a clean checkout uses `git status` and a HEAD recheck. For changes,
 OMS computes the filtered Git tree. This may write local blobs and trees but
 does not make a commit just to compare history. Adding `--build-cache` needs
-the transfer commit; both checks share that snapshot. None of these comparisons
+the transfer commit only if at least one machine passes the initial eligibility checks;
+both checks share that snapshot. None of these comparisons
 authorizes sending files, submitting or resuming a job.
 
 The filter checks the recorded device ID, checked dataset, result policy,
