@@ -94,8 +94,9 @@ ProxyCommand ~/.local/bin/tailscale --socket=$HOME/.local/run/tailscale/tailscal
 
 Earlier runs are still followed, stopped and collected, and the machine can be looked at, under the
 checks that hold without the policy. Host keys are checked by `ssh` as you have set it. There is no
-other value: leave `tailscale` out for a machine that only `ssh` decides about; with `tailscale` and
-no policy, Tailscale is asked and `ssh` decides alone while it does not answer.
+other value. What you may look for as `ssh_only` is a machine without `tailscale`, and
+`tailscale_preferred` is one with `tailscale` and no policy: Tailscale is asked, and `ssh` and its
+host keys decide alone while it does not answer.
 
 **Testing a route.** `oms machines --ping lab` explicitly sends up to five Tailscale pings
 (two seconds each) to one uniquely named device of your own, even if `online` is false.
