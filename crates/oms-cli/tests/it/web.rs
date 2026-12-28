@@ -1059,9 +1059,20 @@ fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
     new.status = RunStatus::Succeeded;
     new.finished_at = Some(oms_core::now());
     save(&store, &new);
-    let (id, _, data) = page.next();
+    let (_, _, data) = page.next();
     assert_eq!(data["status"], "succeeded");
     assert_eq!(web.read("/overview")["counts"]["running"], 0);
+
+    // A patch is judged in a terminal, long after its run has ended.
+    std::thread::sleep(Duration::from_millis(1500));
+    new.verdict = Some(oms_core::types::Verdict::Rejected);
+    save(&store, &new);
+    let began = Instant::now();
+    let (id, _, data) = page.next();
+    assert_eq!(
+        (&data["id"], began.elapsed().as_secs() < 4),
+        (&json!("r2"), true)
+    );
 
     // While nobody looks: a verdict from another process, and a run that is dropped.
     drop(page);

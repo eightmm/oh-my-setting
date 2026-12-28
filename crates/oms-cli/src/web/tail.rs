@@ -21,9 +21,11 @@ use tokio::{
 };
 
 const EVERY: Duration = Duration::from_secs(1);
-/// Every record is looked at this often, and those of live runs are read again: their
-/// owner may have died without a word.
+/// The records of live runs are read again this often: their owner may have died without
+/// a word.
 const SWEEP: Duration = Duration::from_secs(10);
+/// Of more runs than this, those that have ended are looked at only then as well.
+const PROMPT: usize = 2000;
 /// A run directory without a record is of one that starts, for so long.
 const STARTING: Duration = Duration::from_secs(60);
 const BEAT: Duration = Duration::from_secs(15);
@@ -360,8 +362,10 @@ impl Index {
             news.push(News::Reset);
         }
         let mut changed = Vec::new();
+        // One that has ended still changes: its patch is applied, or judged.
+        let all = sweep || self.runs.len() <= PROMPT;
         for (id, known) in &mut self.runs {
-            if !sweep && !known.live() {
+            if !all && !known.live() {
                 continue;
             }
             if let Some(run) = reread(server, id, known, sweep)
