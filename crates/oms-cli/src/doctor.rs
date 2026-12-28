@@ -725,18 +725,24 @@ async fn github() -> Tool {
 }
 
 /// The daemon that `oms machines` asks, in its words.
-async fn tailscale(settings: &Tailscale) -> Tool {
+async fn tailscale(daemon: &Tailscale) -> Tool {
     let missing = "needed only to reach this computer from other devices and to see your machines";
-    let daemon = settings.chosen().await;
     let program = find_program(daemon.binary.clone(), "tailscale");
     let tool = version("tailscale", program.clone(), "version", missing).await;
     // One that the user named and that is not there is trouble, not a missing extra.
-    if tool.state != READY && *settings == Tailscale::default() {
+    if tool.state != READY && *daemon == Tailscale::default() {
         return tool;
     }
-    let net = match machines::own_status(&daemon).await {
+    let net = match machines::own_status(daemon).await {
         Ok(net) => net,
-        Err(e) => return tool.turn(NOT_CONFIGURED, machines::silent(&e.message)),
+        Err(e) => {
+            let mut why = machines::silent(&e.message);
+            if let Some(own) = daemon.unasked() {
+                let own = own.display();
+                why += &format!("; yours at {own} is asked when network.tailscale.socket names it");
+            }
+            return tool.turn(NOT_CONFIGURED, why);
+        }
     };
     // Only the state and the id are told: the answer holds a login link, an e-mail and names.
     let program = program.unwrap_or_default().display().to_string();

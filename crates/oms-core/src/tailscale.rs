@@ -7,24 +7,14 @@ use crate::{
 };
 use std::{
     ffi::OsString,
-    os::unix::{fs::MetadataExt, net::UnixStream},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     time::Duration,
 };
 
-/// Where a daemon that the user runs without root is looked for. Tailscale names no such
-/// place, so `docs/machines.md` does.
+/// Where `docs/machines.md` puts the socket of a daemon that the user runs without root.
+/// Tailscale names no such place.
 const OWN_SOCKET: &str = ".local/run/tailscale/tailscaled.sock";
-
-/// That socket, if this user made it.
-fn own_socket() -> Option<PathBuf> {
-    use std::os::unix::fs::FileTypeExt;
-    let socket = PathBuf::from(std::env::var_os("HOME")?).join(OWN_SOCKET);
-    // The link itself, not what it points to.
-    let found = std::fs::symlink_metadata(&socket).ok()?;
-    let mine = found.uid() == rustix::process::getuid().as_raw();
-    (socket.is_absolute() && found.file_type().is_socket() && mine).then_some(socket)
-}
 
 /// Whether something listens there. The client itself tries for five seconds, as if the
 /// daemon were about to start.
@@ -33,35 +23,11 @@ fn listens(socket: &Path) -> std::io::Result<()> {
 }
 
 impl Tailscale {
-    /// The daemon that is asked: what the configuration says, and only that. Without it the
-    /// system's, or the user's own where that answers and nothing listens for the system's.
-    pub async fn chosen(&self) -> Self {
-        let Some(socket) = own_socket().filter(|_| *self == Self::default()) else {
-            return self.clone();
-        };
-        let own = Self {
-            socket: Some(socket),
-            ..Self::default()
-        };
-        let usual = self.usual_socket().await;
-        let gone = usual.is_some_and(|usual| listens(&usual).is_err());
-        match gone && own.answers().await {
-            true => own,
-            false => self.clone(),
-        }
-    }
-
-    /// Where the client looks by itself, which differs between systems, as its help says.
-    async fn usual_socket(&self) -> Option<PathBuf> {
-        let (_, out, err) = self.ask(&["--help"], Duration::from_secs(5)).await.ok()?;
-        let help = out + &err;
-        let (_, rest) = help.split_once("path to tailscaled socket (default ")?;
-        Some(rest.split_once(')')?.0.into())
-    }
-
-    async fn answers(&self) -> bool {
-        let said = self.status::<serde_json::Value>(false).await;
-        said.is_ok_and(|v| v["BackendState"].is_string())
+    /// A daemon of the user's own that listens and is not asked, as nothing is configured.
+    /// OMS never chooses it by itself: in another tailnet a name is another device.
+    pub fn unasked(&self) -> Option<PathBuf> {
+        let own = PathBuf::from(std::env::var_os("HOME")?).join(OWN_SOCKET);
+        (*self == Self::default() && listens(&own).is_ok()).then_some(own)
     }
 
     /// Runs one command of it: the exit code and both outputs.

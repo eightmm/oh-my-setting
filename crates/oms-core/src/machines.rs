@@ -371,8 +371,7 @@ pub struct Heard {
 
 /// At most [`FRESH`] old, or asked `now`; every session shares it. Nothing is sent to any
 /// other device.
-pub async fn network(store: &Store, tailscale: &Tailscale, now: bool) -> Result<Heard> {
-    let daemon = tailscale.chosen().await;
+pub async fn network(store: &Store, daemon: &Tailscale, now: bool) -> Result<Heard> {
     let key = daemon.key();
     let fresh = |_: &Heard, age| age < FRESH;
     let reading = cache::shared(store, &key, now, fresh, async |last| {
@@ -448,9 +447,8 @@ async fn whole(daemon: &Tailscale) -> std::result::Result<Tailnet, String> {
 
 /// Pings one device of the user's network, by the name that discovery shows. Nothing
 /// is logged in to or changed.
-pub async fn ping(tailscale: &Tailscale, wanted: &str) -> Result<Pinged> {
-    let daemon = tailscale.chosen().await;
-    let net = whole(&daemon).await.map_err(Failure::invalid)?;
+pub async fn ping(daemon: &Tailscale, wanted: &str) -> Result<Pinged> {
+    let net = whole(daemon).await.map_err(Failure::invalid)?;
     let wanted = wanted.trim_end_matches('.');
     let same = |name: &str| name.eq_ignore_ascii_case(wanted);
     let Some(device) = net.find(wanted).filter(|d| {
@@ -717,8 +715,8 @@ pub async fn required(store: &Store, name: &str, machine: &Machine) -> Result<()
         return Ok(());
     };
     let there = async {
-        let daemon = machine.daemon.chosen().await;
-        let net = whole(&daemon).await?;
+        let daemon = &machine.daemon;
+        let net = whole(daemon).await?;
         if let Net::Replaced { id } = seen(store, name, machine, Ok(&net)) {
             return Err(format!(
                 "another device has its name in Tailscale now ({id})"

@@ -67,12 +67,11 @@ socket = "~/.local/run/tailscale/tailscaled.sock"   # given to each command as -
 ```
 
 `oms machines`, `--discover`, `--ping`, `tailscale_required` below and `oms doctor` all ask
-that one. When it does not answer they say so and name it; no other daemon is asked in its place.
-With neither set, and only while nothing listens at the usual socket, OMS uses a daemon of
-yours at `~/.local/run/tailscale/tailscaled.sock` if you own that socket and it answers.
-Tailscale has no standard place for such a socket, so start `tailscaled` with that `--socket`
-or name yours above. `oms doctor` shows the program, the socket, the state and this
-device's id. OMS never starts, stops or changes a daemon.
+that one. When it does not answer they say so and name it; no other daemon is asked in its place,
+as the same name can be another device in another tailnet. A daemon of your own is asked only once
+`socket` names it; `oms doctor --deep` says so where the usual one is silent and yours listens at
+the socket above. `oms doctor` shows the program, the socket, the state and this device's id. OMS
+never starts, stops or changes a daemon.
 
 `--discover --json` also has `relay`, `cur_addr`, `last_handshake`, `rx_bytes`, `tx_bytes`,
 `key_expiry` and `expired` of each device and how many troubles the daemon reports (`health`),
