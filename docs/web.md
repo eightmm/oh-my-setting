@@ -73,5 +73,5 @@ after 512 KiB; `oms result ID` and `oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you
 alone: the logins, the code, and where the server runs. Besides these it writes only
-`projects.json` there, as `oms projects list` does when it finds something new. To log out every browser, stop it
+`projects.json` and `projects.lock` there, as `oms projects list` does when it finds something new. To log out every browser, stop it
 and delete `web/sessions.json`.
