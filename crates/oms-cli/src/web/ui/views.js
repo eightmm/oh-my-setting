@@ -95,16 +95,28 @@ export function projects(draw) {
 const PAGE = 50;
 const MOST = 200;
 
-/// The runs of one project: the first page is refreshed, the older ones stay as they were read,
-/// apart from the state that events tell.
+/// The runs of one project: the first page is refreshed, and of the older ones those that
+/// events name.
 function runList(id, draw) {
   const path = `/projects/${encodeURIComponent(id)}/runs`;
   const runs = new Map();
+  const late = new Map(); // read by themselves now, and whether they changed again since
   let read = null; // the first page that was last taken in
-  let next; // where older ones begin; undefined before the first page
+  let next = null; // where older ones begin
   let busy = false;
   let error = null;
   const take = (page) => page.runs.forEach((r) => runs.set(r.id, r));
+  /// `page` begins with the newest run. What is held stays only if it goes on after it: between
+  /// two pages that do not meet there are runs that nobody would ask for.
+  function top(page) {
+    const ids = new Set(page.runs.map((r) => r.id));
+    const held = [...runs.keys()];
+    if (!page.next || !held.some((id) => ids.has(id)) || held.every((id) => ids.has(id))) {
+      runs.clear();
+      next = page.next;
+    }
+    take(page);
+  }
   async function older(limit, before) {
     if (busy) return;
     busy = true;
@@ -112,10 +124,26 @@ function runList(id, draw) {
     draw();
     try {
       const page = await get(`${path}?limit=${limit}${before ? `&before=${encodeURIComponent(before)}` : ""}`);
-      take(page);
-      if (before) next = page.next;
+      if (!before) top(page);
+      else if (before === next) {
+        take(page);
+        next = page.next;
+      }
     } catch (e) { error = e; }
     busy = false;
+    draw();
+  }
+  /// One below the first page has changed.
+  async function reread(id) {
+    if (late.has(id)) { late.set(id, true); return; }
+    try {
+      do {
+        late.set(id, false);
+        const { run } = await get(`/runs/${encodeURIComponent(id)}`);
+        if (runs.has(id)) runs.set(id, run);
+      } while (late.get(id));
+    } catch { /* it stays as it was read last, until the list is read again */ }
+    late.delete(id);
     draw();
   }
   return {
@@ -123,8 +151,7 @@ function runList(id, draw) {
       const r = use(`${path}?limit=${PAGE}`);
       if (r.data && read !== r.data) {
         read = r.data;
-        take(read);
-        if (next === undefined) next = read.next;
+        top(read);
       }
       return part(r, () => {
         const rows = [...runs.values()].sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1));
@@ -136,11 +163,8 @@ function runList(id, draw) {
       });
     },
     event(name, e) {
-      const run = runs.get(e.id);
-      if (!run) return;
       if (name === "gone") runs.delete(e.id);
-      else if (name === "run" && e.status) runs.set(e.id, { ...run, status: e.status });
-      draw();
+      else if (name === "run" && runs.has(e.id) && !read.runs.some((r) => r.id === e.id)) reread(e.id);
     },
     reset() { if (runs.size > PAGE) older(Math.min(MOST, runs.size)); },
   };
@@ -162,6 +186,7 @@ export function project(id, draw) {
       return [title(name, r.data && flags(r.data.project), taken(r.data)), part(r, ({ project: p }) => {
         const g = p.now?.goals;
         const waits = use("/inbox");
+        const cut = waits.data?.total > waits.data?.items.length;
         const mine = waits.data?.items.filter((i) => i.project_id === id) || [];
         const work = use("/jobs");
         const jobs = work.data?.jobs.filter((j) => j.project_id === id) || [];
@@ -181,6 +206,7 @@ export function project(id, draw) {
           p.waiting || mine.length ? section("Needs you", null, part(waits, () => (mine.length ? [
             h("div.rows", null, mine.map((i) => waitingRow(i, false))),
             h("p.note.quiet", null, "To decide, open the Agent Hub with /oms in Pi, in this project."),
+            cut && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
           ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
           section("Runs", null, list.render()),

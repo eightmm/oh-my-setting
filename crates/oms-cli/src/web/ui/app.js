@@ -229,7 +229,12 @@ document.addEventListener("visibilitychange", watch);
 addEventListener("pagehide", () => want(null));
 addEventListener("pageshow", (e) => { if (e.persisted) watch(); });
 const looked = () => document.visibilityState === "visible" && session === "in";
-setInterval(() => { if (looked()) refreshShown((path) => !path.endsWith("/patch")); }, EVERY);
+setInterval(() => {
+  if (!looked()) return;
+  refreshShown((path) => !path.endsWith("/patch"));
+  // What else a view holds is read on by events, if there are any.
+  if (stream.state !== "open") view?.reset?.();
+}, EVERY);
 // Ages move on; while the connection is lost, its seconds do.
 setInterval(() => { if (looked()) draw(); }, 5000);
 

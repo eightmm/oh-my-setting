@@ -81,7 +81,7 @@ export class Output {
     this.busy = false;
     this.loaded = false;
     this.atEnd = false;
-    this.told = 0; // where the output ends by the last event that was not followed yet
+    this.told = 0; // up to where it goes by what was heard and not followed yet
     this.poking = false;
     this.poked = -APART;
     this.timer = 0;
@@ -117,8 +117,9 @@ export class Output {
     }
     this.busy = false;
     this.changed();
-    if (this.told) this.poke(this.told);
-    else this.fill();
+    if (this.error) return;
+    this.follow();
+    this.fill();
   }
 
   put(page, first) {
@@ -228,19 +229,32 @@ export class Output {
     });
   }
 
-  /// The run wrote more, up to `end` if that is known. Only a reader at the end gets it at
-  /// once, and stays at the end. However many events come, it is read once a second.
-  async poke(end = Infinity) {
-    if (!this.loaded || !this.atEnd) return;
+  /// The run wrote more, up to `end` if that is known.
+  poke(end = Infinity) {
     this.told = Math.max(this.told, end);
-    if (this.busy || this.timer) return;
+    return this.follow();
+  }
+
+  /// Goes on after a failure, or a time without events.
+  again() {
+    this.told = Infinity;
+    if (!this.loaded) return this.end();
+    this.error = null;
+    this.fill();
+    return this.follow();
+  }
+
+  /// Only a reader at the end gets what was told at once, and stays at the end. However
+  /// many events come, it is read once a second.
+  async follow() {
+    if (!this.told || !this.loaded || !this.atEnd || this.busy || this.poking || this.timer) return;
     const wait = this.poked + APART - performance.now();
     if (wait > 0) {
-      this.timer = setTimeout(() => { this.timer = 0; this.poke(this.told); }, wait);
+      this.timer = setTimeout(() => { this.timer = 0; this.follow(); }, wait);
       return;
     }
     this.poked = performance.now();
-    end = this.told;
+    const end = this.told;
     this.told = 0;
     const last = () => this.pages.at(-1)?.next ?? 0;
     if (last() >= end) return;
@@ -248,15 +262,22 @@ export class Output {
     const from = scrollY;
     const follows = this.el.isConnected && root.scrollHeight - innerHeight - scrollY < 120;
     this.atEnd = false;
+    this.error = null;
     this.poking = true;
     for (let i = 0; i < 8 && !this.atEnd && !this.error; i++) {
       await this.more();
       if (last() >= end) this.atEnd = true;
     }
     this.poking = false;
+    if (this.error) {
+      // The next event asks again.
+      this.atEnd = true;
+      this.told = Math.max(this.told, end);
+    }
     this.changed();
     // Whoever went up meanwhile wants to read there.
     if (follows && scrollY >= from) this.bottom();
+    if (!this.error) this.follow();
   }
 
   /// More than once, as what comes into view may be higher than it was taken for. Not again

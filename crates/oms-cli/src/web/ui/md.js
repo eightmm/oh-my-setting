@@ -1,5 +1,5 @@
 // The little of Markdown that reports use, as DOM nodes. Links stay text: a worker wrote them.
-import { h } from "./dom.js";
+import { clean, h } from "./dom.js";
 
 const inline = (text) =>
   text.split(/(`[^`\n]+`|\*\*[^*\n]+\*\*)/).map((piece) => {
@@ -14,7 +14,8 @@ const ITEM = /^(\s*)(?:[-*+]|(\d{1,4})[.)])\s+(.*)$/;
 
 export function markdown(text) {
   const out = [];
-  const lines = text.split("\n");
+  // Clean first: `.` stops at some characters, and a pattern would then try every space before.
+  const lines = clean(text).split("\n");
   let words = [];
   const flush = () => {
     if (words.length) out.push(h("p", null, inline(words.join("\n"))));

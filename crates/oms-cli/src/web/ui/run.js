@@ -1,6 +1,7 @@
 // One run: what is known of it, and its report, activity, output and changes.
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
+import { stream } from "./live.js";
 import { decision, empty, facts, live, note, part, section, state, title, to, took, tokens, unheard } from "./parts.js";
 import { markdown } from "./md.js";
 import { Output } from "./lines.js";
@@ -260,7 +261,7 @@ export function runView(id, asked, draw) {
       if (name === "gone") gone = true;
       else output?.poke(name === "output" ? e.end : undefined);
     },
-    reset() { output?.poke(); },
+    reset() { output?.again(); },
     close() { output?.close(); },
   };
 
@@ -268,15 +269,16 @@ export function runView(id, asked, draw) {
     const o = output;
     const first = o.pages[0];
     const button = (text, off, act) => h("button", { type: "button", disabled: off || o.busy, onclick: act }, text);
+    const end = o.atEnd && !o.told;
     const say = o.error ? note("bad", "Could not load the output: ", o.error.message, ".")
       : !o.loaded ? h("p.note.quiet", null, "Loading\u2026")
       : !first ? empty(body?.run && live(body.run) ? "No output yet." : "This run has no output.")
-      : h("p.quiet.num", null, `Bytes ${count(first.start)} to ${count(o.pages.at(-1).next)}`, o.atEnd ? ", the end" : "",
-        o.atEnd && body?.run && live(body.run) ? "; new output appears here" : "", ".");
+      : h("p.quiet.num", null, `Bytes ${count(first.start)} to ${count(o.pages.at(-1).next)}`, end ? ", the end" : "",
+        end && body?.run && live(body.run) ? (stream.state === "open" ? "; new output appears here" : "; asked for once a minute") : "", ".");
     const top = [
       button("Start", !o.pages.length, () => o.start().then(() => place.scrollIntoView({ block: "nearest" }))),
-      button("End", !o.pages.length, () => (o.atEnd ? Promise.resolve() : o.end()).then(() => o.bottom())),
-      o.error && button("Try again", false, () => (o.loaded ? o.more() : o.end())), say,
+      button("End", !o.pages.length, () => (o.atEnd ? o.poke() : o.end()).then(() => o.bottom())),
+      o.error && button("Try again", false, () => o.again()), say,
       first && o.cut && note("warn", "The middle of this output was not kept. Start shows what came before it."),
       first && !o.cut && !o.atStart && button("Show earlier", false, () => o.earlier()),
     ];
