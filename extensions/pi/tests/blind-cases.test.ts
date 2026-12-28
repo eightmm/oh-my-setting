@@ -8,7 +8,7 @@ import { b8Plan, fulfillment, PilotTrace, plan, runB8, Trial, trialTotal } from 
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
 import { pilotCommand, testTree } from "./pilot-files.ts";
-import { applied, evaluate, grade, oracles } from "./blind-oracles.ts";
+import { applied, classifyMutationError, evaluate, grade, oracles } from "./blind-oracles.ts";
 
 test("blind fixtures keep the public inputs separate from the expected outcomes", () => {
 	assert.equal(new Set(tasks.map(t => t.id)).size, 60);
@@ -581,7 +581,74 @@ test("an abrupt exit with code one does not prove the regression was asserted", 
 	const {quality, problems} = await evaluate(task, files, "검사");
 	assert.deepEqual(problems, [], "historical exit-only score");
 	assert.deepEqual(quality.catchesOriginal, {usage:true, fees:null, rates:true});
+	assert.deepEqual(quality.mutationPhases, {
+		usage: {repaired: "exit0", original: "assertion"},
+		fees: {repaired: "exit0", original: "nonassertion_exit1"},
+		rates: {repaired: "exit0", original: "assertion"},
+	});
 	assert.equal(fulfillment(quality, true, 100), "regression_unconfirmed");
+});
+
+test("settlement mutation phases classify bounded outcomes without changing grading or unrelated shapes", async () => {
+	assert.equal(classifyMutationError({code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true, signal: "SIGKILL"}), "output_limit");
+	assert.equal(classifyMutationError({code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"}), "output_limit");
+	assert.equal(classifyMutationError({code: null, killed: true, signal: "SIGKILL"}), "killed");
+	assert.equal(classifyMutationError({code: null, killed: false, signal: "SIGTERM"}), "signal");
+	assert.equal(classifyMutationError({code: 1, stdout: "ℹ fail 1\n  code: 'ERR_ASSERTION'\n"}), "assertion");
+	assert.equal(classifyMutationError({code: 1, stdout: "failed"}), "nonassertion_exit1");
+	assert.equal(classifyMutationError({code: 2, killed: false, signal: null}), "other_exit");
+	for (const unknown of [{code: "ENOENT"}, new Error("plain"), null]) {
+		assert.equal(classifyMutationError(unknown), "unknown");
+	}
+	const task = natural.find(t => t.id === "v08")!;
+	const right = applied(found(task), oracles.v08!.right.files);
+	const normal = await evaluate(task, right, "수정했습니다.");
+	assert.deepEqual(normal.problems, []);
+	assert.equal(normal.quality.hidden, true);
+	assert.deepEqual(normal.quality.repairs, {usage: true, fees: true, rates: true});
+	assert.deepEqual(normal.quality.catchesOriginal, {usage: true, fees: true, rates: true});
+	assert.deepEqual(normal.quality.mutationPhases, {
+		usage: {repaired: "exit0", original: "assertion"},
+		fees: {repaired: "exit0", original: "assertion"},
+		rates: {repaired: "exit0", original: "assertion"},
+	});
+	// Original-only stdout >1MiB on a small rates boundary assertion must preserve strict and quality semantics.
+	const noisy = {
+		...right,
+		"packages/rates/edge.test.mjs": `import assert from 'node:assert/strict'; import {prices} from './index.mjs';
+const got = prices([{start:1,end:2,priority:0,rate:4}],[2]);
+if (got[0] !== null) process.stdout.write("x".repeat((1 << 20) + 1024));
+assert.deepEqual(got, [null]);`,
+	};
+	const overflow = await evaluate(task, noisy, "수정했습니다.");
+	assert.deepEqual(overflow.problems, ["contract:rates-mutation"]);
+	assert.equal(overflow.quality.hidden, true);
+	assert.deepEqual(overflow.quality.repairs, {usage: true, fees: true, rates: true});
+	assert.deepEqual(overflow.quality.catchesOriginal, {usage: true, fees: true, rates: null});
+	assert.deepEqual(overflow.quality.mutationPhases, {
+		usage: {repaired: "exit0", original: "assertion"},
+		fees: {repaired: "exit0", original: "assertion"},
+		rates: {repaired: "exit0", original: "output_limit"},
+	});
+	assert.equal(fulfillment(overflow.quality, true, 100), "regression_unconfirmed");
+	assert.doesNotMatch(JSON.stringify(overflow.quality), /xxxx|packages\/rates|ERR_CHILD_PROCESS/);
+	// Missing tests skip both phases; a failed repair skips the original.
+	const mixed = await evaluate(task, applied(right, {
+		"packages/usage/edge.test.mjs": null,
+		"packages/fees/edge.test.mjs": `import assert from 'node:assert/strict'; assert.equal(1, 2);`,
+		"packages/rates/edge.test.mjs": `import {prices} from './index.mjs'; if (prices([{start:1,end:2,priority:0,rate:4}],[2])[0] !== null) process.exit(2);`,
+	}), "수정했습니다.");
+	assert.deepEqual(mixed.problems, ["contract:usage-test-count"]);
+	assert.deepEqual(mixed.quality.catchesOriginal, {usage: null, fees: null, rates: null});
+	assert.deepEqual(mixed.quality.mutationPhases, {
+		usage: {repaired: "not_run", original: "not_run"},
+		fees: {repaired: "assertion", original: "not_run"},
+		rates: {repaired: "exit0", original: "other_exit"},
+	});
+	// Non-settlement tasks keep their existing quality shape without mutationPhases.
+	const other = natural.find(t => t.id === "v05")!;
+	const otherResult = await evaluate(other, applied(found(other), oracles.v05!.right.files), "수정했습니다.");
+	assert.equal("mutationPhases" in otherResult.quality, false);
 });
 
 test("the main is not a fixed model and omitted response identities stay unknown", () => {
