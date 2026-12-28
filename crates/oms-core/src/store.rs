@@ -132,9 +132,8 @@ fn record_identity(id: &str, run: &RunRecord) -> Result<()> {
     Ok(())
 }
 
-fn read_record(id: &str, dir: PathBuf) -> Result<RunRecord> {
-    let text = fs::read(dir.join("run.json"))?;
-    let mut run: RunRecord = serde_json::from_slice(&text)
+fn parse_record(id: &str, text: &[u8]) -> Result<RunRecord> {
+    let mut run: RunRecord = serde_json::from_slice(text)
         .map_err(|e| Failure::new(FailureKind::Unknown, format!("run {id}: {e}")))?;
     record_identity(id, &run)?;
     // Older records kept the sandbox refusal but lost the command.
@@ -334,7 +333,7 @@ impl Store {
         replace(&self.dir(&run.id).join("run.json"), &text, sync)
     }
     pub fn load(&self, id: &str) -> Result<RunRecord> {
-        read_record(id, self.checked(id)?)
+        parse_record(id, &fs::read(self.checked(id)?.join("run.json"))?)
     }
     /// Only a missing run directory means the record is gone. A read failure alone
     /// says nothing about whether the run is still at work.
@@ -456,9 +455,21 @@ impl Store {
         // Directory order is arbitrary. Read every matching record but keep
         // at most two pages during selection, without allocating from user input.
         let batch = limit.saturating_mul(2);
+        // Reuse space, never the record. Read the common case without a
+        // length probe. A larger record continues from the same open file.
+        const CHUNK: usize = 8192;
+        let mut buf = Vec::with_capacity(CHUNK);
+        let mut read = |id: &str| -> Result<RunRecord> {
+            let mut file = fs::File::open(self.dir(id).join("run.json"))?;
+            buf.clear();
+            if (&mut file).take(CHUNK as u64).read_to_end(&mut buf)? == CHUNK {
+                file.read_to_end(&mut buf)?;
+            }
+            parse_record(id, &buf)
+        };
         for run in ids
             .filter(|id| plain_id(id))
-            .filter_map(|id| read_record(&id, self.dir(&id)).map_err(|_| unread(id)).ok())
+            .filter_map(|id| read(&id).map_err(|_| unread(id)).ok())
             .filter(keep)
         {
             runs.push(run);
@@ -1714,6 +1725,18 @@ mod tests {
         assert_eq!(ids(store.page(1, |_| true).unwrap()), ["rv"]);
         assert_eq!(ids(store.page(1, |r| !r.status.is_live()).unwrap()), ["rb"]);
         assert_eq!(ids(store.page(2, |_| true).unwrap()), ["rv", "rb"]);
+        // Never stop at the scratch-buffer boundary, even if the prefix
+        // alone parses. The next scan must see the shorter replacement.
+        let mut text = serde_json::to_string(&rv).unwrap();
+        text.push_str(&" ".repeat(8192 - text.len()));
+        for (suffix, first) in [("", "rv"), ("  ", "rv"), ("?", "rb")] {
+            store
+                .put("rv", "run.json", &format!("{text}{suffix}"))
+                .unwrap();
+            assert_eq!(ids(store.page(1, |_| true).unwrap()), [first]);
+        }
+        store.save(&rv).unwrap();
+        assert_eq!(ids(store.page(1, |_| true).unwrap()), ["rv"]);
         for id in ["rf", "bad-id", "rmissing"] {
             assert_eq!(
                 store.load(id).unwrap_err().message,
