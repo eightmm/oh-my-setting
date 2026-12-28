@@ -226,7 +226,12 @@ function branchPatches(entries: SessionBeforeCompactEvent["branchEntries"]): Set
 
 async function pending(core: StatusHost["core"], ids: Set<string>, session: string): Promise<Run[]> {
 	if (!ids.size) return [];
-	const { runs } = await core.call("agent.list", { session, limit: format.KEPT_RUNS });
+	// A single run can be older than the session page. A batch needs its
+	// members, and multiple nominations must not cause a burst of RPCs.
+	const only = ids.size === 1 ? ids.values().next().value : undefined;
+	const runs = only?.startsWith("r")
+		? [(await core.call("agent.get", { id: only })).run]
+		: (await core.call("agent.list", { session, limit: format.KEPT_RUNS })).runs;
 	return runs.filter((r) => (ids.has(r.id) || ids.has(r.group ?? "")) && r.session === session && pendingPatch(r)).slice(0, 5);
 }
 

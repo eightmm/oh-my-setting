@@ -415,9 +415,16 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	};
 	assert.equal(await compact(), "Pi summary", "not on this branch");
 	r.ctx.sessionManager.getBranch = () => [pending];
-	const checkpoint = await compact();
-	assert.match(checkpoint, new RegExp(`Pending patches: ${result.details.run.id}\\b`));
-	assert.ok(!checkpoint.includes(result.details.run.patch) && !checkpoint.includes("FAKE=edit"));
+	const observed = mock.method(Core.prototype, "call");
+	try {
+		const checkpoint = await compact();
+		assert.match(checkpoint, new RegExp(`Pending patches: ${result.details.run.id}\\b`));
+		assert.ok(!checkpoint.includes(result.details.run.patch) && !checkpoint.includes("FAKE=edit"));
+		const calls = observed.mock.calls.map(({ arguments: [method, params] }) => [method, params]).filter(([method]) => String(method).startsWith("agent."));
+		assert.deepEqual(calls, [["agent.get", { id: result.details.run.id }]], "one patch needs only its current record");
+	} finally {
+		observed.mock.restore();
+	}
 	// Newer patches with a decision, and many short background commands, push no pending one out.
 	const later = [pending];
 	for (let i = 0; i < 11; i++) {
