@@ -85,41 +85,46 @@ pub struct Attention {
     pub line: String,
 }
 
+/// What about a run may need the user: how urgent it is, its kind, and what to do.
+/// The view of each project and the inbox tell it the same way.
+fn matter(run: &RunRecord, recent: bool) -> Option<(u8, &'static str, &'static str)> {
+    Some(if waits(run) {
+        if run.verified.as_ref().is_some_and(|v| !v.passed) {
+            (1, "verification_failed", "inspect failed verification")
+        } else {
+            (1, "patch_review", "review patch")
+        }
+    } else if recent && failed(run.status) {
+        let kind = match (run.status, run.action) {
+            (RunStatus::TimedOut, _) => "timed_out",
+            (RunStatus::Interrupted, _) => "interrupted",
+            (_, Action::Job | Action::Remote) => "command_failed",
+            _ => "agent_failed",
+        };
+        if run.patch.is_some() {
+            (2, kind, "inspect partial patch")
+        } else {
+            (2, kind, "inspect failure")
+        }
+    } else if run.status == RunStatus::Waiting && run.resume_at.is_some() {
+        (3, "usage_reset", "check usage reset")
+    } else if run.status.is_live() {
+        if run.remote.is_some() {
+            (4, "live", "check remote job")
+        } else {
+            (4, "live", "view progress")
+        }
+    } else if recent && run.remote.as_ref().is_some_and(|r| !r.results.is_empty()) {
+        (5, "collected", "check collected files")
+    } else {
+        return None;
+    })
+}
+
 /// Decisions only. Never copy task text, paths, commands or worker output
 /// into another project's summary. Keep the most urgent rows as we scan.
 fn observe(g: &mut Gathered, run: &RunRecord, recent: bool, now: i64) {
-    let (priority, next) = if waits(run) {
-        (
-            1,
-            if run.verified.as_ref().is_some_and(|v| !v.passed) {
-                "inspect failed verification"
-            } else {
-                "review patch"
-            },
-        )
-    } else if recent && failed(run.status) {
-        (
-            2,
-            if run.patch.is_some() {
-                "inspect partial patch"
-            } else {
-                "inspect failure"
-            },
-        )
-    } else if run.status == RunStatus::Waiting && run.resume_at.is_some() {
-        (3, "check usage reset")
-    } else if run.status.is_live() {
-        (
-            4,
-            if run.remote.is_some() {
-                "check remote job"
-            } else {
-                "view progress"
-            },
-        )
-    } else if recent && run.remote.as_ref().is_some_and(|r| !r.results.is_empty()) {
-        (5, "check collected files")
-    } else {
+    let Some((priority, _, next)) = matter(run, recent) else {
         return;
     };
     let at = run.finished_at.unwrap_or(run.created_at);
@@ -183,20 +188,22 @@ pub fn place(cwd: &Path) -> Place {
     }
     let cwd = clean(cwd);
     static KNOWN: Mutex<Option<Known>> = Mutex::new(None);
-    let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-    let known = known.get_or_insert_with(HashMap::new);
-    if let Some((found, at)) = known.get(&cwd)
+    let lock = || KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((found, at)) = lock().get_or_insert_default().get(&cwd)
         && at.elapsed() < KEEP_FOR
     {
         return found.clone();
     }
+    // Not under the lock: a disk that does not answer would hold up every other look.
+    let found = find(&cwd);
+    let mut known = lock();
+    let known = known.get_or_insert_default();
     if known.len() >= KNOWN_MOST {
         known.retain(|_, (_, at)| at.elapsed() < KEEP_FOR);
         if known.len() >= KNOWN_MOST {
             known.clear();
         }
     }
-    let found = find(&cwd);
     known.insert(cwd, (found.clone(), Instant::now()));
     found
 }
