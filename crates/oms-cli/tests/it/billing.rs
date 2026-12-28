@@ -1031,7 +1031,7 @@ fn unreadable_records_are_reported_without_blocking_other_dead_workers() {
         said.contains(&format!("cannot recover run {other}:")),
         "{said}"
     );
-    assert!(said.contains("run id does not match directory"), "{said}");
+    assert!(said.contains("it is of another run"), "{said}");
     assert_eq!(
         serde_json::from_slice::<Vec<Value>>(&out.stdout)
             .unwrap()

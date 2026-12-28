@@ -127,7 +127,7 @@ pub fn plain_id(id: &str) -> bool {
 // or a result lookup. Never quote identifiers taken from damaged contents.
 fn record_identity(id: &str, run: &RunRecord) -> Result<()> {
     if run.id != id || run.remote.as_ref().is_some_and(|r| r.id != id) {
-        return Err(Failure::invalid("run id does not match directory"));
+        return Err(Failure::invalid("it is of another run"));
     }
     Ok(())
 }
@@ -758,7 +758,7 @@ impl Store {
             })?
             && run.status.is_live()
         {
-            if run.action != Action::Job || run.id != old {
+            if run.action != Action::Job {
                 return Err(Failure::invalid(format!(
                     "cannot verify the watch job {old}; nothing was cancelled"
                 )));
@@ -1715,7 +1715,7 @@ mod tests {
         assert!(store.known("rwrong").is_err());
         assert_eq!(
             store.unreadable("rwrong").as_deref(),
-            Some("run id does not match directory")
+            Some("it is of another run")
         );
         let ids = |runs: Vec<RunRecord>| runs.into_iter().map(|r| r.id).collect::<Vec<_>>();
         assert_eq!(ids(store.list().unwrap()), ["rv", "rb", "ra"]);
