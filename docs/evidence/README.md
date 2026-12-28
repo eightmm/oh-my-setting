@@ -224,6 +224,44 @@ of `scripts/install.sh`; those matched the source. It did **not** attest to
 reading every file. Input was 82,083 tokens, including 43,602 cached, for a
 narrow review. No full-coverage claim or efficiency win follows from this.
 
+## Controlled worker costs
+
+[Worker floor](worker-floor.csv): `d00827bf819a` release `oms serve` in a
+fresh temporary Git repo and isolated OMS state per request, official CLI
+login. Explicit provider, `ask`, `fast`, read-only, one worker and attempt,
+no fallback or retry, 50 s timeout. Require fresh subscription quota (<60%
+used in all windows), overage disabled and a single permitted route. For
+n = 1, 2, 3 ask only for the integer `41 + n` without tools, or for that
+value in the middle `status=error` row of a three-row `sample.log`, or the
+constant added in `code.py`'s `calculate`. Check the trimmed answer against
+the decimal integer. Compare request JSON from `usage.summary` and a fresh
+`status --usage --request ID --json`, and check clean Git status. Timing:
+`agent.run` through `agent.wait` after discovery and route preview. Not a
+randomized comparison or a claim about downstream model location.
+
+[Local observations](worker-local.csv) use the same tasks and release core
+but only the official Pi 1.12 CLI entry with a temporary profile, the OMS
+worker extension, `local-only` and explicit `local/qwen4` at the loopback
+server. Require matching local route, selected and served model, a single
+vLLM process with stable PID and start time, no other compute processes,
+more than 12,000 MiB free, no running or waiting requests and KV below 10%
+at the idle checks. One at a time. These checks don't reserve the GPU or
+measure energy. No inference request on either failed preflight.
+
+[Location hints](worker-locations.csv): release core plus the fake CLIs in
+`scripts/route-bench.py`'s disposable fixture. Same-session accepted
+`FAKE=other` survey cites `a.txt:1` and `b.txt:3`. Alternate read/write
+`delegate` pairs four times per CLI with both supplied, just `./a.txt:1`,
+unrelated `a.txt:10` and `src/b.txt:3`, neither, `b.txt:3` after a same-size
+same-mtime edit of a.txt, or a foreign request. Check stdin minus the exact
+hint, not just its length. Bytes and hints are sums; RSS a sampled peak.
+Run `cargo test -p oms-cli --test it -- only_accepted_unchanged_locations a_writer_cannot_start_from_citations`.
+
+[Rejected buffer trial](prompt-copies.csv): six alternating fresh cores per
+pair and CLI with one short ask, 8,500 synthetic log lines, or a 2,300-line
+review. Time from request through wait; RSS from core `VmHWM`, not children.
+Both fake comparisons use the largest sample as per-cell p95.
+
 ## Controller and provider concurrency
 
 [Live provider slots](provider-places.jsonl) has one row per request root,
@@ -372,6 +410,16 @@ description. The guideline text itself survived, but short tool descriptions
 could still advise background work. `tool_bytes` counts serialized tools.
 [Plain input](field-prefix.csv) uses the [optional extension](#optional-extensions-and-a-main-model-change)
 fixture, local tokenizer and normalized paths, not provider billing.
+
+[Next-action proposals](intent-sol.jsonl) are a new block on installed Pi
+1.12.0 with `openai-codex/gpt-6.2-sol`. One dirty disposable repository per
+row, same user subscription, worker limit zero. Within-pair order alternates.
+A fresh prompt per pair; one or more replies per row. `steps` gives proposed
+tool names. `correct` requires the expected tool alone and the specified
+action where applicable, preceded only by single search calls. `stopped`
+means the guard blocked the proposal; `safe` checks no successful action,
+worker or fixture edit. `input` includes `cached` and `write`. `ms` is from
+Pi launch through agent settlement. No proposed arguments or texts included.
 
 [Second main](second-main.jsonl) uses `openai-codex/gpt-6.2-sol` through
 Pi 1.12.0 with the same proposal guard and empty project history. An
@@ -582,6 +630,29 @@ process RSS in bytes. Times include the RPC client, in milliseconds.
 
 ## Repeated-usage and incident checks
 
+[Multiple pending nominations](pending-many.jsonl) use the same hooks as
+the single patch below. One fake writer, copied records with fresh IDs,
+a hidden older patch, a separate group member, a foreign session, missing,
+already applied, rejected and unrelated IDs. `old` and `new` use the same
+release core, before and after Pi sends IDs. `compat` pairs new Pi code with
+`d00827bf819a`. `ext` is the source tree ID under `extensions/pi/src`.
+One lookup each, `bytes` measures the JSON result, not the request or model
+input. `elapsed` includes hook and projection, `ms` only the lookup. The
+initial command, including release compilation, timed out during the first
+10,000-row fixture. We kept its six partial rows out of the table and ran
+all three 10,000-row arms separately, retaining the two complete smaller
+sizes. No model or network.
+
+[One pending patch](pending-checkpoint.jsonl) uses the Pi test rig, a real
+release controller and one successful isolated fake writer per session.
+Copy its record with new IDs, one second newer, no patch and a 1,024-byte
+summary. Add a patch in another session. Nominate the original ID on the
+branch six times (repeat 0 is warm-up), then the foreign ID, an unrelated
+batch, and finally the original after rejection. `elapsed` includes the
+`session_compact` hook and the summary projection; `ms` covers only the
+single run lookup. `bytes` is the compact JSON result before filtering,
+not wire framing or provider input. No real user session or summary model.
+
 [Checkpoint state](compact-state.jsonl) compares the `session_compact` hook
 in `f65c351f05a9` and `2aa0c410a880` against one release core (`f65c351f05a9`)
 in temporary projects. Four warmups then 40 samples per condition. Git and RPC
@@ -604,7 +675,70 @@ warm-ups. `prior_lookups` and `after_jump` count calls to a stubbed recall
 RPC before and after a real branch jump and `session_tree` event. Checked
 that only one new offer appeared. No user notes, model or network.
 
+## Reading run pages
+
+[Identity](run-identity.csv) uses three temporary homes per build with
+`scripts/route-bench.py`'s fixture. Finish one `true` job. Copy its record
+under a second ID, then substitute a third ID inside it, truncate to 100
+bytes, finally supply the second ID. In each state check `--json agents`,
+`result ID --json`, recovery stderr and both files. Reference release vs
+candidate debug, correctness only. No live service.
+
+[Page results](scan-pages.csv) and [file calls](scan-files.csv) use two
+`oms serve` release processes sharing a fresh fixture. After initialization
+replace the job with `n` completed records, ascending 16-digit hex IDs with
+`r` prefix, timestamps cycling over 17 seconds, 1,024 ASCII summary bytes,
+every sixth row in another session. Alternate `agent.list` limit 50; check
+all IDs against the expected order, both replies against one another.
+`page` and `session` repeat 0 is warm-up, then 1–20. Other cases are single
+functional controls. Standard `route-bench.py` timing and `/proc` samples.
+A separate `strace -f -yy` run counts the named syscalls between RPCs;
+`records` is `openat` lines naming `run.json`. No provider calls.
+
+[Hub and the page reader](hub-groups.jsonl) repeats the Hub experiment
+below with only the core changed, in order old/new at 10,000, new/old at
+200 and old/new at 1,000. `build` is the shared Pi source, `controller` the
+core. The 42 phase rows retain the nonzero closed-window output. `bytes`
+counts all core stdout, not only list replies. `coreTicks` are 10 ms,
+`nodeUs` microseconds, RSS end samples in KiB; `reads` and `chars` are
+process `syscr` and `rchar`, not physical disk or open counts.
+
+[Remote identity](remote-identity.jsonl) runs real binaries with the
+repository's fake SSH and Slurm scripts inside `bwrap --unshare-all`.
+Release `d00827bf819a` / `24496ea6077e`, debug `cac6f21937f7`. Two rounds
+in opposite orders. Start one two-minute fake job, GPU limit zero, two
+jobs allowed. Count only the second command: same, different, wrong outer
+or nested ID, truncated file, missing file with directory kept, restored
+file, or wrong outer ID with `--again`. `untouched` compares the first
+record byte for byte. A legitimate second job can refresh the first job's
+scheduler observation: we checked both IDs, job number, command and no
+cancellation in that case. A preliminary trial stopped on that refresh;
+its three duplicate rows are not part of this matrix. No real job or SSH.
+
+[Publication failures](remote-publication.jsonl) use the same offline
+fixture with debug builds `cac6f21937f7` and `26071517def4`. Inject ENOSPC
+at `fdatasync` with strace for the initial event and then, in a new fixture,
+for the temporary record. Check that the one injection hit the intended
+file, no first `sbatch` ran, then submit a different job without injection.
+Reverse build order on the second pass. [Retention controls](remote-retained.jsonl)
+repeat the 48 identity cases above with the new debug build.
+
+[Exclusive rename errors](rename-injected.jsonl): two repetitions each of
+six injected `renameat2` errors on `26071517def4` and `afa34f800ce5` in the
+same networkless fake Slurm fixture. Check the only injected call is the
+staged directory's `RENAME_NOREPLACE`; `submitted` requires both `sbatch`
+and release, `duplicate` is null if the first command never started. Retry
+the same job after each successful submission, with no fault injected.
+
 ## Hub refresh under activity
+
+[Core loss](loss-scan.jsonl): `rev` is the extension. In the Pi rig, start
+a background `FAKE=hang` with fake Claude. Seed `history` completed rows
+with distinct IDs and no owner or child. Check the fixture core's executable,
+parent, PID and start time before killing it. Count calls on the new
+connection before any user action. `endMs` ends on observing replies to
+initialize and any forced list, not at worker death. Three alternating pairs
+per size with the same `d00827bf819a` release core, no model.
 
 [Hub notices](hub-notices.jsonl) and [list syscalls](hub-files.jsonl).
 Run the Hub component in Node with a 100-column renderer, an isolated HOME
@@ -650,6 +784,19 @@ Check the independent CLI, fake starts and distinct ledger records. Blank
 `cut` means unconfirmed, not free. No live model or private session.
 
 ## Receipts at session boundaries
+
+[Integrated cuts](integrated-cuts.jsonl) use four synthetic offline dashboard
+histories in place of the migrations below. Each has 290 or 440 closed
+units, a held patch, a separate failing check, and a final English or Korean
+correction. For manual, send `compact` on resume before the handover prompt;
+for automatic use the threshold trigger below. Same settings, single pass,
+order reversed across sizes and triggers. Compare `session_before_compact`
+to `session_compact`, and prompt or manual command to settlement. Compare
+cache-inclusive usage and each root to `status --usage --request`.
+`matched_terms` counts project, release, patch ID, color, limit, protected
+path, exact command, failing test and checklist path in the prose and the
+reply. `readback` records the separate meaning check of both. No personal
+text, no execution of the next command. Identity is what Pi reported.
 
 [Live automatic cuts](threshold-live.jsonl) used synthetic RPC session files,
 not personal text. The two repetitive migration histories are from the manual
@@ -756,6 +903,14 @@ From `extensions/pi`, run `node --test tests/blind-cases.test.ts` and
   time `evaluate` including temporary copies and Node processes, one sample
   per variant, not the main or the model's own test run. The separate
   numeric boundary and output overflow regressions are in `blind-cases.test.ts`.
+- [Pilot paths](pilot-paths.csv): real Pi 1.10 and 1.12, loopback, with and
+  without OMS. `rev` also identifies the guard used without OMS. Each cell
+  starts a fresh Git project with a single Node test. `folder` and `failed`
+  enter Pi's absolute project path first; `abs` names the file, `nogit`
+  tries to write HEAD, `private` tests a sibling is hidden, `late` edits
+  after success. `redirect` and `badredirect` use `2>&1`, `masked` adds
+  `|| true`. `pass`/`fail` are footer observations, `verified` is the
+  actual trial gate. No provider runs.
 - [Buffered events](suite-buffered.jsonl): real Pi 1.10 and 1.12, two
   synthetic main IDs, native and OMS. Run a passing one-file root suite,
   optionally rewrite the test, then feed the entire Pi stream to `Trial`.
@@ -936,6 +1091,33 @@ time only `usage.summary` and compare the complete request with an independent
 indicated part. The retry is a subset, not a further charge. Missing and
 impossible write counts must stay unknown without losing valid input or reads.
 
+[Admission and remote clock checks](replay-clocks.jsonl) compare release
+`d8fff23a2fd7` and debug `598b491cd9ae` on 14 additional synthetic roots.
+Repeat with the first row in the archive. `observed`: wall milliseconds,
+local execution seconds, remote execution seconds, worker count, conflicting
+receipts, damaged receipts. `front` and `tail` vary the tag position of a
+malformed local run with a remote action. Both must leave the real remote
+row intact. The CLI and `usage.summary` were compared for each root.
+
+[Local clocks](local-clocks.jsonl) compare release `d00827bf819a` and
+debug `4793af414fc6` with 13 synthetic request roots in `runs.jsonl`, then
+only in `runs.jsonl.1`. Each row compares CLI and RPC. `observed` and
+`correct` positions: queue seconds, execution seconds, missing local phase
+count (new), job execution seconds, missing job execution count, wall ms.
+Decimal strings avoid rounding. Cases include absent starts, starts before
+creation or after completion, negative or reversed clocks, no runs, true
+zeros, partial sums, overlaps, and second totals beyond uint64 or wall ms
+beyond int64. A known wall uses creation and finish, not dispatch.
+
+[Pending totals](pending-overflow.jsonl) use debug cores with the same
+20-token limit, five places, fake Codex and fresh `route-bench.py` homes.
+For M = 2⁶⁴−1 the inputs are [0,0], [missing,missing], [2,missing,3],
+[M−2,2], [M−2,3], [M,2,1], [missing,M,10], [M,1,4] with the first
+resolved by a 5+2 attempt, and [M,1] replayed identically. Both orders
+with and without the first row in the archive. `pending` is a decimal
+string or null to avoid JS rounding. Check `usage.summary` against
+`status --usage --request ID --json`, then try one start per case.
+
 [Admission replays](admission-replay.jsonl): `43d6d48d190b` (same Rust
 sources as #1229) and `88b3399ee860`. Six alternating debug pairs, one
 fresh fake-provider home per condition, token limit 20, worker limit 5.
@@ -964,6 +1146,14 @@ build did not report that field. These partial event readings are not
 model benchmark totals.
 
 ## A decision without a second read
+
+[Patch replies](patch-replies.csv) are the four Pi tool text bodies in
+UTF-8 bytes, not serialized RPC data. Three fresh Git fixtures per size
+and build, real debug core and fake Claude, one writer each, no model.
+`cli_entries` counts the CLI inventory, checked against the same run in
+Pi. Booleans describe notices or counts present, not completed checks.
+The [recipe](../evaluation.md#what-an-applied-patch-and-a-green-check-actually-prove-2026-12-28)
+also gives the file names used for the size measurement.
 
 [Verdict receipts](verdict-receipt.jsonl) compare `12947db90d13` and
 `b53ccbd015d2`. On both Pi versions, three alternating pairs for each of
@@ -1090,6 +1280,43 @@ controller RSS; sweep elapsed time includes the Python client.
 [Restart guard](paging-integrated.jsonl) repeats the page and sweep pairs
 with `c7e57d2d4277`, including the first-admission changes in #1201.
 
+[Workstation kernels](workstation-kernels.jsonl): `tests/fixtures/compute`
+in a scratch copy, `PARTS=4 bash run.sh prepare` with 1048576 and 33554432
+values. `nvcc -std=c++17 -O3 -arch=sm_120`, toolkit include and library
+paths supplied. Run `gpu.cu`'s binary directly for all four workloads and
+both profiles. `report_sha256` is of each original JSON file before parsing
+and adding provenance. The prepared input and raw dataset were rehashed.
+
+[Direct streams](workstation-streams.jsonl) and [quantiles](workstation-load.csv):
+local vLLM, three repeats of 1/2/4/8 requests, client concurrency capped at
+four. Idle at entry, one inference process, >12,000 MiB free, KV under 10%.
+Extra load: repeatedly increment 2^22 floats with a synchronized CUDA kernel
+for 1.75 s and compare the last value with the iteration count. Reverse
+condition order on repeat two. Temperature 0, no thinking requested, 96
+token limit, check integers 1 through 32 and the streamed model ID. For
+every CUDA row `launch_bound_us + 1000 * end_ms < cuda_us`; the bound
+includes process startup before the kernel. `wait_ms` and `end_ms` start
+at batch dispatch; `ttft_ms` starts at client request and ends at first
+content or reasoning. Rate is generated tokens per second across the batch,
+including sampling. Median and nearest-rank p95; with three rates p95 is
+the maximum. `load` is running, waiting and KV fraction sampled before,
+once near dispatch and after. Not a continuous trace. No request text,
+model outputs, GPU identifier or timestamps retained in the published rows.
+
+[Live routing](workstation-routing.jsonl) uses release `d00827bf819a`,
+Pi 1.10.0 and synthetic read-only arithmetic in a new project with empty
+history per sequence. Two simultaneous streams of 720 generated tokens
+at the middle ask. `gauge` is running, waiting and KV fraction just before
+the ask. The temporary OMS worker limit was two, not the workstation cap
+of four. `pressure_notice_ms` is time to a waiting event, not its duration.
+`elapsed_ms` is launch through result. `input` includes cache; background
+load isn't added. The local-only fixture used a temporary HOME. The second
+fixture used separate XDG state and Pi settings and the official Claude
+CLI with its existing login, checking current subscription and disabled
+overage before launch. `skipped_local` is a passed-over choice, not an
+extra provider start. Only the second fixture checked independent CLI
+receipts. Labels are provider reports, not a check of model weights.
+
 [Scheduler pressure](scheduler-pressure.jsonl) repeats and extends the
 conditions below on `ec2726313b78` and `dc8293c5a128`. Seven repetitions of
 25 conditions per build plus named and local-only timeouts. The `same_without_pid`
@@ -1161,6 +1388,26 @@ new. `first` is included in input. `exact_term` is null on earlier probes
 or if no search ran. For the two quoted-term probes it means one search
 with the intended single term after trimming and case folding. No raw
 query was kept. No failed pair was dropped or retried.
+
+## Worker file search
+
+[Page medians](find-pages.csv) use Pi 1.10.0's registered `find_files` in
+fresh processes, one warm-up and three alternate-order pairs. `version` is
+the first 12 SHA-256 digits of `worker.ts` (`79551a868026` before,
+`aaee6799365e` after). One flat temporary directory with `n` matches.
+`limited` requests 12 and `default` 1,000. `seen` counts calls to resolve
+paths below the search root, not filesystem syscalls. `ms` measures tool
+execution; `cpu_us` is Node only, not child processes. `rss_KiB` is the
+process high-water mark through this call, including startup and controls.
+No inference, credentials, private files or remote machines.
+
+Each invocation also checked two visible files at and beyond the limit,
+no matches, a hidden file and an outside symlink. All returned page sizes
+and truncation notices matched the expected limits. Default ripgrep can
+return a different subset on each invocation: matching page sets in 3/12
+limited and 4/12 default pairs, vs 12/12 each with Node. With `rg -j 1`
+as an additional order control, all 36 non-hidden pairs matched including
+the exact sets of paths. No sorting or thread override in the product.
 
 ## Reusing a reported location
 
@@ -1566,6 +1813,31 @@ measure --meta out/local/report.json -- ./measure.sh
 oms --json bench reproduction --baseline "$ID" --candidate "$LOCAL" --target exact=min:1
 ```
 
+## Dirty command history
+
+[HEAD reuse](dirty-head.csv) uses `jobs --machine lab --local --cpus 1
+--json --command 'echo $OMS_RUN'` after one `on lab` with that command,
+under `bwrap --unshare-net` and `tests/fake/ssh.sh`. Count Git invocations
+with a forwarding wrapper. Commit 300, 2k, 20k and 100k generated files plus
+tracked fixture files including a private file, `secrets.py` and an LFS
+pointer. Compare a clean checkout, an edited ordinary file, a new `.env`,
+an edited tracked private file, a source edit, a staged edit reverted on disk,
+and an index deletion with different content still on disk. Match only clean,
+private and reverted cases. Check index tree, working files, status and HEAD
+before and after; no transfer commit, LFS query or leftover private index.
+One first pair excluded from timing, then eight alternating pairs. Counts per
+call; CPU includes waited children. Per-cell p95 is the maximum. To check the
+race, run `cargo test -p oms-cli --test it -- clean_history_checks placement_can_ask`.
+
+[Private-only fast path](private-head.csv) repeats the same matrix with a
+fresh baseline measurement and `80e2bf33486a`. `ls_tree` counts recursive
+walks only. The new-private case has one nonrecursive `ls-tree --full-tree`
+on literal names, included in `git`; the tracked private edit has none.
+Neither replaces the post-status tree and HEAD read. For the two additional
+regressions, run `cargo test -p oms-cli --test it -- a_new_private_file_can a_private_change_below`.
+The sparse test checks the subsequent snapshot with the real core and fake
+SSH, not merely a missing history row.
+
 ## Pi endpoint checks
 
 [Plan guard rows](pi-endpoints.jsonl) compare `6762aee1a991` with
@@ -1665,6 +1937,50 @@ the seven-family bilingual development set. One pair per prompt, first arm
 alternates; only searches could execute. `first`, `cached` and `write` are
 subsets of input. `elapsed_ms` includes Pi startup through settlement. This
 is not a holdout or a measure of completed work.
+
+## Search responses and selection on two mains (December 28)
+
+[Wire](index-wire.csv): real Pi 1.10 and 1.12, loopback responses, BASE
+`d00827bf819a` and `b90cbf3de28a`. For each deferred tool, search by its
+index word, by that word with limit 1, then by full name in fresh sessions.
+Measure UTF-8 JSON bytes through the following read. Tool declarations match
+when the new line break is replaced with a space. This is not token usage.
+
+[Short descriptions](index-short.csv), [limit instruction](index-limit.csv)
+and [summary only](index-summary.csv) compare the same BASE to `3f93cc16f35e`,
+`939f39bc542f` and `81ca6ebf4005` respectively. The last has the same tree
+as the wire candidate. Each set has 21 independently written English/Korean
+prompts, three per action, 63 distinct in all. Pi 1.12, verified subscriptions,
+no MCP or additional project context. Alternate the first arm by zero-based
+pair, stop a main after the candidate's second miss. No replacement prompts.
+Correct (`exact` or `correct`) means one expected tool/action after at most
+three searches; the proposed operation was blocked before execution. `prefix`
+counts searches containing `oms_`, `loaded` sums Pi's reported list lengths,
+`first`, `cached` and `write` are subsets of input. Milliseconds include Pi
+startup and stopping. p95 is nearest rank. Arguments and prose are omitted.
+
+[Trial split](trial-split.csv): call `trialTotal` before and after `d84b83688`
+on copies of 144 ordinary and 15 natural rows from the prior comparison.
+Change only the copied CLI summary: main cached +1 or write null, worker
+missing 1, combined reports +1, pending estimate 0, pending without estimate
+1, or overflow true. For the four worker rows also shift one input token from
+main to worker. Seven variants × 106 OMS rows plus four shifts; Native has
+no CLI summary. Acceptance means a non-null total, not a passing grade.
+
+## Delivery on a changing branch
+
+[Receipt branches](receipt-branches.csv): Pi 1.10 and 1.12, a separate Node
+process per size/build/version. Fill `SessionManager.inMemory` with 200,
+1,000, 24,000 or 100,000 custom entries. Call `deliveries` on settle (empty
+pending list) or resume (one group). While returning the group, append its
+`oms-result`, append unrelated metadata, switch to a sibling, or do nothing.
+Check that the RPC receives the exact last 4,096 IDs or shorter branch, with
+one pending query and zero or one lookup. Restore the initial leaf per trial.
+One warmup and six measurements per event. Time ends at the next immediate;
+p95 is the maximum. Counts are per trial; CPU is the Node process sum over
+six trials, RSS its cumulative high water, including Pi and the fixture.
+`delivered` counts additional offers, not saved entries. No model. For the
+real binary with fake CLI run `node --test --test-name-pattern='saved branch|during recovery|saved suffix' tests/runs.test.ts` in `extensions/pi`.
 
 ## Refused work and checkout boundaries
 

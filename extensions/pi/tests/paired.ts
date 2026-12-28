@@ -70,7 +70,7 @@ const directTest = (command: string) => /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]
 
 // A zero exit alone includes an empty suite. Require Node's spec footer.
 function passedTests(text: unknown) {
-	const footer = typeof text === "string" && /(?:^|\n)ℹ tests ([1-9]\d{0,8})\nℹ suites \d+\nℹ pass \1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms [\d.]+\s*$/.exec(text);
+	const footer = typeof text === "string" && /(?:^|\n)ℹ tests ([1-9]\d{0,8})\nℹ suites \d+\nℹ pass \1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms \d+(?:\.\d+)?\s*$/.exec(text);
 	return footer ? Number(footer[1]) : null;
 }
 
@@ -118,6 +118,9 @@ export class Trial {
 		requestedMs: number; kind: "test" | "forecast"; full: boolean; digest: string | null; returnedMs?: number; id?: string; foregroundExit?: number; refused?: boolean;
 	}>();
 	otherTestMentions = 0;
+	private readonly shellMentions = new Set<string>();
+	private failedShellMs: number | null = null;
+	readonly testForms = { background: 0, pipe: 0, compound: 0, redirect: 0, other: 0 };
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
 	private readonly cancellations = new Map<string, number>();
@@ -234,7 +237,15 @@ export class Trial {
 				}
 				if (test && !background && typeof event.toolCallId === "string") {
 					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms, full: rootSuite(args.command)});
-				} else if (/\bnode\s+--test\b/.test(args.command)) this.otherTestMentions++;
+				} else if (/\bnode\s+--test\b/.test(args.command)) {
+					// Syntax hints only: not shell parsing, a launch or a test result.
+					this.otherTestMentions++;
+					if (!background && typeof event.toolCallId === "string") this.shellMentions.add(event.toolCallId);
+					const cmd = args.command.trim();
+					const form = background ? "background" : /&&|\|\||[;\n]/.test(cmd) ? "compound" : cmd.includes("|") ? "pipe"
+						: /[<>]/.test(cmd) ? "redirect" : "other";
+					this.testForms[form]++;
+				}
 			}
 			if (toolName === "read" && typeof args?.path === "string") {
 				const path = hash(args.path);
@@ -277,10 +288,14 @@ export class Trial {
 			}
 			const check = this.testing.get(event.toolCallId);
 			this.testing.delete(event.toolCallId);
+			const mention = this.shellMentions.delete(event.toolCallId);
+			// isError also covers validation failure, denial and abort.
+			const code = result?.structuredContent?.exit_code;
+			const confirmed = toolName === "bash" && Number.isSafeInteger(code) && code >= 0 && code <= 255 && event.isError === (code !== 0);
+			// A failed shell can leave a check in doubt. Neither exit proves
+			// that the mentioned test command actually ran.
+			if (mention && confirmed && code !== 0) this.failedShellMs = ms;
 			if (check && toolName === "bash") {
-				// isError also covers validation failure, denial and abort.
-				const code = result?.structuredContent?.exit_code;
-				const confirmed = Number.isSafeInteger(code) && code >= 0 && code <= 255 && event.isError === (code !== 0);
 				const {full, ...timing} = check;
 				this.checks.push({...timing, ms, failed: confirmed ? code !== 0 : null});
 				if (full) {
@@ -361,9 +376,16 @@ export class Trial {
 			const seen = j.foregroundExit === 0 ? j.returnedMs : j.receipt?.ms;
 			return j.refused || (last && seen !== undefined && seen < last.startedMs);
 		});
+		// A red or indeterminate subset on this tree is conflicting evidence,
+		// even if another subset later passes. Only a fresh full run clears it.
+		const unconfirmed = this.testing.size ? "unfinished" : !clear ? "background" : !last ? "no_full_run"
+			: last.exit === null ? "unknown_exit" : last.exit !== 0 ? "nonzero_exit" : !last.passed ? "missing_pass_count"
+			: last.sameTree === null ? "unknown_tree" : !last.sameTree ? "changed_tree"
+			: this.failedShellMs !== null && this.failedShellMs >= last.startedMs ? "failed_shell"
+			: this.checks.some(c => c.ms >= last.startedMs && c.failed !== false) ? "conflicting_check" : null;
 		return {
-			full, backgroundRequests: background.length, background, unfinished: this.testing.size,
-			verifiedMs: clear && !this.testing.size && last?.passed && last.sameTree ? last.endedMs : null,
+			full, backgroundRequests: background.length, background, unfinished: this.testing.size, failedShellMs: this.failedShellMs,
+			unconfirmed, verifiedMs: !unconfirmed && last ? last.endedMs : null,
 		};
 	}
 	incidents() { return this.seenFailure.entries(); }
@@ -420,7 +442,7 @@ export class Trial {
 
 // A refused first admission owes no token report. Require both the run's
 // explicit receipt and matching request accounting before excluding it.
-export function trialTotal(main: {input: number; output: number} | null, workers: ReturnType<Trial["worker"]>[], ledger: ReturnType<typeof accounting>) {
+export function trialTotal(main: {input: number; output: number; cached: number; write: number} | null, workers: ReturnType<Trial["worker"]>[], ledger: ReturnType<typeof accounting>) {
 	if (!main || ledger?.summary?.damaged_receipts || ledger?.summary?.conflicting_receipts || ledger?.summary?.rotated || ledger?.summary?.unsettled_attempts !== undefined) return null;
 	const total = { input: main.input, output: main.output };
 	let refused = 0;
@@ -433,9 +455,16 @@ export function trialTotal(main: {input: number; output: number} | null, workers
 	}
 	if (ledger || workers.length) {
 		const s = ledger?.summary;
+		// A correct sum can hide a charge moved from the main to a worker.
+		// Even a zero estimate is evidence of an outstanding admission.
 		if (ledger?.unlinked !== 0 || s?.rotated !== false || s.workers !== workers.length || (s.budget_denied_before_start ?? 0) !== refused ||
+			s.pending_without_estimate !== 0 || s.pending_estimated_tokens !== null || s.pending_estimates_overflow ||
 			s.attempts !== workers.length - refused || s.admitted_workers !== s.attempts || s.admitted_retries !== 0 || s.attempts_missing_tokens !== 0 ||
-			s.main_and_workers?.missing !== 0 || s.main_and_workers.input !== total.input || s.main_and_workers.output !== total.output) return null;
+			s.main?.missing !== 0 || s.main.reports !== s.turns || s.main.input !== main.input || s.main.output !== main.output ||
+			s.main.cached !== main.cached || s.main.cache_write !== main.write || s.worker?.missing !== 0 || s.worker.reports !== s.attempts ||
+			s.worker.input !== (s.attempts ? total.input - main.input : null) || s.worker.output !== (s.attempts ? total.output - main.output : null) ||
+			s.main_and_workers?.missing !== 0 || s.main_and_workers.reports !== s.turns + s.attempts ||
+			s.main_and_workers.input !== total.input || s.main_and_workers.output !== total.output) return null;
 	}
 	return total;
 }
@@ -605,7 +634,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			missingReplies: t.requests - t.reported, main, total, accounting: ledger,
 			repeatedReads: t.repeatedReads, sameReadResults: t.sameReadResults, sameReadBytes: t.sameReadBytes,
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
-			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			...(quality.suiteRequired ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, testForms: t.testForms, incidentLines: Object.fromEntries(t.incidents())} : {}),
 			firstIncidentMs: t.firstEvidenceMs(),
 			...(quality.explanation ? { answerDigest: hash(t.answer) } : {}),
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),

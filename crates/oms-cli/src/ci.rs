@@ -150,8 +150,7 @@ fn own_job(store: &Store) -> Result<Option<String>> {
     };
     let why = match store.known(&id) {
         Ok(None) => return Ok(None),
-        Ok(Some(run)) if run.id == id => return Ok((run.action == Action::Job).then_some(id)),
-        Ok(Some(_)) => "it is of another run".into(),
+        Ok(Some(run)) => return Ok((run.action == Action::Job).then_some(id)),
         Err(e) => e.message,
     };
     let text = format!(

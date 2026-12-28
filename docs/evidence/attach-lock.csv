@@ -1,0 +1,10 @@
+build,case,attach_exit,enoent,directory,record,samples
+d00827bf819a,control,0,False,True,True,3
+d00827bf819a,forget,1,True,False,False,3
+d00827bf819a,damage,0,False,True,True,3
+e1bb151a57a6,control,0,False,True,True,3
+e1bb151a57a6,forget,1,True,False,False,3
+e1bb151a57a6,damage,1,True,True,False,3
+ef0821fe4d27,control,0,False,True,True,6
+ef0821fe4d27,forget,0,False,False,False,6
+ef0821fe4d27,damage,1,True,True,False,6

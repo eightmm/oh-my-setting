@@ -410,10 +410,23 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
     // session reads what comes later in its next pass; a tick ends after this one.
     let patience = if agents { Duration::MAX } else { remote::SOON };
     let (_, watched) = tokio::join!(
-        remote::glance(&store, &manager.cfg, &away, patience),
+        async {
+            if !away.is_empty()
+                && let Ok(cfg) = manager.recovery_config()
+            {
+                remote::glance(&store, &cfg, &away, patience).await;
+            }
+        },
         super::watch::observe(manager, &all),
     );
-    let confirmed = remote::confirmed(&store, &manager.cfg, strict, patience).await;
+    // Read anew: the settings may have changed during the look.
+    let confirmed = if !strict.is_empty()
+        && let Ok(cfg) = manager.recovery_config()
+    {
+        remote::confirmed(manager, &cfg, strict, patience).await
+    } else {
+        HashMap::new()
+    };
     let book = if agents {
         Some(tick_lock(&store).await?)
     } else {

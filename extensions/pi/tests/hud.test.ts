@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import type { GitState, Hosted, Machine, Provider, Run, Work } from "../src/protocol.ts";
 import { clock, middle, provider as describe, who } from "../src/format.ts";
-import { goesOn } from "../src/hud.ts";
+import { goesOn, Hud, type HudHost } from "../src/hud.ts";
 import { above } from "../src/pane.ts";
 import { elsewhere } from "../src/status.ts";
 import { activity, band, column, command, compact, goal, hosted, label, NARROW, needed, type Paint, quota, span, type View, work } from "../src/view.ts";
@@ -540,6 +540,38 @@ test("what happens now is a program and its target, never a raw command", () => 
 	assert.ok(visibleWidth(activity(`bash ${"아주긴명령어".repeat(20)} x`)) <= 40);
 });
 
+test("a failed look at other computers keeps the last jobs as saved, and the next answer replaces them", async () => {
+	let fail = false;
+	let late: Promise<void> | undefined;
+	const call = async () => {
+		if (late) await late;
+		if (fail) throw new Error("/secret/config: invalid");
+		return { work: [job("RUNNING")], machines: [machine()], again_secs: null };
+	};
+	const hud = new Hud({ core: { call } } as unknown as HudHost, "compact");
+	const inner = hud as unknown as { ctx: unknown; elsewhere(): Promise<void>; afar: { work: object[]; timer?: NodeJS.Timeout } };
+	inner.ctx = { cwd: "/w", ui: { setWidget() {} } };
+	const saved = () => inner.afar.work.map((w) => "saved_only" in w);
+	await inner.elsewhere();
+	assert.deepEqual(saved(), [false]);
+	fail = true;
+	await inner.elsewhere();
+	assert.deepEqual(saved(), [true]);
+	assert.ok(inner.afar.timer, "tried again later");
+	const pending = Promise.withResolvers<void>();
+	late = pending.promise;
+	const slow = inner.elsewhere();
+	late = undefined;
+	fail = false;
+	await inner.elsewhere();
+	assert.deepEqual(saved(), [false]);
+	pending.reject(new Error("old reply"));
+	await slow;
+	assert.deepEqual(saved(), [false]);
+	assert.equal(inner.afar.timer, undefined);
+	hud.stop(true);
+});
+
 test("only a reply that says to go on keeps the goal, and deciding that is quick", () => {
 	for (const reply of ["계속", "응", "go on.", "OK", "네 계속해줘", "yes, go ahead", "  진행해 주세요!  "]) assert.ok(goesOn(reply), reply);
 	for (const request of ["fix the tests", "배포해줘", "계속진행", "go on and delete it", "yes ".repeat(11)]) assert.ok(!goesOn(request), request);
@@ -606,6 +638,7 @@ test("work on another computer shows its last known state, and never a guess", (
 		[{ ...job("", { phase: "failed", progress: { state: "never" } }), slurm: { job: "101", held: true, state: "", rows: [] } }, machine(), "✗ lab job 101 never started 9m"],
 		// Out of reach is no failure.
 		[job("RUNNING"), machine({ state: "offline" }), "! lab job 101 running 2 GPU offline, seen 1m ago"],
+		[job("RUNNING", { saved_only: true }), machine(), "! lab job 101 running 2 GPU saved only, seen 1m ago"],
 		[job("", { slurm: null, command: "python train.py" }), machine(), "● lab python train.py 10m"],
 		[job("", { slurm: null, command: "make", phase: "unknown", progress: { state: "lost" } }), machine(), "? lab make result unknown 9m"],
 	];

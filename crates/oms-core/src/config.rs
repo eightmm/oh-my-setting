@@ -233,7 +233,7 @@ pub enum Scheduler {
 }
 
 /// What jobs submitted by OMS may use on one cluster, counted over all that wait or run.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submit {
     pub max_gpus: u64,
@@ -256,7 +256,7 @@ const MOST_DATASETS: usize = 100;
 
 /// A computer the user may run work on. How to reach it and as whom is in the
 /// user's own `ssh` configuration; nothing secret belongs here.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Machine {
     /// The name `ssh` knows it by; the machine's own name when left out.
@@ -630,10 +630,22 @@ impl Config {
     }
 
     pub fn load(paths: &Paths) -> Result<Self> {
+        Self::read(paths, |cfg| cfg.checked(&paths.state))
+    }
+
+    /// Only for machine queries. Do not initialize worker accounts on a read.
+    pub(crate) fn for_machines(paths: &Paths) -> Result<Self> {
+        Self::read(paths, Self::checked_machines)
+    }
+
+    fn read(
+        paths: &Paths,
+        prepare: impl FnOnce(Self) -> std::result::Result<Self, String>,
+    ) -> Result<Self> {
         let file = paths.config_file();
         match std::fs::read_to_string(&file) {
             Ok(text) => Self::parse(&text)
-                .and_then(|cfg| cfg.checked(&paths.state))
+                .and_then(prepare)
                 // The message quotes the file, where a key may have been pasted.
                 .map_err(|e| {
                     let text = format!("{}: {e}", file.display());
@@ -747,6 +759,10 @@ impl Config {
                 }
             }
         }
+        self.checked_machines()
+    }
+
+    fn checked_machines(self) -> std::result::Result<Self, String> {
         for (id, machine) in &self.machines {
             machine_of(id, machine).map_err(|e| format!("machines.{id}: {e}"))?;
         }

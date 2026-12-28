@@ -1006,6 +1006,50 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
         assert!(err(&no).contains("was lab before (nLab)"), "{no:?}");
     }
     assert_eq!(connections(&rig), before);
+    // Dropping `tailscale` from the machine must not let a pinned run act on an unverified host.
+    rig.config(&settings.replace("tailscale = \"lab\"\n", ""));
+    for words in [
+        &["attach", &old][..],
+        &["attach", &old, "--stop"],
+        &["attach", &old, "--get", "a.txt"],
+    ] {
+        let no = rig.cli(words);
+        let said = err(&no);
+        assert!(!no.status.success(), "{words:?}: {no:?}");
+        assert!(
+            said.contains("nLab")
+                && said.contains("tailscale = \"nLab\"")
+                && said.contains(&format!("oms attach {old} --forget")),
+            "{words:?}: {no:?}"
+        );
+    }
+    assert_eq!(connections(&rig), before);
+    // Starting a new server does not certify a missing pin. Show the saved
+    // observation, with another opportunity to check local settings, but no SSH.
+    let file = format!(".local/state/oms/runs/{old}/run.json");
+    let original = rig.read(&file);
+    let mut pending = run(&rig, &old);
+    pending["remote"]["progress"] = json!({"state":"running"});
+    rig.put(&file, &pending.to_string());
+    let mut reloaded = rig.serve();
+    let status = reloaded
+        .call("machines.status", json!({"cwd":rig.repo,"refresh":true}))
+        .unwrap();
+    assert_eq!(status["work"][0]["id"], old);
+    assert_eq!(status["work"][0]["saved_only"], true, "{status}");
+    assert_eq!(status["again_secs"], 120);
+    assert_eq!(connections(&rig), before);
+    drop(reloaded);
+    rig.put(&file, &original);
+    // Restoring the authoritative stable ID lets the pinned run attach again, even offline.
+    rig.program("bin/tailscale", "echo stopped >&2; exit 1");
+    rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nLab\""));
+    assert!(rig.cli(&["attach", &old]).status.success());
+    rig.program(
+        "bin/tailscale",
+        "echo >>$HOME/tailscale-calls; cat $HOME/net.json",
+    );
+    rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nNew\""));
     assert!(rig.cli(&["attach", &old, "--forget"]).status.success());
     // With the id in the configuration, `ssh` still goes by the name.
     rig.put("far.config", "lab.t.example");
@@ -1020,7 +1064,10 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     look();
     // One without `tailscale` never depends on it.
     rig.program("bin/tailscale", "echo stopped >&2; exit 1");
-    assert!(rig.cli(&["on", "plain", "--", "true"]).status.success());
+    let plain_run = rig.cli(&["on", "plain", "--", "true"]);
+    assert!(plain_run.status.success(), "{plain_run:?}");
+    let plain_id = id(&plain_run);
+    assert!(rig.cli(&["attach", &plain_id]).status.success());
     assert!(said().contains("what it said"), "{}", said());
 }
 
@@ -1382,6 +1429,32 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
         err(&twin).contains("the same job was submitted as m"),
         "{twin:?}"
     );
+    // Losing the ability to account for a job must not make room for
+    // another submission, even with explicit permission to repeat it.
+    let first = id(&good);
+    let file = rig
+        .home
+        .join(format!(".local/state/oms/runs/{first}/run.json"));
+    let saved = fs::read(&file).unwrap();
+    let mut wrong: Value = serde_json::from_slice(&saved).unwrap();
+    wrong["id"] = json!("mwrong");
+    for data in [serde_json::to_vec(&wrong).unwrap(), b"{".to_vec()] {
+        fs::write(&file, &data).unwrap();
+        for repeat in [false, true] {
+            let mut args = vec!["--", "--gpus=1", "--time=2:00:00", "job.sh"];
+            if repeat {
+                args.insert(0, "--again");
+            }
+            let denied = submit(&args);
+            assert!(
+                !denied.status.success() && err(&denied).contains(&first),
+                "{denied:?}"
+            );
+            assert_eq!(rig.read("far/slurm/calls").matches("sbatch").count(), 1);
+            assert_eq!(fs::read(&file).unwrap(), data);
+        }
+    }
+    fs::write(&file, saved).unwrap();
     // Too much together with the first one, too long, and without any limit.
     for (words, why) in [
         (
@@ -1644,10 +1717,27 @@ fn the_next_oms_settles_what_a_dead_one_left() {
         let file = format!(".local/state/oms/runs/{id}/run.json");
         rig.put(&file, &run.to_string());
     };
+    let mut first_look = true;
     let mut look = |id: &str, secs: i64| {
         age(id, secs);
         let ask = json!({"cwd": rig.repo, "refresh": true});
-        server.call("machines.status", ask).unwrap();
+        let message = server.call("machines.status", ask).unwrap();
+        if first_look {
+            assert!(
+                message["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("saved state only"),
+                "{message}"
+            );
+            assert_eq!(message["work"][0]["saved_only"], true);
+            assert!(
+                message["again_secs"]
+                    .as_i64()
+                    .is_some_and(|s| s > 0 && s <= 120)
+            );
+            first_look = false;
+        }
         run(&rig, id)["remote"].take()
     };
     let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
@@ -1664,6 +1754,70 @@ fn the_next_oms_settles_what_a_dead_one_left() {
     let held = of("--time=1:00:00 job.sh").unwrap();
     let id = held["id"].as_str().unwrap().to_string();
     assert_eq!(held["slurm"]["held"], true);
+    // A new grant can also arrive after status has read its settings, inside
+    // the explicit detail probe and before the final recovery check.
+    fs::rename(
+        rig.home.join("far/modules/sinfo"),
+        rig.home.join("far/real/sinfo"),
+    )
+    .unwrap();
+    tool(
+        &rig,
+        "sinfo",
+        "#!/bin/sh\n[ ! -e ~/gate ] || { : >~/reached; n=100; while [ -e ~/gate ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done; [ ! -e ~/gate ] || : >~/gave-up; }\nexec ~/real/sinfo \"$@\"\n",
+    );
+    rig.config("[machines.lab]\nscheduler = 'slurm'");
+    let mut restricted = rig.serve();
+    age(&id, 100);
+    rig.put("far/gate", "");
+    let status = restricted.send(
+        "machines.status",
+        json!({"cwd":rig.repo,"machine":"lab","refresh":true}),
+    );
+    eventually("status looks at the machine", || {
+        rig.home.join("far/reached").exists()
+    });
+    rig.config(&format!("{config}\n[accounts.extra]\nprovider = 'codex'\n"));
+    fs::remove_file(rig.home.join("far/gate")).unwrap();
+    let reply = restricted.reply(status.into());
+    assert!(reply.get("result").is_some(), "{reply}");
+    assert!(!rig.home.join("far/gave-up").exists(), "barrier timed out");
+    assert_eq!(
+        (
+            calls("scontrol release"),
+            rig.home.join(".local/state/oms/accounts/extra").exists()
+        ),
+        (0, false)
+    );
+    assert_eq!(run(&rig, &id)["remote"]["slurm"]["held"], true);
+    drop(restricted);
+    // Merely observing a new grant must not release the job via the old controller.
+    rig.config(&config.replace("max_gpus = 2", "max_gpus = 8"));
+    assert_eq!(look(&id, 100)["slurm"]["held"], true);
+    assert_eq!(calls("scontrol release"), 0);
+    rig.config(&format!(
+        "{config}\n[projects.repo.results]\nfiles = ['out/*']\nmax_mb = 1\n"
+    ));
+    assert_eq!(look(&id, 100)["slurm"]["held"], true);
+    assert_eq!(calls("scontrol release"), 0);
+    // Even a look authorized when it began may lose that authority while
+    // squeue is answering. Do not release or cancel on the old grant.
+    rig.config(&config);
+    let mut revoking = rig.serve();
+    age(&id, 100);
+    fs::remove_file(rig.home.join("far/paused")).unwrap();
+    rig.put("far/pause", "");
+    let status = revoking.send("machines.status", json!({"cwd":rig.repo,"refresh":true}));
+    eventually("recovery checks the queue", || {
+        rig.home.join("far/paused").exists()
+    });
+    rig.config("[machines.lab]\nenabled = false");
+    fs::remove_file(rig.home.join("far/pause")).unwrap();
+    let reply = revoking.reply(status.into());
+    assert!(reply.get("result").is_some(), "{reply}");
+    assert_eq!((calls("scontrol release"), calls("scancel")), (0, 0));
+    assert_eq!(run(&rig, &id)["remote"]["slurm"]["held"], true);
+    drop(revoking);
     // What the files say now counts, not what this process knew when it began.
     let limits = config.replace("[machines.lab]", "[machines.lab]\nuntil = \"2020-01-01\"");
     rig.config(&limits);
@@ -1680,6 +1834,29 @@ fn the_next_oms_settles_what_a_dead_one_left() {
     lock.lock().unwrap();
     assert_eq!(look(&id, 100)["slurm"]["held"], true);
     drop(lock);
+    // An unaccounted job blocks a release after restart, even when the
+    // submission was recorded before the other file was damaged.
+    let misplaced = ".local/state/oms/runs/mother";
+    let file = format!("{misplaced}/run.json");
+    rig.put(&file, &run(&rig, &id).to_string());
+    assert_eq!(look(&id, 100)["slurm"]["held"], true);
+    assert_eq!((calls("scontrol release"), calls("scancel")), (0, 0));
+    // A damaged local record is not a machine outage. An unrelated attach
+    // must not inherit a failed scheduler reading from this attempt.
+    for entry in fs::read_dir(rig.home.join(".local/state/oms/cache")).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("machine-")
+            && path.extension().is_some_and(|x| x == "json")
+        {
+            let reading: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert!(reading["error"].is_null(), "{}", reading["error"]);
+        }
+    }
+    fs::remove_dir_all(rig.home.join(misplaced)).unwrap();
     assert_eq!(look(&id, 100)["slurm"]["held"], false);
     look(&id, 100);
     assert_eq!((calls("sbatch"), calls("scontrol release 101")), (1, 1));
@@ -1699,7 +1876,10 @@ fn the_next_oms_settles_what_a_dead_one_left() {
         "{said}"
     );
     fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    // The same damage must not prevent a confirmed stop.
+    rig.put(&file, "{");
     let kept = look(lost, 100);
+    fs::remove_dir_all(rig.home.join(misplaced)).unwrap();
     assert_eq!(kept["progress"]["state"], "never", "{kept}");
     let why = kept["why"].as_str().unwrap();
     assert!(why.ends_with("before it started: you stopped it"), "{why}");
@@ -1805,6 +1985,53 @@ fn waiting_for_a_remote_change_neither_cancels_nor_duplicates_the_job() {
     assert_eq!(two["run"]["status"], "succeeded");
     assert_eq!(connections(&rig), before + 1);
     assert!(!rig.read("far/slurm/calls").contains("scancel"));
+}
+
+#[test]
+fn waiting_for_a_remote_change_rechecks_machine_access_without_stale_ssh() {
+    let rig = rig();
+    cluster(&rig);
+    let saved = rig.read(".config/oms/config.toml");
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    let id = id(&sent);
+    let mut server = rig.serve();
+    let ask = json!({"id": id, "timeout_secs": 2, "until": "change"});
+    for changed in [
+        "[machines.lab]\nenabled = false\nscheduler = \"slurm\"\n",
+        "[machines.lab]\nhost = \"other.invalid\"\nscheduler = \"slurm\"\n",
+        "",
+    ] {
+        rig.config(changed);
+        let before = connections(&rig);
+        let denied = server.call("agent.wait", ask.clone()).unwrap_err();
+        assert!(
+            denied
+                .to_string()
+                .contains("original machine is no longer available"),
+            "{denied}"
+        );
+        assert_eq!(connections(&rig), before, "{changed}");
+    }
+    // A date that has passed prevents starts, not observing an existing job.
+    rig.config(&saved.replace("[machines.lab]", "[machines.lab]\nuntil = '2020-01-01'"));
+    let result = rig
+        .serve()
+        .call("agent.wait", json!({"id":id,"timeout_secs":1}))
+        .unwrap();
+    assert_eq!(result["wait"], "timeout", "{result}");
+    rig.config(&saved);
+    set(&rig, "101", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &id]).status.success());
+    rig.config("");
+    let before = connections(&rig);
+    let ended = server
+        .call(
+            "agent.wait",
+            json!({"id": id, "timeout_secs": 2, "until": "end"}),
+        )
+        .unwrap();
+    assert_eq!(ended["wait"], "ended", "{ended}");
+    assert_eq!(connections(&rig), before);
 }
 
 #[test]
@@ -2252,9 +2479,49 @@ fn looking_during_collection_backoff_preserves_the_retry_and_honours_a_later_ack
     assert_eq!(connections(&rig), before);
     assert!(!path.exists());
     fs::remove_file(&fill).unwrap();
+    // A due retry is not authority for an artifacts_verified schedule to
+    // download the old report after just this project's rules changed.
+    let original = rig.read(".config/oms/config.toml");
+    let mut watcher = rig.serve();
+    for p in [
+        json!({"session":"s","cwd":rig.repo,"after_run":id,"after_condition":"artifacts_verified","remind":"read"}),
+        json!({"session":"s","cwd":rig.repo,"watch":"quota:codex","remind":"quota"}),
+    ] {
+        watcher.call("schedule.set", p).unwrap();
+    }
+    rig.config(&original.replace("/report", "/another"));
+    watcher
+        .call("schedule.list", json!({"session":"s","cwd":rig.repo}))
+        .unwrap();
+    eventually("the same pass checked its local watch", || {
+        rig.schedules()[1]["sample"]["checked"].is_number()
+    });
+    assert_eq!(rig.schedules()[0]["fires"], 0);
+    assert_eq!(connections(&rig), before);
+    assert!(!path.exists());
+    drop(watcher);
+    rig.config(&original);
+
+    // Revoke the results rule while another core has the run lock but
+    // cannot yet acquire the project lock. Do not log a transfer attempt.
+    let key = oms_core::cache::name("project", &[receipt["project"].as_str().unwrap()]);
+    let lock = fs::File::open(dest.with_file_name(format!("{key}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let mut blocked = rig.serve();
+    let request = blocked.send("machines.status", json!({"cwd":rig.repo}));
+    eventually("collection waits for the project lock", || {
+        fs::File::open(dest.with_extension("lock"))
+            .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    });
+    rig.config(&text);
+    drop(lock);
+    assert!(blocked.reply(request.into()).get("result").is_some());
+    assert_eq!(connections(&rig), before);
+    assert!(!path.exists());
+    rig.config(&original);
     let _ = ask();
     assert_eq!(fs::read_to_string(&path).unwrap(), "ok\n");
-    assert!(connections(&rig) > before);
+    assert_eq!(connections(&rig), before + 1);
     let done = connections(&rig);
     assert!(ask()["again_secs"].is_null());
     assert_eq!(connections(&rig), done);
@@ -2451,7 +2718,7 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
         "bin/git",
         "#!/bin/sh\nPATH=${PATH#*:}\necho \"$*\" >> ~/history-git\n\
          case \" $* \" in *' status '*) if [ -e ~/move-head ]; then\n\
-           git \"$@\" && git commit --allow-empty -qm moved; exit $?\n\
+           git \"$@\" && git -c user.name=test -c user.email=test@example.invalid commit --allow-empty -qm moved && git rev-parse HEAD >> ~/moved-to; exit $?\n\
          fi;; esac\nexec git \"$@\"\n",
     );
     assert!(current());
@@ -2459,6 +2726,19 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
     assert!(calls.lines().count() <= 3, "{calls}");
     rig.put("move-head", "yes");
     assert!(!current(), "HEAD moved after status");
+    assert_eq!(rig.read("moved-to").lines().count(), 1);
+    // Same tree, changed commit. The dirty path used to forget which HEAD
+    // it saw before building the filtered snapshot and silently accept it.
+    rig.put("repo/.env", "not shared\n");
+    let moved = rig.cli(&["jobs", "--machine", "lab", "--command", "true"]);
+    assert!(!moved.status.success(), "{moved:?}");
+    assert!(
+        String::from_utf8_lossy(&moved.stderr).contains("HEAD changed"),
+        "{moved:?}"
+    );
+    assert!(!current(), "same problem in benchmark history");
+    assert_eq!(rig.read("moved-to").lines().count(), 3);
+    fs::remove_file(rig.repo.join(".env")).unwrap();
     fs::remove_file(rig.home.join("bin/git")).unwrap();
     assert!(current(), "a different commit but the same tree");
 }
@@ -3270,6 +3550,78 @@ fn asked(rig: &Rig, from: &[usize; 2]) -> Vec<String> {
 }
 fn counted(rig: &Rig) -> [usize; 2] {
     ["far", "far-gpu-a"].map(|d| rig.read(&format!("{d}/slurm/calls")).lines().count())
+}
+
+#[test]
+fn a_running_server_neither_uses_stale_machine_limits_nor_expands_its_authority() {
+    let rig = rig();
+    cluster(&rig);
+    let initial =
+        "[machines.lab]\nscheduler = 'slurm'\n[machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n";
+    rig.config(initial);
+    let mut server = rig.serve();
+    let status = json!({"cwd": rig.repo});
+    let before = server.call("machines.status", status.clone()).unwrap();
+    assert_eq!(before["machines"][0]["submit"]["max_gpus"], 2);
+    let changed = initial.replace("max_gpus = 2", "max_gpus = 4");
+    rig.config(&changed);
+    assert_eq!(
+        rig.json(&["machines", "--json"])["machines"][0]["submit"]["max_gpus"],
+        4
+    );
+    let fresh = server.call("machines.status", status.clone()).unwrap();
+    assert_eq!(fresh["machines"][0]["submit"]["max_gpus"], 4);
+    let calls = connections(&rig);
+    rig.config(&initial.replace("max_gpus = 2", "max_gpus = 0"));
+    let fit = server
+        .call(
+            "machines.fit",
+            json!({"cwd":rig.repo,"gpus":1,"refresh":true}),
+        )
+        .unwrap();
+    assert_eq!(fit["machines"][0]["eligible"], false);
+    rig.config("[machines.lab]\nscheduler = 'slurm'\nenabled = false");
+    let jobs = server
+        .call("machines.jobs", json!({"machine":"lab","refresh":true}))
+        .unwrap();
+    assert_eq!(jobs["clusters"][0]["status"], "disabled");
+    assert!(
+        server
+            .call("machines.status", json!({"cwd":rig.repo,"machine":"lab"}))
+            .is_err()
+    );
+    rig.config("");
+    assert_eq!(
+        server.call("machines.status", status.clone()).unwrap()["machines"],
+        json!([])
+    );
+    for text in [
+        format!("{initial}[projects.p]\nbuild = 'missing'"),
+        initial.replace("max_gpus = 2", "max_gpus = 'bad'"),
+    ] {
+        rig.config(&text);
+        for (method, params) in [
+            ("machines.status", status.clone()),
+            ("machines.status", json!({"cwd":rig.repo,"machine":"lab"})),
+            (
+                "machines.fit",
+                json!({"cwd":rig.repo,"gpus":1,"refresh":true}),
+            ),
+            ("machines.jobs", json!({"refresh":true})),
+        ] {
+            let err = server.call(method, params).unwrap_err();
+            assert!(
+                err["message"].as_str().unwrap().contains("config.toml"),
+                "{method}: {err}"
+            );
+        }
+    }
+    assert_eq!(connections(&rig), calls);
+    // Unrelated changes must not initialize a new worker account or block a query.
+    rig.config(&format!("{initial}[accounts.added]\nprovider = 'claude'\n"));
+    let after = server.call("machines.status", status).unwrap();
+    assert_eq!(after["machines"], before["machines"]);
+    assert!(!rig.home.join(".local/state/oms/accounts/added").exists());
 }
 
 #[test]
@@ -4885,6 +5237,10 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
 #[test]
 fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     let rig = rig();
+    rig.put("repo/한 파일.env", "tracked");
+    rig.put("repo/secrets.py", "source");
+    rig.git(&["add", "한 파일.env", "secrets.py"]);
+    rig.git(&["commit", "-qm", "fixture"]);
     let command = "echo sample";
     let good = id(&rig.cli(&["on", "lab", "--", command]));
     let failed = id(&rig.cli(&["on", "lab", "--", command]));
@@ -4955,12 +5311,35 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     rig.put("repo/new-file", "different snapshot\n");
     assert!(timing(command)["example"].is_null());
     fs::remove_file(rig.repo.join("new-file")).unwrap();
+    let public = rig.read("preview-git");
+    rig.put("preview-git", "");
     rig.put("repo/.env", "not shared\n");
     assert_eq!(timing(command)["example"], good);
     fs::remove_file(rig.repo.join(".env")).unwrap();
     let calls = rig.read("preview-git");
-    for transfer_only in ["attr:filter=lfs", "ls-tree -r", "commit-tree"] {
-        assert!(!calls.contains(transfer_only), "{calls}");
+    assert!(public.contains("rev-parse --verify HEAD"), "{public}");
+    rig.put("repo/한 파일.env", "edited");
+    rig.put("preview-git", "");
+    assert_eq!(timing(command)["example"], good);
+    let edited = rig.read("preview-git");
+    rig.put("repo/secrets.py", "changed");
+    assert!(timing(command)["example"].is_null(), "source is sent");
+    rig.git(&["checkout", "--", "secrets.py"]);
+    fs::remove_file(rig.repo.join("한 파일.env")).unwrap();
+    assert!(timing(command)["example"].is_null(), "deletions are sent");
+    rig.git(&["checkout", "--", "한 파일.env"]);
+    for trace in [&public, &calls, &edited] {
+        for redundant in ["attr:filter=lfs", "ls-tree -r", "commit-tree", " log -1 "] {
+            assert!(!trace.contains(redundant), "{trace}");
+        }
+    }
+    assert!(
+        calls.contains("ls-tree --full-tree") && calls.contains(":(literal).env"),
+        "{calls}"
+    );
+    for (trace, limit) in [(&calls, 4), (&edited, 3)] {
+        assert!(trace.contains("HEAD^{tree} HEAD --show-prefix"), "{trace}");
+        assert!(trace.lines().count() <= limit, "{trace}");
     }
     assert_eq!(timing(command)["example"], good);
     results(&rig, &["out"]);
@@ -4970,6 +5349,44 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
         assert!(!rig.cli(&["jobs", "--command", bad]).status.success());
     }
     assert_eq!(calls, rig.read("ssh-calls"));
+}
+
+#[test]
+fn a_new_private_file_can_replace_a_sparse_directory() {
+    let rig = rig();
+    rig.put("repo/secrets/a", "tracked");
+    rig.put("repo/src/x", "keep");
+    rig.git(&["add", "secrets/a", "src/x"]);
+    rig.git(&["commit", "-qm", "fixture"]);
+    let command = "test -e secrets/a";
+    let first = rig.cli(&["on", "lab", "--", command]);
+    assert!(first.status.success(), "{first:?}");
+    rig.git(&["sparse-checkout", "set", "src"]);
+    rig.put("repo/secrets", "private");
+    assert_eq!(rig.git(&["status", "--porcelain"]), "?? secrets\n");
+    let jobs = rig.json(&["jobs", "--machine", "lab", "--command", command]);
+    let next = rig.cli(&["on", "lab", "--", command]);
+    assert_eq!(next.status.code(), Some(1), "{next:?}");
+    assert!(jobs["machines"][0]["timing"]["example"].is_null(), "{jobs}");
+}
+
+#[test]
+fn a_private_change_below_a_multiline_directory_can_still_query_history() {
+    let rig = rig();
+    let cwd = rig.repo.join("two\nlines");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join(".env"), "private").unwrap();
+    let first = rig.cli(&["on", "lab", "--", "true"]);
+    assert!(first.status.success(), "{first:?}");
+    let asked = rig
+        .command()
+        .current_dir(cwd)
+        .args(["jobs", "--machine", "lab", "--command", "true", "--json"])
+        .output()
+        .unwrap();
+    assert!(asked.status.success(), "{asked:?}");
+    let jobs: Value = serde_json::from_slice(&asked.stdout).unwrap();
+    assert!(jobs["machines"][0]["timing"]["example"].is_null());
 }
 
 #[test]
@@ -5207,6 +5624,38 @@ fn event_watches_share_probes_and_wait_for_confirmation() {
     }
     assert_eq!(connections(&rig), 1);
     assert!(rig.model_calls().is_empty());
+}
+
+#[test]
+fn a_running_core_does_not_probe_a_retargeted_machine_for_its_watches() {
+    let rig = rig();
+    let config = |lab: &str| {
+        rig.config(&format!(
+            "[machines.lab]\nhost = \"{lab}\"\n[machines.other]\nhost = \"other.invalid\""
+        ));
+    };
+    config("lab.invalid");
+    let mut server = rig.serve();
+    for event in ["online:lab", "gpu:lab:A100", "online:other"] {
+        let ask = json!({"session":"s1","cwd":rig.repo,"watch":event,"remind":"look"});
+        server.call("schedule.set", ask).unwrap();
+    }
+    config("moved.invalid");
+    // Starts this core's passes, under the settings it began with.
+    let here = json!({"session":"s1","cwd":rig.repo});
+    server.call("schedule.list", here).unwrap();
+    // One pass records all samples: the unchanged machine proves it looked.
+    crate::rig::eventually("the unchanged machine is seen", || {
+        rig.schedules()[2]["sample"]["positive"].is_number()
+    });
+    for row in &rig.schedules()[..2] {
+        assert!(row["sample"]["checked"].is_number(), "{row}");
+        assert!(row["sample"]["positive"].is_null(), "{row}");
+    }
+    let calls = rig.read("ssh-calls");
+    assert!(calls.contains("other.invalid"), "{calls}");
+    assert!(!calls.contains("lab.invalid"), "{calls}");
+    assert!(!calls.contains("moved.invalid"), "{calls}");
 }
 
 fn launch_goal(rig: &Rig, server: &mut crate::rig::Client, cmd: &str) -> Value {
@@ -5516,6 +5965,57 @@ fn a_goal_rejects_unfinished_and_requeued_slurm_children() {
     assert_eq!(next["goal"]["items"][0]["verified"], false);
     assert_eq!(run(&rig, &id)["status"], "running");
     assert_eq!(rig.read("far/slurm/calls").matches("sbatch").count(), 1);
+}
+
+#[test]
+fn a_goal_rechecks_machine_access_without_stale_ssh_or_new_grants() {
+    let rig = rig();
+    cluster(&rig);
+    symlink(env!("CARGO_BIN_EXE_oms"), rig.home.join("bin/oms")).unwrap();
+    let saved = rig.read(".config/oms/config.toml");
+    let mut server = rig.serve();
+    let command = "oms on lab --submit -- --time=1:00:00 job.sh";
+    let start = json!({"op":"start","session":"proof","cwd":rig.repo,"objective":"slurm","approved":true,
+        "criteria":[{"text":"simulation","command":command,"remote":{}}]});
+    server.call("goal.update", start).unwrap();
+    let launched = launch_goal(&rig, &mut server, command);
+    let child = launched["summary"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("[m")?.split_once(' '))
+        .unwrap()
+        .0;
+    let id = format!("m{child}");
+    set(&rig, "101", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &id]).status.success());
+    let tick =
+        json!({"op":"update","session":"proof","item":1,"evidence":"run","run":launched["id"]});
+
+    rig.config("[machines.lab]\nenabled = false\nscheduler = \"slurm\"\n");
+    let before = connections(&rig);
+    assert!(server.call("goal.update", tick.clone()).is_err());
+    assert_eq!(connections(&rig), before);
+
+    let mut denied = rig.serve();
+    rig.config(&saved);
+    let before = connections(&rig);
+    assert!(denied.call("goal.update", tick.clone()).is_err());
+    assert_eq!(connections(&rig), before);
+    drop(denied);
+
+    server.call("goal.update", tick).unwrap();
+    rig.config("");
+    let before = connections(&rig);
+    let next = server
+        .call(
+            "goal.update",
+            json!({"op":"settle","session":"proof","tools":1,"tokens":1}),
+        )
+        .unwrap();
+    assert_eq!(next["next"], "continue");
+    assert_eq!(next["goal"]["items"][0]["verified"], false);
+    assert_eq!(connections(&rig), before);
 }
 
 #[test]

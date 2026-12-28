@@ -1556,10 +1556,10 @@ pub async fn fit(
                 let first = rest.find(|r| matches(r));
                 if preview.is_none() && first.is_some() {
                     let (head, status) = workspace::history_status(cwd).await?;
-                    preview = Some(if status.lines().all(|line| line.starts_with("# ")) {
+                    preview = Some(if workspace::unchanged_there(cwd, &head, &status).await {
                         workspace::history_tree(cwd, &head).await?
                     } else {
-                        let code = remote::projected(store, cwd).await?;
+                        let code = remote::projected(store, cwd, &head).await?;
                         (code.tree, code.inside.display().to_string())
                     });
                 }

@@ -7,7 +7,9 @@ use super::{
 use crate::{
     cache::{self, Reading},
     config::{Config, Paths, Project, Submit},
-    machines, scrub,
+    machines,
+    runs::Manager,
+    scrub,
     slurm::{self, Job, Phase},
     store::Store,
     types::{Failure, FailureKind, Result},
@@ -51,6 +53,7 @@ pub(super) async fn settle(
     record: &mut Record,
     patience: Duration,
     turned: Option<File>,
+    cwd: Option<&Path>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<()> {
     if record.slurm.as_ref().is_some_and(|s| s.job.is_none()) {
@@ -67,13 +70,14 @@ pub(super) async fn settle(
         Some(turn) => turn,
         None => turn(link.store, link.name).await?,
     };
-    vet(link, record, limits).await
+    vet(link, record, limits, cwd).await
 }
 
 /// Settles the submission that waits longest for it, one a look, where a process ended
 /// before it had: the user asked for that job. Only while no start is under way, and by
 /// what the files say now: this process may have read them long ago.
-pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, age: i64) {
+pub(super) async fn resume(link: &Link<'_>, place: &str, cwd: &Path, age: i64) {
+    let (store, name) = (link.store, link.name);
     let Ok(Some(turn)) = try_turn(store, name) else {
         return;
     };
@@ -87,33 +91,39 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
     let Some(mut record) = left.min_by_key(|r| r.seen_at) else {
         return;
     };
-    let Ok(cfg) = Paths::from_env().and_then(|paths| Config::load(&paths)) else {
+    let Ok(cfg) = Paths::from_env().and_then(|paths| Config::for_machines(&paths)) else {
         return;
     };
     let barred = Project::load(cwd).map_or(true, |project| project.bars(name));
     let machine = machines::allowed(&cfg, name, barred).ok();
-    let Some(machine) = machine.filter(|m| m.submit.is_some()) else {
-        return;
-    };
-    let link = Link::new(store, name, machine);
-    if !link.holds(&record) {
+    // A revocation still counts, but a later grant cannot authorize this look.
+    if machine != Some(link.machine) || link.machine.submit.is_none() || !link.holds(&record) {
         return;
     }
     // A machine that failed a moment ago is left alone, as by the look itself.
-    let last = cache::peek::<Found>(store, &shared(&link));
+    let last = cache::peek::<Found>(store, &shared(link));
     if last.and_then(|r| r.retry_secs()).is_some_and(|s| s > 1) {
         return;
     }
     let mut quiet = |_: Event| {};
-    let done = settle(&link, &mut record, Duration::ZERO, Some(turn), &mut quiet);
+    let done = settle(
+        link,
+        &mut record,
+        Duration::ZERO,
+        Some(turn),
+        Some(cwd),
+        &mut quiet,
+    );
     // What it did not come to, the next look does. A machine that did not answer is left
     // alone for longer each time, as by the look.
     let error = match tokio::time::timeout(BRIEF, done).await {
-        Ok(Err(e)) if e.kind != FailureKind::CommandFailed => e,
+        // Local records, user limits and command outcomes say nothing
+        // about whether the machine will answer an unrelated attach.
+        Ok(Err(e)) if matches!(e.kind, FailureKind::TransportError | FailureKind::Timeout) => e,
         Ok(_) => return,
         Err(_) => Failure::new(FailureKind::Timeout, "no answer in time"),
     };
-    cache::gave_up::<Found>(store, &shared(&link), error);
+    cache::gave_up::<Found>(store, &shared(link), error);
 }
 
 /// Looks for the schedules that wait for the end of these runs, at each machine once and side
@@ -126,8 +136,7 @@ pub(crate) async fn glance(store: &Store, cfg: &Config, runs: &[String], patienc
 /// Await a new observation or a terminal record. Dropping the future only
 /// stops the reader. The device-wide cache outlives any individual waiter.
 pub(crate) async fn wait(
-    store: &Store,
-    cfg: &Config,
+    manager: &Manager,
     id: String,
     until_end: bool,
     secs: u64,
@@ -135,15 +144,10 @@ pub(crate) async fn wait(
     if !(1..=300).contains(&secs) {
         return Err(Failure::invalid("remote wait takes 1 to 300 seconds"));
     }
+    let store = &manager.store;
     let first = load(store, &id)?;
     if !first.live() {
         return Ok("ended");
-    }
-    let machine = machines::known(cfg, &first.machine)?;
-    if !machine.enabled || !Link::new(store, &first.machine, machine).holds(&first) {
-        return Err(Failure::invalid(
-            "the original machine is no longer available",
-        ));
     }
     let state = |record: &Record| {
         record
@@ -157,10 +161,15 @@ pub(crate) async fn wait(
     loop {
         let now = Instant::now();
         if now >= next && now < deadline {
+            let cfg = manager.recovery_config()?;
+            let machine = cfg.machines.get(&first.machine).ok_or_else(|| {
+                Failure::invalid("the original machine is no longer available; check settings before reloading OMS")
+            })?;
+            Link::new(store, &first.machine, machine).held(&first)?;
             let left = deadline.saturating_duration_since(now);
             refresh(
                 store,
-                cfg,
+                &cfg,
                 std::slice::from_ref(&id),
                 left.min(super::SOON),
                 super::PACE / 6,
@@ -219,20 +228,24 @@ async fn refresh(store: &Store, cfg: &Config, runs: &[String], patience: Duratio
 /// Strict one-shot conditions must not rely on a successful submission that
 /// Slurm has already requeued. Ask once per machine, outside the schedule lock.
 pub(crate) async fn confirmed(
-    store: &Store,
+    manager: &Manager,
     cfg: &Config,
     watched: std::collections::BTreeMap<String, bool>,
     patience: Duration,
 ) -> std::collections::HashMap<String, i64> {
+    let store = &manager.store;
     let mut machines = std::collections::BTreeMap::new();
     for (id, artifacts) in watched {
         if let Ok(record) = load(store, &id)
             && !record.live()
         {
+            let rules = cfg.results(&record.project);
+            let collection = (artifacts && rules == manager.cfg.results(&record.project))
+                .then(|| rules.cloned());
             machines
                 .entry(record.machine.clone())
                 .or_insert_with(Vec::new)
-                .push((record, artifacts));
+                .push((record, collection));
         }
     }
     let mut set = tokio::task::JoinSet::new();
@@ -289,11 +302,15 @@ pub(crate) async fn confirmed(
                     }
                     confirmed.push((r.id.clone(), attempt));
                 }
-                if collect
+                if let Some(rules) = collect
                     && r.progress == Progress::Ended(0)
                     && super::fetch::owed(&store, &r) == Some(0)
                 {
-                    super::finish(&link, &r, false, true, &mut |_| {}).await;
+                    let retry = Link {
+                        collection: Some((&r.project, rules.as_ref())),
+                        ..link
+                    };
+                    super::collect(&retry, &r, true, &mut |_| {}).await;
                 }
             }
             confirmed
@@ -322,7 +339,12 @@ pub(super) fn submits(command: &str) -> bool {
 
 /// Lets a job go that keeps to the user's limits, and cancels one that does not. It
 /// was submitted on hold: only Slurm knows what all its options add up to.
-pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -> Result<()> {
+pub(super) async fn vet(
+    link: &Link<'_>,
+    record: &mut Record,
+    limits: &Submit,
+    cwd: Option<&Path>,
+) -> Result<()> {
     let seen = look(link, true, 0).await?;
     let Some(seen) = seen.value.filter(|_| seen.error.is_none()) else {
         let why = seen
@@ -333,13 +355,6 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
             format!("{} is on hold, as nobody could check it{why}", record.id),
         ));
     };
-    let ours = records(link.store);
-    let ours = ours
-        .iter()
-        .filter(|r| r.live() && r.machine == record.machine);
-    let ours: Vec<_> = ours
-        .filter_map(|r| r.slurm.as_ref()?.job.as_ref())
-        .collect();
     // With what that look found out about this one.
     *record = load(link.store, &record.id)?;
     let slurm = record.slurm.get_or_insert_default();
@@ -368,10 +383,6 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
             record.id
         )));
     }
-    let jobs = seen
-        .jobs
-        .iter()
-        .filter(|j| j.live() && ours.contains(&&j.id));
     let over = record
         .slurm
         .as_ref()
@@ -383,8 +394,34 @@ pub(super) async fn vet(link: &Link<'_>, record: &mut Record, limits: &Submit) -
     let why = match stopping {
         true => Some("you stopped it".into()),
         false if over => Some("time limit exceeds remaining resume budget".into()),
-        false => slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>()),
+        false => {
+            let all = super::records::scan(link.store, true)?;
+            let ours: Vec<_> = all
+                .iter()
+                .filter(|r| r.live() && r.machine == record.machine)
+                .filter_map(|r| r.slurm.as_ref()?.job.as_ref())
+                .collect();
+            let jobs = seen
+                .jobs
+                .iter()
+                .filter(|j| j.live() && ours.contains(&&j.id));
+            slurm::beyond(limits, &job, &jobs.collect::<Vec<_>>())
+        }
     };
+    // Checking the queue can outlive the grant. Never use changed limits
+    // either to release this job or to decide on a cancellation.
+    let current = Config::for_machines(&Paths::from_env()?)?;
+    if current.machines.get(link.name) != Some(link.machine)
+        || (!stopping
+            && cwd
+                .is_some_and(|p| Project::load(p).map_or(true, |project| project.bars(link.name))))
+    {
+        return Err(Failure::invalid(format!(
+            "{} stays on hold: check the current settings for {} before attaching again",
+            record.id, link.name
+        )));
+    }
+    link.held(record)?;
     if let Some(why) = why {
         control(link, record, "scancel").await?;
         let why = format!("job {job} was cancelled before it started: {why}");
