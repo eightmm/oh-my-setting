@@ -801,6 +801,8 @@ control)
 	[ "$(cat "$run/slurm" 2>/dev/null)" = "$JOB" ] || no "that is not the job of this run"
 	words=$(quiet $HOW "$JOB")
 	code=$?
+	# Without a last word: nobody knows whether Slurm did it.
+	[ $code != 124 ] || { echo "Slurm did not answer within a minute" >&2; exit 1; }
 	[ $code = 0 ] || no "$words"
 	say end 0
 	;;

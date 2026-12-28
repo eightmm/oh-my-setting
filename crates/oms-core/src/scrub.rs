@@ -83,7 +83,7 @@ impl Lines {
 }
 
 /// Without terminal control but with its secrets: to match against, never to keep or show.
-pub(crate) fn plain(text: &str) -> Cow<'_, str> {
+pub fn plain(text: &str) -> Cow<'_, str> {
     // Only CRLF needs a capture. Single redraws never contain a line break.
     if text.contains('\n') {
         CONTROL.replace_all(text, "$1")

@@ -1,7 +1,8 @@
 #!/bin/sh
 # A stand-in for `ssh`: the "other machine" is the directory $HOME/far, with bash
 # and git of this one. far.fail holds what `ssh` would say when it gets nowhere;
-# far.cut, a number of bytes after which the connection breaks, once. A host with a
+# far.cut, a number of bytes after which the connection breaks, once, and how many
+# connections are whole before that. A host with a
 # directory far-HOST is that one instead, with far-HOST.fail, and far-HOST.slow
 # for seconds before it answers. `ssh -G HOST` connects nowhere: the host's address
 # is what far.config says, or its name.
@@ -34,8 +35,11 @@ home=$HOME
 export HOME="$home/$there" PATH="$home/$there/bin:$PATH"
 mkdir -p "$HOME"
 cd "$HOME" || exit 255
-if [ -f "$home/far.cut" ]; then
-	bytes=$(cat "$home/far.cut")
+whole=0
+[ ! -f "$home/far.cut" ] || read -r bytes whole <"$home/far.cut"
+if [ "${whole:-0}" -gt 0 ]; then
+	echo "$bytes $((whole - 1))" >"$home/far.cut"
+elif [ -f "$home/far.cut" ]; then
 	rm "$home/far.cut"
 	sh -c "$*" | head -c "$bytes"
 	sleep 0.5

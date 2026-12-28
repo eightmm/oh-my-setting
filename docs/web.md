@@ -55,14 +55,16 @@ Such a login can
   told to stop and the run stays orphaned until Pi or the CLI next look.
 - stop a command or job of OMS on another machine, as `oms attach ID --stop` does. This alone
   connects to that machine, with your SSH. For a job it asks Slurm to cancel, and the page says
-  so until the job has ended. After 150 seconds without an answer it gives up, and the run may
-  have been stopped all the same: look with `oms attach ID`.
+  so until the job has ended. When the connection breaks, Slurm does not answer or 150 seconds
+  have passed, the run may have been stopped all the same: look with `oms attach ID`.
 - accept or reject a result that nobody has decided on. A decision made meanwhile stands, by
   whom ever; to change one, use Pi.
 - put a patch, or some of its files, into the checkout that the run was made for. It is the
-  patch that was shown: another one is refused. Your edits stay, and where one is in the same
-  place nothing is changed. A run whose check failed can be applied too, and stays one whose
-  check failed. Nothing is committed, pushed or merged. To take a patch out again, ask Pi.
+  patch that was shown: another one is refused, and so is one that was accepted, rejected, or
+  applied and taken out again meanwhile. A file that was renamed takes its old name along. Your
+  edits stay, and where one is in the same place nothing is changed. A run whose check failed
+  can be applied too, and stays one whose check failed. Nothing is committed, pushed or merged.
+  To take a patch out again, ask Pi.
 
 A patch goes only where OMS knows the repository that it was made in: not into a clone at the
 same path, also after you moved the original. A project that is new to OMS takes a minute or two
@@ -79,7 +81,7 @@ the browser leaves, and what the run then shows is what happened. `oms web stop`
 
 Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
 after: when, which login (by a name that opens nothing), what, for which run, and what came of
-it. A look at what a patch would do is not among them, though it counts for the limits. Where
+it, `unknown` where it may have been done. A look at what a patch would do is not among them, though it counts for the limits. Where
 the first cannot be written nothing is done. At 1 MiB it begins anew and the one before is kept
 as `actions.old.jsonl`.
 
@@ -165,8 +167,9 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
 - Other machines are shown as OMS last saw them, with the time. The page connects to none,
   unless you stop a run there, and does not ask Tailscale. One with `tailscale` set is therefore
   `unknown` where it would be available. Jobs there are as old as `seen_at` says.
-- Patches are shown with keys that OMS recognizes left out. The patch itself is unchanged, and
-  is applied with them.
+- Patches are shown with keys that OMS recognizes left out, and control characters by their
+  number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
+  unchanged, and is applied with them.
 - An open page is told of changes, about a second later. Without one the server reads nothing.
 
 ## Limits

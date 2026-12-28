@@ -29,7 +29,7 @@ pub mod storage;
 mod transport;
 
 use accounting::{
-    SURE, again, brief, control, gone, look, mine, resting, resume, settle, submits, turn, vet,
+    SURE, again, brief, gone, look, mine, order, resting, resume, settle, submits, turn, vet,
 };
 pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
@@ -40,7 +40,7 @@ use records::{prune, save};
 pub(crate) use recover::recover;
 pub use recover::{Followed, followed, next};
 pub(crate) use transport::Contact;
-use transport::{Span, Word, settled, word};
+use transport::{Span, Word, ended, word};
 
 /// How long a broken connection is tried again while nothing answers.
 const PATIENCE: Duration = Duration::from_secs(600);
@@ -1358,7 +1358,8 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     }
     if let Some(job) = record.slurm.as_ref().and_then(|s| s.job.clone()) {
         mine(&link, &record, &job).await?;
-        control(&link, &record, "scancel").await?;
+        let (contact, heard) = order(&link, &record, "scancel").await?;
+        ended(id, contact, heard)?;
         // Slurm can take its time to show it, and whoever reads the record is to know.
         let kept = load(store, id).and_then(|mut record| {
             if let Some(slurm) = &mut record.slurm {
@@ -1366,13 +1367,7 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
             }
             save(store, &record)
         });
-        kept.map_err(|mut e| {
-            e.message = format!(
-                "Slurm took the cancel, but that could not be kept: {}",
-                e.message
-            );
-            e
-        })?;
+        kept.map_err(|e| unkept("Slurm took the cancel", &e))?;
         // Said as Slurm shows it after the cancel, not as it was before.
         let seen = look(&link, true, 0).await;
         let mut record = load(store, id)?;
@@ -1399,13 +1394,18 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
             &mut |_| true,
         )
         .await?;
-    let progress = settled(contact, heard)?;
-    record.progress = progress;
+    record.progress = ended(id, contact, heard)?;
     record.ran(span);
     record.why = None;
     record.seen_at = crate::now();
-    save(store, &record)?;
+    save(store, &record).map_err(|e| unkept(&format!("{id} has ended there"), &e))?;
     Ok(record)
+}
+
+/// What was done there and is not in the record: that is no failure to do it.
+fn unkept(done: &str, e: &Failure) -> Failure {
+    let why = format!("{done}, but that could not be kept: {}", e.message);
+    Failure::new(FailureKind::Interrupted, why)
 }
 
 /// What only a start needs.

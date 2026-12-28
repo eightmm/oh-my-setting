@@ -10,7 +10,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeSet, HashMap},
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     time::Duration,
 };
 
@@ -66,6 +66,16 @@ pub(crate) fn paths(changed: &[String]) -> BTreeSet<String> {
     names
         .map(|n| workspace::unquote(n).to_string_lossy().into_owned())
         .collect()
+}
+
+/// The files that a run moved, from and to.
+pub(crate) fn moved(changed: &[String]) -> Vec<(PathBuf, PathBuf)> {
+    let pair = |row: &String| {
+        let mut names = row.strip_prefix('R')?.split('\t').skip(1);
+        let mut next = || Some(workspace::unquote(names.next()?));
+        Some((next()?, next()?))
+    };
+    changed.iter().filter_map(pair).collect()
 }
 
 /// The first `most` of `items`, then how many more there are.

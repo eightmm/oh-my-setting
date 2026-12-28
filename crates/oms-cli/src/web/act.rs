@@ -314,7 +314,8 @@ fn logged(server: &Server, mut line: Value, run: impl FnOnce() -> Done) -> Done 
     match &done {
         Ok((_, body)) => line["result"] = body["result"].clone(),
         Err(e) => {
-            line["result"] = "failed".into();
+            let unsure = e.status == StatusCode::GATEWAY_TIMEOUT;
+            line["result"] = if unsure { "unknown" } else { "failed" }.into();
             line["message"] = scrub::redact(&e.message).into();
         }
     }
@@ -333,6 +334,8 @@ pub fn refused(e: Failure) -> Refusal {
         }
         FailureKind::LimitReached | FailureKind::Timeout => return Refusal::busy(&e.message),
         FailureKind::TransportError | FailureKind::AuthRequired => StatusCode::BAD_GATEWAY,
+        // It was asked for, and may have been done.
+        FailureKind::Interrupted => StatusCode::GATEWAY_TIMEOUT,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     Refusal {
@@ -443,16 +446,23 @@ async fn apply(server: &Server, id: &str, what: &Apply) -> Done {
     // Without a root the core refuses by itself.
     let cwd = run.root.clone().unwrap_or_else(|| run.cwd.clone());
     placed(&manager.store, &run, &cwd, what.project.as_deref())?;
+    // Whoever has an old page before them undoes no decision made since: then it is only
+    // looked whether the patch is in place already, as after a second click.
+    let decided = run.decided();
     let ask = history::Request {
         cwd,
         id: id.into(),
         files: what.files.clone().unwrap_or_default(),
         expected_tree: Some(what.tree.clone()),
         forward: true,
-        dry_run: what.dry_run,
+        dry_run: what.dry_run || decided,
         session: None,
     };
     let done = manager.revert(&ask).await.map_err(refused)?;
+    if decided && !done.already {
+        let why = "the run already has a decision";
+        return Err(Refusal::new(StatusCode::CONFLICT, "refused", why));
+    }
     if let Some(entry) = &done.entry {
         // Another patch that waits may be in place by this as well.
         manager.note_moved(&ask.cwd, entry).await;

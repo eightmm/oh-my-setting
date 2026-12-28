@@ -160,6 +160,8 @@ pub struct Step {
     pub(crate) after: String,
     by_tool: HashSet<String>,
     left_out: Vec<String>,
+    /// Files that a run moved, from and to. Whoever takes the new one means the old one too.
+    pub(crate) moved: Vec<(PathBuf, PathBuf)>,
 }
 
 pub(crate) enum Integration {
@@ -720,6 +722,7 @@ impl History {
             after: entry.after,
             by_tool: by_tool.map(|f| f.path).collect(),
             left_out: entry.left_out,
+            moved: Vec::new(),
         })
     }
 
@@ -779,6 +782,7 @@ impl History {
             after: after.trim().into(),
             by_tool: HashSet::new(),
             left_out: Vec::new(),
+            moved: Vec::new(),
         })
     }
 
@@ -814,13 +818,16 @@ impl History {
                 }
             }
         }
+        let takes = |path: &Path| wanted.iter().any(|w| path.starts_with(w));
+        let moved = step.moved.iter().filter(|(_, new)| takes(new));
+        let old: HashSet<_> = moved.map(|(old, _)| old.as_path()).collect();
         let total = rows.len();
         rows.retain(|row| {
             if row.submodule() {
                 step.left_out.push(shown(&row.name));
             }
             let path = row.path();
-            let asked = files.is_empty() || wanted.iter().any(|w| path.starts_with(w));
+            let asked = files.is_empty() || takes(&path) || old.contains(path.as_path());
             asked && !row.submodule()
         });
         if rows.len() != total && matches!(step.check, Integration::Passed { .. }) {

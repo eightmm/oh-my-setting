@@ -1,7 +1,7 @@
 //! What a machine has, read over one connection and kept. Hardware seldom changes and
 //! load always does, so each part has its own time after which it is only history.
 
-use super::{Link, settled, word};
+use super::{Link, transport::settled, word};
 use crate::{
     cache::{self, Reading},
     cluster::span,

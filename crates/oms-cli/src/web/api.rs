@@ -280,12 +280,12 @@ async fn read(
                 }
                 let patch = Handle::current().block_on(server.manager.patch(id))?;
                 // It is as the worker wrote it, and is applied so; here it is looked at.
-                let text = scrub::redact(&patch.text);
+                let (text, redacted) = shown(&patch.text);
                 Ok(json!({
                     "files": patch.files,
                     "text": text,
                     "cut": patch.cut,
-                    "redacted": text != patch.text,
+                    "redacted": redacted,
                     // Names what is shown here to whoever applies it.
                     "tree": patch.tree,
                 }))
@@ -325,6 +325,37 @@ async fn read(
         }
         _ => Err(Refusal::missing("there is nothing here")),
     }
+}
+
+/// A patch as somebody decides on it, and whether keys were left out. Its control characters
+/// are named: taken out as from what a terminal got, some take the lines after them along.
+fn shown(patch: &str) -> (String, bool) {
+    // The colors around a key would keep it from being known as one. Then they go too, but
+    // never what opens a text of its own, which can go on over lines.
+    let open = named(patch, |_, next| next.is_some_and(|c| "]PX^_".contains(c)));
+    let bare = scrub::redact(&open);
+    if bare != scrub::plain(&open) {
+        return (bare.into_owned(), true);
+    }
+    let all = named(patch, |c, next| {
+        !matches!(c, '\n' | '\t') && !(c == '\r' && next == Some('\n'))
+    });
+    let text = scrub::redact(&all).into_owned();
+    let hidden = text != all;
+    (text, hidden)
+}
+
+/// `text` with those control characters by their number that `which` picks, told the next one.
+fn named(text: &str, which: impl Fn(char, Option<char>) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut all = text.chars().peekable();
+    while let Some(c) = all.next() {
+        match c.is_control() && which(c, all.peek().copied()) {
+            true => out += &format!("<U+{:04X}>", u32::from(c)),
+            false => out.push(c),
+        }
+    }
+    out
 }
 
 /// Reads files off the loop, some at once. Of a read that hangs the place stays taken, but

@@ -1,8 +1,8 @@
 //! Match live and historical Slurm rows to submissions before updating or controlling jobs.
 
 use super::{
-    Event, Link, MOST_ROWS, Progress, Record, Span, Word, follow, load, records, save, settled,
-    unread, word,
+    Contact, Event, Link, MOST_ROWS, Progress, Record, Span, Word, follow, load, records, save,
+    transport::settled, unread, word,
 };
 use crate::{
     cache::{self, Reading},
@@ -513,7 +513,17 @@ pub(super) async fn vet(
 }
 
 /// Does something to exactly the job that this run submitted.
-pub(super) async fn control(link: &Link<'_>, record: &Record, how: &str) -> Result<()> {
+async fn control(link: &Link<'_>, record: &Record, how: &str) -> Result<()> {
+    let (contact, heard) = order(link, record, how).await?;
+    settled(contact, heard).map(drop)
+}
+
+/// The same, with all that is known of how it went.
+pub(super) async fn order(
+    link: &Link<'_>,
+    record: &Record,
+    how: &str,
+) -> Result<(Contact, Option<Word>)> {
     let job = record.slurm.as_ref().and_then(|s| s.job.as_deref());
     let job = job.ok_or_else(|| Failure::invalid("it has no job number"))?;
     let vars = [
@@ -526,7 +536,7 @@ pub(super) async fn control(link: &Link<'_>, record: &Record, how: &str) -> Resu
     let mut heard = None;
     let mut said = |line: &str| heard = Some(word(line));
     let contact = link.contact(&vars, &[], &mut said, &mut |_| true).await?;
-    settled(contact, heard).map(drop)
+    Ok((contact, heard))
 }
 
 /// What one look at a machine found out about what OMS started there.

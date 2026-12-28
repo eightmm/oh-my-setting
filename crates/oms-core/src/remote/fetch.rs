@@ -6,7 +6,7 @@
 
 use super::{
     Contact, Dataset, Event, Link, Progress, Record, TRIES, Word, again, load, look, machines,
-    settled, word,
+    transport::settled, word,
 };
 use crate::{
     config::Config,

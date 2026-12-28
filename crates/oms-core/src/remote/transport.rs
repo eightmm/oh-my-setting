@@ -527,3 +527,15 @@ pub(super) fn settled(contact: Contact, heard: Option<Word>) -> Result<Progress>
         (Contact::Refused(_, why) | Contact::Broke(why, _), _) => trouble(why),
     }
 }
+
+/// The answer to whether `id` was ended. A connection that broke does not say that it was not.
+pub(super) fn ended(id: &str, contact: Contact, heard: Option<Word>) -> Result<Progress> {
+    let broke = matches!(contact, Contact::Broke(..));
+    settled(contact, heard).map_err(|e| match broke {
+        true => Failure::new(
+            FailureKind::Interrupted,
+            format!("{}; {id} may have been stopped all the same", e.message),
+        ),
+        false => e,
+    })
+}

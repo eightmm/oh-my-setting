@@ -2231,6 +2231,13 @@ fn a_patch_that_is_not_there_to_apply_is_refused_in_the_words_of_the_core() {
         replaced,
         "a newer run replaced this patch, open its diff instead"
     );
+    // The page was open while the user decided elsewhere.
+    for decided in [
+        as_if(&|run| run.verdict = Some(oms_core::types::Verdict::Rejected)),
+        as_if(&|run| run.applied_at = Some(1)),
+    ] {
+        assert_eq!(decided, "the run already has a decision");
+    }
     let check = as_if(&|run| run.of = Some("r1".into()));
     let why = "checked run r1: what it wrote is a by-product of the check, not a change to put in or take out";
     assert_eq!(check, format!("run {id} {why}"));
@@ -2384,6 +2391,65 @@ fn a_selection_leaves_the_rest_of_a_patch_to_decide() {
     );
     assert_eq!(web.read("/inbox")["total"], 0);
     assert_eq!(rig.git(&["status", "--porcelain"]), "");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_that_moved_is_applied_with_its_old_name() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let id = patched(&mut client, "FAKE=moves", json!({}));
+    let web = Web::acting(&rig);
+    let offer = Offer::of(&web, &id);
+    // The page shows it as one file, and has only its new name to choose.
+    let shown = web.read(&format!("/runs/{id}/patch"))["files"].take();
+    let names: Vec<_> = shown
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| &f["path"])
+        .collect();
+    assert_eq!(names, ["b.txt", "c.txt"]);
+    let look = offer.send(&web, json!({"files": ["b.txt"], "dry_run": true}));
+    assert_eq!(look.json()["total"], 2, "{}", look.body);
+    let one = json!({"files": ["b.txt"]});
+    assert_eq!(offer.result(&web, one), (200, "applied".into()));
+    let status = || rig.git(&["status", "--porcelain"]);
+    assert_eq!(status(), " D a.txt\n?? b.txt\n");
+    let other = json!({"files": ["c.txt"]});
+    assert_eq!(offer.result(&web, other), (200, "applied".into()));
+    assert_eq!(status(), " D a.txt\n?? b.txt\n?? c.txt\n");
+    assert_eq!(web.read("/inbox")["total"], 0, "nothing is left to decide");
+}
+
+/// A terminal would take all that follows such a character for its own.
+#[test]
+fn a_patch_hides_nothing_behind_control_characters() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let how = json!({"action": "delegate", "mode": "write", "provider": "claude"});
+    let run = client.finish("FAKE=moves", how);
+    let web = Web::known(&rig);
+    let patch = web.read(&format!("/runs/{}/patch", run["id"].as_str().unwrap()));
+    let text = patch["text"].as_str().unwrap();
+    assert!(text.ends_with("+new<U+001B>]0;\n+unseen\n"), "{text}");
+    assert_eq!(patch["redacted"], false, "no key is in it");
+
+    // Its colors keep no key from being known.
+    let run = rig
+        .home
+        .join(STATE)
+        .join("runs")
+        .join(run["id"].as_str().unwrap());
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let change = fs::read_to_string(run.join("change.patch")).unwrap();
+    let change = change.replace("+unseen", &format!("+\u{1b}[32m{key}\u{1b}[0m"));
+    fs::write(run.join("change.patch"), change).unwrap();
+    let name = run.file_name().unwrap().to_str().unwrap();
+    let patch = web.read(&format!("/runs/{name}/patch"));
+    let text = patch["text"].as_str().unwrap();
+    assert!(text.ends_with("+new<U+001B>]0;\n+[redacted]\n"), "{text}");
+    assert_eq!(patch["redacted"], true);
 }
 
 #[cfg(target_os = "linux")]
@@ -2588,6 +2654,29 @@ fn a_run_on_another_machine_is_stopped_by_its_own_way() {
     let before = calls();
     assert_eq!(stopped(&web, &id), (200, json!({"result": "ended"})));
     assert_eq!(calls(), before);
+
+    // Its answer is lost, or cannot be kept here: that is no failure to stop it.
+    fs::remove_file(rig.home.join("far/pid")).unwrap();
+    let (mut waits, id) = command(&rig);
+    waits.kill().unwrap();
+    waits.wait().unwrap();
+    let pid = rig.read("far/pid").trim().to_string();
+    rig.put("far.cut", "5");
+    let unsure = |id: &str| web.act(&format!("{id}/stop"), &json!({})).refused();
+    let why = "client_loop: send disconnect: Broken pipe";
+    let why = format!("{why}; {id} may have been stopped all the same");
+    assert_eq!(unsure(&id), (504, "interrupted".into(), why));
+    assert_eq!(actions(&rig).pop().unwrap()["result"], "unknown");
+    eventually("it is gone", || !alive(&pid));
+    let run = rig.home.join(STATE).join("runs").join(&id);
+    let writable = |mode| fs::set_permissions(&run, fs::Permissions::from_mode(mode)).unwrap();
+    writable(0o500);
+    let (status, kind, why) = unsure(&id);
+    writable(0o700);
+    assert_eq!((status, &*kind), (504, "interrupted"));
+    let kept = format!("{id} has ended there, but that could not be kept: ");
+    assert!(why.starts_with(&kept), "{why}");
+    assert_eq!(stopped(&web, &id), (200, json!({"result": "stopped"})));
 }
 
 #[cfg(target_os = "linux")]
@@ -2615,8 +2704,26 @@ fn a_cancel_that_slurm_took_is_known_also_when_nobody_waited_for_it() {
     assert_eq!(seen(&web), (json!("running"), json!(false)));
     fs::remove_file(rig.home.join("far/slurm/fail.scancel")).unwrap();
 
-    // Slurm takes its time, and the page that asked is closed.
+    // Slurm does not answer. A minute is long, so this `timeout` does not wait for it.
+    let hangs = rig.home.join("far/bin/timeout");
+    let script = "#!/bin/sh\ncase $* in *scancel*) printf '\\036'; exit 124 ;; esac\nPATH=${PATH#*:} exec timeout \"$@\"\n";
+    rig.put("far/bin/timeout", script);
+    fs::set_permissions(&hangs, fs::Permissions::from_mode(0o755)).unwrap();
+    let unsure = web.act(&format!("{id}/stop"), &json!({})).refused();
+    let why = "Slurm did not answer within a minute";
+    let why = format!("{why}; {id} may have been stopped all the same");
+    assert_eq!(unsure, (504, "interrupted".into(), why));
+    fs::remove_file(hangs).unwrap();
+
+    // Slurm took it, and the connection broke before it could say so.
     rig.put("far/slurm/scancel.later", "");
+    rig.put("far.cut", "5 1");
+    let unsure = web.act(&format!("{id}/stop"), &json!({})).refused();
+    let why = format!("{id} may have been stopped all the same");
+    assert!(unsure.0 == 504 && unsure.2.ends_with(&why), "{unsure:?}");
+    assert_eq!(cancels(), 2);
+
+    // Slurm takes its time, and the page that asked is closed.
     let (begun, cancelled) = (actions(&rig).len(), cancels());
     let path = format!("/api/v1/runs/{id}/stop");
     let mut gone = web.connect();
