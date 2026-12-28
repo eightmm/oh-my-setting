@@ -662,6 +662,75 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("background test errors with structured exit codes and non-direct background shells invalidate until a newer full pass", () => {
+	const dir = mkdtempSync(join(tmpdir(), "oms-bg-suite-"));
+	const file = join(dir, "a.test.mjs");
+	try {
+		writeFileSync(file, "before");
+		const trial = new Trial(natural.find(t => t.id === "v08")!, dir);
+		const green = "ℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 7.44\n";
+		let seq = 0;
+		const fullPass = () => {
+			const stamp = testTree(dir);
+			const id = String(++seq);
+			trial.observe({ type: "tool_execution_start", toolCallId: id, toolName: "bash", args: { command: "node --test" } }, seq * 10);
+			trial.observe({ type: "tool_execution_end", toolCallId: id, toolName: "bash", isError: false,
+				result: { content: [{ type: "text", text: green }], structuredContent: { exit_code: 0 }, details: { pilotTree: stamp } } }, seq * 10 + 1);
+			return seq * 10 + 1;
+		};
+		const firstPass = fullPass();
+		assert.equal(trial.suite().verifiedMs, firstPass);
+
+		// Native bash ignoring background:true and returning a structured nonzero exit is not a refusal.
+		const fgFailId = String(++seq);
+		trial.observe({ type: "tool_execution_start", toolCallId: fgFailId, toolName: "bash", args: { command: "node --test", background: true } }, seq * 10);
+		trial.observe({ type: "tool_execution_end", toolCallId: fgFailId, toolName: "bash", isError: true,
+			result: { content: [{ type: "text", text: "not ok 1\n\nCommand exited with code 1" }],
+				structuredContent: { output: "not ok 1", truncated: false, exit_code: 1, wall_time_seconds: 0.1 } } }, seq * 10 + 1);
+		assert.equal(trial.suite().background.at(-1)?.refused, false);
+		assert.equal(trial.suite().background.at(-1)?.foregroundExit, 1);
+		assert.equal(trial.suite().verifiedMs, null);
+		assert.equal(trial.suite().unconfirmed, "background");
+		const afterFgFail = fullPass();
+		assert.equal(trial.suite().verifiedMs, afterFgFail);
+
+		// Non-direct background shell failing in foreground invalidates until a newer full pass.
+		const bgRequests = trial.suite().backgroundRequests;
+		const shellFgFail = String(++seq);
+		trial.observe({ type: "tool_execution_start", toolCallId: shellFgFail, toolName: "bash", args: { command: "cd src && node --test", background: true } }, seq * 10);
+		trial.observe({ type: "tool_execution_end", toolCallId: shellFgFail, toolName: "bash", isError: true,
+			result: { content: [{ type: "text", text: "Command exited with code 1" }],
+				structuredContent: { output: "", truncated: false, exit_code: 1, wall_time_seconds: 0.1 } } }, seq * 10 + 1);
+		assert.equal(trial.suite().backgroundRequests, bgRequests);
+		assert.equal(trial.suite().verifiedMs, null);
+		const afterShellFgFail = fullPass();
+		assert.equal(trial.suite().verifiedMs, afterShellFgFail);
+
+		// Non-direct background shell launched as a real OMS job invalidates until delivered before a newer full pass.
+		const shellJobCall = String(++seq);
+		const shellCmd = "node --test 2>&1";
+		trial.observe({ type: "tool_execution_start", toolCallId: shellJobCall, toolName: "bash", args: { command: shellCmd, background: true } }, seq * 10);
+		trial.observe({ type: "tool_execution_end", toolCallId: shellJobCall, toolName: "bash", isError: false,
+			result: { content: [{ type: "text", text: "Started in the background: r99. Do not poll; completion will be reported." }] } }, seq * 10 + 1);
+		const shellJob = { id: "r99", task: pilotCommand(dir, process.execPath, shellCmd), action: "job", started_at: 1,
+			finished_at: 2, status: "failed", exit_code: 1, summary: "not ok 1" } as Run;
+		assert.equal(trial.suite([{ ...shellJob, status: "running", finished_at: null }]).verifiedMs, null);
+		assert.equal(trial.suite([shellJob]).verifiedMs, null);
+		trial.observe({ type: "message_end", message: { role: "custom", customType: "oms-result", details: { runs: [shellJob] } } }, seq * 10 + 2);
+		assert.equal(trial.suite([shellJob]).verifiedMs, null);
+		const afterShellJob = fullPass();
+		assert.equal(trial.suite([shellJob]).verifiedMs, afterShellJob);
+
+		// No structured exit: the same shape can represent a preflight refusal or a timeout.
+		const unknown = String(++seq);
+		trial.observe({ type: "tool_execution_start", toolCallId: unknown, toolName: "bash", args: { command: "node --test", background: true } }, seq * 10);
+		trial.observe({ type: "tool_execution_end", toolCallId: unknown, toolName: "bash", isError: true,
+			result: { content: [{ type: "text", text: "A script cannot start a background command" }] } }, seq * 10 + 1);
+		assert.equal(trial.suite([shellJob]).background.at(-1)?.refused, undefined);
+		assert.equal(trial.suite([shellJob]).verifiedMs, null);
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("worker notices distinguish failure delivery from worker exit and later verdicts", () => {
 	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
 	const row = (status: Run["status"], more: Partial<Run> = {}) => trial.worker({
@@ -697,6 +766,25 @@ test("worker notices distinguish failure delivery from worker exit and later ver
 	const unseen = row("succeeded", {id: "r3", verdict: "accepted"});
 	assert.equal(unseen.verdictMs, 3700);
 	assert.equal(unseen.receipt, null, "recording a judgment alone did not read the report");
+	// oms_agents cancel returns details.run without a report and must not record a delivery receipt.
+	trial.observe({type: "tool_execution_start", toolName: "oms_agents", toolCallId: "cancel-ended", args: {action: "cancel", id: "r4"}}, 3800);
+	trial.observe({type: "tool_execution_end", toolName: "oms_agents", toolCallId: "cancel-ended", isError: false,
+		result: {content: [{type: "text", text: "r4 had already ended: succeeded."}],
+			details: {id: "r4", state: "succeeded", next_actions: [], run: {id: "r4", status: "succeeded"}}}}, 3810);
+	assert.equal(trial.cancelRequestedMs("r4"), 3800);
+	assert.equal(row("succeeded", {id: "r4"}).receipt, null, "cancel with only details.run is not a report delivery");
+	trial.observe(message([{id: "r4", status: "succeeded"}]), 3850);
+	assert.deepEqual(row("succeeded", {id: "r4"}).receipt, {reply: 1, ms: 3850, via: "notice"});
+	trial.observe({type: "tool_execution_start", toolName: "oms_agents", toolCallId: "cancel-job", args: {action: "cancel", id: "r5"}}, 3900);
+	trial.observe({type: "tool_execution_end", toolName: "oms_agents", toolCallId: "cancel-job", isError: false,
+		result: {content: [{type: "text", text: "Cancelled r5."}],
+			details: {id: "r5", state: "cancelled", next_actions: [], run: {id: "r5", status: "cancelled", action: "job"}}}}, 3910);
+	assert.equal(row("cancelled", {id: "r5", action: "job"}).receipt, null, "cancelled job confirmation is not a result delivery");
+	trial.observe({type: "tool_execution_start", toolName: "oms_agents", toolCallId: "read-job", args: {action: "result", id: "r5"}}, 3920);
+	trial.observe({type: "tool_execution_end", toolName: "oms_agents", toolCallId: "read-job", isError: false,
+		result: {content: [{type: "text", text: "r5 report"}],
+			details: {id: "r5", state: "cancelled", next_actions: [], run: {id: "r5", status: "cancelled", action: "job"}}}}, 3930);
+	assert.deepEqual(row("cancelled", {id: "r5", action: "job"}).receipt, {reply: 1, ms: 3930, via: "tool"});
 });
 
 test("only a confirmed budget refusal before any dispatch can close a trial without worker usage", () => {
