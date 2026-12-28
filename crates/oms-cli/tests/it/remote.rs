@@ -2501,9 +2501,27 @@ fn looking_during_collection_backoff_preserves_the_retry_and_honours_a_later_ack
     assert!(!path.exists());
     drop(watcher);
     rig.config(&original);
+
+    // Revoke the results rule while another core has the run lock but
+    // cannot yet acquire the project lock. Do not log a transfer attempt.
+    let key = oms_core::cache::name("project", &[receipt["project"].as_str().unwrap()]);
+    let lock = fs::File::open(dest.with_file_name(format!("{key}.lock"))).unwrap();
+    lock.lock().unwrap();
+    let mut blocked = rig.serve();
+    let request = blocked.send("machines.status", json!({"cwd":rig.repo}));
+    eventually("collection waits for the project lock", || {
+        fs::File::open(dest.with_extension("lock"))
+            .is_ok_and(|f| matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock)))
+    });
+    rig.config(&text);
+    drop(lock);
+    assert!(blocked.reply(request.into()).get("result").is_some());
+    assert_eq!(connections(&rig), before);
+    assert!(!path.exists());
+    rig.config(&original);
     let _ = ask();
     assert_eq!(fs::read_to_string(&path).unwrap(), "ok\n");
-    assert!(connections(&rig) > before);
+    assert_eq!(connections(&rig), before + 1);
     let done = connections(&rig);
     assert!(ask()["again_secs"].is_null());
     assert_eq!(connections(&rig), done);
