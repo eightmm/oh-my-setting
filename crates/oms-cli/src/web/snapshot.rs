@@ -1,7 +1,9 @@
 //! All projects at one moment, which several pages show parts of. One thread works it out,
 //! since that asks file systems that may hang: then it hangs alone, and readers get what it
 //! found before.
+use super::http::Refusal;
 use crate::session;
+use hyper::StatusCode;
 use oms_core::{
     projects::registry::{self, Registry, Row, Waiting},
     store::Store,
@@ -51,8 +53,8 @@ impl Snapshot {
 #[derive(Default)]
 struct State {
     last: Option<Arc<Snapshot>>,
-    /// Why the newest try gave nothing.
-    error: Option<Failure>,
+    /// When and why the last failed try gave nothing.
+    error: Option<(Instant, Failure)>,
     /// Since when the one that is worked out now is.
     since: Option<Instant>,
 }
@@ -85,7 +87,8 @@ impl Board {
     }
 
     /// One that shows every change known now; after 3 s the last one there is.
-    pub async fn get(&self) -> Result<Arc<Snapshot>, Failure> {
+    pub async fn get(&self) -> Result<Arc<Snapshot>, Refusal> {
+        let asked = Instant::now();
         let wanted = self.generation.load(SeqCst);
         let mut states = self.state.subscribe();
         // Whoever comes while one hangs has not to wait as well.
@@ -101,16 +104,20 @@ impl Board {
                 break;
             }
             let state = states.borrow_and_update();
-            if let Some(e) = &state.error {
-                return Err(e.clone());
+            // The next try may have begun before this one saw how the last one ended.
+            if let Some((_, e)) = state.error.as_ref().filter(|(at, _)| *at >= asked) {
+                // Whatever it is, what was asked for is not wrong because of it.
+                return Err(Refusal {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    ..e.clone().into()
+                });
             }
             if let Some(found) = good(&state) {
                 return Ok(found);
             }
         }
         self.last().ok_or_else(|| {
-            let text = "the projects are not read yet; a file system may not answer";
-            Failure::new(oms_core::types::FailureKind::Timeout, text)
+            Refusal::busy("the projects are not read yet; a file system may not answer")
         })
     }
 }
@@ -124,13 +131,13 @@ fn work(store: &Store, asked: &Receiver<()>, generation: &AtomicU64, to: &watch:
             continue;
         }
         let began = Instant::now();
-        to.send_modify(|s| (s.error, s.since) = (None, Some(began)));
+        to.send_modify(|s| s.since = Some(began));
         let read = read(store, &mut discovered, began, now);
         to.send_modify(|s| {
             s.since = None;
             match read {
                 Ok(new) => s.last = Some(Arc::new(new)),
-                Err(e) => s.error = Some(e),
+                Err(e) => s.error = Some((Instant::now(), e)),
             }
         });
     }

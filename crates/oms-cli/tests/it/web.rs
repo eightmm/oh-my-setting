@@ -802,6 +802,25 @@ fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
 }
 
 #[test]
+fn projects_that_cannot_be_read_now_are_not_unknown_ones() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 50, RunStatus::Succeeded));
+    // As another process that saves them.
+    let lock = fs::File::create(rig.home.join(STATE).join("projects.lock")).unwrap();
+    lock.lock().unwrap();
+    let web = Web::known(&rig);
+    let ask = || web.get("/api/v1/projects/p00000000");
+    eventually("it says why", || {
+        let got = ask();
+        assert_eq!(got.status, 503, "{}", got.body);
+        got.body.contains("saving the projects")
+    });
+    drop(lock);
+    eventually("they are read", || ask().status == 404);
+}
+
+#[test]
 fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
     let rig = Rig::new();
     rig.config(
