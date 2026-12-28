@@ -1439,7 +1439,9 @@ results are still to come only when 1,000 are kept). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless
 rejected. `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` what a start
-there keeps meanwhile and the files fetched from there, which nothing prunes, `machines/` how the last
+there keeps meanwhile and the files fetched from there, which nothing prunes, and for each run `ID.follow` (`remote/recover.rs`),
+which names the `host` and `root` it was started for and a digest of the `setup` and result rules, rewritten when the user
+attaches it under others and dropped with its record, `machines/` how the last
 connection to each went, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.

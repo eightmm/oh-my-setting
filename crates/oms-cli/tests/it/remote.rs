@@ -3217,6 +3217,202 @@ fn results_are_tried_for_a_month_and_given_up_after_nine_answers() {
     assert!(got.status.success() && all["tries"].is_null(), "{all}");
 }
 
+/// What a run was started for: its host, its root, and a digest of the rules.
+fn grant(rig: &Rig, id: &str) -> Value {
+    serde_json::from_str(&rig.read(&format!(".local/state/oms/remote/{id}.follow"))).unwrap()
+}
+
+#[test]
+fn a_machine_name_that_means_another_place_settles_no_run() {
+    let rig = rig();
+    let plain = rig.read(".config/oms/config.toml");
+    cluster(&rig);
+    let config = rig.read(".config/oms/config.toml");
+    slurm_in(&rig, "far-new");
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    let job = id(&sent);
+    set(&rig, "101", 1, "RUNNING");
+    let kept = rig.read(&format!(".local/state/oms/remote/{job}.follow"));
+    let state = |id: &str| run(&rig, id)["status"].clone();
+    // Each refuses before it connects, and says what to restore.
+    let refused = |id: &str, words: &[&str], text: &str| {
+        let before = connections(&rig);
+        let no = rig.cli(&[&["attach", id], words].concat());
+        assert!(!no.status.success() && err(&no).contains(text), "{no:?}");
+        assert_eq!(connections(&rig), before);
+    };
+    for (line, text) in [
+        (
+            "host = 'new'",
+            "started on lab (root ~), and lab means new (root ~) now",
+        ),
+        (
+            "root = '/else'",
+            "started on lab (root ~), and lab means lab (root /else) now",
+        ),
+    ] {
+        rig.config(&config.replacen("[machines.lab]", &format!("[machines.lab]\n{line}"), 1));
+        // Another core, which knows no other settings. The new cluster does not have the
+        // job, and would say so as often as it takes to believe it.
+        let before = connections(&rig);
+        let mut server = rig.serve();
+        for _ in 0..3 {
+            pause_over(&rig);
+            let ask = json!({"cwd": rig.repo, "refresh": true});
+            let shown = server.call("machines.status", ask).unwrap();
+            assert_eq!(shown["work"][0]["saved_only"], true, "{shown}");
+        }
+        let wait = json!({"id": job, "timeout_secs": 1, "until": "change"});
+        let no = server.call("agent.wait", wait).unwrap_err();
+        assert!(no.to_string().contains(text), "{no}");
+        assert_eq!(connections(&rig), before);
+        for words in [&["--every", "1"][..], &["--stop"], &["--get", "x"]] {
+            refused(&job, words, text);
+        }
+        assert_eq!(state(&job), "running");
+    }
+    assert_eq!(
+        rig.read(&format!(".local/state/oms/remote/{job}.follow")),
+        kept
+    );
+    rig.config(&config);
+    set(&rig, "101", 1, "COMPLETED");
+    let done = rig.cli(&["attach", &job, "--every", "1"]);
+    assert!(done.status.success(), "{done:?}");
+    assert_eq!(state(&job), "succeeded");
+
+    // A command whose start nobody heard of: elsewhere it would be made to be one that
+    // never began.
+    rig.config(&plain);
+    rig.put("far.cut", "40");
+    let mut dying = rig.command();
+    dying.args([
+        "on",
+        "lab",
+        "--",
+        "echo x >>~/times; until [ -e ~/go ]; do sleep 0.1; done",
+    ]);
+    let mut dying = dying.spawn().unwrap();
+    eventually("it runs", || rig.read("far/times") == "x\n");
+    dying.kill().unwrap();
+    dying.wait().unwrap();
+    let all = rig.json(&["machines"]);
+    let command = all["running"][0]["id"].as_str().unwrap();
+    assert_eq!(state(command), "starting");
+    rig.config(&plain.replace("lab.invalid", "new"));
+    let text = "started on lab.invalid (root ~), and lab means new (root ~) now";
+    refused(command, &[], text);
+    assert_eq!(state(command), "starting");
+    assert!(!rig.home.join("far-new/.oms-v2").exists());
+    rig.config(&plain);
+    rig.put("far/go", "");
+    assert!(rig.cli(&["attach", command]).status.success());
+    assert_eq!(rig.read("far/times"), "x\n");
+}
+
+#[test]
+fn what_a_run_was_started_for_is_kept_until_the_user_follows_it_elsewhere() {
+    let rig = rig();
+    reports(&rig);
+    let config = rig.read(".config/oms/config.toml");
+    let two = "echo 1 > ~/two; until [ -e ~/go ]; do sleep 0.1; done";
+    let mut on = rig.command();
+    on.args(["on", "lab", "--", two]);
+    let mut on = on.spawn().unwrap();
+    eventually("it runs", || rig.home.join("far/two").exists());
+    let live = rig.json(&["machines"])["running"][0]["id"].clone();
+    let live = live.as_str().unwrap();
+    let first = grant(&rig, live);
+    assert_eq!(
+        (&first["host"], &first["root"]),
+        (&json!("lab.invalid"), &json!("~"))
+    );
+    let path = rig
+        .home
+        .join(format!(".local/state/oms/remote/{live}.follow"));
+    let meta = || {
+        use std::os::unix::fs::MetadataExt;
+        let meta = path.metadata().unwrap();
+        (meta.mode() & 0o777, meta.ino())
+    };
+    let made = meta();
+    assert_eq!(made.0, 0o600);
+    on.kill().unwrap();
+    on.wait().unwrap();
+    // What changes nothing about following it leaves the file as it is. Other rules are
+    // taken over by whoever follows the run under them.
+    let attach = |id: &str| {
+        let mut attach = rig.command();
+        attach.args(["attach", id]);
+        let before = connections(&rig);
+        let mut attach = attach.spawn().unwrap();
+        eventually("it connects", || connections(&rig) > before);
+        attach.kill().unwrap();
+        attach.wait().unwrap();
+    };
+    rig.config(&config.replace("setup =", "notes = 'new'\nuntil = '2020-01-01'\nsetup ="));
+    attach(live);
+    assert_eq!(meta(), made);
+    rig.config(&config.replace("*.json", "*.csv"));
+    attach(live);
+    let second = grant(&rig, live);
+    assert_eq!(
+        (&second["host"], &second["root"]),
+        (&first["host"], &first["root"])
+    );
+    assert_ne!(second["policy"], first["policy"]);
+    assert_ne!(meta().1, made.1);
+    // One of an earlier version has none, and is followed as before.
+    fs::remove_file(&path).unwrap();
+    rig.config(&config);
+    attach(live);
+    assert_eq!(grant(&rig, live), first);
+    rig.put("far/go", "");
+
+    // One that has ended and owes something is not asked for at the new place, until the
+    // user follows it there. It is the same machine by another name.
+    let ended = id(&rig.cli(&["on", "lab", "--", "true"]));
+    assert_eq!(manifest(&rig, &ended)["collected"], "partial");
+    let whole = id(&rig.cli(&["on", "lab", "--", REPORT]));
+    assert_eq!(manifest(&rig, &whole)["collected"], "complete");
+    assert!(rig.cli(&["attach", live]).status.code().is_some());
+    symlink(rig.home.join("far"), rig.home.join("far-new")).unwrap();
+    rig.config(&config.replace("lab.invalid", "new"));
+    let mut server = rig.serve();
+    let mut status = || {
+        tried_ago(&rig, &ended, 301);
+        let before = connections(&rig);
+        let shown = server
+            .call("machines.status", json!({"cwd": rig.repo}))
+            .unwrap();
+        let saved = |id: &str| {
+            let work = shown["work"].as_array().unwrap();
+            let row = work.iter().find(|r| r["id"] == id).unwrap();
+            row["saved_only"] == true
+        };
+        (connections(&rig) - before, saved(&ended), saved(&whole))
+    };
+    // One that owes nothing is not asked for, so its place no longer matters.
+    assert_eq!(status(), (0, true, false));
+    let followed = rig.cli(&["attach", &ended]);
+    assert!(followed.status.success(), "{followed:?}");
+    assert_eq!(grant(&rig, &ended)["host"], "new");
+    assert_eq!(status(), (1, false, false));
+
+    // It goes with the record. Where it cannot be written, the run goes on all the same.
+    assert!(rig.cli(&["attach", &ended, "--forget"]).status.success());
+    let file = |id: &str| format!(".local/state/oms/remote/{id}.follow");
+    assert!(!rig.home.join(file(&ended)).exists());
+    let digest = oms_core::types::Instruction::digest("remote/request/key");
+    let next = format!("m{digest}");
+    fs::create_dir(rig.home.join(file(&next))).unwrap();
+    let words = ["on", "lab", "--request-id", "key", "--", REPORT];
+    let done = rig.cli(&words);
+    assert!(done.status.success(), "{done:?}");
+    let note = format!("nobody follows {next} once OMS ends: ");
+    assert!(err(&done).contains(&note), "{done:?}");
+}
+
 #[test]
 fn a_schedule_needs_the_requested_outcome_and_a_current_verified_artifact() {
     let rig = rig();

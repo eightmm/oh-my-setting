@@ -135,6 +135,15 @@ runs show saved state only. Review the new settings before reloading OMS. This d
 restart workers, reload their provider policy or change existing grants. When adding the
 first machine, reload Pi to expose the tool if it was hidden at startup.
 
+Keep a machine's `host` and `root` as they are while something runs there. A run
+belongs to the ones it was started with. Under others OMS asks nobody about it, as a
+machine that does not know it would call it lost: it keeps its last state, and `attach`,
+`--stop` and `--get` say what to restore. This holds also when only the `ssh` alias of
+the same machine was renamed. Once a run has ended, `attach ID` fetches what is still
+owed from the new place. OMS does not see that an alias in `~/.ssh/config` now leads
+elsewhere; `tailscale` names the device itself. Runs started by an OMS without this
+check are protected once you `attach` them.
+
 If status fails, the HUD labels previously seen live jobs `saved only` and retries.
 A job pinned to a Tailscale device stays unverified if you remove `tailscale`.
 Restore its original stable device ID only after confirming the machine. Reloading

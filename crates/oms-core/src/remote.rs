@@ -23,6 +23,7 @@ pub mod facts;
 mod fetch;
 mod preflight;
 mod records;
+mod recover;
 mod related;
 pub mod storage;
 mod transport;
@@ -851,6 +852,7 @@ pub async fn start(
     drop(claim);
     prune(store);
     let link = Link::new(store, asked.machine, machine);
+    recover::grant(&link, cfg, &record, on);
     let done = follow(
         &link,
         &mut record,
@@ -867,7 +869,7 @@ pub async fn start(
     if let Some(limits) = machine.submit.as_ref().filter(|_| asked.submit) {
         vet(&link, &mut record, limits, Some(asked.cwd)).await?;
     } else {
-        finish(&link, &record, true, true, on).await;
+        finish(&link, cfg, &record, true, true, on).await;
     }
     Ok(record)
 }
@@ -877,12 +879,16 @@ pub async fn start(
 /// user, `sure` whether that was of its last run.
 async fn finish(
     link: &Link<'_>,
+    cfg: &Config,
     record: &Record,
     shown: bool,
     sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
 ) {
-    if matches!(collect(link, record, sure, on).await, Ok(true)) && shown && sure {
+    if !matches!(collect(link, record, sure, on).await, Ok(true)) {
+        // Where it was followed to its end is where the rest is.
+        recover::grant(link, cfg, record, on);
+    } else if shown && sure {
         seen(link.store, record);
     }
 }
@@ -1224,13 +1230,16 @@ pub async fn attach(
     let link = Link::new(store, &name, machine);
     machines::same_device(store, &name, machine).await?;
     link.held(&record)?;
+    if record.live() {
+        recover::grant(&link, cfg, &record, on);
+    }
     let Some(slurm) = &record.slurm else {
         let done = follow(&link, &mut record, None, PATIENCE, on).await;
         // One read again is no newer for it.
         record.seen_at = ended.unwrap_or(record.seen_at);
         save(store, &record)?;
         done?;
-        finish(&link, &record, true, true, on).await;
+        finish(&link, cfg, &record, true, true, on).await;
         return Ok(record);
     };
     if slurm.job.is_none() || (record.live() && slurm.held) {
@@ -1239,7 +1248,7 @@ pub async fn attach(
     let sure = again(&link, &mut record, on).await?;
     on(Event::About(&record));
     let shown = outlast(&link, &mut record, every.into(), on).await?;
-    finish(&link, &record, shown, sure, on).await;
+    finish(&link, cfg, &record, shown, sure, on).await;
     Ok(record)
 }
 
