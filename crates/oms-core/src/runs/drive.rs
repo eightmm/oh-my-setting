@@ -147,8 +147,10 @@ impl Manager {
             }
             drop(input.files);
             let diff = input.text;
+            let no_diff = review && diff.is_none();
             let prompt =
                 prompt(&req, diff.as_deref(), resume.is_some(), grouped, &story) + &context;
+            drop(diff);
             let total = plan.choices.len();
             let stay = self.cfg.billing.on_quota_exhausted == OnExhausted::Stop;
             for at in 0..total {
@@ -389,7 +391,7 @@ impl Manager {
                     if !input.scope.is_empty() {
                         run.route.push(input.scope.clone());
                     }
-                    if review && diff.is_none() {
+                    if no_diff {
                         run.route
                             .push("no diff attached: nothing has changed".into());
                     }
@@ -413,10 +415,6 @@ impl Manager {
                             run: Box::new(began),
                         })
                         .await;
-                }
-                let mut prompt = prompt.clone();
-                for text in lock(&self.live).get(id).iter().flat_map(|l| &l.added) {
-                    prompt.push_str(&format!("\n\n{text}"));
                 }
                 let call = Call {
                     id,
