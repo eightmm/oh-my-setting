@@ -87,6 +87,43 @@ fn every_method_and_notification_keeps_its_contract() {
     let secret = json!({"cwd": cwd, "scope": "user", "kind": "fact", "content": secret, "source": "inferred"});
     let refused = c.call("memory.save", secret).unwrap_err();
     assert!(refused["message"].as_str().unwrap().contains("credential"));
+    for (params, expected_code, needle) in [
+        (
+            json!({"scope": "project", "kind": "fact", "content": "n", "source": "inferred"}),
+            -32602,
+            "string",
+        ),
+        (
+            json!({"cwd": cwd, "scope": "project", "kind": "fact", "content": "n", "source": "inferred", "related_run": "r1"}),
+            -32602,
+            "both related_run and session",
+        ),
+        (
+            json!({"cwd": cwd, "scope": "project", "kind": "fact", "content": "n", "source": "inferred", "session": "s1"}),
+            -32602,
+            "both related_run and session",
+        ),
+        (
+            json!({"cwd": cwd, "scope": "project", "kind": "fact", "content": "n", "source": "inferred", "commit": "abc"}),
+            -32602,
+            "unknown field",
+        ),
+    ] {
+        let err = c.call("memory.save", params).unwrap_err();
+        assert_eq!(err["code"], expected_code, "{err}");
+        assert!(err["message"].as_str().unwrap().contains(needle), "{err}");
+    }
+    let missing_sched = c
+        .call("schedule.list", json!({"id": "no-such-schedule"}))
+        .unwrap_err();
+    assert_eq!(missing_sched["code"], -32000, "{missing_sched}");
+    assert!(
+        missing_sched["message"]
+            .as_str()
+            .unwrap()
+            .contains("no schedule `no-such-schedule`"),
+        "{missing_sched}"
+    );
     let note = json!({"cwd": cwd, "id": note["entry"]["id"]});
     let scheduled = json!({"session": "s1", "cwd": cwd, "in_minutes": 5, "remind": "look"});
     let scheduled = c.call("schedule.set", scheduled).unwrap();
