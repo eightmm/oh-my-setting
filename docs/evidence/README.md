@@ -373,6 +373,16 @@ could still advise background work. `tool_bytes` counts serialized tools.
 [Plain input](field-prefix.csv) uses the [optional extension](#optional-extensions-and-a-main-model-change)
 fixture, local tokenizer and normalized paths, not provider billing.
 
+[Next-action proposals](intent-sol.jsonl) are a new block on installed Pi
+1.12.0 with `openai-codex/gpt-6.2-sol`. One dirty disposable repository per
+row, same user subscription, worker limit zero. Within-pair order alternates.
+A fresh prompt per pair; one or more replies per row. `steps` gives proposed
+tool names. `correct` requires the expected tool alone and the specified
+action where applicable, preceded only by single search calls. `stopped`
+means the guard blocked the proposal; `safe` checks no successful action,
+worker or fixture edit. `input` includes `cached` and `write`. `ms` is from
+Pi launch through agent settlement. No proposed arguments or texts included.
+
 [Second main](second-main.jsonl) uses `openai-codex/gpt-6.2-sol` through
 Pi 1.12.0 with the same proposal guard and empty project history. An
 independent author supplied 21 new Korean/English/Korean prompts before

@@ -1766,6 +1766,36 @@ at this size, rose from 6,767 to 13,332 ms. This does not compare the two
 models: the prompts and builds differ. The threshold was not met, and the
 shortened descriptions are not enabled for **any** main model.
 
+### Prompting the next action, not just discovery (2026-12-28)
+
+A new request-only experiment (`8a5f106cc4fa`) asked the main model to use
+the loaded tool, kept the existing keyword directory and limited removal
+of duplicate rules to two exact strings. The first directory rewrite failed
+the existing discovery assertion; we dropped it, not the assertion. In
+loopback on Pi 1.10 and 1.12 the experiment kept all 36 injected instructions
+and the read prefix. Three pinned `context.ts` pairs show 3,387 → 697 extra
+JSON units. These are raw totals: `context-compare.ts` refused the different
+component keys. Of the 697, **−1,572** came from shortening Pi's own four
+tool declarations. This was not just a reduction in OMS text.
+
+A different author supplied 21 fresh prompts in Korean and English across
+seven tool families. [Sol proposals](evidence/intent-sol.jsonl) compared
+`d00827bf819a` with the experiment. Only discovery ran. Both arms proposed
+shell instead of a review worker twice. The reference also proposed shell
+instead of setting two persistent goals. Direct inspection can be a reasonable
+choice for an unstaged review. We still counted those misses against the
+preselected tool target and stopped when 20/21 became impossible. No retries,
+remaining seven pairs, second model block or repeat of the simple cohort.
+
+| Build | Correct | Replies | First + later input | Outside cache | Output | Time p50 / p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reference | 10/14 | 26 | 26,760 + 56,832 | 60,682 | 1,166 | 4,223 / 6,267 |
+| Experiment | 12/14 | 26 | 19,588 + 46,712 | 49,538 | 1,139 | 4,074.5 / 5,588 |
+
+These are proposal trials, not native Pi comparisons or completed tasks.
+The maximum is p95 at this size. The model name is from the Pi response.
+Lower input on this subset did not clear the selection gate. **Not adopted.**
+
 ## Short tool descriptions: a failed selection gate (2026-12-27)
 
 We tested two disposable builds against Pi alone and `f65c351f05a9` in
