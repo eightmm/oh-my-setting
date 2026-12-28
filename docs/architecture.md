@@ -1278,6 +1278,46 @@ with `about: "projects"` gives the model anonymous counts and activity ages for 
 projects. Names, paths, run IDs and sessions stay in the Hub. Enter in the tab lists that project's runs (`agent.list` with `cwd`). The HUD
 asks once a minute, as it reads Git.
 
+### Which project a run belongs to
+
+The view above goes by paths and by the last week. `oms projects list` and its other verbs
+go by `projects.json` (`projects/registry.rs`), where a project keeps one random id. The
+view of the week, the RPC and the Hub neither read nor write that file.
+
+Projects are found in what OMS keeps anyway: run records, goals, change lists and open
+sessions. No directory is searched, OMS's own copies are left out, and so is a directory
+below the temporary one that is gone. The file is written when something new was found, and
+for a later use at most once an hour.
+
+A path belongs to the project that was there at the time:
+
+1. A place that a project left counts for it until it left, also inside another repository
+   or where another clone is now.
+2. Else a directory that is there belongs to its main worktree.
+3. One that is gone belongs to the longest known root or linked worktree above it. So the
+   runs of a removed worktree stay with their project.
+
+A remote job goes by the key of its Git directory in the same way, and then by that
+directory's path. Until that repository is seen here its project has no root.
+
+**Relink** (`oms projects relink WHICH DIR`) is how a project moves. OMS does not guess it,
+except that it follows a link left at the old place. The old place is refused while the same Git
+directory (by its inode) is still there: a copy is a project of its own. If another
+repository is there by now, that one's creation time divides the runs. Where DIR already
+is a project, for example since a run after the move, the two are not merged: that one is
+kept whole but not listed, and is back when the first one is relinked elsewhere. A mistaken
+relink can be put right as long as nothing ran at the wrong place, or that place has a project
+of its own. Notes, change history, benchmarks, schedules, `[projects.NAME]` settings and the
+copies on machines do not follow a move, and an old patch is still bound to its checkout.
+
+Whether a directory is there is asked each time. `gone` means that its disk is mounted and
+the directory is not on it; a disk that is not mounted or refuses is `unreachable`, and one
+that gives no answer within two seconds is `unknown`, without holding up the others.
+
+Old records are pruned, so a project may have been used in runs that nobody can see any
+more. If the oldest record left is younger than the last look at them, that time is kept,
+and `--unused` lists only projects that were certainly not used after it.
+
 ## GitHub
 
 `github.rs` asks one question through your own `gh`, which keeps the login to itself:
@@ -1426,6 +1466,12 @@ there keeps meanwhile and the files fetched from there, which nothing prunes, `m
 connection to each went, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.
+
+`projects.json` holds the projects with the id, name, pin and places of each
+([Projects](#which-project-a-run-belongs-to)): at most 1,000, each with up to 32 linked
+worktrees and 8 former places. A new one then takes the place of one whose directory and
+records are gone and that has neither pin nor name. A file that cannot be read, or of a later
+schema, is refused and left as it is.
 
 `memory/entries.jsonl` holds the notes the user asked to keep ([Memory](#memory)),
 `schedules/` the work asked for later ([Schedules](#schedules)).
