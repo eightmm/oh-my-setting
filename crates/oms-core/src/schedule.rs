@@ -3,7 +3,8 @@
 //! time fires once, whoever looks first. The core of an open Pi looks while it
 //! runs; agent work is started only by `oms schedule tick`, which a transient
 //! systemd user timer runs, or the core starts apart from itself where there is
-//! no systemd: that work goes on when Pi quits. A fire starts work only through
+//! no systemd: that work goes on when Pi quits. The same tick looks at what the user started
+//! on other computers. A fire starts work only through
 //! `agent.run`'s own path, with its checks and never paid. What an event said
 //! is never part of that work.
 
@@ -830,12 +831,13 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
         // it as work came; where it cannot, hands what is due to a tick.
         let work = all.iter().any(|s| s.state == State::Active && s.agent());
         let kept = store.clone();
-        if work
-            && blocking(move || Ok(arm(&kept)))
-                .await
-                .ok()
-                .flatten()
-                .is_some()
+        let refused = blocking(move || {
+            // Also for remote runs, so that a Pi that closes need not do anything for them.
+            let work = work || crate::remote::next(&kept).is_some();
+            Ok(work.then(|| arm(&kept)).flatten())
+        });
+        if refused.await.ok().flatten().is_some()
+            && work
             && ready
             && let Err(e) = hand_over()
         {

@@ -100,6 +100,11 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             if json {
                 let mut all = serde_json::json!(got.manifest);
                 all["path"] = serde_json::json!(got.directory);
+                // Kept for later: how often OMS tried by itself, and what the run's record says.
+                if let Some(all) = all.as_object_mut() {
+                    all.remove("tries");
+                    all.remove("provenance");
+                }
                 say!("{all:#}");
             } else {
                 say!("{}", got.directory.display());

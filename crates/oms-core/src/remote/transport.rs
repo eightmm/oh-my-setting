@@ -1,6 +1,6 @@
 //! SSH framing, connection outcomes and the wire protocol shared by remote commands.
 
-use super::{Link, MOST_TEXT, Progress, fresh, sh};
+use super::{Link, MOST_TEXT, Progress, fresh, recover::moved, sh};
 use crate::{
     config::{Config, Machine, Paths},
     machines::{self, State},
@@ -160,8 +160,12 @@ impl<'a> Link<'a> {
         machines::device(self.store, self.name, self.machine.tailscale.as_ref()?)
     }
 
-    /// Whether the machine is still the device that this ran on, as far as is known.
+    /// Whether the machine is still the place that this ran on, as far as is known.
     pub(crate) fn holds(&self, record: &super::Record) -> bool {
+        self.same_device(record) && moved(self, record).is_none()
+    }
+
+    pub(super) fn same_device(&self, record: &super::Record) -> bool {
         let Some(then) = record.device.as_ref() else {
             return true;
         };
@@ -172,12 +176,22 @@ impl<'a> Link<'a> {
         self.device().as_ref().unwrap_or(wanted) == then
     }
 
-    /// Refuses what is about a run on the device that had this machine's name before.
+    /// Refuses what is about a run on the device that had this machine's name before, or
+    /// about one that lives where the name led then. One that has ended loses nothing by
+    /// being asked for elsewhere.
     pub(super) fn held(&self, record: &super::Record) -> Result<()> {
-        if self.holds(record) {
-            return Ok(());
-        }
         let (id, name) = (&record.id, self.name);
+        if self.same_device(record) {
+            let Some((host, root)) = moved(self, record).filter(|_| record.live()) else {
+                return Ok(());
+            };
+            return Err(Failure::invalid(format!(
+                "{id} was started on {host} (root {root}), and {name} means {} (root {}) now; \
+                 restore that until it has ended, or `oms attach {id} --forget` drops its record",
+                self.machine.host(name),
+                self.machine.root
+            )));
+        }
         let then = record.device.as_deref().unwrap_or_default();
         if self.machine.tailscale.is_none() {
             return Err(Failure::invalid(format!(

@@ -1465,7 +1465,14 @@ output and exit code to files; `on` follows those files.
 `slurm.rs` reads the programs' own fields with a separator no name contains, and counts a line
 it cannot read as unknown. Jobs are known by machine and number. What a look finds is kept in
 the run's record, so every display shows the last known state and its age. All sessions share one
-look per machine (`cache.rs`).
+look per machine (`cache.rs`). A fetch of results that finds no answer there counts as a failed look, so all of them
+keep to one pause. The manifest beside the results counts in `tries` how often the machine answered a fetch that
+nobody asked for; its file time is when the last one was made. Its `provenance` repeats what the run's record says of
+checkout, job, commit, dataset, command, intent, times and exit code, as the record may be pruned; nothing decides by it. With no Pi open `oms schedule tick` looks
+(`remote/recover.rs`, [Schedules](#schedules)), by the same `tend` as an open Pi: one look for all runs of a machine, then
+their results one after the other. In a tick it finds at most the number of an unclear submission, and releases, cancels
+and submits nothing. Where the state directory cannot be written, as on a full disk, a tick asks nobody, as it would ask again 30 seconds later. A look that got an answer without news of a run does not move `seen_at`. A fetched file is synced to disk before its rename, and
+its directory before the manifest says that it is here.
 
 ## State
 
@@ -1490,8 +1497,11 @@ results are still to come only when 1,000 are kept). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless
 rejected. `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` what a start
-there keeps meanwhile and the files fetched from there, which nothing prunes, `machines/` how the last
-connection to each went, `web/` the logins of [`oms web`](web.md) and the log of what they did, `bench/` one file per project with the last 1000 measured numbers
+ there keeps meanwhile and the files fetched from there, which nothing prunes, and for each run `ID.follow` (`remote/recover.rs`),
+ which names the `host` and `root` it was started for and a digest of the `setup` and result rules, rewritten when the user
+ attaches it under others and dropped with its record or once the run is settled. Without it no tick asks for the run, nor
+ while a client that follows a command holds its lock; `machines/` how the last
+ connection to each went, `web/` the logins of [`oms web`](web.md) and the log of what they did, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.
 
@@ -1660,8 +1670,8 @@ and that the code, the config and the user's words win.
 
 On Linux `oms schedule startup` installs a user-owned systemd oneshot and
 a link under `default.target.wants`. The next user manager start rearms
-the existing transient timer only for active agent work in that same
-state directory. It runs at login, or at boot when linger is already on.
+the existing transient timer only for active agent work and followed remote
+runs in that same state directory. It runs at login, or at boot when linger is already on.
 Check with `loginctl show-user "$USER" -p Linger`. OMS never changes linger.
 Install with the stable OMS executable in the intended XDG environment.
 The unit contains no environment or approvals. The normal tick still checks
@@ -1786,7 +1796,9 @@ Who looks:
 
 - The core of each open Pi, every 30 seconds or at the next due time. It fires reminders and
   records how earlier fires went, but starts no agent work: its runs would end with Pi.
-- `oms schedule tick` starts the agent work. While some is scheduled, the core arms a
+- `oms schedule tick` starts the agent work and looks at [remote runs](machines.md#when-nobody-looks) that are due, neither
+  waiting for the other. A round of looks begins once the last one is over, so a long transfer from one machine holds up
+  the looks at the others. While there is any of both, the core, `oms on` and `oms attach` arm a
   transient systemd user timer, `oms-v2-schedule-<hash of the state directory>`, with
   `--collect`, which runs the tick 30 seconds after the last one ended. Nothing is installed:
   systemd forgets it at a reboot, and at logout unless the user lingers; the next core arms it
@@ -1797,15 +1809,16 @@ Who looks:
   own environment or the proxy settings for direct handovers. One tick owns dispatch.
   It keeps waiting through a wake-up even if a worker's terminal status is already
   visible: the event log can still be retrying a write. After its workers finish it
-  checks the book again and stops the timer once no agent work is scheduled. With nothing due it ends before it reads a
-  config, a login or GitHub; it stops the timer under the book's lock. Whether the timer runs
+  checks the book again and stops the timer once no agent work is scheduled and no remote run is followed. With nothing
+  due it ends before it reads a login or GitHub, and reads no more of the settings than the machines; it stops the timer
+  under the book's lock, which whoever arms it takes to see whether it runs. Whether the timer runs
   is asked of `systemctl --user is-active` each time, and an open Pi's core arms it again
-  while agent work is scheduled, after a logout, a stop by hand or a tick that stopped it as
+  while there is such work, after a logout, a stop by hand or a tick that stopped it as
   work came. The program it runs is the installed one, also after an update replaced it.
 - Without systemd (macOS, WSL without it) the core starts the tick itself only once an
   event is ready or work is due, in a process group of its own, so that the run goes on
   after Pi quits. Agent schedules then fire only while
-  some Pi is open, as `list` says.
+  some Pi is open, as `list` says. No tick is started for remote runs there: an open Pi looks at those of its project.
 
 A fire is told to the session that set it as "Reminder set earlier in this session:" with its
 words quoted, line by line, as data; a run's or check's note comes quoted the same way. It
@@ -1827,7 +1840,7 @@ that has not begun, such as one waiting for a reset, also when the process that 
 ended; a run at work goes on. If the cancel of that run cannot be saved, or its record cannot
 be read, the schedule is cancelled all the same, and the reply is an error that names the run:
 it may still start until it is cancelled by its run ID. `oms schedule`
-prints them as JSON; `oms schedule cancel ID` ends one.
+prints them as JSON, with the remote runs that are followed under `remote`; `oms schedule cancel ID` ends one.
 
 Not yet: shell commands as actions, and "GPU free", "machine back" and benchmark-regression
 triggers, which need readings OMS does not keep.

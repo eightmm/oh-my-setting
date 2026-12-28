@@ -108,7 +108,8 @@ Ask in plain words; the agent finds and uses the right tool itself:
 - "Remind me when CI finishes" or "Check CI every morning": Pi asks for approval
   before [scheduling](architecture.md#schedules) recurring reminders or agent work.
   On Linux, `oms schedule startup` opts into restoring pending agent schedules
-  when your systemd user manager next starts. Remove with `oms schedule startup --remove`.
+  and the following of [remote runs](machines.md#when-nobody-looks) when your systemd user manager next starts.
+  At boot that needs linger, and for remote runs a key that works without your login's agent. Remove with `oms schedule startup --remove`.
   Ask Pi what survives a disconnect or reboot to see the current timer and reconnect options.
 - "How is everything going?": repository, checks and pull request, agents, limits and context use.
 - "Push this and fix it if CI fails", "handle the review remarks when they come": it waits in
@@ -200,7 +201,7 @@ oms run --dry-run --candidates --preference local-only x  # inspect loopback cho
 oms cli codex-work login                         # a provider's own CLI, as one of your accounts
 oms agents                                       # recent runs and their IDs
 oms result ID --patch                            # inspect a worker's patch
-oms schedule                                     # list work scheduled in Pi
+oms schedule                                     # list work scheduled in Pi, and remote runs that are followed
 oms status --usage --days 30 --by login           # group by provider, login, model, route or action
 oms result ID --recheck 'cargo test'             # isolated check on the current files plus the patch
 oms ci                                           # waits for GitHub's checks of this commit
