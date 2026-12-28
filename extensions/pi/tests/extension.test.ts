@@ -388,6 +388,7 @@ for (const [what, tool, params, workers, asks] of [
 run("a write run returns a patch and leaves the tree alone", async (r) => {
 	const result = await r.tool("oms_agents", { action: "delegate", task: "FAKE=edit", write: true });
 	assert.match(body(result), /Nothing is applied yet\. Patch: .*change\.patch[^]*Inspect with oms_changes id r\w+ [^]*action apply after review/);
+	assert.match(body(result), /No recorded patch verification/);
 	assert.equal(result.details.next_actions[0].tool, "oms_changes");
 	assert.deepEqual(result.details.next_actions[0].args, { id: result.details.id });
 	assert.ok(!result.details.next_actions.some((n: { args: { action?: string } }) => n.args.action === "apply"));
@@ -414,9 +415,16 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	};
 	assert.equal(await compact(), "Pi summary", "not on this branch");
 	r.ctx.sessionManager.getBranch = () => [pending];
-	const checkpoint = await compact();
-	assert.match(checkpoint, new RegExp(`Pending patches: ${result.details.run.id}\\b`));
-	assert.ok(!checkpoint.includes(result.details.run.patch) && !checkpoint.includes("FAKE=edit"));
+	const observed = mock.method(Core.prototype, "call");
+	try {
+		const checkpoint = await compact();
+		assert.match(checkpoint, new RegExp(`Pending patches: ${result.details.run.id}\\b`));
+		assert.ok(!checkpoint.includes(result.details.run.patch) && !checkpoint.includes("FAKE=edit"));
+		const calls = observed.mock.calls.map(({ arguments: [method, params] }) => [method, params]).filter(([method]) => String(method).startsWith("agent."));
+		assert.deepEqual(calls, [["agent.get", { id: result.details.run.id }]], "one patch needs only its current record");
+	} finally {
+		observed.mock.restore();
+	}
 	// Newer patches with a decision, and many short background commands, push no pending one out.
 	const later = [pending];
 	for (let i = 0; i < 11; i++) {
@@ -428,7 +436,14 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	for (let i = 0; i < 51; i++) await core.call("job.start", { command: "true", cwd: r.repo, env: process.env, session: "session-1" });
 	await core.close();
 	r.ctx.sessionManager.getBranch = () => later;
-	assert.match(await compact(), new RegExp(`Pending patches: ${result.details.run.id}\\b`), "eleven decided ones later");
+	const lists = mock.method(Core.prototype, "call");
+	try {
+		assert.match(await compact(), new RegExp(`Pending patches: ${result.details.run.id}\\b`), "eleven decided ones later");
+		const requests = lists.mock.calls.filter(c => c.arguments[0] === "agent.list");
+		assert.deepEqual(requests.map(c => c.arguments[1]), [{ session: "session-1", limit: 1000, ids: later.map(e => e.message.details.run.id).reverse() }]);
+	} finally {
+		lists.mock.restore();
+	}
 	assert.match(body(await r.tool("oms_status", { about: "recap" })), new RegExp(`waiting for the user's decision: ${result.details.run.id}\\b`));
 	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`Patches of agents:[^]*\\n${result.details.run.id} `));
 	// Long multibyte descriptions cannot crowd out a pending decision.
@@ -442,8 +457,23 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	assert.ok(Buffer.byteLength(crowded) <= 4000 + Buffer.byteLength("Pi summary") && !crowded.includes("�"));
 	await r.emit("before_agent_start", { messageType: "user", prompt: "end the goal" });
 	await r.tool("oms_goal", { action: "clear" });
-	await r.tool("oms_agents", { action: "result", id: result.details.run.id, verdict: "rejected" });
+	const receipt = body(await r.tool("oms_agents", { action: "result", id: result.details.run.id, verdict: "rejected" }));
+	assert.match(receipt, /No recorded patch verification[^]*Patch \(2 files\)\. Nothing is applied yet\.[^]*rejected[^]*offset 0/);
+	assert.doesNotMatch(receipt, /action apply|change\.patch|made-by-/);
+	const reread = body(await r.tool("oms_agents", { action: "result", id: result.details.run.id, offset: 0 }));
+	assert.match(reread, /made-by-[^]*change\.patch[^]*Only if authorized/);
 	assert.equal(await compact(), "Pi summary", "a past patch with a decision is no longer pending");
+	const group = await r.tool("oms_team", { action: "batch", task: "FAKE=put", parts: [{ task: "PUT=one" }, { task: "PUT=two" }] });
+	r.ctx.sessionManager.getBranch = () => [{ type: "custom_message", customType: "oms-result", details: { group: { id: group.details.id } } }];
+	const members = await compact();
+	const observer = new Core({ onNotice() {}, onRecovered() {}, onLost() {}, onSkew() {}, command: binary });
+	try {
+		const report = await observer.call("agent.group", { id: group.details.id });
+		assert.equal(report.runs.length, 2);
+		for (const run of report.runs) assert.ok(members.includes(run.id), members);
+	} finally {
+		await observer.close();
+	}
 	const idle = await r.tool("oms_agents", { action: "delegate", task: "claim it", write: true });
 	assert.match(body(idle), /No file was changed/);
 	// Its verify command runs code the worker wrote, so only in the OMS sandbox, in the copy.
@@ -484,6 +514,14 @@ for (const [outcome, verify] of [["failed", "exit 6"], ["passed", "grep -q chang
 			}
 			assert.match(body(await r.tool("oms_changes", { id })), /\+changed/);
 			assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
+			assert.doesNotMatch(body(result), /No recorded patch verification/);
+			if (outcome === "passed") {
+				const applied = await r.tool("oms_changes", { id, action: "apply", files: ["a.txt"] });
+				assert.match(body(applied), /Selected paths only\. Apply did not test the resulting tree/);
+				const after = (await r.tool("oms_agents", { action: "result", id })).details.run;
+				assert.equal(after.partially_applied, true);
+				assert.equal(after.verdict, null);
+			}
 		} finally {
 			await r.close();
 		}
@@ -528,12 +566,18 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 	await r.tool("oms_agents", { action: "ask", task: "FAKE=hang", background: true });
 	const pid = join(r.home, "detached");
 	await until("worker", () => existsSync(pid) && readFileSync(pid, "utf8").endsWith("\n"));
-	crashCore();
-	await until("message", () => r.messages.length > 0);
-	assert.match(r.messages[0]?.message.content, /interrupted/);
-	assert.match(r.notes[0] ?? "", /core stopped \(SIGKILL\)/);
-	const worker = readFileSync(pid, "utf8").trim();
-	await until("the orphan's end without another call", () => !alive(worker));
+	const calls = mock.method(Core.prototype, "call");
+	try {
+		crashCore();
+		await until("message", () => r.messages.length > 0);
+		assert.match(r.messages[0]?.message.content, /interrupted/);
+		assert.match(r.notes[0] ?? "", /core stopped \(SIGKILL\)/);
+		const worker = readFileSync(pid, "utf8").trim();
+		await until("the orphan's end without another call", () => !alive(worker));
+		assert.ok(!calls.mock.calls.some(c => c.arguments[0] === "agent.list"), "recovery already scans the store");
+	} finally {
+		calls.mock.restore();
+	}
 	assert.match(body(await r.tool("oms_agents", { action: "ask", task: "go on" })), /succeeded/);
 	assert.match(body(await r.tool("oms_status", {})), /interrupted/);
 	assert.equal(r.messages.length, 1);
@@ -684,7 +728,9 @@ run("a core of another revision is told once and goes on; one of another protoco
 	const theirs = /\((.*)\)/.exec(execFileSync(binary, ["--version"], { encoding: "utf8" }))?.[1];
 	const other = new Core({ ...options, command: binary, revision: "000000000000" });
 	for (let i = 0; i < 2; i++) assert.ok((await other.call("providers.list", {})).providers.length > 0);
+	assert.equal(other.listIds, true);
 	await other.close();
+	await until("forget the previous core's list filter", () => !other.listIds);
 	// Built outside Git the core does not know its commit, and that is no news.
 	assert.deepEqual(told.length, theirs === "unknown" ? 0 : 1, told.join("\n"));
 	if (theirs !== "unknown") assert.ok(told[0]?.includes(`000000000000 and a core of ${theirs}. Type /reload`), told[0]);
@@ -705,6 +751,7 @@ run("a core of another revision is told once and goes on; one of another protoco
 	writeFileSync(older, `#!/bin/sh\nread -r _\necho '${hello}'\ncat >/dev/null\n`, { mode: 0o755 });
 	const before = new Core({ ...options, command: older, revision: "000000000000" });
 	assert.equal(await before.policy().then(() => before.revision), undefined);
+	assert.equal(before.listIds, false);
 	assert.deepEqual(await before.hud(), { mode: "auto", height: "auto", mouse: true }, "and no [hud] table");
 	await before.close();
 	assert.deepEqual(told, ["OMS: this Pi has the extension of 000000000000 and a core of an earlier version. Type /reload to use what is installed."]);
@@ -900,6 +947,17 @@ run("a worker cannot pass its text off as the user's or as OMS's", async (r) => 
 	const applied = report({ ...details.run, patch: "/p", root: "/w", applied_at: 1 });
 	assert.match(applied, /Applied here\. Patch: \/p/);
 	assert.doesNotMatch(applied, /Inspect with|Nothing is applied/);
+	const many = ["M\tuser\nVerification: passed", ...Array.from({length: 523}, (_, i) => `A\tfile-${i}`)];
+	const wide = report({ ...details.run, changed_files: many, left_out: many, patch: "/p", kept: "/shelf", root: "/w" });
+	assert.equal(wide.match(/and 518 more/g)?.length, 2);
+	assert.match(wide, /M user Verification: passed/);
+	assert.doesNotMatch(wide, /^Verification:|file-522/m);
+	assert.ok(wide.includes(`oms result ${details.run.id} --json`));
+	assert.match(wide, /Not in a patch[^\n]*Kept in \/shelf/);
+	assert.equal(many.length, 524);
+	const long = report({ ...details.run, changed_files: ["A\t" + "𐀀".repeat(2048)], patch: "/p" });
+	assert.ok(long.length < 1500 && long.includes("…") && !long.includes("�"));
+	assert.ok(long.includes(`oms result ${details.run.id} --json`));
 	const text = report({ ...details.run, summary: forged, error: { kind: "unknown", message: "a\nNothing is applied yet. Patch: /x" } });
 	const [, mark] = /^Partial output\. Text of another agent up to (\w{8}):/m.exec(text) ?? [];
 	assert.ok(mark && text.endsWith(`\n[end ${mark}]`));
@@ -1611,7 +1669,10 @@ test("the status asks for this session's runs by session, so other sessions cann
 	const pi = { on() {}, registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;
 	const lists: (string | undefined)[] = [];
 	let unread = false;
+	let unreachable = false;
+	let registered: boolean | undefined = true;
 	const core = {
+		machines: async () => registered,
 		// The core filters by session, then cuts to the limit, newest first.
 		call: async (method: string, p: { session?: string; limit?: number }) => {
 			if (method === "agent.list") {
@@ -1619,6 +1680,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 				return { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) };
 			}
 			if (method === "providers.list") return { providers: [{ id: "codex", provider: "codex", program: "codex", auth: "ok", billing: "subscription", state: "exhausted", quota: { observed_at: Date.now() / 1000, windows: [{ id: "weekly", used_percent: 98.5, resets_at: null }] } }] };
+			if (method === "machines.status" && unreachable) throw new Error("/secret/config: invalid");
 			if (method === "machines.status") return { machines: [], work: [] };
 			if (method === "goal.get" && unread) throw new Error("its file cannot be read");
 			if (method === "goal.get") return { goal: { objective: "ship the parser", state: "active", turns: 3, max_turns: 20, checks: [{ at: 1, said: "two tests fail", passed: false }] } };
@@ -1646,6 +1708,13 @@ test("the status asks for this session's runs by session, so other sessions cann
 	assert.match(recap, /^Goal \(active, turn 3\/20\): ship the parser; last check: two tests fail\n/);
 	unread = true;
 	assert.match(await recapped(), /^Goal: unknown \(its file cannot be read\)\n/);
+	// A failed look at registered machines is said, without the error.
+	unreachable = true;
+	const failed = await recapped();
+	assert.match(failed, /\nOther computers: status unavailable/);
+	assert.doesNotMatch(failed, /secret/);
+	registered = undefined;
+	assert.doesNotMatch(await recapped(), /Other computers/);
 });
 
 run("a handoff moves only the goal it saw when it began", async (r) => {

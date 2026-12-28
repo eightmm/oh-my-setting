@@ -1,0 +1,15 @@
+source,case,fake_ssh,report_restored,fires
+2808104776fd,allow,1,true,1
+2808104776fd,removed,1,true,1
+2808104776fd,disabled,1,true,1
+2808104776fd,moved,1,true,1
+2808104776fd,invalid,1,true,1
+2808104776fd,results,1,true,1
+2808104776fd,unrelated,1,true,1
+89ec876d6,allow,1,true,1
+89ec876d6,removed,0,false,0
+89ec876d6,disabled,0,false,0
+89ec876d6,moved,0,false,0
+89ec876d6,invalid,0,false,0
+89ec876d6,results,0,false,0
+89ec876d6,unrelated,1,true,1

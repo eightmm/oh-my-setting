@@ -184,6 +184,18 @@ hang)
     wait ;;
 gate) begin; while [ ! -e "$HOME/open" ]; do sleep 0.05; done; say "let through"; end "let through" ;;
 gatequota) begin; while [ ! -e "$HOME/open" ]; do sleep 0.05; done; fail "You have hit your usage limit." ;;
+# agy only: repeated text deltas around a tool step. The empty final response
+# leaves the report to the deltas.
+chatty)
+    pause() {
+        n=1200
+        while [ ! -e "$HOME/$1" ]; do n=$((n-1)); [ "$n" -gt 0 ] || exit 1; sleep 0.05; done
+    }
+    repeat() { n=0; while [ "$n" -lt 200 ]; do say x; n=$((n+1)); done; say '\n'; }
+    begin; repeat
+    echo '{"event":"step_update","step_update":{"step_type":"tool","state":"ACTIVE","tool_name":"run_command","tool_info":{"parameters":{"command":"ls"}}}}'
+    pause open; repeat
+    pause open2; say done; end "" ;;
 slow) begin; sleep 1; say "slow answer"; end "slow answer" ;;
 huge)
     begin

@@ -1416,7 +1416,21 @@ look per machine (`cache.rs`).
 ## State
 
 `~/.local/state/oms/runs/<id>/` holds `run.json` (atomic), `events.jsonl`
-(appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay, and
+(appended), `result.md`, `transcript.txt` and `change.patch`. The ID in the record
+and in any embedded remote observation must match the directory. A misplaced record
+is unreadable, not absent: scans skip it, recovery reports it and remote refresh
+leaves it alone. A display can skip an unreadable remote record. A new Slurm
+submission or release cannot: it could be an outstanding job on that machine.
+Until the right record is readable this can block even other machines. An explicit
+stop of a different, confirmed job still works. A prior `.read` receipt alone
+cannot release a copy while the run directory remains. A first save publishes
+the initial event and record by renaming the staged directory; removal moves
+it out of the inventory first. A crash can leave an ignored `.remote-*`
+staging directory. Never infer from a missing file in a visible directory
+that a job was never sent. Check the scheduler and restore the matching
+record from backup; do not force a resubmission with a new ID.
+
+The 200 runs that ended last stay, and
 apart from them the last 200 commands started elsewhere (none that still runs is dropped, and one whose named
 results are still to come only when 1,000 are kept). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless
@@ -1815,7 +1829,7 @@ type `/reload` once they have finished.
 | `agent.wait` | `id`, optionally `until` and `timeout_secs` for remote work | `run`, `wait` for bounded remote waits |
 | `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
-| `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit` | `runs`, newest first |
+| `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit`; if `initialize.list_ids`, `ids` (up to 1,000 run or group IDs) | `runs`, newest first; filters before limit, empty `ids` selects none |
 | `agent.result` | `id`, optional `files` page starting at 1 | `run`, full `text` or the review file page with optional `next_page`, `checked_by`, the verifies that named it with `of` and how independent each was |
 | `projects.overview` | `cwd`, `sessions`, optional `with` (1–7 directories) | `projects` with counts, goals, sessions, last change, run IDs, summary and up to ten prioritized actions. Only explicit links query Git and return per-path `checkout` or `checkout_error`. |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |

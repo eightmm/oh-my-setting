@@ -147,7 +147,11 @@ export function changes(pi: ExtensionAPI, core: Core) {
 				const session = ctx.sessionManager.getSessionId();
 				const forward = action === "apply";
 				const done = await core.call("history.undo", { ...which, session, forward });
-				return text([await partial(id), outcome(done, id, forward)].filter(Boolean).join("\n"), done.entry ? (forward ? "applied" : "undone") : "unchanged", id, done.entry?.id);
+				const report = [await partial(id), outcome(done, id, forward)];
+				if (forward && done.entry && /^[rg]/.test(id)) {
+					report.push(`${files?.length ? "Selected paths only. " : ""}Apply did not test the resulting tree. Check it before reporting success.`);
+				}
+				return text(report.filter(Boolean).join("\n"), done.entry ? (forward ? "applied" : "undone") : "unchanged", id, done.entry?.id);
 			}
 			const forward = /^[rg]/.test(id);
 			const shown = await core.call("history.show", which);

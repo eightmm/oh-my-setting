@@ -435,6 +435,8 @@ pub struct Link<'a> {
     store: &'a Store,
     name: &'a str,
     machine: &'a Machine,
+    /// Only for unattended collection. No project rule is itself a policy.
+    collection: Option<(&'a str, Option<&'a config::Results>)>,
 }
 
 /// A number nobody else has: it is in names that must not meet.
@@ -460,8 +462,13 @@ pub(crate) async fn snapshot(store: &Store, cwd: &Path) -> Result<Sendable> {
     workspace::sendable(cwd, &index(store).0).await
 }
 
-pub(crate) async fn projected(store: &Store, cwd: &Path) -> Result<workspace::Projection> {
-    workspace::projected(cwd, &index(store).0).await
+pub(crate) async fn projected(
+    store: &Store,
+    cwd: &Path,
+    head: &str,
+) -> Result<workspace::Projection> {
+    let repo = workspace::required_root(cwd).await?;
+    workspace::projected(cwd, &repo, &index(store).0, head).await
 }
 
 /// The first ten names, and how many more there are.
@@ -654,8 +661,6 @@ pub async fn start(
             .filter(|r| {
                 intent.is_some()
                     && old.action == crate::types::Action::Remote
-                    && old.id == id
-                    && r.id == id
                     && r.intent == intent
                     && r.machine == asked.machine
                     && r.place == place
@@ -672,7 +677,7 @@ pub async fn start(
         if prior.live() && prior.slurm.is_some() {
             // A lost submission response is resolved from the original
             // run's files. The original hold and limits still apply.
-            settle(&link, &mut prior, SOON, _turn.take(), on).await?;
+            settle(&link, &mut prior, SOON, _turn.take(), Some(asked.cwd), on).await?;
         } else if prior.slurm.is_some() && matches!(prior.progress, Progress::Ended(_)) {
             accounting::predecessor(&link, &mut prior).await?;
         }
@@ -694,7 +699,7 @@ pub async fn start(
         .collect();
     let parent = std::env::var(crate::process::RUN_ENV)
         .ok()
-        .and_then(|id| store.load(&id).ok().filter(|r| r.id == id))
+        .and_then(|id| store.load(&id).ok())
         .filter(|r| {
             r.action == crate::types::Action::Job
                 && r.status.is_live()
@@ -789,10 +794,10 @@ pub async fn start(
     // An older version did not record where: such a job may be the same.
     let where_ = |r: &Record| r.within.clone().or(r.inside.clone());
     let there = |r: &Record| where_(r).is_none() || where_(r) == where_(&record);
-    let twin = records(store).into_iter().filter(|r| r.live());
-    let twin = twin
-        .into_iter()
-        .find(|r| same(r) == same(&record) && there(r));
+    let all = records::scan(store, asked.submit)?;
+    let twin = all
+        .iter()
+        .find(|r| r.live() && same(r) == same(&record) && there(r));
     if let Some(twin) = twin {
         if !asked.submit {
             // What is known of it may be old, so this is no reason to refuse.
@@ -807,7 +812,7 @@ pub async fn start(
                 twin.id
             )));
         } else {
-            record.again_of = Some(twin.id);
+            record.again_of = Some(twin.id.clone());
         }
     }
     let setup = machine.setup.as_deref().unwrap_or_default();
@@ -826,7 +831,7 @@ pub async fn start(
     };
     let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());
-    let done = storage::done(store, asked.machine, |place| place == record.place);
+    let done = storage::done(store, &all, asked.machine, |place| place == record.place);
     let read = storage::reads(store, &done);
     let vars = [
         ("DONE", done.as_str()),
@@ -858,7 +863,7 @@ pub async fn start(
     save(store, &record)?;
     done?;
     if let Some(limits) = machine.submit.as_ref().filter(|_| asked.submit) {
-        vet(&link, &mut record, limits).await?;
+        vet(&link, &mut record, limits, Some(asked.cwd)).await?;
     } else {
         finish(&link, &record, true, true, on).await;
     }
@@ -887,9 +892,10 @@ async fn finish(
 /// repository may have the same name. A look first settles a submission that a process
 /// left unfinished when it ended, and brings the named results of what has ended.
 /// With `one`, only that machine is asked and told of.
-pub async fn work(
+pub(crate) async fn work(
     store: &Store,
     cfg: &Config,
+    recovery: impl Fn(&Record) -> bool,
     cwd: &Path,
     place: &str,
     one: Option<&str>,
@@ -902,11 +908,19 @@ pub async fn work(
     let mut names = std::collections::BTreeMap::new();
     let mut next_look = None;
     let mut due = Vec::new();
+    // A status refresh can resume a submission or fetch results. A newly
+    // configured target or result policy is visible, not a new recovery grant.
     for r in all.iter().filter(|r| of(r)) {
+        if !recovery(r) {
+            if r.live() {
+                next_look = Some(next_look.unwrap_or(PACE).min(PACE));
+            }
+            continue;
+        }
         let Some(machine) = cfg.machines.get(&r.machine) else {
             continue;
         };
-        if !machine.enabled || !Link::new(store, &r.machine, machine).holds(r) {
+        if !machine.enabled {
             continue;
         }
         if !r.live() {
@@ -922,16 +936,21 @@ pub async fn work(
         if r.slurm.is_none() {
             due.push(r.id.clone());
         }
-        let (_, live, ids) = names
-            .entry(r.machine.clone())
-            .or_insert_with(|| (machine.clone(), false, Vec::new()));
+        let (_, live, ids, _) = names.entry(r.machine.clone()).or_insert_with(|| {
+            (
+                machine.clone(),
+                false,
+                Vec::new(),
+                cfg.results(&r.project).cloned(),
+            )
+        });
         *live |= r.live();
         ids.push(r.id.clone());
     }
     let due = std::sync::Arc::new(due);
     let capacity = std::sync::Arc::new(tokio::sync::OnceCell::new());
     let mut looks = Vec::new();
-    for (name, (machine, live, ids)) in names {
+    for (name, (machine, live, ids, rules)) in names {
         let (due, capacity) = (due.clone(), capacity.clone());
         let store = store.clone();
         let (place, cwd) = (place.to_string(), cwd.to_path_buf());
@@ -939,7 +958,7 @@ pub async fn work(
             let link = Link::new(&store, &name, &machine);
             let mut next = None;
             if live {
-                resume(&store, &name, &place, &cwd, age).await;
+                resume(&link, &place, &cwd, age).await;
                 let reading = look(&link, false, age).await.ok();
                 let pause = reading.as_ref().and_then(|r| r.retry_secs());
                 next = Some(pause.unwrap_or(PACE));
@@ -980,7 +999,11 @@ pub async fn work(
                     // Nobody has seen its output for that.
                     let quiet = &mut |_: Event| {};
                     if let Ok(sure) = again(&link, &mut record, quiet).await {
-                        finish(&link, &record, false, sure, quiet).await;
+                        let retry = Link {
+                            collection: Some((&record.project, rules.as_ref())),
+                            ..link
+                        };
+                        collect(&retry, &record, sure, quiet).await;
                         wait = fetch::retry_in(&store, &record);
                     }
                 }
@@ -1182,7 +1205,7 @@ pub async fn attach(
         return Ok(record);
     };
     if slurm.job.is_none() || (record.live() && slurm.held) {
-        settle(&link, &mut record, PATIENCE, None, on).await?;
+        settle(&link, &mut record, PATIENCE, None, None, on).await?;
     }
     let sure = again(&link, &mut record, on).await?;
     on(Event::About(&record));

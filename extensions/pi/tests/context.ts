@@ -99,6 +99,8 @@ async function compare(alone: Request, both: Request) {
 	let last = before;
 	const added: Record<string, number> = {};
 	const descriptions: Record<string, number> = {};
+	const nameAndFraming: Record<string, number> = {};
+	const parameterSchema: Record<string, number> = {};
 	async function delta(name: string) {
 		const next = await size(request);
 		added[name] = next - last;
@@ -119,18 +121,28 @@ async function compare(alone: Request, both: Request) {
 		const index = request.tools.findIndex((t) => t.function.name === name);
 		if (index >= 0 && JSON.stringify(request.tools[index]) === JSON.stringify(tool)) continue;
 		const at = index < 0 ? request.tools.length : index;
-		request.tools[at] = withoutNewDescriptions(tool, request.tools[at]);
+		const previous = request.tools[at];
+		const plain = withoutNewDescriptions(tool, previous);
+		// A counterfactual sent only to the size function. Keep the name and
+		// framing, and keep Pi's existing schema when measuring the bash delta.
+		request.tools[at] = { ...plain, function: { ...plain.function,
+			parameters: previous?.function.parameters ?? { type: "object", properties: {} } } };
+		const frame = await size(request);
+		request.tools[at] = plain;
 		const bare = await size(request);
+		nameAndFraming[name] = frame - last;
+		parameterSchema[name] = bare - frame;
 		request.tools[at] = tool;
 		await delta(name);
 		descriptions[name] = last - bare;
+		assert.equal(nameAndFraming[name] + parameterSchema[name] + descriptions[name], added[name]);
 	}
 	request.tools = both.tools;
 	await delta("order_or_removed");
 	const base = await standalone(alone);
 	assert.equal(Object.values(base).reduce((a, b) => a + b), before);
 	assert.equal(Object.values(added).reduce((a, b) => a + b), last - before);
-	return { standalone: before, oms: last, overhead: last - before, base, added, includedInAdded: { guidelinesWithinSystem, descriptions } };
+	return { standalone: before, oms: last, overhead: last - before, base, added, includedInAdded: { guidelinesWithinSystem, descriptions, nameAndFraming, parameterSchema } };
 }
 
 const alone = await measure(false);

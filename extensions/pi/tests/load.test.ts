@@ -2,12 +2,13 @@
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as listenOn } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { sandboxed } from "../src/worker.ts";
+import { pilotCommand } from "./pilot-files.ts";
 import { binary, type Call, launch, model, onCluster, type Request, rig, start, until } from "./rig.ts";
 
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
@@ -1242,6 +1243,28 @@ function given(home: string, dir: string, ...flags: string[]): Record<string, st
 const boundary = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
 const required = !!process.env.OMS_REQUIRE_BWRAP;
 
+test("the pilot shell sees Pi's project path but not the surrounding files", { skip: !boundary && !required && "bwrap does not work here" }, () => {
+	const base = mkdtempSync("/tmp/oms-alias-");
+	const cwd = join(base, "copy 'one'");
+	try {
+		mkdirSync(join(cwd, ".git"), { recursive: true });
+		writeFileSync(join(base, "other"), "private");
+		writeFileSync(join(cwd, ".git/HEAD"), "original");
+		const run = (command: string) => spawnSync("bash", ["-c", pilotCommand(cwd, process.execPath, command)], { cwd, timeout: 5000, encoding: "utf8" });
+		const check = run(`cd "${cwd}" && test . -ef /work && test ! -e ../other && test ! -e "${base}/other" && echo visible > local && node -v`);
+		assert.equal(check.status, 0, check.stderr);
+		assert.equal(check.stdout.trim(), process.version);
+		assert.equal(readFileSync(join(cwd, "local"), "utf8"), "visible\n");
+		for (const path of [cwd, "/work"]) {
+			const denied = run(`echo changed > "${path}/.git/HEAD"`);
+			assert.equal(denied.status, 1, denied.stderr);
+			assert.match(denied.stderr, /Read-only file system/);
+		}
+		assert.equal(readFileSync(join(cwd, ".git/HEAD"), "utf8"), "original");
+		assert.equal(run(`cd "${cwd}" && exit 37`).status, 37);
+	} finally { rmSync(base, { recursive: true, force: true }); }
+});
+
 test("a Pi worker reads only what the core shows it and writes only its copy, also through its shell", { skip: !boundary && !required && "bwrap does not work here", timeout: 120_000 }, async () => {
 	const r = rig();
 	const [copy, outside, keys] = [join(r.home, "copy"), join(r.home, "outside"), join(r.home, ".ssh")];
@@ -1403,6 +1426,8 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		// What a command started ended with it.
 		assert.ok(!existsSync(join(copy, "late.txt")));
 		// A read-only worker gets the reading tools, kept to its folder.
+		const hidden = join(copy, "omit.probe");
+		for (const name of [hidden, join(copy, "one.probe"), join(copy, "two.probe")]) writeFileSync(name, "");
 		writeFileSync(join(copy, "large.txt"), "row\n".repeat(399) + "page-end\nnext-page\nnot-requested\n");
 		script = [
 			[
@@ -1415,13 +1440,20 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 				["grep_files", { pattern: "GIT-KEY" }],
 				["grep_files", { pattern: "GIT-KEY", glob: "**/config" }],
 				["find_files", { pattern: "config" }],
+				["find_files", { pattern: "*.probe", limit: 2 }],
+				["find_files", { pattern: "*.probe", limit: 1 }],
 			],
 		];
-		await work(given(r.home, copy));
+		const view = given(r.home, copy);
+		view.OMS_HIDE = JSON.stringify([...JSON.parse(view.OMS_HIDE!), hidden]);
+		await work(view);
 		assert.deepEqual(names(requests[4]), ["find_files", "grep_files", "list_dir", "read_file"]);
 		const reading = answers(requests[5]);
 		assert.match(reading, /changed.*is outside what this worker may read.*\.github\/ci\.yml.*nested\/\.git\/config is outside/);
-		assert.doesNotMatch(reading, /GIT-KEY|not-requested/);
+		assert.doesNotMatch(reading, /GIT-KEY|not-requested|omit\.probe|2 results limit reached/);
+		assert.match(reading, /one\.probe/);
+		assert.match(reading, /two\.probe/);
+		assert.match(reading, /1 results limit reached/);
 		assert.match(reading, /page-end[^]*offset=401[^]*next-page/);
 		assert.equal(reading.split("next-page").length, 2);
 		assert.equal(reading.split("No matches found").length - 1, 2, reading);

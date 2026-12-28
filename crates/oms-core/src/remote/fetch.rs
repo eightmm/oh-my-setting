@@ -1070,6 +1070,9 @@ async fn named(
         (Progress::Ended(0), Some(_)) => "unmatched",
         _ => "",
     };
+    // The grant can change while waiting for the run or project lock. Check
+    // before recording an attempt as well as before each new SSH connection.
+    link.check_collection()?;
     let by_itself = Some([&*most, &*logs, strict]);
     let files = bring(link, record, !sure, &record.results, by_itself, on).await?;
     let missed = &files.heard.missed;

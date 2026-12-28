@@ -172,6 +172,7 @@ struct Looked {
 #[serde(default, deny_unknown_fields)]
 struct List {
     session: Option<String>,
+    ids: Option<Vec<String>>,
     /// Only runs of the project that holds this directory.
     cwd: Option<String>,
     limit: Option<usize>,
@@ -342,6 +343,8 @@ struct Forget {
 /// UTF-8 bytes for note lines in one answer.
 const NOTES: usize = 4000;
 
+type RpcResult<T = Value> = std::result::Result<T, Fault>;
+
 enum Fault {
     Params(String),
     Failed(Failure),
@@ -365,9 +368,13 @@ fn report(report: &Report) -> Value {
     }
     json!({
         "group": group,
-        "runs": report.runs.iter().map(view).collect::<Vec<_>>(),
+        "runs": views(&report.runs),
         "comparison": report.comparison,
     })
+}
+
+fn views(runs: &[RunRecord]) -> Vec<Value> {
+    runs.iter().map(view).collect()
 }
 
 /// Process identities and stored integrity evidence stay inside the core.
@@ -499,13 +506,11 @@ pub async fn serve(
                         error(-32600, "expected jsonrpc 2.0", None)
                     }
                     None => error(-32600, "missing method", None),
-                    Some("initialize") => match server.initialize(params).await {
-                        Ok(value) => {
-                            ready = true;
-                            json!({"result": value})
-                        }
-                        Err(fault) => fault.body(),
-                    },
+                    Some("initialize") => {
+                        let out = server.initialize(params).await;
+                        ready |= out.is_ok();
+                        response(out)
+                    }
                     Some(name) if !METHODS.contains(&name) => {
                         error(-32601, &format!("unknown method `{name}`"), None)
                     }
@@ -515,10 +520,7 @@ pub async fn serve(
                     }
                     Some(_) if !ready => error(-32600, "call initialize first", None),
                     // Quick, and the way out when every slot waits for a run.
-                    Some(name @ "agent.cancel") => match server.call(name, params).await {
-                        Ok(value) => json!({"result": value}),
-                        Err(fault) => fault.body(),
-                    },
+                    Some(name @ "agent.cancel") => response(server.call(name, params).await),
                     Some(name) => {
                         let Ok(permit) = server.slots.clone().try_acquire_owned() else {
                             let text = format!("{CONCURRENT} requests are already open");
@@ -529,11 +531,9 @@ pub async fn serve(
                         let (server, name) = (server.clone(), name.to_string());
                         tokio::spawn(async move {
                             let _permit = permit;
-                            let body = match server.call(&name, params).await {
-                                Ok(value) => json!({"result": value}),
-                                Err(fault) => fault.body(),
-                            };
-                            server.reply(id, body).await;
+                            server
+                                .reply(id, response(server.call(&name, params).await))
+                                .await;
                         });
                         continue;
                     }
@@ -579,7 +579,7 @@ impl Server {
         let _ = self.out.send(row).await;
     }
 
-    async fn initialize(&self, params: Value) -> std::result::Result<Value, Fault> {
+    async fn initialize(&self, params: Value) -> RpcResult {
         let asked: Initialize = parse(params)?;
         if asked.protocol_version != PROTOCOL_VERSION {
             let what = if asked.protocol_version < PROTOCOL_VERSION {
@@ -636,6 +636,7 @@ impl Server {
             // Older protocol 6 cores reject extra fields on usage.turn.
             "turn_origin": true,
             "turn_position": true,
+            "list_ids": true,
             "meter_before_workers": manager.cfg.limits.request.tokens.is_some() || manager.cfg.limits.request.seconds.is_some(),
             "accounts_only": true,
             "route_pages": true,
@@ -643,21 +644,15 @@ impl Server {
         }))
     }
 
-    async fn call(&self, method: &str, mut params: Value) -> std::result::Result<Value, Fault> {
+    async fn call(&self, method: &str, mut params: Value) -> RpcResult {
         let manager = self.manager.as_ref().map_err(Clone::clone)?;
-        let claimed = if matches!(
-            method,
-            "agent.run" | "agent.independent" | "agent.batch" | "job.start"
-        ) && let Some(ticket) =
-            params.as_object_mut().and_then(|p| p.remove("receipt"))
-        {
-            Some(parse::<crate::delivery::Ticket>(ticket)?.claim(
-                &manager.store,
-                method,
-                &params,
-            )?)
-        } else {
-            None
+        let claimed = match method {
+            "agent.run" | "agent.independent" | "agent.batch" | "job.start" => {
+                take_opt::<crate::delivery::Ticket>(&mut params, "receipt")?
+                    .map(|ticket| ticket.claim(&manager.store, method, &params))
+                    .transpose()?
+            }
+            _ => None,
         };
         let (_guard, receipt) = claimed.unzip();
         if let Some(id) = receipt.as_ref().and_then(|r| r.previous()) {
@@ -703,19 +698,8 @@ impl Server {
                 }
             }
             "route.resolve" => {
-                let mut params = params;
-                let details = params
-                    .as_object_mut()
-                    .and_then(|m| m.remove("details"))
-                    .map(parse::<bool>)
-                    .transpose()?
-                    .unwrap_or(false);
-                if details {
-                    let offset = params
-                        .as_object_mut()
-                        .and_then(|m| m.remove("offset"))
-                        .map(parse::<usize>)
-                        .transpose()?;
+                if take_opt(&mut params, "details")?.unwrap_or(false) {
+                    let offset = take_opt(&mut params, "offset")?;
                     manager.route_details(&parse(params)?, offset).await?
                 } else {
                     manager.route(&parse(params)?).await?.0.json()
@@ -737,8 +721,7 @@ impl Server {
                 let p: Wait = parse(params)?;
                 if p.timeout_secs.is_some() || p.until.is_some() {
                     let outcome = remote::wait(
-                        &manager.store,
-                        &manager.cfg,
+                        manager,
                         p.id.clone(),
                         matches!(p.until, Some(Until::End)),
                         p.timeout_secs.unwrap_or(60),
@@ -753,27 +736,22 @@ impl Server {
                 let p: List = parse(params)?;
                 let manager = manager.clone();
                 blocking(move || {
-                    let runs = manager.list_in(
+                    let runs = manager.list_selected(
                         p.session.as_deref(),
                         p.cwd.as_deref(),
                         p.limit.unwrap_or(50),
+                        p.ids,
                     )?;
-                    Ok(json!({"runs": runs.iter().map(view).collect::<Vec<_>>()}))
+                    Ok(json!({"runs": views(&runs)}))
                 })
                 .await?
             }
-            "agent.get" => {
-                let p: Id = parse(params)?;
-                json!({"run": view(&manager.get(&p.id)?)})
-            }
+            "agent.get" => json!({"run": view(&manager.get(&parse::<Id>(params)?.id)?)}),
             "agent.result" => {
                 let p: ResultRequest = parse(params)?;
                 let run = manager.get(&p.id)?;
                 let (text, next) = match p.files {
-                    Some(page) => {
-                        let store = manager.store.clone();
-                        blocking(move || store.review_files(&p.id, page)).await?
-                    }
+                    Some(page) => with_store(manager, move |s| s.review_files(&p.id, page)).await?,
                     None => (manager.store.result(&p.id)?, None),
                 };
                 let mut result = json!({"run": view(&run), "text": text});
@@ -820,10 +798,7 @@ impl Server {
                 let (events, seq) = manager.events(&p.id, p.after.unwrap_or(0), limit)?;
                 json!({"events": events, "seq": seq})
             }
-            "agent.patch" => {
-                let p: Id = parse(params)?;
-                json!(manager.patch(&p.id).await?)
-            }
+            "agent.patch" => json!(manager.patch(&parse::<Id>(params)?.id).await?),
             "agent.steer" => {
                 let p: Steer = parse(params)?;
                 let (key, session) = (p.key.as_deref(), p.session.as_deref());
@@ -831,14 +806,11 @@ impl Server {
                 json!({"run": view(&steered.run), "delivery": steered.delivery,
                     "why": steered.why, "duplicate": steered.duplicate})
             }
-            "agent.cancel" => {
-                let p: Id = parse(params)?;
-                json!({"run": view(&manager.cancel(&p.id)?)})
-            }
+            "agent.cancel" => json!({"run": view(&manager.cancel(&parse::<Id>(params)?.id)?)}),
             "agent.withdraw" => {
                 let p: Withdraw = parse(params)?;
                 let runs = manager.withdraw(&p.session, p.account.as_deref());
-                json!({"runs": runs.iter().map(view).collect::<Vec<_>>()})
+                json!({"runs": views(&runs)})
             }
             "agent.verdict" => {
                 let p: Judge = parse(params)?;
@@ -864,40 +836,34 @@ impl Server {
             }
             "projects.overview" => {
                 let p: Overview = parse(params)?;
-                let store = manager.store.clone();
                 let projects = if p.with.is_empty() {
-                    blocking(move || {
-                        Ok(projects::overview(&store, &p.cwd, p.sessions, crate::now()))
+                    with_store(manager, move |s| {
+                        Ok(projects::overview(s, &p.cwd, p.sessions, crate::now()))
                     })
                     .await?
                 } else {
-                    projects::linked(&store, &p.cwd, p.sessions, &p.with).await?
+                    projects::linked(&manager.store, &p.cwd, p.sessions, &p.with).await?
                 };
-                json!({"projects":projects})
+                json!({"projects": projects})
             }
             "usage.turn" => {
-                let p = parse(params)?;
-                let store = manager.store.clone();
-                let limits = manager.cfg.limits.request;
-                blocking(move || crate::usage::request::turn(&store, p, limits)).await?
+                let (p, limits) = (parse(params)?, manager.cfg.limits.request);
+                with_store(manager, move |s| crate::usage::request::turn(s, p, limits)).await?
             }
             "usage.budget" => {
-                let p: Id = parse(params)?;
-                let store = manager.store.clone();
-                let limits = manager.cfg.limits.request;
-                blocking(move || {
-                    let budget = crate::usage::request::budget(&store, &p.id, limits)?;
-                    Ok(json!({"budget": budget}))
+                let (p, limits) = (parse::<Id>(params)?, manager.cfg.limits.request);
+                let budget = with_store(manager, move |s| {
+                    crate::usage::request::budget(s, &p.id, limits)
                 })
-                .await?
+                .await?;
+                json!({"budget": budget})
             }
             "usage.summary" => {
                 let p: UsageAsk = parse(params)?;
-                let store = manager.store.clone();
-                blocking(move || {
+                with_store(manager, move |s| {
                     let summary = match p.request_root {
-                        Some(id) => crate::usage::with_request(&store, p.since_secs, p.by, &id)?,
-                        None => crate::usage::summary(&store, p.since_secs, p.by),
+                        Some(id) => crate::usage::with_request(s, p.since_secs, p.by, &id)?,
+                        None => crate::usage::summary(s, p.since_secs, p.by),
                     };
                     Ok(json!({"summary": summary, "text": crate::usage::text(&summary)}))
                 })
@@ -913,8 +879,7 @@ impl Server {
                 json!(manager.changes(&p.cwd, p.since.as_deref(), !p.job).await?)
             }
             "workspace.status" => {
-                let p: Place = parse(params)?;
-                json!(workspace::overview(Path::new(&p.cwd)).await?)
+                json!(workspace::overview(Path::new(&parse::<Place>(params)?.cwd)).await?)
             }
             "github.status" => {
                 let p: Hosted = parse(params)?;
@@ -936,8 +901,13 @@ impl Server {
             }
             "machines.status" => {
                 let p: Looked = parse(params)?;
-                let (store, cfg, cwd) = (&manager.store, &manager.cfg, Path::new(&p.cwd));
-                if cfg.machines.is_empty() && p.machine.is_none() {
+                let (store, cfg, cwd) = (
+                    &manager.store,
+                    &manager.machine_config()?,
+                    Path::new(&p.cwd),
+                );
+                if cfg.machines.is_empty() && manager.cfg.machines.is_empty() && p.machine.is_none()
+                {
                     return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
                 }
                 let project = workspace::project(cwd).await;
@@ -951,15 +921,33 @@ impl Server {
                     Some(name) => machines::detail(store, cfg, name, cwd).await?,
                     None => Vec::new(),
                 };
-                let (work, again) = remote::work(store, cfg, cwd, &place, one, p.refresh).await;
+                let same_results = cfg.results(&project) == manager.cfg.results(&project);
+                let recovery = |r: &remote::Record| {
+                    same_results
+                        && cfg.machines.get(&r.machine).is_some_and(|machine| {
+                            manager.cfg.machines.get(&r.machine) == Some(machine)
+                                && remote::Link::new(store, &r.machine, machine).holds(r)
+                        })
+                };
+                let (work, again) =
+                    remote::work(store, cfg, recovery, cwd, &place, one, p.refresh).await;
                 let started = work.iter().map(|r| r.machine.clone()).collect();
                 let mut all = machines::list(store, cfg, Some(&project), &started, cwd).await;
                 if let Some(name) = one {
                     all.retain(|m| m.name == name);
                 }
-                let rows: Vec<_> = work.iter().map(|r| machines::row(store, r, &all)).collect();
+                let rows: Vec<_> = work
+                    .iter()
+                    .map(|r| machines::Row {
+                        saved_only: !recovery(r),
+                        ..machines::row(store, r, &all)
+                    })
+                    .collect();
                 let here = machines::here(cfg, &project).filter(|_| one.is_none());
-                let text = machines::text(&all, &detail, &rows, here);
+                let mut text = machines::text(&all, &detail, &rows, here);
+                if rows.iter().any(|r| r.saved_only) {
+                    text.push_str("\nAffected runs show saved state only. Check machine identity, limits and result rules before reloading OMS.");
+                }
                 json!({"machines": all, "work": rows, "text": text, "again_secs": again})
             }
             "machines.jobs" => {
@@ -971,7 +959,7 @@ impl Server {
                     wait: WAIT,
                     now: false,
                 };
-                let all = cluster::jobs(&manager.store, &manager.cfg, &ask).await?;
+                let all = cluster::jobs(&manager.store, &manager.machine_config()?, &ask).await?;
                 let text = all.lines(p.failed, 25).join("\n");
                 json!({"clusters": all.clusters, "jobs": all.jobs, "text": text})
             }
@@ -989,7 +977,7 @@ impl Server {
                     hours: p.hours,
                     data: p.data,
                 };
-                let (store, cfg) = (&manager.store, &manager.cfg);
+                let (store, cfg) = (&manager.store, &manager.machine_config()?);
                 let ask = cluster::Ask {
                     machine: p.machine.as_deref(),
                     since: cluster::DAY,
@@ -1001,10 +989,7 @@ impl Server {
                 let text = cluster::verdicts(&want, &all).join("\n");
                 json!({"machines": all, "text": text})
             }
-            "history.list" => {
-                let p: Place = parse(params)?;
-                json!(manager.history_list(&p.cwd).await?)
-            }
+            "history.list" => json!(manager.history_list(&parse::<Place>(params)?.cwd).await?),
             "history.keep" => {
                 let p: Retain = parse(params)?;
                 let until = manager
@@ -1055,128 +1040,133 @@ impl Server {
                 let all = bench::load(&manager.store, &key);
                 json!({"text": bench::recent(&all, crate::now(), 5).join("\n")})
             }
-            "memory.recall" => {
-                let p: Recall = parse(params)?;
-                let place = memory::Place::of(Path::new(&p.cwd)).await;
-                let store = manager.store.clone();
-                let fill = p.prefer.is_some();
-                let query = p.prefer.or(p.query);
-                let work =
-                    move || memory::ranked(&store, &place, query.as_deref(), p.obsolete, fill);
-                let mut notes = blocking(work).await?;
-                memory::recheck(Path::new(&p.cwd), &mut notes, fill && !p.obsolete).await;
-                let (scores, mut found): (Vec<_>, Vec<_>) = notes.into_iter().unzip();
-                let most = p.limit.unwrap_or(200);
-                let now = crate::now();
-                let text = memory::lines_at(&found, most, NOTES, now);
-                found.truncate(most);
-                let mut assessments = serde_json::Map::new();
-                for (note, relevance) in found.iter().zip(scores) {
-                    let confidence = note.confidence(now);
-                    assessments.insert(
-                        note.id.clone(),
-                        json!({"confidence":confidence,"relevance":relevance}),
-                    );
-                }
-                json!({"entries": found, "text": text, "assessments": assessments})
+            "memory.recall" | "memory.save" | "memory.forget" => {
+                memory_call(manager, method, params).await?
             }
-            "memory.save" => {
-                // Keep Save's strict unknown-field check: the caller cannot supply a commit.
-                let mut params = params;
-                let mut take = |key: &str| params.as_object_mut().and_then(|p| p.remove(key));
-                let cwd: String = parse(take("cwd").unwrap_or_default())?;
-                let citation = match (take("related_run"), take("session")) {
-                    (Some(id), Some(session)) => {
-                        Some((parse::<String>(id)?, parse::<String>(session)?))
-                    }
-                    (None, None) => None,
-                    _ => {
-                        return Err(Fault::Params(
-                            "a run reference needs both related_run and session".into(),
-                        ));
-                    }
-                };
-                let note: memory::Save = parse(params)?;
-                let place = memory::Place::of(Path::new(&cwd)).await;
-                let store = manager.store.clone();
-                let work = move || {
-                    let run = citation
-                        .map(|(id, session)| {
-                            memory::citation(&store, Path::new(&cwd), &session, &id)
-                        })
-                        .transpose()?;
-                    let (entry, known) = memory::save_with_run(&store, &place, note, run.as_ref())?;
-                    // Only a hint: a note that was kept is never reported as failed.
-                    let similar = match known {
-                        true => vec![],
-                        false => memory::similar(&store, &place, &entry).unwrap_or_default(),
-                    };
-                    Ok((entry, known, similar))
-                };
-                let (entry, known, similar) = blocking(work).await?;
-                json!({"entry": entry, "known": known, "similar": similar})
-            }
-            "memory.forget" => {
-                let p: Forget = parse(params)?;
-                let place = memory::Place::of(Path::new(&p.cwd)).await;
-                let store = manager.store.clone();
-                let work = move || memory::forget(&store, &place, &p.id, p.delete);
-                json!({"entry": blocking(work).await?})
-            }
-            "schedule.set" => self.schedule_set(manager, params).await?,
-            "schedule.list" => {
-                let p: Schedules = parse(params)?;
-                // The only place a core learns which session it serves.
-                if let (Some(session), Some(cwd)) = (&p.session, &p.cwd) {
-                    self.client.arrive(session, cwd);
-                }
-                let mut all = schedule::load(&manager.store)?;
-                if let Some(id) = &p.id {
-                    all.retain(|s| &s.id == id);
-                    if all.is_empty() {
-                        return Err(Failure::invalid(format!("no schedule `{id}`")).into());
-                    }
-                } else {
-                    all.retain(|s| {
-                        p.all
-                            || matches!(s.state, schedule::State::Active | schedule::State::Paused)
-                            || s.open()
-                            || !s.pending.is_empty()
-                    });
-                    for s in &mut all {
-                        let over = s.history.len().saturating_sub(5);
-                        s.history.drain(..over);
-                    }
-                }
-                let store = manager.store.clone();
-                let timer = blocking(move || Ok(schedule::timer(&store))).await?;
-                json!({"schedules": all, "timer": timer})
-            }
+            "schedule.set" | "schedule.list" => self.schedule(manager, method, params).await?,
             other => return Err(Fault::Params(format!("`{other}` is not callable here"))),
         })
     }
 }
 
+async fn memory_call(manager: &Manager, method: &str, mut params: Value) -> RpcResult {
+    Ok(match method {
+        "memory.recall" => {
+            let p: Recall = parse(params)?;
+            let fill = p.prefer.is_some();
+            let query = p.prefer.or(p.query);
+            let mut notes = in_memory(manager, &p.cwd, move |store, place| {
+                memory::ranked(store, place, query.as_deref(), p.obsolete, fill)
+            })
+            .await?;
+            memory::recheck(Path::new(&p.cwd), &mut notes, fill && !p.obsolete).await;
+            let (scores, mut found): (Vec<_>, Vec<_>) = notes.into_iter().unzip();
+            let most = p.limit.unwrap_or(200);
+            let now = crate::now();
+            let text = memory::lines_at(&found, most, NOTES, now);
+            found.truncate(most);
+            let assessments = found
+                .iter()
+                .zip(scores)
+                .map(|(n, r)| {
+                    (
+                        n.id.clone(),
+                        json!({"confidence": n.confidence(now), "relevance": r}),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            json!({"entries": found, "text": text, "assessments": assessments})
+        }
+        "memory.save" => {
+            // Keep Save's strict unknown-field check: the caller cannot supply a commit.
+            let cwd: String = parse(take(&mut params, "cwd").unwrap_or_default())?;
+            let citation = match (
+                take(&mut params, "related_run"),
+                take(&mut params, "session"),
+            ) {
+                (Some(id), Some(session)) => {
+                    Some((parse::<String>(id)?, parse::<String>(session)?))
+                }
+                (None, None) => None,
+                _ => {
+                    return Err(Fault::Params(
+                        "a run reference needs both related_run and session".into(),
+                    ));
+                }
+            };
+            let note: memory::Save = parse(params)?;
+            let path = std::path::PathBuf::from(&cwd);
+            let (entry, known, similar) = in_memory(manager, &cwd, move |store, place| {
+                let run = citation
+                    .map(|(id, session)| memory::citation(store, &path, &session, &id))
+                    .transpose()?;
+                let (entry, known) = memory::save_with_run(store, place, note, run.as_ref())?;
+                // Only a hint: a note that was kept is never reported as failed.
+                let similar = if known {
+                    vec![]
+                } else {
+                    memory::similar(store, place, &entry).unwrap_or_default()
+                };
+                Ok((entry, known, similar))
+            })
+            .await?;
+            json!({"entry": entry, "known": known, "similar": similar})
+        }
+        "memory.forget" => {
+            let p: Forget = parse(params)?;
+            let entry = in_memory(manager, &p.cwd, move |store, place| {
+                memory::forget(store, place, &p.id, p.delete)
+            })
+            .await?;
+            json!({"entry": entry})
+        }
+        _ => unreachable!(),
+    })
+}
+
 impl Server {
-    /// A new schedule, or a change to one named by `id`. A schedule that starts
-    /// agents or repeats is stored only with `approved`, the user's yes to exactly
-    /// what `dry_run` returned.
-    async fn schedule_set(
-        &self,
-        manager: &Arc<Manager>,
-        params: Value,
-    ) -> std::result::Result<Value, Fault> {
-        let store = manager.store.clone();
+    /// Lists schedules or creates/updates one. A schedule that starts agents or
+    /// repeats is stored only with `approved`, the user's yes to exactly what
+    /// `dry_run` returned.
+    async fn schedule(&self, manager: &Arc<Manager>, method: &str, params: Value) -> RpcResult {
+        if method == "schedule.list" {
+            let p: Schedules = parse(params)?;
+            // The only place a core learns which session it serves.
+            if let (Some(session), Some(cwd)) = (&p.session, &p.cwd) {
+                self.client.arrive(session, cwd);
+            }
+            let mut all = schedule::load(&manager.store)?;
+            if let Some(id) = &p.id {
+                all.retain(|s| &s.id == id);
+                if all.is_empty() {
+                    return Err(Failure::invalid(format!("no schedule `{id}`")).into());
+                }
+            } else {
+                all.retain(|s| {
+                    p.all
+                        || matches!(s.state, schedule::State::Active | schedule::State::Paused)
+                        || s.open()
+                        || !s.pending.is_empty()
+                });
+                for s in &mut all {
+                    let over = s.history.len().saturating_sub(5);
+                    s.history.drain(..over);
+                }
+            }
+            let timer = with_store(manager, |s| Ok(schedule::timer(s))).await?;
+            return Ok(json!({"schedules": all, "timer": timer}));
+        }
         let now = crate::now();
         if params.get("id").is_some() {
             let ch: schedule::Change = parse(params)?;
             self.client.check_receipt(&ch)?;
-            let kept = store.clone();
-            let s = blocking(move || schedule::update(&kept, &ch, now, &schedule::local_offset))
-                .await?;
+            let s = with_store(manager, move |s| {
+                schedule::update(s, &ch, now, &schedule::local_offset)
+            })
+            .await?;
             if s.state == schedule::State::Active {
-                blocking(move || {
-                    schedule::rearm(&store);
+                with_store(manager, |s| {
+                    schedule::rearm(s);
                     Ok(())
                 })
                 .await?;
@@ -1188,7 +1178,8 @@ impl Server {
         let request = serde_json::to_value(&add).map_err(|e| Failure::invalid(e.to_string()))?;
         let mut facts = schedule::Facts::default();
         if let Some(run) = &add.after_run {
-            let source = store
+            let source = manager
+                .store
                 .load(run)
                 .map_err(|_| Failure::invalid(format!("no run `{run}` to wait for")))?;
             if add.after_condition == Some(schedule::RunOn::ArtifactsVerified)
@@ -1222,18 +1213,16 @@ impl Server {
             };
             return Ok(json!({"schedule": planned, "needs_approval": needs, "digest": digest}));
         }
-        let kept = store.clone();
         let (s, receipt) = if needs && approved {
             let given = given.ok_or_else(|| Failure::invalid("missing schedule confirmation"))?;
             let client = self.client.clone();
-            blocking(move || {
-                let s = client.confirm(&kept, planned, &given, &digest)?;
-                Ok((s, given))
+            with_store(manager, move |s| {
+                Ok((client.confirm(s, planned, &given, &digest)?, given))
             })
             .await?
         } else {
             (
-                blocking(move || schedule::add(&kept, planned, false)).await?,
+                with_store(manager, move |s| schedule::add(s, planned, false)).await?,
                 digest,
             )
         };
@@ -1252,7 +1241,7 @@ impl Server {
         } else if s.state == schedule::State::Active
             && matches!(s.action, schedule::Do::Agent { .. })
         {
-            blocking(move || Ok(schedule::arm(&store))).await?;
+            with_store(manager, |s| Ok(schedule::arm(s))).await?;
         }
         Ok(result)
     }
@@ -1286,7 +1275,39 @@ fn moved(manager: &Arc<Manager>, cwd: String, entry: Option<&crate::history::Ent
     }
 }
 
-fn parse<T: DeserializeOwned>(params: Value) -> std::result::Result<T, Fault> {
+fn response(outcome: RpcResult) -> Value {
+    match outcome {
+        Ok(value) => json!({"result": value}),
+        Err(fault) => fault.body(),
+    }
+}
+
+async fn with_store<T: Send + 'static>(
+    manager: &Manager,
+    f: impl FnOnce(&crate::store::Store) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let store = manager.store.clone();
+    blocking(move || f(&store)).await
+}
+
+async fn in_memory<T: Send + 'static>(
+    manager: &Manager,
+    cwd: &str,
+    f: impl FnOnce(&crate::store::Store, &memory::Place) -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let place = memory::Place::of(Path::new(cwd)).await;
+    with_store(manager, move |store| f(store, &place)).await
+}
+
+fn take(params: &mut Value, key: &str) -> Option<Value> {
+    params.as_object_mut().and_then(|map| map.remove(key))
+}
+
+fn take_opt<T: DeserializeOwned>(params: &mut Value, key: &str) -> RpcResult<Option<T>> {
+    take(params, key).map(parse).transpose()
+}
+
+fn parse<T: DeserializeOwned>(params: Value) -> RpcResult<T> {
     serde_json::from_value(params).map_err(|e| Fault::Params(e.to_string()))
 }
 

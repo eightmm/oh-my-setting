@@ -1179,6 +1179,8 @@ fn work_line(r: &Record, silent: Option<State>, results: Option<(PathBuf, bool)>
 pub struct Row<'a> {
     #[serde(flatten)]
     pub record: &'a Record,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub saved_only: bool,
     pub phase: Phase,
     pub line: String,
 }
@@ -1191,6 +1193,7 @@ pub fn row<'a>(store: &Store, record: &'a Record, machines: &[View]) -> Row<'a> 
     let silent = state.filter(|s| !matches!(s, State::Available | State::Registered));
     Row {
         record,
+        saved_only: false,
         phase: phase(record),
         line: work_line(record, silent, remote::results(store, record)),
     }
