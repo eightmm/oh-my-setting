@@ -1426,6 +1426,8 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 		// What a command started ended with it.
 		assert.ok(!existsSync(join(copy, "late.txt")));
 		// A read-only worker gets the reading tools, kept to its folder.
+		const hidden = join(copy, "omit.probe");
+		for (const name of [hidden, join(copy, "one.probe"), join(copy, "two.probe")]) writeFileSync(name, "");
 		writeFileSync(join(copy, "large.txt"), "row\n".repeat(399) + "page-end\nnext-page\nnot-requested\n");
 		script = [
 			[
@@ -1438,13 +1440,20 @@ test("a Pi worker reads only what the core shows it and writes only its copy, al
 				["grep_files", { pattern: "GIT-KEY" }],
 				["grep_files", { pattern: "GIT-KEY", glob: "**/config" }],
 				["find_files", { pattern: "config" }],
+				["find_files", { pattern: "*.probe", limit: 2 }],
+				["find_files", { pattern: "*.probe", limit: 1 }],
 			],
 		];
-		await work(given(r.home, copy));
+		const view = given(r.home, copy);
+		view.OMS_HIDE = JSON.stringify([...JSON.parse(view.OMS_HIDE!), hidden]);
+		await work(view);
 		assert.deepEqual(names(requests[4]), ["find_files", "grep_files", "list_dir", "read_file"]);
 		const reading = answers(requests[5]);
 		assert.match(reading, /changed.*is outside what this worker may read.*\.github\/ci\.yml.*nested\/\.git\/config is outside/);
-		assert.doesNotMatch(reading, /GIT-KEY|not-requested/);
+		assert.doesNotMatch(reading, /GIT-KEY|not-requested|omit\.probe|2 results limit reached/);
+		assert.match(reading, /one\.probe/);
+		assert.match(reading, /two\.probe/);
+		assert.match(reading, /1 results limit reached/);
 		assert.match(reading, /page-end[^]*offset=401[^]*next-page/);
 		assert.equal(reading.split("next-page").length, 2);
 		assert.equal(reading.split("No matches found").length - 1, 2, reading);
