@@ -1988,11 +1988,16 @@ run("the OMS footer comes back after a reload, until Pi's own is chosen", async 
 });
 
 run("resuming a saved branch delivers a missed completion once and never starts a worker", async (r) => {
-	const saved = (path: string[], shown?: unknown) => Object.assign(r.ctx.sessionManager, {
-		getSessionFile: () => join(r.home, "saved.jsonl"),
-		getLeafId: () => path.at(-1),
-		getBranch: () => [...path.map((id) => ({ id })), ...(shown ? [{ id: "result", type: "custom_message", customType: "oms-result", details: shown }] : [])],
-	});
+	const saved = (path: string[], shown?: unknown) => {
+		const entries = path.map((id, i) => ({ id, parentId: path[i - 1] ?? null }));
+		if (shown) entries.push(Object.assign({ id: "result", parentId: path.at(-1)! }, { type: "custom_message", customType: "oms-result", details: shown }));
+		Object.assign(r.ctx.sessionManager, {
+			getSessionFile: () => join(r.home, "saved.jsonl"),
+			getLeafId: () => entries.at(-1)?.id,
+			getEntry: (id: string) => entries.find((e) => e.id === id),
+			getBranch: () => entries.slice(),
+		});
+	};
 	saved(["root", "asked"]);
 	const ask = { action: "ask", task: "FAKE=ok", background: true };
 	const started = await r.tool("oms_agents", ask);
@@ -2020,6 +2025,44 @@ run("resuming a saved branch delivers a missed completion once and never starts 
 	await until("the receipt", () => !pending());
 	assert.equal(r.messages.length, 1);
 	assert.equal(r.calls().length, 1);
+});
+
+run("a result appended during recovery is not delivered twice or found by walking all 24k entries", async (r) => {
+	const file = () => join(r.home, "saved.jsonl");
+	Object.assign(r.ctx.sessionManager, { getSessionFile: file, getLeafId: () => "asked", getEntry: () => ({ id: "asked", parentId: null }), getBranch: () => [{ id: "asked" }] });
+	const started = await r.tool("oms_agents", { action: "ask", task: "FAKE=ok", background: true });
+	await until("the first message", () => r.messages.some(({ message }) => message.customType === "oms-result"));
+	const { details } = r.messages[0]!.message;
+	r.messages.length = 0;
+	await r.replace("resume", "session-1");
+	const entries = Array.from({ length: 24_000 }, (_, i) => ({ id: String(i), parentId: i ? String(i - 1) : null }));
+	entries.push({ id: "asked", parentId: "23999" });
+	let scans = 0, lookups = 0;
+	Object.assign(r.ctx.sessionManager, {
+		getSessionFile: file, getLeafId: () => entries.at(-1)!.id,
+		getEntry: (id: string) => { lookups++; return entries[id === "asked" ? 24000 : id === "result" ? 24001 : Number(id)]; },
+		getBranch: () => { scans++; return entries.slice(); },
+	});
+	const get = Core.prototype.call;
+	const core = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof get>) {
+		const answer = await get.apply(this, args);
+		if (args[0] === "agent.get" && (args[1] as Methods["agent.get"][0]).id === started.details.run.id) {
+			entries.push(Object.assign({ id: "result", parentId: "asked" }, { type: "custom_message", customType: "oms-result", details }));
+		}
+		return answer;
+	});
+	try {
+		await r.emit("session_tree");
+		await until("the saved result during lookup", () => entries.at(-1)?.id === "result");
+		await new Promise((done) => setImmediate(done));
+		assert.equal(r.messages.length, 0, "Pi persisted the same result during agent.get");
+		const pending = () => JSON.parse(readFileSync(join(r.home, ".local/state/oms/requests.json"), "utf8"))[0].pending;
+		await r.emit("agent_settled");
+		await until("acknowledgement on the same branch", () => !pending());
+		assert.equal(scans, 0);
+		assert.ok(lookups > 0 && lookups <= 3 * 4096, `${lookups} entry lookups`);
+		assert.equal(r.calls().length, 1);
+	} finally { core.mock.restore(); }
 });
 
 run("a Hub revision rechecks the selected hunk and starts a continuation only after input", async (r) => {
