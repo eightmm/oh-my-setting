@@ -2003,9 +2003,22 @@ fn waiting_for_a_remote_change_rechecks_machine_access_without_stale_ssh() {
     ] {
         rig.config(changed);
         let before = connections(&rig);
-        assert!(server.call("agent.wait", ask.clone()).is_err(), "{changed}");
+        let denied = server.call("agent.wait", ask.clone()).unwrap_err();
+        assert!(
+            denied
+                .to_string()
+                .contains("original machine is no longer available"),
+            "{denied}"
+        );
         assert_eq!(connections(&rig), before, "{changed}");
     }
+    // A date that has passed prevents starts, not observing an existing job.
+    rig.config(&saved.replace("[machines.lab]", "[machines.lab]\nuntil = '2020-01-01'"));
+    let result = rig
+        .serve()
+        .call("agent.wait", json!({"id":id,"timeout_secs":1}))
+        .unwrap();
+    assert_eq!(result["wait"], "timeout", "{result}");
     rig.config(&saved);
     set(&rig, "101", 1, "COMPLETED");
     assert!(rig.cli(&["attach", &id]).status.success());

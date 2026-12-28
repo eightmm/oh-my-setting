@@ -162,7 +162,9 @@ pub(crate) async fn wait(
         let now = Instant::now();
         if now >= next && now < deadline {
             let cfg = manager.recovery_config()?;
-            let machine = machines::known(&cfg, &first.machine)?;
+            let machine = cfg.machines.get(&first.machine).ok_or_else(|| {
+                Failure::invalid("the original machine is no longer available; check settings before reloading OMS")
+            })?;
             Link::new(store, &first.machine, machine).held(&first)?;
             let left = deadline.saturating_duration_since(now);
             refresh(
@@ -237,12 +239,13 @@ pub(crate) async fn confirmed(
         if let Ok(record) = load(store, &id)
             && !record.live()
         {
-            let artifacts =
-                artifacts && cfg.results(&record.project) == manager.cfg.results(&record.project);
+            let rules = cfg.results(&record.project);
+            let collection = (artifacts && rules == manager.cfg.results(&record.project))
+                .then(|| rules.cloned());
             machines
                 .entry(record.machine.clone())
                 .or_insert_with(Vec::new)
-                .push((record, artifacts));
+                .push((record, collection));
         }
     }
     let mut set = tokio::task::JoinSet::new();
@@ -299,11 +302,15 @@ pub(crate) async fn confirmed(
                     }
                     confirmed.push((r.id.clone(), attempt));
                 }
-                if collect
+                if let Some(rules) = collect
                     && r.progress == Progress::Ended(0)
                     && super::fetch::owed(&store, &r) == Some(0)
                 {
-                    super::finish(&link, &r, false, true, &mut |_| {}).await;
+                    let retry = Link {
+                        collection: Some((&r.project, rules.as_ref())),
+                        ..link
+                    };
+                    super::collect(&retry, &r, true, &mut |_| {}).await;
                 }
             }
             confirmed

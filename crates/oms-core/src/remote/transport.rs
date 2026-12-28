@@ -2,7 +2,7 @@
 
 use super::{Link, MOST_TEXT, Progress, fresh, sh};
 use crate::{
-    config::Machine,
+    config::{Config, Machine, Paths},
     machines::{self, State},
     process::{self, End, Spec},
     scrub,
@@ -139,7 +139,20 @@ impl<'a> Link<'a> {
             store,
             name,
             machine,
+            collection: None,
         }
+    }
+
+    pub(super) fn check_collection(&self) -> Result<()> {
+        if let Some((project, rules)) = self.collection {
+            let cfg = Config::for_machines(&Paths::from_env()?)?;
+            if cfg.machines.get(self.name) != Some(self.machine) || cfg.results(project) != rules {
+                return Err(Failure::invalid(
+                    "automatic collection paused: machine or result settings changed",
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The device that the machine's `tailscale` means, once it was seen.
@@ -195,6 +208,7 @@ impl<'a> Link<'a> {
     ) -> Result<Contact> {
         // What another device says would be taken for this machine's.
         machines::same_device(self.store, self.name, self.machine).await?;
+        self.check_collection()?;
         let mark = format!("oms-v2-{:016x}", fresh());
         let root = sh(&self.machine.root);
         let setup = sh(self.machine.setup.as_deref().unwrap_or_default());

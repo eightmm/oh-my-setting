@@ -284,7 +284,8 @@ impl Manager {
     pub(crate) fn recovery_config(&self) -> Result<Config> {
         let mut cfg = self.machine_config()?;
         cfg.machines.retain(|name, m| {
-            self.cfg.machines.get(name) == Some(m) && crate::machines::closed(m).is_none()
+            // Expiry bars new work, not following an existing job.
+            m.enabled && self.cfg.machines.get(name) == Some(m)
         });
         Ok(cfg)
     }

@@ -435,6 +435,8 @@ pub struct Link<'a> {
     store: &'a Store,
     name: &'a str,
     machine: &'a Machine,
+    /// Only for unattended collection. No project rule is itself a policy.
+    collection: Option<(&'a str, Option<&'a config::Results>)>,
 }
 
 /// A number nobody else has: it is in names that must not meet.
@@ -932,16 +934,21 @@ pub(crate) async fn work(
         if r.slurm.is_none() {
             due.push(r.id.clone());
         }
-        let (_, live, ids) = names
-            .entry(r.machine.clone())
-            .or_insert_with(|| (machine.clone(), false, Vec::new()));
+        let (_, live, ids, _) = names.entry(r.machine.clone()).or_insert_with(|| {
+            (
+                machine.clone(),
+                false,
+                Vec::new(),
+                cfg.results(&r.project).cloned(),
+            )
+        });
         *live |= r.live();
         ids.push(r.id.clone());
     }
     let due = std::sync::Arc::new(due);
     let capacity = std::sync::Arc::new(tokio::sync::OnceCell::new());
     let mut looks = Vec::new();
-    for (name, (machine, live, ids)) in names {
+    for (name, (machine, live, ids, rules)) in names {
         let (due, capacity) = (due.clone(), capacity.clone());
         let store = store.clone();
         let (place, cwd) = (place.to_string(), cwd.to_path_buf());
@@ -990,7 +997,11 @@ pub(crate) async fn work(
                     // Nobody has seen its output for that.
                     let quiet = &mut |_: Event| {};
                     if let Ok(sure) = again(&link, &mut record, quiet).await {
-                        finish(&link, &record, false, sure, quiet).await;
+                        let retry = Link {
+                            collection: Some((&record.project, rules.as_ref())),
+                            ..link
+                        };
+                        collect(&retry, &record, sure, quiet).await;
                         wait = fetch::retry_in(&store, &record);
                     }
                 }
