@@ -1269,6 +1269,26 @@ or if no search ran. For the two quoted-term probes it means one search
 with the intended single term after trimming and case folding. No raw
 query was kept. No failed pair was dropped or retried.
 
+## Worker file search
+
+[Page medians](find-pages.csv) use Pi 1.10.0's registered `find_files` in
+fresh processes, one warm-up and three alternate-order pairs. `version` is
+the first 12 SHA-256 digits of `worker.ts` (`79551a868026` before,
+`aaee6799365e` after). One flat temporary directory with `n` matches.
+`limited` requests 12 and `default` 1,000. `seen` counts calls to resolve
+paths below the search root, not filesystem syscalls. `ms` measures tool
+execution; `cpu_us` is Node only, not child processes. `rss_KiB` is the
+process high-water mark through this call, including startup and controls.
+No inference, credentials, private files or remote machines.
+
+Each invocation also checked two visible files at and beyond the limit,
+no matches, a hidden file and an outside symlink. All returned page sizes
+and truncation notices matched the expected limits. Default ripgrep can
+return a different subset on each invocation: matching page sets in 3/12
+limited and 4/12 default pairs, vs 12/12 each with Node. With `rg -j 1`
+as an additional order control, all 36 non-hidden pairs matched including
+the exact sets of paths. No sorting or thread override in the product.
+
 ## Reusing a reported location
 
 [Checkout replay](citation-copy.jsonl) uses two release controllers, separate

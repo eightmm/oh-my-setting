@@ -1451,6 +1451,22 @@ redundant file context. The 25 offline hook runs per session were not model
 calls. Neither the full provider input nor a change in the earlier 379 s and
 449 s end-to-end compaction times can be inferred from these counts.
 
+### Worker file search
+
+Pi asks the worker for one more match than it will show so it can report
+truncation. OMS used to resolve every matching path before taking that
+page. `3cc374369` stops resolving once it has enough visible names. With
+100,000 matches a request for 12 visited 13 instead of 100,000 paths; the
+default page visited 1,001. Median [search times](evidence/find-pages.csv)
+for 12 results fell from 498 to 47 ms with ripgrep and 708 to 35 ms with
+Node glob. Ripgrep still produces its full listing. On a 200-file default
+page, median Node process CPU with ripgrep **rose** from 7.2 to 10.6 ms.
+
+The search now also omits names explicitly hidden by the core. A synthetic
+hidden name appeared in 24/24 earlier checks and 0/24 afterward. This tests
+listing, not content access. The worker still checks each result's real path
+before counting it. These are offline tool calls, not whole-task savings.
+
 ### Small paired pilot (2026-12-26)
 
 Linux, Pi 1.12.0, same subscription model and defaults in each arm, one
