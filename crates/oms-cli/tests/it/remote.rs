@@ -823,6 +823,49 @@ fn a_fetched_result_is_never_replaced_by_that_of_another_run() {
 }
 
 #[test]
+fn a_ping_tries_only_one_own_peer_and_keeps_addresses_to_itself() {
+    let rig = Rig::new();
+    rig.program(
+        "bin/tailscale",
+        "#!/bin/sh\n[ $1 = status ] && exec cat $HOME/net.json\necho \"$*\" >>$HOME/pings\ncat $HOME/pong\nexit 1",
+    );
+    let peer = |name: &str, user: u64| json!({"DNSName": name, "Online": false, "UserID": user, "TailscaleIPs": ["100.64.0.2"]});
+    let net = json!({"BackendState": "Running", "Self": peer("desk.t.example.", 1), "Peer": {
+        "a": peer("lab.t.example.", 1), "b": peer("theirs.t.example.", 2),
+        "c": peer("twin.one.example.", 1), "d": peer("twin.two.example.", 1)}});
+    rig.put("net.json", &net.to_string());
+    rig.cli(&["machines", "--discover"]);
+    assert!(!rig.home.join("pings").exists(), "nothing pings unasked");
+    for refused in ["desk", "theirs", "twin", "other", "100.64.0.2"] {
+        let out = rig.cli(&["machines", "--ping", refused]);
+        assert!(!out.status.success(), "{refused}: {out:?}");
+    }
+    assert!(!rig.home.join("pings").exists());
+
+    let said = |pong: &str| {
+        rig.put("pong", pong);
+        let out = rig.cli(&["--json", "machines", "--ping", "lab"]);
+        let all = format!("{}{}", self::out(&out), err(&out));
+        assert!(!all.contains("100.64") && !all.contains("192.0.2"), "{all}");
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.success(), json)
+    };
+    let (ok, seen) = said(
+        "pong from lab (100.64.0.2) via DERP(nyc) in 80ms\npong from lab (100.64.0.2) via 192.0.2.7:41641 in 4ms\n",
+    );
+    assert!(ok, "{seen}");
+    assert_eq!(seen["result"], "pong");
+    assert_eq!(seen["path"], "direct");
+    assert_eq!(seen["latency_ms"], 4);
+    assert_eq!(seen["online"], false);
+    assert_eq!(rig.read("pings"), "ping --c=5 --timeout=2s 100.64.0.2\n");
+    let (ok, seen) = said("ping \"100.64.0.2\" timed out\n");
+    assert!(!ok && seen["result"] == "timeout", "{seen}");
+    let (ok, seen) = said("500 100.64.0.2 key refused\n");
+    assert!(!ok && seen["result"] == "error", "{seen}");
+}
+
+#[test]
 fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     let rig = rig();
     let settings =

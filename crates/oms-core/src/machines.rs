@@ -13,6 +13,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -320,6 +321,137 @@ pub async fn network(store: &Store, now: bool) -> Result<Heard> {
 async fn current(store: &Store) -> Option<Tailnet> {
     let heard = network(store, false).await.ok()?;
     heard.net.filter(|_| heard.error.is_none())
+}
+
+/// Pings of one [`ping`] at most, and seconds that each may wait.
+const PINGS: u32 = 5;
+const PING_WAIT: u64 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reply {
+    Pong,
+    Timeout,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    Direct,
+    Derp,
+    Unknown,
+}
+
+/// What `tailscale ping` saw. None of its text is kept, which holds addresses.
+#[derive(Debug, Serialize)]
+pub struct Pinged {
+    pub device: String,
+    /// What the control plane said, which the ping does not depend on.
+    pub online: Option<bool>,
+    pub result: Reply,
+    /// The path of the last pong: a relayed one may become direct.
+    pub path: Route,
+    pub latency_ms: Option<u64>,
+}
+
+/// Pings one device of the user's network, by the name that discovery shows. Nothing
+/// is logged in to or changed.
+pub async fn ping(store: &Store, wanted: &str) -> Result<Pinged> {
+    let heard = network(store, true).await?;
+    let net = heard.net.filter(|_| heard.error.is_none());
+    let Some(net) = net.filter(|n| n.backend == "Running") else {
+        return Err(Failure::invalid(
+            "Tailscale does not answer or is not connected",
+        ));
+    };
+    let wanted = wanted.trim_end_matches('.');
+    let same = |name: &str| name.eq_ignore_ascii_case(wanted);
+    let mut found = net.devices.iter().filter(|d| {
+        // Without any name, `name` gives an address.
+        (d.dns_name.is_some() || d.host_name.is_some()) && same(d.name())
+            || d.dns_name.as_deref().is_some_and(same)
+    });
+    let (Some(device), None) = (found.next(), found.next()) else {
+        return Err(Failure::invalid(
+            "not the name of exactly one device; `oms machines --discover` lists them",
+        ));
+    };
+    if device.local || device.foreign {
+        return Err(Failure::invalid(
+            "only another device of your own is pinged, not this computer or a shared one",
+        ));
+    }
+    let mut addresses = device.addresses.iter();
+    let Some(address) = addresses.find_map(|a| a.parse::<IpAddr>().ok()) else {
+        return Err(Failure::invalid("Tailscale gives no address for it"));
+    };
+    let answer = process::capture(Spec {
+        program: "tailscale".into(),
+        args: [
+            "ping".into(),
+            format!("--c={PINGS}").into(),
+            format!("--timeout={PING_WAIT}s").into(),
+            address.to_string().into(),
+        ]
+        .into(),
+        env: process::helper_env(&[]),
+        merged: false,
+        cwd: "/".into(),
+        stdin: Vec::new(),
+        hold_stdin: false,
+        // Each ping may wait, and a second passes between two.
+        timeout: Duration::from_secs(u64::from(PINGS) * (PING_WAIT + 1) + 5),
+    })
+    .await;
+    let (result, path, latency_ms) = match answer {
+        // It ends with a failure where no direct path came about, although it answered.
+        Ok((_, out, _)) => pongs(&out),
+        Err(e) if e.kind == FailureKind::Timeout => (Reply::Timeout, Route::Unknown, None),
+        Err(_) => (Reply::Error, Route::Unknown, None),
+    };
+    Ok(Pinged {
+        device: device.name().to_string(),
+        online: device.online,
+        result,
+        path,
+        latency_ms,
+    })
+}
+
+/// Reads `pong from NAME (ADDRESS) via PATH in TIME`; the last pong counts.
+fn pongs(out: &str) -> (Reply, Route, Option<u64>) {
+    let last = out.lines().rev().find(|l| l.starts_with("pong from "));
+    let Some(line) = last else {
+        let silent = out
+            .lines()
+            .any(|l| l.starts_with("ping ") && l.ends_with(" timed out"));
+        let result = if silent { Reply::Timeout } else { Reply::Error };
+        return (result, Route::Unknown, None);
+    };
+    let Some((via, time)) = line
+        .split_once(" via ")
+        .and_then(|(_, rest)| rest.rsplit_once(" in "))
+    else {
+        return (Reply::Pong, Route::Unknown, None);
+    };
+    let path = if via.starts_with("DERP(") {
+        Route::Derp
+    } else if via.parse::<SocketAddr>().is_ok() {
+        Route::Direct
+    } else {
+        Route::Unknown
+    };
+    // Go writes whole milliseconds as `34ms`, `1.234s` or `0s`.
+    let ms = match time.strip_suffix("ms") {
+        Some(ms) => ms.parse().ok(),
+        None => time
+            .strip_suffix('s')
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|s| (0.0..60.0).contains(s))
+            .map(|s| (s * 1000.0).round() as u64),
+    };
+    (Reply::Pong, path, ms)
 }
 
 /// Which device a machine's `tailscale` meant when it was first seen.
@@ -935,6 +1067,19 @@ mod tests {
         let out = r#"{"BackendState":"NeedsLogin","Self":{"DNSName":"","TailscaleIPs":null},"Peer":null}"#;
         let net = Tailnet::new(serde_json::from_str(out).unwrap());
         assert_eq!(net.sees("lab", None), Net::Unavailable);
+    }
+
+    #[test]
+    fn a_ping_tells_the_last_path_and_nothing_it_is_unsure_of() {
+        let relayed = "pong from lab (100.64.0.2) via DERP(nyc) in 1.5s\n";
+        assert_eq!(pongs(relayed), (Reply::Pong, Route::Derp, Some(1500)));
+        let v6 = format!("{relayed}pong from lab (100.64.0.2) via [2001:db8::1]:41641 in 0s\n");
+        assert_eq!(pongs(&v6), (Reply::Pong, Route::Direct, Some(0)));
+        let other = "pong from lab (100.64.0.2) via peer-relay(192.0.2.1:1:vni:2) in 3ms\n";
+        assert_eq!(pongs(other), (Reply::Pong, Route::Unknown, Some(3)));
+        let silent = "ping \"100.64.0.2\" timed out\n";
+        assert_eq!(pongs(silent).0, Reply::Timeout);
+        assert_eq!(pongs("").0, Reply::Error);
     }
 
     fn view(extra: impl FnOnce(&mut View)) -> View {
