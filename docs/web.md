@@ -100,7 +100,9 @@ runs neither:
 
 Then open the printed `https://` address on the phone, or the address without the code and
 type the code. For another device, `oms web link` prints a new one. A login on the phone is
-no login on this computer, and the other way round. Being in your network is no login, nor
+no login on this computer, and the other way round. The browser of a phone can put the page on
+the home screen, where it opens without an address bar. Nothing of it is kept there: without a
+connection it does not open. Being in your network is no login, nor
 is the name that Tailscale adds to a request. Never use `tailscale funnel` for it: that
 opens the login page to the internet.
 

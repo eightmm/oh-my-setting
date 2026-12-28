@@ -37,6 +37,7 @@ struct Got {
     status: u16,
     head: String,
     body: String,
+    bytes: Vec<u8>,
 }
 
 impl Got {
@@ -80,7 +81,8 @@ fn read(io: &mut impl BufRead, empty: bool) -> Got {
     Got {
         status: head.split(' ').nth(1).unwrap().parse().unwrap(),
         head,
-        body: String::from_utf8(body).unwrap(),
+        body: String::from_utf8_lossy(&body).into(),
+        bytes: body,
     }
 }
 
@@ -269,15 +271,18 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
         let (path, kind) = match name.rsplit_once('.').unwrap().1 {
             "html" => ("/".to_string(), "text/html"),
             "css" => (format!("/{name}"), "text/css"),
-            _ => (format!("/{name}"), "text/javascript"),
+            "js" => (format!("/{name}"), "text/javascript"),
+            "webmanifest" => (format!("/{name}"), "application/manifest+json"),
+            "png" => (format!("/{name}"), "image/png"),
+            other => panic!("the page has a file of a kind that is not served: {other}"),
         };
         let got = web.get(&path);
         assert_eq!(got.status, 200, "{name}");
         assert!(
-            got.head.contains(&format!("content-type: {kind};")),
+            got.head.contains(&format!("content-type: {kind}")),
             "{name}"
         );
-        assert_eq!(got.body, fs::read_to_string(file.path()).unwrap());
+        assert!(got.bytes == fs::read(file.path()).unwrap(), "{name}");
     }
     let refused = web.get("/api/v1/overview");
     assert_eq!(
@@ -319,6 +324,38 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
     assert_eq!(out.status, 200, "{}", out.body);
     assert!(out.head.contains("oms_web=; ") && out.head.contains("max-age=0"));
     assert_eq!(web.get("/api/v1/nowhere").status, 401);
+}
+
+/// What Chrome asks of a page before it offers to install it, and what iOS puts on the home
+/// screen; none of it needs a login, nor keeps anything of the user's.
+#[test]
+fn the_page_can_be_installed() {
+    let rig = Rig::new();
+    let web = Web::start(&rig);
+    let page = web.get("/").body;
+    let link = |rel: &str| {
+        let (_, rest) = page.split_once(&format!("rel=\"{rel}\" href=\"")).unwrap();
+        format!("/{}", rest.split_once('"').unwrap().0)
+    };
+    let said = web.get(&link("manifest")).json();
+    let facts = ["name", "start_url", "display"].map(|k| said[k].as_str().unwrap());
+    assert_eq!(facts, ["OMS", "/", "standalone"]);
+    let mut sizes = Vec::new();
+    for icon in said["icons"].as_array().unwrap() {
+        let got = web.get(icon["src"].as_str().unwrap());
+        assert!(got.head.contains("content-type: image/png"), "{}", got.head);
+        assert!(got.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let side = |at: usize| u32::from_be_bytes(got.bytes[at..at + 4].try_into().unwrap());
+        let size = format!("{}x{}", side(16), side(20));
+        assert_eq!(icon["sizes"], size);
+        sizes.push(size);
+    }
+    assert_eq!(sizes, ["192x192", "512x512"]);
+    assert!(
+        web.get(&link("apple-touch-icon"))
+            .bytes
+            .starts_with(b"\x89PNG")
+    );
 }
 
 #[test]

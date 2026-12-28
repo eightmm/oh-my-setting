@@ -45,24 +45,33 @@ const KNOWN: usize = 64;
 const STRANGERS: usize = 12;
 
 /// The page, which is in the binary. It holds nothing of the user's.
-const FILES: &[(&str, &str, &str)] = &[
-    ("/", HTML, include_str!("ui/index.html")),
-    ("/act.js", JS, include_str!("ui/act.js")),
-    ("/app.css", CSS, include_str!("ui/app.css")),
-    ("/api.js", JS, include_str!("ui/api.js")),
-    ("/app.js", JS, include_str!("ui/app.js")),
-    ("/diff.js", JS, include_str!("ui/diff.js")),
-    ("/dom.js", JS, include_str!("ui/dom.js")),
-    ("/lines.js", JS, include_str!("ui/lines.js")),
-    ("/live.js", JS, include_str!("ui/live.js")),
-    ("/md.js", JS, include_str!("ui/md.js")),
-    ("/parts.js", JS, include_str!("ui/parts.js")),
-    ("/run.js", JS, include_str!("ui/run.js")),
-    ("/views.js", JS, include_str!("ui/views.js")),
+const FILES: &[(&str, &str, &[u8])] = &[
+    ("/", HTML, include_bytes!("ui/index.html")),
+    ("/act.js", JS, include_bytes!("ui/act.js")),
+    ("/app.css", CSS, include_bytes!("ui/app.css")),
+    ("/api.js", JS, include_bytes!("ui/api.js")),
+    ("/app.js", JS, include_bytes!("ui/app.js")),
+    ("/diff.js", JS, include_bytes!("ui/diff.js")),
+    ("/dom.js", JS, include_bytes!("ui/dom.js")),
+    ("/lines.js", JS, include_bytes!("ui/lines.js")),
+    ("/live.js", JS, include_bytes!("ui/live.js")),
+    ("/md.js", JS, include_bytes!("ui/md.js")),
+    ("/parts.js", JS, include_bytes!("ui/parts.js")),
+    ("/run.js", JS, include_bytes!("ui/run.js")),
+    ("/views.js", JS, include_bytes!("ui/views.js")),
+    (
+        "/manifest.webmanifest",
+        MANIFEST,
+        include_bytes!("ui/manifest.webmanifest"),
+    ),
+    ("/icon-192.png", PNG, include_bytes!("ui/icon-192.png")),
+    ("/icon-512.png", PNG, include_bytes!("ui/icon-512.png")),
 ];
 const HTML: &str = "text/html; charset=utf-8";
 const CSS: &str = "text/css; charset=utf-8";
 const JS: &str = "text/javascript; charset=utf-8";
+const MANIFEST: &str = "application/manifest+json";
+const PNG: &str = "image/png";
 
 const HEADERS: &[(&str, &str)] = &[
     (
@@ -512,9 +521,9 @@ fn guard(
 /// The page itself, which needs no login.
 pub fn file(method: &Method, path: &str) -> Result<Reply, Refusal> {
     let file = FILES.iter().find(|(at, ..)| *at == path);
-    let (_, kind, text) = file.ok_or_else(|| Refusal::missing("there is no such page"))?;
+    let (_, kind, bytes) = file.ok_or_else(|| Refusal::missing("there is no such page"))?;
     reads(method)?;
-    let mut reply = Response::new(Out::Text(Bytes::from_static(text.as_bytes())));
+    let mut reply = Response::new(Out::Text(Bytes::from_static(bytes)));
     let kind = HeaderValue::from_static(kind);
     reply.headers_mut().insert(header::CONTENT_TYPE, kind);
     Ok(reply)
