@@ -761,6 +761,251 @@ fn files_that_do_not_answer_hold_up_only_who_asks_for_them() {
     assert!(took < 2.0, "{took}");
 }
 
+/// An open page: its events as they come.
+struct Page(BufReader<TcpStream>);
+
+impl Page {
+    fn open(web: &Web, query: &str, last: Option<&str>) -> Self {
+        let last = last.map_or(String::new(), |id| format!("Last-Event-ID: {id}\r\n"));
+        let mut io = BufReader::new(web.connect());
+        let path = format!("/api/v1/stream{query}");
+        let ask = web.request("GET", &path, &last, "");
+        io.get_mut().write_all(ask.as_bytes()).unwrap();
+        let got = read(&mut io, true);
+        assert_eq!(got.status, 200, "{}", got.head);
+        assert!(got.head.contains("content-type: text/event-stream"));
+        Self(io)
+    }
+    /// The next piece as it was sent; none at the end.
+    fn piece(&mut self) -> Option<String> {
+        let mut size = String::new();
+        self.0.read_line(&mut size).unwrap();
+        let size = usize::from_str_radix(size.trim(), 16).unwrap_or(0);
+        let mut text = vec![0; size + 2];
+        self.0.read_exact(&mut text).ok()?;
+        text.truncate(size);
+        (size > 0).then(|| String::from_utf8(text).unwrap())
+    }
+    /// The id, name and data of the next event; a page's first piece has only an id.
+    fn next(&mut self) -> (String, String, Value) {
+        let text = self.piece().expect("the stream ended");
+        let line = |name: &str| {
+            let line = text.lines().find_map(|l| l.strip_prefix(name));
+            line.unwrap_or_default().to_string()
+        };
+        let data = serde_json::from_str(&line("data: ")).unwrap_or_default();
+        (line("id: "), line("event: "), data)
+    }
+}
+
+/// Owned by this process, so that it counts as at work.
+fn at_work(rig: &Rig, id: &str) -> RunRecord {
+    let mut run = record(rig, id, 5, RunStatus::Running);
+    run.owner = oms_core::process::identify(std::process::id() as i32);
+    run
+}
+
+#[test]
+fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    let mut old = record(&rig, "r1", 50, RunStatus::Succeeded);
+    save(&store, &old);
+    let web = Web::known(&rig);
+    let project = project(&web, &rig);
+    let mut page = Page::open(&web, "", None);
+    let (start, name, _) = page.next();
+    assert_eq!(name, "", "nothing has happened");
+    let mut new = at_work(&rig, "r2");
+    new.seq = 7;
+    // As when a run starts: first its directory, then its record.
+    fs::create_dir(store.dir("r2")).unwrap();
+    std::thread::sleep(Duration::from_millis(1500));
+    save(&store, &new);
+    let (id, name, data) = page.next();
+    assert_eq!(name, "run");
+    let said = json!({"id": "r2", "project_id": project, "status": "running", "seq": 7});
+    assert_eq!(data, said);
+    // What a snapshot shows after an event is not older than the event.
+    assert_eq!(web.read("/overview")["counts"]["running"], 1);
+
+    // While nobody looks: a verdict from another process, and a run that is dropped.
+    drop(page);
+    std::thread::sleep(Duration::from_millis(2500));
+    old.verdict = Some(oms_core::types::Verdict::Accepted);
+    save(&store, &old);
+    fs::remove_dir_all(store.dir("r2")).unwrap();
+    let mut page = Page::open(&web, "", Some(&id));
+    let mut missed = [page.next(), page.next()];
+    missed.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(
+        (missed[0].1.as_str(), &missed[0].2),
+        ("gone", &json!({"id": "r2"}))
+    );
+    assert_eq!(
+        (missed[1].1.as_str(), &missed[1].2["id"]),
+        ("run", &json!("r1"))
+    );
+    // All of it once more for one that saw none of it, and then nothing old.
+    let mut from = Page::open(&web, "", Some(&start));
+    let names: Vec<_> = (0..3).map(|_| from.next().1).collect();
+    assert_eq!(names[0], "run");
+    assert_eq!(names.iter().filter(|n| *n == "gone").count(), 1);
+
+    let (boot, number) = start.split_once('.').unwrap();
+    for unknown in [
+        format!("0{boot}.{number}"),
+        format!("{boot}.99"),
+        "x".into(),
+    ] {
+        let (_, name, data) = Page::open(&web, "", Some(&unknown)).next();
+        assert_eq!((name.as_str(), data), ("reset", json!({})), "{unknown}");
+    }
+}
+
+#[test]
+fn a_page_hears_of_the_last_output_before_the_end() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    let mut run = at_work(&rig, "r1");
+    save(&store, &run);
+    let say = |text: &str| {
+        let mut log = store.open_transcript("r1").unwrap();
+        log.line(text);
+        log.flush();
+    };
+    say("one");
+    let web = Web::known(&rig);
+    let end = || web.read("/runs/r1/output?tail=1")["next"].clone();
+    let mut page = Page::open(&web, "?run=r1", None);
+    let mut other = Page::open(&web, "", None);
+    page.next();
+    other.next();
+    let (_, name, data) = page.next();
+    assert_eq!((name.as_str(), &data["end"]), ("output", &end()));
+    // Both between two looks.
+    say("two");
+    run.status = RunStatus::Succeeded;
+    run.finished_at = Some(oms_core::now());
+    save(&store, &run);
+    let (mut last, mut name, mut data) = (Value::Null, String::new(), Value::Null);
+    while name != "run" {
+        last = data["end"].take();
+        (_, name, data) = page.next();
+    }
+    assert_eq!((&last, &data["status"]), (&end(), &json!("succeeded")));
+    // Who watches no run hears of no output.
+    assert_eq!(other.next().1, "run");
+    // It had ended when this page began to watch.
+    let mut late = Page::open(&web, "?run=r1", None);
+    late.next();
+    let (_, name, data) = late.next();
+    assert_eq!((name.as_str(), &data["end"]), ("output", &end()));
+    assert_eq!(late.next().2["status"], "succeeded");
+    assert_eq!(web.get("/api/v1/stream?run=r9").status, 404);
+}
+
+#[test]
+fn streams_are_bounded_and_end_with_the_login() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    for n in 0..9 {
+        save(&store, &at_work(&rig, &format!("r{n}")));
+    }
+    let mut web = Web::known(&rig);
+    let mut pages: Vec<_> = (0..8)
+        .map(|n| Page::open(&web, &format!("?run=r{n}"), None))
+        .collect();
+    assert_eq!(web.get("/api/v1/stream?run=r8").status, 503);
+    pages.push(Page::open(&web, "?run=r7", None));
+    pages.extend((0..15).map(|_| Page::open(&web, "", None)));
+    let full = web.get("/api/v1/stream");
+    assert_eq!((full.status, full.kind().as_str()), (503, "busy"));
+    assert!(full.head.contains("retry-after: "));
+    assert_eq!(web.get("/api/v1/overview").status, 200);
+    drop(pages);
+    eventually("the places are free again", || {
+        let got = web.send("HEAD", "/api/v1/stream", "", "");
+        got.status == 200
+    });
+    // Two logins, and one of them ends: that page gets nothing more, the other goes on.
+    let code = rig.json(&["web", "link"])["code"].clone();
+    let other = cookie(&web.log_in_with(code.as_str().unwrap()));
+    let mut kept = Page::open(&web, "", None);
+    kept.next();
+    web.cookie = other;
+    let mut last = Page::open(&web, "", None);
+    last.next();
+    assert_eq!(web.send("POST", "/api/v1/logout", "", "").status, 200);
+    assert_eq!(kept.piece().as_deref(), Some(": \n\n"));
+    assert_eq!(last.piece(), None);
+}
+
+/// How much a server has read from files.
+#[cfg(target_os = "linux")]
+fn bytes_read(web: &Web) -> u64 {
+    let io = fs::read_to_string(format!("/proc/{}/io", web.pid())).unwrap();
+    let read = io.lines().find_map(|l| l.strip_prefix("rchar: ")).unwrap();
+    read.parse().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn five_pages_read_as_much_as_one() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    let mut run = at_work(&rig, "r1");
+    run.task = "x".repeat(50_000);
+    save(&store, &run);
+    let web = Web::known(&rig);
+    let mut change = |pages: &mut [Page]| {
+        let before = bytes_read(&web);
+        for _ in 0..3 {
+            run.seq += 1;
+            save(&store, &run);
+            for page in &mut *pages {
+                while page.next().2["seq"] != run.seq {}
+            }
+        }
+        bytes_read(&web) - before
+    };
+    let mut pages = vec![Page::open(&web, "?run=r1", None)];
+    let one = change(&mut pages);
+    pages.extend((0..4).map(|_| Page::open(&web, "?run=r1", None)));
+    let five = change(&mut pages);
+    assert!(one > 150_000 && five < one * 2, "{one} {five}");
+
+    // Nor does anything go on once they are closed.
+    drop(pages);
+    std::thread::sleep(Duration::from_millis(2500));
+    let before = bytes_read(&web);
+    run.seq += 1;
+    save(&store, &run);
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(bytes_read(&web), before);
+}
+
+#[test]
+fn a_page_hears_that_the_owner_of_a_run_died() {
+    let rig = Rig::new();
+    let mut owner = std::process::Command::new("sleep");
+    let mut owner = owner.arg("300").env("HOME", &rig.home).spawn().unwrap();
+    let mut run = at_work(&rig, "r1");
+    run.owner = oms_core::process::identify(owner.id() as i32);
+    save(&store(&rig), &run);
+    let web = Web::known(&rig);
+    let mut page = Page::open(&web, "", None);
+    page.next();
+    std::thread::sleep(Duration::from_millis(500));
+    owner.kill().unwrap();
+    owner.wait().unwrap();
+    let (_, name, data) = page.next();
+    assert_eq!(
+        (name.as_str(), &data["status"]),
+        ("run", &json!("orphaned"))
+    );
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn a_server_nobody_asks_reads_nothing() {
@@ -768,14 +1013,7 @@ fn a_server_nobody_asks_reads_nothing() {
     save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
     let web = Web::known(&rig);
     web.read("/overview");
-    let read = || {
-        let io = fs::read_to_string(format!("/proc/{}/io", web.pid())).unwrap();
-        io.lines()
-            .find_map(|l| l.strip_prefix("rchar: "))
-            .unwrap()
-            .to_string()
-    };
-    let before = read();
+    let before = bytes_read(&web);
     std::thread::sleep(Duration::from_secs(3));
-    assert_eq!(read(), before);
+    assert_eq!(bytes_read(&web), before);
 }

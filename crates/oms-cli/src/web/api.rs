@@ -1,13 +1,13 @@
 //! What is answered under `/api/v1`, as JSON: readings of the core, and a login.
 use super::{
     Server, board,
-    http::{self, Refusal, Reply, told},
+    http::{self, Out, Refusal, Reply, told},
     login::{Door, SESSION_SECS},
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{
-    Method, Request, StatusCode,
-    body::Incoming,
+    HeaderMap, Method, Request, Response, StatusCode,
+    body::{Bytes, Incoming},
     header::{self, HeaderValue},
 };
 use oms_core::{
@@ -77,8 +77,43 @@ pub async fn route(
         cookie(&mut reply, "", door, 0);
         return Ok(reply);
     }
-    let body = read(server, path, Query::new(uri.query().unwrap_or_default())?).await?;
+    let query = Query::new(uri.query().unwrap_or_default())?;
+    if path == "stream" {
+        let empty = method == Method::HEAD;
+        return stream(server, door, session, query, request.headers(), empty).await;
+    }
+    let body = read(server, path, query).await?;
     Ok(told(StatusCode::OK, body))
+}
+
+/// Events of the runs that change, until the page or its login goes.
+async fn stream(
+    server: &Arc<Server>,
+    door: Door,
+    session: String,
+    query: Query<'_>,
+    headers: &HeaderMap,
+    empty: bool,
+) -> Result<Reply, Refusal> {
+    query.only(&["run"])?;
+    let place = server.streams.clone().try_acquire_owned();
+    let place = place.map_err(|_| Refusal::busy("too many pages are open"))?;
+    let run = query.0.get("run").map(ToString::to_string);
+    if let Some(run) = &run {
+        of_run(server, run, |_, _| Ok(Value::Null)).await?;
+    }
+    let last = headers.get("last-event-id").and_then(|l| l.to_str().ok());
+    let out = if empty {
+        Out::Text(Bytes::new())
+    } else {
+        let to = server.clone();
+        let allowed = move || to.logins.knows(&session, door, oms_core::now());
+        Out::Events(Box::new(server.tail.follow(last, run, allowed, place)?))
+    };
+    let mut reply = Response::new(out);
+    let kind = HeaderValue::from_static("text/event-stream");
+    reply.headers_mut().insert(header::CONTENT_TYPE, kind);
+    Ok(reply)
 }
 
 /// The names and values after the `?`. None here needs an escape.

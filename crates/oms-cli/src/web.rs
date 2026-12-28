@@ -30,6 +30,7 @@ mod board;
 mod http;
 mod login;
 mod snapshot;
+mod tail;
 
 use login::{Door, Logins};
 
@@ -37,6 +38,7 @@ use login::{Door, Logins};
 const STOP_WAIT: Duration = Duration::from_secs(5);
 /// More would only wait for the same disk.
 const READS: usize = 8;
+const STREAMS: usize = 24;
 
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -92,8 +94,10 @@ pub struct Server {
     tailscale: Option<String>,
     manager: Arc<Manager>,
     board: snapshot::Board,
-    /// Places to read files at once.
+    tail: tail::Tail,
+    /// Places to read files at once, and for open pages.
     reads: Arc<Semaphore>,
+    streams: Arc<Semaphore>,
 }
 
 impl Server {
@@ -199,12 +203,15 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         revision: oms_core::build().1.into(),
         tailscale: tailscale.clone(),
     };
+    let generation = Arc::default();
     let server = Arc::new(Server {
         logins: Logins::open(&dir),
         port: record.port,
         tailscale,
-        board: snapshot::Board::start(manager.store.clone(), Arc::default()),
+        board: snapshot::Board::start(manager.store.clone(), Arc::clone(&generation)),
+        tail: tail::Tail::new(generation)?,
         reads: Arc::new(Semaphore::new(READS)),
+        streams: Arc::new(Semaphore::new(STREAMS)),
         manager,
     });
     let work = async {
@@ -220,7 +227,10 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         if web.open {
             open(&login_at(&record.url(), &code));
         }
-        http::serve(server, tcp, unix).await;
+        tokio::join!(
+            server.tail.work(server.clone()),
+            http::serve(server.clone(), tcp, unix)
+        );
         Ok(())
     };
     // The signal first: it is listened for before anyone can know of this server.

@@ -1,6 +1,6 @@
 //! Connections and what holds for every request: who may connect, for how long, under
 //! which name, and what each reply says to the browser. Ends in `api`.
-use super::{Server, api, login::Door};
+use super::{Server, api, login::Door, tail::Stream};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
     body::{Body, Bytes, Frame, Incoming, SizeHint},
@@ -15,8 +15,8 @@ use std::{
     convert::Infallible,
     io,
     pin::Pin,
-    sync::{Arc, Mutex},
-    task::{Context, Poll, ready},
+    sync::{Arc, Mutex, MutexGuard},
+    task::{Context, Poll, Waker, ready},
     time::Duration,
 };
 use tokio::{
@@ -28,11 +28,11 @@ use tokio::{
 
 /// Every request with its headers, at most.
 const HEAD: usize = 16 * 1024;
-const HEAD_WAIT: Duration = Duration::from_secs(5);
-/// Between two requests.
-const IDLE_WAIT: Duration = Duration::from_secs(30);
-/// Without the client taking a byte.
-const WRITE_WAIT: Duration = Duration::from_secs(10);
+const WAITS: Waits = Waits {
+    head: Duration::from_secs(5),
+    idle: Duration::from_secs(30),
+    write: Duration::from_secs(10),
+};
 const CONNECTIONS: usize = 64;
 /// Requests without a session at once, and how long one more waits for a place.
 const STRANGERS: usize = 8;
@@ -108,13 +108,18 @@ impl From<Failure> for Refusal {
     }
 }
 
-/// Its body is there as a whole.
-pub type Reply = Response<Bytes>;
+/// A reply's body.
+pub enum Out {
+    Text(Bytes),
+    Events(Box<Stream>),
+}
+
+pub type Reply = Response<Out>;
 
 /// Every body of the API says when it was made.
 pub fn told(status: StatusCode, mut body: Value) -> Reply {
     body["now"] = oms_core::now().into();
-    let mut reply = Response::new(Bytes::from(body.to_string()));
+    let mut reply = Response::new(Out::Text(body.to_string().into()));
     *reply.status_mut() = status;
     let json = HeaderValue::from_static("application/json");
     reply.headers_mut().insert(header::CONTENT_TYPE, json);
@@ -218,6 +223,16 @@ fn owner(table: &str, peer: std::net::SocketAddr, here: std::net::SocketAddr) ->
     })
 }
 
+/// How long a client may take.
+#[derive(Clone, Copy)]
+struct Waits {
+    head: Duration,
+    /// Between two requests.
+    idle: Duration,
+    /// Until it takes some more of a reply.
+    write: Duration,
+}
+
 /// What of a connection is waited for now, and since when.
 #[derive(Clone, Copy, PartialEq)]
 enum Phase {
@@ -227,10 +242,29 @@ enum Phase {
     Busy,
 }
 
-type Pace = Arc<Mutex<(Phase, Instant)>>;
+/// Shared by a connection and the reply it sends.
+#[derive(Clone)]
+struct Pace(Arc<Mutex<Waited>>);
 
-fn enter(pace: &Pace, phase: Phase) {
-    *pace.lock().unwrap_or_else(|e| e.into_inner()) = (phase, Instant::now());
+struct Waited {
+    phase: Phase,
+    since: Instant,
+    /// Of a read without a limit, which gets one when the reply is done: hyper does not
+    /// ask to read again by itself.
+    reader: Option<Waker>,
+}
+
+impl Pace {
+    fn now(&self) -> MutexGuard<'_, Waited> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn enter(&self, phase: Phase) {
+        let mut now = self.now();
+        (now.phase, now.since) = (phase, Instant::now());
+        if let Some(reader) = now.reader.take() {
+            reader.wake();
+        }
+    }
 }
 
 fn admit<T>(
@@ -246,18 +280,12 @@ fn admit<T>(
         io.refuse();
         return;
     };
-    let pace: Pace = Arc::new(Mutex::new((Phase::Head, Instant::now())));
-    let paced = Paced {
-        io,
-        pace: pace.clone(),
-        read_by: Box::pin(sleep_until(Instant::now())),
-        write_by: None,
-    };
+    let (io, pace) = Paced::new(io, WAITS);
     let (server, strangers) = (server.clone(), strangers.clone());
     tokio::spawn(async move {
         let _place = place;
         let service = service_fn(|request| {
-            enter(&pace, Phase::Busy);
+            pace.enter(Phase::Busy);
             let (server, strangers) = (server.clone(), strangers.clone());
             let turn = Turn {
                 pace: pace.clone(),
@@ -265,12 +293,16 @@ fn admit<T>(
             };
             async move { Ok::<_, Infallible>(answer(&server, door, &strangers, turn, request).await) }
         });
-        let mut http = http1::Builder::new();
-        // Its own limit for heads would also end a connection that waits between two.
-        http.header_read_timeout(None).max_buf_size(HEAD);
         // A client that breaks off or keeps us waiting is no failure of ours.
-        let _ = http.serve_connection(TokioIo::new(paced), service).await;
+        let _ = http().serve_connection(TokioIo::new(io), service).await;
     });
+}
+
+fn http() -> http1::Builder {
+    let mut http = http1::Builder::new();
+    // Its own limit for heads would also end a connection that waits between two.
+    http.header_read_timeout(None).max_buf_size(HEAD);
+    http
 }
 
 /// Says that there is no room, without waiting for the client to read it.
@@ -296,13 +328,13 @@ struct Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        enter(&self.pace, Phase::Idle);
+        self.pace.enter(Phase::Idle);
     }
 }
 
 /// A body that knows when it was handed over.
 struct Sent {
-    text: Bytes,
+    out: Out,
     _turn: Turn,
 }
 
@@ -311,16 +343,22 @@ impl Body for Sent {
     type Error = Infallible;
     fn poll_frame(
         mut self: Pin<&mut Self>,
-        _: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
-        let text = std::mem::take(&mut self.text);
-        Poll::Ready((!text.is_empty()).then(|| Ok(Frame::data(text))))
+        let next = match &mut self.out {
+            Out::Text(text) => Some(std::mem::take(text)).filter(|t| !t.is_empty()),
+            Out::Events(stream) => ready!(stream.poll_next(cx)),
+        };
+        Poll::Ready(next.map(|text| Ok(Frame::data(text))))
     }
     fn is_end_stream(&self) -> bool {
-        self.text.is_empty()
+        matches!(&self.out, Out::Text(text) if text.is_empty())
     }
     fn size_hint(&self) -> SizeHint {
-        SizeHint::with_exact(self.text.len() as u64)
+        match &self.out {
+            Out::Text(text) => SizeHint::with_exact(text.len() as u64),
+            Out::Events(_) => SizeHint::default(),
+        }
     }
 }
 
@@ -372,7 +410,7 @@ async fn answer(
         let close = HeaderValue::from_static("close");
         reply.headers_mut().insert(header::CONNECTION, close);
     }
-    reply.map(|text| Sent { text, _turn: turn })
+    reply.map(|out| Sent { out, _turn: turn })
 }
 
 pub fn no_place(_: tokio::sync::AcquireError) -> Refusal {
@@ -428,7 +466,7 @@ pub fn file(method: &Method, path: &str) -> Result<Reply, Refusal> {
     let file = FILES.iter().find(|(at, ..)| *at == path);
     let (_, kind, text) = file.ok_or_else(|| Refusal::missing("there is no such page"))?;
     reads(method)?;
-    let mut reply = Response::new(Bytes::from_static(text.as_bytes()));
+    let mut reply = Response::new(Out::Text(Bytes::from_static(text.as_bytes())));
     let kind = HeaderValue::from_static(kind);
     reply.headers_mut().insert(header::CONTENT_TYPE, kind);
     Ok(reply)
@@ -445,9 +483,29 @@ pub fn reads(method: &Method) -> Result<(), Refusal> {
 /// A connection that ends when it keeps us waiting, which hyper leaves to us.
 struct Paced<T> {
     io: T,
+    waits: Waits,
     pace: Pace,
     read_by: Pin<Box<Sleep>>,
     write_by: Option<Pin<Box<Sleep>>>,
+}
+
+impl<T> Paced<T> {
+    fn new(io: T, waits: Waits) -> (Self, Pace) {
+        let since = Instant::now();
+        let pace = Pace(Arc::new(Mutex::new(Waited {
+            phase: Phase::Head,
+            since,
+            reader: None,
+        })));
+        let paced = Self {
+            io,
+            waits,
+            pace: pace.clone(),
+            read_by: Box::pin(sleep_until(since)),
+            write_by: None,
+        };
+        (paced, pace)
+    }
 }
 
 impl<T: AsyncRead + Unpin> AsyncRead for Paced<T> {
@@ -459,20 +517,24 @@ impl<T: AsyncRead + Unpin> AsyncRead for Paced<T> {
         let this = &mut *self;
         let had = buf.filled().len();
         let read = Pin::new(&mut this.io).poll_read(cx, buf);
-        let (phase, since) = *this.pace.lock().unwrap_or_else(|e| e.into_inner());
+        let mut now = this.pace.now();
         if read.is_ready() {
             // The first bytes of the next request.
-            if phase == Phase::Idle && buf.filled().len() > had {
-                enter(&this.pace, Phase::Head);
+            if now.phase == Phase::Idle && buf.filled().len() > had {
+                (now.phase, now.since) = (Phase::Head, Instant::now());
             }
             return read;
         }
-        let by = since
-            + match phase {
-                Phase::Head => HEAD_WAIT,
-                Phase::Idle => IDLE_WAIT,
-                Phase::Busy => return Poll::Pending,
-            };
+        let limit = match now.phase {
+            Phase::Head => this.waits.head,
+            Phase::Idle => this.waits.idle,
+            Phase::Busy => {
+                now.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+        };
+        let by = now.since + limit;
+        drop(now);
         if this.read_by.deadline() != by {
             this.read_by.as_mut().reset(by);
         }
@@ -491,7 +553,8 @@ impl<T: AsyncWrite + Unpin> Paced<T> {
             self.write_by = None;
             return done;
         }
-        let by = || Box::pin(sleep_until(Instant::now() + WRITE_WAIT));
+        let by = Instant::now() + self.waits.write;
+        let by = || Box::pin(sleep_until(by));
         ready!(self.write_by.get_or_insert_with(by).as_mut().poll(cx));
         Poll::Ready(Err(io::ErrorKind::TimedOut.into()))
     }
@@ -525,8 +588,63 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Paced<T> {
     }
 }
 
-#[cfg(all(test, target_os = "linux", target_endian = "little"))]
+#[cfg(test)]
 mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+
+    /// A connection that answers every request with `size` bytes, and its client.
+    fn client(waits: Waits, size: usize) -> tokio::io::DuplexStream {
+        let (client, io) = duplex(256);
+        let (io, pace) = Paced::new(io, waits);
+        tokio::spawn(async move {
+            let service = service_fn(|_: Request<Incoming>| {
+                pace.enter(Phase::Busy);
+                let turn = Turn {
+                    pace: pace.clone(),
+                    _stranger: None,
+                };
+                let out = Out::Text(vec![b'x'; size].into());
+                async { Ok::<_, Infallible>(Response::new(Sent { out, _turn: turn })) }
+            });
+            http().serve_connection(TokioIo::new(io), service).await
+        });
+        client
+    }
+    const LONG: Duration = Duration::from_secs(60);
+    const SHORT: Duration = Duration::from_millis(100);
+    const ASK: &[u8] = b"GET / HTTP/1.1\r\n\r\n";
+
+    #[tokio::test]
+    async fn a_connection_that_waits_between_two_requests_ends() {
+        let waits = Waits {
+            head: LONG,
+            idle: SHORT,
+            write: LONG,
+        };
+        let mut client = client(waits, 1);
+        client.write_all(ASK).await.unwrap();
+        let mut got = Vec::new();
+        let all = timeout(LONG / 2, client.read_to_end(&mut got)).await;
+        assert!(all.expect("it never ends").is_ok() && got.ends_with(b"\r\nx"));
+    }
+
+    #[tokio::test]
+    async fn a_client_that_takes_nothing_loses_the_connection() {
+        let waits = Waits {
+            head: LONG,
+            idle: LONG,
+            write: SHORT,
+        };
+        let mut client = client(waits, 100_000);
+        client.write_all(ASK).await.unwrap();
+        tokio::time::sleep(SHORT * 10).await;
+        let mut got = Vec::new();
+        let all = timeout(LONG / 2, client.read_to_end(&mut got)).await;
+        assert!(all.expect("it never ends").is_ok() && got.len() < 1000);
+    }
+
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
     #[test]
     fn a_connection_belongs_to_whoever_holds_its_other_end() {
         let row = |local: &str, remote: &str, state: &str, uid: &str| {

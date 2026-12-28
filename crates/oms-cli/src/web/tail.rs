@@ -1,0 +1,436 @@
+//! Which runs changed, for the pages that are open. One task looks for all of them, and
+//! only while there is one. An event says what to read again and never what it is.
+use super::{Server, board, hex, http::Refusal, random};
+use hyper::body::Bytes;
+use oms_core::types::{Result, RunRecord, RunStatus};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
+    os::unix::fs::MetadataExt,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU64, Ordering::SeqCst},
+    },
+    task::{Context, Poll, ready},
+    time::Duration,
+};
+use tokio::{
+    sync::{Notify, OwnedSemaphorePermit, mpsc},
+    time::{Instant, Interval, interval_at, sleep},
+};
+
+const EVERY: Duration = Duration::from_secs(1);
+/// Every record is looked at this often, and those of live runs are read again: their
+/// owner may have died without a word.
+const SWEEP: Duration = Duration::from_secs(10);
+/// A run directory without a record is of one that starts, for so long.
+const STARTING: Duration = Duration::from_secs(60);
+const BEAT: Duration = Duration::from_secs(15);
+/// Events kept for a page that comes back.
+const RING: usize = 512;
+/// Events that a page may be behind before its stream is closed; it then comes back.
+const BEHIND: usize = 128;
+/// Live runs whose output is looked at.
+const WATCHED: usize = 8;
+
+struct Event {
+    number: u64,
+    /// Only for those who watch this run.
+    output_of: Option<String>,
+    text: Bytes,
+}
+
+struct Reader {
+    to: mpsc::Sender<Bytes>,
+    run: Option<String>,
+    /// It has heard of its run once.
+    met: bool,
+    /// Its run has ended, and it was told.
+    over: bool,
+}
+
+struct Hub {
+    next: u64,
+    ring: VecDeque<Event>,
+    readers: Vec<Reader>,
+}
+
+pub struct Tail {
+    /// Tells the numbers of this server from those of the one before.
+    boot: String,
+    hub: Mutex<Hub>,
+    woken: Notify,
+    generation: Arc<AtomicU64>,
+}
+
+/// What one page gets, for as long as its login holds.
+pub struct Stream {
+    first: VecDeque<Bytes>,
+    more: mpsc::Receiver<Bytes>,
+    beat: Interval,
+    allowed: Box<dyn Fn() -> bool + Send>,
+    _place: OwnedSemaphorePermit,
+}
+
+impl Stream {
+    pub fn poll_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Bytes>> {
+        if let Some(text) = self.first.pop_front() {
+            return Poll::Ready(Some(text));
+        }
+        if let Poll::Ready(text) = self.more.poll_recv(cx) {
+            return Poll::Ready(text);
+        }
+        ready!(self.beat.poll_tick(cx));
+        // A write is what shows that nobody reads any more.
+        let beat = Bytes::from_static(b": \n\n");
+        Poll::Ready((self.allowed)().then_some(beat))
+    }
+}
+
+impl Tail {
+    pub fn new(generation: Arc<AtomicU64>) -> Result<Self> {
+        Ok(Self {
+            boot: hex(&random::<4>()?),
+            hub: Mutex::new(Hub {
+                next: 1,
+                ring: VecDeque::new(),
+                readers: Vec::new(),
+            }),
+            woken: Notify::new(),
+            generation,
+        })
+    }
+
+    fn hub(&self) -> MutexGuard<'_, Hub> {
+        self.hub.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn event(&self, number: u64, name: &str, data: &Value) -> Bytes {
+        format!(
+            "id: {}.{number}\nevent: {name}\ndata: {data}\n\n",
+            self.boot
+        )
+        .into()
+    }
+
+    /// Everything from now on, or from the event `last` on if it is still known.
+    pub fn follow(
+        &self,
+        last: Option<&str>,
+        run: Option<String>,
+        allowed: impl Fn() -> bool + Send + 'static,
+        place: OwnedSemaphorePermit,
+    ) -> std::result::Result<Stream, Refusal> {
+        let mut hub = self.hub();
+        hub.leave();
+        if let Some(run) = &run {
+            let mut watched = hub.watched();
+            watched.insert(run);
+            if watched.len() > WATCHED {
+                let text = format!("the output of {WATCHED} runs is watched already");
+                return Err(Refusal::busy(&text));
+            }
+        }
+        let newest = hub.next - 1;
+        let first = match last {
+            // The number alone, to come back with.
+            None => vec![format!("id: {}.{newest}\n\n", self.boot).into()],
+            Some(last) => {
+                let number = last
+                    .strip_prefix(&self.boot)
+                    .and_then(|n| n.strip_prefix('.'));
+                let number = number.and_then(|n| n.parse().ok());
+                let missed = number.and_then(|n: u64| hub.since(n, run.as_deref()));
+                missed.unwrap_or_else(|| vec![self.event(newest, "reset", &json!({}))])
+            }
+        };
+        let (to, more) = mpsc::channel(BEHIND);
+        hub.readers.push(Reader {
+            to,
+            run,
+            met: false,
+            over: false,
+        });
+        self.woken.notify_one();
+        Ok(Stream {
+            first: first.into(),
+            more,
+            beat: interval_at(Instant::now() + BEAT, BEAT),
+            allowed: Box::new(allowed),
+            _place: place,
+        })
+    }
+
+    /// Looks as long as there is a reader, and waits for one without a timer.
+    pub async fn work(&self, server: Arc<Server>) {
+        let mut index = Index::default();
+        let mut swept: Option<Instant> = None;
+        loop {
+            while self.idle() {
+                self.woken.notified().await;
+                swept = None;
+            }
+            let sweep = swept.is_none_or(|at| at.elapsed() >= SWEEP);
+            if sweep {
+                swept = Some(Instant::now());
+            }
+            let watched = self.hub().meet();
+            let server = server.clone();
+            let looked = tokio::task::spawn_blocking(move || {
+                let mut index = index;
+                let news = index.look(&server, sweep, &watched);
+                (index, news)
+            });
+            let Ok((kept, news)) = looked.await else {
+                // It broke off in a defect: begin anew rather than never again.
+                index = Index::default();
+                sleep(EVERY).await;
+                continue;
+            };
+            index = kept;
+            self.publish(news);
+            sleep(EVERY).await;
+        }
+    }
+
+    fn idle(&self) -> bool {
+        let mut hub = self.hub();
+        hub.leave();
+        hub.readers.is_empty()
+    }
+
+    fn publish(&self, news: Vec<News>) {
+        if news.is_empty() {
+            return;
+        }
+        // First: whoever hears of a change must not be shown the time before it.
+        self.generation.fetch_add(1, SeqCst);
+        let mut hub = self.hub();
+        for new in news {
+            let number = hub.next;
+            let (name, data) = new.parts();
+            let text = self.event(number, name, &data);
+            hub.next += 1;
+            let ended = matches!(&new, News::Run { live: false, .. });
+            let (News::Run { id, .. } | News::Output { id, .. } | News::Gone { id }) = new;
+            let output = name == "output";
+            hub.readers.retain_mut(|r| {
+                let mine = r.run.as_ref() == Some(&id);
+                r.over |= mine && ended;
+                // One that is full is closed, and comes back with what it saw last.
+                (output && !mine) || r.to.try_send(text.clone()).is_ok()
+            });
+            if hub.ring.len() == RING {
+                hub.ring.pop_front();
+            }
+            hub.ring.push_back(Event {
+                number,
+                output_of: output.then_some(id),
+                text,
+            });
+        }
+    }
+}
+
+impl Hub {
+    fn leave(&mut self) {
+        self.readers.retain(|r| !r.to.is_closed());
+    }
+
+    fn watched(&self) -> HashSet<&String> {
+        let open = self.readers.iter().filter(|r| !r.over);
+        open.filter_map(|r| r.run.as_ref()).collect()
+    }
+
+    /// The runs to look at, and whether somebody has just begun to watch each.
+    fn meet(&mut self) -> HashMap<String, bool> {
+        let mut all = HashMap::new();
+        for reader in self.readers.iter_mut().filter(|r| !r.over) {
+            if let Some(run) = &reader.run {
+                *all.entry(run.clone()).or_default() |= !reader.met;
+            }
+            reader.met = true;
+        }
+        all
+    }
+
+    /// What came after `number`; none if that is not known any more.
+    fn since(&self, number: u64, run: Option<&str>) -> Option<Vec<Bytes>> {
+        let oldest = self.ring.front().map_or(self.next, |e| e.number);
+        if number + 1 < oldest || number >= self.next {
+            return None;
+        }
+        let later = self.ring.iter().filter(|e| e.number > number);
+        let mine = later.filter(|e| e.output_of.is_none() || e.output_of.as_deref() == run);
+        Some(mine.map(|e| e.text.clone()).collect())
+    }
+}
+
+enum News {
+    Run {
+        id: String,
+        project: Option<String>,
+        status: RunStatus,
+        seq: u64,
+        live: bool,
+    },
+    Output {
+        id: String,
+        end: u64,
+    },
+    Gone {
+        id: String,
+    },
+}
+
+impl News {
+    fn parts(&self) -> (&'static str, Value) {
+        match self {
+            Self::Run {
+                id,
+                project,
+                status,
+                seq,
+                ..
+            } => (
+                "run",
+                json!({"id": id, "project_id": project, "status": status, "seq": seq}),
+            ),
+            Self::Output { id, end } => ("output", json!({"id": id, "end": end})),
+            Self::Gone { id } => ("gone", json!({"id": id})),
+        }
+    }
+}
+
+/// Inode, time and size of a record, which every new version changes.
+type Stamp = (u64, i64, i64, u64);
+
+struct Known {
+    stamp: Option<Stamp>,
+    /// None while its record cannot be read.
+    status: Option<RunStatus>,
+    since: Instant,
+}
+
+impl Known {
+    fn live(&self) -> bool {
+        match self.status {
+            Some(status) => status.is_live(),
+            None => self.stamp.is_none() && self.since.elapsed() < STARTING,
+        }
+    }
+}
+
+/// The runs as they were last seen, also before nobody looked for a while.
+#[derive(Default)]
+struct Index {
+    listed: Option<(i64, i64)>,
+    runs: HashMap<String, Known>,
+    /// Of the watched runs, how far their output went.
+    ends: HashMap<String, u64>,
+}
+
+impl Index {
+    fn look(&mut self, server: &Server, sweep: bool, watched: &HashMap<String, bool>) -> Vec<News> {
+        let first = self.listed.is_none();
+        let mut news = self.list(server, sweep);
+        let mut changed = Vec::new();
+        for (id, known) in &mut self.runs {
+            if !sweep && !known.live() {
+                continue;
+            }
+            if let Some(run) = reread(server, id, known, sweep)
+                && !first
+            {
+                changed.push(run);
+            }
+        }
+        self.ends.retain(|id, _| watched.contains_key(id));
+        for (id, new) in watched {
+            let known = self.runs.get(id);
+            let Ok((_, end)) = server.manager.store.transcript(id, Some(u64::MAX), 0) else {
+                continue;
+            };
+            // Read after the record: of one that has ended, this is all there will be.
+            let ended = known.is_some_and(|k| !k.live());
+            let mut told = ended && changed.iter().any(|r| r.id == *id);
+            // It may have ended before anyone looked.
+            if ended
+                && !told
+                && let Ok(run) = server.manager.get(id)
+            {
+                changed.push(run);
+                told = true;
+            }
+            if self.ends.insert(id.clone(), end) != Some(end) || *new || told {
+                let id = id.clone();
+                news.push(News::Output { id, end });
+            }
+        }
+        let last = server.board.last();
+        news.extend(changed.into_iter().map(|run| {
+            News::Run {
+                project: last
+                    .as_ref()
+                    .and_then(|n| board::project(&n.registry, &run)),
+                status: run.status,
+                seq: run.seq,
+                live: run.status.is_live(),
+                id: run.id,
+            }
+        }));
+        news
+    }
+
+    /// Reads the names again if one came or went.
+    fn list(&mut self, server: &Server, sweep: bool) -> Vec<News> {
+        let store = &server.manager.store;
+        let dir = store.dir("");
+        let Ok(meta) = fs::metadata(&dir) else {
+            return Vec::new();
+        };
+        let at = (meta.mtime(), meta.mtime_nsec());
+        if !sweep && self.listed == Some(at) {
+            return Vec::new();
+        }
+        let Ok(names) = fs::read_dir(&dir) else {
+            return Vec::new();
+        };
+        let names = names.filter_map(|e| e.ok()?.file_name().into_string().ok());
+        let names: HashSet<String> = names.filter(|n| oms_core::store::plain_id(n)).collect();
+        self.listed = Some(at);
+        let mut news = Vec::new();
+        self.runs.retain(|id, _| {
+            let there = names.contains(id);
+            if !there {
+                news.push(News::Gone { id: id.clone() });
+            }
+            there
+        });
+        for id in names {
+            self.runs.entry(id).or_insert_with(|| Known {
+                stamp: None,
+                status: None,
+                since: Instant::now(),
+            });
+        }
+        news
+    }
+}
+
+/// The run if it is another than it was. Of a live one the owner may be gone without a
+/// new record.
+fn reread(server: &Server, id: &str, known: &mut Known, sweep: bool) -> Option<RunRecord> {
+    let store = &server.manager.store;
+    let meta = fs::metadata(store.dir(id).join("run.json")).ok()?;
+    let stamp = Some((meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len()));
+    let same = known.stamp == stamp;
+    if same && !(sweep && known.live()) {
+        return None;
+    }
+    known.stamp = stamp;
+    let run = server.manager.get(id).ok();
+    let before = std::mem::replace(&mut known.status, run.as_ref().map(|r| r.status));
+    run.filter(|r| !same || before != Some(r.status))
+}
