@@ -2853,6 +2853,33 @@ regrade past runs.
   not detect activity Pi never reports. See `tests/paired-stop.test.ts`
   and `tests/blind-cases.test.ts` under `extensions/pi`.
 
+### A deadline without a reply (2026-12-28)
+
+`requests` in the pilot counts observed assistant `message_end` events, not
+outbound HTTP requests. In a new comparison at `2d94178a66a2`, one candidate
+attempt (`t34`, repeat 0) reached its deadline after 300,030 ms. It had no
+assistant reply and one main turn without reported usage. It remains a
+failure with unknown cost. We did not resubmit it.
+
+At `4c97ed5e295c`, **driver errors** include a fixed `diagnostics` object.
+Times are first observations in ms from the controller's start, except for
+`lastEventMs`. A null mark means unobserved, not zero. `Sent` means written
+to the child's stdin stream, not delivered. Collection stops at the stop
+decision. No message contents, raw errors or paths enter this object.
+A clean stop, even on an incorrect solution, does not add the object.
+
+[Offline checks](evidence/pilot-stalls.csv) used a 10 s deadline. A fake
+RPC child stalled after reading the handshake, reading the prompt,
+acknowledging it, starting the turn, starting the user message, streaming
+assistant updates, or ending the assistant message. The first six previously
+differed only in elapsed times. All seven now differ by which marks are
+present. A clean eighth control retained its original total. With Pi 1.10
+and 1.12, native and OMS, a loopback responder received one request per
+trial but withheld all reply bytes until cancellation. All four observed
+the turn start but no assistant start. This establishes neither the cause
+nor the provider cost of the live timeout. The CSV records mark presence
+only; blank server counts mean there was no server in the fake RPC test.
+
 ### When a worker result reaches Pi
 
 Exit time alone cannot establish whether the main agent knew about a
