@@ -683,6 +683,8 @@ pub async fn start(
         }
         return Ok(*prior);
     }
+    // Only what is new: earlier runs were looked at above.
+    machines::required(store, asked.machine, machine).await?;
     let expand = |p: &String| p.replace("$OMS_RUN", &id);
     let required: Vec<_> = results
         .iter()
@@ -1321,6 +1323,15 @@ async fn follow(
     let (mut tries, mut unsent) = (0, None);
     let mut known = first.is_none();
     loop {
+        // Sending the code may have taken long.
+        if start
+            && sent
+            && let Err(e) = machines::required(link.store, link.name, link.machine).await
+        {
+            record.progress = Progress::Never;
+            record.because(&e.message);
+            return Err(e);
+        }
         let at = from.to_string();
         let mut vars = vec![
             (

@@ -713,7 +713,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             let paths = Paths::from_env()?;
             let (providers, tools) = tokio::join!(providers(&manager, deep), async {
                 match deep {
-                    Some(deep) => doctor::tools(&paths, deep).await,
+                    Some(deep) => doctor::tools(&paths, &manager.cfg.network.tailscale, deep).await,
                     None => Vec::new(),
                 }
             });

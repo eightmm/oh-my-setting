@@ -4,7 +4,12 @@ use crate::{
     workers::{contract, keys, names},
 };
 use serde_json::{Value, json};
-use std::{fs, os::unix::fs::symlink, path::Path, process::Output};
+use std::{
+    fs,
+    os::unix::{fs::symlink, net::UnixListener},
+    path::Path,
+    process::Output,
+};
 
 fn rig() -> Rig {
     let rig = Rig::new();
@@ -1069,6 +1074,451 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     let plain_id = id(&plain_run);
     assert!(rig.cli(&["attach", &plain_id]).status.success());
     assert!(said().contains("what it said"), "{}", said());
+}
+
+/// A stand-in for the client of Tailscale: a daemon answers with the file beside its
+/// socket, the system's with net.json, and none answers without one.
+const TAILSCALE: &str = r#"#!/bin/sh
+echo "$*" >>"$HOME/tailscale-calls"
+net=$HOME/net.json
+case $1 in --socket=*)
+	net=${1#--socket=}.json
+	shift ;;
+esac
+[ "$1" = version ] && exec echo 1.2.3
+[ -f "$net" ] || { echo 'failed to connect' >&2; exit 1; }
+case $1 in
+status) cat "$net" ;;
+ping) echo 'pong from lab (100.64.0.2) via DERP(tok) in 37ms' ;;
+esac
+"#;
+const OWN_SOCKET: &str = ".local/run/tailscale/tailscaled.sock";
+
+/// A daemon listens there until this is dropped, and its socket stays. It is made at a
+/// short path: a longer one may not fit.
+fn socket(rig: &Rig, name: &str) -> UnixListener {
+    let path = rig.home.join(name);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(
+        path.as_os_str().len() < 108,
+        "TMPDIR is too long for a socket: {}",
+        path.display()
+    );
+    let daemon = UnixListener::bind(rig.home.join("s")).unwrap();
+    fs::rename(rig.home.join("s"), path).unwrap();
+    daemon
+}
+
+/// What a daemon says that knows `lab` as the device `id`.
+fn knows(id: &str) -> Value {
+    json!({"BackendState": "Running", "TUN": true, "Health": [],
+        "Self": {"ID": format!("{id}Me"), "DNSName": "desk.t.example.", "UserID": 1},
+        "User": {"1": {"LoginName": "someone@example.invalid"}},
+        "Peer": {"a": {"ID": id, "DNSName": "lab.t.example.", "HostName": "ubuntu", "Online": true,
+            "UserID": 1, "TailscaleIPs": ["100.64.0.2"]}}})
+}
+
+fn doctors(rig: &Rig) -> Value {
+    let tools = rig.json(&["doctor"])["tools"].take();
+    let mut tools = tools.as_array().unwrap().iter();
+    tools.find(|t| t["name"] == "tailscale").unwrap().clone()
+}
+
+#[test]
+fn every_reader_asks_one_daemon_and_no_other_stands_in_for_it() {
+    let rig = rig();
+    rig.program("bin/tailscale", TAILSCALE);
+    let machines = "[machines.lab]\nhost = \"lab.invalid\"\ntailscale = \"lab\"\n";
+    let set = format!("[network.tailscale]\nsocket = \"~/else/t.sock\"\n{machines}");
+    let calls = || rig.read("tailscale-calls");
+    let clear = || rig.put("tailscale-calls", "");
+    let found = || {
+        let all = rig.json(&["machines", "--discover"]);
+        all["devices"][1]["id"].as_str().unwrap_or("-").to_string()
+    };
+    let line = || {
+        let all = rig.json(&["machines"]);
+        all["machines"][0]["line"].as_str().unwrap().to_string()
+    };
+    rig.config(machines);
+    rig.put("net.json", &knows("nSystem").to_string());
+    assert_eq!(found(), "nSystem");
+    assert_eq!(calls(), "status --json\n", "as without any setting");
+    let said = doctors(&rig);
+    let note = said["note"].as_str().unwrap();
+    assert!(
+        said["state"] == "ready"
+            && note.starts_with("Running; ")
+            && note.ends_with("/bin/tailscale, its default socket, this device is nSystemMe"),
+        "{said}"
+    );
+
+    // Another daemon, for all of them, and nothing kept of the first one serves it.
+    let daemon = socket(&rig, "else/t.sock");
+    rig.put("else/t.sock.json", &knows("nElse").to_string());
+    assert!(line().contains("online in Tailscale"));
+    rig.config(&set);
+    clear();
+    let state = rig.json(&["machines"])["machines"][0]["network"].clone();
+    assert_eq!(state, json!({"state": "replaced", "id": "nElse"}));
+    assert_eq!(calls().lines().count(), 1, "{}", calls());
+    assert_eq!(found(), "nElse");
+    let note = doctors(&rig)["note"].to_string();
+    let path = rig.home.join("else/t.sock").display().to_string();
+    assert!(
+        note.contains(&format!("socket {path}, this device is nElseMe")),
+        "{note}"
+    );
+    assert!(rig.cli(&["machines", "--ping", "lab"]).status.success());
+    let asked = calls();
+    let with = format!("--socket={path} ");
+    let mut all = asked.lines().filter(|l| *l != "version");
+    assert_eq!(all.clone().count(), 5, "{asked}");
+    assert!(all.all(|l| l.starts_with(&with)), "{asked}");
+    assert!(asked.contains(" ping --c=5 --timeout=2s 100.64.0.2\n"));
+    rig.put(
+        "else/t.sock.json",
+        r#"{"BackendState":"NeedsLogin","AuthURL":"https://login.invalid/x"}"#,
+    );
+    let said = doctors(&rig).to_string();
+    let how =
+        format!("Tailscale is not connected: NeedsLogin; run: tailscale --socket={path} up; ");
+    assert!(
+        said.contains(&how) && !said.contains("login.invalid"),
+        "{said}"
+    );
+
+    // It is gone, and neither the system's daemon beside it nor the user's own is asked.
+    let _own = socket(&rig, OWN_SOCKET);
+    rig.put(&format!("{OWN_SOCKET}.json"), &knows("nOwn").to_string());
+    drop(daemon);
+    for (left, why) in [(true, "Connection refused"), (false, "No such file")] {
+        if !left {
+            fs::remove_file(&path).unwrap();
+        }
+        clear();
+        let why = format!("Tailscale does not answer: socket {path}: ") + why;
+        let text = out(&rig.cli(&["machines", "--discover"]));
+        assert!(text.contains(&why), "{text}");
+        assert!(line().contains(&why), "{}", line());
+        let said = doctors(&rig);
+        assert!(said["note"].as_str().unwrap().starts_with(&why), "{said}");
+        assert_eq!(said["state"], "not configured");
+        let ping = rig.cli(&["machines", "--ping", "lab"]);
+        assert!(!ping.status.success(), "{ping:?}");
+        assert!(err(&ping).contains(&why), "{ping:?}");
+        assert!(calls().lines().all(|l| l == "version"), "{}", calls());
+        for text in [out(&rig.cli(&["doctor"])), text] {
+            assert!(!text.contains("someone@"), "{text}");
+        }
+    }
+
+    // However much the client says, a line has room for the rest of the machine.
+    let wordy = "#!/bin/sh\nprintf '%0500d\\n' 7 >&2\nexit 1";
+    rig.program("bin/tailscale", wordy);
+    rig.config(&format!("{machines}notes = \"mine\""));
+    rig.json(&["machines", "--discover"]);
+    assert!(line().ends_with("0…; mine"), "{}", line());
+}
+
+#[test]
+fn a_daemon_of_the_users_own_is_told_and_asked_only_once_it_is_set() {
+    let rig = rig();
+    rig.program("bin/tailscale", TAILSCALE);
+    let machines = "[machines.lab]\nhost = \"lab.invalid\"\ntailscale = \"lab\"\n";
+    rig.config(machines);
+    let state = || {
+        rig.json(&["machines", "--discover"]);
+        rig.json(&["machines"])["machines"][0]["network"]["state"].take()
+    };
+    let _own = socket(&rig, OWN_SOCKET);
+    rig.put(&format!("{OWN_SOCKET}.json"), &knows("nOwn").to_string());
+    // The usual client reaches its daemon its own way, whatever socket its help names.
+    rig.put("net.json", &knows("nSystem").to_string());
+    let all = rig.json(&["machines", "--discover"]);
+    assert_eq!(all["devices"][1]["id"], "nSystem");
+    // While it is silent no other tailnet says which device the machine is.
+    fs::remove_file(rig.home.join("net.json")).unwrap();
+    fs::remove_dir_all(rig.home.join(".local/state/oms/machines")).unwrap();
+    assert_eq!(state(), "unavailable");
+    assert!(!rig.read("tailscale-calls").contains("--socket"));
+    let note = doctors(&rig)["note"].to_string();
+    let path = rig.home.join(OWN_SOCKET).display().to_string();
+    let how = format!("yours at {path} is asked when network.tailscale.socket names it");
+    assert!(note.contains(&how), "{note}");
+    rig.put("net.json", &knows("nSystem").to_string());
+    assert_eq!(state(), "online");
+    // Set, it is the one.
+    rig.config(&format!("[network.tailscale]\nsocket = \"~/{OWN_SOCKET}\""));
+    let all = rig.json(&["machines", "--discover"]);
+    assert_eq!(all["devices"][1]["id"], "nOwn");
+}
+
+#[test]
+fn a_computer_without_tailscale_still_reaches_its_machines() {
+    let mut rig = rig();
+    rig.uninstall("tailscale");
+    // This computer's own one must not be found.
+    let tools = rig.home.join("tools");
+    fs::create_dir(&tools).unwrap();
+    for tool in fs::read_dir("/usr/bin").unwrap().flatten() {
+        if tool.file_name() != "tailscale" {
+            symlink(tool.path(), tools.join(tool.file_name())).unwrap();
+        }
+    }
+    let bin = rig.home.join("bin");
+    let path = format!("{}:{}", bin.display(), tools.display());
+    rig.env.push(("PATH".into(), path));
+    let settings = "[machines.lab]\nhost = \"lab.invalid\"\n";
+    for more in ["", "tailscale = \"lab\"\n"] {
+        rig.config(&format!("{settings}{more}"));
+        let done = rig.cli(&["on", "lab", "--", "echo", "there"]);
+        assert_eq!(out(&done), "there\n", "{done:?}");
+    }
+    assert_eq!(doctors(&rig)["state"], "not installed");
+    // A program that is in no PATH, by its place alone.
+    rig.program("opt/ts", TAILSCALE);
+    rig.put("net.json", &knows("nLab").to_string());
+    let named = |file: &str| {
+        rig.config(&format!(
+            "[network.tailscale]\nbinary = \"~/opt/{file}\"\n{settings}"
+        ));
+        (rig.json(&["machines", "--discover"]), doctors(&rig))
+    };
+    let (all, said) = named("ts");
+    assert_eq!(all["devices"][1]["id"], "nLab", "{all}");
+    assert!(
+        said["note"].to_string().contains("/opt/ts, its default"),
+        "{said}"
+    );
+    let (all, said) = named("none");
+    let why = all["error"].as_str().unwrap();
+    assert!(why.contains("/opt/none"), "{all}");
+    assert_eq!(
+        said["note"],
+        json!(format!("Tailscale does not answer: {why}"))
+    );
+}
+
+#[test]
+fn a_key_about_to_end_is_told_with_its_machine() {
+    let rig = rig();
+    rig.program("bin/tailscale", TAILSCALE);
+    rig.config("[machines.lab]\nhost = \"lab.invalid\"\ntailscale = \"lab\"\n");
+    let told = |days: &str| {
+        let day = std::process::Command::new("date")
+            .args(["-u", "+%FT%TZ", "-d", days])
+            .output()
+            .unwrap();
+        let day = out(&day).trim().to_string();
+        let mut net = knows("nLab");
+        net["Peer"]["a"]["KeyExpiry"] = json!(day);
+        rig.put("net.json", &net.to_string());
+        rig.json(&["machines", "--discover"]);
+        (rig.json(&["machines"])["machines"][0].take(), day)
+    };
+    let (lab, _) = told("8 days");
+    assert_eq!(lab["key_notice"], Value::Null);
+    let plain = "not tried yet; development; online in Tailscale";
+    assert_eq!(lab["line"], plain);
+    let (lab, day) = told("6 days");
+    let line = format!("{plain}; its Tailscale key expires {day}");
+    assert_eq!(lab["line"], json!(line));
+    let (lab, _) = told("1 day ago");
+    let line = format!("{plain}; its Tailscale key has expired");
+    assert_eq!(lab["line"], json!(line));
+}
+
+#[test]
+fn a_machine_that_requires_tailscale_gets_nothing_new_without_it() {
+    let rig = rig();
+    rig.program("bin/tailscale", TAILSCALE);
+    let settings = "[machines.lab]\nhost = \"lab.invalid\"\ntailscale = \"lab\"\n";
+    let required = format!(
+        "{settings}network_policy = \"tailscale_required\"\nscheduler = \"slurm\"\n\
+         [machines.lab.submit]\nmax_gpus = 1\nmax_hours = 1\n"
+    );
+    rig.config(&required);
+    let lab = knows("nLab");
+    let net = |net: &Value| rig.put("net.json", &net.to_string());
+    net(&lab);
+    rig.put("far.config", "100.64.0.2");
+    let on = |words: &[&str]| rig.cli(&[&["on", "lab"], words, &["--", "echo", "there"]].concat());
+    let first = on(&["--request-id", "one"]);
+    assert_eq!(out(&first), "there\n", "{first:?}");
+    let first = id(&first);
+    let runs = || {
+        fs::read_dir(rig.home.join(".local/state/oms/runs"))
+            .unwrap()
+            .count()
+    };
+    let (kept, before) = (runs(), connections(&rig));
+    fs::write(rig.repo.join("a.txt"), "new\n").unwrap();
+    let refused = |why: &str| {
+        let no = on(&["--request-id", "two"]);
+        assert!(
+            !no.status.success() && err(&no).contains(why),
+            "{why}: {no:?}"
+        );
+        assert!(err(&no).contains("tailscale_required"), "{no:?}");
+        assert_eq!((connections(&rig), runs()), (before, kept), "{why}");
+    };
+
+    // Tailscale is asked now: that it answered a moment ago does not count.
+    fs::remove_file(rig.home.join("net.json")).unwrap();
+    refused("Tailscale does not answer: failed to connect");
+    net(&json!({"BackendState": "Stopped"}));
+    refused("Tailscale is not connected: Stopped");
+    // What runs or ran there is still looked at, also by asking for it again.
+    let seen = rig.cli(&["attach", &first]);
+    assert_eq!(out(&seen), "there\n", "{seen:?}");
+    assert!(rig.cli(&["machines", "lab", "--refresh"]).status.success());
+    let same = rig.cli(&["attach", &first, "--get", "a.txt"]);
+    assert!(same.status.success(), "{same:?}");
+    let before = connections(&rig);
+    let refused = |why: &str| {
+        let no = on(&["--request-id", "two"]);
+        assert!(
+            !no.status.success() && err(&no).contains(why),
+            "{why}: {no:?}"
+        );
+        assert_eq!((connections(&rig), runs()), (before, kept), "{why}");
+    };
+    let with = |path: &str, value: Value| {
+        let mut other = lab.clone();
+        *other.pointer_mut(path).unwrap() = value;
+        net(&other);
+    };
+    with("/Peer", json!({}));
+    refused("Tailscale does not know `lab`");
+    with("/Peer/a/ID", json!("nNew"));
+    refused("another device has its name in Tailscale now (nNew)");
+    let job = ["on", "lab", "--submit", "--", "--gpus=0", "job.sh"];
+    let no = rig.cli(&job);
+    assert!(err(&no).contains("nothing new is sent there"), "{no:?}");
+    assert_eq!((connections(&rig), runs()), (before, kept));
+    // Hidden from every list, and still another one with that name.
+    let mut twin = lab.clone();
+    twin["Peer"]["b"] = json!({"ID": "nTheirs", "ShareeNode": true, "DNSName": "lab.t.example."});
+    net(&twin);
+    rig.put(
+        "far.config",
+        "lab.t.example\nproxycommand tailscale nc %h %p",
+    );
+    refused("`ssh` goes to lab.t.example, which is not that device");
+    net(&lab);
+    for (there, why) in [
+        (
+            "198.51.100.7",
+            "`ssh` goes to 198.51.100.7, which is not that device (lab)",
+        ),
+        // Its id is no name that leads to it.
+        (
+            "nLab\nproxycommand tailscale nc %h %p",
+            "`ssh` goes to nLab, which",
+        ),
+        // The same first part in another tailnet, which `nc` would look up elsewhere.
+        (
+            "lab.other.example\nproxycommand tailscale nc %h %p",
+            "`ssh` goes to lab.other.example, which",
+        ),
+        (
+            "lab.t.example\nproxyjump gate",
+            "through another host or program",
+        ),
+        (
+            "lab.t.example\nproxycommand nc %h %p",
+            "through another host or program",
+        ),
+        (
+            "lab.t.example\nproxycommand tailscale --socket=/other nc %h %p",
+            "through another host or program",
+        ),
+        (
+            "lab.t.example\nproxycommand /opt/tailscale nc %h %p",
+            "through another host or program",
+        ),
+    ] {
+        rig.put("far.config", there);
+        refused(why);
+    }
+    let goes = |there: &str| {
+        rig.put("far.config", there);
+        let done = on(&[]);
+        assert_eq!(out(&done), "there\n", "{there}: {done:?}");
+    };
+    goes("100.64.0.2\nproxyjump none");
+    goes("LAB\nproxycommand tailscale nc %h %p");
+    goes("lab.t.example\nproxycommand $HOME/bin/tailscale nc %h %p");
+    let refused = |there: &str, why: &str| {
+        let before = connections(&rig);
+        rig.put("far.config", there);
+        let no = on(&[]);
+        assert!(!no.status.success() && err(&no).contains(why), "{no:?}");
+        assert_eq!(connections(&rig), before, "{why}");
+    };
+
+    // Without `nc` a name leads where this computer finds it, whatever Tailscale calls it.
+    with("/Peer/a/DNSName", json!("localhost.t.example."));
+    refused("localhost", "`ssh` goes to localhost (");
+    let mut near = lab.clone();
+    near["Peer"]["a"]["TailscaleIPs"] = json!(["127.0.0.1", "::1"]);
+    net(&near);
+    goes("localhost");
+
+    // A daemon in userspace carries only what goes through its `nc`.
+    for tun in [json!(false), Value::Null] {
+        with("/TUN", tun);
+        refused("100.64.0.2", "needs `ProxyCommand tailscale nc %h %p`");
+    }
+    goes("100.64.0.2\nproxycommand tailscale nc %h %p");
+    // And through the program that is asked, not another one that has the usual name.
+    rig.program("own/ts", TAILSCALE);
+    let named = format!("[network.tailscale]\nbinary = \"~/own/ts\"\n{required}");
+    rig.config(&named);
+    refused(
+        "100.64.0.2\nproxycommand tailscale nc %h %p",
+        "through another host or program",
+    );
+    goes("100.64.0.2\nproxycommand ~/own/ts nc %h %p");
+    rig.config(&required);
+    net(&lab);
+
+    // Someone else's device that no list shows is not taken for a machine at first sight.
+    rig.config(
+        &required
+            .replace("machines.lab", "machines.theirs")
+            .replace("\"lab\"", "\"theirs\""),
+    );
+    let mut hidden = lab.clone();
+    hidden["Peer"]["b"] =
+        json!({"ID": "nTheirs", "ShareeNode": true, "DNSName": "theirs.x.example."});
+    net(&hidden);
+    rig.put("far.config", "100.64.0.2");
+    let no = rig.cli(&["on", "theirs", "--", "true"]);
+    assert!(
+        err(&no).contains("Tailscale does not know `theirs`"),
+        "{no:?}"
+    );
+    assert_eq!(rig.read(".local/state/oms/machines/theirs.device"), "");
+    rig.config(&required);
+    net(&lab);
+
+    // It went while the code was on its way: the command does not start.
+    fs::write(rig.repo.join("a.txt"), "newer\n").unwrap();
+    rig.program(
+        "bin/git",
+        "#!/bin/sh\ncase \" $* \" in *' push --quiet '*) rm \"$HOME/net.json\" ;; esac\nexec /usr/bin/git \"$@\"\n",
+    );
+    let late = on(&["--request-id", "three"]);
+    assert!(!late.status.success() && out(&late).is_empty(), "{late:?}");
+    assert!(err(&late).contains("Tailscale does not answer"), "{late:?}");
+    let last = rig.json(&["machines"])["ended"][0].take();
+    assert_eq!(last["progress"], json!({"state": "never"}), "{last}");
+    // Without the policy, `ssh` and its host keys decide, as before.
+    rig.config(settings);
+    rig.put("far.config", "198.51.100.7");
+    assert_eq!(out(&on(&[])), "there\n");
 }
 
 #[test]
