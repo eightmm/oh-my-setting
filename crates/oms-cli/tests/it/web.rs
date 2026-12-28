@@ -1,11 +1,17 @@
 //! `oms web`: the real server, asked over plain sockets.
 use crate::rig::*;
+use oms_core::{
+    store::Store,
+    types::{Action, Mode, ProcessId, RunRecord, RunStatus},
+};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,
     os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::{Child, Output, Stdio},
     time::{Duration, Instant},
 };
@@ -137,6 +143,13 @@ impl Web {
     }
     fn get(&self, path: &str) -> Got {
         self.send("GET", path, "", "")
+    }
+    fn read(&self, path: &str) -> Value {
+        let got = self.get(&format!("/api/v1{path}"));
+        assert_eq!(got.status, 200, "{path}: {}", got.body);
+        let body = got.json();
+        assert!(body["now"].is_i64(), "{path}: {body}");
+        body
     }
     fn pid(&self) -> i32 {
         self.child.id() as i32
@@ -464,4 +477,305 @@ fn stop_ends_this_server_and_nothing_else() {
     assert_eq!(rig.json(&["web", "status"])["server"]["pid"], web.pid());
     other.kill().unwrap();
     other.wait().unwrap();
+}
+
+fn store(rig: &Rig) -> Store {
+    Store::open(&rig.home.join(STATE)).unwrap()
+}
+
+/// A run as a core would have left it `ago` seconds ago.
+fn record(rig: &Rig, id: &str, ago: i64, status: RunStatus) -> RunRecord {
+    let cwd = rig.repo.display().to_string();
+    let mut run = RunRecord::new(id.into(), Action::Ask, Mode::ReadOnly, "look".into(), cwd);
+    run.created_at = oms_core::now() - ago;
+    run.status = status;
+    if !status.is_live() {
+        run.finished_at = Some(run.created_at);
+    }
+    run
+}
+
+fn save(store: &Store, run: &RunRecord) {
+    fs::create_dir_all(store.dir(&run.id)).unwrap();
+    store.save(run).unwrap();
+}
+
+/// Every file below, with what it holds and when it was written.
+fn files(dir: &Path, skip: &[&str]) -> BTreeMap<PathBuf, (Vec<u8>, std::time::SystemTime)> {
+    let mut all = BTreeMap::new();
+    for entry in fs::read_dir(dir).unwrap().flatten() {
+        let (path, meta) = (entry.path(), entry.metadata().unwrap());
+        if skip.iter().any(|s| entry.file_name() == *s) {
+            continue;
+        }
+        if meta.is_dir() {
+            all.extend(files(&path, &[]));
+        }
+        let holds = fs::read(&path).unwrap_or_default();
+        all.insert(path, (holds, meta.modified().unwrap()));
+    }
+    all
+}
+
+/// Programs that only note that they were asked.
+fn listen_for(rig: &Rig, programs: &[&str]) {
+    for name in programs {
+        let text = format!("#!/bin/sh\necho {name} \"$@\" >>\"$HOME/asked\"\nexit 1\n");
+        rig.program(&format!("bin/{name}"), &text);
+    }
+}
+
+/// The project of a rig's repository.
+fn project(web: &Web, rig: &Rig) -> String {
+    let all = web.read("/projects?all=1");
+    let root = json!(rig.repo.display().to_string());
+    let mut all = all["projects"].as_array().unwrap().iter();
+    let ours = all.find(|p| p["root"] == root).unwrap();
+    ours["id"].as_str().unwrap().into()
+}
+
+#[test]
+fn a_run_is_shown_with_its_project_events_output_and_a_patch_without_keys() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let run = client.finish("FAKE=edit", json!({"action": "delegate", "mode": "write"}));
+    let id = run["id"].as_str().unwrap();
+    assert_eq!(run["status"], "succeeded", "{run}");
+    // A worker wrote one into a file: the patch keeps it, to be applied as it is.
+    let key = format!("ghp_{}", "a1B2".repeat(9));
+    let patch = rig
+        .home
+        .join(STATE)
+        .join("runs")
+        .join(id)
+        .join("change.patch");
+    let text = fs::read_to_string(&patch)
+        .unwrap()
+        .replace("+changed", &format!("+{key}"));
+    assert!(text.contains(&key), "{text}");
+    fs::write(&patch, &text).unwrap();
+
+    let web = Web::known(&rig);
+    let all = web.read("/overview");
+    assert_eq!(all["read_only"], true);
+    assert_eq!(all["counts"]["patches"], 1);
+    assert_eq!(all["counts"]["done"], 1);
+    assert_eq!(all["counts"]["projects"], 1);
+    let project = project(&web, &rig);
+    let one = web.read(&format!("/projects/{project}"));
+    assert_eq!(one["project"]["root"], rig.repo.display().to_string());
+    assert_eq!(web.get("/api/v1/projects/p00000000").status, 404);
+    let runs = web.read(&format!("/projects/{project}/runs"));
+    assert_eq!(
+        (&runs["runs"][0]["id"], &runs["next"]),
+        (&json!(id), &Value::Null)
+    );
+
+    let shown = web.read(&format!("/runs/{id}"));
+    assert_eq!(shown["project_id"], project);
+    assert_eq!(shown["run"]["status"], "succeeded");
+    assert!(shown["run"].get("owner").is_none(), "{shown}");
+    assert_eq!(
+        (shown["report"].as_str(), &shown["report_cut"]),
+        (Some("edited"), &json!(0))
+    );
+    let events = web.read(&format!("/runs/{id}/events?after=1&limit=1"));
+    assert_eq!(events["events"].as_array().unwrap().len(), 1);
+    assert_eq!(events["events"][0]["seq"], 2);
+    let end = web.read(&format!("/runs/{id}/output?tail=1"))["next"]
+        .as_u64()
+        .unwrap();
+    assert!(end > 0);
+    let from = web.read(&format!("/runs/{id}/output?offset=0"));
+    assert_eq!(from["next"], end);
+    let rest = web.read(&format!("/runs/{id}/output?offset={end}"));
+    assert_eq!((&rest["text"], &rest["next"]), (&json!(""), &json!(end)));
+
+    let patch = web.read(&format!("/runs/{id}/patch"));
+    let said = patch["text"].as_str().unwrap();
+    assert!(
+        said.contains("+[redacted]") && !said.contains(&key),
+        "{said}"
+    );
+    assert_eq!(patch["files"][0]["path"], "a.txt");
+    let inbox = web.read("/inbox");
+    assert_eq!(
+        (&inbox["total"], &inbox["items"][0]["run"]),
+        (&json!(1), &json!(id))
+    );
+    let usage = web.read("/usage?days=1&by=action");
+    assert_eq!(usage["summary"]["groups"][0]["key"], "delegate");
+
+    for (path, status) in [
+        ("/runs/r0".to_string(), 404),
+        ("/runs/..".into(), 404),
+        ("/runs/r0/patch".into(), 404),
+        (format!("/runs/{id}/output?offset=x"), 400),
+        (format!("/runs/{id}/output?offset=1&tail=1"), 400),
+        (format!("/runs/{id}/events?since=1"), 400),
+        (format!("/projects/{project}/runs?before=x"), 400),
+        ("/usage?days=91".into(), 400),
+        ("/usage?by=mood".into(), 400),
+    ] {
+        let got = web.get(&format!("/api/v1{path}"));
+        assert_eq!(got.status, status, "{path}: {}", got.body);
+        assert!(got.json()["error"]["message"].is_string(), "{path}");
+    }
+}
+
+#[test]
+fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
+    let rig = Rig::new();
+    rig.config(
+        "[machines.lab]\nhost = \"lab\"\nnotes = \"big\"\n[machines.away]\ntailscale = \"away\"\n",
+    );
+    listen_for(&rig, &["ssh", "tailscale", "tmux", "nvidia-smi"]);
+    let store = store(&rig);
+    // More than a core keeps, one whose core died, and a job on another machine.
+    for n in 0..300 {
+        save(
+            &store,
+            &record(
+                &rig,
+                &format!("r{:x}", 0x100 + n),
+                3000 - n,
+                RunStatus::Succeeded,
+            ),
+        );
+    }
+    let mut lost = record(&rig, "r999", 5, RunStatus::Running);
+    lost.owner = Some(ProcessId {
+        pid: 1,
+        started: "0".into(),
+    });
+    save(&store, &lost);
+    let job = remote_job(&rig, "m1", 60);
+    save(&store, &job);
+    for (name, state) in [("lab", "available"), ("away", "available")] {
+        let last = json!({"at": 1000, "state": state, "detail": null});
+        rig.put(&format!("{STATE}/machines/{name}"), &last.to_string());
+    }
+    let state = rig.home.join(STATE);
+    let skip = ["web", "projects.json"];
+    let before = files(&state, &skip);
+
+    let web = Web::known(&rig);
+    let project = project(&web, &rig);
+    let first = web.read(&format!("/projects/{project}/runs"));
+    assert_eq!(first["runs"].as_array().unwrap().len(), 50);
+    assert_eq!(first["runs"][0]["id"], "r999");
+    assert_eq!(first["runs"][0]["status"], "orphaned");
+    // Every page once, and nothing twice.
+    let (mut seen, mut next) = (Vec::new(), Some(String::new()));
+    while let Some(before) = next {
+        let before = if before.is_empty() {
+            before
+        } else {
+            format!("&before={before}")
+        };
+        let page = web.read(&format!("/projects/{project}/runs?limit=70{before}"));
+        let runs = page["runs"].as_array().unwrap();
+        seen.extend(runs.iter().map(|r| r["id"].as_str().unwrap().to_string()));
+        next = page["next"].as_str().map(Into::into);
+    }
+    assert_eq!(seen.iter().filter(|id| id.starts_with('r')).count(), 301);
+    seen.sort();
+    seen.dedup();
+    assert!(seen.len() >= 301, "{}", seen.len());
+    let one = web.read("/runs/r999");
+    assert_eq!(one["run"]["status"], "orphaned");
+    assert_eq!(one["project_id"], project);
+
+    let machines = web.read("/machines");
+    let lab = |name: &str| {
+        let all = machines["machines"].as_array().unwrap();
+        all.iter().find(|m| m["name"] == name).unwrap().clone()
+    };
+    assert_eq!(
+        (&lab("lab")["state"], &lab("lab")["note"]),
+        (&json!("available"), &json!("big"))
+    );
+    assert_eq!(lab("away")["state"], "unknown");
+    assert_eq!(lab("away")["last"]["at"], 1000);
+    let jobs = web.read("/jobs");
+    assert_eq!(jobs["jobs"][0]["id"], "m1", "{jobs}");
+    assert_eq!(
+        (&jobs["jobs"][0]["live"], &jobs["jobs"][0]["machine"]),
+        (&json!(true), &json!("lab"))
+    );
+    for path in [
+        "/overview",
+        "/inbox",
+        "/usage",
+        "/runs/r999/events",
+        "/runs/r999/output",
+    ] {
+        web.read(path);
+    }
+
+    let after = files(&state, &skip);
+    for (path, was) in &before {
+        assert!(after.get(path) == Some(was), "changed: {}", path.display());
+    }
+    assert_eq!(after.len(), before.len());
+    let asked = rig.read("asked");
+    assert!(asked.lines().all(|l| l.starts_with("tmux ")), "{asked}");
+}
+
+/// A command on another machine that went on when it was last looked at.
+fn remote_job(rig: &Rig, id: &str, ago: i64) -> RunRecord {
+    let mut run = record(rig, id, ago, RunStatus::Running);
+    run.action = Action::Remote;
+    let job = json!({
+        "id": id, "machine": "lab", "project": "repo", "place": "repo-0", "command": "make",
+        "started_at": run.created_at, "seen_at": run.created_at, "progress": {"state": "running"},
+        "head": null, "changed": 0, "commit": null, "changed_there": 0, "directory": null,
+        "computer": null, "slurm": null,
+    });
+    run.remote = Some(serde_json::from_value(job).unwrap());
+    run
+}
+
+#[test]
+fn files_that_do_not_answer_hold_up_only_who_asks_for_them() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let web = Web::known(&rig);
+    let first = web.read("/overview")["snapshot_at"].clone();
+    // Whoever opens it waits for a writer that never comes.
+    fs::create_dir(store.dir("r2")).unwrap();
+    let hung = store.dir("r2").join("run.json");
+    let made = std::process::Command::new("mkfifo").arg(hung).status();
+    assert!(made.unwrap().success());
+    std::thread::sleep(Duration::from_millis(2100));
+    let began = Instant::now();
+    assert_eq!(web.read("/overview")["snapshot_at"], first);
+    let took = began.elapsed().as_secs_f32();
+    assert!((2.5..10.0).contains(&took), "{took}");
+    // Nobody waits for the same again, and other files are read as ever.
+    let began = Instant::now();
+    assert_eq!(web.read("/inbox")["snapshot_at"], first);
+    assert_eq!(web.read("/runs/r1")["run"]["id"], "r1");
+    let took = began.elapsed().as_secs_f32();
+    assert!(took < 2.0, "{took}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_server_nobody_asks_reads_nothing() {
+    let rig = Rig::new();
+    save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let web = Web::known(&rig);
+    web.read("/overview");
+    let read = || {
+        let io = fs::read_to_string(format!("/proc/{}/io", web.pid())).unwrap();
+        io.lines()
+            .find_map(|l| l.strip_prefix("rchar: "))
+            .unwrap()
+            .to_string()
+    };
+    let before = read();
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(read(), before);
 }

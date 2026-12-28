@@ -20,16 +20,23 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::net::{TcpListener, UnixListener};
+use tokio::{
+    net::{TcpListener, UnixListener},
+    sync::Semaphore,
+};
 
 mod api;
+mod board;
 mod http;
 mod login;
+mod snapshot;
 
 use login::{Door, Logins};
 
 /// How long `stop` waits for the server to end.
 const STOP_WAIT: Duration = Duration::from_secs(5);
+/// More would only wait for the same disk.
+const READS: usize = 8;
 
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -83,6 +90,10 @@ pub struct Server {
     logins: Logins,
     port: u16,
     tailscale: Option<String>,
+    manager: Arc<Manager>,
+    board: snapshot::Board,
+    /// Places to read files at once.
+    reads: Arc<Semaphore>,
 }
 
 impl Server {
@@ -192,6 +203,9 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         logins: Logins::open(&dir),
         port: record.port,
         tailscale,
+        board: snapshot::Board::start(manager.store.clone(), Arc::default()),
+        reads: Arc::new(Semaphore::new(READS)),
+        manager,
     });
     let work = async {
         let code = login::new_code(&dir, web.open)?;

@@ -1,0 +1,157 @@
+//! All projects at one moment, which several pages show parts of. One thread works it out,
+//! since that asks file systems that may hang: then it hangs alone, and readers get what it
+//! found before.
+use super::board::{self, Registry, Row, Waiting};
+use crate::session;
+use oms_core::{store::Store, types::Failure};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering::SeqCst},
+        mpsc::{Receiver, SyncSender, sync_channel},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout_at},
+};
+
+/// How long one is good for if nothing is known to have changed.
+const FRESH: Duration = Duration::from_secs(2);
+const WAIT: Duration = Duration::from_secs(3);
+/// New projects are looked for this often.
+const DISCOVER: Duration = Duration::from_secs(60);
+
+pub struct Snapshot {
+    pub at: i64,
+    pub registry: Registry,
+    pub rows: Vec<Row>,
+    pub inbox: Vec<Waiting>,
+    pub inbox_total: usize,
+    began: Instant,
+    /// Of what is known to have changed before it began.
+    generation: u64,
+}
+
+impl Snapshot {
+    fn good(&self, generation: u64) -> bool {
+        self.generation >= generation && self.began.elapsed() < FRESH
+    }
+}
+
+#[derive(Default)]
+struct State {
+    last: Option<Arc<Snapshot>>,
+    /// Why the newest try gave nothing.
+    error: Option<Failure>,
+    /// Since when the one that is worked out now is.
+    since: Option<Instant>,
+}
+
+pub struct Board {
+    state: Arc<watch::Sender<State>>,
+    ask: SyncSender<()>,
+    generation: Arc<AtomicU64>,
+}
+
+impl Board {
+    /// `generation` counts the changes that somebody saw.
+    pub fn start(store: Store, generation: Arc<AtomicU64>) -> Self {
+        let state = Arc::new(watch::Sender::default());
+        // One more waits at most: it serves all who ask while it does.
+        let (ask, asked) = sync_channel(1);
+        let _ = ask.try_send(());
+        let (to, count) = (state.clone(), generation.clone());
+        std::thread::spawn(move || work(&store, &asked, &count, &to));
+        Self {
+            state,
+            ask,
+            generation,
+        }
+    }
+
+    /// The last one, however old.
+    pub fn last(&self) -> Option<Arc<Snapshot>> {
+        self.state.borrow().last.clone()
+    }
+
+    /// One that shows every change known now; after 3 s the last one there is.
+    pub async fn get(&self) -> Result<Arc<Snapshot>, Failure> {
+        let wanted = self.generation.load(SeqCst);
+        let mut states = self.state.subscribe();
+        // Whoever comes while one hangs has not to wait as well.
+        let since = states.borrow_and_update().since;
+        let until = since.unwrap_or_else(Instant::now) + WAIT;
+        let good = |state: &State| state.last.clone().filter(|s| s.good(wanted));
+        if let Some(found) = good(&states.borrow()) {
+            return Ok(found);
+        }
+        loop {
+            let _ = self.ask.try_send(());
+            if !matches!(timeout_at(until, states.changed()).await, Ok(Ok(()))) {
+                break;
+            }
+            let state = states.borrow_and_update();
+            if let Some(e) = &state.error {
+                return Err(e.clone());
+            }
+            if let Some(found) = good(&state) {
+                return Ok(found);
+            }
+        }
+        self.last().ok_or_else(|| {
+            let text = "the projects are not read yet; a file system may not answer";
+            Failure::new(oms_core::types::FailureKind::Timeout, text)
+        })
+    }
+}
+
+fn work(store: &Store, asked: &Receiver<()>, generation: &AtomicU64, to: &watch::Sender<State>) {
+    let mut discovered = None;
+    while asked.recv().is_ok() {
+        let now = generation.load(SeqCst);
+        // Asked for while the last one was worked out, which will do.
+        if to.borrow().last.as_ref().is_some_and(|s| s.good(now)) {
+            continue;
+        }
+        let began = Instant::now();
+        to.send_modify(|s| (s.error, s.since) = (None, Some(began)));
+        let read = read(store, &mut discovered, began, now);
+        to.send_modify(|s| {
+            s.since = None;
+            match read {
+                Ok(new) => s.last = Some(Arc::new(new)),
+                Err(e) => s.error = Some(e),
+            }
+        });
+    }
+}
+
+fn read(
+    store: &Store,
+    discovered: &mut Option<Instant>,
+    began: Instant,
+    generation: u64,
+) -> Result<Snapshot, Failure> {
+    let at = oms_core::now();
+    let sessions = session::sessions();
+    let registry = if discovered.is_none_or(|at| at.elapsed() >= DISCOVER) {
+        let found = board::discover(store, &sessions, at)?;
+        *discovered = Some(began);
+        found
+    } else {
+        board::load(store)?
+    };
+    let rows = board::board(store, &registry, "", sessions, at);
+    let (inbox, inbox_total) = board::inbox(store, &registry, at);
+    Ok(Snapshot {
+        at,
+        registry,
+        rows,
+        inbox,
+        inbox_total,
+        began,
+        generation,
+    })
+}

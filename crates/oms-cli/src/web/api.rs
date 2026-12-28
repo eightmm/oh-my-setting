@@ -1,6 +1,6 @@
 //! What is answered under `/api/v1`, as JSON: readings of the core, and a login.
 use super::{
-    Server,
+    Server, board,
     http::{self, Refusal, Reply, told},
     login::{Door, SESSION_SECS},
 };
@@ -10,14 +10,34 @@ use hyper::{
     body::Incoming,
     header::{self, HeaderValue},
 };
+use oms_core::{
+    cache, machines, projects, remote, rpc, scrub,
+    store::{PAGE, plain_id},
+    usage,
+};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
-use tokio::time::timeout;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{runtime::Handle, time::timeout};
 
 const V1: &str = "/api/v1/";
 /// A login is all that is ever sent here.
 const BODY: usize = 1024;
 const BODY_WAIT: Duration = Duration::from_secs(5);
+/// How long a request waits for one of the few places to read, and then for its files.
+const PLACE_WAIT: Duration = Duration::from_secs(3);
+const READ_WAIT: Duration = Duration::from_secs(15);
+const RUNS: usize = 50;
+const MOST_RUNS: usize = 200;
+const EVENTS: usize = 200;
+const MOST_EVENTS: usize = 1000;
+const MOST_JOBS: usize = 100;
+/// Of a report; the rest is in the terminal.
+const REPORT: usize = 256 * 1024;
 
 /// The two that are sent and not read.
 pub fn posts(path: &str) -> bool {
@@ -57,7 +77,319 @@ pub async fn route(
         cookie(&mut reply, "", door, 0);
         return Ok(reply);
     }
-    Err(Refusal::missing("there is nothing here"))
+    let body = read(server, path, Query::new(uri.query().unwrap_or_default())?).await?;
+    Ok(told(StatusCode::OK, body))
+}
+
+/// The names and values after the `?`. None here needs an escape.
+struct Query<'a>(BTreeMap<&'a str, &'a str>);
+
+impl<'a> Query<'a> {
+    fn new(text: &'a str) -> Result<Self, Refusal> {
+        let mut all = BTreeMap::new();
+        for pair in text.split('&').filter(|p| !p.is_empty()) {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if all.insert(name, value).is_some() {
+                return Err(Refusal::bad(format!("`{name}` is there twice")));
+            }
+        }
+        Ok(Self(all))
+    }
+    /// What it said is refused if nobody here knows it.
+    fn only(&self, known: &[&str]) -> Result<(), Refusal> {
+        match self.0.keys().find(|k| !known.contains(k)) {
+            Some(other) => Err(Refusal::bad(format!("unknown parameter `{other}`"))),
+            None => Ok(()),
+        }
+    }
+    fn number<T: std::str::FromStr>(&self, name: &str) -> Result<Option<T>, Refusal> {
+        let read = |text: &&str| {
+            let wrong = |_| Refusal::bad(format!("`{name}` is no such number: {text}"));
+            text.parse().map_err(wrong)
+        };
+        self.0.get(name).map(read).transpose()
+    }
+    fn count(&self, usual: usize, most: usize) -> Result<usize, Refusal> {
+        let asked = self.number("limit")?.unwrap_or(usual);
+        Ok(asked.clamp(1, most))
+    }
+}
+
+async fn read(server: &Arc<Server>, path: &str, query: Query<'_>) -> Result<Value, Refusal> {
+    let parts: Vec<&str> = path.split('/').collect();
+    match parts[..] {
+        ["overview"] => {
+            query.only(&[])?;
+            overview(server).await
+        }
+        ["projects"] => {
+            query.only(&["all"])?;
+            let all = query.0.get("all") == Some(&"1");
+            let now = server.board.get().await?;
+            let rows: Vec<_> = now.rows.iter().filter(|r| all || !r.archived).collect();
+            Ok(json!({"projects": rows, "snapshot_at": now.at}))
+        }
+        ["projects", id] => {
+            query.only(&[])?;
+            let now = server.board.get().await?;
+            let row = now.rows.iter().find(|r| r.id == id);
+            let row = row.ok_or_else(|| Refusal::missing(format!("unknown project `{id}`")))?;
+            Ok(json!({"project": row, "snapshot_at": now.at}))
+        }
+        ["projects", id, "runs"] => {
+            query.only(&["before", "limit"])?;
+            runs(server, id, query).await
+        }
+        ["runs", id] => {
+            query.only(&[])?;
+            // Without it the run is shown all the same.
+            let now = server.board.get().await.ok();
+            of_run(server, id, move |server, id| {
+                let run = server.manager.get(id)?;
+                let text = server.manager.store.result(id)?;
+                let report = scrub::head(&text, REPORT);
+                Ok(json!({
+                    "run": rpc::view(&run),
+                    "project_id": now.and_then(|n| board::project(&n.registry, &run)),
+                    "report": report,
+                    "report_cut": text.len() - report.len(),
+                }))
+            })
+            .await
+        }
+        ["runs", id, "events"] => {
+            query.only(&["after", "limit"])?;
+            let after = query.number("after")?.unwrap_or(0);
+            let limit = query.count(EVENTS, MOST_EVENTS)?;
+            of_run(server, id, move |server, id| {
+                let (events, seq) = server.manager.events(id, after, limit)?;
+                Ok(json!({"events": events, "seq": seq}))
+            })
+            .await
+        }
+        ["runs", id, "output"] => {
+            query.only(&["offset", "tail"])?;
+            let offset = query.number("offset")?;
+            if offset.is_some() && query.0.contains_key("tail") {
+                return Err(Refusal::bad("`offset` or `tail`, not both"));
+            }
+            of_run(server, id, move |server, id| {
+                let (text, next) = server.manager.store.transcript(id, offset, PAGE)?;
+                Ok(json!({"text": text, "next": next}))
+            })
+            .await
+        }
+        ["runs", id, "patch"] => {
+            query.only(&[])?;
+            of_run(server, id, |server, id| {
+                if server.manager.get(id)?.patch.is_none() {
+                    return Err(Refusal::missing(format!("run {id} has no patch")));
+                }
+                let patch = Handle::current().block_on(server.manager.patch(id))?;
+                // It is as the worker wrote it, to be applied; here it is only looked at.
+                let text = scrub::redact(&patch.text);
+                Ok(json!({"files": patch.files, "text": text, "cut": patch.cut}))
+            })
+            .await
+        }
+        ["machines"] => {
+            query.only(&[])?;
+            reading(server, |server| Ok(machines(server))).await
+        }
+        ["jobs"] => {
+            query.only(&[])?;
+            let now = server.board.get().await.ok();
+            reading(server, move |server| {
+                Ok(jobs(server, now.as_deref().map(|n| &n.registry)))
+            })
+            .await
+        }
+        ["usage"] => {
+            query.only(&["days", "by"])?;
+            let days: i64 = query.number("days")?.unwrap_or(7);
+            if !(1..=90).contains(&days) {
+                return Err(Refusal::bad("`days` is 1 to 90"));
+            }
+            let by = json!(query.0.get("by").unwrap_or(&"provider"));
+            let by: usage::By = serde_json::from_value(by)
+                .map_err(|_| Refusal::bad("`by` is provider, login, model, route or action"))?;
+            reading(server, move |server| {
+                let summary = usage::summary(&server.manager.store, days * projects::DAY, by);
+                Ok(json!({"summary": summary}))
+            })
+            .await
+        }
+        ["inbox"] => {
+            query.only(&[])?;
+            let now = server.board.get().await?;
+            Ok(json!({"items": now.inbox, "total": now.inbox_total, "snapshot_at": now.at}))
+        }
+        _ => Err(Refusal::missing("there is nothing here")),
+    }
+}
+
+/// Reads files off the loop, some at once. Of a read that hangs the place stays taken, but
+/// nobody waits for it.
+async fn reading<T: Send + 'static>(
+    server: &Arc<Server>,
+    read: impl FnOnce(&Server) -> Result<T, Refusal> + Send + 'static,
+) -> Result<T, Refusal> {
+    let place = timeout(PLACE_WAIT, server.reads.clone().acquire_owned()).await;
+    let place = place.map_err(|_| Refusal::busy("too much is read already"))?;
+    let place = place.map_err(http::no_place)?;
+    let server = server.clone();
+    let done = tokio::task::spawn_blocking(move || {
+        let _place = place;
+        read(&server)
+    });
+    match timeout(READ_WAIT, done).await {
+        Ok(Ok(value)) => value,
+        Ok(Err(e)) => Err(Refusal::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "unknown",
+            e.to_string(),
+        )),
+        Err(_) => Err(Refusal::busy("the files did not answer in 15 s")),
+    }
+}
+
+/// The same for the files of one run, if there is such a run.
+async fn of_run(
+    server: &Arc<Server>,
+    id: &str,
+    read: impl FnOnce(&Server, &str) -> Result<Value, Refusal> + Send + 'static,
+) -> Result<Value, Refusal> {
+    let id = id.to_string();
+    reading(server, move |server| {
+        if !plain_id(&id) || !server.manager.store.dir(&id).is_dir() {
+            return Err(Refusal::missing(format!("unknown run `{id}`")));
+        }
+        read(server, &id)
+    })
+    .await
+}
+
+async fn overview(server: &Server) -> Result<Value, Refusal> {
+    let now = server.board.get().await?;
+    let rows: Vec<_> = now.rows.iter().filter(|r| !r.archived).collect();
+    let mut all = projects::Counts::default();
+    let mut sessions = 0;
+    for project in rows.iter().filter_map(|r| r.now.as_ref()) {
+        let c = &project.counts;
+        all.running += c.running;
+        all.waiting += c.waiting;
+        all.failed += c.failed;
+        all.commands_failed += c.commands_failed;
+        all.done += c.done;
+        all.patches += c.patches;
+        sessions += project.sessions.len();
+    }
+    let mut counts = json!(all);
+    counts["projects"] = rows.len().into();
+    counts["sessions"] = sessions.into();
+    Ok(json!({
+        "version": oms_core::VERSION,
+        "revision": oms_core::build().1,
+        "read_only": true,
+        "counts": counts,
+        "inbox_total": now.inbox_total,
+        "projects": rows,
+        "snapshot_at": now.at,
+    }))
+}
+
+async fn runs(server: &Arc<Server>, id: &str, query: Query<'_>) -> Result<Value, Refusal> {
+    let limit = query.count(RUNS, MOST_RUNS)?;
+    let before = query.0.get("before").map(|text| {
+        let (at, id) = text.split_once('.')?;
+        Some((at.parse().ok()?, id.to_string()))
+    });
+    let before = match before {
+        Some(None) => return Err(Refusal::bad("`before` is what `next` said")),
+        other => other.flatten(),
+    };
+    let now = server.board.get().await?;
+    if !now.rows.iter().any(|r| r.id == id) {
+        return Err(Refusal::missing(format!("unknown project `{id}`")));
+    }
+    let id = id.to_string();
+    reading(server, move |server| {
+        // One more says whether there is another page.
+        let store = &server.manager.store;
+        let mut found = board::runs(store, &now.registry, &id, before, limit + 1)?;
+        let more = found.len() > limit;
+        found.truncate(limit);
+        let next = found.last().filter(|_| more);
+        let next = next.map(|r| format!("{}.{}", r.created_at, r.id));
+        let shown = found.into_iter().map(|run| match run.status.is_live() {
+            // Whether its owner still lives, only the core tells.
+            true => server.manager.get(&run.id).unwrap_or(run),
+            false => run,
+        });
+        let runs: Vec<Value> = shown.map(|run| rpc::view(&run)).collect();
+        Ok(json!({"runs": runs, "next": next}))
+    })
+    .await
+}
+
+/// The machines as they were last seen. Nothing connects, and Tailscale is not asked:
+/// without its word a machine that worked is not said to be there.
+fn machines(server: &Server) -> Value {
+    let (cfg, store) = (&server.manager.cfg, &server.manager.store);
+    let mut quiet = cfg.clone();
+    for machine in quiet.machines.values_mut() {
+        machine.tailscale = None;
+    }
+    let started = BTreeSet::new();
+    let all = machines::list(store, &quiet, None, &started, Path::new("/"));
+    let all = Handle::current().block_on(all);
+    let row = |view: machines::View| {
+        // What is kept of it goes by its whole entry.
+        let machine = cfg.machines.get(&view.name)?;
+        let kept = remote::facts::kept(store, &view.name, machine);
+        let state = match (machine.tailscale.is_some(), view.state) {
+            (true, machines::State::Available) => machines::State::Unknown,
+            (_, state) => state,
+        };
+        Some(json!({
+            "name": view.name,
+            "enabled": machine.enabled,
+            "role": view.role,
+            "scheduler": view.scheduler,
+            "state": state,
+            "last": view.last,
+            "looked_at": kept.as_ref().map(|k| k.observed_at).filter(|at| *at > 0),
+            "hardware": kept.and_then(|k| k.value).map(|f| f.brief()),
+            "note": view.notes,
+        }))
+    };
+    // As the core last looked for work that was asked for here.
+    let local = ["local-gpu", "local-cpu"].iter().find_map(|key| {
+        let kept = cache::peek::<remote::facts::Facts>(store, key)?;
+        Some(json!({"hardware": kept.value?.brief(), "looked_at": kept.observed_at}))
+    });
+    json!({"machines": all.into_iter().filter_map(row).collect::<Vec<_>>(), "local": local})
+}
+
+/// What OMS started on other machines, as its own records last heard of it.
+fn jobs(server: &Server, registry: Option<&board::Registry>) -> Value {
+    let store = &server.manager.store;
+    let row = |record: &remote::Record| {
+        let run = store.load(&record.id).ok();
+        let row = machines::row(store, record, &[]);
+        json!({
+            "id": record.id,
+            "machine": record.machine,
+            "project_id": registry.zip(run).and_then(|(r, run)| board::project(r, &run)),
+            "phase": row.phase,
+            "line": scrub::redact(&row.line),
+            "started_at": record.started_at,
+            "seen_at": record.seen_at,
+            "live": record.live(),
+        })
+    };
+    let all = remote::records(store);
+    json!({"jobs": all.iter().take(MOST_JOBS).map(row).collect::<Vec<_>>()})
 }
 
 async fn login(server: &Server, door: Door, request: Request<Incoming>) -> Result<Reply, Refusal> {
