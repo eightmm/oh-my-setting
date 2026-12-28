@@ -3727,40 +3727,78 @@ Worktree status, object IDs and a second HEAD read protect the clean comparison.
 Ambiguous edits still pay for a snapshot. A later guard also uses that fallback
 when a staged deletion appears alongside an untracked file of the same name.
 
-## The web server and what it costs without it (2026-12-28)
+## The web server and what it costs without it (2026-12-29)
 
-`oms web` built with the feature at 5211cea16, release, one workstation (20 cores, load
-1 to 7), a private synthetic store of 30 projects and 1,000 runs, no model and no other
-machine. Data: `docs/evidence/web-server.jsonl`, made by `scripts/web-bench.py`.
+`oms web` built with the feature at 918f1a748, release, one workstation (20 cores, load 1 to
+3), a private synthetic store, no model and no other machine. Data:
+`docs/evidence/web-server.jsonl`, made by `scripts/web-bench.py`.
 
-| | measured | goal |
-|---|---:|---:|
-| overview from a snapshot older than 2 s, n = 12, p50 / p95 | 24 / 35 ms | 200 ms |
-| overview again at once, n = 100, p95 | 0.3 ms | 50 ms |
-| memory (RSS) after 600 requests | 19 MiB | 50 MiB |
-| CPU without a page, 60 s | 0.0% of a core | 1% |
-| CPU with five open pages, 60 s | 0.4% of a core | |
-| programs started while idle, with none or five pages | 0 | 0 |
-| a changed record until five pages are told, n = 10 × 5, p95 | 0.8 s | 1 s |
-| a page of 64 KiB out of a 100 MiB log, first or last, n = 100, p95 | 0.3 ms | |
-| 50 runs at work of which 25 change a second, five pages on that log, 60 s: CPU | 3.9% of a core | |
-| the same: memory / overview p95 once a second | 22 MiB / 42 ms | 50 MiB / 200 ms |
+| | 30 projects, 1,000 runs | 100 projects, 3,000 runs | goal at 30 |
+|---|---:|---:|---:|
+| overview from a snapshot older than 2 s, n = 12, p50 / p95 | 37 / 54 ms | 82 / 90 ms | 200 ms |
+| overview again at once, n = 100, p95 | 0.2 ms | 0.7 ms | 50 ms |
+| memory (RSS) after 600 requests | 19 MiB | 28 MiB | 50 MiB |
+| CPU without a page, 60 s | 0.0% of a core | 0.0% | 1% |
+| CPU with five open pages, 60 s | 0.4% | 0.9% | |
+| programs started while nothing changes, with none or five pages | 0 | 0 | 0 |
+| a changed record until five pages are told, n = 10 x 5, p95 | 0.8 s | 0.8 s | 1 s |
+| a page of 64 KiB out of a 100 MiB log, first or last, n = 100, p95 | 1.4 ms | 1.2 ms | |
+| 50 runs at work of which 25 change a second, five pages on that log, 60 s: CPU | 4.4% | 8.8% | |
+| the same: memory / overview p95 once a second | 22 MiB / 52 ms | 34 MiB / 95 ms | 50 MiB / 200 ms |
 
-Telling the pages took 8.8 s before for a run that had ended already: its record was looked
-at every 10 s only. The runs at work are records that the measuring program rewrites, not
-agents.
+Telling the pages took 8.8 s before for a run that had ended already, first in every store
+and then only in one of more than 2,000 runs, where each ended one was looked at every 10 s.
+Now the 2,000 that changed last are always looked at every second. The runs at work are records
+that the measuring program rewrites, not agents. While runs change and a page is open, each
+new overview asks tmux once for the sessions, about once a second. The page loads
+44 KB of script (gzip, goal 300 KB); there is no other request to the network.
 
-Without the feature the same source was compared with `main` at 2d94178a6, three rounds
-of 15 in turns (`docs/evidence/web-cli.jsonl`). `--version`, `machines` and `projects`
-over 0 to 10,000 runs differ by -12% to +12% at the median, in both directions and by
-0.4 ms at most below 1,000 runs, so this shows no regression above the noise and does
-not prove the goal of 5%. Peak memory is 11.5 to 11.7 MiB in all three builds. The binary
-grows from 15,032,512 to 15,407,152 bytes through the project registry; the web adds
-862,592 more where it is asked for.
+Without the feature the same source at 1517466bc was compared with `main` at 2d94178a6, three
+rounds of 15 in turns (`docs/evidence/web-cli.jsonl`). `--version`, `machines` and `projects`
+over 0 to 10,000 runs differ by -5% to +6% at the median of the rounds, in both directions, and
+single rounds by more: no regression above the noise, and no proof of the goal of 5%. Peak
+memory is RSS. The binary grows from 15,032,512 to 15,820,880 bytes; the web adds
+1,205,200 more where it is asked for.
 
-The page was driven in headless Chromium at six sizes from 1920 × 1080 to 360 × 800, light
-and dark: 67 checks, none failed. Not measured: more than 1,050 runs behind the web, another
-browser, a phone, and Tailscale Serve in between.
+In headless Chromium 36 views at six sizes from 1920 x 1080 to 360 x 800 had no sideways scrolling and no
+error. Not measured: another browser, a phone, and Tailscale Serve in between.
+
+### Three projects with real sessions and workers
+
+One workstation, a private home, three disposable repositories, three Pi sessions with a
+local Qwen4 as main model and workers, no model outside the computer
+(`docs/evidence/web-live.jsonl`, build 1517466bc). Each Pi was told to start two agents. Each
+reported the codeword of its own project, and none that of another. Then six workers ran at once.
+From the page one was cancelled, one patch applied and one rejected; only the project of the
+applied one changed. After 30 changes of project, closing the page and coming back, the other
+five workers had ended and the Pi sessions were there. A new run was on an open page
+after 0.3 to 0.4 s (n = 6). This shows that the parts work together and says nothing about how
+well a model chooses to delegate: it was told to.
+
+### Remote runs that nobody waits for
+
+A cluster login node over real SSH, the real systemd user timer, no Slurm job, the client
+killed after 20 to 25 s each time (`docs/evidence/remote-unattended.jsonl`). A command of 326 s
+went on, and the timer brought its 1.06 GB in five files, each with the checksum of the original,
+and then ended. In a second run the
+SSH connection of the timer's fetch was killed at 103 and at 403 of 700 MB: the same look connected
+again and went on, and the file has the checksum of the original. A file that was changed here afterwards was not
+overwritten; once moved away it came again, alone, in 6 s. A command stopped from the page
+was gone there 1.3 s later. Not tried: a Slurm job, a requeue, a reboot, a power loss.
+
+On the same computer a rootless `tailscaled` runs with a socket of its own and no system daemon.
+With both named in `[network.tailscale]`, `oms machines --discover` listed the 8 devices that the
+daemon's own CLI knows, and a socket that is gone was named instead of asking another
+(`docs/evidence/remote-tailscale-user.jsonl`).
+
+### A reserved GPU beside a model server
+
+An RTX PRO 6000 with 97,887 MiB of which vLLM held 49,516 without a reservation
+(`docs/evidence/remote-reserve-gpu.jsonl`). Of three CUDA programs that asked for 18,000 MB each
+two ran together and the third waited, and began 1.3 s after they had ended. All three products
+equal the CPU's. 60,000 MB was refused with vLLM's PID. After `SIGKILL` of a holder the next
+command had the memory in 0.2 s. vLLM's memory did not change; its speed was not measured. One
+computer: no GPU machine over SSH was tried.
 
 ## Not measured
 

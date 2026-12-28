@@ -1,0 +1,6 @@
+{"series":"unattended","build":"1517466bc","where":"cluster login node over real ssh, real systemd user timer, no Slurm job","command_seconds":150,"client_killed_after_s":25,"ticks":7,"timer_ended_by_itself":true,"exit_code":0,"collected":"complete","result_equals_local":true}
+{"series":"web-results","build":"1517466bc","where":"the same","bytes":1288895,"checksum_of_download_equals_there":true}
+{"series":"web-stop","build":"1517466bc","where":"the same","command":"sleep 600","answer_ms":1280,"client_exit":143,"process_left_there":false}
+{"series":"unattended","build":"918f1a748","where":"the same","command_seconds":326,"client_killed_after_s":20,"files":5,"bytes":1060000172,"collected":"complete","tries":1,"checksums_equal":true,"timer_ended_by_itself":true}
+{"series":"cut transfer","build":"918f1a748","where":"the same","bytes":700000000,"ssh_killed_at_bytes":[103227644,402555209],"ticks_for_it":1,"seconds_with_checksums":99,"collected":"complete","checksums_equal":true,"timer_ended_by_itself":true}
+{"series":"changed here","build":"918f1a748","where":"the same","file_bytes":60000000,"overwritten":false,"after_moving_it_away":"fetched again, checksum equal","seconds":5.8}

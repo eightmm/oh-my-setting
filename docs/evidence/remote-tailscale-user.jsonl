@@ -1,0 +1,1 @@
+{"series":"user daemon","build":"918f1a748","daemon":"rootless tailscaled 1.106.6, userspace networking, own socket, no system daemon","devices_of_its_own_cli":8,"devices_of_oms":8,"doctor":"names binary, socket and this device","missing_socket":"named; no other daemon asked","without_the_setting":"tailscale: No such file or directory"}
