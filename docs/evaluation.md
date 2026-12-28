@@ -2853,6 +2853,41 @@ regrade past runs.
   not detect activity Pi never reports. See `tests/paired-stop.test.ts`
   and `tests/blind-cases.test.ts` under `extensions/pi`.
 
+### Natural requests on `2d94178a66a2` (2026-12-28)
+
+[30 real trials](evidence/natural-2d94178a.csv), separate from B8: Pi
+1.12.0, Node 26.15.0, Astra, native / `d00827bf819a` / `2d94178a66a2`,
+independent grader `11b8a16b6a45`, 600 seconds per attempt. Each arm ran
+v01–v07 once in that order, then v08 three times in rotating arm order.
+The settlement rows are **part of** the natural totals. Against baseline,
+the candidate used 16% more input and took 6.1% less time through grading.
+All 30 passed hidden checks, 17 passed strict, 25 adjusted, only four
+reached `graded`. A separate reading of 15 explanations found the causes
+and fixes, but the claimed final test counts matched a direct passing
+suite on the last tree in only three cases. No retrospective score changes.
+Unconfirmed does not mean the tests did not run.
+
+[Settlement events](evidence/settlement-2d94178a.csv): each OMS trial
+had two writers after separate incident lines, with at least 46 seconds
+of overlapping execution after allowing for rounding. Progress markers
+alone do not prove useful concurrent work by the main model. All 12
+results arrived before full application; none had a recorded worker check
+or explicit acceptance. Codex did not separately report the served model.
+Across three attempts candidate input was 3.85% below baseline but 9.33
+**times** native, and grading finished 13.4% later than native in aggregate.
+No final suite was confirmed on the candidate. Worker cache writes were
+not always reported, so total input excluding both cache categories is
+unknown for the OMS arms. This is not evidence to prefer delegation.
+
+One trial in each arm had `contract:rates-mutation` with unknown detection.
+Grading took 21.24–21.67 seconds in those trials; elapsed time cannot prove
+a timeout. In [nine offline controls](evidence/mutation-observation.csv),
+exit 2, stdout or stderr overflow and a killed process all produced the same
+old issue and null detection. `6f2ab71b` records a bounded outcome for the
+repaired and original phases separately without changing any of the nine
+scores or prior quality fields. `exit0` does not assert that any tests ran;
+`killed` is not a diagnosis. Only future evaluations have this evidence.
+
 ### Cancellation confirmation is not result delivery (2026-12-28)
 
 A correction can arrive while a background job is running. In the pilot,

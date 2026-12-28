@@ -1,0 +1,10 @@
+control,repaired,original,caught,problem,evaluation_ms
+detected,exit0,assertion,True,,248
+survived,exit0,exit0,False,contract:rates-mutation,262
+exit1,exit0,nonassertion_exit1,,,258
+exit2,exit0,other_exit,,contract:rates-mutation,267
+stdout,exit0,output_limit,,contract:rates-mutation,262
+stderr,exit0,output_limit,,contract:rates-mutation,262
+repaired-failure,assertion,not_run,,contract:rates-test-run,234
+no-tests,not_run,not_run,,contract:rates-test-count,195
+limit,exit0,killed,,contract:rates-mutation,20247
