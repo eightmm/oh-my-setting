@@ -2910,6 +2910,30 @@ peak child RSS rose from 280,640 to 297,356 KiB. This measures a compact
 HUD on a pseudo-terminal, not refresh of a physical monitor or a tmux pane.
 The model was a scripted loopback server and the worker a fake CLI.
 
+## A result saved during recovery (2026-12-28)
+
+`d00827bf819a` took a snapshot of saved results before the RPC. When Pi
+appended the same result before the lookup returned, OMS sent it again.
+`db2e41411acc` keeps that initial window and checks newly appended entries
+back to its original leaf before delivering. A sibling that lacks that leaf
+cannot confirm delivery. No extra worker, polling or model call was added.
+
+In the [session replay](evidence/receipt-branches.csv), duplicate offers fell
+from 48/48 to 0/48. Ordinary and unrelated-append controls delivered once,
+sibling and idle controls never. At 100,000 entries with Pi 1.12, a normal
+recovery went from four full walks (400,000 entries) to 4,096 lookups;
+median/p95 fell from 96.69/116.27 to 0.14/0.21 ms. With a concurrent save it
+took 4,097 lookups. Idle p95 at 200 entries **rose** from 2.80 to 3.43 ms.
+These are six samples per cell, real Pi session managers with simulated RPC,
+not end-to-end session startup or inference times.
+
+The first candidate (`7941fdc8d731`) lost the usable suffix on a missing
+parent, and an append could displace a result before acknowledgement. An
+independent review identified both. Both failed against a real core with a
+fake worker before the fix; the sibling control passed. More than 4,096 new
+entries during one lookup leave ancestry unconfirmed. The original receipt
+window, notification limits and retention policy are unchanged.
+
 ## An agent notice just before a poll (2026-12-28)
 
 A manual refresh or local notification started a list read, but its old

@@ -1666,6 +1666,21 @@ alternates; only searches could execute. `first`, `cached` and `write` are
 subsets of input. `elapsed_ms` includes Pi startup through settlement. This
 is not a holdout or a measure of completed work.
 
+## Delivery on a changing branch
+
+[Receipt branches](receipt-branches.csv): Pi 1.10 and 1.12, a separate Node
+process per size/build/version. Fill `SessionManager.inMemory` with 200,
+1,000, 24,000 or 100,000 custom entries. Call `deliveries` on settle (empty
+pending list) or resume (one group). While returning the group, append its
+`oms-result`, append unrelated metadata, switch to a sibling, or do nothing.
+Check that the RPC receives the exact last 4,096 IDs or shorter branch, with
+one pending query and zero or one lookup. Restore the initial leaf per trial.
+One warmup and six measurements per event. Time ends at the next immediate;
+p95 is the maximum. Counts are per trial; CPU is the Node process sum over
+six trials, RSS its cumulative high water, including Pi and the fixture.
+`delivered` counts additional offers, not saved entries. No model. For the
+real binary with fake CLI run `node --test --test-name-pattern='saved branch|during recovery|saved suffix' tests/runs.test.ts` in `extensions/pi`.
+
 ## Refused work and checkout boundaries
 
 With `OMS_DEPTH=1` and the default depth limit, requesting two independent
