@@ -67,6 +67,15 @@ age, and load, free memory and free GPUs as they were `then`; the command then e
 exit code 1. `fresh` in the JSON says which part still counts: hardware for a day, programs
 for 6 hours, room for 5 minutes, the rest for a minute. `oms machines` alone never connects.
 
+**After editing the configuration.** A running core reads machine and project settings
+again when answering `machines.status`, `machines.jobs` or `machines.fit`. The HUD can
+request status too. Invalid machine settings fail the query, rather than reusing old
+limits. A status check can normally resume a held submission or fetch results. If a
+machine's settings or this project's result rules differ from startup, the affected
+runs show saved state only. Review the new settings before reloading OMS. This does not
+restart workers, reload their provider policy or change existing grants. When adding the
+first machine, reload Pi to expose the tool if it was hidden at startup.
+
 `oms machines` also lists the last ten runs of the project you are in: machine, how it ended, age,
 the code (`the files here now` when nothing changed since) and where its results are here.
 This comparison reads local Git metadata, falling back to a fresh snapshot for

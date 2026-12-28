@@ -899,8 +899,13 @@ impl Server {
             }
             "machines.status" => {
                 let p: Looked = parse(params)?;
-                let (store, cfg, cwd) = (&manager.store, &manager.cfg, Path::new(&p.cwd));
-                if cfg.machines.is_empty() && p.machine.is_none() {
+                let (store, cfg, cwd) = (
+                    &manager.store,
+                    &manager.machine_config()?,
+                    Path::new(&p.cwd),
+                );
+                if cfg.machines.is_empty() && manager.cfg.machines.is_empty() && p.machine.is_none()
+                {
                     return Ok(json!({"machines": [], "work": [], "text": "", "again_secs": null}));
                 }
                 let project = workspace::project(cwd).await;
@@ -914,7 +919,12 @@ impl Server {
                     Some(name) => machines::detail(store, cfg, name, cwd).await?,
                     None => Vec::new(),
                 };
-                let (work, again) = remote::work(store, cfg, cwd, &place, one, p.refresh).await;
+                let same_results = cfg.results(&project) == manager.cfg.results(&project);
+                let recovery = |name: &str| {
+                    same_results && cfg.machines.get(name) == manager.cfg.machines.get(name)
+                };
+                let (work, again) =
+                    remote::work(store, cfg, recovery, cwd, &place, one, p.refresh).await;
                 let started = work.iter().map(|r| r.machine.clone()).collect();
                 let mut all = machines::list(store, cfg, Some(&project), &started, cwd).await;
                 if let Some(name) = one {
@@ -922,7 +932,10 @@ impl Server {
                 }
                 let rows: Vec<_> = work.iter().map(|r| machines::row(store, r, &all)).collect();
                 let here = machines::here(cfg, &project).filter(|_| one.is_none());
-                let text = machines::text(&all, &detail, &rows, here);
+                let mut text = machines::text(&all, &detail, &rows, here);
+                if work.iter().any(|r| !recovery(&r.machine)) {
+                    text.push_str("\nMachine or result settings changed. Affected runs show saved state only; check the settings before reloading OMS.");
+                }
                 json!({"machines": all, "work": rows, "text": text, "again_secs": again})
             }
             "machines.jobs" => {
@@ -934,7 +947,7 @@ impl Server {
                     wait: WAIT,
                     now: false,
                 };
-                let all = cluster::jobs(&manager.store, &manager.cfg, &ask).await?;
+                let all = cluster::jobs(&manager.store, &manager.machine_config()?, &ask).await?;
                 let text = all.lines(p.failed, 25).join("\n");
                 json!({"clusters": all.clusters, "jobs": all.jobs, "text": text})
             }
@@ -952,7 +965,7 @@ impl Server {
                     hours: p.hours,
                     data: p.data,
                 };
-                let (store, cfg) = (&manager.store, &manager.cfg);
+                let (store, cfg) = (&manager.store, &manager.machine_config()?);
                 let ask = cluster::Ask {
                     machine: p.machine.as_deref(),
                     since: cluster::DAY,

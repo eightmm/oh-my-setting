@@ -888,6 +888,7 @@ async fn finish(
 pub async fn work(
     store: &Store,
     cfg: &Config,
+    recovery: impl Fn(&str) -> bool,
     cwd: &Path,
     place: &str,
     one: Option<&str>,
@@ -900,11 +901,16 @@ pub async fn work(
     let mut names = std::collections::BTreeMap::new();
     let mut next_look = None;
     let mut due = Vec::new();
+    // A status refresh can resume a submission or fetch results. A newly
+    // configured target or result policy is visible, not a new recovery grant.
     for r in all.iter().filter(|r| of(r)) {
         let Some(machine) = cfg.machines.get(&r.machine) else {
             continue;
         };
-        if !machine.enabled || !Link::new(store, &r.machine, machine).holds(r) {
+        if !machine.enabled
+            || !recovery(&r.machine)
+            || !Link::new(store, &r.machine, machine).holds(r)
+        {
             continue;
         }
         if !r.live() {
