@@ -930,10 +930,16 @@ impl Server {
                 if let Some(name) = one {
                     all.retain(|m| m.name == name);
                 }
-                let rows: Vec<_> = work.iter().map(|r| machines::row(store, r, &all)).collect();
+                let rows: Vec<_> = work
+                    .iter()
+                    .map(|r| machines::Row {
+                        saved_only: !recovery(&r.machine),
+                        ..machines::row(store, r, &all)
+                    })
+                    .collect();
                 let here = machines::here(cfg, &project).filter(|_| one.is_none());
                 let mut text = machines::text(&all, &detail, &rows, here);
-                if work.iter().any(|r| !recovery(&r.machine)) {
+                if rows.iter().any(|r| r.saved_only) {
                     text.push_str("\nMachine or result settings changed. Affected runs show saved state only; check the settings before reloading OMS.");
                 }
                 json!({"machines": all, "work": rows, "text": text, "again_secs": again})

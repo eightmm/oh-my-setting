@@ -1565,6 +1565,12 @@ fn the_next_oms_settles_what_a_dead_one_left() {
                     .contains("saved state only"),
                 "{message}"
             );
+            assert_eq!(message["work"][0]["saved_only"], true);
+            assert!(
+                message["again_secs"]
+                    .as_i64()
+                    .is_some_and(|s| s > 0 && s <= 120)
+            );
             first_look = false;
         }
         run(&rig, id)["remote"].take()
@@ -1583,6 +1589,43 @@ fn the_next_oms_settles_what_a_dead_one_left() {
     let held = of("--time=1:00:00 job.sh").unwrap();
     let id = held["id"].as_str().unwrap().to_string();
     assert_eq!(held["slurm"]["held"], true);
+    // A new grant can also arrive after status has read its settings, inside
+    // the explicit detail probe and before the final recovery check.
+    fs::rename(
+        rig.home.join("far/modules/sinfo"),
+        rig.home.join("far/real/sinfo"),
+    )
+    .unwrap();
+    tool(
+        &rig,
+        "sinfo",
+        "#!/bin/sh\n[ ! -e ~/gate ] || { : >~/reached; n=100; while [ -e ~/gate ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done; [ ! -e ~/gate ] || : >~/gave-up; }\nexec ~/real/sinfo \"$@\"\n",
+    );
+    rig.config("[machines.lab]\nscheduler = 'slurm'");
+    let mut restricted = rig.serve();
+    age(&id, 100);
+    rig.put("far/gate", "");
+    let status = restricted.send(
+        "machines.status",
+        json!({"cwd":rig.repo,"machine":"lab","refresh":true}),
+    );
+    eventually("status looks at the machine", || {
+        rig.home.join("far/reached").exists()
+    });
+    rig.config(&format!("{config}\n[accounts.extra]\nprovider = 'codex'\n"));
+    fs::remove_file(rig.home.join("far/gate")).unwrap();
+    let reply = restricted.reply(status.into());
+    assert!(reply.get("result").is_some(), "{reply}");
+    assert!(!rig.home.join("far/gave-up").exists(), "barrier timed out");
+    assert_eq!(
+        (
+            calls("scontrol release"),
+            rig.home.join(".local/state/oms/accounts/extra").exists()
+        ),
+        (0, false)
+    );
+    assert_eq!(run(&rig, &id)["remote"]["slurm"]["held"], true);
+    drop(restricted);
     // Merely observing a new grant must not release the job via the old controller.
     rig.config(&config.replace("max_gpus = 2", "max_gpus = 8"));
     assert_eq!(look(&id, 100)["slurm"]["held"], true);

@@ -904,13 +904,16 @@ pub async fn work(
     // A status refresh can resume a submission or fetch results. A newly
     // configured target or result policy is visible, not a new recovery grant.
     for r in all.iter().filter(|r| of(r)) {
+        if !recovery(&r.machine) {
+            if r.live() {
+                next_look = Some(next_look.unwrap_or(PACE).min(PACE));
+            }
+            continue;
+        }
         let Some(machine) = cfg.machines.get(&r.machine) else {
             continue;
         };
-        if !machine.enabled
-            || !recovery(&r.machine)
-            || !Link::new(store, &r.machine, machine).holds(r)
-        {
+        if !machine.enabled || !Link::new(store, &r.machine, machine).holds(r) {
             continue;
         }
         if !r.live() {
@@ -943,7 +946,7 @@ pub async fn work(
             let link = Link::new(&store, &name, &machine);
             let mut next = None;
             if live {
-                resume(&store, &name, &place, &cwd, age).await;
+                resume(&link, &place, &cwd, age).await;
                 let reading = look(&link, false, age).await.ok();
                 let pause = reading.as_ref().and_then(|r| r.retry_secs());
                 next = Some(pause.unwrap_or(PACE));
