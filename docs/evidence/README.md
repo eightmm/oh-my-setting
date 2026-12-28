@@ -1793,6 +1793,35 @@ alternates; only searches could execute. `first`, `cached` and `write` are
 subsets of input. `elapsed_ms` includes Pi startup through settlement. This
 is not a holdout or a measure of completed work.
 
+## Search responses and selection on two mains (December 28)
+
+[Wire](index-wire.csv): real Pi 1.10 and 1.12, loopback responses, BASE
+`d00827bf819a` and `b90cbf3de28a`. For each deferred tool, search by its
+index word, by that word with limit 1, then by full name in fresh sessions.
+Measure UTF-8 JSON bytes through the following read. Tool declarations match
+when the new line break is replaced with a space. This is not token usage.
+
+[Short descriptions](index-short.csv), [limit instruction](index-limit.csv)
+and [summary only](index-summary.csv) compare the same BASE to `3f93cc16f35e`,
+`939f39bc542f` and `81ca6ebf4005` respectively. The last has the same tree
+as the wire candidate. Each set has 21 independently written English/Korean
+prompts, three per action, 63 distinct in all. Pi 1.12, verified subscriptions,
+no MCP or additional project context. Alternate the first arm by zero-based
+pair, stop a main after the candidate's second miss. No replacement prompts.
+Correct (`exact` or `correct`) means one expected tool/action after at most
+three searches; the proposed operation was blocked before execution. `prefix`
+counts searches containing `oms_`, `loaded` sums Pi's reported list lengths,
+`first`, `cached` and `write` are subsets of input. Milliseconds include Pi
+startup and stopping. p95 is nearest rank. Arguments and prose are omitted.
+
+[Trial split](trial-split.csv): call `trialTotal` before and after `d84b83688`
+on copies of 144 ordinary and 15 natural rows from the prior comparison.
+Change only the copied CLI summary: main cached +1 or write null, worker
+missing 1, combined reports +1, pending estimate 0, pending without estimate
+1, or overflow true. For the four worker rows also shift one input token from
+main to worker. Seven variants × 106 OMS rows plus four shifts; Native has
+no CLI summary. Acceptance means a non-null total, not a passing grade.
+
 ## Delivery on a changing branch
 
 [Receipt branches](receipt-branches.csv): Pi 1.10 and 1.12, a separate Node

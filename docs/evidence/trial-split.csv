@@ -1,0 +1,10 @@
+kind,n,accepted_before,accepted_after
+unmodified,159,159,159
+cache,106,106,0
+write,106,106,0
+missing,106,106,0
+reports,106,106,0
+pending_zero,106,106,0
+pending_unestimated,106,106,0
+pending_overflow,106,106,0
+shift,4,4,0

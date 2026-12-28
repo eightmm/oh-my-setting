@@ -2140,7 +2140,46 @@ still proposed a shell command after searching instead of handing off or
 setting a goal. Two misses made 20/21 impossible; the remaining four pairs
 were not submitted. These are proposed calls, not completed operations.
 
+### Two mains and three independent sets of tool requests (2026-12-28)
+
+Each trial compared `d00827bf819a` with one change. No action ran except Pi's
+search. These numbers measure proposals on real subscriptions, not completed
+work, ordinary prompts or a reduction in initial schema cost.
+
+* [Shorter descriptions](evidence/index-short.csv) failed early: 3/5 → 3/5
+  correct on Astra and 3/4 → 2/4 on Sol. Two misses ruled out 20/21.
+* [One search term and limit 1](evidence/index-limit.csv) plus a shorter
+  search response saved 31% of input on Sol (20/21 both) and 20% on Astra
+  (18/19 → 17/19, stopped). Both candidates proposed a shell command for
+  the same handoff. The instruction was reverted.
+* [Only the shorter response](evidence/index-summary.csv), new prompts:
+  Pi still sees the full descriptions when tools load. A line break limits
+  what Pi repeats in its [search reply](evidence/index-wire.csv); seven
+  targeted replies totalled 4,413 → 1,101 bytes on both Pi versions.
+
+| Main, 21 pairs | Correct | Input | Outside read cache | Output | Sum ms | p95 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| Astra | 21 → 21 | 108,225 → 106,006 | 74,763 → 70,870 | 1,547 → 1,614 | 118,284 → 118,965 | 7,045 → 7,409 |
+| Sol | 20 → 20 | 123,175 → 108,325 | 83,451 → 66,917 | 1,643 → 1,669 | 97,426 → 92,078 | 5,728 → 5,776 |
+
+Astra loaded 74 → 94 tools across the set; its p95 rose 5.17%. This is
+one pair per prompt, not a precise latency estimate. First inputs actually
+rose by 10 and 4 tokens respectively across all 21 prompts. We kept the
+measurements, not the runtime changes. Different prompts prevent subtracting
+these results to estimate the effect of a single instruction.
+
 ## Ledger rotation and recovery (2026-12-27)
+
+### A matching total can hide the wrong attribution
+
+Moving one input token from the main to a worker left the combined count
+unchanged. The paired evaluator accepted this in all four saved requests
+with workers. It now compares each side with the CLI receipt, checks Pi's
+cache split, and withholds totals for pending admissions, even a zero-token
+estimate. [Offline replay](evidence/trial-split.csv) kept 159/159 unmodified
+results and rejected all 746 inconsistent copies. No prior grades, balances
+or admission policies changed. Matching subtotals still cannot detect an
+exchange between two workers with the same request root.
 
 ### A cold core can miss a read before the first worker
 
