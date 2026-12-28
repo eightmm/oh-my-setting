@@ -436,7 +436,14 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	for (let i = 0; i < 51; i++) await core.call("job.start", { command: "true", cwd: r.repo, env: process.env, session: "session-1" });
 	await core.close();
 	r.ctx.sessionManager.getBranch = () => later;
-	assert.match(await compact(), new RegExp(`Pending patches: ${result.details.run.id}\\b`), "eleven decided ones later");
+	const lists = mock.method(Core.prototype, "call");
+	try {
+		assert.match(await compact(), new RegExp(`Pending patches: ${result.details.run.id}\\b`), "eleven decided ones later");
+		const requests = lists.mock.calls.filter(c => c.arguments[0] === "agent.list");
+		assert.deepEqual(requests.map(c => c.arguments[1]), [{ session: "session-1", limit: 1000, ids: later.map(e => e.message.details.run.id).reverse() }]);
+	} finally {
+		lists.mock.restore();
+	}
 	assert.match(body(await r.tool("oms_status", { about: "recap" })), new RegExp(`waiting for the user's decision: ${result.details.run.id}\\b`));
 	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`Patches of agents:[^]*\\n${result.details.run.id} `));
 	// Long multibyte descriptions cannot crowd out a pending decision.
@@ -456,6 +463,17 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	const reread = body(await r.tool("oms_agents", { action: "result", id: result.details.run.id, offset: 0 }));
 	assert.match(reread, /made-by-[^]*change\.patch[^]*Only if authorized/);
 	assert.equal(await compact(), "Pi summary", "a past patch with a decision is no longer pending");
+	const group = await r.tool("oms_team", { action: "batch", task: "FAKE=put", parts: [{ task: "PUT=one" }, { task: "PUT=two" }] });
+	r.ctx.sessionManager.getBranch = () => [{ type: "custom_message", customType: "oms-result", details: { group: { id: group.details.id } } }];
+	const members = await compact();
+	const observer = new Core({ onNotice() {}, onRecovered() {}, onLost() {}, onSkew() {}, command: binary });
+	try {
+		const report = await observer.call("agent.group", { id: group.details.id });
+		assert.equal(report.runs.length, 2);
+		for (const run of report.runs) assert.ok(members.includes(run.id), members);
+	} finally {
+		await observer.close();
+	}
 	const idle = await r.tool("oms_agents", { action: "delegate", task: "claim it", write: true });
 	assert.match(body(idle), /No file was changed/);
 	// Its verify command runs code the worker wrote, so only in the OMS sandbox, in the copy.

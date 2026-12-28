@@ -749,7 +749,7 @@ export interface Methods {
 	"agent.wait": [{ id: string; timeout_secs?: number; until?: "end" | "change" }, { run: Run; wait?: "changed" | "ended" | "timeout" }];
 	"agent.get": [{ id: string }, { run: Run }];
 	/** `cwd`: only runs of the project that holds it, with its worktrees. */
-	"agent.list": [{ session?: string; cwd?: string; limit?: number }, { runs: Run[] }];
+	"agent.list": [{ session?: string; cwd?: string; limit?: number; ids?: string[] }, { runs: Run[] }];
 	/** Each project with something in the last week: counts, states and run ids, never a task. */
 	"projects.overview": [{ cwd: string; with?: string[]; sessions?: TerminalSession[] }, { projects: Project[] }];
 	"agent.result": [

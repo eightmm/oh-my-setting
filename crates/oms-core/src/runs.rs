@@ -12,7 +12,7 @@ use crate::types::{
 use crate::{history, millis, process, scrub, store, workspace};
 use regex::Regex;
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
@@ -305,9 +305,44 @@ impl Manager {
         cwd: Option<&str>,
         limit: usize,
     ) -> Result<Vec<RunRecord>> {
-        self.matching(cwd, limit, |r| {
-            session.is_none() || r.session.as_deref() == session
-        })
+        self.list_selected(session, cwd, limit, None)
+    }
+
+    /// Apply branch nominations before paging. A group names its runs even
+    /// after its own report has expired, so it requires the ordinary scan.
+    pub(crate) fn list_selected(
+        &self,
+        session: Option<&str>,
+        cwd: Option<&str>,
+        limit: usize,
+        ids: Option<Vec<String>>,
+    ) -> Result<Vec<RunRecord>> {
+        let here = |r: &RunRecord| session.is_none() || r.session.as_deref() == session;
+        let Some(ids) = ids else {
+            return self.matching(cwd, limit, here);
+        };
+        if ids.len() > 1000 || ids.iter().any(|id| id.len() > 128 || !store::plain_id(id)) {
+            return Err(Failure::invalid("expected up to 1000 run or group ids"));
+        }
+        let ids: HashSet<_> = ids.into_iter().collect();
+        if ids.iter().any(|id| id.starts_with('g')) {
+            return self.matching(cwd, limit, |r| {
+                here(r)
+                    && (ids.contains(&r.id) || r.group.as_ref().is_some_and(|g| ids.contains(g)))
+            });
+        }
+        // Same as list: skip unreadable records, prefer live ones.
+        let mut runs: Vec<_> = ids
+            .iter()
+            .filter_map(|id| self.get(id).ok())
+            .filter(here)
+            .collect();
+        if let Some(cwd) = cwd {
+            crate::projects::keep(cwd, &mut runs);
+        }
+        store::newest_first(&mut runs);
+        runs.truncate(limit);
+        Ok(runs)
     }
 
     /// Match on fields fixed at admission before applying the display limit.

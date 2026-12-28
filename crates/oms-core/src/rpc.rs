@@ -172,6 +172,7 @@ struct Looked {
 #[serde(default, deny_unknown_fields)]
 struct List {
     session: Option<String>,
+    ids: Option<Vec<String>>,
     /// Only runs of the project that holds this directory.
     cwd: Option<String>,
     limit: Option<usize>,
@@ -636,6 +637,7 @@ impl Server {
             // Older protocol 6 cores reject extra fields on usage.turn.
             "turn_origin": true,
             "turn_position": true,
+            "list_ids": true,
             "meter_before_workers": manager.cfg.limits.request.tokens.is_some() || manager.cfg.limits.request.seconds.is_some(),
             "accounts_only": true,
             "route_pages": true,
@@ -753,10 +755,11 @@ impl Server {
                 let p: List = parse(params)?;
                 let manager = manager.clone();
                 blocking(move || {
-                    let runs = manager.list_in(
+                    let runs = manager.list_selected(
                         p.session.as_deref(),
                         p.cwd.as_deref(),
                         p.limit.unwrap_or(50),
+                        p.ids,
                     )?;
                     Ok(json!({"runs": runs.iter().map(view).collect::<Vec<_>>()}))
                 })

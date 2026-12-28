@@ -12,7 +12,7 @@ import { OLD } from "./view.ts";
 
 export interface StatusHost {
 	recent?(): string | undefined;
-	core: Pick<Core, "call"> & { routePages?: boolean };
+	core: Pick<Core, "call"> & { routePages?: boolean; listIds?: boolean };
 	/** Throws where the core kept over /reload speaks an older protocol. */
 	fresh(): void;
 	/** What every run request of this session carries. */
@@ -216,9 +216,9 @@ function branchPatches(entries: SessionBeforeCompactEvent["branchEntries"]): Set
 			: message?.role === "toolResult" && (message.toolName === "oms_agents" || message.toolName === "oms_team") ? message.details : undefined;
 		if (!details || typeof details !== "object") continue;
 		const { id, group, run, runs } = details as { id?: string; group?: { id?: string }; run?: Run; runs?: Run[] };
-		for (const batch of [id, group?.id]) if (typeof batch === "string" && batch.startsWith("g")) ids.add(batch);
+		for (const batch of [id, group?.id]) if (typeof batch === "string" && /^g[a-z0-9]{1,127}$/i.test(batch)) ids.add(batch);
 		for (const r of Array.isArray(runs) ? runs.slice(0, 10) : [run]) {
-			if (r?.patch && typeof r.id === "string") ids.add(r.id);
+			if (r?.patch && typeof r.id === "string" && /^r[a-z0-9]{1,127}$/i.test(r.id)) ids.add(r.id);
 		}
 	}
 	return ids;
@@ -231,7 +231,8 @@ async function pending(core: StatusHost["core"], ids: Set<string>, session: stri
 	const only = ids.size === 1 ? ids.values().next().value : undefined;
 	const runs = only?.startsWith("r")
 		? [(await core.call("agent.get", { id: only })).run]
-		: (await core.call("agent.list", { session, limit: format.KEPT_RUNS })).runs;
+		: (await core.call("agent.list", { session, limit: format.KEPT_RUNS,
+			...(core.listIds && { ids: [...ids].slice(0, format.KEPT_RUNS) }) })).runs;
 	return runs.filter((r) => (ids.has(r.id) || ids.has(r.group ?? "")) && r.session === session && pendingPatch(r)).slice(0, 5);
 }
 

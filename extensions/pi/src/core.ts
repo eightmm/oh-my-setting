@@ -116,6 +116,7 @@ export class Core {
 	requestUsage = false;
 	turnOrigin = false;
 	turnPosition = false;
+	listIds = false;
 	meterBeforeWorkers = false;
 	accountsOnly = false;
 	routePages = false;
@@ -261,6 +262,7 @@ export class Core {
 			this.requestUsage = methods?.includes("usage.turn") ?? false;
 			this.turnOrigin = (reply as { turn_origin?: boolean }).turn_origin === true;
 			this.turnPosition = (reply as { turn_position?: boolean }).turn_position === true;
+			this.listIds = (reply as { list_ids?: boolean }).list_ids === true;
 			this.meterBeforeWorkers = (reply as { meter_before_workers?: boolean }).meter_before_workers === true;
 			const ours = this.options.revision ?? REVISION;
 			if (differs(ours, revision)) {
