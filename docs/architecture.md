@@ -1474,6 +1474,35 @@ their results one after the other. In a tick it finds at most the number of an u
 and submits nothing. Where the state directory cannot be written, as on a full disk, a tick asks nobody, as it would ask again 30 seconds later. A look that got an answer without news of a run does not move `seen_at`. A fetched file is synced to disk before its rename, and
 its directory before the manifest says that it is here.
 
+### Reservations
+
+[What a run reserves](machines.md#reserve-what-a-run-needs) is decided by one script,
+`remote/reserve.sh`, on the machine itself: `oms on` sends it and `oms reserve` starts it with `bash`. There is no
+daemon, and neither the core nor a run's record takes part. Each reservation is one file,
+`~/.local/state/oms-reserved/BOOT_ID/NANOSECONDS-PID`, named in the order of arrival:
+
+```
+waits|holds RUN COUNT MB|all KIND|- CPUS RAM_MB GPUS
+```
+
+`GPUS` are UUIDs, `none` where none was asked for, or, while the run waits for one, `-` and the UUIDs that its
+`CUDA_VISIBLE_DEVICES` leaves it.
+
+- **The lock belongs to the command.** Its shell locks the file and then becomes the command, so all that it
+  starts inherits the lock, and the kernel gives it back with the last of them. A line counts only while the
+  file is locked or a living process has `OMS_RESERVED=NAME` in its environment; Python, for example, closes
+  inherited files but passes the environment on. So no clock and no other process ends a reservation.
+- `lock` beside the files is held only while one start looks, decides and writes, never while it waits. A start
+  under it removes what nothing holds; a look for `oms machines` or `oms jobs` changes nothing.
+- A program on a GPU is of the reservation that it or its nearest parent shows. What a run was promised and
+  does not use yet is taken off the free memory that the driver reports.
+- One that waits for a GPU keeps back the cards it could use from later ones, but no processors or memory. One
+  that has its GPUs and lacks only those keeps back all it asked for. One that could not start even without the
+  others, as a program outside OMS came, keeps its turn and nothing else (`0 all - 0 0 none`).
+- The place does not follow `XDG_STATE_HOME`: a login file may set that for a command and not for a look. The
+  boot ID keeps machines that share a home apart, and after a restart nothing of before counts. A start removes the directory of another boot in which nothing was
+  reserved for a year.
+
 ## State
 
 `~/.local/state/oms/runs/<id>/` holds `run.json` (atomic), `events.jsonl`

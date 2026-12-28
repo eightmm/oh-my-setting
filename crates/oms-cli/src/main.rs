@@ -205,7 +205,8 @@ enum Command {
         #[arg(long, requires = "submit", value_name = "INDEX")]
         optional_step: Vec<u32>,
         /// Check on the execution node first. Repeat for program, file, dir, dataset,
-        /// gpu, gpus, vram_mb, scratch_mb or results_mb.
+        /// scratch_mb or results_mb. Without --submit gpus=N, gpu=KIND, vram_mb=N, cpus=N and
+        /// ram_mb=N are reserved for the command instead; with it the first three are checked.
         #[arg(long, value_name = "KEY=VALUE")]
         require: Vec<String>,
         /// A preceding OMS run. Same cluster: afterok, afternotok or aftercorr.
@@ -227,6 +228,20 @@ enum Command {
         #[arg(long, value_name = "SET@VERSION")]
         data: Option<String>,
         /// One argument is a line for the shell there; several are a program's own.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Run a command here with GPUs, processors or memory that no other run of OMS gets
+    /// meanwhile.
+    ///
+    /// It waits for runs that hold them and is refused where anything else does. Ends
+    /// with the command's own exit code.
+    Reserve {
+        /// gpus=N (all that is left of a card), gpu=KIND, vram_mb=N (shares a card), cpus=N
+        /// or ram_mb=N; also program, file, dir, scratch_mb and results_mb, which are checked.
+        #[arg(long, value_name = "KEY=VALUE", required = true)]
+        require: Vec<String>,
+        /// One argument is a line for the shell; several are a program's own.
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -474,6 +489,9 @@ fn main() -> ExitCode {
             account,
             args,
         }) => return fail(&session::account(&account, &open, &args)),
+        Some(Command::Reserve { require, command }) => {
+            return fail(&session::reserve(&require, &command));
+        }
         Some(command) => command,
         None => return fail(&session::pi(&cli.open)),
     };
@@ -697,7 +715,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 )
             );
         }
-        Command::Cli { .. } => unreachable!("handled in main"),
+        Command::Cli { .. } | Command::Reserve { .. } => unreachable!("handled in main"),
         Command::Ci {
             follow,
             issue,

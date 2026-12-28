@@ -7,6 +7,7 @@ mod history;
 mod jobs;
 mod projects;
 mod remote;
+mod reserve;
 mod rig;
 mod schedule;
 mod session;

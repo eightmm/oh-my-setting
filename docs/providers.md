@@ -1121,7 +1121,8 @@ adding OMS slots to requests that may already include those workers. A named ser
 waits up to 30 seconds, less with a shorter request timeout, then reports the
 limit. Missing or unfamiliar metrics are unknown, not proof of free memory;
 the worker limit still applies. This does not reserve a GPU, stop other work,
-start a server or infer available VRAM from a model's name.
+start a server or infer available VRAM from a model's name. A server that you start with
+[`oms reserve`](machines.md#reserve-what-a-run-needs) holds its GPU until it ends.
 
 agy uses Neon for both `balanced` and `deep`, with medium and high effort. Carbon
 exists, but Google ranks it beside Neon, not above it, both draw on the same
@@ -1231,7 +1232,8 @@ show each account's models from the core's one view (`models` of
 ## Settings
 
 OMS uses `oms` under the XDG config, state and data directories (by default
-`~/.config/oms`, `~/.local/state/oms` and `~/.local/share/oms`). The former
+`~/.config/oms`, `~/.local/state/oms` and `~/.local/share/oms`). [Reservations](architecture.md#reservations)
+are always in `~/.local/state/oms-reserved`, whatever those variables say. The former
 `oms-v2` paths remain in use on [upgrades](migration.md). Separate stores
 are an error, not a choice between histories. Use `OMS_BIN` to select a
 core in Pi.

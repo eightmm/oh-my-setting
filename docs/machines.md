@@ -115,8 +115,9 @@ between replies. A relayed pong still proves reachability, not permission to run
 driver and the newest CUDA it runs, the CUDA toolkit (`nvcc`), programs, the room in `root`, `data` and
 `scratch` and, with Slurm, the partitions, their free processors and GPUs and your accounts. Behind a login node
 its own hardware is named as that and not as the cluster's. What could not be read is
-`unknown`, never 0; a GPU counts as free when no program computes on it and at most 1 GB of its
-memory is in use. The answer is kept: for a
+`unknown`, never 0; a GPU counts as free when no program computes on it, no run of OMS has
+[reserved it](#reserve-what-a-run-needs) and at most 1 GB of its memory is in use. Of one that is
+not free it says how much memory can still be reserved. The answer is kept: for a
 minute another call does not connect again, `--refresh` does, and `oms machines
 --refresh` asks every machine that may be used. When a machine does not answer, its last answer is shown with its
 age, and load, free memory and free GPUs as they were `then`; the command then ends with
@@ -232,7 +233,8 @@ benchmarks keep the name. Runs of the same commit with another dataset or versio
 code, so what a project prepares beside its code from one is not taken for the other.
 
 **Check the execution environment.** Repeat `--require KEY=VALUE` to check the
-command host or the allocated Slurm batch node before the work starts.
+command host or the allocated Slurm batch node before the work starts. Without Slurm
+`gpus`, `gpu`, `vram_mb`, `cpus` and `ram_mb` [reserve](#reserve-what-a-run-needs) instead.
 
 ```bash
 oms on lab --require program=g++ --require file=config.toml --require dir=vendor/pkg -- make
@@ -244,8 +246,8 @@ oms on hpc --submit --data samples@1 --require dataset=x --require results_mb=10
 `--data` and a relative path that resolves inside the selected dataset. For a file
 elsewhere use `file=PATH`. `dir` expects a nonempty
 directory. `scratch_mb` checks free MiB on `$OMS_SCRATCH` (otherwise `$TMPDIR` or
-`/tmp`), `results_mb` on the current directory. Only GPU checks (`gpu=MODEL`,
-`gpus=COUNT`, `vram_mb=FREE`) need Python 3 and a loadable CUDA driver and runtime.
+`/tmp`), `results_mb` on the current directory. In a Slurm job `gpu=MODEL`,
+`gpus=COUNT` and `vram_mb=FREE` need Python 3 and a loadable CUDA driver and runtime.
 They check the first COUNT visible devices (one by default) through the runtime.
 A failed check exits 78 before the payload starts. The checks share a 30 second limit.
 
@@ -403,6 +405,52 @@ never asks: a key that wants a password, a touch or a confirmation needs an agen
 it. Without systemd `on` and `attach` say that no timer runs; then an open Pi or `attach`
 brings the results.
 
+### Reserve what a run needs
+
+Where no Slurm shares out a machine, a run that says what it needs has it for itself until it ends:
+
+```bash
+oms on lab --require gpus=1 -- python train.py          # all that is left of one GPU
+oms on lab --require vram_mb=20000 --require cpus=4 -- python train.py   # shares a GPU
+oms reserve --require vram_mb=20000 -- python train.py  # the same on this computer
+oms reserve --require gpus=1 -- bash                    # keep one for yourself until you leave that shell
+```
+
+`oms reserve` becomes the command: its exit code, signals, input and output are the command's own. It works in
+Pi's `bash`, also with `background: true`. It sees the reservations of `oms on` on that machine and the other way
+round. A command within a reservation cannot reserve again: ask for all of it at once.
+
+- `gpus=N`, `gpu=KIND` and `vram_mb=N` (each implies one GPU) choose the cards with most memory left and set
+  `CUDA_VISIBLE_DEVICES` to their UUIDs. With `vram_mb` a card is shared when that much is left on each. Without
+  it the run gets all that is left of a card that no other reservation is on; programs outside OMS may be there.
+- `cpus=N` and `ram_mb=N` are counted against what the login may use. They limit nothing.
+- What other reservations hold, a run waits for, first come first served and at most a day, and says for whom. One
+  that waits for a GPU does not hold up work without one. For anything else nobody knows an end: too much, used
+  by programs outside OMS, or not readable. That is refused at once with the reason and exit code 78.
+- The run's own processes keep the reservation, so it ends with the last of them, however that ends, and also outlives
+  OMS and its connection. A daemon that the command leaves behind keeps it too. OMS never ends a program for it.
+- `CUDA_VISIBLE_DEVICES` of your login files or `setup` limits the choice when it has whole UUIDs, or numbers
+  where there is one card or `CUDA_DEVICE_ORDER=PCI_BUS_ID`; otherwise the run is refused.
+
+What to know about it:
+
+- Only runs that say what they need are kept apart. Others count by the memory they use already, and
+  one that starts a moment later can take what was free. A run that uses more than it said is not stopped.
+- The checks of `file`, `dir` and the like come before the wait. Time spent waiting is not running time, and
+  how long it was is not known afterwards.
+- For a benchmark put it in front: `oms reserve --require gpus=1 -- oms bench NAME --metric M -- COMMAND`. The other way
+  round its wait would count as the run's time, so OMS refuses that. A script that reserves in its middle is not seen.
+- Reserved GPUs are not tried through CUDA: a broken CUDA installation shows as the program's own error. A card
+  that is divided (MIG), a machine without `nvidia-smi` or `flock`, and a login node (there use `--submit`) are refused.
+- `sudo` closes the lock and drops the environment, and a container gets neither, so the program sees all GPUs unless
+  it is told. After `sudo` alone the reservation ends at once; here the shell keeps it:
+  `-- 'sudo env CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES PROGRAM; exit $?'`. For Docker:
+  `-- 'docker run --gpus "\"device=$CUDA_VISIBLE_DEVICES\"" IMAGE'`.
+- It needs `flock` on the file system of the home there. Runs of different users, or with different homes,
+  do not see each other's reservations, only the memory in use.
+- Many that wait look one after the other, each about every ten seconds. Where `nvidia-smi` is slow, a new run may be
+  refused after a minute because others are looking.
+
 ## Slurm
 
 OMS was tried with Slurm 21.08, 23.11 and 24.11; before 20.02 `squeue` lacks a field it needs.
@@ -533,7 +581,7 @@ A job must fit one node of a permitted partition that is up, with its GPUs, proc
 memory together, the most that the partition gives of a node, and the time limit. Where all such nodes are
 down, drained or reserved, the answer is `unknown`. OMS does not add up nodes or overlapping partitions or treat
 different models on one node as the same GPU. On a machine without Slurm, what is in use now does
-not count, as nothing queues there, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
+not count, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
 then exclusions. Within a tier it prefers enough free now, then a machine
 whose data was checked, then one where it is only registered, then GPU preference,
 a requested build cache marker, free GPUs (or processors) and finally machine name.
@@ -615,7 +663,8 @@ zero. Do not sum these ranges.
 `phase_sum_secs` instead adds the five measured phases of one run, combining
 controller milliseconds before rounding down. `history.phase_sum` ranges over
 such sums only. Missing any phase (including a collection receipt), multiple
-tasks or overflow leaves the sum unknown. The sum misses intervening waits,
+tasks or overflow leaves the sum unknown. So does a run that reserved something: how long
+it waited there is unknown, and so is its queue phase. The sum misses intervening waits,
 earlier Slurm attempts and any separate validation step.
 
 `through_collection_ms` is a separate **wall interval**, not another phase.
@@ -643,13 +692,15 @@ as CLI JSON. The comparison reuses the existing records, not an extra SSH call.
 
 The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
 of this project there with how long it took; without Slurm also the room in `root` and `scratch` and the commands of
-OMS that run there now, whose GPU use may only begin. OMS estimates no waiting or running time.
+OMS that run there now, whose GPU use may only begin; GPU memory that they reserved is
+counted, processors and memory are not. OMS estimates no waiting or running time.
 
 `--gpu-type` accepts a single kind or up to eight comma-separated alternatives in
 preference order. OMS tests each kind independently on the same reading. It never
 adds together the available cards of two alternatives to satisfy the requested count.
-On idle workstation cards, `--vram-gb` compares the requested size against free
-memory after subtracting current use such as the display server.
+With `--vram-gb` a card without Slurm counts as available when that much of it can still be
+[reserved](#reserve-what-a-run-needs), also beside a program that uses the rest. Without it only a
+free card counts, though a reservation without `vram_mb` would also start on what is left of a used one.
 
 A missing reading, incomplete job array, or unverified allocation on a
 configured account cannot establish eligibility. The free count is conservative

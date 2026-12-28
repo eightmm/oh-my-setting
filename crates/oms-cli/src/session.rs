@@ -6,6 +6,7 @@ use oms_core::{
     billing,
     config::{Config, Paths},
     provider::Kind,
+    remote,
     types::{Failure, FailureKind, Result},
 };
 use std::{
@@ -134,6 +135,14 @@ pub fn account(id: &str, open: &Open, args: &[OsString]) -> Failure {
         become_kept(cfg.tmux && alone, open, id, &["cli", "--inside", id], cli)
     };
     start().unwrap_or_else(|e| e)
+}
+
+/// Becomes the shell that reserves what the command needs and then runs it.
+pub fn reserve(require: &[String], command: &[String]) -> Failure {
+    match remote::reserved(require, &remote::line(command)) {
+        Ok(text) => failed(Command::new("bash").args(["-c", &text])),
+        Err(e) => e,
+    }
 }
 
 fn failed(command: &mut Command) -> Failure {
