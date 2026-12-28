@@ -2990,6 +2990,24 @@ controls included replacement at equal size and mtime, permissions, damage,
 repair, deletion and reuse. The unit test also rejects trailing garbage
 after an exactly 8 KiB valid prefix.
 
+### Does the page change help a running Hub?
+
+[Six paired-size sessions](evidence/hub-groups.jsonl) kept the Pi side at
+`d00827bf819a` and compared its release core with `24496ea6077e`. Six local
+jobs per session, alternating success and cancellation, all 36 rendered.
+
+| Records | Idle lists in 60 s | Idle core CPU ms | Idle core RSS KiB | Lists during jobs | Worst notice to redraw ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 200 | 11 → 11 | 70 → 70 | 16,976 → 17,348 | 16 → 17 | 16.36 → 14.82 |
+| 1,000 | 11 → 11 | 100 → 100 | 17,328 → 18,096 | 15 → 16 | 17.30 → 19.70 |
+| 10,000 | 10 → 10 | 570 → 500 | 16,184 → 16,992 | 12 → 12 | 85.73 → 71.13 |
+
+Closed for 60 s: no lists in any run, but 809 bytes on core stdout in
+the original 200-record session (not attributed). All 18 forced overlaps
+used two lists each. External changes took 7.508–7.555 s. One session per
+size and arm, no general improvement: at 10,000 records the candidate still
+read 180.6 MB idle, and at smaller sizes the extra active lists cost more.
+
 ### A missing observation is not free capacity
 
 The identity fix above also exposed a regression: a list that skipped an

@@ -624,6 +624,14 @@ functional controls. Standard `route-bench.py` timing and `/proc` samples.
 A separate `strace -f -yy` run counts the named syscalls between RPCs;
 `records` is `openat` lines naming `run.json`. No provider calls.
 
+[Hub and the page reader](hub-groups.jsonl) repeats the Hub experiment
+below with only the core changed, in order old/new at 10,000, new/old at
+200 and old/new at 1,000. `build` is the shared Pi source, `controller` the
+core. The 42 phase rows retain the nonzero closed-window output. `bytes`
+counts all core stdout, not only list replies. `coreTicks` are 10 ms,
+`nodeUs` microseconds, RSS end samples in KiB; `reads` and `chars` are
+process `syscr` and `rchar`, not physical disk or open counts.
+
 [Remote identity](remote-identity.jsonl) runs real binaries with the
 repository's fake SSH and Slurm scripts inside `bwrap --unshare-all`.
 Release `d00827bf819a` / `24496ea6077e`, debug `cac6f21937f7`. Two rounds
