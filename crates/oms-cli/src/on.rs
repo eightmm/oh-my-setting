@@ -2,7 +2,7 @@
 use crate::Command;
 use oms_core::{
     bench,
-    config::{Config, Paths, Project},
+    config::{Config, Paths, Project, Tailscale},
     machines,
     remote::{self, Asked, Event, Progress, Record, facts},
     scrub,
@@ -129,7 +129,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
         } => return look(&store, &cfg, &cwd, &name, refresh, json).await,
         Command::Machines {
             ping: Some(device), ..
-        } => return ping(&device, json).await,
+        } => return ping(&cfg.network.tailscale, &device, json).await,
         Command::Machines { discover: true, .. } => return discover(&store, &cfg, json).await,
         other => {
             if matches!(other, Command::Machines { refresh: true, .. }) {
@@ -259,7 +259,7 @@ async fn look(
 /// Asks every machine that may be used, at once: one that does not answer holds up
 /// no other, and its trouble is shown in the list.
 async fn refresh_all(store: &Store, cfg: &Config) {
-    let _ = machines::network(store, true).await;
+    let _ = machines::network(store, &cfg.network.tailscale, true).await;
     let usable = |(name, _): &(&String, _)| machines::allowed(cfg, name, false).is_ok();
     let looks = cfg.machines.iter().filter(usable);
     let looks = looks.map(async |(name, machine)| {
@@ -271,8 +271,8 @@ async fn refresh_all(store: &Store, cfg: &Config) {
     oms_core::runs::together(looks).await;
 }
 
-async fn ping(device: &str, json: bool) -> Result<ExitCode> {
-    let seen = machines::ping(device).await?;
+async fn ping(tailscale: &Tailscale, device: &str, json: bool) -> Result<ExitCode> {
+    let seen = machines::ping(tailscale, device).await?;
     if json {
         let mut all = serde_json::json!(seen);
         all["source"] = "tailscale ping".into();
@@ -305,7 +305,7 @@ async fn ping(device: &str, json: bool) -> Result<ExitCode> {
 }
 
 async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
-    let heard = machines::network(store, true).await?;
+    let heard = machines::network(store, &cfg.network.tailscale, true).await?;
     let net = heard.net.unwrap_or_default();
     let devices = machines::discovered(store, cfg, &net).await;
     if json {
@@ -323,12 +323,12 @@ async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
     if let Some(e) = &heard.error {
-        say!("Tailscale does not answer: {e}");
+        say!("{}", machines::silent(e));
         if let Some(at) = heard.at {
             say!("what it said {}:", facts::ago(oms_core::now() - at));
         }
-    } else if net.backend != "Running" {
-        say!("Tailscale is not connected: {}", net.backend);
+    } else if let Err(why) = net.connected() {
+        say!("{why}");
     }
     let wide = devices
         .iter()

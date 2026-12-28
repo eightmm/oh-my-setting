@@ -29,6 +29,7 @@ pub mod scrub;
 pub mod served;
 pub mod slurm;
 pub mod store;
+pub mod tailscale;
 pub mod types;
 pub mod usage;
 pub mod verify;

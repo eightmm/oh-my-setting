@@ -3,7 +3,8 @@
 use oms_core::{
     PROTOCOL_VERSION, VERSION,
     cluster::span,
-    config::Paths,
+    config::{Paths, Tailscale},
+    machines,
     process::{self, Spec},
     provider::{Status, find_program},
     routing::{Candidate, Outcome},
@@ -112,7 +113,7 @@ pub async fn timed(
     all
 }
 
-pub async fn tools(paths: &Paths, deep: bool) -> Vec<Tool> {
+pub async fn tools(paths: &Paths, network: &Tailscale, deep: bool) -> Vec<Tool> {
     let limit = if deep { DEEP } else { QUICK };
     let agent = agent_dir();
     let listed = settings(&agent);
@@ -141,7 +142,7 @@ pub async fn tools(paths: &Paths, deep: bool) -> Vec<Tool> {
         ),
         timed(&["ssh"], limit, one(program("ssh", "ssh", "-V", ""))),
         timed(&["gh"], limit, one(github())),
-        timed(&["tailscale"], limit, one(tailscale())),
+        timed(&["tailscale"], limit, one(tailscale(network))),
         timed(
             &["Slurm"],
             limit,
@@ -184,7 +185,15 @@ async fn run(program: PathBuf, args: &[&str], secs: u64) -> Option<(i32, String,
 
 /// A program by its version; `missing` is the note when it is not there.
 async fn program(name: &'static str, program: &str, arg: &str, missing: &str) -> Tool {
-    match probe(program, &[arg], 5).await {
+    version(name, find_program(None, program), arg, missing).await
+}
+
+async fn version(name: &str, program: Option<PathBuf>, arg: &str, missing: &str) -> Tool {
+    let answer = match program {
+        Some(program) => run(program, &[arg], 5).await,
+        None => None,
+    };
+    match answer {
         None => Tool::new(name, NOT_INSTALLED, missing),
         Some((0, out, err)) => Tool {
             version: version_in(&format!("{out} {err}")),
@@ -715,23 +724,46 @@ async fn github() -> Tool {
     }
 }
 
-async fn tailscale() -> Tool {
+/// The daemon that `oms machines` asks, in its words.
+async fn tailscale(settings: &Tailscale) -> Tool {
     let missing = "needed only to reach this computer from other devices and to see your machines";
-    let tool = program("tailscale", "tailscale", "version", missing).await;
-    if tool.state != READY {
+    let daemon = settings.chosen().await;
+    let program = find_program(daemon.binary.clone(), "tailscale");
+    let tool = version("tailscale", program.clone(), "version", missing).await;
+    // One that the user named and that is not there is trouble, not a missing extra.
+    if tool.state != READY && *settings == Tailscale::default() {
         return tool;
     }
-    // Only the state is kept: the rest of the answer holds a login link, an e-mail and names.
-    let status = probe("tailscale", &["status", "--json", "--peers=false"], 5).await;
-    let status = status.and_then(|(_, out, _)| serde_json::from_str::<Value>(&out).ok());
-    match status.as_ref().and_then(|v| v["BackendState"].as_str()) {
-        Some("Running") => tool,
-        Some("NeedsLogin") => tool.turn(LOGIN, "run: tailscale up"),
-        Some("NeedsMachineAuth") => tool.turn(LOGIN, "an admin of the tailnet must approve it"),
-        Some("Stopped") => tool.turn("disabled", "run: tailscale up"),
-        Some(other) => tool.turn(NOT_CONFIGURED, format!("it reports {other}")),
-        None => tool.turn(NOT_CONFIGURED, "its daemon does not answer"),
-    }
+    let net = match machines::own_status(&daemon).await {
+        Ok(net) => net,
+        Err(e) => return tool.turn(NOT_CONFIGURED, machines::silent(&e.message)),
+    };
+    // Only the state and the id are told: the answer holds a login link, an e-mail and names.
+    let program = program.unwrap_or_default().display().to_string();
+    let mut up = daemon
+        .binary
+        .as_ref()
+        .map_or("tailscale".into(), |b| b.display().to_string());
+    let socket = match &daemon.socket {
+        Some(socket) => {
+            up += &format!(" --socket={}", socket.display());
+            format!("socket {}", socket.display())
+        }
+        None => "its default socket".into(),
+    };
+    let id = net.devices.iter().find(|d| d.local);
+    let id = id.and_then(|d| d.id.as_deref()).unwrap_or("unknown");
+    let whose = format!("{program}, {socket}, this device is {id}");
+    let Err(why) = net.connected() else {
+        return tool.turn(READY, format!("{}; {whose}", net.backend));
+    };
+    let (state, fix) = match net.backend.as_str() {
+        "NeedsLogin" => (LOGIN, format!("; run: {up} up")),
+        "NeedsMachineAuth" => (LOGIN, "; an admin of the tailnet must approve it".into()),
+        "Stopped" => ("disabled", format!("; run: {up} up")),
+        _ => (NOT_CONFIGURED, String::new()),
+    };
+    tool.turn(state, format!("{why}{fix}; {whose}"))
 }
 
 fn language_servers() -> Tool {

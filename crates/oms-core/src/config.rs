@@ -254,6 +254,21 @@ fn few() -> u64 {
 
 const MOST_DATASETS: usize = 100;
 
+/// Which Tailscale of this computer is asked. With either set, no other one ever is.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Tailscale {
+    pub binary: Option<PathBuf>,
+    /// Its daemon's, for a daemon that is not the system's.
+    pub socket: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Network {
+    pub tailscale: Tailscale,
+}
+
 /// A computer the user may run work on. How to reach it and as whom is in the
 /// user's own `ssh` configuration; nothing secret belongs here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -276,6 +291,9 @@ pub struct Machine {
     pub setup: Option<String>,
     /// Its name or address in Tailscale, to know whether it is online.
     pub tailscale: Option<String>,
+    /// Whom to ask about it. Set from `[network]`, never by the machine's own table.
+    #[serde(skip)]
+    pub daemon: Tailscale,
     /// What the main agent should know about it.
     pub notes: Option<String>,
     pub enabled: bool,
@@ -296,6 +314,7 @@ impl Default for Machine {
             submit: None,
             setup: None,
             tailscale: None,
+            daemon: Tailscale::default(),
             notes: None,
             enabled: true,
             until: None,
@@ -591,6 +610,7 @@ pub struct Config {
     pub local: LocalSettings,
     pub providers: BTreeMap<String, Provider>,
     pub accounts: BTreeMap<String, Account>,
+    pub network: Network,
     pub machines: BTreeMap<String, Machine>,
     /// For a repository's directory name, what is done on which machine, such as
     /// `benchmark = "lab"`. The word `local` stands for this computer.
@@ -613,6 +633,7 @@ impl Default for Config {
             local: LocalSettings::default(),
             providers: BTreeMap::new(),
             accounts: BTreeMap::new(),
+            network: Network::default(),
             machines: BTreeMap::new(),
             projects: BTreeMap::new(),
         }
@@ -747,8 +768,23 @@ impl Config {
                 }
             }
         }
-        for (id, machine) in &self.machines {
+        let tailscale = &mut self.network.tailscale;
+        for (what, path) in [
+            ("binary", &mut tailscale.binary),
+            ("socket", &mut tailscale.socket),
+        ] {
+            let Some(path) = path else { continue };
+            expand(path);
+            // Whether it is there is said where Tailscale is asked: nothing else needs it.
+            if !path.is_absolute() {
+                return Err(format!(
+                    "network.tailscale.{what} takes a path that starts with `/` or `~/`"
+                ));
+            }
+        }
+        for (id, machine) in &mut self.machines {
             machine_of(id, machine).map_err(|e| format!("machines.{id}: {e}"))?;
+            machine.daemon = tailscale.clone();
         }
         for (project, uses) in &self.projects {
             for (what, it) in uses {
@@ -947,12 +983,16 @@ fn is_word(text: &str, also: impl Fn(char) -> bool) -> bool {
     !text.is_empty() && text.len() <= 64 && text.chars().all(|c| c.is_ascii_digit() || also(c))
 }
 
-/// Resolves `~`. A missing directory would be created by the CLI and look like a
-/// fresh, empty login.
-fn settle(home: &mut PathBuf) -> std::result::Result<(), String> {
-    if let (Ok(rest), Some(user)) = (home.strip_prefix("~"), std::env::var_os("HOME")) {
-        *home = Path::new(&user).join(rest);
+/// Resolves `~`.
+fn expand(path: &mut PathBuf) {
+    if let (Ok(rest), Some(user)) = (path.strip_prefix("~"), std::env::var_os("HOME")) {
+        *path = Path::new(&user).join(rest);
     }
+}
+
+/// A missing directory would be created by the CLI and look like a fresh, empty login.
+fn settle(home: &mut PathBuf) -> std::result::Result<(), String> {
+    expand(home);
     if home.is_absolute() && home.is_dir() {
         Ok(())
     } else {
@@ -1119,6 +1159,34 @@ mod tests {
         real.providers.insert("agy".into(), agy);
         let json = |c: &Config| serde_json::to_value(c).unwrap();
         assert_eq!(json(&shown), json(&real));
+    }
+
+    #[test]
+    fn a_daemon_of_tailscale_is_set_for_all_machines() {
+        let load = |text: &str| Config::parse(text).and_then(|c| c.checked(Path::new(".")));
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let cfg = load(
+            "[network.tailscale]\nbinary = \"/opt/tailscale\"\nsocket = \"~/none/t.sock\"\n[machines.lab]",
+        )
+        .unwrap();
+        let set = &cfg.network.tailscale;
+        assert_eq!(set.socket, Some(home.join("none/t.sock")));
+        assert_eq!(set.binary, Some("/opt/tailscale".into()));
+        assert_eq!(cfg.machines["lab"].daemon, *set);
+        for (text, said) in [
+            (
+                "[network.tailscale]\nsocket = \"t.sock\"",
+                "network.tailscale.socket",
+            ),
+            (
+                "[network.tailscale]\nbinary = \"\"",
+                "network.tailscale.binary",
+            ),
+            ("[machines.lab]\ndaemon = {}", "unknown field `daemon`"),
+        ] {
+            let e = load(text).unwrap_err();
+            assert!(e.contains(said), "{text}: {e}");
+        }
     }
 
     #[test]

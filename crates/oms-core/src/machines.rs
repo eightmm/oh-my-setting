@@ -3,7 +3,7 @@
 //! sends packets to a peer; it does not open an SSH connection.
 use crate::{
     cache, cluster,
-    config::{Config, Machine, Project, Role, Scheduler, Submit},
+    config::{Config, Machine, Project, Role, Scheduler, Submit, Tailscale},
     process::{self, Spec},
     quota,
     remote::{self, Progress, Record, Submitted, facts},
@@ -66,8 +66,10 @@ pub enum Net {
     },
     Unknown,
     NotConfigured,
-    /// Tailscale is not here or does not answer.
-    Unavailable,
+    /// Tailscale is not here, does not answer or is not connected.
+    Unavailable {
+        why: String,
+    },
 }
 
 /// How a connection went.
@@ -243,6 +245,14 @@ impl Tailnet {
         }
     }
 
+    /// Its connection, or why there is none.
+    pub fn connected(&self) -> std::result::Result<(), String> {
+        match self.backend.as_str() {
+            "Running" => Ok(()),
+            other => Err(format!("Tailscale is not connected: {other}")),
+        }
+    }
+
     fn by_id(&self, id: &str) -> Option<&Device> {
         self.devices.iter().find(|d| d.id.as_deref() == Some(id))
     }
@@ -253,11 +263,16 @@ impl Tailnet {
         found.next().filter(|_| found.next().is_none())
     }
 
+    /// The device of a machine whose `tailscale` is `wanted`: once seen, only that one.
+    fn meant(&self, wanted: &str, known: Option<&str>) -> Option<&Device> {
+        known.map_or_else(|| self.find(wanted), |id| self.by_id(id))
+    }
+
     /// `known` is the identity that `wanted` had when it was first seen. A name that has
     /// gone over to another device does not stand for the machine any more.
     fn sees(&self, wanted: &str, known: Option<&str>) -> Net {
-        if self.backend != "Running" {
-            return Net::Unavailable;
+        if let Err(why) = self.connected() {
+            return Net::Unavailable { why };
         }
         let known = known.filter(|k| *k != wanted);
         match (self.find(wanted), known) {
@@ -274,26 +289,14 @@ impl Tailnet {
     }
 }
 
-/// Asks the local Tailscale. Nothing is sent to any other device.
-async fn tailnet(for_ping: bool) -> Result<Tailnet> {
-    let (code, out, err) = process::capture(Spec {
-        program: "tailscale".into(),
-        args: ["status", "--json"].map(Into::into).into(),
-        env: process::helper_env(&[]),
-        merged: false,
-        cwd: "/".into(),
-        stdin: Vec::new(),
-        hold_stdin: false,
-        timeout: Duration::from_secs(5),
-    })
-    .await?;
-    if code != 0 {
-        let line = err.lines().next().unwrap_or("it does not answer");
-        return Err(Failure::new(FailureKind::TransportError, line));
-    }
-    let answer: Answer = serde_json::from_str(&out)
-        .map_err(|_| Failure::new(FailureKind::MalformedOutput, "unknown answer"))?;
-    Ok(Tailnet::new(answer, for_ping))
+/// How a failed question is told, wherever it was asked.
+pub fn silent(why: &str) -> String {
+    format!("Tailscale does not answer: {why}")
+}
+
+/// What a daemon says of this computer alone.
+pub async fn own_status(daemon: &Tailscale) -> Result<Tailnet> {
+    Ok(Tailnet::new(daemon.status(false).await?, false))
 }
 
 /// The network as Tailscale last told it, and why it tells nothing now. A failure is
@@ -305,13 +308,16 @@ pub struct Heard {
     pub error: Option<String>,
 }
 
-/// At most [`FRESH`] old, or asked `now`; every session shares it.
-pub async fn network(store: &Store, now: bool) -> Result<Heard> {
+/// At most [`FRESH`] old, or asked `now`; every session shares it. Nothing is sent to any
+/// other device.
+pub async fn network(store: &Store, tailscale: &Tailscale, now: bool) -> Result<Heard> {
+    let daemon = tailscale.chosen().await;
+    let key = daemon.key();
     let fresh = |_: &Heard, age| age < FRESH;
-    let reading = cache::shared(store, "tailnet", now, fresh, async |last| {
-        Ok(match tailnet(false).await {
-            Ok(net) => Heard {
-                net: Some(net),
+    let reading = cache::shared(store, &key, now, fresh, async |last| {
+        Ok(match daemon.status(true).await {
+            Ok(answer) => Heard {
+                net: Some(Tailnet::new(answer, false)),
                 at: Some(crate::now()),
                 error: None,
             },
@@ -325,10 +331,14 @@ pub async fn network(store: &Store, now: bool) -> Result<Heard> {
     heard.ok_or_else(|| Failure::invalid("Tailscale was not asked"))
 }
 
-/// What it says now.
-async fn current(store: &Store) -> Option<Tailnet> {
-    let heard = network(store, false).await.ok()?;
-    heard.net.filter(|_| heard.error.is_none())
+/// What it says now, or why it says nothing.
+async fn current(store: &Store, daemon: &Tailscale) -> std::result::Result<Tailnet, String> {
+    let heard = network(store, daemon, false).await;
+    let heard = heard.map_err(|e| silent(&e.message))?;
+    match (heard.net, heard.error) {
+        (Some(net), None) => Ok(net),
+        (_, why) => Err(silent(why.as_deref().unwrap_or("unknown"))),
+    }
 }
 
 /// Pings of one [`ping`] at most, and seconds that each may wait.
@@ -363,15 +373,23 @@ pub struct Pinged {
     pub latency_ms: Option<u64>,
 }
 
+/// Every device it knows, asked anew, also those of other people: a hidden one can make a
+/// name or address ambiguous too.
+async fn whole(daemon: &Tailscale) -> std::result::Result<Tailnet, String> {
+    let answer = daemon.status(true).await;
+    let net = Tailnet::new(answer.map_err(|e| silent(&e.message))?, true);
+    net.connected()?;
+    match net.devices.len() < MOST_DEVICES {
+        true => Ok(net),
+        false => Err("Tailscale knows too many devices to tell one from another".into()),
+    }
+}
+
 /// Pings one device of the user's network, by the name that discovery shows. Nothing
 /// is logged in to or changed.
-pub async fn ping(wanted: &str) -> Result<Pinged> {
-    let net = tailnet(true).await?;
-    if net.backend != "Running" || net.devices.len() >= MOST_DEVICES {
-        return Err(Failure::invalid(
-            "Tailscale does not answer or is not connected",
-        ));
-    };
+pub async fn ping(tailscale: &Tailscale, wanted: &str) -> Result<Pinged> {
+    let daemon = tailscale.chosen().await;
+    let net = whole(&daemon).await.map_err(Failure::invalid)?;
     let wanted = wanted.trim_end_matches('.');
     let same = |name: &str| name.eq_ignore_ascii_case(wanted);
     let Some(device) = net.find(wanted).filter(|d| {
@@ -408,24 +426,15 @@ pub async fn ping(wanted: &str) -> Result<Pinged> {
     {
         return Err(Failure::invalid("ambiguous Tailscale address"));
     }
-    let answer = process::capture(Spec {
-        program: "tailscale".into(),
-        args: [
-            "ping".into(),
-            format!("--c={PINGS}").into(),
-            format!("--timeout={PING_WAIT}s").into(),
-            address.to_string().into(),
-        ]
-        .into(),
-        env: process::helper_env(&[]),
-        merged: false,
-        cwd: "/".into(),
-        stdin: Vec::new(),
-        hold_stdin: false,
-        // Each ping may wait, and a second passes between two.
-        timeout: Duration::from_secs(u64::from(PINGS) * (PING_WAIT + 1) + 5),
-    })
-    .await;
+    let words = [
+        "ping",
+        &format!("--c={PINGS}"),
+        &format!("--timeout={PING_WAIT}s"),
+        &address.to_string(),
+    ];
+    // Each ping may wait, and a second passes between two.
+    let limit = Duration::from_secs(u64::from(PINGS) * (PING_WAIT + 1) + 5);
+    let answer = daemon.ask(&words, limit).await;
     let (result, path, latency_ms) = match answer {
         // It ends with a failure where no direct path came about, although it answered.
         Ok((_, out, _)) => pongs(&out, address),
@@ -497,12 +506,18 @@ pub(crate) fn device(store: &Store, name: &str, wanted: &str) -> Option<String> 
 /// How the network sees a machine. The first sight of its device is kept: from then on
 /// another device with the same name is not taken for it. A new `tailscale` in the
 /// configuration starts anew.
-fn seen(store: &Store, name: &str, machine: &Machine, net: Option<&Tailnet>) -> Net {
+fn seen(
+    store: &Store,
+    name: &str,
+    machine: &Machine,
+    net: std::result::Result<&Tailnet, &String>,
+) -> Net {
     let Some(wanted) = &machine.tailscale else {
         return Net::NotConfigured;
     };
-    let Some(net) = net else {
-        return Net::Unavailable;
+    let net = match net {
+        Ok(net) => net,
+        Err(why) => return Net::Unavailable { why: why.clone() },
     };
     let known = device(store, name, wanted);
     if known.is_none()
@@ -552,10 +567,7 @@ pub async fn discovered<'a>(store: &Store, cfg: &'a Config, net: &'a Tailnet) ->
         let (known, sure) = match &machine.tailscale {
             Some(wanted) => {
                 let known = device(store, name, wanted);
-                (
-                    known.map_or_else(|| net.find(wanted), |id| net.by_id(&id)),
-                    true,
-                )
+                (net.meant(wanted, known.as_deref()), true)
             }
             None => {
                 let address = ssh_address(machine.host(name)).await;
@@ -573,8 +585,8 @@ pub async fn discovered<'a>(store: &Store, cfg: &'a Config, net: &'a Tailnet) ->
     all
 }
 
-/// The host name that the user's `ssh` settings give; `ssh -G` only reads them.
-async fn ssh_address(host: &str) -> Option<String> {
+/// What the user's `ssh` settings give for a host; `ssh -G` only reads them.
+async fn ssh_settings(host: &str) -> Option<String> {
     let (code, out, _) = process::capture(Spec {
         program: "ssh".into(),
         args: ["-G", "--", host].map(Into::into).into(),
@@ -587,8 +599,18 @@ async fn ssh_address(host: &str) -> Option<String> {
     })
     .await
     .ok()?;
-    let name = out.lines().find_map(|l| l.strip_prefix("hostname "))?;
-    (code == 0).then(|| name.trim().to_string())
+    (code == 0).then_some(out)
+}
+
+fn setting<'a>(all: &'a str, name: &str) -> Option<&'a str> {
+    let mut all = all.lines().filter_map(|l| l.split_once(' '));
+    let (_, value) = all.find(|(key, _)| *key == name)?;
+    Some(value.trim()).filter(|v| *v != "none")
+}
+
+/// The host name that they give.
+async fn ssh_address(host: &str) -> Option<String> {
+    setting(&ssh_settings(host).await?, "hostname").map(Into::into)
 }
 
 /// Refuses a machine whose name went to another device, in Tailscale or for `ssh`. When
@@ -597,10 +619,11 @@ pub async fn same_device(store: &Store, name: &str, machine: &Machine) -> Result
     let Some(wanted) = &machine.tailscale else {
         return Ok(());
     };
-    let Some(net) = current(store).await.filter(|n| n.backend == "Running") else {
+    let net = current(store, &machine.daemon).await;
+    let Some(net) = net.ok().filter(|n| n.connected().is_ok()) else {
         return Ok(());
     };
-    let other = match seen(store, name, machine, Some(&net)) {
+    let other = match seen(store, name, machine, Ok(&net)) {
         Net::Replaced { id } => Some(id),
         _ => match device(store, name, wanted) {
             // The device is known by its id, and `ssh` still goes by a name or address.
@@ -713,8 +736,9 @@ pub async fn list(
     let policy = Project::load(cwd);
     let barred = |name: &str| policy.as_ref().map_or(true, |p| p.bars(name));
     let net = match cfg.machines.values().any(|m| m.tailscale.is_some()) {
-        true => current(store).await,
-        false => None,
+        true => current(store, &cfg.network.tailscale).await,
+        // Nobody reads it then.
+        false => Err(String::new()),
     };
     let mut all: Vec<_> = cfg
         .machines
@@ -840,7 +864,7 @@ fn line(m: &View) -> String {
         Net::Replaced { id } => Some(format!(
             "its Tailscale name belongs to another device now ({id}); set tailscale to that if you mean it"
         )),
-        Net::Unavailable => Some("Tailscale does not answer or is not connected".into()),
+        Net::Unavailable { why } => Some(why.clone()),
         Net::Unknown => Some("unknown to Tailscale".into()),
         Net::NotConfigured => None,
     });
@@ -1089,11 +1113,14 @@ mod tests {
                 .contains("login.example")
         );
         net.backend = "Stopped".into();
-        assert_eq!(net.sees("lab", None), Net::Unavailable);
+        let off = |state: &str| Net::Unavailable {
+            why: format!("Tailscale is not connected: {state}"),
+        };
+        assert_eq!(net.sees("lab", None), off("Stopped"));
         // As it answers before the first login.
         let out = r#"{"BackendState":"NeedsLogin","Self":{"DNSName":"","TailscaleIPs":null},"Peer":null}"#;
         let net = Tailnet::new(serde_json::from_str(out).unwrap(), false);
-        assert_eq!(net.sees("lab", None), Net::Unavailable);
+        assert_eq!(net.sees("lab", None), off("NeedsLogin"));
     }
 
     #[test]
