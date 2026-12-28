@@ -762,7 +762,31 @@ fn a_benchmark_does_not_count_what_it_waited() {
         (1, &json!("echo ms = 1")),
         "{rows:?}"
     );
-    assert!(rows[0]["secs"].as_i64() < Some(2), "{rows:?}");
+    assert!(rows[0]["secs"].as_i64().unwrap() < 2, "{rows:?}");
+}
+
+#[test]
+fn places_of_earlier_boots_go_after_a_year() {
+    let rig = rig(ONE);
+    let a = computes(&rig, "a", "gpus=1", 0);
+    let root = rig.home.join(".local/state/oms-reserved");
+    let own = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    for (boot, days) in [("old", 400), ("other", 300), (own.to_str().unwrap(), 400)] {
+        let place = root.join(boot);
+        if place != own {
+            fs::create_dir(&place).unwrap();
+            fs::write(place.join("1-1"), "holds x 1 all - 0 0 GPU-a\n").unwrap();
+        }
+        let mut touch = std::process::Command::new("touch");
+        let touch = touch.args(["-d", &format!("{days} days ago")]).arg(&place);
+        assert!(touch.status().unwrap().success());
+    }
+    // The one of this boot stays, whose only run may have held its GPU for as long.
+    let b = waits(&rig, "b", "gpus=1");
+    assert!(!root.join("old").exists() && root.join("other/1-1").exists());
+    go(&rig, "a b");
+    assert_eq!([a, b].map(|child| done(child).0), [0; 2]);
+    assert!(before(&rig, "end a", "b"));
 }
 
 #[test]

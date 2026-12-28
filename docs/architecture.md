@@ -1437,7 +1437,8 @@ waits|holds RUN COUNT MB|all KIND|- CPUS RAM_MB GPUS
 - One that waits for a GPU keeps back the cards it could use from later ones, but no processors or memory. One
   that has its GPUs and lacks only those keeps back all it asked for.
 - The place does not follow `XDG_STATE_HOME`: a login file may set that for a command and not for a look. The
-  boot ID keeps machines that share a home apart, and after a restart nothing of before counts.
+  boot ID keeps machines that share a home apart, and after a restart nothing of before counts. A start removes the directory of another boot in which nothing was
+  reserved for a year.
 
 ## State
 

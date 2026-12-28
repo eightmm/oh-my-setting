@@ -225,6 +225,8 @@ reserve_file() {
 	local spot
 	spot=$(place_of)
 	(umask 077 && mkdir -p "$spot") 2>/dev/null || unreserved "cannot write to $spot"
+	# Those of earlier starts of this machine. In a shared home some are of others, so not sooner.
+	find "${spot%/*}" -mindepth 1 -maxdepth 1 -type d ! -path "$spot" -mtime +365 -exec rm -rf -- {} + 2>/dev/null
 	printf '%s' "$spot/$(date +%s%N)-$$"
 }
 # FILE and its open descriptor, then KEY=VALUE. Prints the GPUs it got. It waits only for
