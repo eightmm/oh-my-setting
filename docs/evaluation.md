@@ -3727,6 +3727,36 @@ Worktree status, object IDs and a second HEAD read protect the clean comparison.
 Ambiguous edits still pay for a snapshot. A later guard also uses that fallback
 when a staged deletion appears alongside an untracked file of the same name.
 
+## The web server and what it costs without it (2026-12-28)
+
+`oms web` built with the feature at 5211cea16, release, one workstation (20 cores, load
+1 to 7), a private synthetic store of 30 projects and 1,000 runs, no model and no other
+machine. Data: `docs/evidence/web-server.jsonl`.
+
+| | measured | goal |
+|---|---:|---:|
+| overview from a snapshot older than 2 s, n = 12, p50 / p95 | 21 / 35 ms | 200 ms |
+| overview again at once, n = 100, p95 | 0.3 ms | 50 ms |
+| memory (RSS) after 600 requests | 19 MiB | 50 MiB |
+| CPU without a page, 60 s | 0.0% of a core | 1% |
+| CPU with five open pages, 60 s | 0.2% of a core | |
+| programs started while idle, with none or five pages | 0 | 0 |
+| a changed record until five pages are told, n = 10 × 5, p95 | 0.8 s | 1 s |
+
+The last row took 8.8 s before, for a run that had ended already: its record was looked at
+every 10 s only.
+
+Without the feature the same source was compared with `main` at 2d94178a6, three rounds
+of 15 in turns (`docs/evidence/web-cli.jsonl`). `--version`, `machines` and `projects`
+over 0 to 10,000 runs differ by -12% to +12% at the median, in both directions and by
+0.4 ms at most below 1,000 runs, so this shows no regression above the noise and does
+not prove the goal of 5%. Peak memory is 11.5 to 11.7 MiB in all three builds. The binary
+grows from 15,032,512 to 15,407,152 bytes through the project registry; the web adds
+862,592 more where it is asked for.
+
+Not measured: more than 1,000 runs behind the web, 50 active runs, a phone, and
+Tailscale Serve in between.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),

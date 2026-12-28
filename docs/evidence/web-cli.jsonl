@@ -1,0 +1,66 @@
+{"bin": "main", "case": "empty", "args": ["--version"], "n": 15, "p50": 0.96, "p95": 1.26, "max": 1.26, "cpu_p50": 0.87, "exit": 0, "bytes": 28, "calls": {}, "load": 2.21484375}
+{"bin": "main", "case": "empty", "args": ["projects"], "n": 15, "p50": 2.1, "p95": 3.31, "max": 3.31, "cpu_p50": 2.03, "exit": 0, "bytes": 46, "calls": {"tmux": 1}, "load": 2.21484375}
+{"bin": "main", "case": "empty", "args": ["machines"], "n": 15, "p50": 2.54, "p95": 2.8, "max": 2.8, "cpu_p50": 2.62, "exit": 0, "bytes": 54, "calls": {"git": 1}, "load": 2.21484375}
+{"bin": "main", "case": "100r/1p", "args": ["projects"], "n": 15, "p50": 3.17, "p95": 3.68, "max": 3.68, "cpu_p50": 3.13, "exit": 0, "bytes": 44, "calls": {"tmux": 1}, "load": 2.21484375}
+{"bin": "main", "case": "100r/10p", "args": ["projects"], "n": 15, "p50": 3.49, "p95": 4.01, "max": 4.01, "cpu_p50": 3.44, "exit": 0, "bytes": 430, "calls": {"tmux": 1}, "load": 2.21484375}
+{"bin": "main", "case": "100r/30p", "args": ["projects"], "n": 15, "p50": 3.62, "p95": 3.76, "max": 3.76, "cpu_p50": 3.53, "exit": 0, "bytes": 1300, "calls": {"tmux": 1}, "load": 2.21484375}
+{"bin": "main", "case": "100r/100p", "args": ["projects"], "n": 15, "p50": 4.12, "p95": 13.62, "max": 13.62, "cpu_p50": 4.04, "exit": 0, "bytes": 4380, "calls": {"tmux": 1}, "load": 2.21484375}
+{"bin": "main", "case": "1000r/30p", "args": ["projects"], "n": 15, "p50": 13.27, "p95": 22.0, "max": 22.0, "cpu_p50": 13.2, "exit": 0, "bytes": 1330, "calls": {"tmux": 1}, "load": 2.21484375}
+{"bin": "main", "case": "1000r/100p", "args": ["projects"], "n": 15, "p50": 16.1, "p95": 22.29, "max": 22.29, "cpu_p50": 15.99, "exit": 0, "bytes": 4480, "calls": {"tmux": 1}, "load": 2.27783203125}
+{"bin": "main", "case": "10000r/30p", "args": ["projects"], "n": 15, "p50": 86.69, "p95": 102.3, "max": 102.3, "cpu_p50": 86.46, "exit": 0, "bytes": 1360, "calls": {"tmux": 1}, "load": 2.27783203125}
+{"bin": "main", "case": "10000r/100p", "args": ["projects"], "n": 15, "p50": 88.08, "p95": 94.63, "max": 94.63, "cpu_p50": 87.3, "exit": 0, "bytes": 4580, "calls": {"tmux": 1}, "load": 2.27783203125}
+{"bin": "plain", "case": "empty", "args": ["--version"], "n": 15, "p50": 1.07, "p95": 1.21, "max": 1.21, "cpu_p50": 0.97, "exit": 0, "bytes": 28, "calls": {}, "load": 2.27783203125}
+{"bin": "plain", "case": "empty", "args": ["projects"], "n": 15, "p50": 2.08, "p95": 2.31, "max": 2.31, "cpu_p50": 2.01, "exit": 0, "bytes": 46, "calls": {"tmux": 1}, "load": 2.27783203125}
+{"bin": "plain", "case": "empty", "args": ["machines"], "n": 15, "p50": 2.55, "p95": 2.71, "max": 2.71, "cpu_p50": 2.64, "exit": 0, "bytes": 54, "calls": {"git": 1}, "load": 2.27783203125}
+{"bin": "plain", "case": "100r/1p", "args": ["projects"], "n": 15, "p50": 3.35, "p95": 3.76, "max": 3.76, "cpu_p50": 3.27, "exit": 0, "bytes": 44, "calls": {"tmux": 1}, "load": 2.27783203125}
+{"bin": "plain", "case": "100r/10p", "args": ["projects"], "n": 15, "p50": 3.33, "p95": 3.88, "max": 3.88, "cpu_p50": 3.26, "exit": 0, "bytes": 430, "calls": {"tmux": 1}, "load": 2.27783203125}
+{"bin": "plain", "case": "100r/30p", "args": ["projects"], "n": 15, "p50": 3.43, "p95": 5.04, "max": 5.04, "cpu_p50": 3.35, "exit": 0, "bytes": 1300, "calls": {"tmux": 1}, "load": 2.27783203125}
+{"bin": "plain", "case": "100r/100p", "args": ["projects"], "n": 15, "p50": 3.43, "p95": 4.3, "max": 4.3, "cpu_p50": 3.36, "exit": 0, "bytes": 4380, "calls": {"tmux": 1}, "load": 2.27783203125}
+{"bin": "plain", "case": "1000r/30p", "args": ["projects"], "n": 15, "p50": 11.14, "p95": 14.86, "max": 14.86, "cpu_p50": 11.04, "exit": 0, "bytes": 1330, "calls": {"tmux": 1}, "load": 2.27783203125}
+{"bin": "plain", "case": "1000r/100p", "args": ["projects"], "n": 15, "p50": 11.62, "p95": 15.65, "max": 15.65, "cpu_p50": 11.46, "exit": 0, "bytes": 4480, "calls": {"tmux": 1}, "load": 2.25537109375}
+{"bin": "plain", "case": "10000r/30p", "args": ["projects"], "n": 15, "p50": 86.97, "p95": 94.87, "max": 94.87, "cpu_p50": 86.72, "exit": 0, "bytes": 1360, "calls": {"tmux": 1}, "load": 2.25537109375}
+{"bin": "plain", "case": "10000r/100p", "args": ["projects"], "n": 15, "p50": 88.04, "p95": 92.36, "max": 92.36, "cpu_p50": 87.82, "exit": 0, "bytes": 4580, "calls": {"tmux": 1}, "load": 2.25537109375}
+{"bin": "main", "case": "empty", "args": ["--version"], "n": 15, "p50": 1.12, "p95": 1.76, "max": 1.76, "cpu_p50": 1.03, "exit": 0, "bytes": 28, "calls": {}, "load": 2.25537109375}
+{"bin": "main", "case": "empty", "args": ["projects"], "n": 15, "p50": 2.04, "p95": 2.19, "max": 2.19, "cpu_p50": 1.99, "exit": 0, "bytes": 46, "calls": {"tmux": 1}, "load": 2.25537109375}
+{"bin": "main", "case": "empty", "args": ["machines"], "n": 15, "p50": 2.65, "p95": 2.81, "max": 2.81, "cpu_p50": 2.73, "exit": 0, "bytes": 54, "calls": {"git": 1}, "load": 2.25537109375}
+{"bin": "main", "case": "100r/1p", "args": ["projects"], "n": 15, "p50": 3.26, "p95": 3.85, "max": 3.85, "cpu_p50": 3.18, "exit": 0, "bytes": 44, "calls": {"tmux": 1}, "load": 2.25537109375}
+{"bin": "main", "case": "100r/10p", "args": ["projects"], "n": 15, "p50": 3.25, "p95": 3.58, "max": 3.58, "cpu_p50": 3.17, "exit": 0, "bytes": 430, "calls": {"tmux": 1}, "load": 2.25537109375}
+{"bin": "main", "case": "100r/30p", "args": ["projects"], "n": 15, "p50": 3.54, "p95": 3.73, "max": 3.73, "cpu_p50": 3.46, "exit": 0, "bytes": 1300, "calls": {"tmux": 1}, "load": 2.25537109375}
+{"bin": "main", "case": "100r/100p", "args": ["projects"], "n": 15, "p50": 3.68, "p95": 3.92, "max": 3.92, "cpu_p50": 3.61, "exit": 0, "bytes": 4380, "calls": {"tmux": 1}, "load": 2.25537109375}
+{"bin": "main", "case": "1000r/30p", "args": ["projects"], "n": 15, "p50": 11.57, "p95": 15.93, "max": 15.93, "cpu_p50": 11.46, "exit": 0, "bytes": 1330, "calls": {"tmux": 1}, "load": 2.23486328125}
+{"bin": "main", "case": "1000r/100p", "args": ["projects"], "n": 15, "p50": 12.5, "p95": 16.37, "max": 16.37, "cpu_p50": 12.4, "exit": 0, "bytes": 4480, "calls": {"tmux": 1}, "load": 2.23486328125}
+{"bin": "main", "case": "10000r/30p", "args": ["projects"], "n": 15, "p50": 87.36, "p95": 93.59, "max": 93.59, "cpu_p50": 87.21, "exit": 0, "bytes": 1360, "calls": {"tmux": 1}, "load": 2.23486328125}
+{"bin": "main", "case": "10000r/100p", "args": ["projects"], "n": 15, "p50": 88.72, "p95": 182.32, "max": 182.32, "cpu_p50": 88.49, "exit": 0, "bytes": 4580, "calls": {"tmux": 1}, "load": 2.23486328125}
+{"bin": "plain", "case": "empty", "args": ["--version"], "n": 15, "p50": 1.06, "p95": 1.21, "max": 1.21, "cpu_p50": 0.95, "exit": 0, "bytes": 28, "calls": {}, "load": 2.23486328125}
+{"bin": "plain", "case": "empty", "args": ["projects"], "n": 15, "p50": 2.27, "p95": 2.59, "max": 2.59, "cpu_p50": 2.18, "exit": 0, "bytes": 46, "calls": {"tmux": 1}, "load": 2.23486328125}
+{"bin": "plain", "case": "empty", "args": ["machines"], "n": 15, "p50": 2.94, "p95": 4.05, "max": 4.05, "cpu_p50": 3.0, "exit": 0, "bytes": 54, "calls": {"git": 1}, "load": 2.77685546875}
+{"bin": "plain", "case": "100r/1p", "args": ["projects"], "n": 15, "p50": 3.63, "p95": 4.28, "max": 4.28, "cpu_p50": 3.48, "exit": 0, "bytes": 44, "calls": {"tmux": 1}, "load": 2.77685546875}
+{"bin": "plain", "case": "100r/10p", "args": ["projects"], "n": 15, "p50": 3.89, "p95": 4.21, "max": 4.21, "cpu_p50": 3.8, "exit": 0, "bytes": 430, "calls": {"tmux": 1}, "load": 2.77685546875}
+{"bin": "plain", "case": "100r/30p", "args": ["projects"], "n": 15, "p50": 3.27, "p95": 4.25, "max": 4.25, "cpu_p50": 3.17, "exit": 0, "bytes": 1300, "calls": {"tmux": 1}, "load": 2.77685546875}
+{"bin": "plain", "case": "100r/100p", "args": ["projects"], "n": 15, "p50": 4.06, "p95": 4.45, "max": 4.45, "cpu_p50": 3.94, "exit": 0, "bytes": 4380, "calls": {"tmux": 1}, "load": 2.77685546875}
+{"bin": "plain", "case": "1000r/30p", "args": ["projects"], "n": 15, "p50": 10.03, "p95": 11.78, "max": 11.78, "cpu_p50": 9.97, "exit": 0, "bytes": 1330, "calls": {"tmux": 1}, "load": 2.77685546875}
+{"bin": "plain", "case": "1000r/100p", "args": ["projects"], "n": 15, "p50": 10.44, "p95": 11.65, "max": 11.65, "cpu_p50": 10.26, "exit": 0, "bytes": 4480, "calls": {"tmux": 1}, "load": 2.77685546875}
+{"bin": "plain", "case": "10000r/30p", "args": ["projects"], "n": 15, "p50": 86.86, "p95": 95.48, "max": 95.48, "cpu_p50": 86.69, "exit": 0, "bytes": 1360, "calls": {"tmux": 1}, "load": 2.77685546875}
+{"bin": "plain", "case": "10000r/100p", "args": ["projects"], "n": 15, "p50": 88.15, "p95": 117.49, "max": 117.49, "cpu_p50": 87.99, "exit": 0, "bytes": 4580, "calls": {"tmux": 1}, "load": 2.77685546875}
+{"bin": "main", "case": "empty", "args": ["--version"], "n": 15, "p50": 1.13, "p95": 1.23, "max": 1.23, "cpu_p50": 1.02, "exit": 0, "bytes": 28, "calls": {}, "load": 2.955078125}
+{"bin": "main", "case": "empty", "args": ["projects"], "n": 15, "p50": 2.25, "p95": 3.33, "max": 3.33, "cpu_p50": 2.16, "exit": 0, "bytes": 46, "calls": {"tmux": 1}, "load": 2.955078125}
+{"bin": "main", "case": "empty", "args": ["machines"], "n": 15, "p50": 2.83, "p95": 3.74, "max": 3.74, "cpu_p50": 2.71, "exit": 0, "bytes": 54, "calls": {"git": 1}, "load": 2.955078125}
+{"bin": "main", "case": "100r/1p", "args": ["projects"], "n": 15, "p50": 3.77, "p95": 4.27, "max": 4.27, "cpu_p50": 3.64, "exit": 0, "bytes": 44, "calls": {"tmux": 1}, "load": 2.955078125}
+{"bin": "main", "case": "100r/10p", "args": ["projects"], "n": 15, "p50": 3.28, "p95": 3.99, "max": 3.99, "cpu_p50": 3.21, "exit": 0, "bytes": 430, "calls": {"tmux": 1}, "load": 2.955078125}
+{"bin": "main", "case": "100r/30p", "args": ["projects"], "n": 15, "p50": 3.43, "p95": 3.74, "max": 3.74, "cpu_p50": 3.35, "exit": 0, "bytes": 1300, "calls": {"tmux": 1}, "load": 2.955078125}
+{"bin": "main", "case": "100r/100p", "args": ["projects"], "n": 15, "p50": 3.58, "p95": 4.16, "max": 4.16, "cpu_p50": 3.55, "exit": 0, "bytes": 4380, "calls": {"tmux": 1}, "load": 2.955078125}
+{"bin": "main", "case": "1000r/30p", "args": ["projects"], "n": 15, "p50": 11.69, "p95": 16.4, "max": 16.4, "cpu_p50": 11.57, "exit": 0, "bytes": 1330, "calls": {"tmux": 1}, "load": 2.955078125}
+{"bin": "main", "case": "1000r/100p", "args": ["projects"], "n": 15, "p50": 12.45, "p95": 16.79, "max": 16.79, "cpu_p50": 12.31, "exit": 0, "bytes": 4480, "calls": {"tmux": 1}, "load": 2.955078125}
+{"bin": "main", "case": "10000r/30p", "args": ["projects"], "n": 15, "p50": 87.4, "p95": 103.5, "max": 103.5, "cpu_p50": 87.22, "exit": 0, "bytes": 1360, "calls": {"tmux": 1}, "load": 2.955078125}
+{"bin": "main", "case": "10000r/100p", "args": ["projects"], "n": 15, "p50": 95.5, "p95": 138.5, "max": 138.5, "cpu_p50": 95.38, "exit": 0, "bytes": 4580, "calls": {"tmux": 1}, "load": 3.359375}
+{"bin": "plain", "case": "empty", "args": ["--version"], "n": 15, "p50": 1.09, "p95": 1.24, "max": 1.24, "cpu_p50": 0.98, "exit": 0, "bytes": 28, "calls": {}, "load": 3.359375}
+{"bin": "plain", "case": "empty", "args": ["projects"], "n": 15, "p50": 2.12, "p95": 3.34, "max": 3.34, "cpu_p50": 2.04, "exit": 0, "bytes": 46, "calls": {"tmux": 1}, "load": 3.359375}
+{"bin": "plain", "case": "empty", "args": ["machines"], "n": 15, "p50": 2.71, "p95": 3.07, "max": 3.07, "cpu_p50": 2.79, "exit": 0, "bytes": 54, "calls": {"git": 1}, "load": 3.359375}
+{"bin": "plain", "case": "100r/1p", "args": ["projects"], "n": 15, "p50": 3.55, "p95": 3.98, "max": 3.98, "cpu_p50": 3.47, "exit": 0, "bytes": 44, "calls": {"tmux": 1}, "load": 3.359375}
+{"bin": "plain", "case": "100r/10p", "args": ["projects"], "n": 15, "p50": 3.66, "p95": 3.84, "max": 3.84, "cpu_p50": 3.55, "exit": 0, "bytes": 430, "calls": {"tmux": 1}, "load": 3.359375}
+{"bin": "plain", "case": "100r/30p", "args": ["projects"], "n": 15, "p50": 3.69, "p95": 3.82, "max": 3.82, "cpu_p50": 3.59, "exit": 0, "bytes": 1300, "calls": {"tmux": 1}, "load": 3.359375}
+{"bin": "plain", "case": "100r/100p", "args": ["projects"], "n": 15, "p50": 3.8, "p95": 4.11, "max": 4.11, "cpu_p50": 3.73, "exit": 0, "bytes": 4380, "calls": {"tmux": 1}, "load": 3.359375}
+{"bin": "plain", "case": "1000r/30p", "args": ["projects"], "n": 15, "p50": 12.05, "p95": 15.84, "max": 15.84, "cpu_p50": 11.98, "exit": 0, "bytes": 1330, "calls": {"tmux": 1}, "load": 3.359375}
+{"bin": "plain", "case": "1000r/100p", "args": ["projects"], "n": 15, "p50": 11.03, "p95": 17.49, "max": 17.49, "cpu_p50": 10.95, "exit": 0, "bytes": 4480, "calls": {"tmux": 1}, "load": 3.359375}
+{"bin": "plain", "case": "10000r/30p", "args": ["projects"], "n": 15, "p50": 86.14, "p95": 93.7, "max": 93.7, "cpu_p50": 86.03, "exit": 0, "bytes": 1360, "calls": {"tmux": 1}, "load": 3.359375}
+{"bin": "plain", "case": "10000r/100p", "args": ["projects"], "n": 15, "p50": 87.36, "p95": 100.81, "max": 100.81, "cpu_p50": 87.18, "exit": 0, "bytes": 4580, "calls": {"tmux": 1}, "load": 3.4912109375}
