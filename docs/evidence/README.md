@@ -224,6 +224,35 @@ of `scripts/install.sh`; those matched the source. It did **not** attest to
 reading every file. Input was 82,083 tokens, including 43,602 cached, for a
 narrow review. No full-coverage claim or efficiency win follows from this.
 
+## Controlled worker costs
+
+[Worker floor](worker-floor.csv): `d00827bf819a` release `oms serve` in a
+fresh temporary Git repo and isolated OMS state per request, official CLI
+login. Explicit provider, `ask`, `fast`, read-only, one worker and attempt,
+no fallback or retry, 50 s timeout. Require fresh subscription quota (<60%
+used in all windows), overage disabled and a single permitted route. For
+n = 1, 2, 3 ask only for the integer `41 + n` without tools, or for that
+value in the middle `status=error` row of a three-row `sample.log`, or the
+constant added in `code.py`'s `calculate`. Check the trimmed answer against
+the decimal integer. Compare request JSON from `usage.summary` and a fresh
+`status --usage --request ID --json`, and check clean Git status. Timing:
+`agent.run` through `agent.wait` after discovery and route preview. Not a
+randomized comparison or a claim about downstream model location.
+
+[Location hints](worker-locations.csv): release core plus the fake CLIs in
+`scripts/route-bench.py`'s disposable fixture. Same-session accepted
+`FAKE=other` survey cites `a.txt:1` and `b.txt:3`. Alternate read/write
+`delegate` pairs four times per CLI with both supplied, just `./a.txt:1`,
+unrelated `a.txt:10` and `src/b.txt:3`, neither, `b.txt:3` after a same-size
+same-mtime edit of a.txt, or a foreign request. Check stdin minus the exact
+hint, not just its length. Bytes and hints are sums; RSS a sampled peak.
+Run `cargo test -p oms-cli --test it -- only_accepted_unchanged_locations a_writer_cannot_start_from_citations`.
+
+[Rejected buffer trial](prompt-copies.csv): six alternating fresh cores per
+pair and CLI with one short ask, 8,500 synthetic log lines, or a 2,300-line
+review. Time from request through wait; RSS from core `VmHWM`, not children.
+Both fake comparisons use the largest sample as per-cell p95.
+
 ## Controller and provider concurrency
 
 [Live provider slots](provider-places.jsonl) has one row per request root,

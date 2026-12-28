@@ -1,0 +1,19 @@
+rev,provider,version,selected,served,kind,rep,task_bytes,tools,correct,ms,input,cached,write,output,attempts,fallbacks,clean,cli_matches
+d00827bf819a,claude,2.1.358 (Claude Code),haiku,claude-haiku-5-5,floor,1,71,0,True,3392.89,6940,3310,3628,138,1,0,True,True
+d00827bf819a,claude,2.1.358 (Claude Code),haiku,claude-haiku-5-5,floor,2,71,0,True,3436.81,6941,3310,3629,149,1,0,True,True
+d00827bf819a,claude,2.1.358 (Claude Code),haiku,claude-haiku-5-5,floor,3,71,0,True,3117.15,6939,3310,3627,76,1,0,True,True
+d00827bf819a,claude,2.1.358 (Claude Code),haiku,claude-haiku-5-5,log,1,88,2,True,5299.62,21349,17379,3964,389,1,0,True,True
+d00827bf819a,claude,2.1.358 (Claude Code),haiku,claude-haiku-5-5,log,2,88,2,False,5394.14,21367,17388,3973,372,1,0,True,True
+d00827bf819a,claude,2.1.358 (Claude Code),haiku,claude-haiku-5-5,log,3,88,2,False,5437.67,21391,17400,3985,384,1,0,True,True
+d00827bf819a,claude,2.1.358 (Claude Code),haiku,claude-haiku-5-5,source,1,81,1,True,3904.61,14121,10247,3870,196,1,0,True,True
+d00827bf819a,claude,2.1.358 (Claude Code),haiku,claude-haiku-5-5,source,2,81,2,False,5038.19,21332,17379,3947,287,1,0,True,True
+d00827bf819a,claude,2.1.358 (Claude Code),haiku,claude-haiku-5-5,source,3,81,2,True,4731.41,21386,17406,3974,269,1,0,True,True
+d00827bf819a,agy,1.6.4,gemini-4-hydrogen,gemini-4-hydrogen-low,floor,1,71,0,True,8218.4,13147,0,unknown,51,1,0,True,True
+d00827bf819a,agy,1.6.4,gemini-4-hydrogen,gemini-4-hydrogen-low,floor,2,71,0,True,7850.51,13139,0,unknown,53,1,0,True,True
+d00827bf819a,agy,1.6.4,gemini-4-hydrogen,gemini-4-hydrogen-low,floor,3,71,0,True,6990.49,13141,0,unknown,51,1,0,True,True
+d00827bf819a,agy,1.6.4,gemini-4-hydrogen,gemini-4-hydrogen-low,log,1,88,1,True,10337.49,26455,10836,unknown,168,1,0,True,True
+d00827bf819a,agy,1.6.4,gemini-4-hydrogen,gemini-4-hydrogen-low,log,2,88,1,True,10263.64,26435,10832,unknown,151,1,0,True,True
+d00827bf819a,agy,1.6.4,gemini-4-hydrogen,gemini-4-hydrogen-low,log,3,88,1,True,12174.13,26482,10844,unknown,188,1,0,True,True
+d00827bf819a,agy,1.6.4,gemini-4-hydrogen,gemini-4-hydrogen-low,source,1,81,1,True,9713.17,26454,10838,unknown,178,1,0,True,True
+d00827bf819a,agy,1.6.4,gemini-4-hydrogen,gemini-4-hydrogen-low,source,2,81,1,True,10247.21,26440,10838,unknown,160,1,0,True,True
+d00827bf819a,agy,1.6.4,gemini-4-hydrogen,gemini-4-hydrogen-low,source,3,81,1,True,13023.17,26431,10828,unknown,171,1,0,True,True

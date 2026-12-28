@@ -302,6 +302,45 @@ If both builds lack the core, a comparison can still pass. Record the binary and
 extension revisions separately; the reports do not identify them. A lower number is a smaller request in this
 fixture, not a saving in billed tokens, cache hits or time, for any model.
 
+### What a short worker request actually cost (2026-12-28)
+
+At `d00827bf819a`, a 71-byte arithmetic question with **no tools** still
+used thousands of reported input tokens. These are actual subscription CLI
+runs with named providers and an automatically resolved fast model. They
+measure the whole worker exchange, not a separately billed system prompt.
+They exclude a main model, integration, independent review and grading.
+
+| Provider | Task | Exact / 3 | Median input | Median ms | Tool count per run |
+|---|---|---:|---:|---:|---|
+| Claude | no tools | 3 | 6,940 | 3,393 | 0,0,0 |
+| Claude | read log | 1 | 21,367 | 5,394 | 2,2,2 |
+| Claude | read source | 2 | 21,332 | 4,731 | 1,2,2 |
+| AGY | no tools | 3 | 13,141 | 7,851 | 0,0,0 |
+| AGY | read log | 3 | 26,455 | 10,337 | 1,1,1 |
+| AGY | read source | 3 | 26,440 | 10,247 | 1,1,1 |
+
+[All 18 observations](evidence/worker-floor.csv) include three strict
+failures despite successful exits. Only equality after trimming whitespace
+was recorded; a formatting failure can't be distinguished from a wrong
+number. Tool counts don't establish duplicate reads. Input includes reported
+cache activity. AGY did not report writes, so input excluding both cache
+operations is unknown. No reruns, fallbacks or changes to provider ranks.
+The local arm stopped before admission because the GPU was in other use.
+`1a421f123` distinguishes server compute from plan usage. `0616319fd` fixes
+a separate reporting ambiguity: after a successful fallback the worker can
+report tokens even if one attempt didn't. CLI and RPC now label this partial;
+the missing-attempt count and reported lower bound are unchanged.
+
+In [a separate fake-CLI comparison](evidence/worker-locations.csv),
+`2762eeeaf716` omitted accepted `path:line` hints already in the caller's
+task. Across 144 pairs it appended 96 instead of 192 locations. Prompt
+bytes fell 84,648 → 78,696; stdin 90,112 → 84,096. Median 162.25 →
+160.35 ms, p95 317.53 → 312.66 ms. No other prompt text changed. This is
+not evidence of reduced real worker token use or file reads. An additional
+[buffer experiment](evidence/prompt-copies.csv) at `90e921ec1235` kept the
+wire bytes, summary and usage identical, but median peak RSS rose in 8/9
+cells and total time rose 6,273 → 6,303 ms. Reverted in `a308e9f43`.
+
 ### Worker instructions
 
 The fake Codex CLI captured the task text for `Check a.txt.` before and after
