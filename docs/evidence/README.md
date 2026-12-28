@@ -1813,6 +1813,31 @@ measure --meta out/local/report.json -- ./measure.sh
 oms --json bench reproduction --baseline "$ID" --candidate "$LOCAL" --target exact=min:1
 ```
 
+## Dirty command history
+
+[HEAD reuse](dirty-head.csv) uses `jobs --machine lab --local --cpus 1
+--json --command 'echo $OMS_RUN'` after one `on lab` with that command,
+under `bwrap --unshare-net` and `tests/fake/ssh.sh`. Count Git invocations
+with a forwarding wrapper. Commit 300, 2k, 20k and 100k generated files plus
+tracked fixture files including a private file, `secrets.py` and an LFS
+pointer. Compare a clean checkout, an edited ordinary file, a new `.env`,
+an edited tracked private file, a source edit, a staged edit reverted on disk,
+and an index deletion with different content still on disk. Match only clean,
+private and reverted cases. Check index tree, working files, status and HEAD
+before and after; no transfer commit, LFS query or leftover private index.
+One first pair excluded from timing, then eight alternating pairs. Counts per
+call; CPU includes waited children. Per-cell p95 is the maximum. To check the
+race, run `cargo test -p oms-cli --test it -- clean_history_checks placement_can_ask`.
+
+[Private-only fast path](private-head.csv) repeats the same matrix with a
+fresh baseline measurement and `80e2bf33486a`. `ls_tree` counts recursive
+walks only. The new-private case has one nonrecursive `ls-tree --full-tree`
+on literal names, included in `git`; the tracked private edit has none.
+Neither replaces the post-status tree and HEAD read. For the two additional
+regressions, run `cargo test -p oms-cli --test it -- a_new_private_file_can a_private_change_below`.
+The sparse test checks the subsequent snapshot with the real core and fake
+SSH, not merely a missing history row.
+
 ## Pi endpoint checks
 
 [Plan guard rows](pi-endpoints.jsonl) compare `6762aee1a991` with

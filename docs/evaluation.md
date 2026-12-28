@@ -3586,6 +3586,50 @@ This reduces memory pressure, not every latency. The plain route was slower at
 the same servers handle successive calls and retain allocator pages. The
 benchmark checks route validity and group totals, not decision quality.
 
+## One HEAD for a dirty history lookup (2026-12-28)
+
+The dirty path discarded the commit seen by `status` and compared against
+a later `log -1`. An empty commit injected between the two still produced a
+match at `d00827bf819a`. `e2016db25239` passes the observed commit into the
+projection, retains the post-snapshot HEAD check and refuses that match.
+Only preparing a transfer needs the commit tree and date. The test now gives
+the injected commit its own author and checks that it actually ran; previously
+a missing Git identity could also make the test pass. Moving away and back
+between observations is not detected.
+
+[Alternating release runs](evidence/dirty-head.csv) saved one Git process per
+dirty command lookup: 2,272 → 2,080 over 192 timed calls per build (−8.45%,
+short of 30%). Clean stayed at three. All 504 lookups including warmups
+matched the expected snapshot decision. Pooled dirty time fell 37.113 →
+36.414 s; median 135.94 → 130.21 ms, p95 **rose** 460.54 → 464.12 ms.
+Median improved in 17/24 dirty cells, p95 in 15. At 100k files, staging and
+then reverting a change on disk took 416.82 → 444.06 ms median. Each
+`jobs` invocation still queried one fake SSH endpoint; this is not the
+SSH-free `machines` benchmark or a network timing.
+
+### Private changes and the remote tree (2026-12-28)
+
+If the only changes are private edits that would stay here, `jobs --command`
+can compare the remote tree with HEAD. This does **not** apply to a local
+benchmark or a transfer. The first version (`77c54fbbbe98`) missed a sparse
+deletion: a new private file replaced a tracked directory hidden by Git. An
+independent review also found that a newline in a subdirectory could abort
+the lookup. Both were reproduced against the binary. `80e2bf33486a` handles
+multiline prefixes and checks new private root names against the observed
+commit. Any collision, nested new file, ambiguous state or over 32 new
+names falls back to projection. Both paths still recheck HEAD.
+
+In a [new alternating comparison](evidence/private-head.csv) against the
+same baseline, dirty Git calls dropped 2,272 → 1,504 (−33.8%) across 192
+measured pairs. Clean remained three calls. **The mix matters**: private
+cases contributed 640 of the 768 saved calls. The other four dirty cases
+still needed ten instead of eleven. All 504 decisions including warmups
+matched. Pooled dirty time 31.98 → 26.26 s, CPU 49.54 → 42.50 s, median
+112.30 → 93.20 ms and p95 397.75 → 315.14 ms. Median improved in 17/24
+dirty cells, p95 in 19. Index deletion time rose 4.77 → 4.93 s in total;
+clean median rose 79.83 → 80.94 ms. Shared workstation with other checks
+running; timings are not an estimate for an arbitrary project.
+
 ## Comparing earlier copies without preparing a transfer
 
 For one previous run of the same commit, `oms machines` used 13 Git processes

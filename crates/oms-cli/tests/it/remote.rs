@@ -2503,7 +2503,7 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
         "bin/git",
         "#!/bin/sh\nPATH=${PATH#*:}\necho \"$*\" >> ~/history-git\n\
          case \" $* \" in *' status '*) if [ -e ~/move-head ]; then\n\
-           git \"$@\" && git commit --allow-empty -qm moved; exit $?\n\
+           git \"$@\" && git -c user.name=test -c user.email=test@example.invalid commit --allow-empty -qm moved && git rev-parse HEAD >> ~/moved-to; exit $?\n\
          fi;; esac\nexec git \"$@\"\n",
     );
     assert!(current());
@@ -2511,6 +2511,19 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
     assert!(calls.lines().count() <= 3, "{calls}");
     rig.put("move-head", "yes");
     assert!(!current(), "HEAD moved after status");
+    assert_eq!(rig.read("moved-to").lines().count(), 1);
+    // Same tree, changed commit. The dirty path used to forget which HEAD
+    // it saw before building the filtered snapshot and silently accept it.
+    rig.put("repo/.env", "not shared\n");
+    let moved = rig.cli(&["jobs", "--machine", "lab", "--command", "true"]);
+    assert!(!moved.status.success(), "{moved:?}");
+    assert!(
+        String::from_utf8_lossy(&moved.stderr).contains("HEAD changed"),
+        "{moved:?}"
+    );
+    assert!(!current(), "same problem in benchmark history");
+    assert_eq!(rig.read("moved-to").lines().count(), 3);
+    fs::remove_file(rig.repo.join(".env")).unwrap();
     fs::remove_file(rig.home.join("bin/git")).unwrap();
     assert!(current(), "a different commit but the same tree");
 }
@@ -4937,6 +4950,10 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
 #[test]
 fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     let rig = rig();
+    rig.put("repo/한 파일.env", "tracked");
+    rig.put("repo/secrets.py", "source");
+    rig.git(&["add", "한 파일.env", "secrets.py"]);
+    rig.git(&["commit", "-qm", "fixture"]);
     let command = "echo sample";
     let good = id(&rig.cli(&["on", "lab", "--", command]));
     let failed = id(&rig.cli(&["on", "lab", "--", command]));
@@ -5007,12 +5024,35 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     rig.put("repo/new-file", "different snapshot\n");
     assert!(timing(command)["example"].is_null());
     fs::remove_file(rig.repo.join("new-file")).unwrap();
+    let public = rig.read("preview-git");
+    rig.put("preview-git", "");
     rig.put("repo/.env", "not shared\n");
     assert_eq!(timing(command)["example"], good);
     fs::remove_file(rig.repo.join(".env")).unwrap();
     let calls = rig.read("preview-git");
-    for transfer_only in ["attr:filter=lfs", "ls-tree -r", "commit-tree"] {
-        assert!(!calls.contains(transfer_only), "{calls}");
+    assert!(public.contains("rev-parse --verify HEAD"), "{public}");
+    rig.put("repo/한 파일.env", "edited");
+    rig.put("preview-git", "");
+    assert_eq!(timing(command)["example"], good);
+    let edited = rig.read("preview-git");
+    rig.put("repo/secrets.py", "changed");
+    assert!(timing(command)["example"].is_null(), "source is sent");
+    rig.git(&["checkout", "--", "secrets.py"]);
+    fs::remove_file(rig.repo.join("한 파일.env")).unwrap();
+    assert!(timing(command)["example"].is_null(), "deletions are sent");
+    rig.git(&["checkout", "--", "한 파일.env"]);
+    for trace in [&public, &calls, &edited] {
+        for redundant in ["attr:filter=lfs", "ls-tree -r", "commit-tree", " log -1 "] {
+            assert!(!trace.contains(redundant), "{trace}");
+        }
+    }
+    assert!(
+        calls.contains("ls-tree --full-tree") && calls.contains(":(literal).env"),
+        "{calls}"
+    );
+    for (trace, limit) in [(&calls, 4), (&edited, 3)] {
+        assert!(trace.contains("HEAD^{tree} HEAD --show-prefix"), "{trace}");
+        assert!(trace.lines().count() <= limit, "{trace}");
     }
     assert_eq!(timing(command)["example"], good);
     results(&rig, &["out"]);
@@ -5022,6 +5062,44 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
         assert!(!rig.cli(&["jobs", "--command", bad]).status.success());
     }
     assert_eq!(calls, rig.read("ssh-calls"));
+}
+
+#[test]
+fn a_new_private_file_can_replace_a_sparse_directory() {
+    let rig = rig();
+    rig.put("repo/secrets/a", "tracked");
+    rig.put("repo/src/x", "keep");
+    rig.git(&["add", "secrets/a", "src/x"]);
+    rig.git(&["commit", "-qm", "fixture"]);
+    let command = "test -e secrets/a";
+    let first = rig.cli(&["on", "lab", "--", command]);
+    assert!(first.status.success(), "{first:?}");
+    rig.git(&["sparse-checkout", "set", "src"]);
+    rig.put("repo/secrets", "private");
+    assert_eq!(rig.git(&["status", "--porcelain"]), "?? secrets\n");
+    let jobs = rig.json(&["jobs", "--machine", "lab", "--command", command]);
+    let next = rig.cli(&["on", "lab", "--", command]);
+    assert_eq!(next.status.code(), Some(1), "{next:?}");
+    assert!(jobs["machines"][0]["timing"]["example"].is_null(), "{jobs}");
+}
+
+#[test]
+fn a_private_change_below_a_multiline_directory_can_still_query_history() {
+    let rig = rig();
+    let cwd = rig.repo.join("two\nlines");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join(".env"), "private").unwrap();
+    let first = rig.cli(&["on", "lab", "--", "true"]);
+    assert!(first.status.success(), "{first:?}");
+    let asked = rig
+        .command()
+        .current_dir(cwd)
+        .args(["jobs", "--machine", "lab", "--command", "true", "--json"])
+        .output()
+        .unwrap();
+    assert!(asked.status.success(), "{asked:?}");
+    let jobs: Value = serde_json::from_slice(&asked.stdout).unwrap();
+    assert!(jobs["machines"][0]["timing"]["example"].is_null());
 }
 
 #[test]
