@@ -358,6 +358,109 @@ test("a forecast command returning and a cancellation request are not job outcom
 	assert.ok(!b8Plan().some(c => ["v06", "v07"].includes(c.task)));
 });
 
+test("terminal cancellation confirmation requires a matching oms_agents cancel response with status cancelled", () => {
+	const trial = new Trial(natural.find(t => t.id === "v07")!);
+	const job = (id: string, status: Run["status"]) => ({
+		id, action: "job", task: "node forecast.mjs", status, summary: "", started_at: 1, finished_at: 2,
+	} as Run);
+	const worker = (id: string, status: Run["status"]) => trial.worker({
+		id, action: "ask", task: "private", status, started_at: 1, finished_at: 2, attempts: [],
+	} as unknown as Run, 0);
+	const req = (toolCallId: string, id: string, ms: number, toolName = "oms_agents", action = "cancel") =>
+		trial.observe({ type: "tool_execution_start", toolName, toolCallId, args: { action, id } }, ms);
+	const end = (toolCallId: string, result: unknown, ms: number, isError: boolean | undefined = false, toolName = "oms_agents") =>
+		trial.observe({ type: "tool_execution_end", toolName, toolCallId, isError, result }, ms);
+	const details = (id: string, status: Run["status"], runId = id, state: Run["status"] = status) =>
+		({ details: { id, state, next_actions: [], run: { id: runId, status } } });
+
+	// Absent response: requested only.
+	req("absent", "r1", 100);
+	assert.equal(trial.cancelRequestedMs("r1"), 100);
+	assert.equal(trial.cancelConfirmedMs("r1"), null);
+	assert.equal(trial.jobs([job("r1", "cancelled")], 0)[0]!.receipt, null);
+
+	// Non-terminal running/cancelling, errored, malformed, mismatched toolCallId/id/state, and wrong tool.
+	req("live", "r1", 110);
+	end("live", details("r1", "running"), 120);
+	req("errored", "r1", 130);
+	end("errored", details("r1", "cancelled"), 140, true);
+	req("missing-err", "r1", 150);
+	trial.observe({ type: "tool_execution_end", toolName: "oms_agents", toolCallId: "missing-err", result: details("r1", "cancelled") }, 160);
+	req("no-run", "r1", 170);
+	end("no-run", { details: { id: "r1", state: "cancelled" }, content: [{ type: "text", text: "Cancelled r1." }] }, 180);
+	req("bad-details-id", "r1", 210);
+	end("bad-details-id", details("r9", "cancelled", "r1"), 220);
+	req("status-call", "r1", 250, "oms_status", "status");
+	end("status-call", details("r1", "cancelled"), 260, false, "oms_status");
+	req("team-cancel", "g1", 270, "oms_team", "cancel");
+	end("team-cancel", { details: { id: "g1", state: "cancelled" } }, 280, false, "oms_team");
+	assert.equal(trial.cancelConfirmedMs("r1"), null);
+	assert.equal(trial.jobs([job("r1", "cancelled")], 0)[0]!.cancelConfirmedMs, null);
+	assert.equal(trial.jobs([job("r1", "cancelled")], 0)[0]!.receipt, null);
+	assert.equal(worker("r1", "cancelled").cancelConfirmedMs, null);
+	assert.equal(worker("r1", "cancelled").receipt, null);
+
+	// Replayed toolCallId, mismatched details.state and mismatched toolCallId do not confirm cancellation.
+	end("errored", details("r1", "cancelled"), 282, false);
+	req("bad-state", "r1", 285);
+	end("bad-state", details("r1", "cancelled", "r1", "running"), 290);
+	req("wrong-call", "r1", 292);
+	end("other-call", details("r1", "cancelled"), 295);
+	assert.equal(trial.cancelConfirmedMs("r1"), null);
+
+	// Wrong run id in details.run.id credits neither the requested run nor the returned run.
+	req("wrong-run", "r1", 300);
+	end("wrong-run", details("r2", "cancelled", "r2"), 310);
+	assert.equal(trial.cancelConfirmedMs("r1"), null);
+	assert.equal(trial.cancelConfirmedMs("r2"), null);
+	req("backwards", "r1", 314);
+	end("backwards", details("r1", "cancelled"), 313);
+	req("partial", "r1", 315);
+	end("partial", { details: { id: "r1", run: { id: "r1", status: "cancelled" } } }, 316);
+	assert.equal(trial.cancelConfirmedMs("r1"), null);
+	assert.equal(worker("r1", "cancelled").receipt, null);
+	assert.equal(worker("r2", "cancelled").receipt, null);
+
+	// Result lookup and oms-result notice are separate from cancel confirmation.
+	req("res-call", "r3", 320, "oms_agents", "result");
+	end("res-call", details("r3", "cancelled"), 330);
+	trial.observe({ type: "message_end", message: { role: "custom", customType: "oms-result", details: { runs: [{ id: "r4", status: "cancelled" }] } } }, 340);
+	assert.equal(trial.cancelConfirmedMs("r3"), null);
+	assert.equal(trial.jobs([job("r3", "cancelled")], 0)[0]!.receipt?.ms, 330);
+	assert.equal(trial.cancelConfirmedMs("r4"), null);
+	assert.equal(trial.jobs([job("r4", "cancelled")], 0)[0]!.receipt?.ms, 340);
+
+	// Terminal succeeded on cancel does not confirm cancellation.
+	req("ended-ok", "r5", 400);
+	end("ended-ok", details("r5", "succeeded"), 410);
+	assert.equal(trial.cancelRequestedMs("r5"), 400);
+	assert.equal(trial.cancelConfirmedMs("r5"), null);
+	assert.equal(trial.jobs([job("r5", "succeeded")], 0)[0]!.cancelConfirmedMs, null);
+	assert.equal(trial.jobs([job("r5", "cancelled")], 0)[0]!.cancelConfirmedMs, null);
+	assert.equal(worker("r5", "succeeded").cancelConfirmedMs, null);
+
+	// Matching oms_agents cancel response with status cancelled confirms once, for that run only.
+	req("ok-1", "r1", 500);
+	end("ok-1", details("r1", "cancelled"), 550);
+	req("ok-2", "r1", 600);
+	end("ok-2", details("r1", "cancelled"), 650);
+	assert.equal(trial.cancelRequestedMs("r1"), 100, "retain first cancel request");
+	assert.equal(trial.cancelConfirmedMs("r1"), 550, "retain first cancel confirmation");
+	const rows = trial.jobs([job("r1", "cancelled"), job("r6", "cancelled"), job("r1", "succeeded")], 0);
+	assert.equal(rows[0]!.cancelRequestedMs, 100);
+	assert.equal(rows[0]!.cancelConfirmedMs, 550);
+	assert.equal(rows[0]!.receipt, null);
+	end("ok-2", details("r1", "cancelled"), 660);
+	assert.equal(worker("r1", "cancelled").receipt, null, "a repeated cancel reply is not a report");
+	assert.equal(rows[1]!.cancelRequestedMs, null);
+	assert.equal(rows[1]!.cancelConfirmedMs, null);
+	assert.equal(rows[1]!.receipt, null);
+	assert.equal(rows[2]!.cancelConfirmedMs, null, "do not credit a succeeded run with cancel confirmation");
+	assert.equal(worker("r1", "cancelled").cancelConfirmedMs, 550);
+	assert.equal(worker("r6", "cancelled").cancelConfirmedMs, null);
+	assert.equal(worker("r1", "succeeded").cancelConfirmedMs, null);
+});
+
 test("t31 separates function, test additions and scope without relaxing strict", async () => {
 	const task = tasks.find(t => t.id === "t31")!;
 	const paths = ["", "packages/slug/a.test.mjs", "tests/a.test.mjs", "unrelated.txt"];
@@ -748,7 +851,10 @@ test("worker notices distinguish failure delivery from worker exit and later ver
 	const result = {details: {id: "r2", run: {id: "r2", status: "succeeded", verdict: "accepted"}}};
 	const call = {type: "tool_execution_end", toolName: "oms_agents", toolCallId: "join", result};
 	trial.observe({...call, isError: true}, 2800);
-	trial.observe({...call, isError: false}, 3100);
+	trial.observe({...call, isError: false}, 2900);
+	assert.equal(row("succeeded", {id: "r2"}).receipt, null, "unmatched terminal event");
+	trial.observe({type: "tool_execution_start", toolName: "oms_agents", toolCallId: "lookup", args: {action: "result", id: "r2"}}, 3000);
+	trial.observe({...call, toolCallId: "lookup", isError: false}, 3100);
 	const joined = row("succeeded", {id: "r2", verdict: "accepted"});
 	assert.deepEqual(joined.receipt, {reply: 1, ms: 3100, via: "tool"});
 	assert.equal(joined.verdictMs, null, "a verdict already present is not an observed decision");

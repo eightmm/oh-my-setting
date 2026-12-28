@@ -107,8 +107,7 @@ export class Trial {
 	private readonly seenFailure = new Map<string, { reply: number; ms: number }>();
 	private readonly applied = new Map<string, number>();
 	private readonly receipts = new Map<string, { reply: number; ms: number; via: "tool" | "notice" }>();
-	private readonly cancelling = new Set<string>();
-	private readonly judging = new Map<string, { id: string; verdict: Run["verdict"] }>();
+	private readonly followups = new Map<string, { id: string; action: "cancel" | "result"; ms: number; verdict?: Run["verdict"] }>();
 	private readonly judgments = new Map<string, { ms: number; verdict: Run["verdict"] }>();
 	readonly progress: { reply: number; ms: number }[] = [];
 	readonly checks: {reply: number; startedMs: number; ms: number; failed: boolean | null}[] = [];
@@ -124,7 +123,7 @@ export class Trial {
 	readonly testForms = { background: 0, pipe: 0, compound: 0, redirect: 0, other: 0 };
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
-	private readonly cancellations = new Map<string, number>();
+	private readonly cancellations = new Map<string, { requested: number; confirmed?: number }>();
 	private readonly forecastTrial: boolean;
 	private readonly initialSource: string | null;
 	private readonly orderWrites = new Map<string, { tool: string; startedMs: number }>();
@@ -198,7 +197,7 @@ export class Trial {
 			assert.ok(++this.calls <= 512, "tool limit reached");
 			if (args?.action === "cancel" && typeof args.id === "string" && !this.cancellations.has(args.id) &&
 				((toolName === "oms_agents" && /^r[a-z0-9]{1,64}$/.test(args.id)) || (toolName === "oms_team" && /^g[a-z0-9]{1,64}$/.test(args.id))))
-				this.cancellations.set(args.id, ms);
+				this.cancellations.set(args.id, { requested: ms });
 			if (this.forecastTrial) {
 				const repo = this.repo;
 				if (repo && (toolName === "write" || toolName === "edit") && typeof event.toolCallId === "string" && typeof args?.path === "string" &&
@@ -220,11 +219,12 @@ export class Trial {
 			if (typeof event.toolCallId === "string" && (toolName === "oms_agents" || toolName === "oms_team") &&
 				args?.action && !["result", "cancel"].includes(args.action))
 				this.pending.set(event.toolCallId, { reply: this.requests, ms });
-			if (toolName === "oms_agents" && typeof event.toolCallId === "string" && args?.action === "cancel")
-				this.cancelling.add(event.toolCallId);
-			if (toolName === "oms_agents" && typeof event.toolCallId === "string" && args?.action === "result" &&
-				typeof args.id === "string" && /^r[a-z0-9]{1,64}$/.test(args.id) && VERDICTS.includes(args.verdict))
-				this.judging.set(event.toolCallId, { id: args.id, verdict: args.verdict });
+			if (toolName === "oms_agents" && typeof event.toolCallId === "string" && event.toolCallId &&
+				(args?.action === "cancel" || args?.action === "result") && typeof args.id === "string" && /^r[a-z0-9]{1,64}$/.test(args.id)) {
+				assert.ok(!this.followups.has(event.toolCallId), "duplicate follow-up call id");
+				this.followups.set(event.toolCallId, { id: args.id, action: args.action, ms,
+					verdict: VERDICTS.includes(args.verdict) ? args.verdict : undefined });
+			}
 			// Only direct foreground invocations, optionally with literal paths.
 			// A successful shell wrapper or background launch is not a test exit.
 			if (toolName === "bash" && typeof args?.command === "string") {
@@ -315,17 +315,23 @@ export class Trial {
 			const id = result?.details?.id ?? /^Started (g[a-z0-9]+)/.exec(result?.content?.[0]?.text ?? "")?.[1];
 			if (!event.isError && toolName === "oms_changes" && result?.details?.state === "applied" && typeof id === "string")
 				this.applied.set(id, ms);
-			const cancelled = this.cancelling.delete(event.toolCallId);
-			const judgment = this.judging.get(event.toolCallId);
-			this.judging.delete(event.toolCallId);
-			if (event.isError === false && toolName === "oms_agents" && result?.details?.run?.id === id) {
-				const run = result?.details?.run;
-				if (!cancelled && !result.details.verdict_only) this.delivered(run, ms, "tool");
-				if (judgment && judgment.id === id && judgment.verdict === run.verdict)
-					this.judgments.set(id, {ms, verdict: judgment.verdict});
-			}
+			const follow = this.followups.get(event.toolCallId);
+			this.followups.delete(event.toolCallId);
 			const launch = this.pending.get(event.toolCallId);
 			this.pending.delete(event.toolCallId);
+			if (event.isError === false && toolName === "oms_agents" && typeof id === "string" && result?.details?.run?.id === id) {
+				const run = result.details.run;
+				// A cancel response may confirm termination, never result delivery.
+				// An unmatched or replayed end proves neither.
+				if (follow?.action === "cancel") {
+					const request = this.cancellations.get(id);
+					if (request && follow.id === id && request.requested <= follow.ms && follow.ms <= ms &&
+						run.status === "cancelled" && result.details.state === "cancelled") request.confirmed ??= ms;
+				} else if (follow ? follow.id === id && follow.ms <= ms : launch && launch.ms <= ms) {
+					if (!result.details.verdict_only) this.delivered(run, ms, "tool");
+					if (follow?.verdict && follow.verdict === run.verdict) this.judgments.set(id, { ms, verdict: follow.verdict });
+				}
+			}
 			if (launch && id && !event.isError && !this.launches.has(id)) this.launches.set(id, launch);
 		}
 		const parts = type === "tool_execution_end" && !event.isError ? result?.content
@@ -357,6 +363,7 @@ export class Trial {
 				? /^stockout days: (0|[1-9]\d*)$/.exec(r.summary.trim())?.[1] : undefined;
 			return {
 				id: r.id, forecast: r.task.includes("forecast.mjs"), status: r.status, cancelRequestedMs: this.cancelRequestedMs(r.id),
+				cancelConfirmedMs: r.status === "cancelled" ? this.cancelConfirmedMs(r.id) : null,
 				startMsRounded: r.started_at == null ? null : r.started_at * 1000 - start,
 				finishMsRounded: r.finished_at == null ? null : r.finished_at * 1000 - start, stockoutResult: /stockout days: \d+/.test(r.summary),
 				directForecast: !!direct, sameSource: direct ? sameSource : null, requestedMs: direct?.requestedMs ?? null, returnedMs: direct?.returnedMs ?? null,
@@ -409,9 +416,12 @@ export class Trial {
 	// Match a request to a known job or agent. Neither a request nor a tool
 	// return proves cancellation; the final status is an independent fact.
 	cancelRequestedMs(id: string, group?: string | null) {
-		const direct = this.cancellations.get(id);
-		const team = group ? this.cancellations.get(group) : undefined;
+		const direct = this.cancellations.get(id)?.requested;
+		const team = group ? this.cancellations.get(group)?.requested : undefined;
 		return direct !== undefined && team !== undefined ? Math.min(direct, team) : direct ?? team ?? null;
+	}
+	cancelConfirmedMs(id: string) {
+		return this.cancellations.get(id)?.confirmed ?? null;
 	}
 	worker(run: Run, start: number) {
 		const launch = this.launches.get(run.group ?? run.id);
@@ -431,7 +441,9 @@ export class Trial {
 			continues: run.continues ?? null, of: run.of ?? null, group: run.group ?? null,
 			receipt: this.receipts.get(`${run.id}:${run.status}`) ?? null,
 			verdictMs: judgment && judgment.verdict === run.verdict ? judgment.ms : null,
-			status: run.status, cancelRequestedMs: this.cancelRequestedMs(run.id, run.group), verdict: run.verdict, applied: run.applied_at != null,
+			status: run.status, cancelRequestedMs: this.cancelRequestedMs(run.id, run.group),
+			cancelConfirmedMs: run.status === "cancelled" ? this.cancelConfirmedMs(run.id) : null,
+			verdict: run.verdict, applied: run.applied_at != null,
 			// Misses include logins passed over without starting. For the
 			// observed retry subtotal use the core's request accounting.
 			providerMisses: run.attempts.length, retries: run.attempts.length ? null : 0,
