@@ -1,13 +1,16 @@
-{"case": "first overview", "ms": 41.2, "load": 8.8}
-{"case": "overview, snapshot older than 2 s", "path": "/api/v1/overview", "n": 12, "p50": 21.44, "p95": 34.96, "max": 34.96, "bytes": 17606, "projects": 30, "records": 1000, "load": 6.9}
-{"case": "again at once", "path": "/api/v1/overview", "n": 100, "p50": 0.13, "p95": 0.16, "max": 0.27, "bytes": 17606, "projects": 30, "records": 1000, "load": 6.9}
-{"case": "again at once", "path": "/api/v1/inbox", "n": 100, "p50": 0.05, "p95": 0.06, "max": 0.15, "bytes": 64, "projects": 30, "records": 1000, "load": 6.9}
-{"case": "again at once", "path": "/api/v1/projects/p79845b53/runs", "n": 100, "p50": 4.68, "p95": 5.44, "max": 9.27, "bytes": 1323, "projects": 30, "records": 1000, "load": 6.9}
-{"case": "again at once", "path": "/api/v1/machines", "n": 100, "p50": 0.1, "p95": 0.14, "max": 0.29, "bytes": 45, "projects": 30, "records": 1000, "load": 6.9}
-{"case": "again at once", "path": "/api/v1/jobs", "n": 100, "p50": 0.2, "p95": 0.34, "max": 0.49, "bytes": 28, "projects": 30, "records": 1000, "load": 6.9}
-{"case": "again at once", "path": "/api/v1/usage", "n": 100, "p50": 0.12, "p95": 0.16, "max": 0.25, "bytes": 598, "projects": 30, "records": 1000, "load": 6.9}
-{"case": "after requests", "rss_mib": 19.0, "load": 6.9}
-{"case": "idle", "pages": 0, "seconds": 60, "cpu_percent": 0.0, "rss_mib": 19.0, "calls": {}, "load": 3.4}
-{"case": "idle", "pages": 5, "seconds": 60, "cpu_percent": 0.183, "rss_mib": 19.4, "calls": {}, "load": 2.3}
-{"case": "change to event", "pages": 5, "n": 50, "expected": 50, "p50_s": 0.8, "p95_s": 0.81, "load": 2.4}
-{"case": "stop", "seconds": 0.0, "exit": 0, "load": 2.4}
+{"case": "first overview", "ms": 41.5, "load": 2.4}
+{"case": "overview, snapshot older than 2 s", "path": "/api/v1/overview", "n": 12, "p50": 23.55, "p95": 34.58, "max": 34.58, "bytes": 17606, "projects": 30, "records": 1000, "load": 5.7}
+{"case": "again at once", "path": "/api/v1/overview", "n": 100, "p50": 0.14, "p95": 0.32, "max": 0.43, "bytes": 17606, "projects": 30, "records": 1000, "load": 5.7}
+{"case": "again at once", "path": "/api/v1/inbox", "n": 100, "p50": 0.05, "p95": 0.14, "max": 0.23, "bytes": 64, "projects": 30, "records": 1000, "load": 5.7}
+{"case": "again at once", "path": "/api/v1/projects/p1e074a04/runs", "n": 100, "p50": 5.73, "p95": 10.2, "max": 10.57, "bytes": 1323, "projects": 30, "records": 1000, "load": 5.7}
+{"case": "again at once", "path": "/api/v1/machines", "n": 100, "p50": 0.11, "p95": 0.2, "max": 0.42, "bytes": 45, "projects": 30, "records": 1000, "load": 5.7}
+{"case": "again at once", "path": "/api/v1/jobs", "n": 100, "p50": 0.3, "p95": 0.4, "max": 0.45, "bytes": 28, "projects": 30, "records": 1000, "load": 5.7}
+{"case": "again at once", "path": "/api/v1/usage", "n": 100, "p50": 0.13, "p95": 0.19, "max": 0.38, "bytes": 598, "projects": 30, "records": 1000, "load": 5.7}
+{"case": "after requests", "rss_mib": 19.1, "load": 5.7}
+{"case": "idle", "pages": 0, "seconds": 60, "cpu_percent": 0.0, "rss_mib": 19.1, "calls": {}, "load": 4.2}
+{"case": "idle", "pages": 5, "seconds": 60, "cpu_percent": 0.417, "rss_mib": 19.5, "calls": {}, "load": 1.7}
+{"case": "change to event", "pages": 5, "n": 50, "expected": 50, "p50_s": 0.8, "p95_s": 0.81, "load": 1.7}
+{"case": "last page of 100 MiB", "path": "/api/v1/runs/rlive00/output", "n": 100, "p50": 0.14, "p95": 0.18, "max": 0.38, "bytes": 66224, "projects": 30, "records": 1000, "load": 1.6}
+{"case": "first page of 100 MiB", "path": "/api/v1/runs/rlive00/output?offset=0", "n": 100, "p50": 0.15, "p95": 0.32, "max": 0.51, "bytes": 66167, "projects": 30, "records": 1000, "load": 1.6}
+{"case": "50 runs at work, 5 pages", "seconds": 60, "cpu_percent": 3.92, "rss_mib": 22.4, "log_mib": 100, "events": [1585, 1585, 1585, 1585, 1585], "output_heard_p50_s": 0.14, "output_heard_p95_s": 0.17, "overview_p50": 40.26, "overview_p95": 41.87, "load": 0.9}
+{"case": "stop", "seconds": 0.0, "exit": 0, "load": 0.9}

@@ -3731,20 +3731,24 @@ when a staged deletion appears alongside an untracked file of the same name.
 
 `oms web` built with the feature at 5211cea16, release, one workstation (20 cores, load
 1 to 7), a private synthetic store of 30 projects and 1,000 runs, no model and no other
-machine. Data: `docs/evidence/web-server.jsonl`.
+machine. Data: `docs/evidence/web-server.jsonl`, made by `scripts/web-bench.py`.
 
 | | measured | goal |
 |---|---:|---:|
-| overview from a snapshot older than 2 s, n = 12, p50 / p95 | 21 / 35 ms | 200 ms |
+| overview from a snapshot older than 2 s, n = 12, p50 / p95 | 24 / 35 ms | 200 ms |
 | overview again at once, n = 100, p95 | 0.3 ms | 50 ms |
 | memory (RSS) after 600 requests | 19 MiB | 50 MiB |
 | CPU without a page, 60 s | 0.0% of a core | 1% |
-| CPU with five open pages, 60 s | 0.2% of a core | |
+| CPU with five open pages, 60 s | 0.4% of a core | |
 | programs started while idle, with none or five pages | 0 | 0 |
 | a changed record until five pages are told, n = 10 × 5, p95 | 0.8 s | 1 s |
+| a page of 64 KiB out of a 100 MiB log, first or last, n = 100, p95 | 0.3 ms | |
+| 50 runs at work of which 25 change a second, five pages on that log, 60 s: CPU | 3.9% of a core | |
+| the same: memory / overview p95 once a second | 22 MiB / 42 ms | 50 MiB / 200 ms |
 
-The last row took 8.8 s before, for a run that had ended already: its record was looked at
-every 10 s only.
+Telling the pages took 8.8 s before for a run that had ended already: its record was looked
+at every 10 s only. The runs at work are records that the measuring program rewrites, not
+agents.
 
 Without the feature the same source was compared with `main` at 2d94178a6, three rounds
 of 15 in turns (`docs/evidence/web-cli.jsonl`). `--version`, `machines` and `projects`
@@ -3754,8 +3758,9 @@ not prove the goal of 5%. Peak memory is 11.5 to 11.7 MiB in all three builds. T
 grows from 15,032,512 to 15,407,152 bytes through the project registry; the web adds
 862,592 more where it is asked for.
 
-Not measured: more than 1,000 runs behind the web, 50 active runs, a phone, and
-Tailscale Serve in between.
+The page was driven in headless Chromium at six sizes from 1920 × 1080 to 360 × 800, light
+and dark: 67 checks, none failed. Not measured: more than 1,050 runs behind the web, another
+browser, a phone, and Tailscale Serve in between.
 
 ## Not measured
 
