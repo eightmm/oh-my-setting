@@ -70,6 +70,8 @@ const HEADERS: &[(&str, &str)] = &[
     ("referrer-policy", "no-referrer"),
     ("cache-control", "no-store"),
     ("cross-origin-resource-policy", "same-origin"),
+    // Whoever opened the page could go on to send its window wrong codes in our name.
+    ("cross-origin-opener-policy", "same-origin"),
 ];
 
 /// Why a request gets no answer.

@@ -10,7 +10,7 @@ It is not part of a usual build:
 ```bash
 scripts/install.sh --pi --web   # say --web again at every update, or the command goes away
 oms web                         # runs until Ctrl-C and prints an address to log in with
-oms web --open                  # opens it in the browser of this computer as well
+oms web --open                  # opens it in the browser of this computer as well; on macOS type the code
 oms web --port 8080             # instead of 7717
 oms web status                  # whether it runs, and where
 oms web link                    # another address to log in with
@@ -30,6 +30,12 @@ The server listens on 127.0.0.1 only. On Linux it also refuses connections of ot
 accounts of this computer. macOS does not tell whose a connection is, so there the login
 alone keeps them out. Browsers send the cookie of `127.0.0.1` to every port of it: do not
 open untrusted local servers under that name in the same browser.
+
+Do not open the address while OMS does not serve it. On a computer with other accounts any of
+them can have the port then: it gets the cookie, and what it serves can stay in your browser
+and read along once OMS is back. Each login with a code clears what the browser kept for the
+address; an open page goes on until you reload it. If you did open it, delete
+`web/sessions.json` while OMS is off, log in with a new code and then reload the page.
 
 ## On your phone, with Tailscale
 
@@ -67,8 +73,9 @@ opens the login page to the internet.
 
 ## Limits
 
-64 connections, 24 open pages and 8 agents whose output is followed at once; more get
-"busy". Nothing but the login accepts data. A report is cut after 256 KiB and a patch
+64 connections with a login, 24 open pages and 8 agents whose output is followed at once; more
+get "busy". Of connections without a login the oldest ends when a 13th comes, here and through
+Tailscale each. Nothing but the login accepts data. A report is cut after 256 KiB and a patch
 after 512 KiB; `oms result ID` and `oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you

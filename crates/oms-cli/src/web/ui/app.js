@@ -77,7 +77,9 @@ async function login(code) {
   trouble = null;
   draw();
   try {
+    const chosen = theme();
     await post("/login", { code: code.trim() });
+    setTheme(chosen); // the login clears what the browser kept
     session = "in";
   } catch (e) {
     trouble = e.message;

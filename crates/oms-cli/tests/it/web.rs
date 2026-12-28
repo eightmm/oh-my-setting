@@ -227,6 +227,7 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
         "referrer-policy: no-referrer",
         "cache-control: no-store",
         "cross-origin-resource-policy: same-origin",
+        "cross-origin-opener-policy: same-origin",
     ] {
         assert!(page.head.contains(header), "{header}: {}", page.head);
         assert!(web.get("/nowhere").head.contains(header), "{header}");
@@ -262,6 +263,9 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
     assert_eq!(got.status, 200, "{}", got.body);
     let set = "httponly; samesite=strict; path=/; max-age=2592000\r\n";
     assert!(got.head.contains(set), "{}", got.head);
+    // What somebody else served here before ends with it.
+    let clear = "clear-site-data: \"cache\", \"storage\"\r\n";
+    assert!(got.head.contains(clear), "{}", got.head);
     let again = web.log_in_with(&code);
     assert_eq!((again.status, again.kind().as_str()), (401, "wrong_code"));
 
