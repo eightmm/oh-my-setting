@@ -278,7 +278,8 @@ directory. `oms machines`, `attach ID` and the agent say where they are, also wi
 where Git is available at both ends its checksum must be that of the file there, including
 files larger than 200 MiB. A size-only transfer stays labelled as such. A file that came is not sent again and never
 replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
-directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
+directory (`.json`) names machine, size, time and checksum of each file, and under `provenance` the commit, dataset,
+command, job, times and exit code of the run, also once its record is gone. With `[projects.NAME.results]` the log and
 the files that match come by themselves once a run has ended: when `on` or `attach` follows it, when an open Pi
 or the agent looks and finds it ended, and else by [the timer](#when-nobody-looks). What did not come then is tried again within 30 days of that end: after five minutes, then after twice as long each
 time, until the machine has answered nine tries, 21 hours in all. `attach ID` begins them anew. A machine that does not

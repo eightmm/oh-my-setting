@@ -34,7 +34,7 @@ use accounting::{
 pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
 pub use fetch::{Collected, fetch, file, kept, results};
-pub(crate) use fetch::{collection, required_text};
+pub(crate) use fetch::{collection, pending, required_text};
 pub use records::{forget, load, records};
 use records::{prune, save};
 pub(crate) use recover::recover;

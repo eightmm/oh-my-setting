@@ -4057,6 +4057,84 @@ fn a_command_says_when_no_timer_follows_what_it_leaves_and_waits_for_no_systemd(
 }
 
 #[test]
+fn results_say_what_they_are_of_when_the_record_is_gone() {
+    let rig = rig();
+    cluster(&rig);
+    results(&rig, &["out/*.json"]);
+    let config = rig.read(".config/oms/config.toml");
+    let data = "[machines.lab]\ndatasets = { \"casf@2016\" = \"~/casf\" }\n";
+    rig.config(&config.replacen("[machines.lab]\n", data, 1));
+    rig.put("far/casf/VERSION", "2016\n");
+    rig.put("repo/job.sh", "#!/bin/sh\ntrue\n");
+    let words = [
+        "on",
+        "lab",
+        "--submit",
+        "--data",
+        "casf@2016",
+        "--",
+        "--time=1:00:00",
+    ];
+    let sent = rig.cli(&[&words[..], &["job.sh"]].concat());
+    assert!(sent.status.success(), "{sent:?}");
+    let job = id(&sent);
+    set(&rig, "101", 1, "COMPLETED");
+    let line = || out(&rig.cli(&["machines"]));
+    assert!(!line().contains("results"), "{}", line());
+    // What it named is not there: more tries follow, and then none.
+    assert!(rig.cli(&["attach", &job]).status.success());
+    assert!(
+        line().contains("; results not all here yet: "),
+        "{}",
+        line()
+    );
+    let at = rig
+        .read("far/slurm/101")
+        .lines()
+        .nth(7)
+        .unwrap()
+        .to_string();
+    let name = format!("{job}-{at}");
+    let kept = format!(".local/state/oms/remote/files/{name}.json");
+    let mut all: Value = serde_json::from_str(&rig.read(&kept)).unwrap();
+    // One of an earlier version, without what this one adds.
+    let own = all["provenance"].take();
+    all.as_object_mut().unwrap().remove("provenance");
+    all["tries"] = json!(9);
+    rig.put(&kept, &all.to_string());
+    let gone = format!("; results did not all come; `oms attach {job}` tries again or says why: ");
+    assert!(line().contains(&gone), "{}", line());
+    let record = run(&rig, &job)["remote"].take();
+    let dir = Path::new(record["directory"].as_str().unwrap());
+    fs::create_dir_all(dir.join("out")).unwrap();
+    fs::write(dir.join("out/r.json"), "1").unwrap();
+    // A fetch of one file adds it too, and an agent gets the same words as before.
+    let (got, told) = fetched(&rig, &job, &["out/r.json"]);
+    assert!(got.status.success(), "{got:?}");
+    let keys = |all: &Value| all.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    let mut before = keys(&all);
+    before.retain(|k| k != "tries");
+    let mut told = keys(&told);
+    told.retain(|k| k != "path");
+    assert_eq!(told, before);
+    assert_eq!(manifest(&rig, &name)["provenance"], own);
+    assert!(rig.cli(&["attach", &job]).status.success());
+    assert!(
+        !line().contains("results not") && !line().contains("results did"),
+        "{}",
+        line()
+    );
+    assert!(rig.cli(&["attach", &job, "--forget"]).status.success());
+    let kept = manifest(&rig, &name)["provenance"].take();
+    assert_eq!(kept["job"], "101");
+    assert_eq!(kept["dataset"]["id"], "casf@2016");
+    assert_eq!(kept["exit_code"], 0);
+    for field in ["commit", "command", "intent", "began_at", "ended_at"] {
+        assert_eq!(kept[field], record[field], "{field}");
+    }
+    assert!(kept["commit"].is_string());
+}
+#[test]
 fn a_schedule_needs_the_requested_outcome_and_a_current_verified_artifact() {
     let rig = rig();
     let text = rig.read(".config/oms/config.toml");

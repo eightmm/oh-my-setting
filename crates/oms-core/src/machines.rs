@@ -1103,7 +1103,12 @@ pub fn phase(record: &Record) -> Phase {
 
 /// A job or command in one line. `silent` is the state of its machine when that
 /// does not answer.
-fn work_line(r: &Record, silent: Option<State>, results: Option<(PathBuf, bool)>) -> String {
+fn work_line(
+    r: &Record,
+    silent: Option<State>,
+    results: Option<(PathBuf, bool)>,
+    pending: Option<String>,
+) -> String {
     let slurm = r.slurm.as_ref();
     let mut state = match (r.progress, slurm) {
         (Progress::Never, _) => {
@@ -1165,6 +1170,9 @@ fn work_line(r: &Record, silent: Option<State>, results: Option<(PathBuf, bool)>
         let what = if some { "some results" } else { "results" };
         state += &format!("; {what} in {}", dir.display());
     }
+    if let Some(pending) = pending {
+        state += &format!("; {pending}");
+    }
     let Record {
         id,
         machine,
@@ -1195,7 +1203,12 @@ pub fn row<'a>(store: &Store, record: &'a Record, machines: &[View]) -> Row<'a> 
         record,
         saved_only: false,
         phase: phase(record),
-        line: work_line(record, silent, remote::results(store, record)),
+        line: work_line(
+            record,
+            silent,
+            remote::results(store, record),
+            remote::pending(store, record),
+        ),
     }
 }
 

@@ -1413,7 +1413,8 @@ it cannot read as unknown. Jobs are known by machine and number. What a look fin
 the run's record, so every display shows the last known state and its age. All sessions share one
 look per machine (`cache.rs`). A fetch of results that finds no answer there counts as a failed look, so all of them
 keep to one pause. The manifest beside the results counts in `tries` how often the machine answered a fetch that
-nobody asked for; its file time is when the last one was made. With no Pi open `oms schedule tick` looks
+nobody asked for; its file time is when the last one was made. Its `provenance` repeats what the run's record says of
+checkout, job, commit, dataset, command, intent, times and exit code, as the record may be pruned; nothing decides by it. With no Pi open `oms schedule tick` looks
 (`remote/recover.rs`, [Schedules](#schedules)), by the same `tend` as an open Pi: one look for all runs of a machine, then
 their results one after the other. In a tick it finds at most the number of an unclear submission, and releases, cancels
 and submits nothing. A look that got an answer without news of a run does not move `seen_at`. A fetched file is synced to disk before its rename, and

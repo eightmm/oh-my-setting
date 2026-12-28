@@ -5,7 +5,8 @@
 //! comes the same way, by itself, once somebody follows a run to its end.
 
 use super::{
-    Contact, Event, Link, Progress, Record, TRIES, Word, again, load, look, machines, settled, word,
+    Contact, Dataset, Event, Link, Progress, Record, TRIES, Word, again, load, look, machines,
+    settled, word,
 };
 use crate::{
     config::Config,
@@ -105,6 +106,23 @@ impl Row {
     }
 }
 
+/// What `run.json` says and the manifest does not. That record may be pruned, the files are
+/// not. Nothing decides by it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Provenance {
+    pub checkout: Option<String>,
+    pub job: Option<String>,
+    pub commit: Option<String>,
+    pub dataset: Option<Dataset>,
+    pub command: String,
+    pub intent: Option<String>,
+    /// Both by that machine's clock.
+    pub began_at: Option<i64>,
+    pub ended_at: Option<i64>,
+    pub exit_code: Option<i32>,
+}
+
 /// What came of a run, kept beside the directory.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Manifest {
@@ -137,6 +155,8 @@ pub struct Manifest {
     /// earlier version, which gave up after a day.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tries: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provenance: Option<Provenance>,
     pub files: Vec<Row>,
 }
 
@@ -163,6 +183,20 @@ impl Manifest {
             collection_ms: None,
             completed_ms: None,
             tries: Some(0),
+            provenance: Some(Provenance {
+                checkout: record.checkout_place.clone(),
+                job: record.slurm.as_ref().and_then(|s| s.job.clone()),
+                commit: record.commit.clone(),
+                dataset: record.dataset.clone(),
+                command: record.command.clone(),
+                intent: record.intent.clone(),
+                began_at: record.began_at,
+                ended_at: record.ended_at,
+                exit_code: match record.progress {
+                    Progress::Ended(code) => Some(code),
+                    _ => None,
+                },
+            }),
             files: Vec::new(),
         }
     }
@@ -1081,6 +1115,25 @@ pub fn results(store: &Store, record: &Record) -> Option<(PathBuf, bool)> {
         || manifest.files.iter().any(stay)
         || !required_ok(record, &to, &manifest);
     Some((to, some))
+}
+
+/// What is said of named results that are not all here; None when nothing is missing. When
+/// they come is not told: that needs a timer or an open Pi.
+pub(crate) fn pending(store: &Store, record: &Record) -> Option<String> {
+    let read = store.remote().join(format!("{}.read", record.id));
+    if record.live()
+        || matches!(collected(store, record), None | Some(Collected::Complete))
+        || read.exists()
+    {
+        return None;
+    }
+    Some(match retry_in(store, record) {
+        Some(_) => "results not all here yet".into(),
+        None => format!(
+            "results did not all come; `oms attach {}` tries again or says why",
+            record.id
+        ),
+    })
 }
 
 /// Where all of it is that came before, as when nobody was there to be told.
