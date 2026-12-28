@@ -1457,13 +1457,15 @@ mod tests {
             Some(code) => json!({"state": "ended", "code": code.parse::<i32>().unwrap()}),
             None => json!({"state": progress}),
         };
-        let job = json!({"id": "m1", "machine": "lab", "project": "far",
+        let job = json!({"machine": "lab", "project": "far",
             "place": "far-01234567", "command": "SECRET", "started_at": 1, "seen_at": seen,
             "progress": progress, "head": null, "changed": 0, "commit": null,
             "changed_there": 0, "directory": null, "computer": null, "slurm": null,
             "results": results});
         move |r| {
-            r.remote = Some(serde_json::from_value(job.clone()).unwrap());
+            let mut job = job.clone();
+            job["id"] = r.id.clone().into();
+            r.remote = Some(serde_json::from_value(job).unwrap());
             r.cwd = "far".into();
         }
     }
