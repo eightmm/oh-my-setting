@@ -1,7 +1,7 @@
 //! What is answered under `/api/v1`, as JSON: readings of the core, a login, and the
 //! actions of `act`.
 use super::{
-    Server, act,
+    Server, act, bench,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
     pi,
@@ -22,6 +22,7 @@ use oms_core::{
 };
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::Arc,
@@ -87,9 +88,13 @@ pub async fn route(
         return act::act(server, door, known, verb, id, request).await;
     }
     let query = Query::new(uri.query().unwrap_or_default())?;
-    if path == "stream" {
-        let empty = method == Method::HEAD;
-        return stream(server, door, session, query, request.headers(), empty).await;
+    let empty = method == Method::HEAD;
+    match path.split('/').collect::<Vec<_>>()[..] {
+        ["stream"] => {
+            return stream(server, door, session, query, request.headers(), empty).await;
+        }
+        ["projects", id, "benchmarks.csv"] => return bench::csv(server, id, &query).await,
+        _ => {}
     }
     let body = read(server, door, &known, path, query).await?;
     Ok(told(StatusCode::OK, body))
@@ -107,7 +112,7 @@ async fn stream(
     query.only(&["run"])?;
     let place = server.streams.clone().try_acquire_owned();
     let place = place.map_err(|_| Refusal::busy("too many pages are open"))?;
-    let run = query.0.get("run").map(ToString::to_string);
+    let run = query.get("run").map(ToString::to_string);
     if let Some(run) = &run {
         of_run(server, run, |_, _| Ok(Value::Null)).await?;
     }
@@ -125,14 +130,36 @@ async fn stream(
     Ok(reply)
 }
 
-/// The names and values after the `?`. None here needs an escape.
-struct Query<'a>(BTreeMap<&'a str, &'a str>);
+/// The names and values after the `?`.
+pub struct Query<'a>(BTreeMap<&'a str, Cow<'a, str>>);
+
+/// What stands behind the escapes of a value: the bytes of a text.
+fn plain(text: &str) -> Option<Cow<'_, str>> {
+    let (first, rest) = match text.split_once('%') {
+        None => return Some(text.into()),
+        Some(parts) => parts,
+    };
+    let mut bytes = first.as_bytes().to_vec();
+    for part in rest.split('%') {
+        let digits = part.get(..2)?;
+        // `+1` would pass for a number.
+        let digits = digits
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit())
+            .then_some(digits)?;
+        bytes.push(u8::from_str_radix(digits, 16).ok()?);
+        bytes.extend_from_slice(&part.as_bytes()[2..]);
+    }
+    String::from_utf8(bytes).ok().map(Cow::Owned)
+}
 
 impl<'a> Query<'a> {
     fn new(text: &'a str) -> Result<Self, Refusal> {
         let mut all = BTreeMap::new();
         for pair in text.split('&').filter(|p| !p.is_empty()) {
             let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            let value = plain(value);
+            let value = value.ok_or_else(|| Refusal::bad(format!("`{name}` is not readable")))?;
             if all.insert(name, value).is_some() {
                 return Err(Refusal::bad(format!("`{name}` is there twice")));
             }
@@ -140,18 +167,25 @@ impl<'a> Query<'a> {
         Ok(Self(all))
     }
     /// What it said is refused if nobody here knows it.
-    fn only(&self, known: &[&str]) -> Result<(), Refusal> {
+    pub fn only(&self, known: &[&str]) -> Result<(), Refusal> {
         match self.0.keys().find(|k| !known.contains(k)) {
             Some(other) => Err(Refusal::bad(format!("unknown parameter `{other}`"))),
             None => Ok(()),
         }
     }
-    fn number<T: std::str::FromStr>(&self, name: &str) -> Result<Option<T>, Refusal> {
-        let read = |text: &&str| {
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(AsRef::as_ref)
+    }
+    pub fn need(&self, name: &str) -> Result<&str, Refusal> {
+        let text = self.get(name).filter(|t| !t.is_empty());
+        text.ok_or_else(|| Refusal::bad(format!("`{name}` is missing")))
+    }
+    pub fn number<T: std::str::FromStr>(&self, name: &str) -> Result<Option<T>, Refusal> {
+        let read = |text: &str| {
             let wrong = |_| Refusal::bad(format!("`{name}` is no such number: {text}"));
             text.parse().map_err(wrong)
         };
-        self.0.get(name).map(read).transpose()
+        self.get(name).map(read).transpose()
     }
     fn count(&self, usual: usize, most: usize) -> Result<usize, Refusal> {
         let asked = self.number("limit")?.unwrap_or(usual);
@@ -178,7 +212,7 @@ async fn read(
         }
         ["projects"] => {
             query.only(&["all"])?;
-            let all = query.0.get("all") == Some(&"1");
+            let all = query.get("all") == Some("1");
             let now = server.board.get().await?;
             let rows: Vec<_> = now.rows.iter().filter(|r| all || !r.archived).collect();
             Ok(json!({"projects": rows, "snapshot_at": now.at}))
@@ -194,6 +228,8 @@ async fn read(
             query.only(&["before", "limit"])?;
             runs(server, id, query).await
         }
+        ["projects", id, "benchmarks"] => bench::list(server, id, &query).await,
+        ["projects", id, "compare"] => bench::compare(server, id, &query).await,
         ["runs", id] => {
             query.only(&[])?;
             // Without it the run is shown all the same.
@@ -268,7 +304,7 @@ async fn read(
             if !(1..=90).contains(&days) {
                 return Err(Refusal::bad("`days` is 1 to 90"));
             }
-            let by = json!(query.0.get("by").unwrap_or(&"provider"));
+            let by = json!(query.get("by").unwrap_or("provider"));
             let by: usage::By = serde_json::from_value(by)
                 .map_err(|_| Refusal::bad("`by` is provider, login, model, route or action"))?;
             reading(server, move |server| {
@@ -358,7 +394,7 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
 
 async fn runs(server: &Arc<Server>, id: &str, query: Query<'_>) -> Result<Value, Refusal> {
     let limit = query.count(RUNS, MOST_RUNS)?;
-    let before = query.0.get("before").map(|text| {
+    let before = query.get("before").map(|text| {
         let (at, id) = text.split_once('.')?;
         Some((at.parse().ok()?, id.to_string()))
     });

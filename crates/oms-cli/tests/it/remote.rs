@@ -2842,7 +2842,7 @@ fn there(copy: &Value) -> bool {
     Path::new(copy["path"].as_str().unwrap()).exists()
 }
 /// Adds what comes back by itself to the settings.
-fn results(rig: &Rig, files: &[&str]) {
+pub(crate) fn results(rig: &Rig, files: &[&str]) {
     let text = rig.read(".config/oms/config.toml");
     let files = json!(files);
     rig.config(&format!(

@@ -611,11 +611,21 @@ fn batches(rows: &[Record]) -> Vec<Vec<usize>> {
 /// Check the full set *before* a query filters it down to one metric. Never
 /// discard a readable raw value merely because a sibling is absent or damaged.
 pub fn load(store: &Store, key: &str) -> Vec<Record> {
-    let text = std::fs::read_to_string(file(store, key)).unwrap_or_default();
+    read(store, key).unwrap_or_default().0
+}
+
+/// The same, but it fails for a file that cannot be read, and says how many of its lines
+/// are none of these records.
+pub fn read(store: &Store, key: &str) -> Result<(Vec<Record>, usize)> {
+    let text = match std::fs::read_to_string(file(store, key)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        text => text?,
+    };
     let mut rows: Vec<Record> = text
         .lines()
         .filter_map(|l| serde_json::from_str(l).ok())
         .collect();
+    let damaged = text.lines().count() - rows.len();
     for group in batches(&rows) {
         let first = &rows[group[0]];
         if first.expected_metrics.is_empty() && first.id().is_none() && group.len() == 1 {
@@ -635,7 +645,7 @@ pub fn load(store: &Store, key: &str) -> Vec<Record> {
             }
         }
     }
-    rows
+    Ok((rows, damaged))
 }
 
 /// Read a former checkout's measurements without changing either project's identity.

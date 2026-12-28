@@ -5,6 +5,7 @@ import { test } from "node:test";
 
 class Node {
   childNodes = [];
+  className = "";
   dataset = {};
   style = {};
   isConnected = true;
@@ -17,7 +18,7 @@ class Node {
   setAttribute(name, value) { this[name] = value; }
   getBoundingClientRect() { return { top: 0 }; }
   get textContent() { return this.data ?? this.childNodes.map((n) => n.textContent).join(""); }
-  find(cls) { return this.className?.split(" ").includes(cls) ? [this] : this.childNodes.flatMap((n) => n.find(cls)); }
+  find(cls) { return this.className.split(" ").includes(cls) ? [this] : this.childNodes.flatMap((n) => n.find(cls)); }
 }
 const dialog = new Node();
 /// What the browser was told to show, and what a phone answers to the two questions about it.
@@ -34,7 +35,7 @@ Object.assign(globalThis, {
   localStorage: { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) },
   Node, innerHeight: 0, scrollY: 0, scrollTo() {}, requestAnimationFrame: setImmediate,
   IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
-  document: { getElementById: () => dialog, createElement: () => new Node(), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
+  document: { getElementById: () => dialog, createElement: (nodeName) => Object.assign(new Node(), { nodeName }), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
 });
 
 /// What the server answers now, what it was asked, and what it was sent.
@@ -44,7 +45,9 @@ let sent = [];
 globalThis.fetch = async (path, init) => {
   asked.push(path.replace("/api/v1", ""));
   if (init.method === "POST") sent.push({ path: asked.at(-1), headers: init.headers, ...JSON.parse(init.body) });
-  const { status = 200, ...body } = await answer(asked.at(-1), init);
+  const body = await answer(asked.at(-1), init);
+  // A comparison has a word there.
+  const status = Number(body.status) || 200;
   return { ok: status < 300, status, text: async () => JSON.stringify(body) };
 };
 const until = async (what, done) => {
@@ -126,8 +129,10 @@ test("output goes on after a request that failed", async () => {
 });
 
 /// The page of a project that has `runs`, the newest first.
-function listed(all, inbox = { items: [], total: 0 }, waiting = 0) {
+function listed(all, inbox = { items: [], total: 0 }, waiting = 0, records = []) {
   answer = (path) => {
+    if (path.endsWith("/benchmarks")) return { records, damaged_lines: 0, earlier: [] };
+    if (path.includes("/compare?")) return records.verdict;
     const [, limit, before] = /runs\?limit=(\d+)(?:&before=(.*))?/.exec(path) ?? [];
     if (limit) {
       const from = before ? all.findIndex((r) => r.id === before) + 1 : 0;
@@ -230,6 +235,71 @@ test("a patch of which a part was applied says so, and that the rest waits", asy
   await until("the run", () => shown().includes("Decision"));
   assert.match(shown(), /Decisionpartly applied/);
   assert.match(shown(), /Part of this patch is in your files\. The rest waits for your decision\./);
+});
+
+const number = (key, more) => ({ key, name: "fit", metric: "ms", value: 5, unit: " ms", lower: true, exit: 0, machine: "local", started_at: 1, conditions: {}, ...more });
+const within = (node, key) => (node["data-key"] === key ? node : node.childNodes.map((n) => within(n, key)).find(Boolean));
+
+test("measurements are found, chosen and compared, and only a loss looks like one", async () => {
+  const seed = (n) => ({ conditions: { seed: n, dataset: "casf", dataset_version: "2016" } });
+  const records = [number("a1", seed("1")), number("a1", { ...seed("1"), metric: "auc", value: 0.5, unit: "" }), number("a2", seed("2")),
+    number("b1", { ...seed("1"), machine: "lab", from: "m1" }), number("x1", { name: "other & more" }), number(null, { value: null, unit: null, exit: 3 }),
+    number("p1", { partial: true, name: "part" })];
+  const { draw } = listed([made(1)], undefined, 0, records);
+  await until("they are there", () => within(draw(), "fit a1"));
+  const row = (key) => within(draw(), key);
+  assert.match(row("fit a1").textContent, /ms 5 ms, lower is better.*auc 0\.5, lower is better.*casf 2016seed 1/, "both numbers of one measurement");
+  assert.match(row("fit #5").textContent, /failed, exit 3.*no value.*no id to compare it by/);
+  // What was not measured to its end is not put forward as a number.
+  const bold = (key) => row(key).find("num").map((n) => n.nodeName);
+  assert.deepEqual([bold("fit a1"), bold("fit #5"), bold("part p1")], [["b", "b"], ["span"], ["span"]]);
+  assert.match(row("part p1").textContent, /incomplete.*ms 5 ms/);
+  const search = (node) => node.oninput && node.type === "search" ? node : node.childNodes.map(search).find(Boolean);
+  search(draw()).oninput({ target: { value: "LAB" } });
+  assert.ok(row("fit b1") && !row("fit a1"));
+  search(draw()).oninput({ target: { value: "" } });
+
+  const press = (key, word) => button(key ? row(key) : draw(), word).onclick();
+  press("fit a1", "Baseline");
+  assert.ok(button(draw(), "Compare").disabled !== undefined && button(row("other & more x1"), "Candidate").disabled !== undefined);
+  press("fit b1", "Baseline");
+  press("fit b1", "Candidate");
+  for (const [status, word, tone] of [["incomparable", "cannot be compared", "still"], ["insufficient_evidence", "not enough evidence", "still"],
+    ["failed", "worse, or missed", "bad"], ["passed", "no loss", "good"]]) {
+    records.verdict = { status, passed: status === "passed", details: [`ms because ${status}`] };
+    asked = [];
+    press(null, "Compare");
+    await until(status, () => draw().textContent.includes(`ms because ${status}`));
+    assert.deepEqual(asked.filter((p) => p.includes("compare")), ["/projects/p1/compare?name=fit&base=a1&candidate=b1"]);
+    const said = draw().find("compare")[0].find("state")[0];
+    assert.deepEqual([said.textContent, said.className], [word, `state ${tone}`]);
+  }
+  // Another choice is another question, and seeds are matched only if the user says how many.
+  press("fit a2", "Baseline");
+  assert.doesNotMatch(draw().textContent, /because passed/);
+  assert.ok(button(draw(), "Compare").disabled !== undefined);
+  const seeds = (node) => (node.inputmode ? node : node.childNodes.map(seeds).find(Boolean));
+  for (const [typed, off] of [["0", true], ["33", true], ["2", false]]) {
+    seeds(draw()).oninput({ target: { value: typed } });
+    assert.equal(button(draw(), "Compare").disabled !== undefined, off, typed);
+  }
+  asked = [];
+  press(null, "Compare");
+  await until("it is asked", () => asked.some((p) => p.endsWith("compare?name=fit&base=a1,a2&candidate=b1&min_seeds=2")));
+  press(null, "Clear");
+  assert.equal(draw().find("compare").length, 0);
+});
+
+test("a project without a benchmark says nothing of experiments, and of what is damaged or moved it does", async () => {
+  const { draw } = listed([made(1)]);
+  await until("the runs", () => draw().find("run").length === 1);
+  await until("it was asked", () => asked.some((p) => p.endsWith("/benchmarks")));
+  await new Promise((r) => setTimeout(r, 20));
+  assert.doesNotMatch(draw().textContent, /Experiments/);
+  const plain = answer;
+  answer = (path) => (path.endsWith("/benchmarks") ? { records: [], damaged_lines: 2, earlier: ["oms bench --history-from /old"] } : plain(path));
+  refreshShown();
+  await until("it is told", () => /Experiments2 lines.*are left out.*oms bench --history-from \/old/.test(draw().textContent));
 });
 
 /// The page of a run whose login may act, and what is sent from it. `post` answers that.

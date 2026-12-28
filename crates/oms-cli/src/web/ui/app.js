@@ -230,7 +230,7 @@ listenLive((name, e) => {
   else if (name === "run" || name === "gone") {
     if (name === "run") notices.heard(e);
     const about = [e.id, e.project_id].filter(Boolean).map(encodeURIComponent);
-    refreshShown((path) => SNAPSHOT.test(path) || path === "/jobs" || (!path.endsWith("/patch") && path.split(/[/?]/).some((p) => about.includes(p))));
+    refreshShown((path) => SNAPSHOT.test(path) || path === "/jobs" || (!/\/(patch|benchmarks)$/.test(path) && path.split(/[/?]/).some((p) => about.includes(p))));
     view?.event?.(name, e);
   } else if (name === "output") view?.event?.(name, e);
   draw();

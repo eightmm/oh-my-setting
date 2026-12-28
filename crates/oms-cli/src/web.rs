@@ -32,6 +32,7 @@ use tokio::{
 
 mod act;
 mod api;
+mod bench;
 mod http;
 mod login;
 mod pi;

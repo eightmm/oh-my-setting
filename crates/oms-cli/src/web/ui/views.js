@@ -1,6 +1,7 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
 import { age, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
+import { experiments } from "./bench.js";
 import { setting } from "./notices.js";
 import { choice, empty, facts, flags, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
 
@@ -175,6 +176,7 @@ const WHERE = { here: "on this computer", gone: "its directory is gone", unreach
 
 export function project(id, draw) {
   const list = runList(id, draw);
+  const bench = experiments(id, draw);
   let name = id;
   return {
     title: () => name,
@@ -210,6 +212,7 @@ export function project(id, draw) {
             cut && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
           ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,
+          bench.render(),
           section("Runs", null, list.render()),
         ];
       })];
