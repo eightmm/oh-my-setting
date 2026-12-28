@@ -930,6 +930,33 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
         assert!(err(&no).contains("was lab before (nLab)"), "{no:?}");
     }
     assert_eq!(connections(&rig), before);
+    // Dropping `tailscale` from the machine must not let a pinned run act on an unverified host.
+    rig.config(&settings.replace("tailscale = \"lab\"\n", ""));
+    for words in [
+        &["attach", &old][..],
+        &["attach", &old, "--stop"],
+        &["attach", &old, "--get", "a.txt"],
+    ] {
+        let no = rig.cli(words);
+        let said = err(&no);
+        assert!(!no.status.success(), "{words:?}: {no:?}");
+        assert!(
+            said.contains("nLab")
+                && said.contains("tailscale = \"nLab\"")
+                && said.contains(&format!("oms attach {old} --forget")),
+            "{words:?}: {no:?}"
+        );
+    }
+    assert_eq!(connections(&rig), before);
+    // Restoring the authoritative stable ID lets the pinned run attach again, even offline.
+    rig.program("bin/tailscale", "echo stopped >&2; exit 1");
+    rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nLab\""));
+    assert!(rig.cli(&["attach", &old]).status.success());
+    rig.program(
+        "bin/tailscale",
+        "echo >>$HOME/tailscale-calls; cat $HOME/net.json",
+    );
+    rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nNew\""));
     assert!(rig.cli(&["attach", &old, "--forget"]).status.success());
     // With the id in the configuration, `ssh` still goes by the name.
     rig.put("far.config", "lab.t.example");
@@ -944,7 +971,10 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     look();
     // One without `tailscale` never depends on it.
     rig.program("bin/tailscale", "echo stopped >&2; exit 1");
-    assert!(rig.cli(&["on", "plain", "--", "true"]).status.success());
+    let plain_run = rig.cli(&["on", "plain", "--", "true"]);
+    assert!(plain_run.status.success(), "{plain_run:?}");
+    let plain_id = id(&plain_run);
+    assert!(rig.cli(&["attach", &plain_id]).status.success());
     assert!(said().contains("what it said"), "{}", said());
 }
 
