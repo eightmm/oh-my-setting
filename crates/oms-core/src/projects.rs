@@ -510,9 +510,13 @@ fn gather(
     // Last, as sessions list projects too; a change alone lists none.
     let shown = |root: &Path| registry.is_some() || all.contains_key(&scope(root, now));
     for changes in changes(store, shown) {
-        // One list goes on when another project takes the place of one that moved.
+        let mut root = scope(&changes.root, now);
         for at in changes.entries.iter().map(|e| e.at) {
-            let Some(g) = all.get_mut(&scope(&changes.root, at)) else {
+            // One list goes on when another project takes the place of one that moved.
+            if registry.is_some() {
+                root = scope(&changes.root, at);
+            }
+            let Some(g) = all.get_mut(&root) else {
                 continue;
             };
             g.changed_at = g.changed_at.max(Some(at));
