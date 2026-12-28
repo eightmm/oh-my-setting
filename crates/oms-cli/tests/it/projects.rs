@@ -29,6 +29,28 @@ fn text(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
+fn git(rig: &Rig, dir: &Path, args: &[&str]) {
+    rig.git(&[&["-C", text(dir)], args].concat());
+}
+
+/// A new directory with all that is in another, as `mv` makes it on another disk.
+fn copy(from: &Path, to: &Path) {
+    let mut cp = std::process::Command::new("cp");
+    assert!(
+        cp.args(["-a", text(from), text(to)])
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+/// Changes the saved projects by hand.
+fn edit(rig: &Rig, change: impl Fn(&mut Value)) {
+    let mut saved: Value = serde_json::from_str(&rig.read(SAVED)).unwrap();
+    change(&mut saved);
+    rig.put(SAVED, &saved.to_string());
+}
+
 /// A clone of the rig's repository.
 fn clone(rig: &Rig, name: &str) -> PathBuf {
     let to = rig.home.join(name);
@@ -171,8 +193,9 @@ fn projects_of_one_name_and_origin_stay_apart_and_a_worktree_joins_its_own() {
         );
     }
 
-    // Nothing at the removed worktree tells whose it was; the registry does.
+    // Nothing at the removed worktree tells whose it was, nor at the copy; the registry does.
     rig.git(&["worktree", "remove", text(&linked)]);
+    rig.git(&["worktree", "remove", text(&copy)]);
     let rows = list(&rig);
     assert_eq!(rows.len(), 3, "{rows:#?}");
     assert_eq!(at(&rows, &rig.repo), own);
@@ -191,22 +214,19 @@ fn a_moved_project_keeps_its_id_runs_and_results_and_a_copy_is_another_one() {
     let mut c = rig.serve();
     let (old, new) = (clone(&rig, "old/api"), rig.home.join("new/api"));
     let tree = rig.home.join("api-fix");
-    let git = |dir: &Path, args: &[&str]| rig.git(&[&["-C", text(dir)], args].concat());
-    git(&old, &["worktree", "add", "-q", "--detach", text(&tree)]);
+    git(
+        &rig,
+        &old,
+        &["worktree", "add", "-q", "--detach", text(&tree)],
+    );
     let before = [run(&rig, &mut c, &tree, 800), run(&rig, &mut c, &old, 900)];
     let id = at(&list(&rig), &old);
     done(&rig, &["projects", "name", &id, "API"]);
 
-    let copy = rig.home.join("copy");
-    let cp = std::process::Command::new("cp")
-        .args(["-r", text(&old), text(&copy)])
-        .status();
-    assert!(cp.unwrap().success());
-    refused(
-        &rig,
-        &["projects", "relink", "API", text(&copy)],
-        "a copy is a project of its own",
-    );
+    let twin = rig.home.join("copy");
+    copy(&old, &twin);
+    let to_twin = ["projects", "relink", "API", text(&twin)];
+    refused(&rig, &to_twin, "a copy is a project of its own");
     refused(&rig, &["projects", "relink", "API", text(&old)], "already");
 
     fs::create_dir_all(new.parent().unwrap()).unwrap();
@@ -244,6 +264,14 @@ fn a_moved_project_keeps_its_id_runs_and_results_and_a_copy_is_another_one() {
     for which in [&*stub, text(&old), text(&tree)] {
         assert!(done(&rig, &["projects", "pin", which]).contains(&id));
     }
+    // It is as much there as before the move, whatever else is known of that place.
+    refused(&rig, &to_twin, "a copy is a project of its own");
+    // The runs from before it was relinked come along on the next move too.
+    let next = rig.home.join("next");
+    fs::rename(&new, &next).unwrap();
+    done(&rig, &["projects", "relink", "API", text(&next)]);
+    assert_eq!(at(&list(&rig), &next), id);
+    assert_eq!(runs(&rig, &id), all);
     // A page goes on after the last run of the one before.
     let store = store(&rig);
     let known = registry::load(&store).unwrap();
@@ -280,6 +308,10 @@ fn a_mistaken_relink_can_be_put_right_and_changes_neither_project() {
         ida,
         "the one the user put there, though B is older"
     );
+    // What is done there meanwhile is B's.
+    let meanwhile = run(&rig, &mut c, &b, 0);
+    assert_eq!(runs(&rig, &ida)[0], meanwhile);
+    list(&rig);
 
     let said = done(&rig, &["projects", "relink", &ida, text(&moved)]);
     assert!(
@@ -294,7 +326,7 @@ fn a_mistaken_relink_can_be_put_right_and_changes_neither_project() {
     assert_eq!(row(&rig, &idb)["name"], "B");
     assert_eq!(
         (runs(&rig, &ida), runs(&rig, &idb)),
-        (vec![of_a.clone()], vec![of_b])
+        (vec![of_a.clone()], vec![meanwhile, of_b])
     );
 
     // The same where no project was: nothing ran there since.
@@ -329,6 +361,22 @@ fn an_old_place_belongs_to_whoever_was_there_at_the_time() {
     assert_eq!(runs(&rig, &id), [before]);
     assert_eq!(runs(&rig, &at(&rows, &old)), [theirs]);
 
+    // One is replaced by a repository that is older than its first run. What was seen
+    // of each stays with it.
+    let other = clone(&rig, "other");
+    let (at_first, then) = (clone(&rig, "site"), rig.home.join("site2"));
+    let mine = run(&rig, &mut c, &at_first, 0);
+    let site = at(&list(&rig), &at_first);
+    fs::rename(&at_first, &then).unwrap();
+    fs::rename(&other, &at_first).unwrap();
+    let its = run(&rig, &mut c, &at_first, 0);
+    list(&rig);
+    let said = done(&rig, &["projects", "relink", &site, text(&then)]);
+    assert!(said.contains("not seen before"), "{said}");
+    let rows = list(&rig);
+    assert_eq!(runs(&rig, &site), [mine]);
+    assert_eq!(runs(&rig, &at(&rows, &at_first)), [its]);
+
     // One leaves a link behind, which is not a second one.
     let (from, to) = (clone(&rig, "web"), rig.home.join("web2"));
     let early = run(&rig, &mut c, &from, 700);
@@ -338,6 +386,29 @@ fn an_old_place_belongs_to_whoever_was_there_at_the_time() {
     let late = run(&rig, &mut c, &from, 0);
     assert_eq!(at(&list(&rig), &to), web);
     assert_eq!(runs(&rig, &web), [late, early]);
+    // The same from another disk, where it is a new directory.
+    let far = rig.home.join("web3");
+    copy(&to, &far);
+    fs::remove_dir_all(&to).unwrap();
+    symlink(&far, &to).unwrap();
+    assert_eq!(at(&list(&rig), &far), web);
+    // A link to another project moves nothing onto that one.
+    let spare = clone(&rig, "spare");
+    let kept = run(&rig, &mut c, &spare, 800);
+    let ids = at(&list(&rig), &spare);
+    let theirs = run(&rig, &mut c, &rig.repo, 100);
+    let own = at(&list(&rig), &rig.repo);
+    fs::remove_dir_all(&spare).unwrap();
+    symlink(&rig.repo, &spare).unwrap();
+    let rows = list(&rig);
+    assert_eq!(
+        (at(&rows, &rig.repo), at(&rows, &spare)),
+        (own.clone(), ids.clone())
+    );
+    assert_eq!(
+        (runs(&rig, &ids), runs(&rig, &own)),
+        (vec![kept], vec![theirs])
+    );
 
     // One was in another repository, which has nothing to do with it.
     let outer = clone(&rig, "outer");
@@ -359,6 +430,206 @@ fn an_old_place_belongs_to_whoever_was_there_at_the_time() {
 }
 
 #[test]
+fn a_run_stays_with_its_project_whoever_gets_its_directory() {
+    let rig = scratch(Rig::new());
+    let mut c = rig.serve();
+    let (a, b, p) = (clone(&rig, "a"), clone(&rig, "b"), clone(&rig, "p"));
+    let tree = |of: &Path, at: &Path| {
+        git(&rig, of, &["worktree", "add", "-q", "--detach", text(at)]);
+    };
+    let (t1, t2, t3) = (
+        rig.home.join("t1"),
+        rig.home.join("t2"),
+        rig.home.join("t3"),
+    );
+    for t in [&t1, &t2, &t3] {
+        tree(&a, t);
+    }
+    let of_a: Vec<_> = [(&t1, 40), (&t2, 50), (&t3, 60), (&a, 70)]
+        .map(|(dir, ago)| run(&rig, &mut c, dir, ago))
+        .into();
+    // The clock was ahead at that time.
+    let of_p = vec![run(&rig, &mut c, &p, -3600)];
+    let mut of_b = vec![run(&rig, &mut c, &b, 90)];
+    let rows = list(&rig);
+    let [ida, idb, idp] = [&a, &b, &p].map(|dir| at(&rows, dir));
+    let whole = |of_b: &[String]| {
+        assert_eq!(runs(&rig, &ida), of_a);
+        assert_eq!(runs(&rig, &idb), of_b);
+        assert_eq!(runs(&rig, &idp), of_p);
+    };
+
+    // Another clone is where a worktree was, a worktree of another where one was, and
+    // one where a project was.
+    for t in [&t1, &t2] {
+        git(&rig, &a, &["worktree", "remove", text(t)]);
+    }
+    clone(&rig, "t1");
+    tree(&b, &t2);
+    fs::remove_dir_all(&p).unwrap();
+    tree(&a, &p);
+    of_b.insert(0, run(&rig, &mut c, &t2, 0));
+    assert_eq!(list(&rig).len(), 3, "nothing ran in the clone yet");
+    whole(&of_b);
+    // Git at that worktree does not know that its repository moved.
+    let b2 = rig.home.join("b2");
+    fs::rename(&b, &b2).unwrap();
+    done(&rig, &["projects", "relink", &idb, text(&b2)]);
+    of_b.insert(0, run(&rig, &mut c, &t2, -20));
+    list(&rig);
+    whole(&of_b);
+
+    // More worktrees than are kept, and one of the first of them is gone.
+    let first = |s: &Value| {
+        s["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|e| e["id"] == *ida)
+    };
+    edit(&rig, |s| {
+        let i = first(s).unwrap();
+        s["projects"][i]["worktrees"] = (0..32).map(|i| format!("/nowhere/{i}")).collect();
+    });
+    git(&rig, &a, &["worktree", "remove", text(&t3)]);
+    assert_eq!(list(&rig).len(), 3);
+    whole(&of_b);
+}
+
+#[test]
+fn a_project_that_comes_back_finds_its_runs_and_leaves_others_theirs() {
+    let rig = scratch(Rig::new());
+    let mut c = rig.serve();
+    let [p, a2, c2] = ["p", "a2", "c2"].map(|n| rig.home.join(n));
+    // Each has a worktree of the same name inside.
+    let inside = p.join(".claude/worktrees/web");
+    let mut stay = |ago: i64| {
+        clone(&rig, "p");
+        git(
+            &rig,
+            &p,
+            &["worktree", "add", "-q", "--detach", text(&inside)],
+        );
+        let ran = [
+            run(&rig, &mut c, &inside, ago),
+            run(&rig, &mut c, &p, ago + 20),
+        ];
+        (at(&list(&rig), &p), ran)
+    };
+    let relink = |id: &str, from: &Path, to: &Path| {
+        fs::rename(from, to).unwrap();
+        done(&rig, &["projects", "relink", id, text(to)]);
+    };
+    let (ida, of_a) = stay(5000);
+    relink(&ida, &p, &a2);
+    // After the move, whatever second that was in.
+    let (idc, of_c) = stay(-60);
+    let whole = || {
+        list(&rig);
+        assert_eq!(
+            (runs(&rig, &ida), runs(&rig, &idc)),
+            (of_a.to_vec(), of_c.to_vec())
+        );
+    };
+    whole();
+    relink(&idc, &p, &c2);
+    relink(&ida, &a2, &p);
+    whole();
+    // What is not a run goes by the times that are kept of the place.
+    edit(&rig, |s| {
+        let all = s["projects"].as_array_mut().unwrap();
+        for e in all.iter_mut().filter(|e| e["id"] == *ida) {
+            for f in e["former"].as_array_mut().unwrap() {
+                f["until"] = json!(oms_core::now() - 300);
+            }
+        }
+    });
+    let store = store(&rig);
+    let known = registry::load(&store).unwrap();
+    let owner = |ago: i64| known.owner(&p, oms_core::now() - ago).map(|e| &*e.id);
+    let owners = [400, 200, -600].map(owner);
+    assert_eq!(owners, [&ida, &idc, &ida].map(|id| Some(&**id)));
+}
+
+#[test]
+fn a_goal_goes_along_with_its_project_out_of_another_one() {
+    let rig = scratch(Rig::new());
+    let mut c = rig.serve();
+    let (outer, inner) = (clone(&rig, "outer"), clone(&rig, "outer/inner"));
+    run(&rig, &mut c, &outer, 500);
+    run(&rig, &mut c, &inner, 500);
+    let id = at(&list(&rig), &inner);
+    let moved = rig.home.join("moved");
+    fs::rename(&inner, &moved).unwrap();
+    done(&rig, &["projects", "relink", &id, text(&moved)]);
+    edit(&rig, |s| {
+        let all = s["projects"].as_array_mut().unwrap();
+        for f in all
+            .iter_mut()
+            .flat_map(|e| e["former"].as_array_mut().unwrap())
+        {
+            f["until"] = json!(oms_core::now() - 60);
+        }
+    });
+    let goal = json!({"cwd": inner, "state": "paused", "until": null, "objective": "x"});
+    rig.put(&format!("{STATE}/cache/goal-1"), &goal.to_string());
+    let rows = list(&rig);
+    for (dir, waiting) in [(&moved, 1), (&outer, 0)] {
+        let row = rows.iter().find(|r| r["root"] == text(dir)).unwrap();
+        assert_eq!(row["waiting"], waiting, "{rows:#?}");
+    }
+}
+
+#[test]
+fn a_repository_kept_apart_from_its_files_is_one_project_with_its_worktrees() {
+    let rig = scratch(Rig::new());
+    let mut c = rig.serve();
+    let module = clone(&rig, "module");
+    let allow = ["-c", "protocol.file.allow=always"];
+    let add = ["submodule", "add", "-q", text(&module), "sub"];
+    rig.git(&[&allow[..], &add].concat());
+    let sub = rig.repo.join("sub");
+    let (apart, bare) = (rig.home.join("apart"), rig.home.join("bare"));
+    let away = rig.home.join("apart.git");
+    rig.git(&[
+        "clone",
+        "-q",
+        "--separate-git-dir",
+        text(&away),
+        ".",
+        text(&apart),
+    ]);
+    fs::create_dir(&bare).unwrap();
+    rig.git(&["clone", "-q", "--bare", ".", text(&bare.join(".bare"))]);
+    fs::write(bare.join(".git"), "gitdir: ./.bare\n").unwrap();
+    // One is known by its files first, one by a worktree, and one by both at once.
+    let mains = [&sub, &apart, &bare];
+    let trees = ["sub-fix", "apart-fix", "bare/fix"].map(|n| rig.home.join(n));
+    let mut ran = [vec![], vec![], vec![]];
+    for (i, (main, tree)) in mains.iter().zip(&trees).enumerate() {
+        git(
+            &rig,
+            main,
+            &["worktree", "add", "-q", "--detach", text(tree)],
+        );
+        let dirs = if i == 1 { [tree, main] } else { [main, tree] };
+        for (n, dir) in dirs.into_iter().enumerate() {
+            ran[i].insert(0, run(&rig, &mut c, dir, 500 - 20 * n as i64));
+            if i < 2 {
+                list(&rig);
+            }
+        }
+    }
+    let rows = list(&rig);
+    assert_eq!(rows.len(), 3, "{rows:#?}");
+    for (main, ran) in mains.iter().zip(&ran) {
+        let id = at(&rows, main);
+        assert_eq!(runs(&rig, &id), *ran);
+        assert_eq!(row(&rig, &id)["linked"], 1);
+    }
+}
+
+#[test]
 fn a_directory_that_went_before_anyone_looked_still_leads_to_its_runs() {
     let rig = scratch(Rig::new());
     let mut c = rig.serve();
@@ -375,6 +646,20 @@ fn a_directory_that_went_before_anyone_looked_still_leads_to_its_runs() {
     assert_eq!(rows.len(), 1, "{rows:#?}");
     assert_eq!(rows[0]["presence"], "gone");
     assert_eq!(runs(&rig, &at(&rows, &lost)), ids);
+
+    // A worktree inside its project: the run names it as the checkout, as it would name
+    // another repository there, and it is no project of its own.
+    let own = run(&rig, &mut c, &rig.repo, 90);
+    let tree = rig.repo.join(".claude/worktrees/fix");
+    rig.git(&["worktree", "add", "-q", "--detach", text(&tree)]);
+    let write = json!({"action": "delegate", "mode": "write", "provider": "codex", "cwd": tree});
+    let patch = c.finish("FAKE=put PUT=new.txt", write);
+    assert_eq!(patch["root"], text(&tree));
+    let id = patch["id"].as_str().unwrap();
+    rig.git(&["worktree", "remove", "--force", text(&tree)]);
+    let rows = list(&rig);
+    assert_eq!(rows.len(), 2, "{rows:#?}");
+    assert_eq!(runs(&rig, &at(&rows, &rig.repo)), [id, &own]);
 }
 
 #[test]
@@ -398,12 +683,7 @@ fn unused_is_said_only_where_no_record_can_be_missing() {
     assert_eq!(unused(&["41"]), [""; 0]);
 
     // Everything from before the last look is gone, and nobody knows what else was.
-    let state = |change: &dyn Fn(&mut Value)| {
-        let mut saved: Value = serde_json::from_str(&rig.read(SAVED)).unwrap();
-        change(&mut saved);
-        rig.put(SAVED, &saved.to_string());
-    };
-    state(&|s| s["read_at"] = json!(oms_core::now() - 38 * DAY));
+    edit(&rig, |s| s["read_at"] = json!(oms_core::now() - 38 * DAY));
     let gone = |id: &str| fs::remove_dir_all(rig.home.join(STATE).join("runs").join(id)).unwrap();
     gone(&runs(&rig, &id)[0]);
     age(&rig, &kept, 2 * DAY);

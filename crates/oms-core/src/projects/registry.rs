@@ -4,7 +4,7 @@
 //! guessed, and no two projects become one.
 use super::{
     ABANDONED, Counts, DAY, GITFILE, Place, Project, Session, ago, clean, common, find, gather,
-    goals, key, matter, seconds, waits,
+    goals, key, matter, waits,
 };
 use crate::{
     goal::State,
@@ -62,19 +62,25 @@ pub struct Entry {
     pub root: Option<PathBuf>,
     /// What those commands and the benchmarks know it by; see [`key`].
     pub key: Option<String>,
-    /// Device and inode of its Git directory when it was last seen.
+    /// Device, inode and birth of its Git directory when it was last seen.
     pub ident: Option<String>,
+    /// The same from before the user last said where it is. With another one now, they
+    /// may have been mistaken.
+    #[serde(default)]
+    pub was: Option<String>,
     /// Where the disk it is on is mounted.
     pub mount: Option<PathBuf>,
     pub pinned: bool,
     pub archived: bool,
     pub first_at: i64,
     pub used_at: Option<i64>,
+    /// When it was last seen at its place, once another repository is there.
+    #[serde(default)]
+    pub lost_at: Option<i64>,
     /// When the user last said where it is.
     #[serde(default)]
     pub moved_at: Option<i64>,
-    /// Linked worktrees seen there, the last used first: a removed one still tells whose
-    /// its runs are.
+    /// Linked worktrees seen there, the last used first.
     pub worktrees: Vec<PathBuf>,
     pub former: Vec<Former>,
 }
@@ -105,6 +111,10 @@ struct File {
     /// Until when a run may have come and gone unseen, as old records are pruned.
     gap: Option<i64>,
     projects: Vec<Entry>,
+    /// Whose each run is, by its id, as long as its record is kept. Its directory tells
+    /// that only until it is removed or something else is there.
+    #[serde(default)]
+    runs: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -148,6 +158,10 @@ fn under(path: &Path, root: &Path) -> bool {
 
 fn same(a: &Path, b: &Path) -> bool {
     a.as_os_str() == b.as_os_str()
+}
+
+fn length(path: &Path) -> usize {
+    path.as_os_str().len()
 }
 
 /// Where a remote job's project was, if its Git directory tells.
@@ -268,31 +282,38 @@ impl Registry {
         path.is_absolute() && self.spot(path).is_some()
     }
 
-    /// The entry with the longest recorded place that holds `path`, and that place. One it
-    /// had left by `at` does not count; of two that had not, the first to leave had it then.
+    /// The entry with the longest place it had not left by `at` that holds `path`, and that
+    /// place. Of two that were at one place, the first to leave had it then.
+    fn before(&self, path: &Path, at: i64) -> Option<(usize, &Path)> {
+        let all = self.file.projects.iter().enumerate();
+        let left = all.flat_map(|(i, e)| e.former.iter().map(move |f| (i, f)));
+        let left = left.filter(|(_, f)| at < f.until);
+        left.filter_map(|(i, f)| Some((i, f.root.as_deref()?, f.until)))
+            .filter(|(_, root, _)| under(path, root))
+            .max_by_key(|(_, root, until)| (length(root), Reverse(*until)))
+            .map(|(i, root, _)| (i, root))
+    }
+
+    /// The same with the places where the projects are now, and their worktrees.
     fn covering(&self, path: &Path, at: i64) -> Option<(usize, &Path)> {
         let all = self.file.projects.iter().enumerate();
         let places = all.flat_map(|(i, e)| {
-            let former = e.former.iter().filter(move |f| at < f.until);
-            let former = former.filter_map(|f| Some((f.root.as_deref()?, 2, f.until)));
-            let now = e.root.iter().map(|r| (r.as_path(), 1, 0));
-            let trees = e.worktrees.iter().map(|w| (w.as_path(), 0, 0));
-            let mine = former.chain(now).chain(trees);
-            mine.map(move |(root, rank, until)| (i, root, rank, until))
+            let trees = e.worktrees.iter().map(move |w| (i, w.as_path(), false));
+            trees.chain(e.root.iter().map(move |r| (i, r.as_path(), true)))
         });
-        places
-            .filter(|(_, root, ..)| under(path, root))
-            .max_by_key(|(_, root, rank, until)| (root.as_os_str().len(), *rank, Reverse(*until)))
-            .map(|(i, root, ..)| (i, root))
-    }
-
-    /// As [`Self::covering`], by former places alone.
-    fn before(&self, path: &Path, at: i64) -> Option<(usize, &Path)> {
-        let (i, root) = self.covering(path, at)?;
-        let mut former = self.file.projects[i].former.iter();
-        former
-            .any(|f| at < f.until && f.root.as_deref() == Some(root))
-            .then_some((i, root))
+        let now = places
+            .filter(|(_, place, _)| under(path, place))
+            .max_by_key(|(_, place, root)| (length(place), *root))
+            .map(|(i, place, _)| (i, place));
+        // A worktree inside its project was made after the one before had left.
+        let whole = |(i, place): (usize, &Path)| {
+            let root = self.file.projects[i].root.as_deref();
+            length(root.filter(|r| under(place, r)).unwrap_or(place))
+        };
+        match (self.before(path, at), now) {
+            (Some(before), Some(now)) if whole(now) > length(before.1) => Some(now),
+            (before, now) => before.or(now),
+        }
     }
 
     fn at_root(&self, root: &Path) -> Option<usize> {
@@ -302,6 +323,21 @@ impl Registry {
             .iter()
             .position(at)
             .map(|i| self.holder(i))
+    }
+
+    /// The project of a repository. Where Git keeps its directory apart, a linked worktree
+    /// leads there and not to the main one.
+    fn at_spot(&self, spot: &Spot) -> Option<usize> {
+        self.at_root(&spot.root).or_else(|| {
+            let git = spot.git.as_deref()?;
+            if !same(git, &spot.root) {
+                return self.at_root(git);
+            }
+            let mut roots = self.file.projects.iter().map(|e| e.root.as_deref());
+            let its = |r: &Path| self.there(r).is_some_and(|s| s.git.as_deref() == Some(git));
+            let i = roots.position(|r| r.is_some_and(its));
+            i.map(|i| self.holder(i))
+        })
     }
 
     /// The entry that stands for the place of this one: of several, the one the user put
@@ -332,7 +368,12 @@ impl Registry {
         let Some(spot) = self.there(&path) else {
             return self.covering(&path, at).map(|(i, _)| self.holder(i));
         };
-        let top = spot.worktree.as_deref().unwrap_or(&spot.root);
+        let tree = || spot.worktree.as_deref().unwrap_or(&spot.root);
+        let top = if under(&path, &spot.root) {
+            &spot.root
+        } else {
+            tree()
+        };
         // A repository around a place that was left has nothing to do with it. Neither has
         // what a link at such a place leads to.
         let before = self.before(&path, at);
@@ -340,7 +381,7 @@ impl Registry {
         if let Some((i, _)) = before {
             return Some(self.holder(i));
         }
-        self.at_root(&spot.root).or_else(|| {
+        self.at_spot(&spot).or_else(|| {
             // Its main worktree has moved, and Git does not know yet.
             let mine = |e: &Entry| e.worktrees.iter().any(|w| same(w, &spot.root));
             let stray = spot.gitfile && spot.worktree.is_none();
@@ -352,9 +393,17 @@ impl Registry {
     /// The same for a session or a goal, which keeps the path it began with when the
     /// project moves.
     fn own_label(&self, path: &Path, at: i64) -> Option<usize> {
-        let gone = || self.there(&clean(path)).is_none();
-        self.own(path, at)
-            .or_else(|| gone().then(|| self.own(path, i64::MIN)).flatten())
+        let own = self.own(path, at);
+        let path = clean(path);
+        if self.there(&path).is_some() {
+            return own;
+        }
+        let known = self
+            .covering(&path, at)
+            .map_or(0, |(_, place)| length(place));
+        let ever = self.before(&path, i64::MIN);
+        let ever = ever.filter(|(_, place)| length(place) > known);
+        ever.map(|(i, _)| self.holder(i)).or(own)
     }
 
     /// The project of a remote job, by the key it was started under, or else by where it
@@ -381,11 +430,18 @@ impl Registry {
         by(true).or_else(|| by(false)).map(|i| self.holder(i))
     }
 
+    /// The project a run was found to be of.
+    fn kept(&self, run: &str) -> Option<usize> {
+        let id = self.file.runs.get(run)?;
+        let i = self.file.projects.iter().position(|e| e.id == *id);
+        i.map(|i| self.holder(i))
+    }
+
     fn own_run(&self, run: &RunRecord) -> Option<usize> {
-        match &run.remote {
+        self.kept(&run.id).or_else(|| match &run.remote {
             Some(job) => self.own_job(job, run.created_at),
             None => self.own(Path::new(&run.cwd), run.created_at),
-        }
+        })
     }
 
     /// The project that `path` belonged to at a time.
@@ -515,6 +571,8 @@ fn expand(path: &Path) -> PathBuf {
 
 /// A sign that a project was used.
 struct Seen {
+    /// The run that tells it.
+    run: Option<String>,
     path: PathBuf,
     job: Option<Box<remote::Record>>,
     /// The checkout a run found itself in; its directory may be gone by now.
@@ -560,6 +618,7 @@ fn evidence(store: &Store, sessions: &[Session], now: i64) -> Result<(Vec<Seen>,
             _ => run.finished_at.unwrap_or(run.created_at),
         };
         all.push(Seen {
+            run: Some(run.id),
             path: clean(Path::new(&run.cwd)),
             job: run.remote,
             root: run.root.map(PathBuf::from),
@@ -570,6 +629,7 @@ fn evidence(store: &Store, sessions: &[Session], now: i64) -> Result<(Vec<Seen>,
         });
     }
     let label = |path: &Path, at: i64, session: bool| Seen {
+        run: None,
         path: clean(path),
         job: None,
         root: None,
@@ -617,6 +677,10 @@ pub fn discover(store: &Store, sessions: &[Session], now: i64) -> Result<Registr
     registry.learn_roots();
     let saved = registry.file.clone();
     registry.refresh(now);
+    let there: HashSet<_> = seen.iter().filter_map(|s| s.run.clone()).collect();
+    // One that another process saw later than we looked is no lost one.
+    let kept = |id: &String| there.contains(id) || store.dir(id).exists();
+    registry.file.runs.retain(|id, _| kept(id));
     registry.take(store, seen, now)?;
     if oldest.is_some_and(|at| at > registry.file.read_at) {
         registry.file.gap = registry.file.gap.max(oldest);
@@ -662,16 +726,23 @@ impl Registry {
             else {
                 continue;
             };
-            // Never onto a project that would hide it: only the user may ask for that.
             let link = !same(&spot.real, &root) && same(&spot.real, &spot.root);
-            let older = |o: &Entry| {
+            let other = spot.replaces(e.ident.as_deref());
+            // Never onto a project that would hide it, nor hiding another one: only the
+            // user may ask for that.
+            let taken = |o: &Entry| {
                 let first = o.moved_at.is_some() || o.first_at < e.first_at;
-                first && o.root.as_deref() == Some(&*spot.root)
+                (first || other || e.ident.is_none()) && o.root.as_deref() == Some(&*spot.root)
             };
-            if link && !self.file.projects.iter().any(older) {
-                self.file.projects[i].move_to(&spot, Some(now + 1));
-            } else if same(&spot.root, &root) && !spot.replaces(e.ident.as_deref()) {
-                self.file.projects[i].settle(&spot);
+            let taken = link && self.file.projects.iter().any(taken);
+            let last = self.file.read_at;
+            let e = &mut self.file.projects[i];
+            if link && !taken {
+                e.move_to(&spot, Some(now));
+            } else if other {
+                e.lost_at.get_or_insert(last);
+            } else if same(&spot.root, &root) {
+                e.settle(&spot);
             }
         }
     }
@@ -696,7 +767,10 @@ impl Registry {
         });
         for s in seen {
             match self.own_seen(&s) {
-                Some(i) => self.count(&state, i, &s, &mut trees, &mut used, now),
+                Some(i) => {
+                    self.count(&state, i, &s, &mut trees, &mut used, now);
+                    self.keep(i, &s);
+                }
                 None => new.push(s),
             }
         }
@@ -710,12 +784,17 @@ impl Registry {
             };
             let Some(i) = i else { continue };
             self.count(&state, i, &s, &mut trees, &mut used, now);
+            self.keep(i, &s);
             if made.contains(&i) {
                 let e = &mut self.file.projects[i];
                 e.first_at = e.first_at.min(s.at);
             }
         }
         for (i, seen) in trees {
+            // A directory is a worktree of one project at a time.
+            for (j, e) in self.file.projects.iter_mut().enumerate() {
+                e.worktrees.retain(|w| i == j || !seen.contains_key(w));
+            }
             let mut seen: Vec<_> = seen.into_iter().collect();
             seen.sort_by_key(|(_, at)| Reverse(*at));
             let all = &mut self.file.projects[i].worktrees;
@@ -731,13 +810,25 @@ impl Registry {
         Ok(())
     }
 
+    /// Notes whose a run is, unless that is only the best guess for now: no disk told, or
+    /// it ran where another repository has taken the place of the project.
+    fn keep(&mut self, i: usize, s: &Seen) {
+        let e = &self.file.projects[i];
+        let sure = (s.job.is_some() || self.answers(&s.path)) && !self.presence(e).1;
+        if let Some(run) = s.run.as_ref().filter(|r| sure && self.kept(r).is_none()) {
+            let id = e.id.clone();
+            self.file.runs.insert(run.clone(), id);
+        }
+    }
+
     fn own_seen(&self, s: &Seen) -> Option<usize> {
-        match &s.job {
+        let kept = s.run.as_ref().and_then(|run| self.kept(run));
+        kept.or_else(|| match &s.job {
             Some(job) => self.own_job(job, s.at),
             None if s.session && self.there(&s.path).is_none() => None,
             None if s.label => self.own_label(&s.path, s.at),
             None => self.own(&s.path, s.at),
-        }
+        })
     }
 
     fn count(
@@ -751,15 +842,18 @@ impl Registry {
     ) {
         used.insert(i);
         let spot = s.job.is_none().then(|| self.there(&s.path)).flatten();
+        let apart = |s: &Spot| s.worktree.is_some() || s.gitfile;
+        let spot = spot.filter(|s| apart(s) && self.at_spot(s) == Some(i));
         let e = &mut self.file.projects[i];
         // A clock that was ahead does not make a project used for ever.
         e.used_at = e.used_at.max(Some(s.used.min(now)));
-        if let Some(spot) = spot
-            && let Some(tree) = &spot.worktree
-            // OMS's own copies come and go with a run.
-            && !under(tree, state)
-            && e.root.as_deref() == Some(&*spot.root)
-        {
+        let Some(spot) = spot else { return };
+        if e.root == spot.git && Some(&spot.root) != spot.git.as_ref() {
+            // Only its Git directory was known until now.
+            e.root = Some(spot.root.clone());
+        }
+        // OMS's own copies come and go with a run.
+        if let Some(tree) = spot.worktree.as_ref().filter(|t| !under(t, state)) {
             let at = trees.entry(i).or_default().entry(tree.clone()).or_default();
             *at = s.used.max(*at);
         }
@@ -806,7 +900,7 @@ impl Registry {
             }
         }
         if let Some(spot) = spot {
-            if let Some(i) = self.at_root(&spot.root) {
+            if let Some(i) = self.at_spot(spot) {
                 // It was in a part of a worktree that is gone, or the worktree is new.
                 let trees = &mut self.file.projects[i].worktrees;
                 if let Some(tree) = spot.worktree.as_ref().filter(|w| !trees.contains(w)) {
@@ -829,11 +923,13 @@ impl Registry {
             root: spot.map(|s| s.root.clone()).or(path),
             key: s.job.as_ref().map(|j| j.place.clone()),
             ident: None,
+            was: None,
             mount: None,
             pinned: false,
             archived: false,
             first_at: s.at.min(now),
             used_at: None,
+            lost_at: None,
             moved_at: None,
             worktrees: spot.and_then(|s| s.worktree.clone()).into_iter().collect(),
             former: Vec::new(),
@@ -883,6 +979,17 @@ impl Entry {
         self.key = spot.key.clone().or(self.key.take());
         self.ident.clone_from(&spot.ident);
         self.mount.clone_from(&spot.mount);
+        self.lost_at = None;
+    }
+
+    /// Whether what it is at is what it was before the user last said where it is.
+    fn proven(&self) -> bool {
+        let was = self.was.as_deref();
+        was.is_none_or(|was| {
+            self.ident
+                .as_deref()
+                .is_some_and(|now| disk::same(was, now))
+        })
     }
 
     /// Goes to another place. What happened at the old one before `until` stays its own.
@@ -891,10 +998,9 @@ impl Entry {
             let (root, key) = (self.root.take(), self.key.take());
             self.former.insert(0, Former { root, key, until });
         }
-        self.former.retain(|f| f.root.as_ref() != Some(&spot.root));
         self.former.truncate(FORMER);
         self.root = Some(spot.root.clone());
-        self.key = None;
+        (self.key, self.was) = (None, None);
         self.settle(spot);
     }
 }
@@ -949,7 +1055,7 @@ pub fn change(
         Change::Archive(yes) => e.archived = yes,
         Change::Move(_) => {
             if let Some(to) = to {
-                notes = registry.relink(i, &to, now)?;
+                notes = registry.relink(store, i, &to, now)?;
             }
         }
     }
@@ -958,7 +1064,7 @@ pub fn change(
 }
 
 impl Registry {
-    fn relink(&mut self, i: usize, to: &Spot, now: i64) -> Result<Vec<String>> {
+    fn relink(&mut self, store: &Store, i: usize, to: &Spot, now: i64) -> Result<Vec<String>> {
         let e = &self.file.projects[i];
         let (id, from) = (e.id.clone(), e.root.clone());
         let (presence, replaced) = self.presence(e);
@@ -980,10 +1086,11 @@ impl Registry {
                 )));
             }
             self.file.projects[i].settle(to);
+            self.file.projects[i].was = None;
             notes.push("what is there now counts as this project".into());
             return Ok(notes);
         }
-        let mut until = Some(now + 1);
+        let mut until = Some(now);
         if let Some(from) = &from
             && let Some(spot) = self.there(from)
             && presence == Presence::Here
@@ -991,18 +1098,19 @@ impl Registry {
         {
             let back = beside(Some(from));
             if replaced {
-                let born = common(from).and_then(|git| fs::metadata(git).ok()?.created().ok());
-                // A repository made before this project was first used says nothing of
-                // when it came here.
-                let born = born
-                    .map(seconds)
-                    .filter(|at| (e.first_at + 1..=now).contains(at));
-                until = born.or(until);
+                // It came after it was made, and after this project was last seen here.
+                let born = spot.born().filter(|_| same(&spot.root, from));
+                let came = born.max(e.lost_at).map_or(now, |at| at.min(now));
+                until = Some(came);
                 notes.push(format!(
-                    "{} is another project now; what ran there before that one came stays with {id}",
-                    shown(from)
+                    "{} is another project now. Runs that were seen there before it came stay \
+                     with {id}; those of the last {} that were not seen before go to the other one",
+                    shown(from),
+                    ago(now - came)
                 ));
-            } else if !back.is_empty() || e.moved_at.is_some_and(|at| e.used_at <= Some(at)) {
+            } else if !e.proven()
+                && (!back.is_empty() || e.moved_at.is_some_and(|at| e.used_at <= Some(at)))
+            {
                 // It never was there: the last relink is put right.
                 until = None;
             } else {
@@ -1017,6 +1125,12 @@ impl Registry {
                 .iter()
                 .map(|o| format!("{} is listed again", o.label())),
         );
+        // What was done after a move and before the user told of it goes along.
+        let along: HashSet<_> = beside(from.as_deref())
+            .iter()
+            .map(|o| o.id.clone())
+            .filter(|_| until.is_some() && e.proven())
+            .collect();
         let behind = beside(Some(&to.root));
         notes.extend(behind.iter().map(|o| {
             format!(
@@ -1032,9 +1146,25 @@ impl Registry {
              [projects.NAME] settings and copies on machines"
                 .into(),
         );
+        let all = &mut self.file.runs;
+        if let (None, Some(since)) = (until, e.moved_at) {
+            // What was done there meanwhile is of whom that place is.
+            for run in store.matching(|r| r.created_at >= since)? {
+                if all.get(&run.id) == Some(&id) {
+                    all.remove(&run.id);
+                }
+            }
+        }
+        let whose = all.values_mut().filter(|whose| along.contains(*whose));
+        whose.for_each(|whose| whose.clone_from(&id));
         let e = &mut self.file.projects[i];
+        let was = if until.is_some() {
+            e.ident.take()
+        } else {
+            e.was.take()
+        };
         e.move_to(to, until);
-        e.moved_at = Some(moved);
+        (e.was, e.moved_at) = (was, Some(moved));
         Ok(notes)
     }
 }
@@ -1261,11 +1391,13 @@ mod tests {
             root: Some(root.into()),
             key: None,
             ident: None,
+            was: None,
             mount: Some("/".into()),
             pinned: false,
             archived: false,
             first_at,
             used_at: Some(first_at),
+            lost_at: None,
             moved_at: None,
             worktrees: Vec::new(),
             former: Vec::new(),
@@ -1339,6 +1471,21 @@ mod tests {
             let own = all.owner(path, at).map(|e| &*e.id);
             assert_eq!(own, id, "{path:?} at {at}");
         }
+        // A worktree inside is no older than the repository it is in, there or not.
+        let (here, git) = (shared.join("wt"), shared.join(".git/worktrees/wt"));
+        fs::create_dir_all(&git).unwrap();
+        fs::create_dir(&here).unwrap();
+        fs::write(git.join("gitdir"), here.join(".git").to_str().unwrap()).unwrap();
+        fs::write(here.join(".git"), format!("gitdir: {}", git.display())).unwrap();
+        let mut a = entry("a", &new, 10);
+        a.former = vec![left(&shared, 100)];
+        let mut c = entry("c", &shared, 100);
+        c.worktrees = vec![here.clone(), shared.join("removed")];
+        let all = registry(vec![a, c]);
+        for tree in &all.file.projects[1].worktrees {
+            assert_eq!(all.owner(tree, 99).unwrap().id, "a", "{tree:?}");
+            assert_eq!(all.owner(tree, 100).unwrap().id, "c", "{tree:?}");
+        }
         // The key of a remote job tells the path alone, so the time counts there too.
         let mut a = entry("a", &new, 10);
         a.former = vec![left(&shared, 100)];
@@ -1366,6 +1513,30 @@ mod tests {
         late.moved_at = Some(12);
         assert_eq!(two(&late).owner(&new, 500).unwrap().id, "late");
         assert_eq!(two(&late).entries().count(), 1);
+    }
+
+    #[test]
+    fn who_is_replaced_was_there_until_last_seen_or_until_the_other_was_made() {
+        let top = Top::new("replaced");
+        let store = Store::open(&top.0.join("state")).unwrap();
+        let (old, new) = (top.repo("old"), top.repo("new"));
+        let mut a = entry("a", &old, 1);
+        a.ident = Some("1:1".into());
+        let Some(born) = registry(vec![]).there(&old).unwrap().born() else {
+            return; // This file system does not tell.
+        };
+        for (lost, until) in [
+            (None, born),
+            (Some(born - 9), born),
+            (Some(born + 9), born + 9),
+        ] {
+            a.lost_at = lost;
+            let mut all = registry(vec![a.clone()]);
+            let to = all.there(&new).unwrap();
+            all.relink(&store, 0, &to, born + 99).unwrap();
+            let e = &all.file.projects[0];
+            assert_eq!((e.former[0].until, e.lost_at), (until, None));
+        }
     }
 
     #[test]
@@ -1400,6 +1571,8 @@ mod tests {
             (format!("1:{}", inode(&here.join(".git"))), false),
             (format!("1:{}", inode(&here)), false),
             (format!("1:{}", inode(&top.0)), true),
+            // A new directory gets the number of a removed one.
+            (format!("1:{}:5", inode(&here.join(".git"))), true),
         ] {
             let mut e = entry("here", &here, 1);
             e.ident = Some(ident);
@@ -1490,7 +1663,7 @@ mod tests {
         let known = discover(&store, &[], 1000).unwrap();
         assert_eq!(known.find("a", old).unwrap().used_at, Some(1000));
 
-        // Where no disk answers, nobody says that there is no project.
+        // Where no disk answers, nobody says that there is no project, nor whose a run is.
         let mut known = registry(vec![entry("outer", &top.0, 1)]);
         let (dumb, below) = (Path::new("/dumb"), moved.join("sub"));
         lock(&known.spots).extend([(dumb.into(), None), (below.clone(), None)]);
@@ -1501,6 +1674,7 @@ mod tests {
         seen.extend(other);
         known.take(&store, seen, 1000).unwrap();
         assert_eq!((known.unanswered(), known.file.projects.len()), (1, 1));
+        assert!(known.file.runs.is_empty());
     }
 
     #[test]

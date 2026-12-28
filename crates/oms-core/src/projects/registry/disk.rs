@@ -12,7 +12,7 @@ use std::{
         Arc, Mutex,
         mpsc::{RecvTimeoutError, channel},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// Threads at once, those that hang included.
@@ -40,22 +40,38 @@ pub(super) struct Spot {
     /// `.git` is a file at `root`: a submodule, or a worktree whose repository moved.
     pub gitfile: bool,
     pub key: Option<String>,
+    /// Its Git directory.
+    pub git: Option<PathBuf>,
+    /// Device, inode and birth of that, or of the directory outside Git.
     pub ident: Option<String>,
     /// Of the directory itself.
     own: Option<String>,
     pub mount: Option<PathBuf>,
 }
 
+/// Whether two identities are of one directory. The number of a device can change with a
+/// restart. An inode is given out again, so the birth counts where both have one.
+pub(super) fn same(a: &str, b: &str) -> bool {
+    let parts = |id: &str| {
+        let mut parts = id.split(':').skip(1).map(String::from);
+        (parts.next(), parts.next())
+    };
+    let ((inode, born), (other, then)) = (parts(a), parts(b));
+    inode == other && (born.is_none() || then.is_none() || born == then)
+}
+
 impl Spot {
-    /// Whether another repository is here than the one with `ident`. The number of a
-    /// device can change with a restart, and a directory can become a repository.
+    /// Whether another repository is here than the one with `ident`. A directory can
+    /// become a repository.
     pub fn replaces(&self, ident: Option<&str>) -> bool {
-        let inode = |id: &str| id.rsplit(':').next().map(String::from);
-        let Some(then) = ident.and_then(inode) else {
-            return false;
-        };
-        let mut now = [&self.ident, &self.own].into_iter().flatten();
-        !now.any(|id| inode(id).as_ref() == Some(&then))
+        let now = || [&self.ident, &self.own].into_iter().flatten();
+        ident.is_some_and(|then| !now().any(|id| same(id, then)))
+    }
+
+    /// When its Git directory was made, if the file system tells.
+    pub fn born(&self) -> Option<i64> {
+        let nanos: i64 = self.ident.as_ref()?.split(':').nth(2)?.parse().ok()?;
+        Some(nanos / 1_000_000_000)
     }
 }
 
@@ -74,19 +90,23 @@ pub(super) fn look(path: &Path) -> Found {
     let (own, root) = (real(path), real(&main));
     let worktree = linked.map(|w| real(&w));
     let ident = |p: &Path| {
-        fs::metadata(p)
-            .ok()
-            .map(|m| format!("{}:{}", m.dev(), m.ino()))
+        let m = fs::metadata(p).ok()?;
+        let born = m.created().ok();
+        let born = born.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok());
+        let born = born.map_or_else(String::new, |t| format!(":{}", t.as_nanos()));
+        Some(format!("{}:{}{born}", m.dev(), m.ino()))
     };
     // The registry is JSON, which has no other names.
     if root.to_str().is_none() || worktree.as_ref().is_some_and(|w| w.to_str().is_none()) {
         return Found::Refused;
     }
-    let git = fs::metadata(root.join(".git"));
+    let marker = fs::metadata(root.join(".git"));
+    let git = common(&root);
     Found::There(Arc::new(Spot {
-        gitfile: git.is_ok_and(|m| m.is_file() && m.len() <= GITFILE),
+        gitfile: marker.is_ok_and(|m| m.is_file() && m.len() <= GITFILE),
         key: key(&root),
-        ident: common(&root).and_then(|git| ident(&git)),
+        ident: git.as_ref().and_then(|git| ident(git)),
+        git: git.filter(|git| git.join("HEAD").exists()),
         own: ident(&own),
         mount: mount(&root),
         real: own,

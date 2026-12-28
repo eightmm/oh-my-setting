@@ -1289,26 +1289,35 @@ sessions. No directory is searched, OMS's own copies are left out, and so is a d
 below the temporary one that is gone. The file is written when something new was found, and
 for a later use at most once an hour.
 
-A path belongs to the project that was there at the time:
+Whose a run is, is noted when it is first seen, for as long as its record is kept. So it stays
+with its project when a worktree or one of OMS's copies is removed, and when another
+repository gets that directory. A run is not noted while its disk does not answer, nor while
+another repository is where its project was. Such a run, and a goal, session or change list,
+goes by its path:
 
 1. A place that a project left counts for it until it left, also inside another repository
    or where another clone is now.
-2. Else a directory that is there belongs to its main worktree.
-3. One that is gone belongs to the longest known root or linked worktree above it. So the
-   runs of a removed worktree stay with their project.
+2. Else a directory that is there belongs to its main worktree. Worktrees of a repository
+   whose Git directory is kept elsewhere, as of a submodule, join it.
+3. One that is gone belongs to the longest known root or linked worktree above it.
 
 A remote job goes by the key of its Git directory in the same way, and then by that
-directory's path. Until that repository is seen here its project has no root.
+directory's path. Until that repository is seen here its project has no root. What changed
+hands before OMS looked cannot be told: a run in a repository inside another one that was
+moved away before the first look belongs to the outer one.
 
 **Relink** (`oms projects relink WHICH DIR`) is how a project moves. OMS does not guess it,
-except that it follows a link left at the old place. The old place is refused while the same Git
-directory (by its inode) is still there: a copy is a project of its own. If another
-repository is there by now, that one's creation time divides the runs. Where DIR already
+except that it follows a link left at the old place, unless that leads to another known
+project. A relink is refused while the same Git directory (by inode and creation time) is still at
+the old place: a copy is a project of its own. If another repository is there by now, runs
+noted before stay, and one that was never seen goes to that repository if it is younger than
+its creation and than the last look at which the project was still there. Where DIR already
 is a project, for example since a run after the move, the two are not merged: that one is
-kept whole but not listed, and is back when the first one is relinked elsewhere. A mistaken
-relink can be put right as long as nothing ran at the wrong place, or that place has a project
-of its own. Notes, change history, benchmarks, schedules, `[projects.NAME]` settings and the
-copies on machines do not follow a move, and an old patch is still bound to its checkout.
+kept whole but not listed, and is back when the first one is relinked elsewhere. Its runs then
+go along only if both were the same Git directory. A mistaken relink can be put right as long
+as nothing ran at the wrong place, or that place has a project of its own. Notes, change
+history, benchmarks, schedules, `[projects.NAME]` settings and the copies on machines do not
+follow a move, and an old patch is still bound to its checkout.
 
 Whether a directory is there is asked each time. `gone` means that its disk is mounted and
 the directory is not on it; a disk that is not mounted or refuses is `unreachable`, and one
@@ -1472,8 +1481,9 @@ See [settings](providers.md#settings) for the XDG path fallbacks.
 `projects.json` holds the projects with the id, name, pin and places of each
 ([Projects](#which-project-a-run-belongs-to)): at most 1,000, each with up to 32 linked
 worktrees and 8 former places. A new one then takes the place of one whose directory and
-records are gone and that has neither pin nor name. A file that cannot be read, or of a later
-schema, is refused and left as it is.
+records are gone and that has neither pin nor name. Beside them is the project of each run
+whose record is kept. A file that cannot be read, or of a later schema, is refused and left as
+it is.
 
 `memory/entries.jsonl` holds the notes the user asked to keep ([Memory](#memory)),
 `schedules/` the work asked for later ([Schedules](#schedules)).
