@@ -143,8 +143,15 @@ export default function oms(pi: ExtensionAPI): void {
 	function branch(ctx: ExtensionContext): void {
 		away.clear();
 		if (!anchors.size || anchorsInSuffix(ctx)) return;
-		const path = new Set(ctx.sessionManager.getBranch().map((e) => e.id));
-		for (const [id, leaf] of anchors) if (!path.has(leaf)) away.add(id);
+		// A partial suffix is not proof. Check the original anchors against Pi's branch.
+		const missing = new Set(anchors.values());
+		const path = ctx.sessionManager.getBranch();
+		for (let i = path.length - 1; i >= 0; i--) {
+			const entry = path[i];
+			if (entry) missing.delete(entry.id);
+			if (!missing.size) return;
+		}
+		for (const [id, leaf] of anchors) if (missing.has(leaf)) away.add(id);
 	}
 	function offBranch(id: string): boolean {
 		anchors.delete(id);
