@@ -3479,6 +3479,21 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     // The same answer does for two minutes.
     assert_eq!(tick(&rig), 0);
     assert!(followed(&rig, &id).unwrap().0.unwrap() > 60);
+    // Where no answer can be kept, as on a full disk, each tick would ask anew.
+    let cache = rig.home.join(".local/state/oms/cache");
+    for file in fs::read_dir(&cache).unwrap().map(|f| f.unwrap().path()) {
+        if file.extension().is_some_and(|e| e == "json") {
+            fs::remove_file(file).unwrap();
+        }
+    }
+    let mode = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&cache, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    mode(0o500);
+    assert_eq!((tick(&rig), tick(&rig)), (0, 0));
+    mode(0o700);
+    assert_eq!((tick(&rig), tick(&rig)), (1, 0));
     rig.put("far/go", "");
     eventually("a tick sees its end", || {
         pause_over(&rig);
@@ -3594,6 +3609,57 @@ fn one_look_serves_every_project_and_each_gets_its_own_results() {
     pause_over(&rig);
     assert_eq!(tick(&rig), 1);
     assert_eq!(rig.schedules()[0]["fires"], 1);
+}
+
+#[test]
+fn a_job_that_owes_results_is_asked_about_only_while_its_machine_may_be() {
+    let rig = rig();
+    cluster(&rig);
+    results(&rig, &["out/*.json"]);
+    // Each submission sees that the one before has ended, and fetches nothing.
+    let [one, two, last] = ["a.sh", "b.sh", "c.sh"].map(|name| {
+        let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", name]);
+        let id = id(&sent);
+        let run = run(&rig, &id);
+        let dir = Path::new(run["remote"]["directory"].as_str().unwrap()).join("out");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("r.json"), name).unwrap();
+        let job = run["remote"]["slurm"]["job"].as_str().unwrap();
+        set(&rig, job, 1, "COMPLETED");
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        id
+    });
+    assert!(rig.cli(&["attach", &last, "--forget"]).status.success());
+    let here = |id: &str| {
+        let run = run(&rig, id);
+        assert_eq!(run["status"], "succeeded");
+        let at = &run["remote"]["slurm"]["rows"][0]["submitted_at"];
+        let file = format!(".local/state/oms/remote/files/{id}-{at}.json");
+        rig.home.join(&file).exists() && rig.read(&file).contains("\"complete\"")
+    };
+    // Whether Slurm ran one again is asked first. Where that is not answered, a second
+    // login would tell no more.
+    pause_over(&rig);
+    rig.put("far.fail", AWAY);
+    assert_eq!((tick(&rig), tick(&rig)), (1, 0));
+    let (next, why) = followed(&rig, &one).unwrap();
+    assert!((1..=72).contains(&next.unwrap()) && why.contains("timed out"));
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
+    // The user turns the machine off while the results of the first one come.
+    pause_over(&rig);
+    rig.put("far.slow", "2");
+    let config = rig.read(".config/oms/config.toml");
+    let before = connections(&rig);
+    let mut slow = rig.command().args(["schedule", "tick"]).spawn().unwrap();
+    eventually("it fetches", || connections(&rig) == before + 2);
+    rig.config(&config.replacen("[machines.lab]", "[machines.lab]\nenabled = false", 1));
+    assert!(slow.wait().unwrap().success());
+    assert_eq!(connections(&rig), before + 2);
+    assert_eq!(here(&one) as u8 + here(&two) as u8, 1);
+    fs::remove_file(rig.home.join("far.slow")).unwrap();
+    rig.config(&config);
+    assert_eq!(tick(&rig), 2);
+    assert!(here(&one) && here(&two) && !timer(&rig).1);
 }
 
 #[test]
@@ -3758,6 +3824,8 @@ fn a_tick_finds_the_number_of_a_job_and_never_lets_it_go() {
     ended_ago(&rig, lost, 200);
     tick(&rig);
     assert_eq!(run(&rig, lost)["remote"]["slurm"]["held"], true);
+    let why = format!("on hold; `oms attach {lost}` cancels it, as you stopped it");
+    assert_eq!(followed(&rig, lost).unwrap(), (None, why));
     assert_eq!(
         (calls("sbatch"), calls("release"), calls("scancel")),
         (2, 0, 0)

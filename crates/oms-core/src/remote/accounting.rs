@@ -152,6 +152,14 @@ pub(super) fn gone(link: &Link<'_>, error: Failure) {
     cache::gave_up::<Found>(link.store, &shared(link), error);
 }
 
+/// What the last connection failed with, if it ended at `since` or later.
+pub(super) fn silent(link: &Link<'_>, since: i64) -> Option<Failure> {
+    let last = machines::last(link.store, link.name);
+    let last = last.filter(|l| l.at >= since && l.state != State::Available)?;
+    let why = last.detail.unwrap_or_else(|| "no answer".into());
+    Some(Failure::new(FailureKind::TransportError, why))
+}
+
 /// Seconds until this machine may be tried by somebody nobody waits for; 0 for now.
 pub(super) fn resting(link: &Link<'_>) -> i64 {
     let last = cache::peek::<Found>(link.store, &shared(link));

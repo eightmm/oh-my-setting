@@ -1417,7 +1417,7 @@ nobody asked for; its file time is when the last one was made. Its `provenance` 
 checkout, job, commit, dataset, command, intent, times and exit code, as the record may be pruned; nothing decides by it. With no Pi open `oms schedule tick` looks
 (`remote/recover.rs`, [Schedules](#schedules)), by the same `tend` as an open Pi: one look for all runs of a machine, then
 their results one after the other. In a tick it finds at most the number of an unclear submission, and releases, cancels
-and submits nothing. A look that got an answer without news of a run does not move `seen_at`. A fetched file is synced to disk before its rename, and
+and submits nothing. Where the state directory cannot be written, as on a full disk, a tick asks nobody, as it would ask again 30 seconds later. A look that got an answer without news of a run does not move `seen_at`. A fetched file is synced to disk before its rename, and
 its directory before the manifest says that it is here.
 
 ## State

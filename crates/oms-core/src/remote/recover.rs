@@ -198,8 +198,14 @@ fn due(
         ));
     }
     let numbered = record.numbered();
-    if record.live() && numbered && record.slurm.as_ref().is_some_and(|s| s.held) {
-        return Err(format!("on hold; `oms attach {id}` checks and releases it"));
+    if let Some(slurm) = record.slurm.as_ref().filter(|s| numbered && s.held)
+        && record.live()
+    {
+        let what = match slurm.stopping {
+            true => "cancels it, as you stopped it",
+            false => "checks and releases it",
+        };
+        return Err(format!("on hold; `oms attach {id}` {what}"));
     }
     let look = accounting::last_look(&link);
     let met = machines::last(store, name).filter(|l| l.state == State::Available);
@@ -245,9 +251,19 @@ pub fn next(store: &Store) -> Option<i64> {
 /// submits, releases or ends nothing. Dropped, it closes its connections.
 pub(crate) async fn recover(store: Store, cfg: Config) {
     let kept = store.clone();
-    let all = crate::blocking(move || Ok(followed(&kept))).await;
+    let all = crate::blocking(move || {
+        // An answer that cannot be kept, as on a full disk, is asked for again at each tick.
+        let room = kept.cache().join("room");
+        write_atomic(&room, &[0; 1 << 16])?;
+        std::fs::remove_file(room)?;
+        Ok(followed(&kept))
+    });
+    let all = match all.await {
+        Ok(all) => all,
+        Err(e) => return eprintln!("oms: no remote run is looked at: {}", e.message),
+    };
     let mut machines = BTreeMap::<String, (bool, Vec<String>)>::new();
-    let due = all.into_iter().flatten().filter(|f| f.next_secs == Some(0));
+    let due = all.into_iter().filter(|f| f.next_secs == Some(0));
     for Followed {
         id, machine, live, ..
     } in due

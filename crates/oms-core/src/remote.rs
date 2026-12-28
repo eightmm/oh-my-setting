@@ -994,13 +994,21 @@ async fn tend(
                 }
                 continue;
             }
+            // The settings may have changed during the transfer before this one.
+            let project = record.project.clone();
+            let retry = Link {
+                collection: Some((&project, cfg.results(&project))),
+                ..link
+            };
+            let asked = crate::now();
             // Nobody has seen its output for that.
-            match again(&link, &mut record, &mut |_| {}).await {
+            match again(&retry, &mut record, &mut |_| {}).await {
+                // Its machine did not answer that, so it is not asked for the files either.
+                Ok(false) if let Some(why) = accounting::silent(&link, asked) => {
+                    gone(&link, why);
+                    return Some(resting(&link));
+                }
                 Ok(sure) => {
-                    let retry = Link {
-                        collection: Some((&record.project, cfg.results(&record.project))),
-                        ..link
-                    };
                     if !unasked(&retry, &record, sure).await {
                         return Some(resting(&link));
                     }
