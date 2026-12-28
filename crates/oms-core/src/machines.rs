@@ -27,6 +27,8 @@ const MOST_DEVICES: usize = 10_000;
 /// Characters of a machine's or a job's line, and of the hardware in it.
 const LINE: usize = 400;
 const FACTS: usize = 160;
+/// And of why Tailscale says nothing.
+const WHY: usize = 200;
 /// Machines and jobs that [`text`] has lines for.
 const MACHINES: usize = 12;
 const WORKS: usize = 10;
@@ -177,6 +179,9 @@ pub struct Device {
     /// Unknown ownership is not evidence of permission. Never reuse it from a cache.
     #[serde(skip)]
     owned: bool,
+    /// Someone else's that no list shows. It can share a name and is never a machine.
+    #[serde(skip)]
+    hidden: bool,
 }
 
 impl Device {
@@ -205,6 +210,7 @@ impl Device {
             key_expiry: time(peer.key_expiry),
             expired: peer.expired,
             local,
+            hidden: peer.sharee_node == Some(true),
             foreign: !tagged && me.is_some() && peer.user.is_some() && peer.user != me,
             owned: !tagged
                 && peer.sharee_node != Some(true)
@@ -343,9 +349,10 @@ impl Tailnet {
     }
 }
 
-/// How a failed question is told, wherever it was asked.
+/// How a failed question is told, wherever it was asked. The client can be wordy, and a
+/// machine's line has more to say.
 pub fn silent(why: &str) -> String {
-    format!("Tailscale does not answer: {why}")
+    format!("Tailscale does not answer: {}", one_line(why, WHY))
 }
 
 /// What a daemon says of this computer alone.
@@ -576,7 +583,10 @@ fn seen(
     let known = device(store, name, wanted);
     if known.is_none()
         && net.backend == "Running"
-        && let Some(id) = net.find(wanted).and_then(|d| d.id.clone())
+        && let Some(id) = net
+            .find(wanted)
+            .filter(|d| !d.hidden)
+            .and_then(|d| d.id.clone())
         && let Ok(text) = serde_json::to_vec(&Met {
             wanted: wanted.clone(),
             id: id.clone(),
@@ -716,6 +726,7 @@ pub async fn required(store: &Store, name: &str, machine: &Machine) -> Result<()
         }
         let known = device(store, name, wanted);
         let device = net.meant(wanted, known.as_deref());
+        let device = device.filter(|d| !d.hidden);
         let device = device.ok_or_else(|| format!("Tailscale does not know `{wanted}`"))?;
         let ssh = ssh_settings(machine.host(name)).await;
         let ssh = ssh.ok_or("`ssh -G` does not say where it goes")?;

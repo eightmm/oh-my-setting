@@ -1053,6 +1053,11 @@ const OWN_SOCKET: &str = ".local/run/tailscale/tailscaled.sock";
 fn socket(rig: &Rig, name: &str) -> UnixListener {
     let path = rig.home.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
+    assert!(
+        path.as_os_str().len() < 108,
+        "TMPDIR is too long for a socket: {}",
+        path.display()
+    );
     let daemon = UnixListener::bind(rig.home.join("s")).unwrap();
     fs::rename(rig.home.join("s"), path).unwrap();
     daemon
@@ -1161,6 +1166,13 @@ fn every_reader_asks_one_daemon_and_no_other_stands_in_for_it() {
             assert!(!text.contains("someone@"), "{text}");
         }
     }
+
+    // However much the client says, a line has room for the rest of the machine.
+    let wordy = "#!/bin/sh\nprintf '%0500d\\n' 7 >&2\nexit 1";
+    rig.program("bin/tailscale", wordy);
+    rig.config(&format!("{machines}notes = \"mine\""));
+    rig.json(&["machines", "--discover"]);
+    assert!(line().ends_with("0…; mine"), "{}", line());
 }
 
 #[test]
@@ -1276,7 +1288,10 @@ fn a_machine_that_requires_tailscale_gets_nothing_new_without_it() {
     let rig = rig();
     rig.program("bin/tailscale", TAILSCALE);
     let settings = "[machines.lab]\nhost = \"lab.invalid\"\ntailscale = \"lab\"\n";
-    let required = format!("{settings}network_policy = \"tailscale_required\"\n");
+    let required = format!(
+        "{settings}network_policy = \"tailscale_required\"\nscheduler = \"slurm\"\n\
+         [machines.lab.submit]\nmax_gpus = 1\nmax_hours = 1\n"
+    );
     rig.config(&required);
     let lab = knows("nLab");
     let net = |net: &Value| rig.put("net.json", &net.to_string());
@@ -1332,6 +1347,10 @@ fn a_machine_that_requires_tailscale_gets_nothing_new_without_it() {
     refused("Tailscale does not know `lab`");
     with("/Peer/a/ID", json!("nNew"));
     refused("another device has its name in Tailscale now (nNew)");
+    let job = ["on", "lab", "--submit", "--", "--gpus=0", "job.sh"];
+    let no = rig.cli(&job);
+    assert!(err(&no).contains("nothing new is sent there"), "{no:?}");
+    assert_eq!((connections(&rig), runs()), (before, kept));
     // Hidden from every list, and still another one with that name.
     let mut twin = lab.clone();
     twin["Peer"]["b"] = json!({"ID": "nTheirs", "ShareeNode": true, "DNSName": "lab.t.example."});
@@ -1370,6 +1389,27 @@ fn a_machine_that_requires_tailscale_gets_nothing_new_without_it() {
         let done = on(&[]);
         assert_eq!(out(&done), "there\n", "{there}: {done:?}");
     }
+
+    // Someone else's device that no list shows is not taken for a machine at first sight.
+    rig.config(
+        &required
+            .replace("machines.lab", "machines.theirs")
+            .replace("\"lab\"", "\"theirs\""),
+    );
+    let mut hidden = lab.clone();
+    hidden["Peer"]["b"] =
+        json!({"ID": "nTheirs", "ShareeNode": true, "DNSName": "theirs.x.example."});
+    net(&hidden);
+    rig.put("far.config", "theirs.x.example");
+    let no = rig.cli(&["on", "theirs", "--", "true"]);
+    assert!(
+        err(&no).contains("Tailscale does not know `theirs`"),
+        "{no:?}"
+    );
+    assert_eq!(rig.read(".local/state/oms/machines/theirs.device"), "");
+    rig.config(&required);
+    rig.put("far.config", "lab.t.example");
+    net(&lab);
 
     // It went while the code was on its way: the command does not start.
     fs::write(rig.repo.join("a.txt"), "newer\n").unwrap();
