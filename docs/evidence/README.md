@@ -624,6 +624,18 @@ functional controls. Standard `route-bench.py` timing and `/proc` samples.
 A separate `strace -f -yy` run counts the named syscalls between RPCs;
 `records` is `openat` lines naming `run.json`. No provider calls.
 
+[Remote identity](remote-identity.jsonl) runs real binaries with the
+repository's fake SSH and Slurm scripts inside `bwrap --unshare-all`.
+Release `d00827bf819a` / `24496ea6077e`, debug `cac6f21937f7`. Two rounds
+in opposite orders. Start one two-minute fake job, GPU limit zero, two
+jobs allowed. Count only the second command: same, different, wrong outer
+or nested ID, truncated file, missing file with directory kept, restored
+file, or wrong outer ID with `--again`. `untouched` compares the first
+record byte for byte. A legitimate second job can refresh the first job's
+scheduler observation: we checked both IDs, job number, command and no
+cancellation in that case. A preliminary trial stopped on that refresh;
+its three duplicate rows are not part of this matrix. No real job or SSH.
+
 ## Hub refresh under activity
 
 [Hub notices](hub-notices.jsonl) and [list syscalls](hub-files.jsonl).

@@ -1419,7 +1419,13 @@ look per machine (`cache.rs`).
 (appended), `result.md`, `transcript.txt` and `change.patch`. The ID in the record
 and in any embedded remote observation must match the directory. A misplaced record
 is unreadable, not absent: scans skip it, recovery reports it and remote refresh
-leaves it alone. The 200 runs that ended last stay, and
+leaves it alone. A display can skip an unreadable remote record. A new Slurm
+submission or release cannot: it could be an outstanding job on that machine.
+Until the right record is readable this can block even other machines. An explicit
+stop of a different, confirmed job still works. A prior `.read` receipt alone
+cannot release a copy while the run directory remains.
+
+The 200 runs that ended last stay, and
 apart from them the last 200 commands started elsewhere (none that still runs is dropped, and one whose named
 results are still to come only when 1,000 are kept). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless

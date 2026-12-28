@@ -2990,6 +2990,28 @@ controls included replacement at equal size and mtime, permissions, damage,
 repair, deletion and reuse. The unit test also rejects trailing garbage
 after an exactly 8 KiB valid prefix.
 
+### A missing observation is not free capacity
+
+The identity fix above also exposed a regression: a list that skipped an
+unreadable job was used to decide that another submission would fit. Its
+old `.read` receipt could separately mark the source copy safe to reuse.
+Both reproduced in tests. At `cac6f21937f7` the submit and release paths
+require a readable inventory. A receipt alone now needs evidence that the
+run directory was removed. Storage and launch also reuse the records just
+read for that decision, not another directory scan. Release checks again.
+
+[48 network-isolated fake Slurm trials](evidence/remote-identity.jsonl)
+compared three builds. On ten damaged cases per build, extra submissions /
+releases were 6 / 4 at `d00827bf819a`, 10 / 10 at `24496ea6077e`, and
+**0 / 0** after the fix. All ten final refusals made zero calls to fake SSH
+and left the evidence untouched. All builds allowed both different-job
+controls and refused all four duplicates with healthy or repaired records.
+A separate restart test kept a job on hold, released it after repair and
+still honored an explicit stop during damage. This checks local decisions,
+not a real cluster. A controller cannot count jobs that left no record or
+whose entire directory disappeared. It also cannot assign a broken record
+to a machine reliably: submissions elsewhere can be blocked until repair.
+
 ## Idle agent and collection queries (2026-12-27)
 
 New reference `f65c351f05a9`, distinct from the December 26 comparison.
