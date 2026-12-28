@@ -165,7 +165,7 @@ impl<'a> Link<'a> {
         self.same_device(record) && moved(self, record).is_none()
     }
 
-    fn same_device(&self, record: &super::Record) -> bool {
+    pub(super) fn same_device(&self, record: &super::Record) -> bool {
         let Some(then) = record.device.as_ref() else {
             return true;
         };

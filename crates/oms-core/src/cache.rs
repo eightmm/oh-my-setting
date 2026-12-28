@@ -49,6 +49,10 @@ impl<T> Reading<T> {
         let spread = self.tried_at.rem_euclid(self.wait() / 5 + 1);
         ((self.pause(millis()) + spread).max(0) + 999) / 1000
     }
+    /// How many attempts in a row gave nothing.
+    pub(crate) fn failures(&self) -> u32 {
+        self.failures
+    }
     /// How long ago the attempt that gave `value` began.
     pub fn tried_ago(&self) -> Duration {
         Duration::from_millis((millis() - self.tried_at).max(0) as u64)

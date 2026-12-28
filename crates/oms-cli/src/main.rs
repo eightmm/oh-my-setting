@@ -6,7 +6,7 @@ use oms_core::{
     projects,
     provider::{Auth, Billing, State, Status},
     quota::Overage,
-    rpc,
+    remote, rpc,
     runs::Manager,
     schedule, scrub,
     store::{PAGE, PART, Store},
@@ -606,6 +606,65 @@ async fn interruptible(work: impl Future<Output = Result<ExitCode>>) -> Result<E
     }
 }
 
+/// How long systemd gets to answer, and how often a command looks whether it has left
+/// something for the timer.
+const LEFT: Duration = Duration::from_secs(5);
+
+/// `work`, and the timer for what then still runs elsewhere or has results to bring.
+async fn followed(work: impl Future<Output = Result<ExitCode>>) -> Result<ExitCode> {
+    // Early too, as a command may be killed later. It goes on meanwhile.
+    let asking = std::cell::Cell::new(false);
+    let early = async {
+        tokio::time::sleep(LEFT).await;
+        while waits().await.is_none() {
+            tokio::time::sleep(LEFT).await;
+        }
+        asking.set(true);
+        rearm().await;
+        asking.set(false);
+        std::future::pending::<()>().await
+    };
+    let done = tokio::select! {
+        done = work => done,
+        () = early => unreachable!("it never ends"),
+    };
+    if let Some(id) = waits().await {
+        let silent = "systemd did not answer yet";
+        let why = match asking.get() {
+            // That request goes on without this process.
+            true => Some(silent.into()),
+            false => {
+                let armed = tokio::time::timeout(LEFT, rearm()).await;
+                armed.unwrap_or_else(|_| Some(silent.into()))
+            }
+        };
+        if let Some(why) = why {
+            eprintln!(
+                "[no timer follows what runs there ({why}); an open Pi or `oms attach {id}` does]"
+            );
+        }
+    }
+    done
+}
+
+/// The first remote run that somebody has to look at later.
+async fn waits() -> Option<String> {
+    let first = tokio::task::spawn_blocking(|| {
+        let store = Store::open(&Paths::from_env().ok()?.state).ok()?;
+        let mut all = remote::followed(&store).into_iter();
+        Some(all.find(|f| f.next_secs.is_some())?.id)
+    });
+    first.await.ok()?
+}
+
+async fn rearm() -> Option<String> {
+    let arm = tokio::task::spawn_blocking(|| {
+        let store = Store::open(&Paths::from_env().ok()?.state).ok()?;
+        schedule::rearm(&store)
+    });
+    arm.await.ok()?
+}
+
 async fn run(command: Command, json: bool) -> Result<ExitCode> {
     let show = |value: serde_json::Value| say!("{value:#}");
     match command {
@@ -689,9 +748,10 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
             days,
         } => return usage(json, by, days, request),
         // Dropped, it closes the connection. What runs there goes on.
-        Command::On { .. } | Command::Attach { .. } | Command::Machines { .. } => {
-            return interruptible(on::run(command, json)).await;
+        Command::On { .. } | Command::Attach { .. } => {
+            return followed(interruptible(on::run(command, json))).await;
         }
+        Command::Machines { .. } => return interruptible(on::run(command, json)).await,
         Command::Status { .. } | Command::Doctor { .. } => {
             let deep = match command {
                 Command::Doctor { deep } => Some(deep),
@@ -1545,10 +1605,17 @@ async fn later(what: Option<Later>) -> Result<ExitCode> {
         }
         Some(Later::Restore { identity }) => schedule::restore(&store, &identity)?,
         Some(Later::Tick) => {
-            // With nothing due it ends here, before any config or login is read.
+            // With nothing due it ends here, before any login is read, and of the settings
+            // no more than the machines while a remote run is followed.
             if schedule::quiet(&schedule::load(&store)?, now) {
-                schedule::settled(&store);
-                return Ok(ExitCode::SUCCESS);
+                match remote::next(&store) {
+                    Some(0) => {}
+                    Some(_) => return Ok(ExitCode::SUCCESS),
+                    None => {
+                        schedule::settled(&store);
+                        return Ok(ExitCode::SUCCESS);
+                    }
+                }
             }
             let (tx, mut rx) = tokio::sync::mpsc::channel(256);
             tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -1575,7 +1642,11 @@ async fn later(what: Option<Later>) -> Result<ExitCode> {
             let all = schedule::load(&store)?;
             say!(
                 "{:#}",
-                json!({"schedules": all, "timer": schedule::timer(&store)})
+                json!({
+                    "schedules": all,
+                    "remote": remote::followed(&store),
+                    "timer": schedule::timer(&store),
+                })
             );
         }
     }

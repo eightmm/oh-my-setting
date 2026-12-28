@@ -141,7 +141,8 @@ machine that does not know it would call it lost: it keeps its last state, and `
 `--stop` and `--get` say what to restore. This holds also when only the `ssh` alias of
 the same machine was renamed. Once a run has ended, `attach ID` fetches what is still
 owed from the new place. OMS does not see that an alias in `~/.ssh/config` now leads
-elsewhere; `tailscale` names the device itself. Runs started by an OMS without this
+elsewhere; `tailscale` names the device itself. Which edits also stop
+the timer from looking is under [When nobody looks](#when-nobody-looks). Runs started by an OMS without this
 check are protected once you `attach` them.
 
 If status fails, the HUD labels previously seen live jobs `saved only` and retries.
@@ -278,8 +279,8 @@ where Git is available at both ends its checksum must be that of the file there,
 files larger than 200 MiB. A size-only transfer stays labelled as such. A file that came is not sent again and never
 replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
 directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
-the files that match come by themselves once a run has ended: when `on` or `attach` follows it, and also when an open Pi
-or the agent looks and finds it ended. What did not come then is tried again within 30 days of that end: after five minutes, then after twice as long each
+the files that match come by themselves once a run has ended: when `on` or `attach` follows it, when an open Pi
+or the agent looks and finds it ended, and else by [the timer](#when-nobody-looks). What did not come then is tried again within 30 days of that end: after five minutes, then after twice as long each
 time, until the machine has answered nine tries, 21 hours in all. `attach ID` begins them anew. A machine that does not
 answer uses up no try. It is left alone for one minute, then for longer each time up to 15 (and up to a fifth more, so
 that not everyone comes back at once), and for an hour after it refused the login; then one connection asks again, whatever
@@ -362,7 +363,44 @@ resuming. If they cannot be reconciled, leave submission blocked.
 
 **A broken connection is not a failure.** A command goes on there without the connection, and
 `on` and `attach` take up the output where it stopped. If nobody can tell how something stands, OMS says
-that. It never starts it again, here or on another machine.
+that. It never starts it again, here or on another machine. On Linux a timer keeps looking after you left.
+
+### When nobody looks
+
+On Linux with a systemd user manager, `oms on`, `oms attach` and an open Pi start a timer for
+as long as something that you started or attached still runs elsewhere or has results to bring.
+It is the one that [schedules](architecture.md#schedules) use. It asks each machine for all of
+its runs at once, every two minutes, and then fetches their results one after the other.
+It only looks and fetches: it starts, releases, cancels and ends nothing, and asks no model. A
+job that stayed on hold waits for an open Pi or `oms attach ID`. While a client follows a
+command, the timer leaves it to that client. When nothing is left the timer stops by itself.
+
+```bash
+oms schedule                              # `remote`: each run, when it is asked for next, or why not; `timer`: its unit
+systemctl --user list-timers 'oms-v2-*'   # the same from systemd
+```
+
+To end it:
+
+- for a run: `oms attach ID --forget`. That drops its record and gives up results that did
+  not come. What runs there goes on.
+- for a machine: `enabled = false`. Enabling it again follows its runs again.
+- for now: `systemctl --user stop UNIT.timer`, with the unit that `oms schedule` names. The next
+  `on`, `attach` or open Pi starts it again while something waits.
+
+Nobody asks for a run once the machine's `host`, `root` or `setup` or the project's result
+rules are others than when you started or attached it, until you restore them or attach it
+again. Other edits, also to `until`, change nothing about it. A run is given up when its machine answers
+for seven days after its last news without knowing it, or does not answer 700 times in a row,
+about eight days. Its state stays as it was last seen, and `attach` follows it again. Runs of an OMS without
+this timer are followed once you attach them.
+
+The timer ends at a reboot, and at logout unless you linger. The next `on`, `attach` or Pi starts it again;
+`oms schedule startup` does so at login, or at boot if you linger; at boot only a key that works
+without your login's agent is of use. It logs in with the key agent of when it was started, and
+never asks: a key that wants a password, a touch or a confirmation needs an agent that holds
+it. Without systemd `on` and `attach` say that no timer runs; then an open Pi or `attach`
+brings the results.
 
 ## Slurm
 

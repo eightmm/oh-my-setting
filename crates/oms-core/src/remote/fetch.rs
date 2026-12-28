@@ -813,18 +813,10 @@ pub(super) fn tried(store: &Store, record: &Record, before: u32) {
     }
 }
 
-pub(super) fn owed(store: &Store, record: &Record) -> Option<i64> {
-    retry_in(store, record).filter(|&delay| delay > 0 || remaining(store, record) > 0)
-}
-
-/// Share only the preflight of one project's plain SSH retries. named()
+/// Which of these runs there is room for: the preflight of one project's plain SSH retries. named()
 /// rechecks under both locks. The sender counts its own partial bytes, so
 /// credit just those directories, never a different Slurm submission.
-pub(super) fn capacity(
-    store: &Store,
-    place: &str,
-    due: &[String],
-) -> impl Fn(&str) -> bool + use<> {
+pub(super) fn capacity(store: &Store, place: &str, due: &[String]) -> BTreeSet<String> {
     let root = home(store);
     let mut own: BTreeMap<_, u64> = due.iter().map(|id| (root.join(id), 0)).collect();
     let used = inventory(store, Some(place), None, |path, size| {
@@ -833,13 +825,14 @@ pub(super) fn capacity(
         }
     })
     .bytes;
-    move |id| {
+    let room = |id: &&String| {
         used < MOST_KEPT
             || (used != u64::MAX
                 && own
                     .get(&root.join(id))
                     .is_some_and(|n| used.saturating_sub(*n) < MOST_KEPT))
-    }
+    };
+    due.iter().filter(room).cloned().collect()
 }
 
 /// One fetch of a run at a time. A display's look may have begun one just now.
@@ -940,7 +933,7 @@ fn inventory(
     all
 }
 
-fn remaining(store: &Store, record: &Record) -> u64 {
+pub(super) fn remaining(store: &Store, record: &Record) -> u64 {
     MOST_KEPT.saturating_sub(
         inventory(
             store,

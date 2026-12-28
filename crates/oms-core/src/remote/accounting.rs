@@ -49,6 +49,21 @@ pub(super) async fn turn(store: &Store, machine: &str) -> Result<File> {
     }
 }
 
+/// Finds the number of a job whose submission had no answer.
+async fn number(
+    link: &Link<'_>,
+    record: &mut Record,
+    patience: Duration,
+    on: &mut (dyn FnMut(Event) + Send),
+) -> Result<()> {
+    if record.numbered() {
+        return Ok(());
+    }
+    let done = follow(link, record, None, patience, on).await;
+    save(link.store, record)?;
+    done
+}
+
 /// Ends what a submission began: finds the job's number, then lets the job go or
 /// cancels it. `turned` is the turn of whoever has it already.
 pub(super) async fn settle(
@@ -59,11 +74,7 @@ pub(super) async fn settle(
     cwd: Option<&Path>,
     on: &mut (dyn FnMut(Event) + Send),
 ) -> Result<()> {
-    if record.slurm.as_ref().is_some_and(|s| s.job.is_none()) {
-        let done = follow(link, record, None, patience, on).await;
-        save(link.store, record)?;
-        done?;
-    }
+    number(link, record, patience, on).await?;
     if !record.live() || !record.slurm.as_ref().is_some_and(|s| s.held) {
         return Ok(());
     }
@@ -76,20 +87,21 @@ pub(super) async fn settle(
     vet(link, record, limits, cwd).await
 }
 
-/// Settles the submission that waits longest for it, one a look, where a process ended
-/// before it had: the user asked for that job. Only while no start is under way, and by
-/// what the files say now: this process may have read them long ago.
-pub(super) async fn resume(link: &Link<'_>, place: &str, cwd: &Path, age: i64) {
+/// Settles the submission among these runs that waits longest for it, one a look, where a
+/// process ended before it had: the user asked for that job. Only while no start is under
+/// way, and by what the files say now: this process may have read them long ago. Without the
+/// directory `cwd` of its project nobody is there, and this only finds its number: whether
+/// it may be let go is not to be told then, so it stays on hold.
+pub(super) async fn resume(link: &Link<'_>, ids: &[String], cwd: Option<&Path>, age: i64) {
     let (store, name) = (link.store, link.name);
     let Ok(Some(turn)) = try_turn(store, name) else {
         return;
     };
     let before = crate::now() - age;
-    let left = records(store).into_iter().filter(|r| {
-        let open = |s: &super::Submitted| s.job.is_none() || s.held;
-        r.live()
-            && (r.machine == name && r.place == place && r.seen_at < before)
-            && r.slurm.as_ref().is_some_and(open)
+    let left = ids.iter().filter_map(|id| load(store, id).ok());
+    let left = left.filter(|r| {
+        let held = || r.slurm.as_ref().is_some_and(|s| s.held);
+        r.live() && r.seen_at <= before && (!r.numbered() || cwd.is_some() && held())
     });
     let Some(mut record) = left.min_by_key(|r| r.seen_at) else {
         return;
@@ -97,10 +109,17 @@ pub(super) async fn resume(link: &Link<'_>, place: &str, cwd: &Path, age: i64) {
     let Ok(cfg) = Paths::from_env().and_then(|paths| Config::for_machines(&paths)) else {
         return;
     };
-    let barred = Project::load(cwd).map_or(true, |project| project.bars(name));
-    let machine = machines::allowed(&cfg, name, barred).ok();
+    let machine = match cwd {
+        Some(cwd) => {
+            let barred = Project::load(cwd).map_or(true, |project| project.bars(name));
+            let machine = machines::allowed(&cfg, name, barred).ok();
+            machine.filter(|m| m.submit.is_some())
+        }
+        // One whose use is over is still looked at.
+        None => cfg.machines.get(name).filter(|m| m.enabled),
+    };
     // A revocation still counts, but a later grant cannot authorize this look.
-    if machine != Some(link.machine) || link.machine.submit.is_none() || !link.holds(&record) {
+    if machine != Some(link.machine) || !link.holds(&record) {
         return;
     }
     // A machine that failed a moment ago is left alone, as by the look itself.
@@ -109,14 +128,13 @@ pub(super) async fn resume(link: &Link<'_>, place: &str, cwd: &Path, age: i64) {
         return;
     }
     let mut quiet = |_: Event| {};
-    let done = settle(
-        link,
-        &mut record,
-        Duration::ZERO,
-        Some(turn),
-        Some(cwd),
-        &mut quiet,
-    );
+    let done = async {
+        let once = Duration::ZERO;
+        match cwd {
+            Some(_) => settle(link, &mut record, once, Some(turn), cwd, &mut quiet).await,
+            None => number(link, &mut record, once, &mut quiet).await,
+        }
+    };
     // What it did not come to, the next look does. A machine that did not answer is left
     // alone for longer each time, as by the look.
     let error = match tokio::time::timeout(BRIEF, done).await {
@@ -141,6 +159,29 @@ pub(super) fn resting(link: &Link<'_>) -> i64 {
         .filter(|l| l.state == State::LoginRequired)
         .map_or(0, |l| l.at + REFUSED - crate::now());
     last.map_or(0, |r| r.rest()).max(refused).max(0)
+}
+
+/// How the looks at a machine went.
+pub(super) struct Looked {
+    pub failures: u32,
+    /// When the newest began, in milliseconds.
+    pub tried_at: i64,
+    /// When it was answered, if the newest was; else 0.
+    pub answered_at: i64,
+    pub error: Option<String>,
+}
+
+pub(super) fn last_look(link: &Link<'_>) -> Looked {
+    let last = cache::peek::<Found>(link.store, &shared(link));
+    let answered = last.as_ref().filter(|r| r.error.is_none());
+    Looked {
+        failures: last.as_ref().map_or(0, Reading::failures),
+        tried_at: last.as_ref().map_or(0, |r| r.tried_at),
+        answered_at: answered.map_or(0, |r| r.observed_at),
+        error: last
+            .as_ref()
+            .and_then(|r| Some(r.error.as_ref()?.message.clone())),
+    }
 }
 
 /// Looks for the schedules that wait for the end of these runs, at each machine once and side
@@ -227,14 +268,7 @@ async fn refresh(store: &Store, cfg: &Config, runs: &[String], patience: Duratio
             let machine = machines::known(cfg, &name).ok().filter(|m| m.enabled)?;
             let (store, machine) = (store.clone(), machine.clone());
             Some(tokio::spawn(async move {
-                let link = Link::new(&store, &name, &machine);
-                let look = look(&link, false, age);
-                if tokio::time::timeout(LONG, look).await.is_err() {
-                    gone(
-                        &link,
-                        Failure::new(FailureKind::Timeout, "no answer in time"),
-                    );
-                }
+                brief(&Link::new(&store, &name, &machine), age).await;
             }))
         });
     let looks: Vec<_> = looks.collect();
@@ -244,33 +278,42 @@ async fn refresh(store: &Store, cfg: &Config, runs: &[String], patience: Duratio
     }
 }
 
+/// A look that nobody waits for: one that takes too long counts as no answer.
+pub(super) async fn brief(link: &Link<'_>, age: i64) -> Option<Reading<Found>> {
+    match tokio::time::timeout(LONG, look(link, false, age)).await {
+        Ok(reading) => reading.ok(),
+        Err(_) => {
+            let late = Failure::new(FailureKind::Timeout, "no answer in time");
+            gone(link, late);
+            None
+        }
+    }
+}
+
 /// Strict one-shot conditions must not rely on a successful submission that
 /// Slurm has already requeued. Ask once per machine, outside the schedule lock. Unless
 /// somebody `asked`, a machine that did not answer is left alone, as by a look.
 pub(crate) async fn confirmed(
-    manager: &Manager,
+    store: &Store,
     cfg: &Config,
-    watched: std::collections::BTreeMap<String, bool>,
+    watched: BTreeSet<String>,
     asked: bool,
     patience: Duration,
 ) -> std::collections::HashMap<String, i64> {
-    let store = &manager.store;
     let mut machines = std::collections::BTreeMap::new();
-    for (id, artifacts) in watched {
+    for id in watched {
         if let Ok(record) = load(store, &id)
             && !record.live()
+            && record.slurm.as_ref().is_some_and(|s| s.job.is_some())
         {
-            let rules = cfg.results(&record.project);
-            let collection = (artifacts && rules == manager.cfg.results(&record.project))
-                .then(|| rules.cloned());
             machines
                 .entry(record.machine.clone())
                 .or_insert_with(Vec::new)
-                .push((record, collection));
+                .push(record);
         }
     }
     let mut set = tokio::task::JoinSet::new();
-    for (name, records) in machines {
+    for (name, mut records) in machines {
         let Some(machine) = cfg.machines.get(&name).filter(|m| m.enabled).cloned() else {
             continue;
         };
@@ -278,72 +321,47 @@ pub(crate) async fn confirmed(
         set.spawn(async move {
             let mut confirmed = Vec::new();
             let link = Link::new(&store, &name, &machine);
-            if !asked && resting(&link) > 0 {
+            records.retain(|r| link.holds(r));
+            if records.is_empty() || !asked && resting(&link) > 0 {
                 return confirmed;
             }
             let jobs = records
                 .iter()
-                .filter(|(r, _)| link.holds(r))
-                .filter_map(|(r, _)| r.slurm.as_ref()?.job.as_deref())
+                .filter_map(|r| r.slurm.as_ref()?.job.as_deref())
                 .collect::<Vec<_>>()
                 .join(" ");
-            let latest = if jobs.is_empty() {
-                None
-            } else {
-                match ask(&link, "", "", &jobs, "1").await {
-                    Ok(found) => Some(found).filter(|f| !f.blind),
-                    Err(e) => {
-                        let away = [FailureKind::TransportError, FailureKind::Timeout];
-                        if !asked && away.contains(&e.kind) {
-                            gone(&link, e);
-                            return confirmed;
-                        }
-                        None
+            let reading = match ask(&link, "", "", &jobs, "1").await {
+                Ok(found) if !found.blind => found,
+                Ok(_) => return confirmed,
+                Err(e) => {
+                    let away = [FailureKind::TransportError, FailureKind::Timeout];
+                    if !asked && away.contains(&e.kind) {
+                        gone(&link, e);
                     }
+                    return confirmed;
                 }
             };
-            let mut answers = true;
-            for (mut r, collect) in records {
-                if !link.holds(&r) {
+            for mut r in records {
+                let before = r.attempt();
+                if !reading.jobs.iter().any(|j| r.owns(j)) || !learn(&mut r, &reading) {
                     continue;
                 }
-                if r.slurm.is_some() {
-                    let Some(reading) = latest.as_ref() else {
-                        continue;
-                    };
-                    let before = r.attempt();
-                    if !reading.jobs.iter().any(|j| r.owns(j)) || !learn(&mut r, reading) {
-                        continue;
+                if before != r.attempt() || r.live() {
+                    r.seen_at = crate::now();
+                    if save(&store, &r).is_ok() {
+                        unread(&store, &r.id);
                     }
-                    if before != r.attempt() || r.live() {
-                        r.seen_at = crate::now();
-                        if save(&store, &r).is_ok() {
-                            unread(&store, &r.id);
-                        }
-                        continue;
-                    }
-                    let Some(attempt) = r.attempt() else { continue };
-                    let Ok(stored) = load(&store, &r.id) else {
-                        continue;
-                    };
-                    if stored.progress != r.progress
-                        || stored.cancelled != r.cancelled
-                        || stored.attempt() != Some(attempt)
-                    {
-                        continue;
-                    }
-                    confirmed.push((r.id.clone(), attempt));
+                    continue;
                 }
-                if let Some(rules) = collect
-                    && answers
-                    && r.progress == Progress::Ended(0)
-                    && super::fetch::owed(&store, &r) == Some(0)
+                let Some(attempt) = r.attempt() else { continue };
+                let Ok(stored) = load(&store, &r.id) else {
+                    continue;
+                };
+                if stored.progress == r.progress
+                    && stored.cancelled == r.cancelled
+                    && stored.attempt() == Some(attempt)
                 {
-                    let retry = Link {
-                        collection: Some((&r.project, rules.as_ref())),
-                        ..link
-                    };
-                    answers = super::unasked(&retry, &r, true).await;
+                    confirmed.push((r.id.clone(), attempt));
                 }
             }
             confirmed
@@ -691,8 +709,13 @@ pub(super) async fn look(link: &Link<'_>, now: bool, age: i64) -> Result<Reading
         for mut record in
             live().filter(|r| r.seen_at < asked || (r.seen_at == asked && queried.contains(&r.id)))
         {
+            // Accounting that does not answer has not seen a job that left the queue.
+            let known =
+                record.slurm.is_none() || !found.blind || found.jobs.iter().any(|j| record.owns(j));
             if learn(&mut record, found) {
-                record.seen_at = reading.observed_at;
+                if known {
+                    record.seen_at = reading.observed_at;
+                }
                 save(link.store, &record)?;
             }
         }

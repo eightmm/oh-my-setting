@@ -58,7 +58,8 @@ applies the request under lock. `goal/evidence.rs` ties a run to the goal;
 
 For scheduled work, `schedule/clock.rs` computes times, `dispatch.rs` claims
 work and `timer.rs` starts detached ticks. For remote work, `remote/transport.rs`
-handles SSH, `accounting.rs` matches Slurm jobs and `records.rs` persists them.
+handles SSH, `accounting.rs` matches Slurm jobs, `records.rs` persists them and
+`recover.rs` says which are followed while no Pi is open.
 
 **Add a provider:** one file in `provider/` with `command`, `events` and `probe`,
 one variant in `provider::Kind`, a captured stream, and a branch in the fake.

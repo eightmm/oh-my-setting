@@ -8,7 +8,7 @@ use crate::{
     types::{Action, Failure, Result, RunStatus},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -93,7 +93,7 @@ pub(super) async fn read(
     let Ok(cfg) = manager.recovery_config() else {
         return Readings::default();
     };
-    let mut jobs = BTreeMap::new();
+    let mut jobs = BTreeSet::new();
     readings.children.retain(|id, child| {
         let Ok(r) = remote::load(&manager.store, child) else {
             return false;
@@ -104,12 +104,13 @@ pub(super) async fn read(
             return false;
         }
         if r.slurm.is_some() && !r.live() {
-            jobs.insert(child.clone(), false);
+            jobs.insert(child.clone());
         }
         true
     });
     if !jobs.is_empty() {
-        readings.confirmed = remote::confirmed(manager, &cfg, jobs, true, remote::SOON).await;
+        readings.confirmed =
+            remote::confirmed(&manager.store, &cfg, jobs, true, remote::SOON).await;
     }
     readings
 }
