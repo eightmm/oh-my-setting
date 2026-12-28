@@ -70,7 +70,7 @@ const directTest = (command: string) => /^node[ \t]+--test(?:[ \t]+[\w./][\w./-]
 
 // A zero exit alone includes an empty suite. Require Node's spec footer.
 function passedTests(text: unknown) {
-	const footer = typeof text === "string" && /(?:^|\n)ℹ tests ([1-9]\d{0,8})\nℹ suites \d+\nℹ pass \1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms [\d.]+\s*$/.exec(text);
+	const footer = typeof text === "string" && /(?:^|\n)ℹ tests ([1-9]\d{0,8})\nℹ suites \d+\nℹ pass \1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms \d+(?:\.\d+)?\s*$/.exec(text);
 	return footer ? Number(footer[1]) : null;
 }
 
@@ -118,6 +118,7 @@ export class Trial {
 		requestedMs: number; kind: "test" | "forecast"; full: boolean; digest: string | null; returnedMs?: number; id?: string; foregroundExit?: number; refused?: boolean;
 	}>();
 	otherTestMentions = 0;
+	readonly testForms = { background: 0, pipe: 0, compound: 0, redirect: 0, other: 0 };
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
 	private readonly cancellations = new Map<string, number>();
@@ -234,7 +235,14 @@ export class Trial {
 				}
 				if (test && !background && typeof event.toolCallId === "string") {
 					this.testing.set(event.toolCallId, {reply: this.requests, startedMs: ms, full: rootSuite(args.command)});
-				} else if (/\bnode\s+--test\b/.test(args.command)) this.otherTestMentions++;
+				} else if (/\bnode\s+--test\b/.test(args.command)) {
+					// Syntax hints only: not shell parsing, a launch or a test result.
+					this.otherTestMentions++;
+					const cmd = args.command.trim();
+					const form = background ? "background" : /&&|\|\||[;\n]/.test(cmd) ? "compound" : cmd.includes("|") ? "pipe"
+						: /[<>]/.test(cmd) ? "redirect" : "other";
+					this.testForms[form]++;
+				}
 			}
 			if (toolName === "read" && typeof args?.path === "string") {
 				const path = hash(args.path);
@@ -361,9 +369,15 @@ export class Trial {
 			const seen = j.foregroundExit === 0 ? j.returnedMs : j.receipt?.ms;
 			return j.refused || (last && seen !== undefined && seen < last.startedMs);
 		});
+		// A red or indeterminate subset on this tree is conflicting evidence,
+		// even if another subset later passes. Only a fresh full run clears it.
+		const unconfirmed = this.testing.size ? "unfinished" : !clear ? "background" : !last ? "no_full_run"
+			: last.exit === null ? "unknown_exit" : last.exit !== 0 ? "nonzero_exit" : !last.passed ? "missing_pass_count"
+			: last.sameTree === null ? "unknown_tree" : !last.sameTree ? "changed_tree"
+			: this.checks.some(c => c.ms >= last.startedMs && c.failed !== false) ? "conflicting_check" : null;
 		return {
 			full, backgroundRequests: background.length, background, unfinished: this.testing.size,
-			verifiedMs: clear && !this.testing.size && last?.passed && last.sameTree ? last.endedMs : null,
+			unconfirmed, verifiedMs: !unconfirmed && last ? last.endedMs : null,
 		};
 	}
 	incidents() { return this.seenFailure.entries(); }
@@ -605,7 +619,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			missingReplies: t.requests - t.reported, main, total, accounting: ledger,
 			repeatedReads: t.repeatedReads, sameReadResults: t.sameReadResults, sameReadBytes: t.sameReadBytes,
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
-			...(["v05", "v06", "v07", "v08"].includes(task.id) ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, incidentLines: Object.fromEntries(t.incidents())} : {}),
+			...(quality.suiteRequired ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, testForms: t.testForms, incidentLines: Object.fromEntries(t.incidents())} : {}),
 			firstIncidentMs: t.firstEvidenceMs(),
 			...(quality.explanation ? { answerDigest: hash(t.answer) } : {}),
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
