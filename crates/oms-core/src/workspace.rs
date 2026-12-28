@@ -509,20 +509,39 @@ fn private_edit(name: &str) -> bool {
 /// For remote history only: new private files and ordinary private edits
 /// leave HEAD intact there. Locally the edits count. Never infer this from
 /// a deletion (even with a replacement), conflict, gitlink or rename.
-pub(crate) fn unchanged_there(status: &str) -> bool {
-    status.lines().all(|line| {
+pub(crate) async fn unchanged_there(cwd: &Path, head: &str, status: &str) -> bool {
+    let mut added = Vec::new();
+    for line in status.lines().filter(|s| !s.starts_with("# ")) {
         if let Some(name) = line.strip_prefix("? ") {
-            return private(name);
+            let path = unquote(name);
+            let Some(name) = path.to_str() else {
+                return false;
+            };
+            if added.len() == 32 || name.contains('/') || !is_private(name) {
+                return false;
+            }
+            added.push(format!(":(literal){name}"));
+            continue;
         }
         let mut parts = line.splitn(9, ' ');
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some("#"), _, _) => true,
-            (Some("1"), Some(".M" | "M." | "MM"), Some("N...")) => {
-                parts.nth(5).is_some_and(private_edit)
-            }
-            _ => false,
+        if !matches!(
+            (parts.next(), parts.next(), parts.next()),
+            (Some("1"), Some(".M" | "M." | "MM"), Some("N..."))
+        ) || !parts.nth(5).is_some_and(private_edit)
+        {
+            return false;
         }
-    })
+    }
+    // A private file can replace a sparse directory. Dropping the file
+    // doesn't undo those deletions. Only check literal root entries.
+    if added.is_empty() {
+        return true;
+    }
+    let mut args = vec!["ls-tree", "--full-tree", head, "--"];
+    args.extend(added.iter().map(String::as_str));
+    git(cwd, &args, &[])
+        .await
+        .is_ok_and(|found| found.is_empty())
 }
 
 /// Compare exactly the trees we would use locally and remotely, without
@@ -642,6 +661,8 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
 /// Never use these observations to send code, admit work or apply a patch.
 pub(crate) async fn history_status(cwd: &Path) -> Result<(String, String)> {
     let args = [
+        "-c",
+        "status.relativePaths=false",
         "status",
         "--porcelain=v2",
         "--no-renames",
@@ -667,15 +688,17 @@ pub(crate) async fn history_tree(cwd: &Path, head: &str) -> Result<(String, Stri
         &[],
     )
     .await?;
-    let mut lines = seen.lines();
+    // Only the first two records are line-oriented. A directory can
+    // itself contain a newline.
+    let mut lines = seen.splitn(3, '\n');
     let tree = lines.next().unwrap_or_default();
     if tree.is_empty() || lines.next() != Some(head) {
         return Err(Failure::invalid(
             "HEAD changed during the history query; retry",
         ));
     }
-    let prefix = lines.next().unwrap_or_default();
-    if lines.next().is_some() || (!prefix.is_empty() && !prefix.ends_with('/')) {
+    let prefix = lines.next().unwrap_or_default().trim_end_matches('\n');
+    if !prefix.is_empty() && !prefix.ends_with('/') {
         return Err(Failure::invalid("ambiguous Git subdirectory"));
     }
     Ok((tree.into(), prefix.trim_end_matches('/').into()))

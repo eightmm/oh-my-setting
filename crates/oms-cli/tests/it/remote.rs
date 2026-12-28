@@ -4894,9 +4894,13 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
             assert!(!trace.contains(redundant), "{trace}");
         }
     }
-    for trace in [&calls, &edited] {
+    assert!(
+        calls.contains("ls-tree --full-tree") && calls.contains(":(literal).env"),
+        "{calls}"
+    );
+    for (trace, limit) in [(&calls, 4), (&edited, 3)] {
         assert!(trace.contains("HEAD^{tree} HEAD --show-prefix"), "{trace}");
-        assert!(trace.lines().count() <= 3, "{trace}");
+        assert!(trace.lines().count() <= limit, "{trace}");
     }
     assert_eq!(timing(command)["example"], good);
     results(&rig, &["out"]);
@@ -4906,6 +4910,44 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
         assert!(!rig.cli(&["jobs", "--command", bad]).status.success());
     }
     assert_eq!(calls, rig.read("ssh-calls"));
+}
+
+#[test]
+fn a_new_private_file_can_replace_a_sparse_directory() {
+    let rig = rig();
+    rig.put("repo/secrets/a", "tracked");
+    rig.put("repo/src/x", "keep");
+    rig.git(&["add", "secrets/a", "src/x"]);
+    rig.git(&["commit", "-qm", "fixture"]);
+    let command = "test -e secrets/a";
+    let first = rig.cli(&["on", "lab", "--", command]);
+    assert!(first.status.success(), "{first:?}");
+    rig.git(&["sparse-checkout", "set", "src"]);
+    rig.put("repo/secrets", "private");
+    assert_eq!(rig.git(&["status", "--porcelain"]), "?? secrets\n");
+    let jobs = rig.json(&["jobs", "--machine", "lab", "--command", command]);
+    let next = rig.cli(&["on", "lab", "--", command]);
+    assert_eq!(next.status.code(), Some(1), "{next:?}");
+    assert!(jobs["machines"][0]["timing"]["example"].is_null(), "{jobs}");
+}
+
+#[test]
+fn a_private_change_below_a_multiline_directory_can_still_query_history() {
+    let rig = rig();
+    let cwd = rig.repo.join("two\nlines");
+    fs::create_dir(&cwd).unwrap();
+    fs::write(cwd.join(".env"), "private").unwrap();
+    let first = rig.cli(&["on", "lab", "--", "true"]);
+    assert!(first.status.success(), "{first:?}");
+    let asked = rig
+        .command()
+        .current_dir(cwd)
+        .args(["jobs", "--machine", "lab", "--command", "true", "--json"])
+        .output()
+        .unwrap();
+    assert!(asked.status.success(), "{asked:?}");
+    let jobs: Value = serde_json::from_slice(&asked.stdout).unwrap();
+    assert!(jobs["machines"][0]["timing"]["example"].is_null());
 }
 
 #[test]
