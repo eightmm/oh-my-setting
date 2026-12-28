@@ -5,6 +5,7 @@ mod doctor;
 mod github;
 mod history;
 mod jobs;
+mod projects;
 mod remote;
 mod rig;
 mod schedule;

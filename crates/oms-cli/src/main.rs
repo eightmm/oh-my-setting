@@ -41,6 +41,7 @@ mod doctor;
 mod narrow;
 mod on;
 mod pane;
+mod registry;
 mod session;
 mod storage;
 #[cfg(feature = "web")]
@@ -321,7 +322,10 @@ enum Command {
     },
     /// What goes on in each project: runs, patches and goals that wait, sessions and
     /// changes. Read from files here, without Git or SSH; counts, states and run ids only.
+    /// `list` has every project with its id, not only those of the last week.
     Projects {
+        #[command(subcommand)]
+        what: Option<registry::Verb>,
         /// Group this checkout with another for one report. Repeat up to seven times.
         #[arg(long, value_name = "DIR")]
         with: Vec<PathBuf>,
@@ -686,7 +690,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Jobs(args) => return interruptible(clusters::run(args, json)).await,
         Command::Sessions => sessions(json),
         Command::Schedule { what } => return later(what).await,
-        Command::Projects { with } => return projects(json, &with).await,
+        Command::Projects { what, with } => return projects(json, what, &with).await,
         #[cfg(feature = "web")]
         Command::Web(web) => return web::run(web, json).await,
         Command::Status {
@@ -1617,8 +1621,17 @@ fn usage(json: bool, by: Grouping, days: u16, request: Option<String>) -> Result
     Ok(ExitCode::SUCCESS)
 }
 
-async fn projects(json: bool, with: &[PathBuf]) -> Result<ExitCode> {
+async fn projects(json: bool, what: Option<registry::Verb>, with: &[PathBuf]) -> Result<ExitCode> {
     let store = oms_core::store::Store::open(&Paths::from_env()?.state)?;
+    if let Some(verb) = what {
+        if !with.is_empty() {
+            return Err(Failure::invalid(
+                "--with is for `oms projects` without a verb",
+            ));
+        }
+        registry::run(&store, verb, json)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let here = std::env::current_dir()
         .map(|d| d.display().to_string())
         .unwrap_or_default();

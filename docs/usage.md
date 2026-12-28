@@ -24,11 +24,21 @@ oms                  # in the project: the session that is open there, or a new 
 oms sessions         # all that are open, the last used first
 oms projects         # what runs, waits or failed in each project, and what waits for you
 oms projects --with ../api  # per-checkout Git changes and actions; repeat for up to seven others
+oms projects list    # every project with its id, also those at rest; --unused 30, --all
 oms status --usage --by model  # ended runs and plan readings over the last week
 oms --session NAME   # one of them, from any directory
 oms --view           # only look; also with --session
 oms --takeover       # detach the other terminals from it
 oms --new            # another session beside it
+```
+
+A project keeps its id and its runs when you move its directory and say where it is now:
+
+```bash
+oms projects relink api ~/work/api   # an id, a path or a name, then the new directory
+oms projects name p3f9a1c7e "API"    # without a name: the directory's again
+oms projects pin API                 # first in the list; unpin
+oms projects archive API             # out of the list, nothing is deleted; unarchive
 ```
 
 From a laptop, an entry in its `~/.ssh/config` makes that one command. `desk` stands for the
