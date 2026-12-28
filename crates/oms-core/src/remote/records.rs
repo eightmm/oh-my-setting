@@ -132,11 +132,21 @@ pub(super) fn save_with_request(
         crate::store::private_dir(&ready)?;
         store.log(&name, &mut run.seq, events)?;
         Store::write_record(&ready, &run, true)?;
-        // No reader sees an empty directory, and no concurrent first
-        // writer can replace an observation, even an unreadable one.
-        use rustix::fs::{CWD, RenameFlags, renameat_with};
-        renameat_with(CWD, ready, CWD, store.dir(id), RenameFlags::NOREPLACE)
-            .map_err(std::io::Error::from)?;
+        // Some state filesystems support directory rename but not its
+        // exclusive flag. Starts hold the ID claim. Recheck absence on the
+        // fallback; even a racing nonempty directory cannot be replaced.
+        use rustix::{
+            fs::{CWD, RenameFlags, renameat_with},
+            io::Errno,
+        };
+        let dest = store.dir(id);
+        match renameat_with(CWD, &ready, CWD, &dest, RenameFlags::NOREPLACE) {
+            Ok(()) => {}
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) if dropped(store, id) => {
+                std::fs::rename(ready, dest)?;
+            }
+            Err(e) => return Err(std::io::Error::from(e).into()),
+        }
     }
     if let Some((root, times, allocations)) = usage {
         crate::usage::request::remote(store, root, &run.id, times, allocations);
