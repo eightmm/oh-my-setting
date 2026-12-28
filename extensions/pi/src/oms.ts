@@ -551,8 +551,9 @@ export default function oms(pi: ExtensionAPI): void {
 
 	function lost(reason: string): void {
 		context?.ui.notify(`${reason}. Its running agents and commands are stopped; the next call starts a new core.`, "warning");
-		// Workers outlive a killed core until the next one finds and stops them.
-		if (live.size) core.call("agent.list", { limit: 1 }).catch(() => {});
+		// Reconnect now to stop orphaned workers. Initialization already
+		// scans the store; read a setting from its reply, not another list.
+		if (live.size) void core.policy();
 		if (groups.size) context?.ui.notify(`Groups ${[...groups].join(", ")} end without a message; oms_team result shows what they did.`, "warning");
 		groups.clear();
 		for (const run of live.values()) {
@@ -860,7 +861,7 @@ export default function oms(pi: ExtensionAPI): void {
 			// A verdict receipt is not a read. Don't cancel a pending delivery or
 			// replay up to PAGE characters of worker text to record a decision.
 			const { run } = judged;
-			const saved = reply(`${format.facts(run)}\nVerdict: ${run.verdict}. For the report and checks use oms_agents result with id ${id}, offset 0.`, run);
+			const saved = reply(`${format.facts(run, "verdict")}\nVerdict: ${run.verdict}. Report and checks: oms_agents result id ${id}, offset 0.`, run);
 			return { ...saved, details: { ...saved.details, verdict_only: true } };
 		}
 		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, check_workspace: true });

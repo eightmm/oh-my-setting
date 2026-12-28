@@ -553,6 +553,11 @@ test("order incidents and shell test completions keep their own times without re
 	trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: "partial" }, 60);
 	assert.deepEqual(trial.checks.at(-1), { reply: 0, startedMs: 55, ms: 60, failed: null });
 	assert.equal(trial.otherTestMentions, 5);
+	for (const command of ["node --test 2>&1", "node --test | tail", "cd private && node --test"]) {
+		trial.observe({ type: "tool_execution_start", toolName: "bash", toolCallId: "other", args: { command } }, 60);
+	}
+	assert.deepEqual(trial.testForms, { background: 1, pipe: 1, compound: 2, redirect: 1, other: 3 });
+	assert.equal(trial.checks.length, 3, "shape counts do not credit additional checks");
 	for (const code of [undefined, 0, -1, "1", 1.5]) {
 		trial.observe({ type: "tool_execution_start", toolName: "bash", toolCallId: "blocked", args: { command: "node --test" } }, 61);
 		trial.observe({ type: "tool_execution_end", toolName: "bash", toolCallId: "blocked", isError: true, result: { structuredContent: { exit_code: code } } }, 65);
@@ -597,6 +602,30 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 		assert.equal(trial.suite().verifiedMs, null, "don't select an earlier pass over the last failure");
 		start("node --test"); end(green, 0);
 		assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
+		for (const code of [1, undefined]) {
+			start("node --test a.test.mjs"); end(green, code);
+			assert.equal(trial.suite().verifiedMs, null, "a failed or unconfirmed subset invalidates the prior green suite");
+			assert.equal(trial.suite().unconfirmed, "conflicting_check");
+			start("node --test a.test.mjs"); end(green, 0);
+			assert.equal(trial.suite().verifiedMs, null, "rerunning only the subset is not a new full pass");
+			start("node --test"); end(green, 0);
+			assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
+		}
+		for (const command of ["node --test 2>&1", "cd src && node --test"]) {
+			const count = trial.checks.length;
+			start(command); end("failed", 1);
+			assert.equal(trial.suite().verifiedMs, null, "a later failed shell mentioning tests leaves the result in doubt");
+			assert.equal(trial.suite().unconfirmed, "failed_shell");
+			start(command); end(green, 0);
+			assert.equal(trial.suite().verifiedMs, null);
+			assert.equal(trial.checks.length, count, "do not credit the shell with test executions");
+			start("node --test"); end(green, 0);
+			assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
+		}
+		start("node --test"); end(green.replace("7.44", "..."), 0);
+		assert.equal(trial.suite().verifiedMs, null, "malformed duration is not a spec footer");
+		assert.equal(trial.suite().unconfirmed, "missing_pass_count");
+		start("node --test"); end(green, 0);
 		start("node --test", true);
 		assert.equal(trial.suite().verifiedMs, null, "a later background suite is outstanding");
 		end("Started in the background: r123. Do not poll; completion will be reported.");

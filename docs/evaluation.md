@@ -1134,6 +1134,30 @@ controller and workers exited, preserve both versions and reconcile every
 reservation before clearing the lock. Never replay a possibly billed cell.
 An interrupted reservation does not prove that inference started.
 
+### A project path that only worked outside the pilot shell (2026-12-28)
+
+Pi gave the main model a disposable project path below `/tmp`. Inside the
+pilot's network-isolated shell that same directory was visible at `/work`
+only. `9c702e081` adds a symlink in the sandbox's **private tmpfs**, from
+that canonical temporary path to `/work`. No additional host directory
+is mounted. The read-only Git mount is shared by both names. This does not
+alias custom temporary locations outside `/tmp`.
+
+A separate nested bubblewrap check gave the outer environment a tool-cache
+Node but no `/usr/bin/node`. The guard couldn't create the mount point in
+read-only `/usr`. It now uses `/runtime/node` first on PATH if the ordinary
+mount point isn't a regular file. Both layouts returned the pinned v26.15.0.
+This simulates the filesystem layout, not the contents of any CI image.
+
+In [80 loopback trials](evidence/pilot-paths.csv), entering the project by
+its absolute name and testing a file by absolute path went from 0/8 to
+8/8 successful runs. Four `cd … && node --test` failures now showed the
+real broken test instead of a missing directory. A sibling stayed invisible,
+Git writes failed and no wrapper or subset earned full-suite credit. Only
+bare successful root runs on the final tree counted, 4/40 on each side.
+The alias affects all arms of **future** comparisons. We don't know how
+often this happened in earlier model trials; none were regraded.
+
 ### What a passing trial actually proves (2026-12-27)
 
 The new comparison base is `12947db90d13` (#1208), not the audit target
@@ -1363,6 +1387,75 @@ A separate one-pass Korean check (`--cases v01,v03,v04 --repeats 1`) passed
 settled in 18.69, 51.38 and 44.07 seconds respectively. No arm launched a
 worker. This did not establish independent mid-task delegation.
 
+### Workstation contention (2026-12-28)
+
+A separate local run with source `d00827bf819a` found CUDA 13.2.78 outside
+PATH after another workload ended. It does not change the default gate's
+SKIP. All [eight kernel reports](evidence/workstation-kernels.jsonl) passed
+the CPU reference at the two fixture sizes: 56,164,354 values, no missing,
+NaN or infinite results. The hashes cover the program, inputs and reports,
+not a dump of the raw output buffers. No Slurm GPU was used.
+
+[24 batches](evidence/workstation-streams.jsonl), 90/90 correct streamed
+answers from loopback `qwen4`, at most four requests at a time. The 45
+requests with added CUDA work completed within its measured interval.
+At eight requests, [median batch throughput](evidence/workstation-load.csv)
+fell from 1,030 to 984 generated tokens/s and p95 completion from batch
+start rose from 720 to 738 ms. The two-request case went the other way.
+Three repeats per condition; no change to the cap. Sparse load samples
+missed even active requests. Zero observed queue or OOM is not a bound.
+
+These direct calls bypassed routing. A separate Pi 1.10.0 `fast` local-only
+ask in a temporary HOME picked and reported `local/qwen4` without a named
+model. The observer mistook the list of missed choices for a count of
+starts and stopped after success, before grading the answer. Another CUDA
+process was present at the next preflight, so the pressure test stopped
+before sending requests.
+
+After that process left, [six fresh, unnamed fast asks](evidence/workstation-routing.jsonl)
+exercised the real dispatch path. With a two-generation limit in a separate
+fixture and two active generations, `local-only` reported waiting and
+finished on Qwen4. `prefer-local` chose Qwen4 when idle, passed over the
+busy local choice before launch, used Claude (subscription, overage off),
+then chose Qwen4 again on the next request. The three latter requests had
+one actual worker attempt each; CLI and RPC request totals agreed. The
+cloud worker reported 6,934 input tokens versus 1,440 each on the two
+local requests. All six arithmetic answers were correct. These are two
+single sequences with different conditions, not a speed comparison or
+proof of the same response to GPU utilization, a queue or KV pressure.
+No machine or service setting changed.
+
+### A pending patch older than the session page
+
+The compaction checkpoint used to list up to 1,000 runs even if the branch
+identified just one patch. With 1,000 or 10,000 newer records the checkpoint
+omitted that still-undecided patch every time. `eff03a98aa28` looks up the
+single run directly. The ID still has to belong to this session and have a
+pending patch now. It never implies approval.
+
+[Offline hook comparison](evidence/pending-checkpoint.jsonl) against
+`d00827bf819a`, same release core. Median milliseconds for the hook plus
+projection after one warm-up (five repeats), and bytes of the parsed run
+lookup result:
+
+| Newer records | Before → after, ms | Bytes before → after | Patch visible including warm-up |
+| ---: | ---: | ---: | ---: |
+| 200 | 42.408 → 11.953 | 439,859 → 1,256 | 6/6 → 6/6 |
+| 1,000 | 181.690 → 12.722 | 2,193,010 → 1,256 | 0/6 → 6/6 |
+| 10,000 | 344.290 → 13.687 | 2,193,010 → 1,256 | 0/6 → 6/6 |
+
+Both versions omitted the other session and the rejected patch.
+
+[Multiple nominations and batches](evidence/pending-many.jsonl) still
+missed older patches. With `bc6366af61c1`, Pi sends the IDs in one
+`agent.list` to cores that can select before paging. With 1,000 or 10,000
+newer records, both cases recovered the expected patch 12/12 times each
+instead of 0/12, including warm-ups. At 10,000, the median hook plus
+projection went from 112.4 to 3.2 ms for named runs, 115.1 to 58.3 ms for a
+batch. Lookup replies fell from 2,193,010 bytes to 3,817 and 3,832 bytes.
+A batch still scans the store. Older cores kept the previous result, not
+the fix. This is not a model timing or a full Pi compaction measurement.
+
 ### What compaction removes
 
 On two private session copies, the change in `7415d69ee` preserved the text
@@ -1373,6 +1466,22 @@ for 26,237 and 22,889 tokens respectively. The second session had much less
 redundant file context. The 25 offline hook runs per session were not model
 calls. Neither the full provider input nor a change in the earlier 379 s and
 449 s end-to-end compaction times can be inferred from these counts.
+
+### Worker file search
+
+Pi asks the worker for one more match than it will show so it can report
+truncation. OMS used to resolve every matching path before taking that
+page. `3cc374369` stops resolving once it has enough visible names. With
+100,000 matches a request for 12 visited 13 instead of 100,000 paths; the
+default page visited 1,001. Median [search times](evidence/find-pages.csv)
+for 12 results fell from 498 to 47 ms with ripgrep and 708 to 35 ms with
+Node glob. Ripgrep still produces its full listing. On a 200-file default
+page, median Node process CPU with ripgrep **rose** from 7.2 to 10.6 ms.
+
+The search now also omits names explicitly hidden by the core. A synthetic
+hidden name appeared in 24/24 earlier checks and 0/24 afterward. This tests
+listing, not content access. The worker still checks each result's real path
+before counting it. These are offline tool calls, not whole-task savings.
 
 ### Small paired pilot (2026-12-26)
 
@@ -1781,6 +1890,36 @@ Astra block were not run. Inputs were 30,535 → 20,677 (outside read cache
 at this size, rose from 6,767 to 13,332 ms. This does not compare the two
 models: the prompts and builds differ. The threshold was not met, and the
 shortened descriptions are not enabled for **any** main model.
+
+### Prompting the next action, not just discovery (2026-12-28)
+
+A new request-only experiment (`8a5f106cc4fa`) asked the main model to use
+the loaded tool, kept the existing keyword directory and limited removal
+of duplicate rules to two exact strings. The first directory rewrite failed
+the existing discovery assertion; we dropped it, not the assertion. In
+loopback on Pi 1.10 and 1.12 the experiment kept all 36 injected instructions
+and the read prefix. Three pinned `context.ts` pairs show 3,387 → 697 extra
+JSON units. These are raw totals: `context-compare.ts` refused the different
+component keys. Of the 697, **−1,572** came from shortening Pi's own four
+tool declarations. This was not just a reduction in OMS text.
+
+A different author supplied 21 fresh prompts in Korean and English across
+seven tool families. [Sol proposals](evidence/intent-sol.jsonl) compared
+`d00827bf819a` with the experiment. Only discovery ran. Both arms proposed
+shell instead of a review worker twice. The reference also proposed shell
+instead of setting two persistent goals. Direct inspection can be a reasonable
+choice for an unstaged review. We still counted those misses against the
+preselected tool target and stopped when 20/21 became impossible. No retries,
+remaining seven pairs, second model block or repeat of the simple cohort.
+
+| Build | Correct | Replies | First + later input | Outside cache | Output | Time p50 / p95 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reference | 10/14 | 26 | 26,760 + 56,832 | 60,682 | 1,166 | 4,223 / 6,267 |
+| Experiment | 12/14 | 26 | 19,588 + 46,712 | 49,538 | 1,139 | 4,074.5 / 5,588 |
+
+These are proposal trials, not native Pi comparisons or completed tasks.
+The maximum is p95 at this size. The model name is from the Pi response.
+Lower input on this subset did not clear the selection gate. **Not adopted.**
 
 ## Short tool descriptions: a failed selection gate (2026-12-27)
 
@@ -2573,6 +2712,31 @@ succeed later; conservatively the new session cannot start a budgeted
 worker on that request. This flag does not repair a failed ledger write or
 protect an independent process. Inspecting that ledger alone can undercount.
 
+### Reading back a long session on the integrated build
+
+[Eight live observations](evidence/integrated-cuts.jsonl) compare
+`12947db90d13` with `d00827bf819a` on Pi 1.12.0. These are new synthetic
+sessions, not a rerun of the earlier histories or a timing of a personal
+session. Durations are milliseconds. Settlement includes the cut and the
+first subsequent reply, not just reply generation.
+
+| Trigger, model | Previous characters | Cut | Through settlement | Input including cut |
+|---|---:|---:|---:|---:|
+| Manual, Sol | 60,432 | 7,216 → 6,745 | 12,092 → 12,471 | 18,034 → 18,027 |
+| Manual, Astra | 90,281 | 8,861 → 8,343 | 14,694 → 13,776 | 25,082 → 25,058 |
+| Threshold, Sol | 60,433 | 6,915 → 7,640 | 11,634 → 12,336 | 18,035 → 18,024 |
+| Threshold, Astra | 88,955 | 8,909 → 8,975 | 14,984 → 14,532 | 24,093 → 24,107 |
+
+The median of two cut ratios was 0.938 manual but 1.056 automatic.
+Settlement ratios were 0.984 and 1.015. **No general speedup.** In all
+eight saved summaries and eight replies we checked both the nine literal
+facts and the direction of the correction, ban, approval hold, unresolved
+failure and exact next check. No loss found here. Both manual arms used
+separate roots for the command and next prompt. For automatic compaction
+the baseline ledger captured only the replies (7,422 of 42,128 input).
+The integrated build attributed both cuts once, each to its own prompt
+(42,131 of 42,131). Do not count the missing cost as a saving.
+
 ### Locating a saved cut after another extension writes metadata
 
 The later prompt check was bounded, but at the save event both the meter
@@ -2786,6 +2950,52 @@ foreground trial's three requests together fell from 90,265 to 65,269
 bytes on Pi 1.10 and from 90,139 to 65,152 on 1.12. Each arm made one
 worker call. These are serialized request sizes, not provider token savings.
 
+### What an applied patch and a green check actually prove (2026-12-28)
+
+An original worker with no recorded check used to give less warning than
+an unchecked follow-up. An `oms_changes` receipt also didn't distinguish
+applying selected paths from checking the integrated tree. Pi now states
+these gaps in the existing replies. A successful check in the worker's copy
+is still reported there. Application runs no new command, grants no approval
+and records no verdict. A no-op isn't another application.
+
+In the pilot a passing full suite followed by a failed or indeterminate
+subset on the same tree still returned `verifiedMs: 161` in a replay.
+It now returns `null` until a fresh full pass. A subsequent failed shell
+mentioning `node --test` could also leave a green time (`221` in the
+replay). A confirmed nonzero shell exit now leaves the suite unconfirmed
+without claiming that tests ran. A `duration_ms ...` footer also no longer
+proves a run. `suite.unconfirmed` separates the blocking
+condition from the historical score. `testForms` counts surface cues for
+otherwise uncredited `node --test` mentions (background first, then compound,
+pipe, redirect, other), not shell interpretation or execution. No commands
+or output are stored for that diagnosis. This cannot explain past mentions
+retroactively. No wrapper, pipeline or new test command earns credit.
+
+The old verdict path also repeated the complete file list. [18 offline
+trials](evidence/patch-replies.csv) compare `d00827bf819a` to `23ffa1e7e174`.
+We summed four tool reply bodies, in UTF-8 bytes. Each row starts with a
+fresh Git fixture and one real debug core with a fake Claude writer. In the
+Pi test rig's temporary HOME, replace the fake's `edit) begin;` with the
+same prefix followed by `for i in $(seq 1 N); do echo a >"docs-a-diagnostic-longer-than-the-normal-example-change-file-$i.txt"; done;`
+for N = 0, 5 or 522. Count a synchronous `FAKE=edit` result, an explicit
+result read, application of only `a.txt`, and a `partially_accepted` verdict.
+Each of three repetitions per size produced these totals:
+
+| Files | Before | After |
+| ---: | ---: | ---: |
+| 2 | 1,979 | 1,803 |
+| 7 | 3,029 | 2,659 |
+| 524 | 114,407 | 2,679 |
+
+The application notice grew 93 → 188 bytes. At seven files the preview
+also grew 970 → 1,047 bytes with the full-list pointer. The large saving
+is in repeated inventories, not the initial tool declarations. Pi shows
+up to six complete entries per list, stopping before a name over 240 UTF-16
+units. `oms result ID --json` retained every changed entry in all trials.
+The full structured record is not smaller. These are tool bodies, not RPC
+sizes, provider tokens, fewer calls or evidence that a model tested its work.
+
 ### Reading a transcript without the report
 
 Pi used to fetch the full report and check metadata before requesting each
@@ -2949,6 +3159,23 @@ independent review identified both. Both failed against a real core with a
 fake worker before the fix; the sibling control passed. More than 4,096 new
 entries during one lookup leave ancestry unconfirmed. The original receipt
 window, notification limits and retention policy are unchanged.
+
+## Reconnecting after a lost core (2026-12-28)
+
+With live workers Pi used to ask for one run just to start a replacement
+core. That read the entire store again after `initialize` had already
+started orphan recovery. `8fc2141452df` instead requests the policy that
+comes with the handshake. A loss with no live workers still waits for the
+next user of the core.
+
+[18 fixture restarts](evidence/loss-scan.jsonl) with one hanging fake
+worker and 200, 1,000 or 10,000 earlier records each gave one initialization,
+one interrupted notice and one stopped worker without another provider
+call. The redundant list fell from 9 to 0. Median times to observe the
+startup replies were 408 → 406, 422 → 404 and 421 → 422 ms respectively.
+These include the test's observation interval. The saved scan does **not**
+establish faster recovery. This used the same `d00827bf819a` release core
+on both sides and only killed identified fixture children.
 
 ## An agent notice just before a poll (2026-12-28)
 
