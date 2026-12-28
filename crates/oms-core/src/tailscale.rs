@@ -3,6 +3,7 @@
 use crate::{
     config::Tailscale,
     process::{self, Spec},
+    provider::find_program,
     types::{Failure, Result},
 };
 use std::{
@@ -92,7 +93,7 @@ impl Tailscale {
         }
     }
 
-    /// Whether a `ProxyCommand` of `ssh` is `tailscale nc` through this same daemon.
+    /// Whether a `ProxyCommand` of `ssh` is `tailscale nc` by this same program and daemon.
     pub(crate) fn carries(&self, command: &str) -> bool {
         let words: Vec<_> = command.split_whitespace().collect();
         let words = words.strip_prefix(&["exec"]).unwrap_or(&words);
@@ -109,8 +110,15 @@ impl Tailscale {
         };
         // `ssh` hands the line to a shell, which knows `$HOME` but no `~` after a `=`.
         let home = std::env::var("HOME").unwrap_or_default();
-        let socket = socket.map(|path| PathBuf::from(path.replacen("$HOME", &home, 1)));
-        program.rsplit('/').next() == Some("tailscale") && socket == self.socket
+        let path = |word: &str| PathBuf::from(word.replacen("$HOME", &home, 1));
+        let program = match program.strip_prefix("~/") {
+            Some(rest) => Some(Path::new(&home).join(rest)),
+            None if program.contains('/') => Some(path(program)),
+            None => find_program(None, program),
+        };
+        // Another one with that name may talk to another daemon.
+        program.is_some_and(|p| Some(p) == find_program(self.binary.clone(), "tailscale"))
+            && socket.map(path) == self.socket
     }
 }
 
@@ -120,25 +128,27 @@ mod tests {
 
     #[test]
     fn only_its_own_nc_carries_a_connection_of_ssh() {
-        let system = Tailscale::default();
-        let own = Tailscale {
-            socket: Some("/run/me/t.sock".into()),
-            ..Tailscale::default()
+        // Any program will do: only which one it is counts.
+        let me = std::env::current_exe().unwrap();
+        let by = |socket: Option<&str>| Tailscale {
+            binary: Some(me.clone()),
+            socket: socket.map(Into::into),
         };
-        let through = "~/.local/bin/tailscale --socket=/run/me/t.sock nc %h %p";
-        assert!(own.carries(through) && !system.carries(through));
-        let home = Tailscale {
-            socket: Some(PathBuf::from(std::env::var_os("HOME").unwrap()).join("t.sock")),
-            ..Tailscale::default()
-        };
-        assert!(home.carries("tailscale --socket=$HOME/t.sock nc %h %p"));
-        assert!(system.carries("exec tailscale nc %h %p") && !own.carries("tailscale nc %h %p"));
+        let (system, own, me) = (by(None), by(Some("/run/me/t.sock")), me.display());
+        let through = format!("{me} --socket=/run/me/t.sock nc %h %p");
+        assert!(own.carries(&through) && !system.carries(&through));
+        let home = std::env::var("HOME").unwrap();
+        let home = by(Some(&format!("{home}/t.sock")));
+        assert!(home.carries(&format!("{me} --socket=$HOME/t.sock nc %h %p")));
+        let plain = format!("exec {me} nc %h %p");
+        assert!(system.carries(&plain) && !own.carries(&plain));
         for other in [
             "",
             "ssh -W %h:%p jump",
             "nc %h %p",
-            "tailscale nc other %p",
-            "tailscale nc %h %p; true",
+            "/none/tailscale nc %h %p",
+            &format!("{me} nc other %p"),
+            &format!("{me} nc %h %p; true"),
         ] {
             assert!(!system.carries(other), "{other}");
         }

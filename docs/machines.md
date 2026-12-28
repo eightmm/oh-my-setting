@@ -81,11 +81,16 @@ a machine's key has expired or does so within 7 days.
 
 **Only over Tailscale.** `network_policy = "tailscale_required"` in `[machines.NAME]`, which
 needs `tailscale` there, refuses a new command, job or code transfer before anything is sent unless
-Tailscale, asked at that moment, knows the device, no other one has its name, and `ssh -G` gives one
-of that device's own Tailscale addresses or names as `hostname`. A `ProxyJump` is refused, as
-another computer then decides where the name leads, and so is a `ProxyCommand` other than
-`tailscale nc %h %p` through the same daemon. A daemon without root, in userspace networking,
-needs that one in `~/.ssh/config`:
+Tailscale, asked at that moment, knows the device, no other one has its name, and `ssh` goes to it.
+Where that is comes from `hostname` in `ssh -G`: each address that this computer finds for it must be
+one of the device's own in Tailscale. `/etc/hosts` or your network's name server may know a short name
+as another computer; write the device's address or full name as `HostName` then.
+
+A `ProxyJump` is refused, as another computer then decides where the name leads, and so is a
+`ProxyCommand` other than `tailscale nc %h %p` by the same program (the `tailscale` in your `PATH`, or
+`binary`) and `socket`. That one hands the name to the daemon itself. A daemon in userspace networking,
+as one without root is, carries nothing else, so it needs it in `~/.ssh/config`. With the two settings
+above:
 
 ```
 ProxyCommand ~/.local/bin/tailscale --socket=$HOME/.local/run/tailscale/tailscaled.sock nc %h %p

@@ -14,7 +14,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -117,6 +117,8 @@ pub struct View {
 #[serde(rename_all = "PascalCase")]
 struct Answer {
     backend_state: String,
+    #[serde(rename = "TUN")]
+    tun: Option<bool>,
     #[serde(rename = "Self")]
     own: Option<Peer>,
     peer: Option<BTreeMap<String, Peer>>,
@@ -232,17 +234,6 @@ impl Device {
             || same(self.name())
             || self.addresses.iter().any(|a| a == wanted)
     }
-    /// Whether `ssh` means this device by `address`: its own address, or its name in the
-    /// network. What the device calls itself is nothing that leads to it.
-    fn answers_to(&self, address: &str) -> bool {
-        let same = |name: &str| name.eq_ignore_ascii_case(address.trim_end_matches('.'));
-        let short = |name: &str| name.split('.').next().is_some_and(same);
-        self.addresses.iter().any(|a| a == address)
-            || self
-                .dns_name
-                .as_deref()
-                .is_some_and(|n| same(n) || short(n))
-    }
     fn key_notice(&self, now: i64) -> Option<String> {
         let ends = self.key_expiry.as_deref().and_then(quota::epoch);
         let day = self.key_expiry.as_deref().unwrap_or_default();
@@ -278,6 +269,10 @@ pub struct Tailnet {
     pub others: usize,
     /// How many troubles it tells of itself; their text may name anything.
     pub health: Option<usize>,
+    /// Whether this computer's own connections go through it. One in userspace carries
+    /// only those that are handed to it. Never reuse it from a cache.
+    #[serde(skip)]
+    tun: bool,
 }
 
 impl Tailnet {
@@ -302,6 +297,7 @@ impl Tailnet {
             devices,
             others: theirs.len(),
             health: answer.health.map(|all| all.len()),
+            tun: answer.tun == Some(true),
         }
     }
 
@@ -320,6 +316,27 @@ impl Tailnet {
     /// The one device that goes by `wanted`, an identity, a name or an address.
     fn find(&self, wanted: &str) -> Option<&Device> {
         let mut found = self.devices.iter().filter(|d| d.is(wanted));
+        found.next().filter(|_| found.next().is_none())
+    }
+
+    /// The one device that the daemon itself dials for an address or a name. Like it, takes
+    /// a name without a dot for one of this computer's own tailnet.
+    fn dialed(&self, host: &str) -> Option<&Device> {
+        let host = host.trim_end_matches('.');
+        let own = self.devices.iter().find(|d| d.local);
+        let own = own.and_then(|d| Some(d.dns_name.as_deref()?.split_once('.')?.1));
+        let full = match own {
+            Some(own) if !host.contains('.') => format!("{host}.{own}"),
+            _ => host.into(),
+        };
+        let ip = host.parse::<IpAddr>().ok();
+        let mut found = self.devices.iter().filter(|d| {
+            let there = |a: &String| ip.is_some() && a.parse().ok() == ip;
+            d.addresses.iter().any(there)
+                || d.dns_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&full))
+        });
         found.next().filter(|_| found.next().is_none())
     }
 
@@ -675,6 +692,20 @@ async fn ssh_address(host: &str) -> Option<String> {
     setting(&ssh_settings(host).await?, "hostname").map(Into::into)
 }
 
+/// Where this computer connects for a host name: Tailscale knows nothing of `/etc/hosts` or
+/// of another name server.
+async fn resolved(host: &str) -> std::result::Result<Vec<String>, String> {
+    let name = (host.to_string(), 0);
+    let ask = tokio::task::spawn_blocking(move || name.to_socket_addrs());
+    let answer = tokio::time::timeout(Duration::from_secs(5), ask).await;
+    let all = answer.ok().and_then(|a| a.ok()?.ok()).into_iter().flatten();
+    let all: Vec<_> = all.map(|a| a.ip().to_canonical().to_string()).collect();
+    match all.is_empty() {
+        true => Err(format!("`ssh` goes to {host}, which has no address here")),
+        false => Ok(all),
+    }
+}
+
 /// Refuses a machine whose name went to another device, in Tailscale or for `ssh`. When
 /// Tailscale says nothing, `ssh` and the host key decide alone, as without it.
 pub async fn same_device(store: &Store, name: &str, machine: &Machine) -> Result<()> {
@@ -726,21 +757,36 @@ pub async fn required(store: &Store, name: &str, machine: &Machine) -> Result<()
         let device = net.meant(wanted, known.as_deref());
         let device = device.filter(|d| !d.hidden);
         let device = device.ok_or_else(|| format!("Tailscale does not know `{wanted}`"))?;
-        let ssh = ssh_settings(machine.host(name)).await;
-        let ssh = ssh.ok_or("`ssh -G` does not say where it goes")?;
-        // Only `ssh` itself, or this daemon, is known to go where the host name says.
-        let carried = setting(&ssh, "proxycommand").is_none_or(|c| daemon.carries(c));
-        if setting(&ssh, "proxyjump").is_some() || !carried {
+        let silent = "`ssh -G` does not say where it goes";
+        let ssh = ssh_settings(machine.host(name)).await.ok_or(silent)?;
+        let host = setting(&ssh, "hostname").ok_or(silent)?;
+        let proxy = setting(&ssh, "proxycommand");
+        if setting(&ssh, "proxyjump").is_some() || proxy.is_some_and(|c| !daemon.carries(c)) {
             return Err("`ssh` goes there through another host or program".into());
         }
-        let address = setting(&ssh, "hostname").unwrap_or("?");
-        match device.answers_to(address) && net.find(address) == Some(device) {
-            true => Ok(()),
-            false => Err(format!(
-                "`ssh` goes to {address}, which is not that device ({}) in Tailscale",
-                device.name()
-            )),
-        }
+        // Either this daemon dials the name, or this computer does.
+        let ends = match proxy {
+            Some(_) => vec![host.to_string()],
+            None if net.tun => resolved(host).await?,
+            None => {
+                return Err(
+                    "this Tailscale does not say that it carries this computer's own \
+                     connections, so `ssh` needs `ProxyCommand tailscale nc %h %p`"
+                        .into(),
+                );
+            }
+        };
+        let Some(other) = ends.iter().find(|end| net.dialed(end) != Some(device)) else {
+            return Ok(());
+        };
+        let at = match other == host {
+            true => String::new(),
+            false => format!(" ({other})"),
+        };
+        Err(format!(
+            "`ssh` goes to {host}{at}, which is not that device ({}) in Tailscale",
+            device.name()
+        ))
     };
     there.await.map_err(|why: String| {
         Failure::invalid(format!(
@@ -1242,10 +1288,12 @@ mod tests {
     #[test]
     fn tailscale_tells_more_of_a_device_and_nothing_of_it_means_offline() {
         let text = r#"{"BackendState":"Running","Health":["you@example.invalid must log in"],
+            "Self":{"DNSName":"desk.t.example."},
             "Peer":{
+              "d":{"DNSName":"far.other.example."},
               "a":{"ID":"nA","DNSName":"idle.t.example.","HostName":"ubuntu","Online":true,"CurAddr":"","Relay":"tok",
                    "LastHandshake":"0001-01-01T00:00:00Z","RxBytes":0,"TxBytes":7,
-                   "TailscaleIPs":["100.64.0.2"],"KeyExpiry":"2026-01-08T00:00:00Z"},
+                   "TailscaleIPs":["100.64.0.2","fd7a:115c:a1e0::2"],"KeyExpiry":"2026-01-08T00:00:00Z"},
               "b":{"ID":"nB","DNSName":"old.t.example.","Online":true,"CurAddr":"192.0.2.1:41641",
                    "LastHandshake":"2020-01-01T00:00:00Z","Expired":true},
               "c":{"DNSName":"mute.t.example."}}}"#;
@@ -1269,17 +1317,22 @@ mod tests {
         let mute = net.find("mute").unwrap();
         assert_eq!((mute.rx_bytes, mute.expired), (None, None));
         assert_eq!(mute.key_notice(crate::now()), None);
-        for (address, own) in [
+        for (host, leads) in [
             ("IDLE.t.example.", true),
             ("idle", true),
             ("100.64.0.2", true),
+            ("FD7A:115C:A1E0:0::2", true),
             // What it calls itself, and its id, lead nowhere.
             ("ubuntu", false),
             ("nA", false),
             ("idle.other.example", false),
+            // A name of another tailnet needs all its parts.
+            ("far", false),
         ] {
-            assert_eq!(idle.answers_to(address), own, "{address}");
+            assert_eq!(net.dialed(host) == Some(idle), leads, "{host}");
         }
+        assert_eq!(net.dialed("far"), None);
+        assert!(net.dialed("far.other.example").is_some());
         let none = Tailnet::new(
             serde_json::from_str(r#"{"BackendState":"Running"}"#).unwrap(),
             false,

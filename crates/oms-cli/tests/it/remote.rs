@@ -1064,7 +1064,7 @@ fn socket(rig: &Rig, name: &str) -> UnixListener {
 
 /// What a daemon says that knows `lab` as the device `id`.
 fn knows(id: &str) -> Value {
-    json!({"BackendState": "Running", "Health": [],
+    json!({"BackendState": "Running", "TUN": true, "Health": [],
         "Self": {"ID": format!("{id}Me"), "DNSName": "desk.t.example.", "UserID": 1},
         "User": {"1": {"LoginName": "someone@example.invalid"}},
         "Peer": {"a": {"ID": id, "DNSName": "lab.t.example.", "HostName": "ubuntu", "Online": true,
@@ -1295,7 +1295,7 @@ fn a_machine_that_requires_tailscale_gets_nothing_new_without_it() {
     let lab = knows("nLab");
     let net = |net: &Value| rig.put("net.json", &net.to_string());
     net(&lab);
-    rig.put("far.config", "lab.t.example");
+    rig.put("far.config", "100.64.0.2");
     let on = |words: &[&str]| rig.cli(&[&["on", "lab"], words, &["--", "echo", "there"]].concat());
     let first = on(&["--request-id", "one"]);
     assert_eq!(out(&first), "there\n", "{first:?}");
@@ -1354,6 +1354,10 @@ fn a_machine_that_requires_tailscale_gets_nothing_new_without_it() {
     let mut twin = lab.clone();
     twin["Peer"]["b"] = json!({"ID": "nTheirs", "ShareeNode": true, "DNSName": "lab.t.example."});
     net(&twin);
+    rig.put(
+        "far.config",
+        "lab.t.example\nproxycommand tailscale nc %h %p",
+    );
     refused("`ssh` goes to lab.t.example, which is not that device");
     net(&lab);
     for (there, why) in [
@@ -1362,7 +1366,15 @@ fn a_machine_that_requires_tailscale_gets_nothing_new_without_it() {
             "`ssh` goes to 198.51.100.7, which is not that device (lab)",
         ),
         // Its id is no name that leads to it.
-        ("nLab", "`ssh` goes to nLab, which"),
+        (
+            "nLab\nproxycommand tailscale nc %h %p",
+            "`ssh` goes to nLab, which",
+        ),
+        // The same first part in another tailnet, which `nc` would look up elsewhere.
+        (
+            "lab.other.example\nproxycommand tailscale nc %h %p",
+            "`ssh` goes to lab.other.example, which",
+        ),
         (
             "lab.t.example\nproxyjump gate",
             "through another host or program",
@@ -1375,19 +1387,55 @@ fn a_machine_that_requires_tailscale_gets_nothing_new_without_it() {
             "lab.t.example\nproxycommand tailscale --socket=/other nc %h %p",
             "through another host or program",
         ),
+        (
+            "lab.t.example\nproxycommand /opt/tailscale nc %h %p",
+            "through another host or program",
+        ),
     ] {
         rig.put("far.config", there);
         refused(why);
     }
-    for there in [
-        "100.64.0.2",
-        "LAB\nproxyjump none",
-        "lab.t.example\nproxycommand /opt/tailscale nc %h %p",
-    ] {
+    let goes = |there: &str| {
         rig.put("far.config", there);
         let done = on(&[]);
         assert_eq!(out(&done), "there\n", "{there}: {done:?}");
+    };
+    goes("100.64.0.2\nproxyjump none");
+    goes("LAB\nproxycommand tailscale nc %h %p");
+    goes("lab.t.example\nproxycommand $HOME/bin/tailscale nc %h %p");
+    let refused = |there: &str, why: &str| {
+        let before = connections(&rig);
+        rig.put("far.config", there);
+        let no = on(&[]);
+        assert!(!no.status.success() && err(&no).contains(why), "{no:?}");
+        assert_eq!(connections(&rig), before, "{why}");
+    };
+
+    // Without `nc` a name leads where this computer finds it, whatever Tailscale calls it.
+    with("/Peer/a/DNSName", json!("localhost.t.example."));
+    refused("localhost", "`ssh` goes to localhost (");
+    let mut near = lab.clone();
+    near["Peer"]["a"]["TailscaleIPs"] = json!(["127.0.0.1", "::1"]);
+    net(&near);
+    goes("localhost");
+
+    // A daemon in userspace carries only what goes through its `nc`.
+    for tun in [json!(false), Value::Null] {
+        with("/TUN", tun);
+        refused("100.64.0.2", "needs `ProxyCommand tailscale nc %h %p`");
     }
+    goes("100.64.0.2\nproxycommand tailscale nc %h %p");
+    // And through the program that is asked, not another one that has the usual name.
+    rig.program("own/ts", TAILSCALE);
+    let named = format!("[network.tailscale]\nbinary = \"~/own/ts\"\n{required}");
+    rig.config(&named);
+    refused(
+        "100.64.0.2\nproxycommand tailscale nc %h %p",
+        "through another host or program",
+    );
+    goes("100.64.0.2\nproxycommand ~/own/ts nc %h %p");
+    rig.config(&required);
+    net(&lab);
 
     // Someone else's device that no list shows is not taken for a machine at first sight.
     rig.config(
@@ -1399,7 +1447,7 @@ fn a_machine_that_requires_tailscale_gets_nothing_new_without_it() {
     hidden["Peer"]["b"] =
         json!({"ID": "nTheirs", "ShareeNode": true, "DNSName": "theirs.x.example."});
     net(&hidden);
-    rig.put("far.config", "theirs.x.example");
+    rig.put("far.config", "100.64.0.2");
     let no = rig.cli(&["on", "theirs", "--", "true"]);
     assert!(
         err(&no).contains("Tailscale does not know `theirs`"),
@@ -1407,7 +1455,6 @@ fn a_machine_that_requires_tailscale_gets_nothing_new_without_it() {
     );
     assert_eq!(rig.read(".local/state/oms/machines/theirs.device"), "");
     rig.config(&required);
-    rig.put("far.config", "lab.t.example");
     net(&lab);
 
     // It went while the code was on its way: the command does not start.
