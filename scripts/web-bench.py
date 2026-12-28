@@ -110,7 +110,7 @@ with tempfile.TemporaryDirectory(prefix="oms-w-") as tmp:
                     heard.append(time.monotonic())
                     return
 
-        target = sorted(runs.iterdir())[-1]
+        target = max(runs.iterdir(), key=lambda d: (d / "run.json").stat().st_mtime)
         lags = []
         for k in range(10):
             wanted = target.name.encode()

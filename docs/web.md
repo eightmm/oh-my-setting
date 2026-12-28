@@ -170,7 +170,8 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
 - Patches are shown with keys that OMS recognizes left out, and control characters by their
   number, such as `<U+001B>`; next to a key most of those are left out too. The patch itself is
   unchanged, and is applied with them.
-- An open page is told of changes, about a second later. Without one the server reads nothing.
+- An open page is told of changes, about a second later. For a run that has ended and is not
+  among the 2,000 that changed last it can take ten. Without a page the server reads nothing.
 
 ## Limits
 

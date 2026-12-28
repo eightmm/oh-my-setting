@@ -24,7 +24,7 @@ const EVERY: Duration = Duration::from_secs(1);
 /// The records of live runs are read again this often: their owner may have died without
 /// a word.
 const SWEEP: Duration = Duration::from_secs(10);
-/// Of more runs than this, those that have ended are looked at only then as well.
+/// Of those that have ended, only so many that changed last are looked at every time.
 const PROMPT: usize = 2000;
 /// A run directory without a record is of one that starts, for so long.
 const STARTING: Duration = Duration::from_secs(60);
@@ -342,6 +342,10 @@ impl Known {
             None => self.stamp.is_none() && self.since.elapsed() < STARTING,
         }
     }
+
+    fn changed_at(&self) -> i64 {
+        self.stamp.map_or(0, |(_, secs, ..)| secs)
+    }
 }
 
 /// The runs as they were last seen, also before nobody looked for a while.
@@ -363,9 +367,13 @@ impl Index {
         }
         let mut changed = Vec::new();
         // One that has ended still changes: its patch is applied, or judged.
-        let all = sweep || self.runs.len() <= PROMPT;
+        let mut times: Vec<_> = self.runs.values().map(Known::changed_at).collect();
+        let since = match times.len().checked_sub(PROMPT) {
+            Some(older @ 1..) if !sweep => *times.select_nth_unstable(older).1,
+            _ => 0,
+        };
         for (id, known) in &mut self.runs {
-            if !all && !known.live() {
+            if known.changed_at() < since && !known.live() {
                 continue;
             }
             if let Some(run) = reread(server, id, known, sweep)
