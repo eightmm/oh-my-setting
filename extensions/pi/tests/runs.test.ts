@@ -1888,9 +1888,15 @@ run("an agent's patch is listed, applied and removed again", async (r) => {
 	const { id } = details.run;
 	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`^Patches of agents:\n${id} claude .*"FAKE=edit": 2 files$`));
 	assert.match(body(await r.tool("oms_changes", { id })), /apply would fit[^]*\+changed/);
-	assert.match(body(await r.tool("oms_changes", { id, action: "apply" })), /^Applied, recorded as c/);
+	const applied = await r.tool("oms_changes", { id, action: "apply" });
+	assert.match(body(applied), /^Applied, recorded as c/);
+	assert.match(body(applied), /Apply did not test the resulting tree/);
+	assert.equal(applied.details.state, "applied");
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "changed\n");
-	assert.match(body(await r.tool("oms_changes", { id, action: "undo" })), /^Undone/);
+	assert.doesNotMatch(body(await r.tool("oms_changes", { id, action: "apply" })), /Apply did not test/);
+	const undo = body(await r.tool("oms_changes", { id, action: "undo" }));
+	assert.match(undo, /^Undone/);
+	assert.doesNotMatch(undo, /Apply did not test/);
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 });
 

@@ -140,8 +140,8 @@ export function checkWarning(run: Run): string | undefined {
 	return run.verified?.passed === false ? "failed" : undefined;
 }
 
-/** What OMS itself knows about a finished run. `whole` says that all its command printed is read with it, so its log is not named. */
-export function facts(run: Run, whole = false): string {
+/** `whole` includes the command output. A verdict receipt isn't a patch preview. */
+export function facts(run: Run, mode?: "whole" | "verdict"): string {
 	const code = run.exit_code === null ? "" : ` · exit code ${run.exit_code}`;
 	const out = [`[${run.id} · ${run.action} · ${who(run)} · ${run.status} · ${seconds(run)}s${code}]`];
 	// Provider messages are not ours either; one short line each cannot pose as more.
@@ -169,7 +169,8 @@ export function facts(run: Run, whole = false): string {
 	}
 	const checked = run.verified;
 	const warning = checkWarning(run);
-	if (run.continues && !checked && run.patch && !isLive(run)) out.push("Follow-up patch has no recorded verification.");
+	if (!checked && !warning && run.patch && !isLive(run) && !run.of)
+		out.push(run.continues ? "Follow-up patch has no recorded verification." : "No recorded patch verification.");
 	const replaced = run.verdict === "superseded";
 	if (checked) {
 		out.push(`Its verify command ${checkOutcome(checked)} in its copy: ${checked.command.replace(/\s+/g, " ").slice(0, 200)}`);
@@ -178,20 +179,31 @@ export function facts(run: Run, whole = false): string {
 	} else if (warning && !run.route.some((r) => r.startsWith("verify did not run: "))) {
 		out.push(`Its verify command ${warning}.`);
 	}
+	// Every result page repeats these facts. Keep complete names only;
+	// the structured run and the user's CLI retain both inventories.
+	let omitted = false;
+	function paths(files: string[]): string {
+		const names: string[] = [];
+		for (const file of files) {
+			if (names.length === 6 || file.length > 240) break;
+			names.push(file.replace(/[\t\r\n]/g, " "));
+		}
+		if (names.length < files.length) {
+			omitted = true;
+			names.push(`… and ${files.length - names.length} more`);
+		}
+		return names.join(", ");
+	}
 	if (run.patch) {
-		out.push(
-			`Changed in an isolated copy: ${run.changed_files.join(", ").replaceAll("\t", " ")}`,
-			`${run.partially_applied ? "Partially applied. Check the selection separately." : run.applied_at ? "Applied here." : "Nothing is applied yet."} Patch: ${run.patch}`,
-		);
+		const state = run.partially_applied ? "Partially applied. Check the selection separately." : run.applied_at ? "Applied here." : "Nothing is applied yet.";
+		if (mode === "verdict") out.push(`Patch (${run.changed_files.length} files). ${state}`);
+		else out.push(`Isolated copy: ${paths(run.changed_files)}`, `${state} Patch: ${run.patch}`);
 		if (run.of) out.push(`It wrote this checking ${run.of}: a by-product of the check, not a change to adopt.`);
 		else if (run.applied_at) out.push("oms_changes can undo that.");
 		else if (replaced) out.push(SUPERSEDED);
 		else if (warning) out.push("This patch is not offered for applying. The user can still apply it in the Agent Hub (/oms).");
-		else if (run.root) {
-			out.push(
-				`Inspect with oms_changes id ${run.id} from ${run.root}. If authorized, use action apply after review.`,
-				"If it does not fit, nothing is changed.",
-			);
+		else if (run.root && mode !== "verdict") {
+			out.push(`Inspect with oms_changes id ${run.id} from ${run.root}. Only if authorized: action apply after review. Conflicts block it.`);
 		}
 	}
 	const undone = !replaced && (run.root || run.continues) && (run.status !== "succeeded" || warning);
@@ -199,15 +211,16 @@ export function facts(run: Run, whole = false): string {
 		out.push("What is left can go to this run's id: it goes on with its files and conversation, or its files with another provider.");
 	}
 	if (run.kept) {
-		out.push(`Not in a patch as written (Git exclusions, conversions or cache): ${run.left_out.join(", ")}. Kept in ${run.kept}`);
+		out.push(`Not in a patch as written (Git exclusions, conversions or cache): ${paths(run.left_out)}. Kept in ${run.kept}`);
 	} else if (!run.patch && run.action === "delegate" && run.mode === "write" && run.status === "succeeded") {
 		// Small models sometimes report an edit they never made.
 		out.push(run.continues ? "No changes remain to apply." : "No file was changed, whatever the report says.");
 	}
+	if (omitted) out.push(`Full file lists: oms result ${run.id} --json (changed_files, left_out).`);
 	if (run.action === "job") {
 		if (run.log && !run.summary) out.push("It printed nothing.");
 		if (run.log) {
-			if (!whole) out.push(`Full output, with the same line numbers: ${run.log}`);
+			if (mode !== "whole") out.push(`Full output, with the same line numbers: ${run.log}`);
 		}
 		// The core was lost; the next one finds the log.
 		else if (!isLive(run)) out.push("What it printed until then: oms_agents result with its id.");
@@ -245,7 +258,7 @@ const CUT = /\[… \d+ bytes omitted; read the full result …\]/;
 /** What the main model sees of a finished run. The full report stays in the core. */
 export function report(run: Run): string {
 	const summary = run.focus?.text ?? run.summary;
-	const overview = facts(run, run.action === "job" && !PART.test(summary));
+	const overview = facts(run, run.action === "job" && !PART.test(summary) ? "whole" : undefined);
 	const known = run.handoff ? `${overview}\n${quote(run.handoff, "handoff")}` : overview;
 	if (!summary) return known;
 	const q = run.notes?.question;
