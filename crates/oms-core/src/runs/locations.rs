@@ -286,17 +286,24 @@ impl Manager {
         if wanted.is_empty() && names.is_empty() {
             return None;
         }
-        for survey in surveys {
+        // A location supplied by the caller needs neither a second copy nor
+        // an endorsement. Compare entire citations, not path/line prefixes.
+        let supplied: Vec<_> = super::PLACE
+            .find_iter(&req.task)
+            .take(128)
+            .map(|m| m.as_str().trim_start_matches("./"))
+            .collect();
+        for mut survey in surveys {
+            survey
+                .locations
+                .retain(|(p, _)| !supplied.contains(&p.as_str()) && !cited.contains(p));
             let by_path = |place: &str| {
                 place
                     .rsplit_once(':')
                     .is_some_and(|(file, _)| wanted.contains(&file))
             };
-            if names.is_empty()
-                && !survey
-                    .locations
-                    .iter()
-                    .any(|(place, _)| by_path(place) && !cited.contains(place))
+            if survey.locations.is_empty()
+                || names.is_empty() && !survey.locations.iter().any(|(place, _)| by_path(place))
             {
                 continue;
             }
@@ -324,10 +331,7 @@ impl Manager {
                 }
             }
             for ((place, stamp), by_symbol) in survey.locations.iter().zip(linked) {
-                if (by_path(place) || by_symbol)
-                    && !cited.contains(place)
-                    && version(cwd, place).as_ref() == Some(stamp)
-                {
+                if (by_path(place) || by_symbol) && version(cwd, place).as_ref() == Some(stamp) {
                     let (name, _) = place.rsplit_once(':')?;
                     if files.len() == 6 && !files.contains_key(name) {
                         continue;

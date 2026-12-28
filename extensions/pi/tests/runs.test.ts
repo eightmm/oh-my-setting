@@ -651,6 +651,123 @@ run("a run asked for again on another branch reports there, and none is promised
 	assert.equal(r.calls().length, 1);
 });
 
+run("recent anchors skip getBranch via parent links, while old, stale sibling and missing-parent anchors fall back", async (r) => {
+	const DEPTH = 100_000;
+	let leaf = `e${DEPTH - 5}`;
+	let missing: string | undefined;
+	let wrongParent = false;
+	let scans = 0;
+	let visited = 0;
+	const entry = (id: string): { id: string; parentId: string | null } | undefined => {
+		if (id === missing) return undefined;
+		if (id === "sib") return { id: "sib", parentId: `e${DEPTH - 10}` };
+		const match = /^e(\d+)$/.exec(id);
+		if (!match) return undefined;
+		const n = Number(match[1]);
+		return { id, parentId: n > 0 ? `e${n - 1}` : null };
+	};
+	const manager = () => ({
+		getLeafId: () => leaf,
+		getLeafEntry: () => entry(leaf),
+		getEntry: (id: string) => {
+			visited++;
+			return entry(wrongParent ? `e${DEPTH - 5}` : id);
+		},
+		getBranch: () => {
+			scans++;
+			const path: { id: string; parentId: string | null }[] = [];
+			let cur = entry(leaf);
+			while (cur) {
+				path.push(cur);
+				cur = cur.parentId ? entry(cur.parentId) : undefined;
+			}
+			return path.reverse();
+		},
+	});
+	Object.assign(r.ctx.sessionManager, manager());
+	const ask = (label: string) => r.tool("oms_agents", { action: "ask", task: `${label} FAKE=gate`, provider: "claude", background: true });
+	const status = async (id: string) => body(await r.tool("oms_agents", { action: "result", id }));
+
+	// A single recent anchor in a 100k branch is proven without calling getBranch().
+	const recent = (await ask("recent")).details.run.id;
+	leaf = `e${DEPTH}`;
+	visited = 0;
+	await r.emit("session_tree", { oldLeafId: `e${DEPTH - 5}`, newLeafId: leaf });
+	assert.equal(scans, 0, "recent anchor skips full branch scan");
+	assert.equal(visited, 5, "walks only the 5 parent hops to the anchor");
+	assert.match(await status(recent), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+
+	// Reload keeps the anchor and still uses the bounded suffix fast path.
+	let currentManager = r.ctx.sessionManager;
+	Object.defineProperty(r.ctx, "sessionManager", {
+		configurable: true,
+		get: () => currentManager,
+		set: (next) => { currentManager = { ...next, ...manager() }; },
+	});
+	visited = 0;
+	await r.replace("reload", "session-1");
+	assert.equal(scans, 0, "reload with recent anchor skips full branch scan");
+	assert.equal(visited, 5, "reload walks only the 5 parent hops to the kept anchor");
+	assert.match(await status(recent), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+
+	// A missing parent stops the suffix walk and falls back to authoritative getBranch().
+	missing = `e${DEPTH - 2}`;
+	visited = 0;
+	await r.emit("session_tree", { oldLeafId: leaf, newLeafId: leaf });
+	assert.equal(scans, 1, "missing parent falls back to getBranch");
+	assert.equal(visited, 2, "stops as soon as parent lookup returns undefined");
+	assert.match(await status(recent), /Still working\. Ask again later\.$/);
+	// A lookup returning the anchor instead of the requested parent is not proof.
+	wrongParent = true;
+	await r.emit("session_tree", { oldLeafId: leaf, newLeafId: leaf });
+	assert.equal(scans, 2);
+	assert.match(await status(recent), /Still working\. Ask again later\.$/);
+	wrongParent = false;
+	missing = undefined;
+
+	// An anchor at the exact 512-entry boundary (511 hops) still hits the fast path.
+	leaf = `e${DEPTH - 511}`;
+	const boundary = (await ask("boundary")).details.run.id;
+	leaf = `e${DEPTH}`;
+	scans = 0;
+	visited = 0;
+	await r.emit("session_tree", { oldLeafId: `e${DEPTH - 511}`, newLeafId: leaf });
+	assert.equal(scans, 0, "512th entry in suffix proves both recent and boundary anchors");
+	assert.equal(visited, 511);
+	assert.match(await status(boundary), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+
+	// An old anchor beyond the suffix bound falls back to getBranch() and stays on-branch.
+	leaf = `e${DEPTH - 600}`;
+	const old = (await ask("old")).details.run.id;
+	leaf = `e${DEPTH}`;
+	scans = 0;
+	visited = 0;
+	await r.emit("session_tree", { oldLeafId: `e${DEPTH - 600}`, newLeafId: leaf });
+	assert.equal(scans, 1, "old anchor beyond suffix falls back to getBranch");
+	assert.equal(visited, 511, "suffix walk stays bounded before fallback");
+	assert.match(await status(old), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+	assert.match(await status(recent), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+
+	// A stale sibling anchor alongside recent/old on-branch anchors falls back and is marked away.
+	leaf = "sib";
+	const stale = (await ask("stale")).details.run.id;
+	leaf = `e${DEPTH}`;
+	scans = 0;
+	await r.emit("session_tree", { oldLeafId: "sib", newLeafId: leaf });
+	assert.equal(scans, 1, "stale sibling anchor cannot be proven in suffix and falls back");
+	assert.match(await status(stale), /Still working\. Ask again later\.$/);
+	assert.match(await status(recent), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+	assert.match(await status(old), /Still working\. Its result will arrive as a message; do not ask again\.$/);
+
+	writeFileSync(join(r.home, "open"), "");
+	await until("on-branch runs deliver and stale sibling is suppressed", () =>
+		r.messages.flatMap(({ message }) => message.details.runs.map((run: { id: string }) => run.id)).length === 3 &&
+		r.notes.some((note) => note.includes(stale) && note.includes("another branch")),
+	);
+	const delivered = r.messages.flatMap(({ message }) => message.details.runs.map((run: { id: string }) => run.id)).sort();
+	assert.deepEqual(delivered, [boundary, old, recent].sort());
+});
+
 /** What Pi gives a TUI: a widget slot, a theme and the context share. */
 function tui(r: Rig) {
 	const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
@@ -1888,9 +2005,15 @@ run("an agent's patch is listed, applied and removed again", async (r) => {
 	const { id } = details.run;
 	assert.match(body(await r.tool("oms_changes", {})), new RegExp(`^Patches of agents:\n${id} claude .*"FAKE=edit": 2 files$`));
 	assert.match(body(await r.tool("oms_changes", { id })), /apply would fit[^]*\+changed/);
-	assert.match(body(await r.tool("oms_changes", { id, action: "apply" })), /^Applied, recorded as c/);
+	const applied = await r.tool("oms_changes", { id, action: "apply" });
+	assert.match(body(applied), /^Applied, recorded as c/);
+	assert.match(body(applied), /Apply did not test the resulting tree/);
+	assert.equal(applied.details.state, "applied");
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "changed\n");
-	assert.match(body(await r.tool("oms_changes", { id, action: "undo" })), /^Undone/);
+	assert.doesNotMatch(body(await r.tool("oms_changes", { id, action: "apply" })), /Apply did not test/);
+	const undo = body(await r.tool("oms_changes", { id, action: "undo" }));
+	assert.match(undo, /^Undone/);
+	assert.doesNotMatch(undo, /Apply did not test/);
 	assert.equal(readFileSync(join(r.repo, "a.txt"), "utf8"), "hello\n");
 });
 
@@ -1988,11 +2111,16 @@ run("the OMS footer comes back after a reload, until Pi's own is chosen", async 
 });
 
 run("resuming a saved branch delivers a missed completion once and never starts a worker", async (r) => {
-	const saved = (path: string[], shown?: unknown) => Object.assign(r.ctx.sessionManager, {
-		getSessionFile: () => join(r.home, "saved.jsonl"),
-		getLeafId: () => path.at(-1),
-		getBranch: () => [...path.map((id) => ({ id })), ...(shown ? [{ id: "result", type: "custom_message", customType: "oms-result", details: shown }] : [])],
-	});
+	const saved = (path: string[], shown?: unknown) => {
+		const entries = path.map((id, i) => ({ id, parentId: path[i - 1] ?? null }));
+		if (shown) entries.push(Object.assign({ id: "result", parentId: path.at(-1)! }, { type: "custom_message", customType: "oms-result", details: shown }));
+		Object.assign(r.ctx.sessionManager, {
+			getSessionFile: () => join(r.home, "saved.jsonl"),
+			getLeafId: () => entries.at(-1)?.id,
+			getEntry: (id: string) => entries.find((e) => e.id === id),
+			getBranch: () => entries.slice(),
+		});
+	};
 	saved(["root", "asked"]);
 	const ask = { action: "ask", task: "FAKE=ok", background: true };
 	const started = await r.tool("oms_agents", ask);
@@ -2021,6 +2149,87 @@ run("resuming a saved branch delivers a missed completion once and never starts 
 	assert.equal(r.messages.length, 1);
 	assert.equal(r.calls().length, 1);
 });
+
+run("a result appended during recovery is not delivered twice or found by walking all 24k entries", async (r) => {
+	const file = () => join(r.home, "saved.jsonl");
+	Object.assign(r.ctx.sessionManager, { getSessionFile: file, getLeafId: () => "asked", getEntry: () => ({ id: "asked", parentId: null }), getBranch: () => [{ id: "asked" }] });
+	const started = await r.tool("oms_agents", { action: "ask", task: "FAKE=ok", background: true });
+	await until("the first message", () => r.messages.some(({ message }) => message.customType === "oms-result"));
+	const { details } = r.messages[0]!.message;
+	r.messages.length = 0;
+	await r.replace("resume", "session-1");
+	const entries = Array.from({ length: 24_000 }, (_, i) => ({ id: String(i), parentId: i ? String(i - 1) : null }));
+	entries.push({ id: "asked", parentId: "23999" });
+	let scans = 0, lookups = 0;
+	Object.assign(r.ctx.sessionManager, {
+		getSessionFile: file, getLeafId: () => entries.at(-1)!.id,
+		getEntry: (id: string) => { lookups++; return entries[id === "asked" ? 24000 : id === "result" ? 24001 : Number(id)]; },
+		getBranch: () => { scans++; return entries.slice(); },
+	});
+	const get = Core.prototype.call;
+	const core = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof get>) {
+		const answer = await get.apply(this, args);
+		if (args[0] === "agent.get" && (args[1] as Methods["agent.get"][0]).id === started.details.run.id) {
+			entries.push(Object.assign({ id: "result", parentId: "asked" }, { type: "custom_message", customType: "oms-result", details }));
+		}
+		return answer;
+	});
+	try {
+		await r.emit("session_tree");
+		await until("the saved result during lookup", () => entries.at(-1)?.id === "result");
+		await new Promise((done) => setImmediate(done));
+		assert.equal(r.messages.length, 0, "Pi persisted the same result during agent.get");
+		const pending = () => JSON.parse(readFileSync(join(r.home, ".local/state/oms/requests.json"), "utf8"))[0].pending;
+		await r.emit("agent_settled");
+		await until("acknowledgement on the same branch", () => !pending());
+		assert.equal(scans, 0);
+		assert.ok(lookups > 0 && lookups <= 3 * 4096, `${lookups} entry lookups`);
+		assert.equal(r.calls().length, 1);
+	} finally { core.mock.restore(); }
+});
+
+for (const move of ["missing ancestor", "shifted window", "sibling"]) {
+	run(`a receipt stays tied to its saved suffix: ${move}`, async (r) => {
+		const file = () => join(r.home, "saved.jsonl");
+		const asked = { id: "asked", parentId: move === "missing ancestor" ? "missing" : null };
+		const entries = new Map<string, { id: string; parentId: string | null }>([[asked.id, asked]]);
+		let leaf = asked.id;
+		const session = { getSessionFile: file, getLeafId: () => leaf, getEntry: (id: string) => entries.get(id), getBranch: () => [...entries.values()] };
+		Object.assign(r.ctx.sessionManager, session);
+		await r.tool("oms_agents", { action: "ask", task: "FAKE=ok", background: true });
+		await until("initial delivery", () => r.messages.length === 1);
+		const { details } = r.messages.pop()!.message;
+		await r.replace("resume", "session-1");
+		const append = (id: string) => {
+			entries.set(id, { id, parentId: leaf });
+			leaf = id;
+		};
+		append("result");
+		Object.assign(entries.get(leaf)!, { type: "custom_message", customType: "oms-result", details });
+		if (move === "shifted window") for (let i = 2; i < 4096; i++) append(String(i));
+		Object.assign(r.ctx.sessionManager, session);
+		const call = Core.prototype.call;
+		let returned = false;
+		const core = mock.method(Core.prototype, "call", async function (this: Core, ...args: Parameters<typeof call>) {
+			const answer = await call.apply(this, args);
+			if (args[0] === "delivery.pending") {
+				if (move === "shifted window") { append("more"); append("later"); }
+				if (move === "sibling") { leaf = asked.id; append("other"); }
+				returned = true;
+			}
+			return answer;
+		});
+		try {
+			await r.emit("session_tree");
+			await until("pending receipt lookup", () => returned);
+			await new Promise((go) => setImmediate(go));
+			const methods = core.mock.calls.map((c) => c.arguments[0]);
+			assert.equal(methods.includes("delivery.ack"), move !== "sibling");
+			assert.ok(!methods.includes("agent.get"));
+			assert.equal(r.messages.length, 0);
+		} finally { core.mock.restore(); }
+	});
+}
 
 run("a Hub revision rechecks the selected hunk and starts a continuation only after input", async (r) => {
 	const first = await r.tool("oms_agents", { action: "delegate", provider: "codex", write: true, task: "FAKE=edit" });

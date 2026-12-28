@@ -20,21 +20,38 @@ pub(super) fn save_with_request(
     record: &Record,
     request_root: Option<String>,
 ) -> Result<()> {
-    store.make_dir(&record.id)?;
-    let _turn = turn_of(store, &record.id)?;
-    // Forgotten while this look was under way: it does not come back.
-    if retired(store, &record.id)? {
-        let _ = std::fs::remove_dir_all(store.dir(&record.id));
+    let id = &record.id;
+    if !crate::store::plain_id(id) {
+        return Err(Failure::invalid("invalid remote run id"));
+    }
+    // Stage the first observation outside the inventory. An existing run
+    // directory without its record is damage, never a fresh start.
+    // A concurrent forget can move the directory just before the open.
+    // Check for absence after the lock attempt, then honor the tombstone.
+    let turn = match turn_of(store, id) {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dropped(store, id) => None,
+        Err(e) => return Err(e.into()),
+    };
+    if retired(store, id)? {
         return Ok(());
     }
-    let known = match store.load(&record.id) {
-        Ok(run) if run.action == Action::Remote => Some(run),
-        Ok(_) => return Err(Failure::invalid(format!("{} is no remote job", record.id))),
-        Err(_) => None,
+    let known = if turn.is_some() {
+        let run = store.load(id)?;
+        if run.action != Action::Remote {
+            return Err(Failure::invalid(format!("{id} is no remote job")));
+        }
+        Some(run)
+    } else {
+        None
     };
     // The log says what was last logged, also when a look died before it saved
     // the record: that is not logged again.
-    let logged = store.events(&record.id, 0, usize::MAX)?;
+    let logged = if known.is_some() {
+        store.events(id, 0, usize::MAX)?
+    } else {
+        Vec::new()
+    };
     let last = logged.iter().rev().find_map(|e| match e.what {
         Happened::Status { to, .. } => Some(to),
         _ => None,
@@ -107,17 +124,51 @@ pub(super) fn save_with_request(
         error: run.error.clone().filter(|_| ended),
         exit_code: run.exit_code.filter(|_| ended),
     });
-    store.log(&run.id, &mut run.seq, what.into_iter().collect())?;
-    store.save(&run)?;
+    let events = what.into_iter().collect();
+    if turn.is_some() {
+        store.log(&run.id, &mut run.seq, events)?;
+        store.save(&run)?;
+    } else {
+        let (_stage, name) = staging(store)?;
+        let ready = store.dir(&name);
+        crate::store::private_dir(&ready)?;
+        store.log(&name, &mut run.seq, events)?;
+        Store::write_record(&ready, &run, true)?;
+        // Some state filesystems support directory rename but not its
+        // exclusive flag. Starts hold the ID claim. Recheck absence on the
+        // fallback; even a racing nonempty directory cannot be replaced.
+        use rustix::{
+            fs::{CWD, RenameFlags, renameat_with},
+            io::Errno,
+        };
+        let dest = store.dir(id);
+        match renameat_with(CWD, &ready, CWD, &dest, RenameFlags::NOREPLACE) {
+            Ok(()) => {}
+            Err(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) if dropped(store, id) => {
+                std::fs::rename(ready, dest)?;
+            }
+            Err(e) => return Err(std::io::Error::from(e).into()),
+        }
+    }
     if let Some((root, times, allocations)) = usage {
         crate::usage::request::remote(store, root, &run.id, times, allocations);
     }
     Ok(())
 }
 
+// Keep both renames on the runs filesystem. Neither the temporary name nor
+// a crash remnant is a run ID. Only clean up a directory we just created.
+fn staging(store: &Store) -> Result<(crate::history::Temp, String)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let name = format!(".remote-{:016x}", super::fresh());
+    let dir = store.dir(&name);
+    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    Ok((crate::history::Temp(dir), format!("{name}/run")))
+}
+
 /// Each process that looks writes the record: one at a time, so that a change of
 /// status is logged once.
-fn turn_of(store: &Store, id: &str) -> Result<std::fs::File> {
+fn turn_of(store: &Store, id: &str) -> std::io::Result<std::fs::File> {
     let turn = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -176,15 +227,47 @@ pub fn load(store: &Store, id: &str) -> Result<Record> {
 
 /// Newest first.
 pub fn records(store: &Store) -> Vec<Record> {
-    // Their ids start with `m`, those of other runs with `r`: no other record is read.
-    let dirs = std::fs::read_dir(store.dir("")).into_iter().flatten();
-    let ids = dirs.filter_map(|d| d.ok()?.file_name().into_string().ok());
-    let ids = ids.filter(|id| id.starts_with('m'));
-    let mut all: Vec<_> = ids.filter_map(|id| load(store, &id).ok()).collect();
+    scan(store, false).unwrap_or_default()
+}
+
+// A display can omit damaged entries. A submit or a release cannot count
+// a possibly live job as free space, even if its machine is unknown.
+pub(super) fn scan(store: &Store, strict: bool) -> Result<Vec<Record>> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(store.dir(""))? {
+        let dir = match entry {
+            Ok(dir) => dir,
+            Err(e) if strict => return Err(e.into()),
+            Err(_) => continue,
+        };
+        let Ok(id) = dir.file_name().into_string() else {
+            continue;
+        };
+        if !id.starts_with('m') || !crate::store::plain_id(&id) {
+            continue;
+        }
+        match load(store, &id) {
+            Ok(record) => all.push(record),
+            Err(_) if strict && !dropped(store, &id) => {
+                return Err(Failure::invalid(format!(
+                    "cannot check submit limits: inspect the record of {id} before submitting or releasing a job"
+                )));
+            }
+            Err(_) => {}
+        }
+    }
     all.sort_by(|a, b| {
         (b.started_at, b.started_ms, &b.id).cmp(&(a.started_at, a.started_ms, &a.id))
     });
-    all
+    Ok(all)
+}
+
+pub(super) fn dropped(store: &Store, id: &str) -> bool {
+    crate::store::plain_id(id)
+        && store
+            .dir(id)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 impl Record {
@@ -289,6 +372,7 @@ pub fn forget(store: &Store, id: &str) -> Result<()> {
             }
             return discard(store, id);
         }
+        Err(e) if !dropped(store, id) => return Err(e),
         Err(missing) => missing,
     };
     let file = store.remote().join(format!("{id}.read"));
@@ -308,6 +392,10 @@ fn discard(store: &Store, id: &str) -> Result<()> {
     // First the mark, so that a look under way does not write it again.
     std::fs::write(tombstone(store, id), "")?;
     let _turn = turn_of(store, id)?;
-    std::fs::remove_dir_all(store.dir(id))?;
+    // Drop the visible name in one step, before deleting any files.
+    let (_stage, name) = staging(store)?;
+    let retired = store.dir(&name);
+    std::fs::rename(store.dir(id), &retired)?;
+    std::fs::remove_dir_all(retired)?;
     Ok(())
 }

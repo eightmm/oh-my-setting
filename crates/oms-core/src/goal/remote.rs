@@ -90,13 +90,16 @@ pub(super) async fn read(
     let Ok(project) = Project::load(goal.cwd.as_ref()) else {
         return Readings::default();
     };
+    let Ok(cfg) = manager.recovery_config() else {
+        return Readings::default();
+    };
     let mut jobs = BTreeMap::new();
     readings.children.retain(|id, child| {
         let Ok(r) = remote::load(&manager.store, child) else {
             return false;
         };
         if r.launcher.as_ref() != Some(id)
-            || machines::allowed(&manager.cfg, &r.machine, project.bars(&r.machine)).is_err()
+            || machines::allowed(&cfg, &r.machine, project.bars(&r.machine)).is_err()
         {
             return false;
         }
@@ -106,8 +109,7 @@ pub(super) async fn read(
         true
     });
     if !jobs.is_empty() {
-        readings.confirmed =
-            remote::confirmed(&manager.store, &manager.cfg, jobs, remote::SOON).await;
+        readings.confirmed = remote::confirmed(manager, &cfg, jobs, remote::SOON).await;
     }
     readings
 }
