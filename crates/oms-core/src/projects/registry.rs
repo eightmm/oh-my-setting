@@ -4,9 +4,10 @@
 //! guessed, and no two projects become one.
 use super::{
     ABANDONED, Counts, DAY, GITFILE, Place, Project, Session, ago, clean, common, find, gather,
-    goals, key, matter, waits,
+    goals, key, matter, seconds, waits,
 };
 use crate::{
+    config::{Config, Paths},
     goal::State,
     remote,
     runs::{lock, orphaned},
@@ -595,22 +596,18 @@ impl Seen {
     }
 }
 
-/// Everything OMS keeps that names a directory, and since when no run is missing.
-fn evidence(store: &Store, sessions: &[Session], now: i64) -> Result<(Vec<Seen>, Option<i64>)> {
+/// Everything OMS keeps that names a directory, and when the records of runs were last
+/// written, those of agents and of commands.
+fn evidence(store: &Store, sessions: &[Session], now: i64) -> Result<(Vec<Seen>, [Vec<i64>; 2])> {
     let mut all = Vec::new();
-    // Agents and commands are pruned apart from each other. A record that is kept for
-    // another reason than its age says nothing about when pruning began.
-    let mut kept: [Option<i64>; 2] = [None, None];
+    let mut saved = [Vec::new(), Vec::new()];
     for mut run in store.list()? {
         orphaned(&mut run);
         let live = run.status.is_live() && run.status != crate::types::RunStatus::Orphaned;
-        let spared = live
-            || run.local_config.is_some()
-            || run.group.is_some()
-            || store.worktree(&run.id).exists();
-        if run.remote.is_none() && !spared {
-            let oldest = &mut kept[usize::from(run.action == Action::Job)];
-            *oldest = Some(oldest.map_or(run.created_at, |at| at.min(run.created_at)));
+        if run.remote.is_none() {
+            let file = fs::metadata(store.dir(&run.id).join("run.json"));
+            let at = file.and_then(|m| m.modified()).map_or(now, seconds);
+            saved[usize::from(run.action == Action::Job)].push(at);
         }
         let used = match &run.remote {
             Some(job) if run.status.is_live() => job.seen_at,
@@ -656,14 +653,27 @@ fn evidence(store: &Store, sessions: &[Session], now: i64) -> Result<(Vec<Seen>,
             .map(|s| label(Path::new(&s.directory), s.used_at, true)),
     );
     all.retain(|s| s.job.is_some() || s.path.is_absolute());
-    Ok((all, kept.into_iter().flatten().max()))
+    Ok((all, saved))
+}
+
+/// Until when records can have been removed, if any can. The store keeps so many of the
+/// last written of a kind; `lost`: some that were known are not there any more.
+fn removed(saved: [Vec<i64>; 2], lost: bool) -> Option<i64> {
+    let cfg = Paths::from_env().and_then(|paths| Config::load(&paths));
+    let keep = cfg.unwrap_or_default().limits.keep_runs.max(1);
+    let last = saved.into_iter().filter_map(|mut saved| {
+        saved.sort_unstable_by_key(|at| Reverse(*at));
+        let oldest = saved.get(keep - 1).or(saved.last().filter(|_| lost));
+        oldest.copied()
+    });
+    last.max()
 }
 
 /// The projects with what the records, goals, change lists and sessions tell of by now.
 /// What is new is saved; a later use alone only once an hour.
 pub fn discover(store: &Store, sessions: &[Session], now: i64) -> Result<Registry> {
     let registry = load(store)?;
-    let (seen, oldest) = evidence(store, sessions, now)?;
+    let (seen, written) = evidence(store, sessions, now)?;
     // Before the lock: other processes need not wait for a slow disk.
     let paths: Vec<_> = seen.iter().flat_map(Seen::asks).collect();
     let roots = registry
@@ -678,13 +688,14 @@ pub fn discover(store: &Store, sessions: &[Session], now: i64) -> Result<Registr
     let saved = registry.file.clone();
     registry.refresh(now);
     let there: HashSet<_> = seen.iter().filter_map(|s| s.run.clone()).collect();
+    let known = registry.file.runs.len();
     // One that another process saw later than we looked is no lost one.
     let kept = |id: &String| there.contains(id) || store.dir(id).exists();
     registry.file.runs.retain(|id, _| kept(id));
+    let lost = registry.file.runs.len() < known;
     registry.take(store, seen, now)?;
-    if oldest.is_some_and(|at| at > registry.file.read_at) {
-        registry.file.gap = registry.file.gap.max(oldest);
-    }
+    let gap = removed(written, lost).filter(|at| *at > registry.file.read_at);
+    registry.file.gap = registry.file.gap.max(gap);
     registry.file.read_at = now;
     if registry.file.differs(&saved) {
         registry.save(store)?;

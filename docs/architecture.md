@@ -1326,8 +1326,9 @@ the top, so only what is below the one that hangs is left out. All looks of one 
 together take at most 30 seconds, and it says how many directories it could not look at.
 
 Old records are pruned, so a project may have been used in runs that nobody can see any
-more. If the oldest record left is younger than the last look at them, that time is kept,
-and `--unused` lists only projects that were certainly not used after it.
+more. The `keep_runs` last written of a kind stay. If as many were written since the last look,
+or known ones are gone, the time of the oldest of them is kept, and `--unused` lists only
+projects that were certainly not used after it.
 
 ## GitHub
 

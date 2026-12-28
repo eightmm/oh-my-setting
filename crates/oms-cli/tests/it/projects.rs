@@ -704,6 +704,59 @@ fn unused_is_said_only_where_no_record_can_be_missing() {
 }
 
 #[test]
+fn only_records_that_can_have_been_removed_make_a_use_unsure() {
+    let unused = |rig: &Rig| done(rig, &["projects", "list", "--unused"]);
+    let looked = |rig: &Rig, ago: i64| {
+        list(rig);
+        edit(rig, |s| s["read_at"] = json!(oms_core::now() - ago));
+    };
+    // The first command ever is no sign that older ones were removed.
+    let rig = scratch(Rig::new());
+    let mut c = rig.serve();
+    let (old, busy) = (clone(&rig, "old"), clone(&rig, "busy"));
+    run(&rig, &mut c, &old, 60 * DAY);
+    looked(&rig, 59 * DAY);
+    let job = json!({"command": "true", "cwd": busy, "env": {"PATH": "/usr/bin:/bin"}});
+    let job = c.call("job.start", job).unwrap();
+    let id = job["run"]["id"].as_str().unwrap();
+    c.wait(id);
+    age(&rig, id, DAY);
+    let said = unused(&rig);
+    assert!(
+        said.contains(text(&old)) && !said.contains("may have been used"),
+        "{said}"
+    );
+
+    // A record that was written again outlives younger ones.
+    let rig = scratch(Rig::new());
+    rig.config("[limits]\nkeep_runs = 3\n");
+    let mut c = rig.serve();
+    let (old, busy) = (clone(&rig, "old"), clone(&rig, "busy"));
+    let judged = run(&rig, &mut c, &busy, 100 * DAY);
+    run(&rig, &mut c, &old, 50 * DAY);
+    looked(&rig, 50 * DAY);
+    let file = rig
+        .home
+        .join(STATE)
+        .join("runs")
+        .join(&judged)
+        .join("run.json");
+    let time = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * DAY as u64);
+    let file = fs::File::options().write(true).open(file).unwrap();
+    file.set_modified(time).unwrap();
+    // Those of the old one are now the first to go: one from 10 days ago as well.
+    let lost = run(&rig, &mut c, &old, 10 * DAY);
+    for ago in [7, 6] {
+        run(&rig, &mut c, &busy, ago * DAY);
+    }
+    let left = fs::read_dir(rig.home.join(STATE).join("runs")).unwrap();
+    let left: Vec<_> = left.map(|e| e.unwrap().file_name()).collect();
+    assert!(!left.contains(&(&*lost).into()) && left.contains(&(&*judged).into()));
+    let said = unused(&rig);
+    assert!(said.contains("1 more may have been used since"), "{said}");
+}
+
+#[test]
 fn an_archived_project_is_only_out_of_the_list() {
     let rig = scratch(Rig::new());
     let mut c = rig.serve();
