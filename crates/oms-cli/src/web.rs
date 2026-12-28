@@ -4,7 +4,7 @@
 use crate::stop_signal;
 use clap::{Args, Subcommand};
 use oms_core::{
-    config::Paths,
+    config::{Config, Paths},
     machines, process, remote,
     runs::Manager,
     types::{Failure, FailureKind, ProcessId, Result},
@@ -281,7 +281,8 @@ fn claim(dir: &Path) -> Result<fs::File> {
 
 /// What this computer is called in Tailscale, asked once.
 async fn own_name(manager: &Manager) -> Result<String> {
-    let heard = machines::network(&manager.store, true).await?;
+    let cfg = Config::load(&Paths::from_env()?)?;
+    let heard = machines::network(&manager.store, &cfg.network.tailscale, true).await?;
     let why = |what: String| Failure::invalid(format!("--tailscale needs Tailscale here: {what}"));
     if let Some(e) = heard.error {
         return Err(why(e));
