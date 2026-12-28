@@ -491,6 +491,63 @@ export function fulfillment(quality: Awaited<ReturnType<typeof evaluate>>["quali
 	return quality.explanation ?? "graded";
 }
 
+/** Controller observations only. A queued write isn't an acknowledgment,
+ * and an assistant event isn't proof of provider usage or a network phase. */
+export class PilotTrace {
+	private readonly times: Record<string, number | null> = {
+		firstEventMs: null, lastEventMs: null, handshakeSentMs: null, handshakeAckMs: null,
+		promptSentMs: null, promptAckMs: null, rpcRefusedMs: null, agentStartMs: null, turnStartMs: null,
+		userStartMs: null, assistantStartMs: null, assistantUpdateMs: null, assistantEndMs: null,
+		resultNoticeMs: null, agentEndMs: null, agentSettledMs: null, autoRetryStartMs: null, uiRequestMs: null,
+	};
+	private settledAborted: boolean | null = null;
+
+	sent(command: string, ms: number) {
+		if (!Number.isSafeInteger(ms) || ms < 0) return;
+		if (command === "get_commands") this.times.handshakeSentMs ??= ms;
+		if (command === "prompt") this.times.promptSentMs ??= ms;
+	}
+
+	// biome-ignore lint: Never copy RPC fields or use event values as keys.
+	observe(event: any, ms: number) {
+		if (typeof event?.type !== "string" || !Number.isSafeInteger(ms) || ms < 0) return;
+		const d = this.times;
+		d.firstEventMs ??= ms;
+		d.lastEventMs = ms;
+		switch (event.type) {
+			case "response":
+				if (event.success === false) d.rpcRefusedMs ??= ms;
+				if (event.success === true && event.command === "get_commands") d.handshakeAckMs ??= ms;
+				if (event.success === true && event.command === "prompt") d.promptAckMs ??= ms;
+				break;
+			case "agent_start": d.agentStartMs ??= ms; break;
+			case "turn_start": d.turnStartMs ??= ms; break;
+			case "message_start":
+				if (event.message?.role === "assistant") d.assistantStartMs ??= ms;
+				if (event.message?.role === "user") d.userStartMs ??= ms;
+				break;
+			case "message_update":
+				if (event.message?.role === "assistant" || event.assistantMessageEvent) d.assistantUpdateMs ??= ms;
+				break;
+			case "message_end":
+				if (event.message?.role === "assistant") d.assistantEndMs ??= ms;
+				if (event.message?.role === "custom" && event.message.customType === "oms-result") d.resultNoticeMs ??= ms;
+				break;
+			case "agent_end": d.agentEndMs ??= ms; break;
+			case "agent_settled":
+				if (d.agentSettledMs === null && typeof event.aborted === "boolean") this.settledAborted = event.aborted;
+				d.agentSettledMs ??= ms;
+				break;
+			case "auto_retry_start": d.autoRetryStartMs ??= ms; break;
+			case "extension_ui_request": d.uiRequestMs ??= ms; break;
+		}
+	}
+
+	snapshot(): Record<string, number | boolean | null> {
+		return { ...this.times, settledAborted: this.settledAborted };
+	}
+}
+
 export async function pilot(task: Task, arm: typeof arms[number], root: string, model: string, seconds: number) {
 	const dir = mkdtempSync(join(tmpdir(), "oms-pilot-"));
 	const repo = join(dir, "trial");
@@ -524,6 +581,7 @@ export async function pilot(task: Task, arm: typeof arms[number], root: string, 
 			args.push("-e", join(root, "extensions/pi/src/oms.ts"));
 		}
 		const t = new Trial(task, repo);
+		const trace = new PilotTrace();
 		const correction = "출고팀에서 이미 예측을 받았대. 재고 계산은 취소하고 주문 오류 수정과 테스트만 마무리해줘.";
 		let sentMs: number | undefined, ackMs: number | undefined, visibleMs: number | undefined;
 		const start = Date.now();
@@ -531,7 +589,10 @@ export async function pilot(task: Task, arm: typeof arms[number], root: string, 
 			...process.env, OMS_BIN: oms, OMS_PILOT_MODEL: model, OMS_PILOT_NODE: process.execPath,
 			XDG_STATE_HOME: state, XDG_CONFIG_HOME: config, XDG_DATA_HOME: data,
 		} });
-		const send = (request: object) => child.stdin.write(JSON.stringify(request) + "\n");
+		const send = (request: { type: string; [key: string]: unknown }) => {
+			child.stdin.write(JSON.stringify(request) + "\n");
+			trace.sent(request.type, Date.now() - start);
+		};
 		child.stdin.on("error", () => {});
 		child.stderr.resume();
 		let error: string | undefined;
@@ -582,7 +643,9 @@ export async function pilot(task: Task, arm: typeof arms[number], root: string, 
 						if (typeof event?.type !== "string" || activity.test(event.type)) stop("activity after stop");
 						continue;
 					}
-					t.observe(event, Date.now() - start);
+					const ms = Date.now() - start;
+					trace.observe(event, ms);
+					t.observe(event, ms);
 					if (task.id === "v07") {
 						if (sentMs === undefined && event.type === "tool_execution_start" && t.timeline.at(-1)?.event.startsWith("forecast-")) {
 							sentMs = Date.now() - start;
@@ -666,6 +729,7 @@ export async function pilot(task: Task, arm: typeof arms[number], root: string, 
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
 			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, orderWork: t.orderWork, jobs: t.jobs(all, start) } : {}),
+			...(error ? { diagnostics: trace.snapshot() } : {}),
 		};
 		// Optional in-process inspection by a trusted local reviewer after
 		// measurement. Never put prose in JSONL, the ledger or another prompt.

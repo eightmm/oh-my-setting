@@ -4,7 +4,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { b8Plan, fulfillment, plan, runB8, Trial, trialTotal } from "./paired.ts";
+import { b8Plan, fulfillment, PilotTrace, plan, runB8, Trial, trialTotal } from "./paired.ts";
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
 import { pilotCommand, testTree } from "./pilot-files.ts";
@@ -888,4 +888,98 @@ test("a worker row reports patch presence, partial application and verification 
 	const said = JSON.stringify([bare, drafted, partial, failed]);
 	for (const secret of ["SECRET-CHECK", "SECRET-OUTPUT", "packages/slug/index.mjs"])
 		assert.ok(!said.includes(secret), `the row leaked ${secret}`);
+});
+
+test("pilot diagnostics distinguish zero-message_end failure stages without leaking payloads", () => {
+	// 1. Hung before handshake ack
+	const beforeHandshake = new PilotTrace();
+	beforeHandshake.sent("get_commands", 2);
+	const s1 = beforeHandshake.snapshot();
+	assert.equal(s1.handshakeSentMs, 2);
+	assert.equal(s1.handshakeAckMs, null);
+	assert.equal(s1.firstEventMs, null);
+	assert.equal(s1.lastEventMs, null);
+
+	// 2. Handshake refused (no error payload retained)
+	const refused = new PilotTrace();
+	refused.sent("get_commands", 1);
+	refused.observe({ type: "response", command: "get_commands", success: false, error: "SECRET_ERR /home/user" }, 15);
+	const s2 = refused.snapshot();
+	assert.equal(s2.handshakeAckMs, null);
+	assert.equal(s2.rpcRefusedMs, 15);
+	assert.equal(s2.promptSentMs, null);
+
+	// 3. Prompt sent & acked, agent started, user message arrived, but stalled before assistant message_start
+	const stalledBeforeAssistant = new PilotTrace();
+	stalledBeforeAssistant.sent("get_commands", 0);
+	stalledBeforeAssistant.observe({ type: "response", command: "get_commands", success: true, data: { commands: [{ name: "pilot-ready" }] } }, 10);
+	stalledBeforeAssistant.sent("prompt", 11);
+	stalledBeforeAssistant.observe({ type: "response", command: "prompt", success: true, data: { disposition: "immediate" } }, 20);
+	stalledBeforeAssistant.observe({ type: "agent_start" }, 25);
+	stalledBeforeAssistant.observe({ type: "turn_start" }, 26);
+	stalledBeforeAssistant.observe({ type: "message_start", message: { role: "user", content: "SECRET_PROMPT" } }, 27);
+	stalledBeforeAssistant.observe({ type: "message_end", message: { role: "user", content: "SECRET_PROMPT" } }, 28);
+	const s3 = stalledBeforeAssistant.snapshot();
+	assert.equal(s3.userStartMs, 27);
+	assert.equal(s3.handshakeAckMs, 10);
+	assert.equal(s3.promptSentMs, 11);
+	assert.equal(s3.promptAckMs, 20);
+	assert.equal(s3.agentStartMs, 25);
+	assert.equal(s3.turnStartMs, 26);
+	assert.equal(s3.assistantStartMs, null, "user message_start is not an assistant start");
+	assert.equal(s3.assistantEndMs, null, "user message_end is not an assistant end");
+	assert.equal(s3.lastEventMs, 28);
+
+	// 4. Assistant started and streamed updates, hit auto_retry and ui request, then settled without assistant message_end
+	const streaming = new PilotTrace();
+	streaming.sent("get_commands", 0);
+	streaming.observe({ type: "response", command: "get_commands", success: true }, 5);
+	streaming.sent("prompt", 6);
+	streaming.observe({ type: "response", command: "prompt", success: true }, 12);
+	streaming.observe({ type: "agent_start" }, 15);
+	streaming.observe({ type: "message_start", message: { role: "assistant", content: [] } }, 100);
+	streaming.observe({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "SECRET_MODEL_TEXT" } }, 250);
+	streaming.observe({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 1000, errorMessage: "SECRET_PROVIDER_ERR" }, 400);
+	streaming.observe({ type: "extension_ui_request", id: "u1", method: "editor", title: "SECRET_TITLE" }, 500);
+	// Repeated events preserve first elapsed ms while advancing lastEventMs.
+	streaming.observe({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "MORE_SECRET" } }, 900);
+	streaming.observe({ type: "agent_end", messages: [] }, 950);
+	streaming.observe({ type: "agent_settled", aborted: true }, 960);
+	const s4 = streaming.snapshot();
+	assert.equal(s4.assistantStartMs, 100);
+	assert.equal(s4.assistantUpdateMs, 250, "keeps first update ms");
+	assert.equal(s4.assistantEndMs, null);
+	assert.equal(s4.autoRetryStartMs, 400);
+	assert.equal(s4.uiRequestMs, 500);
+	assert.equal(s4.agentEndMs, 950);
+	assert.equal(s4.agentSettledMs, 960);
+	assert.equal(s4.settledAborted, true);
+	assert.equal(s4.firstEventMs, 5);
+	assert.equal(s4.lastEventMs, 960);
+
+	// 5. Full receipt + oms-result notice vs unrelated custom message, boundedness, and unknown stays unknown
+	const full = new PilotTrace();
+	full.sent("get_commands", -1);
+	full.sent("prompt", Number.NaN);
+	full.observe(null, 10);
+	full.observe({ type: "message_end", message: { role: "custom", customType: "other", content: "SECRET_OTHER" } }, 50);
+	full.observe({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "SECRET_REPLY" }] } }, 100);
+	full.observe({ type: "message_end", message: { role: "custom", customType: "oms-result", details: { runs: [] }, content: "SECRET_NOTICE" } }, 200);
+	full.observe({ type: "agent_settled" }, 300); // omitted aborted stays null
+	for (let i = 0; i < 1000; i++) full.observe({ type: "message_update", payload: "SECRET_PATH=/tmp/x" }, 300 + i);
+	full.observe({ type: "agent_settled", aborted: true }, 1299);
+	const s5 = full.snapshot();
+	assert.equal(s5.agentSettledMs, 300, "the first settled event and its aborted flag stay together");
+	assert.equal(s5.assistantUpdateMs, null, "an arbitrary payload is not an assistant update");
+	assert.equal(s5.handshakeSentMs, null, "negative ms stays unknown");
+	assert.equal(s5.promptSentMs, null, "NaN ms stays unknown");
+	assert.equal(s5.assistantEndMs, 100);
+	assert.equal(s5.resultNoticeMs, 200);
+	assert.equal(s5.settledAborted, null, "omitted aborted stays unknown");
+	assert.equal(s5.lastEventMs, 1299);
+	const serialized = JSON.stringify([s1, s2, s3, s4, s5]);
+	assert.ok(Buffer.byteLength(JSON.stringify(s5)) < 512, "diagnostics stay strictly bounded");
+	for (const val of Object.values(s5)) assert.ok(val === null || typeof val === "number" || typeof val === "boolean");
+	for (const secret of ["SECRET_ERR", "/home/user", "SECRET_PROMPT", "SECRET_MODEL_TEXT", "MORE_SECRET", "SECRET_PROVIDER_ERR", "SECRET_TITLE", "SECRET_OTHER", "SECRET_REPLY", "SECRET_NOTICE", "/tmp/x"])
+		assert.ok(!serialized.includes(secret), `diagnostics leaked ${secret}`);
 });
