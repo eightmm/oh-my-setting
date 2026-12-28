@@ -96,8 +96,11 @@ export function took(run) {
 
 /// What became of the patch of a run, or null without one.
 export function decision(run) {
-  if (run.applied_at) return run.partially_applied ? "partly applied" : "applied";
-  if (run.verdict) return run.verdict.replaceAll("_", " ");
+  const said = run.verdict?.replaceAll("_", " ");
+  // Of a selection the core keeps no time of applying: the rest is still open.
+  if (run.partially_applied) return said ? `${said}, partly applied` : "partly applied";
+  if (run.applied_at) return "applied";
+  if (said) return said;
   return !run.patch ? null : run.status === "succeeded" ? "patch not decided" : "partial patch";
 }
 

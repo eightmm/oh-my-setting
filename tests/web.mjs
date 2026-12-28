@@ -43,6 +43,7 @@ const ui = new URL("../crates/oms-cli/src/web/ui/", import.meta.url);
 const { markdown } = await import(new URL("md.js", ui));
 const { Output } = await import(new URL("lines.js", ui));
 const { project } = await import(new URL("views.js", ui));
+const { runView } = await import(new URL("run.js", ui));
 const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
 
 test("a report with a line that patterns stumble over is drawn at once", () => {
@@ -181,4 +182,20 @@ test("a project says when the inbox does not list all that waits there", async (
   const items = [{ kind: "patch_review", project_id: "p1", run: "r1", next: "review patch", at: 1 }];
   const { draw } = listed([made(1)], { items, total: 5 }, 5);
   await until("the rest", () => draw().textContent.includes("5 decisions in all"));
+});
+
+test("a patch of which a part was applied says so, and that the rest waits", async () => {
+  const part = { mode: "write", patch: "/p", applied_at: null, partially_applied: true };
+  const { draw } = listed([made(2, { ...part, verdict: "rejected" }), made(1, part)]);
+  await until("the runs", () => draw().find("run").length === 2);
+  assert.deepEqual(draw().find("did").map((n) => n.textContent), ["rejected, partly applied", "partly applied"]);
+  const page = new Node();
+  const view = runView("r1", "changes", () => {});
+  const shown = () => {
+    page.replaceChildren(...[view.render()].flat(9));
+    return page.textContent;
+  };
+  await until("the run", () => shown().includes("Decision"));
+  assert.match(shown(), /Decisionpartly applied/);
+  assert.match(shown(), /Part of this patch is in your files\. The rest waits for your decision\./);
 });

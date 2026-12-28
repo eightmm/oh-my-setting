@@ -49,7 +49,7 @@ function about(run, project, name) {
     run.served_note && h("div.quiet", null, run.served_note)];
   return facts([
     ["Project", project ? h("a", { href: to.project(project) }, name || project) : "unknown"],
-    ["Decision", run.verdict || run.applied_at ? decision(run) : run.patch && "none recorded"],
+    ["Decision", run.verdict || run.applied_at || run.partially_applied ? decision(run) : run.patch && "none recorded"],
     ["Model", agent && model],
     ["Provider login", agent && known(run.provider)],
     ["Effort", agent && known(run.effort)],
@@ -188,8 +188,9 @@ export function runView(id, asked, draw) {
     if (!run.patch) return empty(live(run) && run.mode === "write" ? "No changes yet: they are collected when the run ends."
       : run.mode === "write" && !command(run) ? "This run changed nothing that a patch could hold."
       : command(run) ? "A command works in place: its changes are not recorded with it." : "This run was read-only: it has no changes.");
+    const waits = { "patch not decided": "This patch waits for your decision.", "partly applied": "Part of this patch is in your files. The rest waits for your decision." }[decision(run)];
     return [
-      decision(run) === "patch not decided" && note("warn", "This patch waits for your decision. This page cannot make it: open the Agent Hub with /oms in Pi, in this project, to apply, accept or reject it."),
+      waits && note("warn", waits, " This page cannot make it: open the Agent Hub with /oms in Pi, in this project, to apply, accept or reject it."),
       part(use(`${path}/patch`), () => h("div", { "data-slot": "patch" })),
     ];
   }
