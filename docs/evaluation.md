@@ -2986,6 +2986,23 @@ peak child RSS rose from 280,640 to 297,356 KiB. This measures a compact
 HUD on a pseudo-terminal, not refresh of a physical monitor or a tmux pane.
 The model was a scripted loopback server and the worker a fake CLI.
 
+## Reconnecting after a lost core (2026-12-28)
+
+With live workers Pi used to ask for one run just to start a replacement
+core. That read the entire store again after `initialize` had already
+started orphan recovery. `8fc2141452df` instead requests the policy that
+comes with the handshake. A loss with no live workers still waits for the
+next user of the core.
+
+[18 fixture restarts](evidence/loss-scan.jsonl) with one hanging fake
+worker and 200, 1,000 or 10,000 earlier records each gave one initialization,
+one interrupted notice and one stopped worker without another provider
+call. The redundant list fell from 9 to 0. Median times to observe the
+startup replies were 408 → 406, 422 → 404 and 421 → 422 ms respectively.
+These include the test's observation interval. The saved scan does **not**
+establish faster recovery. This used the same `d00827bf819a` release core
+on both sides and only killed identified fixture children.
+
 ## An agent notice just before a poll (2026-12-28)
 
 A manual refresh or local notification started a list read, but its old

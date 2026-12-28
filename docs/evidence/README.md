@@ -616,6 +616,14 @@ that only one new offer appeared. No user notes, model or network.
 
 ## Hub refresh under activity
 
+[Core loss](loss-scan.jsonl): `rev` is the extension. In the Pi rig, start
+a background `FAKE=hang` with fake Claude. Seed `history` completed rows
+with distinct IDs and no owner or child. Check the fixture core's executable,
+parent, PID and start time before killing it. Count calls on the new
+connection before any user action. `endMs` ends on observing replies to
+initialize and any forced list, not at worker death. Three alternating pairs
+per size with the same `d00827bf819a` release core, no model.
+
 [Hub notices](hub-notices.jsonl) and [list syscalls](hub-files.jsonl).
 Run the Hub component in Node with a 100-column renderer, an isolated HOME
 and a real release controller; no model, GitHub, SSH or interactive Pi.
