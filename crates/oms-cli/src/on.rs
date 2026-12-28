@@ -129,7 +129,7 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
         } => return look(&store, &cfg, &cwd, &name, refresh, json).await,
         Command::Machines {
             ping: Some(device), ..
-        } => return ping(&store, &device, json).await,
+        } => return ping(&device, json).await,
         Command::Machines { discover: true, .. } => return discover(&store, &cfg, json).await,
         other => {
             if matches!(other, Command::Machines { refresh: true, .. }) {
@@ -271,8 +271,8 @@ async fn refresh_all(store: &Store, cfg: &Config) {
     oms_core::runs::together(looks).await;
 }
 
-async fn ping(store: &Store, device: &str, json: bool) -> Result<ExitCode> {
-    let seen = machines::ping(store, device).await?;
+async fn ping(device: &str, json: bool) -> Result<ExitCode> {
+    let seen = machines::ping(device).await?;
     if json {
         let mut all = serde_json::json!(seen);
         all["source"] = "tailscale ping".into();

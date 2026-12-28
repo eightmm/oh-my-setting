@@ -150,6 +150,9 @@ pub struct Device {
     pub local: bool,
     /// Shared with the user by someone else.
     pub foreign: bool,
+    /// Unknown ownership is not evidence of permission. Never reuse it from a cache.
+    #[serde(skip)]
+    owned: bool,
 }
 
 impl Device {
@@ -171,6 +174,7 @@ impl Device {
             last_seen: text(peer.last_seen).filter(|t| t.as_str() > "0002"),
             local,
             foreign: !tagged && me.is_some() && peer.user.is_some() && peer.user != me,
+            owned: !tagged && me.is_some_and(|id| id != 0 && Some(id) == peer.user),
         }
     }
     /// The name to show, and to connect to where MagicDNS works.
@@ -357,35 +361,49 @@ pub struct Pinged {
 
 /// Pings one device of the user's network, by the name that discovery shows. Nothing
 /// is logged in to or changed.
-pub async fn ping(store: &Store, wanted: &str) -> Result<Pinged> {
-    let heard = network(store, true).await?;
-    let net = heard.net.filter(|_| heard.error.is_none());
-    let Some(net) = net.filter(|n| n.backend == "Running") else {
+pub async fn ping(wanted: &str) -> Result<Pinged> {
+    let net = tailnet().await?;
+    if net.backend != "Running" || net.devices.len() >= MOST_DEVICES {
         return Err(Failure::invalid(
             "Tailscale does not answer or is not connected",
         ));
     };
     let wanted = wanted.trim_end_matches('.');
     let same = |name: &str| name.eq_ignore_ascii_case(wanted);
-    let mut found = net.devices.iter().filter(|d| {
-        // Without any name, `name` gives an address.
-        (d.dns_name.is_some() || d.host_name.is_some()) && same(d.name())
-            || d.dns_name.as_deref().is_some_and(same)
-    });
-    let (Some(device), None) = (found.next(), found.next()) else {
+    let Some(device) = net.find(wanted).filter(|d| {
+        !wanted.is_empty()
+            && wanted.parse::<IpAddr>().is_err()
+            && (same(d.name()) || d.dns_name.as_deref().is_some_and(same))
+    }) else {
         return Err(Failure::invalid(
             "not the name of exactly one device; `oms machines --discover` lists them",
         ));
     };
-    if device.local || device.foreign {
+    if device.local || !device.owned {
         return Err(Failure::invalid(
             "only another device of your own is pinged, not this computer or a shared one",
         ));
     }
-    let mut addresses = device.addresses.iter();
-    let Some(address) = addresses.find_map(|a| a.parse::<IpAddr>().ok()) else {
-        return Err(Failure::invalid("Tailscale gives no address for it"));
-    };
+    // `tailscale ping` can also reach subnet routes. Only pass a unique
+    // peer address in Tailscale's own IPv4 or IPv6 range.
+    let address = device
+        .addresses
+        .iter()
+        .filter_map(|a| a.parse::<IpAddr>().ok())
+        .find(|ip| match ip {
+            IpAddr::V4(v4) => matches!(v4.octets(), [100, 64..=127, ..]),
+            IpAddr::V6(v6) => matches!(v6.segments(), [0xfd7a, 0x115c, 0xa1e0, ..]),
+        })
+        .ok_or_else(|| Failure::invalid("Tailscale gives no peer address for it"))?;
+    if net
+        .devices
+        .iter()
+        .filter(|d| d.addresses.iter().any(|a| a.parse() == Ok(address)))
+        .count()
+        != 1
+    {
+        return Err(Failure::invalid("ambiguous Tailscale address"));
+    }
     let answer = process::capture(Spec {
         program: "tailscale".into(),
         args: [
@@ -406,7 +424,7 @@ pub async fn ping(store: &Store, wanted: &str) -> Result<Pinged> {
     .await;
     let (result, path, latency_ms) = match answer {
         // It ends with a failure where no direct path came about, although it answered.
-        Ok((_, out, _)) => pongs(&out),
+        Ok((_, out, _)) => pongs(&out, address),
         Err(e) if e.kind == FailureKind::Timeout => (Reply::Timeout, Route::Unknown, None),
         Err(_) => (Reply::Error, Route::Unknown, None),
     };
@@ -420,8 +438,13 @@ pub async fn ping(store: &Store, wanted: &str) -> Result<Pinged> {
 }
 
 /// Reads `pong from NAME (ADDRESS) via PATH in TIME`; the last pong counts.
-fn pongs(out: &str) -> (Reply, Route, Option<u64>) {
-    let last = out.lines().rev().find(|l| l.starts_with("pong from "));
+fn pongs(out: &str, address: IpAddr) -> (Reply, Route, Option<u64>) {
+    let last = out.lines().rev().find(|line| {
+        line.strip_prefix("pong from ")
+            .and_then(|s| s.split_once(" via "))
+            .and_then(|(source, _)| source.strip_suffix(')')?.rsplit_once(" ("))
+            .is_some_and(|(_, ip)| ip.parse() == Ok(address))
+    });
     let Some(line) = last else {
         let silent = out
             .lines()
@@ -1071,6 +1094,7 @@ mod tests {
 
     #[test]
     fn a_ping_tells_the_last_path_and_nothing_it_is_unsure_of() {
+        let pongs = |out: &str| super::pongs(out, "100.64.0.2".parse().unwrap());
         let relayed = "pong from lab (100.64.0.2) via DERP(nyc) in 1.5s\n";
         assert_eq!(pongs(relayed), (Reply::Pong, Route::Derp, Some(1500)));
         let v6 = format!("{relayed}pong from lab (100.64.0.2) via [2001:db8::1]:41641 in 0s\n");
