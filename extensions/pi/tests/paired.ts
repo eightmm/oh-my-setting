@@ -118,6 +118,8 @@ export class Trial {
 		requestedMs: number; kind: "test" | "forecast"; full: boolean; digest: string | null; returnedMs?: number; id?: string; foregroundExit?: number; refused?: boolean;
 	}>();
 	otherTestMentions = 0;
+	private readonly shellMentions = new Set<string>();
+	private failedShellMs: number | null = null;
 	readonly testForms = { background: 0, pipe: 0, compound: 0, redirect: 0, other: 0 };
 	readonly timeline: { event: string; reply: number; ms: number }[] = [];
 	private readonly forecasts = new Set<string>();
@@ -238,6 +240,7 @@ export class Trial {
 				} else if (/\bnode\s+--test\b/.test(args.command)) {
 					// Syntax hints only: not shell parsing, a launch or a test result.
 					this.otherTestMentions++;
+					if (!background && typeof event.toolCallId === "string") this.shellMentions.add(event.toolCallId);
 					const cmd = args.command.trim();
 					const form = background ? "background" : /&&|\|\||[;\n]/.test(cmd) ? "compound" : cmd.includes("|") ? "pipe"
 						: /[<>]/.test(cmd) ? "redirect" : "other";
@@ -285,10 +288,14 @@ export class Trial {
 			}
 			const check = this.testing.get(event.toolCallId);
 			this.testing.delete(event.toolCallId);
+			const mention = this.shellMentions.delete(event.toolCallId);
+			// isError also covers validation failure, denial and abort.
+			const code = result?.structuredContent?.exit_code;
+			const confirmed = toolName === "bash" && Number.isSafeInteger(code) && code >= 0 && code <= 255 && event.isError === (code !== 0);
+			// A failed shell can leave a check in doubt. Neither exit proves
+			// that the mentioned test command actually ran.
+			if (mention && confirmed && code !== 0) this.failedShellMs = ms;
 			if (check && toolName === "bash") {
-				// isError also covers validation failure, denial and abort.
-				const code = result?.structuredContent?.exit_code;
-				const confirmed = Number.isSafeInteger(code) && code >= 0 && code <= 255 && event.isError === (code !== 0);
 				const {full, ...timing} = check;
 				this.checks.push({...timing, ms, failed: confirmed ? code !== 0 : null});
 				if (full) {
@@ -374,9 +381,10 @@ export class Trial {
 		const unconfirmed = this.testing.size ? "unfinished" : !clear ? "background" : !last ? "no_full_run"
 			: last.exit === null ? "unknown_exit" : last.exit !== 0 ? "nonzero_exit" : !last.passed ? "missing_pass_count"
 			: last.sameTree === null ? "unknown_tree" : !last.sameTree ? "changed_tree"
+			: this.failedShellMs !== null && this.failedShellMs >= last.startedMs ? "failed_shell"
 			: this.checks.some(c => c.ms >= last.startedMs && c.failed !== false) ? "conflicting_check" : null;
 		return {
-			full, backgroundRequests: background.length, background, unfinished: this.testing.size,
+			full, backgroundRequests: background.length, background, unfinished: this.testing.size, failedShellMs: this.failedShellMs,
 			unconfirmed, verifiedMs: !unconfirmed && last ? last.endedMs : null,
 		};
 	}

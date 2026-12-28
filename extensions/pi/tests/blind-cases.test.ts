@@ -611,6 +611,17 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 			start("node --test"); end(green, 0);
 			assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
 		}
+		for (const command of ["node --test 2>&1", "cd src && node --test"]) {
+			const count = trial.checks.length;
+			start(command); end("failed", 1);
+			assert.equal(trial.suite().verifiedMs, null, "a later failed shell mentioning tests leaves the result in doubt");
+			assert.equal(trial.suite().unconfirmed, "failed_shell");
+			start(command); end(green, 0);
+			assert.equal(trial.suite().verifiedMs, null);
+			assert.equal(trial.checks.length, count, "do not credit the shell with test executions");
+			start("node --test"); end(green, 0);
+			assert.equal(trial.suite().verifiedMs, seq * 10 + 1);
+		}
 		start("node --test"); end(green.replace("7.44", "..."), 0);
 		assert.equal(trial.suite().verifiedMs, null, "malformed duration is not a spec footer");
 		assert.equal(trial.suite().unconfirmed, "missing_pass_count");
