@@ -208,9 +208,10 @@ pub struct Submitted {
     /// showed is of then, and only a start since then is news.
     #[serde(default)]
     pub asked_at: Option<i64>,
-    /// The user stopped it before it was let go: from then on it is only cancelled.
+    /// The user stopped it. Of a job on hold that is a wish, and from then on it is only
+    /// cancelled; of any other, Slurm took the cancel.
     #[serde(default)]
-    stopping: bool,
+    pub stopping: bool,
 }
 
 impl Submitted {
@@ -1266,6 +1267,20 @@ pub async fn stop(store: &Store, cfg: &Config, id: &str) -> Result<Record> {
     if let Some(job) = record.slurm.as_ref().and_then(|s| s.job.clone()) {
         mine(&link, &record, &job).await?;
         control(&link, &record, "scancel").await?;
+        // Slurm can take its time to show it, and whoever reads the record is to know.
+        let kept = load(store, id).and_then(|mut record| {
+            if let Some(slurm) = &mut record.slurm {
+                slurm.stopping = true;
+            }
+            save(store, &record)
+        });
+        kept.map_err(|mut e| {
+            e.message = format!(
+                "Slurm took the cancel, but that could not be kept: {}",
+                e.message
+            );
+            e
+        })?;
         // Said as Slurm shows it after the cancel, not as it was before.
         let seen = look(&link, true, 0).await;
         let mut record = load(store, id)?;

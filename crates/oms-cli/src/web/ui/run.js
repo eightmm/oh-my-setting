@@ -60,7 +60,7 @@ function about(run, project, name) {
     ["Exit code", !agent && (live(run) ? null : known(run.exit_code ?? r?.progress?.code))],
     ["Likely cause", run.failure_cause && [words(run.failure_cause.cause), run.failure_cause.evidence && h("div.quiet", null, run.failure_cause.evidence)]],
     ["Machine", r && [r.machine, r.computer && ` (${r.computer})`]],
-    ["Slurm job", r?.slurm && `${known(r.slurm.job)}, ${known(r.slurm.state)}`],
+    ["Slurm job", r?.slurm && `${known(r.slurm.job)}, ${known(r.slurm.state)}${live(run) && r.slurm.stopping ? ", cancel requested" : ""}`],
     ["Last heard of", r && [when(r.seen_at)]],
     ["Asked", at(run.created_at)],
     ["Started", at(run.started_at) || (live(run) ? "not yet" : "never")],

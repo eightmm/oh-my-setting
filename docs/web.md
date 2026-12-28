@@ -52,8 +52,11 @@ Such a login can
 
 - cancel an agent or a command of this computer, one run at a time. That is a request: the
   run ends when its owner has stopped it. If the process that owned it is gone, its worker is
-  told to stop and the run stays orphaned until Pi or the CLI next look. A run on another
-  machine is not cancelled.
+  told to stop and the run stays orphaned until Pi or the CLI next look.
+- stop a command or job of OMS on another machine, as `oms attach ID --stop` does. This alone
+  connects to that machine, with your SSH. For a job it asks Slurm to cancel, and the page says
+  so until the job has ended. After 150 seconds without an answer it gives up, and the run may
+  have been stopped all the same: look with `oms attach ID`.
 - accept or reject a result that nobody has decided on. A decision made meanwhile stands, by
   whom ever; to change one, use Pi.
 - put a patch, or some of its files, into the checkout that the run was made for. It is the
@@ -67,7 +70,7 @@ until then.
 
 It starts, retries and instructs nothing: that is done in Pi. An action goes on to its end when
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
-15 seconds for one.
+15 seconds for one, but not for another machine.
 
 Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
 after: when, which login (by a name that opens nothing), what, for which run, and what came of
@@ -102,9 +105,9 @@ opens the login page to the internet.
   there; an archived one is shown on request. A new one, or a new name, takes a minute or two to
   appear.
 - An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
-- Other machines are shown as OMS last saw them, with the time. The page connects to none and
-  does not ask Tailscale. One with `tailscale` set is therefore `unknown` where it would be
-  available. Jobs there are as old as `seen_at` says.
+- Other machines are shown as OMS last saw them, with the time. The page connects to none,
+  unless you stop a run there, and does not ask Tailscale. One with `tailscale` set is therefore
+  `unknown` where it would be available. Jobs there are as old as `seen_at` says.
 - Patches are shown with keys that OMS recognizes left out. The patch itself is unchanged, and
   is applied with them.
 - An open page is told of changes, about a second later. Without one the server reads nothing.

@@ -1,4 +1,6 @@
 //! `oms web`: the real server, asked over plain sockets.
+#[cfg(target_os = "linux")]
+use crate::remote;
 use crate::rig::*;
 use oms_core::{
     store::Store,
@@ -1358,8 +1360,10 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
     let undecided = files(&rig.home.join(STATE).join("runs"), &[]);
     let refused = |web: &Web, why: &str| {
-        let got = web.act("r1/verdict", &json!({"verdict": "accepted"}));
-        assert_eq!(got.refused(), (403, "read_only".into(), why.into()));
+        for verb in ["verdict", "cancel", "apply", "stop"] {
+            let got = web.act(&format!("r1/{verb}"), &json!({"verdict": "accepted"}));
+            assert_eq!(got.refused(), (403, "read_only".into(), why.into()));
+        }
         assert!(!rig.home.join(ACTIONS).exists());
         assert_eq!(files(&rig.home.join(STATE).join("runs"), &[]), undecided);
     };
@@ -1480,6 +1484,15 @@ fn an_action_of_another_page_is_refused() {
     forbid(&format!("{origin}{kind}"), silent);
     forbid(&format!("{origin}{kind}X-OMS-Act: yes\r\n"), silent);
     forbid(&format!("{origin}{ACTS}X-OMS-Act: 1\r\n"), silent);
+    for verb in ["cancel", "apply", "stop"] {
+        let path = format!("/api/v1/runs/r1/{verb}");
+        check(
+            web.send("POST", &path, ACTS, "{}"),
+            403,
+            "wrong_origin",
+            silent,
+        );
+    }
     // Another program's page on this computer, and one that is not told whose.
     forbid(&format!("Origin: http://127.0.0.1:1\r\n{ACTS}"), other);
     forbid(&format!("Origin: null\r\n{ACTS}"), other);
@@ -1549,9 +1562,11 @@ fn an_action_of_another_page_is_refused() {
     );
     assert!(began.elapsed() >= Duration::from_secs(5));
     let local = std::mem::take(&mut web.cookie);
-    let got = web.act("r1/verdict", &json!({"verdict": "accepted"}));
     let why = "log in with a code from `oms web link`";
-    check(got, 401, "login_required", why);
+    for verb in ["verdict", "cancel", "apply", "stop"] {
+        let got = web.act(&format!("r1/{verb}"), &json!({"verdict": "accepted"}));
+        check(got, 401, "login_required", why);
+    }
 
     // The door of Tailscale has an origin of its own, and a login of its own.
     let link = rig.json(&["web", "link", "--control"]);
@@ -2302,4 +2317,203 @@ fn a_stop_waits_for_an_action_and_lets_none_begin() {
     assert_eq!(repo(&rig, "a.txt"), "changed\n");
     assert_eq!(changes(&mut client, &rig.repo).len(), 1);
     assert_eq!(actions(&rig).len(), done + 8);
+}
+
+/// Posts a stop to a run and gives what it says, without the clock.
+#[cfg(target_os = "linux")]
+fn stopped(web: &Web, id: &str) -> (u16, Value) {
+    let got = web.act(&format!("{id}/stop"), &json!({}));
+    let mut body = got.json();
+    body.as_object_mut().unwrap().remove("now");
+    (got.status, body)
+}
+
+/// A job on the fake cluster `lab`, which is 101 there.
+#[cfg(target_os = "linux")]
+fn job(rig: &Rig) -> String {
+    remote::cluster(rig);
+    let submit = ["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"];
+    remote::id(&rig.cli(&submit))
+}
+
+/// A command that runs on the fake machine `lab`, and who waits for it here.
+#[cfg(target_os = "linux")]
+fn command(rig: &Rig) -> (std::process::Child, String) {
+    let mut waits = rig.command();
+    waits.args(["on", "lab", "--", "echo $$ > ~/pid; sleep 600; true"]);
+    let waits = waits.stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    eventually("it runs there", || !rig.read("far/pid").is_empty());
+    let id = rig.json(&["machines"])["running"][0]["id"].take();
+    (waits.unwrap(), id.as_str().unwrap().into())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_on_another_machine_is_stopped_by_its_own_way() {
+    let rig = remote::rig();
+    let (mut waits, id) = command(&rig);
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let known = rig.read(".config/oms/config.toml");
+    rig.config("");
+    let web = Web::acting(&rig);
+    let calls = || rig.read("ssh-calls").lines().count();
+    let before = calls();
+    let local = web.act("r1/stop", &json!({})).refused();
+    let why = "r1 runs on this computer; cancel it instead";
+    assert_eq!(local, (409, "refused".into(), why.into()));
+    let unknown = web.act(&format!("{id}/stop"), &json!({})).refused();
+    assert_eq!((unknown.0, unknown.1.as_str()), (409, "refused"));
+    assert!(unknown.2.contains("lab"), "{unknown:?}");
+    assert_eq!(calls(), before, "nobody was asked");
+
+    // The user adds the machine while the server runs.
+    rig.config(&known);
+    rig.put(
+        "far.fail",
+        "ssh: connect to host lab.invalid port 22: No route to host\n",
+    );
+    let away = web.act(&format!("{id}/stop"), &json!({})).refused();
+    assert_eq!(
+        (away.0, away.1.as_str()),
+        (502, "transport_error"),
+        "{away:?}"
+    );
+    assert!(away.2.contains("No route to host"), "{away:?}");
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
+    let pid = rig.read("far/pid").trim().to_string();
+    assert!(alive(&pid));
+    assert_eq!(stopped(&web, &id), (200, json!({"result": "stopped"})));
+    eventually("it is gone", || !alive(&pid));
+    waits.wait().unwrap();
+    let before = calls();
+    assert_eq!(stopped(&web, &id), (200, json!({"result": "ended"})));
+    assert_eq!(calls(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancel_that_slurm_took_is_known_also_when_nobody_waited_for_it() {
+    let rig = remote::rig();
+    let id = job(&rig);
+    let web = Web::acting(&rig);
+    let cancels = || {
+        let calls = rig.read("far/slurm/calls");
+        calls.lines().filter(|l| l.starts_with("scancel")).count()
+    };
+    let seen = |web: &Web| {
+        let run = web.read(&format!("/runs/{id}"));
+        let stopping = run["run"]["remote"]["slurm"]["stopping"].clone();
+        (run["run"]["status"].clone(), stopping)
+    };
+    rig.put(
+        "far/slurm/fail.scancel",
+        "scancel: error: Kill job error on job id 101\n",
+    );
+    let no = web.act(&format!("{id}/stop"), &json!({})).refused();
+    let why = "scancel: error: Kill job error on job id 101";
+    assert_eq!(no, (409, "refused".into(), why.into()));
+    assert_eq!(seen(&web), (json!("running"), json!(false)));
+    fs::remove_file(rig.home.join("far/slurm/fail.scancel")).unwrap();
+
+    // Slurm takes its time, and the page that asked is closed.
+    rig.put("far/slurm/scancel.later", "");
+    let (begun, cancelled) = (actions(&rig).len(), cancels());
+    let path = format!("/api/v1/runs/{id}/stop");
+    let mut gone = web.connect();
+    let ask = web.request("POST", &path, &web.ours(), "{}");
+    gone.write_all(ask.as_bytes()).unwrap();
+    eventually("it began", || actions(&rig).len() > begun);
+    drop(gone);
+    eventually("it ended", || actions(&rig).len() == begun + 2);
+    assert_eq!(actions(&rig)[begun + 1]["result"], "requested");
+    assert_eq!(cancels(), cancelled + 1);
+    assert_eq!(seen(&web), (json!("running"), json!(true)));
+    drop(web);
+    let web = Web::acting(&rig);
+    assert_eq!(seen(&web), (json!("running"), json!(true)));
+    let state = "cancel requested; Slurm still shows PENDING";
+    let asked = json!({"result": "requested", "state": state});
+    assert_eq!(stopped(&web, &id), (200, asked));
+    fs::remove_file(rig.home.join("far/slurm/scancel.later")).unwrap();
+    assert_eq!(stopped(&web, &id), (200, json!({"result": "stopped"})));
+    assert!(rig.read("far/slurm/101").starts_with("CANCELLED"));
+
+    // One that has ended without anyone here knowing it is no failure.
+    let submit = ["on", "lab", "--submit", "--", "--time=1:00:00", "other.sh"];
+    let id = remote::id(&rig.cli(&submit));
+    remote::set(&rig, "102", 1, "COMPLETED");
+    let cancelled = cancels();
+    assert_eq!(stopped(&web, &id), (200, json!({"result": "ended"})));
+    assert_eq!(cancels(), cancelled);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stop_does_not_wait_for_another_machine() {
+    let rig = remote::rig();
+    let id = job(&rig);
+    let mut web = Web::acting(&rig);
+    rig.put("far.slow", "25");
+    let calls = || rig.read("ssh-calls").lines().count();
+    let before = calls();
+    std::thread::scope(|s| {
+        let asked = s.spawn(|| web.act(&format!("{id}/stop"), &json!({})).refused());
+        eventually("it is asked", || calls() > before);
+        let since = Instant::now();
+        let stop = rig.cli(&["web", "stop"]);
+        assert!(stop.status.success(), "{}", text(&stop));
+        assert!(since.elapsed() < Duration::from_secs(10), "{since:?}");
+        let why = format!(
+            "the server stopped before lab answered; {id} may have been stopped all the same"
+        );
+        assert_eq!(asked.join().unwrap(), (504, "timeout".into(), why));
+    });
+    assert_eq!(web.child.wait().unwrap().code(), Some(0));
+    eventually("no ssh is left", || {
+        leftovers(|at| at.starts_with(&rig.home)).is_empty()
+    });
+    assert!(!rig.read("far/slurm/calls").contains("scancel"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "waits the real 150 seconds for a machine whose files hang"]
+fn a_machine_whose_files_hang_is_given_up() {
+    let rig = remote::rig();
+    let id = job(&rig);
+    let (mut waits, other) = command(&rig);
+    waits.kill().unwrap();
+    waits.wait().unwrap();
+    let kept = store(&rig).load(&other).unwrap();
+    let place = serde_json::to_value(kept).unwrap()["remote"]["place"].take();
+    let at = format!("far/.oms-v2/{}/runs/{other}/exit", place.as_str().unwrap());
+    let made = std::process::Command::new("mkfifo")
+        .arg(rig.home.join(&at))
+        .status();
+    assert!(made.unwrap().success());
+    let far = rig.home.join("far");
+    let there = || leftovers(|home| home == far || home == rig.home).len();
+    let web = Web::acting(&rig);
+    // Its waiter there ends once it finds nobody that listens.
+    std::thread::sleep(Duration::from_secs(40));
+    let before = there();
+    let mut io = BufReader::new(web.connect());
+    io.get_ref()
+        .set_read_timeout(Some(Duration::from_secs(200)))
+        .unwrap();
+    let ask = web.request(
+        "POST",
+        &format!("/api/v1/runs/{id}/stop"),
+        &web.ours(),
+        "{}",
+    );
+    io.get_mut().write_all(ask.as_bytes()).unwrap();
+    let why = format!("lab did not answer within 150 s; {id} may have been stopped all the same");
+    assert_eq!(read(&mut io, false).refused(), (504, "timeout".into(), why));
+    eventually("no ssh is left", || there() == before);
+    assert!(!rig.read("far/slurm/calls").contains("scancel"));
+    // Its place is free again: four fit.
+    fs::remove_file(rig.home.join(&at)).unwrap();
+    assert_eq!(stopped(&web, &id).0, 200);
 }

@@ -184,6 +184,21 @@ test("a project says when the inbox does not list all that waits there", async (
   await until("the rest", () => draw().textContent.includes("5 decisions in all"));
 });
 
+test("a job whose cancel Slurm took says so until it has ended", async () => {
+  const slurm = { job: "101", state: "RUNNING", stopping: true };
+  const page = new Node();
+  for (const [status, said] of [["running", "101, RUNNING, cancel requested"], ["cancelled", "101, RUNNING"]]) {
+    listed([made(1, { status, remote: { slurm } })]);
+    const view = runView("r1", "result", () => {});
+    const job = () => {
+      page.replaceChildren(...[view.render()].flat(9));
+      return page.textContent.match(/Slurm job(101, RUNNING(, cancel requested)?)/)?.[1];
+    };
+    await until("the job", () => job());
+    assert.equal(job(), said);
+  }
+});
+
 test("a patch of which a part was applied says so, and that the rest waits", async () => {
   const part = { mode: "write", patch: "/p", applied_at: null, partially_applied: true };
   const { draw } = listed([made(2, { ...part, verdict: "rejected" }), made(1, part)]);

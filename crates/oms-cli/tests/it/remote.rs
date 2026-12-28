@@ -11,7 +11,7 @@ use std::{
     process::Output,
 };
 
-fn rig() -> Rig {
+pub(crate) fn rig() -> Rig {
     let rig = Rig::new();
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/ssh.sh");
     symlink(fs::canonicalize(fake).unwrap(), rig.home.join("bin/ssh")).unwrap();
@@ -1802,7 +1802,7 @@ fn only_machines_that_may_be_used_are_reached() {
     );
 }
 
-fn cluster(rig: &Rig) {
+pub(crate) fn cluster(rig: &Rig) {
     let fake = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fake/slurm.sh");
     let fake = fs::canonicalize(fake).unwrap();
     // Only a login shell finds them, and its files say things too.
@@ -1842,7 +1842,7 @@ fn a_job_number_that_came_round_again_is_the_newest_submission() {
 }
 
 /// Sets one line of a job: 1 its state, 2 the reason, 5 the exit code.
-fn set(rig: &Rig, job: &str, line: usize, word: &str) {
+pub(crate) fn set(rig: &Rig, job: &str, line: usize, word: &str) {
     let file = rig.home.join("far/slurm").join(job);
     let text = fs::read_to_string(&file).unwrap();
     let mut lines: Vec<_> = text.lines().collect();
@@ -2817,7 +2817,7 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
 fn tool(rig: &Rig, name: &str, text: &str) {
     rig.program(&format!("far/bin/{name}"), text);
 }
-fn id(o: &Output) -> String {
+pub(crate) fn id(o: &Output) -> String {
     let text = err(o);
     // Notes come before the line that names the run.
     let mut words = text
@@ -4525,6 +4525,8 @@ fn every_job_of_the_user_is_seen_on_every_cluster_and_none_is_touched() {
     let stop = rig.cli(&["attach", &oms, "--stop"]);
     let said = format!("[{oms}: job 101 on lab: cancel requested; Slurm still shows PENDING]\n");
     assert_eq!(out(&stop), said, "{stop:?}");
+    // Who only reads the record is to know as well.
+    assert_eq!(run(&rig, &oms)["remote"]["slurm"]["stopping"], true);
     fs::remove_file(rig.home.join("far/slurm/scancel.later")).unwrap();
     let stop = rig.cli(&["attach", &oms, "--stop"]);
     assert_eq!(

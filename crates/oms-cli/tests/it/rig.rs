@@ -381,7 +381,7 @@ pub fn sweep_stale() {
 /// This user's processes whose HOME passes, other than this one. Every command of a
 /// rig gets its HOME, and so does whatever that starts.
 #[cfg(target_os = "linux")]
-fn leftovers(home: impl Fn(&Path) -> bool) -> Vec<rustix::process::Pid> {
+pub fn leftovers(home: impl Fn(&Path) -> bool) -> Vec<rustix::process::Pid> {
     let me = std::process::id().to_string();
     let all = fs::read_dir("/proc").into_iter().flatten().flatten();
     let pids = all.filter_map(|e| e.file_name().into_string().ok());
@@ -398,7 +398,7 @@ fn leftovers(home: impl Fn(&Path) -> bool) -> Vec<rustix::process::Pid> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn leftovers(_: impl Fn(&Path) -> bool) -> Vec<rustix::process::Pid> {
+pub fn leftovers(_: impl Fn(&Path) -> bool) -> Vec<rustix::process::Pid> {
     Vec::new()
 }
 

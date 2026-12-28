@@ -12,11 +12,12 @@ use hyper::{
     header::{self, HeaderName},
 };
 use oms_core::{
+    config::{Config, Paths},
     history,
     projects::registry::{self, Presence},
-    scrub,
+    remote, scrub,
     store::Store,
-    types::{Failure, FailureKind, RunRecord, RunStatus, Verdict},
+    types::{Action, Failure, FailureKind, RunRecord, RunStatus, Verdict},
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -42,6 +43,8 @@ const MOST: usize = 30;
 const MINUTE: Duration = Duration::from_secs(60);
 /// Names in one request; more are asked for as all of them.
 const FILES: usize = 200;
+/// A machine whose file system hangs gives no answer and keeps the connection.
+const STOP: Duration = Duration::from_secs(150);
 /// How long the end of the server waits for what is under way.
 const LAST: Duration = Duration::from_secs(15);
 /// From this size on the log begins anew, and the one before it is kept.
@@ -58,6 +61,7 @@ pub struct Acts {
 #[derive(Clone, Copy)]
 pub enum Verb {
     Cancel,
+    Stop,
     Verdict,
     Apply,
 }
@@ -67,6 +71,7 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
     let (id, verb) = path.strip_prefix("runs/")?.split_once('/')?;
     let verb = match verb {
         "cancel" => Verb::Cancel,
+        "stop" => Verb::Stop,
         "verdict" => Verb::Verdict,
         "apply" => Verb::Apply,
         _ => return None,
@@ -77,6 +82,7 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
 /// An action with what was sent for it.
 enum Act {
     Cancel,
+    Stop,
     Verdict(Verdict),
     Apply(Apply),
 }
@@ -125,6 +131,7 @@ impl Verb {
     fn read(self, body: &[u8]) -> Result<Act, Refusal> {
         match self {
             Self::Cancel => parse(body, "{}").map(|Nothing {}| Act::Cancel),
+            Self::Stop => parse(body, "{}").map(|Nothing {}| Act::Stop),
             Self::Verdict => {
                 let form = "{\"verdict\": \"accepted\" or \"rejected\"}";
                 let said: Judged = parse(body, form)?;
@@ -162,6 +169,7 @@ impl Act {
     fn line(&self) -> Value {
         match self {
             Self::Cancel => json!({"act": "cancel"}),
+            Self::Stop => json!({"act": "stop"}),
             Self::Verdict(verdict) => json!({"act": "verdict", "verdict": verdict}),
             Self::Apply(apply) => {
                 let files = apply.files.as_ref().map(Vec::len);
@@ -266,7 +274,8 @@ impl Acts {
         Ok(place)
     }
 
-    /// Lets no action begin any more, and waits for those that did.
+    /// Lets no action begin any more, breaks off what waits for another machine, and waits
+    /// for the others.
     pub async fn stop(&self) {
         self.stopping.send_replace(true);
         match timeout(LAST, self.places.acquire_many(PLACES)).await {
@@ -323,6 +332,7 @@ fn refused(e: Failure) -> Refusal {
             return Refusal::new(StatusCode::CONFLICT, "refused", e.message);
         }
         FailureKind::LimitReached | FailureKind::Timeout => return Refusal::busy(&e.message),
+        FailureKind::TransportError | FailureKind::AuthRequired => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
     Refusal {
@@ -335,6 +345,7 @@ fn refused(e: Failure) -> Refusal {
 async fn run(server: &Server, id: &str, act: &Act) -> Done {
     match act {
         Act::Cancel => cancel(server, id),
+        Act::Stop => stop(server, id).await,
         Act::Verdict(verdict) => judge(server, id, *verdict),
         Act::Apply(what) => apply(server, id, what).await,
     }
@@ -352,6 +363,56 @@ fn cancel(server: &Server, id: &str) -> Done {
         true if orphaned => json!({"result": "orphaned"}),
         true => json!({"result": "requested"}),
         false => json!({"result": "ended", "status": run.status}),
+    };
+    Ok((StatusCode::OK, body))
+}
+
+/// Ends a run on another machine, which is asked for it: nothing else here connects anywhere.
+async fn stop(server: &Server, id: &str) -> Done {
+    let store = &server.manager.store;
+    let run = server.manager.get(id).map_err(refused)?;
+    if run.action != Action::Remote {
+        let why = format!("{id} runs on this computer; cancel it instead");
+        return Err(Refusal::new(StatusCode::CONFLICT, "refused", why));
+    }
+    let record = remote::load(store, id).map_err(refused)?;
+    if !record.live() {
+        return Ok((StatusCode::OK, json!({"result": "ended"})));
+    }
+    // As it is now: a machine can have been added since this server started.
+    let cfg = Paths::from_env().and_then(|paths| Config::load(&paths));
+    let cfg = cfg.map_err(refused)?;
+    let mut stopping = server.acts.stopping.subscribe();
+    let done = tokio::select! {
+        done = timeout(STOP, remote::stop(store, &cfg, id)) => done.map_err(|_| {
+            format!("{} did not answer within {} s", record.machine, STOP.as_secs())
+        }),
+        _ = stopping.wait_for(|now| *now) => {
+            Err(format!("the server stopped before {} answered", record.machine))
+        }
+    };
+    let now = || remote::load(store, id).map_err(refused);
+    let (record, late) = match done {
+        Ok(Ok(record)) => (record, None),
+        // One that Slurm had on hold is ended with an error, which says why it never began.
+        Ok(Err(e)) => match now()? {
+            record if record.live() => return Err(refused(e)),
+            record => (record, None),
+        },
+        Err(why) => (now()?, Some(why)),
+    };
+    let taken = record.slurm.as_ref().is_some_and(|s| s.stopping);
+    let body = match (record.live(), late) {
+        (false, _) if record.cancelled => json!({"result": "stopped"}),
+        (false, _) => json!({"result": "ended"}),
+        (true, None) => json!({"result": "requested", "state": record.slurm.map(|s| s.state)}),
+        (true, Some(_)) if taken => {
+            json!({"result": "requested", "state": "cancel requested; nobody could check yet"})
+        }
+        (true, Some(why)) => {
+            let why = format!("{why}; {id} may have been stopped all the same");
+            return Err(Refusal::new(StatusCode::GATEWAY_TIMEOUT, "timeout", why));
+        }
     };
     Ok((StatusCode::OK, body))
 }

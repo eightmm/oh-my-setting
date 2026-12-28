@@ -459,9 +459,11 @@ also those that OMS did not submit, by machine and number: the same number on tw
 jobs. OMS only reads them. It never cancels, holds, releases, requeues or submits a job it did not
 submit, and never takes one over. A job of OMS shows its OMS id, but only while Slurm shows it
 in the directory it was submitted from and not submitted before OMS began it: Slurm gives a number
-again once its job is gone. `attach --stop` cancels nothing else, and nothing after the job ended. Only the queue names a job's log
-file, and only for a few minutes after its end; a cluster without accounting shows no ended jobs and
-says so.
+again once its job is gone. `attach --stop` cancels nothing else, and nothing after the job ended. That Slurm
+took the cancel stays in the record as `stopping`, as the job can go on for a while; a login of
+[`oms web --control`](web.md#letting-it-act) stops one in the same way. Only the queue names a
+job's log file, and only for a few minutes after its end; a cluster without accounting shows no
+ended jobs and says so.
 
 All machines are asked at once, each for at most 20 seconds (15 for the agent): the rest is shown
 while one is slow, with what it said last. An unreachable machine says nothing about its jobs.
