@@ -239,6 +239,15 @@ the decimal integer. Compare request JSON from `usage.summary` and a fresh
 `agent.run` through `agent.wait` after discovery and route preview. Not a
 randomized comparison or a claim about downstream model location.
 
+[Local observations](worker-local.csv) use the same tasks and release core
+but only the official Pi 1.12 CLI entry with a temporary profile, the OMS
+worker extension, `local-only` and explicit `local/qwen4` at the loopback
+server. Require matching local route, selected and served model, a single
+vLLM process with stable PID and start time, no other compute processes,
+more than 12,000 MiB free, no running or waiting requests and KV below 10%
+at the idle checks. One at a time. These checks don't reserve the GPU or
+measure energy. No inference request on either failed preflight.
+
 [Location hints](worker-locations.csv): release core plus the fake CLIs in
 `scripts/route-bench.py`'s disposable fixture. Same-session accepted
 `FAKE=other` survey cites `a.txt:1` and `b.txt:3`. Alternate read/write

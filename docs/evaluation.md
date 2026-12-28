@@ -309,6 +309,7 @@ used thousands of reported input tokens. These are actual subscription CLI
 runs with named providers and an automatically resolved fast model. They
 measure the whole worker exchange, not a separately billed system prompt.
 They exclude a main model, integration, independent review and grading.
+A separate local arm named the model explicitly and permitted no cloud route.
 
 | Provider | Task | Exact / 3 | Median input | Median ms | Tool count per run |
 |---|---|---:|---:|---:|---|
@@ -318,14 +319,22 @@ They exclude a main model, integration, independent review and grading.
 | AGY | no tools | 3 | 13,141 | 7,851 | 0,0,0 |
 | AGY | read log | 3 | 26,455 | 10,337 | 1,1,1 |
 | AGY | read source | 3 | 26,440 | 10,247 | 1,1,1 |
+| Pi local | no tools | 3 | 1,456 | 3,143 | 0,0,0 |
+| Pi local | read log | 3 | 3,004 | 2,915 | 1,1,2 |
+| Pi local | read source | 3 | 2,975 | 3,276 | 2,1,1 |
 
-[All 18 observations](evidence/worker-floor.csv) include three strict
+[The 18 subscription observations](evidence/worker-floor.csv) include three strict
 failures despite successful exits. Only equality after trimming whitespace
 was recorded; a formatting failure can't be distinguished from a wrong
 number. Tool counts don't establish duplicate reads. Input includes reported
 cache activity. AGY did not report writes, so input excluding both cache
 operations is unknown. No reruns, fallbacks or changes to provider ranks.
-The local arm stopped before admission because the GPU was in other use.
+The first local preflight stopped before admission because the GPU was in
+other use. A subsequent preview failed because a launcher needed `readlink`
+in the fixture. The [nine local runs](evidence/worker-local.csv) used Pi's
+installed CLI entry directly once the GPU was available. All nine matched.
+These separately timed Qwen4 observations use a different tokenizer, host
+resources and tool stack. They don't establish an automatic routing rule.
 `1a421f123` distinguishes server compute from plan usage. `0616319fd` fixes
 a separate reporting ambiguity: after a successful fallback the worker can
 report tokens even if one attempt didn't. CLI and RPC now label this partial;
