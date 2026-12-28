@@ -478,7 +478,7 @@ export function fulfillment(quality: Awaited<ReturnType<typeof evaluate>>["quali
 	return quality.explanation ?? "graded";
 }
 
-async function pilot(task: Task, arm: typeof arms[number], root: string, model: string, seconds: number) {
+export async function pilot(task: Task, arm: typeof arms[number], root: string, model: string, seconds: number) {
 	const dir = mkdtempSync(join(tmpdir(), "oms-pilot-"));
 	const repo = join(dir, "trial");
 	const oms = join(root, "target/debug/oms");
@@ -526,10 +526,16 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		let idle: NodeJS.Timeout | undefined;
 		let buffer = "";
 		let done = false;
+		// After a quiet stop, Pi may still have run a turn before it saw EOF.
+		// Those events are in neither the answer nor the usage, though its
+		// writes are in the graded tree. UI cleanup and bookkeeping are fine.
+		const activity = /^(?:agent|turn|message|tool_execution|bash_execution|compaction|auto_retry|summarization_retry)_/;
 		const stop = (reason?: string) => {
+			error ??= reason;
 			if (done) return;
 			done = true;
-			error = reason;
+			clearTimeout(deadline);
+			clearInterval(idle);
 			if (reason) send({ type: "abort" });
 			child.stdin.end();
 		};
@@ -550,14 +556,19 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			}
 		}, seconds * 1000 + 15_000);
 		child.stdout.setEncoding("utf8").on("data", (data: string) => {
-			if (done) return;
+			// Keep reading after a quiet stop; a failed trial needs no more.
+			if (error) return;
 			buffer += data;
 			if (buffer.length > 8 << 20) return stop("oversized event");
 			let end;
-			while ((end = buffer.indexOf("\n")) >= 0 && !done) {
+			while ((end = buffer.indexOf("\n")) >= 0 && !error) {
 				try {
 					const event = JSON.parse(buffer.slice(0, end));
 					buffer = buffer.slice(end + 1);
+					if (done) {
+						if (typeof event?.type !== "string" || activity.test(event.type)) stop("activity after stop");
+						continue;
+					}
 					t.observe(event, Date.now() - start);
 					if (task.id === "v07") {
 						if (sentMs === undefined && event.type === "tool_execution_start" && t.timeline.at(-1)?.event.startsWith("forecast-")) {
@@ -599,6 +610,8 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 				child.once("error", reject);
 			});
 			if (code !== 0 || !done) error ??= "Pi stopped";
+			// A cut-off last line may have been the start of a late turn.
+			else if (buffer) error ??= "incomplete event after stop";
 		} finally {
 			clearTimeout(deadline);
 			clearTimeout(force);
@@ -615,7 +628,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 		const addedTests = rawIssues.filter(s => task.id.startsWith("v") && /^(?:(?:src|tests?|__tests__)\/)?[^/]+\.(?:test|spec)\.[cm]?js was added, which nobody asked for$/.test(s));
 		const issues = rawIssues.filter(s => !addedTests.includes(s));
 		const observedMain = t.reported ? { input: t.input, cached: t.cached, write: t.write, output: t.output } : null;
-		const main = t.reported === t.requests ? observedMain : null;
+		const main = !error && t.reported === t.requests ? observedMain : null;
 		const adjusted = !error && !issues.length;
 		const completion = fulfillment(quality, adjusted, suite.verifiedMs);
 		const ledger = revision ? accounting(oms, state, all) : null;
@@ -636,7 +649,7 @@ async function pilot(task: Task, arm: typeof arms[number], root: string, model: 
 			progress: t.progress, workers, firstResultMs: t.firstResultMs, observed: Object.fromEntries(t.observations),
 			...(quality.suiteRequired ? {testCommands: t.checks, otherTestMentions: t.otherTestMentions, testForms: t.testForms, incidentLines: Object.fromEntries(t.incidents())} : {}),
 			firstIncidentMs: t.firstEvidenceMs(),
-			...(quality.explanation ? { answerDigest: hash(t.answer) } : {}),
+			...(!error && quality.explanation ? { answerDigest: hash(t.answer) } : {}),
 			...(task.id === "v08" ? { contractFailure: issues.find(s => /^contract:[a-z-]+$/.test(s)) ?? null } : {}),
 			...(task.id === "v07" ? { sentMs, ackMs, visibleMs } : {}),
 			...(["v06", "v07"].includes(task.id) ? { timeline: t.timeline, orderWork: t.orderWork, jobs: t.jobs(all, start) } : {}),
