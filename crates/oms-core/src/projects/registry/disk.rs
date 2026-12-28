@@ -1,19 +1,24 @@
 //! Looks at directories that may be on a disk which never answers, as a network share
 //! whose server is gone: nothing here waits longer than it is told to.
-use super::{GITFILE, clean, common, find, key};
+use super::{GITFILE, clean, common, find, key, under};
 use crate::runs::lock;
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     io::ErrorKind,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, mpsc::channel},
+    sync::{
+        Arc, Mutex,
+        mpsc::{RecvTimeoutError, channel},
+    },
     time::{Duration, Instant},
 };
 
 /// Threads at once, those that hang included.
 const THREADS: usize = 8;
+/// How long the looks of one call may take together, also on a disk that is only slow.
+const LONGEST: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug)]
 pub(super) enum Found {
@@ -114,95 +119,110 @@ pub(super) fn mounted(path: &Path) -> bool {
     device(path).is_some_and(|own| Some(own) != above)
 }
 
-struct Asking {
-    threads: usize,
-    /// What is being asked, and since when.
-    disks: Vec<(PathBuf, Instant)>,
-}
-
-static ASKING: Mutex<Asking> = Mutex::new(Asking {
-    threads: 0,
-    disks: Vec::new(),
-});
+/// What each thread touches now, and since when.
+static ASKING: Mutex<BTreeMap<u64, (PathBuf, Instant)>> = Mutex::new(BTreeMap::new());
 
 /// A place among the [`THREADS`].
-struct Place;
+struct Place(u64);
 
 impl Place {
     fn take() -> Option<Self> {
         let mut asking = lock(&ASKING);
-        (asking.threads < THREADS).then(|| {
-            asking.threads += 1;
-            Self
+        let next = asking.last_key_value().map_or(0, |(last, _)| last + 1);
+        (asking.len() < THREADS).then(|| {
+            asking.insert(next, (PathBuf::new(), Instant::now()));
+            Self(next)
         })
+    }
+
+    fn at(&self, path: &Path) {
+        lock(&ASKING).insert(self.0, (path.to_path_buf(), Instant::now()));
     }
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
-        lock(&ASKING).threads -= 1;
+        lock(&ASKING).remove(&self.0);
     }
 }
 
-/// `look` at each path. The paths come by the disk they are on: one that hangs costs a
-/// thread and its own answers, which are then missing, and is left alone until it answers.
+/// `look` at each path, with a limit on the wait for each step and not for all of them.
 pub(super) fn ask<T: Send + 'static>(
-    paths: BTreeMap<PathBuf, Vec<PathBuf>>,
+    paths: Vec<PathBuf>,
     look: impl Fn(&Path) -> T + Send + Sync + 'static,
     patience: Duration,
 ) -> HashMap<PathBuf, T> {
-    let until = Instant::now() + patience;
-    let hangs = |disk: &Path| {
-        let asking = lock(&ASKING);
-        let mut disks = asking.disks.iter();
-        // Another look may have begun just now, and that is no reason.
-        disks.any(|(d, since)| d == disk && since.elapsed() >= patience / 2)
+    let touch = |dir: &Path| {
+        let _ = fs::metadata(dir);
     };
-    let work: VecDeque<_> = paths.into_iter().filter(|(d, _)| !hangs(d)).collect();
-    let most = work.len().min(THREADS);
-    let (work, look) = (Arc::new(Mutex::new(work)), Arc::new(look));
-    let (tell, told) = channel();
-    for started in 0..most {
-        let mut place = Place::take();
-        // Another look may be at work; one thread of our own is enough to go on.
-        while started == 0 && place.is_none() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-            place = Place::take();
+    ask_by(paths, touch, look, patience)
+}
+
+/// The directories above a path are touched first, one by one from the top. So it is
+/// known which one hangs: that costs a thread and the answers below it, and nothing else.
+/// Nothing below it is asked again until it answers.
+pub(super) fn ask_by<T: Send + 'static>(
+    paths: Vec<PathBuf>,
+    touch: impl Fn(&Path) + Send + Sync + 'static,
+    look: impl Fn(&Path) -> T + Send + Sync + 'static,
+    patience: Duration,
+) -> HashMap<PathBuf, T> {
+    // One call at a time, or each would lose a thread to the same disk.
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = lock(&TURN);
+    let until = Instant::now() + LONGEST;
+    let work = Arc::new(Mutex::new(VecDeque::from(paths)));
+    let (touch, look) = (Arc::new(touch), Arc::new(look));
+    let mut answers = HashMap::new();
+    while Instant::now() < until {
+        let asking = lock(&ASKING);
+        let hung = asking.values().filter(|(_, at)| at.elapsed() >= patience);
+        let hung: Vec<_> = hung.map(|(path, _)| path.clone()).collect();
+        drop(asking);
+        lock(&work).retain(|p| !hung.iter().any(|h| under(p, h)));
+        if lock(&work).is_empty() {
+            break;
         }
-        let Some(place) = place else { break };
-        let (work, look, tell) = (work.clone(), look.clone(), tell.clone());
+        let Some(place) = Place::take() else { break };
+        let own = place.0;
+        let (work, touch, look) = (work.clone(), touch.clone(), look.clone());
+        let (tell, told) = channel();
         let thread = std::thread::Builder::new().name("oms-disk".into());
-        let _ = thread.spawn(move || {
-            let _place = place;
+        let started = thread.spawn(move || {
+            let mut touched = HashSet::new();
             loop {
-                let Some((disk, paths)) = lock(&work).pop_front() else {
+                let Some(path) = lock(&work).pop_front() else {
                     return;
                 };
-                let since = Instant::now();
-                lock(&ASKING).disks.push((disk.clone(), since));
-                let heard = paths.into_iter().all(|path| {
-                    let answer = look(&path);
-                    tell.send((path, answer)).is_ok()
-                });
-                let mut asking = lock(&ASKING);
-                let own = asking
-                    .disks
-                    .iter()
-                    .position(|d| *d == (disk.clone(), since));
-                own.map(|at| asking.disks.swap_remove(at));
-                drop(asking);
-                if !heard {
+                let above: Vec<_> = path.ancestors().skip(1).collect();
+                for dir in above.into_iter().rev() {
+                    if touched.insert(dir.to_path_buf()) {
+                        place.at(dir);
+                        touch(dir);
+                    }
+                }
+                place.at(&path);
+                let answer = look(&path);
+                // Nobody listens any more to one that hung.
+                if tell.send((path, answer)).is_err() {
                     return;
                 }
             }
         });
-    }
-    drop(tell);
-    let mut answers = HashMap::new();
-    while let Ok((path, answer)) =
-        told.recv_timeout(until.saturating_duration_since(Instant::now()))
-    {
-        answers.insert(path, answer);
+        if started.is_err() {
+            break;
+        }
+        loop {
+            let since = lock(&ASKING).get(&own).map(|(_, at)| at.elapsed());
+            let left = patience.saturating_sub(since.unwrap_or_default());
+            let left = left.min(until.saturating_duration_since(Instant::now()));
+            match told.recv_timeout(left) {
+                Ok((path, answer)) => _ = answers.insert(path, answer),
+                Err(RecvTimeoutError::Timeout) if left.is_zero() => break,
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
     }
     answers
 }

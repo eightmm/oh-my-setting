@@ -143,6 +143,12 @@ fn list(
     if unsure > 0 {
         say!("{unsure} more may have been used since: records of older runs were removed");
     }
+    if registry.unanswered() > 0 {
+        say!(
+            "{} more could not be looked at: the disk gives no answer",
+            registry.unanswered()
+        );
+    }
     if registry.left_out() > 0 {
         say!(
             "{} more found, and there is no room for them",

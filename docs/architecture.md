@@ -1312,7 +1312,9 @@ copies on machines do not follow a move, and an old patch is still bound to its 
 
 Whether a directory is there is asked each time. `gone` means that its disk is mounted and
 the directory is not on it; a disk that is not mounted or refuses is `unreachable`, and one
-that gives no answer within two seconds is `unknown`, without holding up the others.
+that gives no answer within two seconds is `unknown`. The directories above it are tried from
+the top, so only what is below the one that hangs is left out. All looks of one command
+together take at most 30 seconds, and it says how many directories it could not look at.
 
 Old records are pruned, so a project may have been used in runs that nobody can see any
 more. If the oldest record left is younger than the last look at them, that time is kept,

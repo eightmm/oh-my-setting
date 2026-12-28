@@ -38,7 +38,7 @@ const FORMER: usize = 8;
 const HOURLY: i64 = 3600;
 /// More than [`MOST`] projects take, unless all their paths are extreme.
 const LARGEST: u64 = 32 << 20;
-/// How long a disk may take to answer.
+/// How long a disk may take for one answer.
 const PATIENCE: Duration = Duration::from_secs(2);
 const NAME: usize = 80;
 const INBOX: usize = 200;
@@ -134,6 +134,8 @@ pub struct Registry {
     mounts: Mutex<HashMap<PathBuf, Option<bool>>>,
     /// Projects found that there was no room for.
     left_out: HashSet<PathBuf>,
+    /// Directories of no known project that gave no answer.
+    silent: HashSet<PathBuf>,
 }
 
 /// `path` is `root` or below it. Both are clean.
@@ -225,27 +227,20 @@ impl Registry {
         })
     }
 
-    /// Asks the disks about paths, all at once. A disk that hangs holds up only the paths
-    /// on it, so they go by the disk they are known to be on, or else by the top of the path.
+    /// Asks the disks about paths, all at once: one that hangs holds up only what is on it.
     fn learn<'a>(&self, paths: impl IntoIterator<Item = &'a Path>) {
-        let mut groups: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         let mut asked = HashSet::new();
+        let mut new = Vec::new();
         for path in paths {
-            if lock(&self.spots).contains_key(path) || !asked.insert(path.to_path_buf()) {
-                continue;
+            if !lock(&self.spots).contains_key(path) && asked.insert(path) {
+                new.push(path.to_path_buf());
             }
-            let mount = self
-                .covering(path, i64::MIN)
-                .and_then(|(i, _)| self.file.projects[i].mount.clone())
-                .filter(|mount| under(path, mount));
-            let disk = mount.unwrap_or_else(|| path.components().take(3).collect());
-            groups.entry(disk).or_default().push(path.to_path_buf());
         }
-        if groups.is_empty() {
+        if new.is_empty() {
             return;
         }
-        let mut found = ask(groups, look, PATIENCE);
-        let found = asked.into_iter().map(|p| {
+        let mut found = ask(new.clone(), look, PATIENCE);
+        let found = new.into_iter().map(|p| {
             let answer = found.remove(&p);
             (p, answer)
         });
@@ -455,8 +450,7 @@ impl Registry {
         if let Some(known) = lock(&self.mounts).get(mount) {
             return *known;
         }
-        let asked = BTreeMap::from([(mount.to_path_buf(), vec![mount.to_path_buf()])]);
-        let found = ask(asked, mounted, PATIENCE).remove(mount);
+        let found = ask(vec![mount.to_path_buf()], mounted, PATIENCE).remove(mount);
         lock(&self.mounts).insert(mount.to_path_buf(), found);
         found
     }
@@ -500,6 +494,11 @@ impl Registry {
         self.left_out.len()
     }
 
+    /// How many directories gave no answer, so that nobody knows of a project there.
+    pub fn unanswered(&self) -> usize {
+        self.silent.len()
+    }
+
     /// When the project may have been used last, as far as anyone can tell.
     fn last_possible(&self, e: &Entry) -> Option<i64> {
         e.used_at.max(self.file.gap)
@@ -526,6 +525,16 @@ struct Seen {
     session: bool,
     at: i64,
     used: i64,
+}
+
+impl Seen {
+    /// All that a disk is asked about because of it.
+    fn asks(&self) -> impl Iterator<Item = PathBuf> {
+        let path = self.job.is_none().then(|| self.path.clone());
+        let far = self.job.as_deref().and_then(repository);
+        let root = self.root.as_deref().map(clean);
+        [path, far, root].into_iter().flatten()
+    }
 }
 
 /// Everything OMS keeps that names a directory, and since when no run is missing.
@@ -596,8 +605,13 @@ pub fn discover(store: &Store, sessions: &[Session], now: i64) -> Result<Registr
     let registry = load(store)?;
     let (seen, oldest) = evidence(store, sessions, now)?;
     // Before the lock: other processes need not wait for a slow disk.
-    registry.learn_roots();
-    registry.learn(seen.iter().filter(|s| s.job.is_none()).map(|s| &*s.path));
+    let paths: Vec<_> = seen.iter().flat_map(Seen::asks).collect();
+    let roots = registry
+        .file
+        .projects
+        .iter()
+        .filter_map(|e| e.root.as_ref());
+    registry.learn(roots.chain(&paths).map(|p| &**p));
     let _turn = turn(store)?;
     let mut registry = registry.again(store)?;
     registry.learn_roots();
@@ -773,7 +787,10 @@ impl Registry {
         let found = path.as_ref().map(|p| self.spot(p));
         let spot = match &found {
             // Nobody could look: the next time will tell.
-            Some(None) => return Ok(None),
+            Some(None) => {
+                self.silent.extend(path);
+                return Ok(None);
+            }
             // Inside another repository since: the Git directory it had is gone.
             Some(Some(Found::There(spot))) => {
                 let own = s.job.is_none() || Some(&spot.root) == path.as_ref();
@@ -1392,48 +1409,46 @@ mod tests {
 
     #[test]
     fn a_disk_that_hangs_costs_only_its_own_answers() {
-        let patience = Duration::from_secs(1);
+        let patience = Duration::from_millis(500);
         let (release, held) = std::sync::mpsc::channel::<()>();
         let held = Arc::new(Mutex::new(held));
-        let asked = Arc::new(Mutex::new(Vec::new()));
-        let look = {
-            let (held, asked) = (held.clone(), asked.clone());
+        let touched = Arc::new(Mutex::new(Vec::new()));
+        let touch = {
+            let (held, touched) = (held.clone(), touched.clone());
             move |path: &Path| {
-                lock(&asked).push(path.to_path_buf());
-                if path.starts_with("/hangs") {
+                lock(&touched).push(path.to_path_buf());
+                if path.starts_with("/home/u/hangs") {
                     let _ = lock(&held).recv();
                 }
             }
         };
-        let paths = |disks: &[&str]| -> BTreeMap<PathBuf, Vec<PathBuf>> {
-            let two = |d: &str| ["a", "b"].map(|n| Path::new(d).join(n)).to_vec();
-            disks.iter().map(|d| (d.into(), two(d))).collect()
-        };
-        // More disks than threads, and the first of them hangs.
-        let names: Vec<_> = (0..20).map(|i| format!("/other{i}")).collect();
-        let mut disks: Vec<_> = names.iter().map(|n| &**n).collect();
-        disks.push("/hangs");
-        let first = ask(paths(&disks), look.clone(), patience);
-        assert_eq!(first.len(), 40);
-        assert!(first.keys().all(|p| !p.starts_with("/hangs")));
+        let paths = |all: &[&str]| all.iter().map(PathBuf::from).collect::<Vec<_>>();
+        // It hangs above the first two, and the others are in the same directory as it.
+        let all = paths(&["/home/u/hangs/a", "/home/u/hangs/b/c", "/home/u/x", "/y"]);
+        let first = disk::ask_by(all.clone(), touch.clone(), |_| (), patience);
+        assert_eq!(first.len(), 2);
+        assert!(all[2..].iter().all(|p| first.contains_key(p)));
         // It is not asked again, and nobody waits for it.
         let begun = Instant::now();
-        let again = ask(paths(&["/hangs", "/other1"]), look.clone(), patience);
-        assert_eq!(again.len(), 2);
-        assert!(begun.elapsed() < patience, "{:?}", begun.elapsed());
         assert_eq!(
-            lock(&asked)
-                .iter()
-                .filter(|p| p.starts_with("/hangs"))
-                .count(),
-            1
+            disk::ask_by(all.clone(), touch.clone(), |_| (), patience).len(),
+            2
         );
+        assert!(begun.elapsed() < patience, "{:?}", begun.elapsed());
+        let hung = |p: &&PathBuf| p.starts_with("/home/u/hangs");
+        assert_eq!(lock(&touched).iter().filter(hung).count(), 1);
         // Until it answers.
         drop(release);
         let until = Instant::now() + Duration::from_secs(10);
-        while ask(paths(&["/hangs"]), look.clone(), patience).len() < 2 {
+        while disk::ask_by(all.clone(), touch.clone(), |_| (), patience).len() < 4 {
             assert!(Instant::now() < until, "still left alone");
         }
+        // One that is only slow gives all its answers, though not within the time of one.
+        let slow = |_: &Path| std::thread::sleep(Duration::from_millis(20));
+        let many: Vec<_> = (0..40)
+            .map(|i| Path::new("/slow").join(i.to_string()))
+            .collect();
+        assert_eq!(disk::ask_by(many, |_| (), slow, patience).len(), 40);
     }
 
     #[test]
@@ -1474,6 +1489,18 @@ mod tests {
         store.save(&run).unwrap();
         let known = discover(&store, &[], 1000).unwrap();
         assert_eq!(known.find("a", old).unwrap().used_at, Some(1000));
+
+        // Where no disk answers, nobody says that there is no project.
+        let mut known = registry(vec![entry("outer", &top.0, 1)]);
+        let (dumb, below) = (Path::new("/dumb"), moved.join("sub"));
+        lock(&known.spots).extend([(dumb.into(), None), (below.clone(), None)]);
+        let mut seen = evidence(&store, &[], 1000).unwrap().0;
+        assert_eq!(seen.len(), 1);
+        let mut other = evidence(&store, &[], 1000).unwrap().0;
+        (seen[0].path, other[0].path) = (dumb.into(), below);
+        seen.extend(other);
+        known.take(&store, seen, 1000).unwrap();
+        assert_eq!((known.unanswered(), known.file.projects.len()), (1, 1));
     }
 
     #[test]
