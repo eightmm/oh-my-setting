@@ -1118,6 +1118,24 @@ controller and workers exited, preserve both versions and reconcile every
 reservation before clearing the lock. Never replay a possibly billed cell.
 An interrupted reservation does not prove that inference started.
 
+### A project path that only worked outside the pilot shell (2026-12-28)
+
+Pi gave the main model a disposable project path below `/tmp`. Inside the
+pilot's network-isolated shell that same directory was visible at `/work`
+only. `9c702e081` adds a symlink in the sandbox's **private tmpfs**, from
+that canonical temporary path to `/work`. No additional host directory
+is mounted. The read-only Git mount is shared by both names. This does not
+alias custom temporary locations outside `/tmp`.
+
+In [80 loopback trials](evidence/pilot-paths.csv), entering the project by
+its absolute name and testing a file by absolute path went from 0/8 to
+8/8 successful runs. Four `cd … && node --test` failures now showed the
+real broken test instead of a missing directory. A sibling stayed invisible,
+Git writes failed and no wrapper or subset earned full-suite credit. Only
+bare successful root runs on the final tree counted, 4/40 on each side.
+The alias affects all arms of **future** comparisons. We don't know how
+often this happened in earlier model trials; none were regraded.
+
 ### What a passing trial actually proves (2026-12-27)
 
 The new comparison base is `12947db90d13` (#1208), not the audit target

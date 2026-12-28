@@ -774,6 +774,14 @@ From `extensions/pi`, run `node --test tests/blind-cases.test.ts` and
   time `evaluate` including temporary copies and Node processes, one sample
   per variant, not the main or the model's own test run. The separate
   numeric boundary and output overflow regressions are in `blind-cases.test.ts`.
+- [Pilot paths](pilot-paths.csv): real Pi 1.10 and 1.12, loopback, with and
+  without OMS. `rev` also identifies the guard used without OMS. Each cell
+  starts a fresh Git project with a single Node test. `folder` and `failed`
+  enter Pi's absolute project path first; `abs` names the file, `nogit`
+  tries to write HEAD, `private` tests a sibling is hidden, `late` edits
+  after success. `redirect` and `badredirect` use `2>&1`, `masked` adds
+  `|| true`. `pass`/`fail` are footer observations, `verified` is the
+  actual trial gate. No provider runs.
 - [Buffered events](suite-buffered.jsonl): real Pi 1.10 and 1.12, two
   synthetic main IDs, native and OMS. Run a passing one-file root suite,
   optionally rewrite the test, then feed the entire Pi stream to `Trial`.
