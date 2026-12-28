@@ -570,6 +570,49 @@ fn another_turn_cannot_make_an_impossible_cache_write_fit() {
 }
 
 #[test]
+fn a_request_does_not_invent_local_phase_times() {
+    let rig = Rig::new();
+    let root = "b".repeat(32);
+    let row = |id: &str, created: i64, started: Option<i64>, finished: i64| {
+        json!({"row":"run", "id":id,"request_root":root,"login":"","provider":"",
+            "action":"job","mode":"read_only","status":"succeeded","created":created,
+            "started":started,"finished":finished,"fallbacks":0,"patch":false,
+            "input_tokens":0,"output_tokens":0})
+    };
+    let read = |rows: &[Value]| {
+        let text = rows.iter().map(|r| format!("{r}\n")).collect::<String>();
+        rig.put(".local/state/oms/usage/runs.jsonl", &text);
+        rig.json(&["status", "--usage", "--request", &root])
+    };
+    for started in [None, Some(9), Some(22)] {
+        let bad = row("r1", 10, started, 20);
+        let one = read(std::slice::from_ref(&bad));
+        assert_eq!(one["wall_ms"], 10_000);
+        for field in [
+            "queue_sum_secs",
+            "execution_sum_secs",
+            "job_execution_seconds",
+        ] {
+            assert!(one[field].is_null(), "{field}: {}", one[field]);
+        }
+        let mixed = read(&[bad, row("r2", 13, Some(15), 15)]);
+        assert_eq!(mixed["queue_sum_secs"], 2);
+        assert_eq!(mixed["execution_sum_secs"], 0);
+        assert_eq!(mixed["local_missing_phases"], 1);
+        assert_eq!(mixed["jobs_missing_execution_seconds"], 1);
+        assert_eq!(mixed["wall_ms"], 10_000);
+    }
+    let huge = read(&[
+        row("r1", 0, Some(1), i64::MAX),
+        row("r2", 0, Some(2), i64::MAX),
+        row("r3", 0, Some(3), i64::MAX),
+    ]);
+    assert_eq!(huge["queue_sum_secs"], 6);
+    assert!(huge["execution_sum_secs"].is_null() && huge["wall_ms"].is_null());
+    assert_eq!(huge["local_missing_phases"], 0);
+}
+
+#[test]
 fn a_request_counts_main_turns_and_workers_once_including_after_restart() {
     let root = "a".repeat(32);
     let (rig, command) = crate::remote::collected_job(&root);
