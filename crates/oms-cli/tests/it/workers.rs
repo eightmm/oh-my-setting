@@ -1393,6 +1393,14 @@ fn only_accepted_unchanged_locations_in_this_request_reach_a_delegate() {
     };
     assert_eq!(by_path(&mut c, "Fix ./a.txt."), 1);
     assert_eq!(by_path(&mut c, "Fix ../a.txt or /a.txt or other/a.txt."), 0);
+    // Keep what the caller supplied verbatim. Only add evidence it lacks.
+    for task in ["Fix a.txt:1.", "Check `./a.txt:1`.", "a.txt:1:4 is failing"] {
+        assert_eq!(by_path(&mut c, task), 1, "{task}");
+        let prompt = rig.read("task.codex");
+        assert!(prompt.contains(task) && !prompt.contains("unchanged locations"));
+    }
+    assert_eq!(by_path(&mut c, "Check a.txt:10."), 2);
+    assert_eq!(by_path(&mut c, "Compare other/a.txt:1 with a.txt."), 2);
     // Other reports are too new to have been accepted. They shouldn't
     // crowd the relevant one out before we even check which file was cited.
     fs::write(rig.repo.join("b.txt"), "b\n").unwrap();
@@ -1430,6 +1438,13 @@ fn a_writer_cannot_start_from_citations_missing_in_its_copy() {
         assert_eq!(run["status"], "succeeded", "{run}");
         rig.read("task.codex")
     };
+    let mut partial = scope.clone();
+    partial["action"] = json!("delegate");
+    let checked = c.finish("Start at a.txt:1, compare with b.txt", partial);
+    let text = rig.read("task.codex");
+    assert_eq!(checked["status"], "succeeded");
+    assert!(text.contains("unchanged locations: b.txt:3."), "{text}");
+    assert_eq!(text.matches("a.txt:1").count(), 1);
     let same = sent(&mut c, "read_only");
     assert!(
         same.contains("unchanged locations: a.txt:1, b.txt:3"),
