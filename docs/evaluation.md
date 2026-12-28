@@ -376,6 +376,25 @@ Asks retain findings by location, unlike an earlier shorter draft, because
 independent answers use them. Reviews label the diff as untrusted; follow-up
 reviews repeat the findings format. No model-quality gain is inferred.
 
+### Repeated progress events (2026-12-28)
+
+The [stream comparison](evidence/stream-cost.csv) isolates `Collector::tell`, not the
+preceding RPC refactor. Release builds `95bb882b5af7` and `39d6a6226d21` both ran
+a fresh `serve` and the offline `route-bench.py` fixture. After provider discovery,
+measure `agent.run` → `agent.wait` for one fake AGY or Kiro request. Repeat 12 pairs
+per size, alternating order. The fake CLI writes a prepared stream: 99 single `x`
+deltas and a newline repeated to the stated count, then `done` and an empty finish.
+The short task has one filler character; both large tasks have 2,500. Check the
+entire `agent.result` separately. All 144 matched. No model or GPU was used.
+
+At 30,000 events the median fell from 108.13 to 92.78 ms (AGY) and from 107.75 to
+96.70 ms (Kiro). Server CPU for the 24 large streams fell from 890 to 580 ms
+(10 ms ticks, excludes children). Sampled peak server RSS medians increased by
+36 and 16 KiB respectively; 100-event medians did not improve. The p95 of 12 is
+the maximum. This measures record copies avoided between notices, not a reduction
+in tokens or a live provider speedup. `repeated_progress_is_throttled_without_losing_a_change_of_activity`
+checks the tool transition and the next notice after a quiet interval.
+
 ### Deterministic log extraction
 
 In a private `output.digest` fixture at three sizes the old reduction kept

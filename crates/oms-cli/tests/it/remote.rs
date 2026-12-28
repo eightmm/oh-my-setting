@@ -1006,6 +1006,50 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
         assert!(err(&no).contains("was lab before (nLab)"), "{no:?}");
     }
     assert_eq!(connections(&rig), before);
+    // Dropping `tailscale` from the machine must not let a pinned run act on an unverified host.
+    rig.config(&settings.replace("tailscale = \"lab\"\n", ""));
+    for words in [
+        &["attach", &old][..],
+        &["attach", &old, "--stop"],
+        &["attach", &old, "--get", "a.txt"],
+    ] {
+        let no = rig.cli(words);
+        let said = err(&no);
+        assert!(!no.status.success(), "{words:?}: {no:?}");
+        assert!(
+            said.contains("nLab")
+                && said.contains("tailscale = \"nLab\"")
+                && said.contains(&format!("oms attach {old} --forget")),
+            "{words:?}: {no:?}"
+        );
+    }
+    assert_eq!(connections(&rig), before);
+    // Starting a new server does not certify a missing pin. Show the saved
+    // observation, with another opportunity to check local settings, but no SSH.
+    let file = format!(".local/state/oms/runs/{old}/run.json");
+    let original = rig.read(&file);
+    let mut pending = run(&rig, &old);
+    pending["remote"]["progress"] = json!({"state":"running"});
+    rig.put(&file, &pending.to_string());
+    let mut reloaded = rig.serve();
+    let status = reloaded
+        .call("machines.status", json!({"cwd":rig.repo,"refresh":true}))
+        .unwrap();
+    assert_eq!(status["work"][0]["id"], old);
+    assert_eq!(status["work"][0]["saved_only"], true, "{status}");
+    assert_eq!(status["again_secs"], 120);
+    assert_eq!(connections(&rig), before);
+    drop(reloaded);
+    rig.put(&file, &original);
+    // Restoring the authoritative stable ID lets the pinned run attach again, even offline.
+    rig.program("bin/tailscale", "echo stopped >&2; exit 1");
+    rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nLab\""));
+    assert!(rig.cli(&["attach", &old]).status.success());
+    rig.program(
+        "bin/tailscale",
+        "echo >>$HOME/tailscale-calls; cat $HOME/net.json",
+    );
+    rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nNew\""));
     assert!(rig.cli(&["attach", &old, "--forget"]).status.success());
     // With the id in the configuration, `ssh` still goes by the name.
     rig.put("far.config", "lab.t.example");
@@ -1020,7 +1064,10 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     look();
     // One without `tailscale` never depends on it.
     rig.program("bin/tailscale", "echo stopped >&2; exit 1");
-    assert!(rig.cli(&["on", "plain", "--", "true"]).status.success());
+    let plain_run = rig.cli(&["on", "plain", "--", "true"]);
+    assert!(plain_run.status.success(), "{plain_run:?}");
+    let plain_id = id(&plain_run);
+    assert!(rig.cli(&["attach", &plain_id]).status.success());
     assert!(said().contains("what it said"), "{}", said());
 }
 
@@ -1670,10 +1717,27 @@ fn the_next_oms_settles_what_a_dead_one_left() {
         let file = format!(".local/state/oms/runs/{id}/run.json");
         rig.put(&file, &run.to_string());
     };
+    let mut first_look = true;
     let mut look = |id: &str, secs: i64| {
         age(id, secs);
         let ask = json!({"cwd": rig.repo, "refresh": true});
-        server.call("machines.status", ask).unwrap();
+        let message = server.call("machines.status", ask).unwrap();
+        if first_look {
+            assert!(
+                message["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("saved state only"),
+                "{message}"
+            );
+            assert_eq!(message["work"][0]["saved_only"], true);
+            assert!(
+                message["again_secs"]
+                    .as_i64()
+                    .is_some_and(|s| s > 0 && s <= 120)
+            );
+            first_look = false;
+        }
         run(&rig, id)["remote"].take()
     };
     let calls = |what: &str| rig.read("far/slurm/calls").matches(what).count();
@@ -1690,6 +1754,47 @@ fn the_next_oms_settles_what_a_dead_one_left() {
     let held = of("--time=1:00:00 job.sh").unwrap();
     let id = held["id"].as_str().unwrap().to_string();
     assert_eq!(held["slurm"]["held"], true);
+    // A new grant can also arrive after status has read its settings, inside
+    // the explicit detail probe and before the final recovery check.
+    fs::rename(
+        rig.home.join("far/modules/sinfo"),
+        rig.home.join("far/real/sinfo"),
+    )
+    .unwrap();
+    tool(
+        &rig,
+        "sinfo",
+        "#!/bin/sh\n[ ! -e ~/gate ] || { : >~/reached; n=100; while [ -e ~/gate ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done; [ ! -e ~/gate ] || : >~/gave-up; }\nexec ~/real/sinfo \"$@\"\n",
+    );
+    rig.config("[machines.lab]\nscheduler = 'slurm'");
+    let mut restricted = rig.serve();
+    age(&id, 100);
+    rig.put("far/gate", "");
+    let status = restricted.send(
+        "machines.status",
+        json!({"cwd":rig.repo,"machine":"lab","refresh":true}),
+    );
+    eventually("status looks at the machine", || {
+        rig.home.join("far/reached").exists()
+    });
+    rig.config(&format!("{config}\n[accounts.extra]\nprovider = 'codex'\n"));
+    fs::remove_file(rig.home.join("far/gate")).unwrap();
+    let reply = restricted.reply(status.into());
+    assert!(reply.get("result").is_some(), "{reply}");
+    assert!(!rig.home.join("far/gave-up").exists(), "barrier timed out");
+    assert_eq!(
+        (
+            calls("scontrol release"),
+            rig.home.join(".local/state/oms/accounts/extra").exists()
+        ),
+        (0, false)
+    );
+    assert_eq!(run(&rig, &id)["remote"]["slurm"]["held"], true);
+    drop(restricted);
+    // Merely observing a new grant must not release the job via the old controller.
+    rig.config(&config.replace("max_gpus = 2", "max_gpus = 8"));
+    assert_eq!(look(&id, 100)["slurm"]["held"], true);
+    assert_eq!(calls("scontrol release"), 0);
     // What the files say now counts, not what this process knew when it began.
     let limits = config.replace("[machines.lab]", "[machines.lab]\nuntil = \"2020-01-01\"");
     rig.config(&limits);
@@ -3335,6 +3440,78 @@ fn asked(rig: &Rig, from: &[usize; 2]) -> Vec<String> {
 }
 fn counted(rig: &Rig) -> [usize; 2] {
     ["far", "far-gpu-a"].map(|d| rig.read(&format!("{d}/slurm/calls")).lines().count())
+}
+
+#[test]
+fn a_running_server_neither_uses_stale_machine_limits_nor_expands_its_authority() {
+    let rig = rig();
+    cluster(&rig);
+    let initial =
+        "[machines.lab]\nscheduler = 'slurm'\n[machines.lab.submit]\nmax_gpus = 2\nmax_hours = 4\n";
+    rig.config(initial);
+    let mut server = rig.serve();
+    let status = json!({"cwd": rig.repo});
+    let before = server.call("machines.status", status.clone()).unwrap();
+    assert_eq!(before["machines"][0]["submit"]["max_gpus"], 2);
+    let changed = initial.replace("max_gpus = 2", "max_gpus = 4");
+    rig.config(&changed);
+    assert_eq!(
+        rig.json(&["machines", "--json"])["machines"][0]["submit"]["max_gpus"],
+        4
+    );
+    let fresh = server.call("machines.status", status.clone()).unwrap();
+    assert_eq!(fresh["machines"][0]["submit"]["max_gpus"], 4);
+    let calls = connections(&rig);
+    rig.config(&initial.replace("max_gpus = 2", "max_gpus = 0"));
+    let fit = server
+        .call(
+            "machines.fit",
+            json!({"cwd":rig.repo,"gpus":1,"refresh":true}),
+        )
+        .unwrap();
+    assert_eq!(fit["machines"][0]["eligible"], false);
+    rig.config("[machines.lab]\nscheduler = 'slurm'\nenabled = false");
+    let jobs = server
+        .call("machines.jobs", json!({"machine":"lab","refresh":true}))
+        .unwrap();
+    assert_eq!(jobs["clusters"][0]["status"], "disabled");
+    assert!(
+        server
+            .call("machines.status", json!({"cwd":rig.repo,"machine":"lab"}))
+            .is_err()
+    );
+    rig.config("");
+    assert_eq!(
+        server.call("machines.status", status.clone()).unwrap()["machines"],
+        json!([])
+    );
+    for text in [
+        format!("{initial}[projects.p]\nbuild = 'missing'"),
+        initial.replace("max_gpus = 2", "max_gpus = 'bad'"),
+    ] {
+        rig.config(&text);
+        for (method, params) in [
+            ("machines.status", status.clone()),
+            ("machines.status", json!({"cwd":rig.repo,"machine":"lab"})),
+            (
+                "machines.fit",
+                json!({"cwd":rig.repo,"gpus":1,"refresh":true}),
+            ),
+            ("machines.jobs", json!({"refresh":true})),
+        ] {
+            let err = server.call(method, params).unwrap_err();
+            assert!(
+                err["message"].as_str().unwrap().contains("config.toml"),
+                "{method}: {err}"
+            );
+        }
+    }
+    assert_eq!(connections(&rig), calls);
+    // Unrelated changes must not initialize a new worker account or block a query.
+    rig.config(&format!("{initial}[accounts.added]\nprovider = 'claude'\n"));
+    let after = server.call("machines.status", status).unwrap();
+    assert_eq!(after["machines"], before["machines"]);
+    assert!(!rig.home.join(".local/state/oms/accounts/added").exists());
 }
 
 #[test]

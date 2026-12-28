@@ -148,10 +148,12 @@ impl<'a> Link<'a> {
     }
 
     /// Whether the machine is still the device that this ran on, as far as is known.
-    pub(super) fn holds(&self, record: &super::Record) -> bool {
-        let Some((then, wanted)) = record.device.as_ref().zip(self.machine.tailscale.as_ref())
-        else {
+    pub(crate) fn holds(&self, record: &super::Record) -> bool {
+        let Some(then) = record.device.as_ref() else {
             return true;
+        };
+        let Some(wanted) = self.machine.tailscale.as_ref() else {
+            return false;
         };
         // One that was not seen yet is known only where the configuration has its id.
         self.device().as_ref().unwrap_or(wanted) == then
@@ -163,13 +165,20 @@ impl<'a> Link<'a> {
             return Ok(());
         }
         let (id, name) = (&record.id, self.name);
+        let then = record.device.as_deref().unwrap_or_default();
+        if self.machine.tailscale.is_none() {
+            return Err(Failure::invalid(format!(
+                "{id} was started on Tailscale device {then}, and {name} no longer sets \
+                 `tailscale`; restore tailscale = \"{then}\" if it is still that device, or \
+                 `oms attach {id} --forget` to drop its record"
+            )));
+        }
         if self.device().is_none() {
             return Err(Failure::invalid(format!(
                 "Tailscale cannot tell now whether {name} is still the device that {id} was \
                  started on; try again when it answers"
             )));
         }
-        let then = record.device.as_deref().unwrap_or_default();
         Err(Failure::invalid(format!(
             "{id} was started on the device that was {name} before ({then}); \
              `oms attach {id} --forget` drops its record"

@@ -293,3 +293,44 @@ fn a_look_under_way_does_not_bring_back_a_forgotten_job() {
     assert!(!store.dir("m1").exists());
     assert!(records(&store).is_empty());
 }
+
+#[test]
+fn a_pinned_run_is_not_held_when_tailscale_is_removed() {
+    let store = store("holds");
+    let unpinned_run = job("m1", Progress::Running);
+    let mut pinned_run = job("m2", Progress::Running);
+    pinned_run.device = Some("nLab".into());
+
+    let plain = Machine::default();
+    let plain_link = Link::new(&store, "lab", &plain);
+    assert!(plain_link.holds(&unpinned_run));
+    assert!(plain_link.held(&unpinned_run).is_ok());
+    assert!(!plain_link.holds(&pinned_run));
+    let err = plain_link.held(&pinned_run).unwrap_err();
+    assert_eq!(err.kind, FailureKind::InvalidRequest);
+    assert!(
+        err.message.contains("no longer sets `tailscale`"),
+        "{err:?}"
+    );
+    assert!(err.message.contains("tailscale = \"nLab\""), "{err:?}");
+    assert!(err.message.contains("oms attach m2 --forget"), "{err:?}");
+
+    // Authoritative stable ID in configuration still holds without a cached Tailscale lookup.
+    let by_id = Machine {
+        tailscale: Some("nLab".into()),
+        ..Machine::default()
+    };
+    let id_link = Link::new(&store, "lab", &by_id);
+    assert!(id_link.holds(&pinned_run));
+    assert!(id_link.held(&pinned_run).is_ok());
+
+    // A different configured name without a cached Tailscale lookup reports Tailscale unknown.
+    let by_name = Machine {
+        tailscale: Some("lab".into()),
+        ..Machine::default()
+    };
+    let name_link = Link::new(&store, "lab", &by_name);
+    assert!(!name_link.holds(&pinned_run));
+    let err = name_link.held(&pinned_run).unwrap_err();
+    assert!(err.message.contains("try again when it answers"), "{err:?}");
+}

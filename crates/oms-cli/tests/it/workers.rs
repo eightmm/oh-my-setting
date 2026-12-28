@@ -87,6 +87,43 @@ fn every_method_and_notification_keeps_its_contract() {
     let secret = json!({"cwd": cwd, "scope": "user", "kind": "fact", "content": secret, "source": "inferred"});
     let refused = c.call("memory.save", secret).unwrap_err();
     assert!(refused["message"].as_str().unwrap().contains("credential"));
+    for (params, expected_code, needle) in [
+        (
+            json!({"scope": "project", "kind": "fact", "content": "n", "source": "inferred"}),
+            -32602,
+            "string",
+        ),
+        (
+            json!({"cwd": cwd, "scope": "project", "kind": "fact", "content": "n", "source": "inferred", "related_run": "r1"}),
+            -32602,
+            "both related_run and session",
+        ),
+        (
+            json!({"cwd": cwd, "scope": "project", "kind": "fact", "content": "n", "source": "inferred", "session": "s1"}),
+            -32602,
+            "both related_run and session",
+        ),
+        (
+            json!({"cwd": cwd, "scope": "project", "kind": "fact", "content": "n", "source": "inferred", "commit": "abc"}),
+            -32602,
+            "unknown field",
+        ),
+    ] {
+        let err = c.call("memory.save", params).unwrap_err();
+        assert_eq!(err["code"], expected_code, "{err}");
+        assert!(err["message"].as_str().unwrap().contains(needle), "{err}");
+    }
+    let missing_sched = c
+        .call("schedule.list", json!({"id": "no-such-schedule"}))
+        .unwrap_err();
+    assert_eq!(missing_sched["code"], -32000, "{missing_sched}");
+    assert!(
+        missing_sched["message"]
+            .as_str()
+            .unwrap()
+            .contains("no schedule `no-such-schedule`"),
+        "{missing_sched}"
+    );
     let note = json!({"cwd": cwd, "id": note["entry"]["id"]});
     let scheduled = json!({"session": "s1", "cwd": cwd, "in_minutes": 5, "remind": "look"});
     let scheduled = c.call("schedule.set", scheduled).unwrap();
@@ -3006,6 +3043,50 @@ fn large_output_is_bounded_but_fully_stored() {
     assert!(summary.starts_with("line 0 ") && summary.contains("line 3999 "));
     let text = c.call("agent.result", json!({"id": run["id"]})).unwrap();
     assert!(text["text"].as_str().unwrap().contains("line 2000 of"));
+}
+
+#[test]
+fn repeated_progress_is_throttled_without_losing_a_change_of_activity() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let writing =
+        |n: &Value| n["method"] == "agent.progress" && n["params"]["activity"] == "writing";
+    let get = |c: &mut Client, id: &str| c.call("agent.get", json!({"id": id})).unwrap();
+    let started = std::time::Instant::now();
+    let id = c.run("FAKE=chatty", json!({"provider": "agy"}));
+    // A tool step is told at once, however recent the last notice was.
+    let tool = c.until(|n| {
+        let activity = n["params"]["activity"].as_str();
+        activity.is_some_and(|a| a.starts_with("→ run_command"))
+    });
+    let run = get(&mut c, &id)["run"].take();
+    assert_eq!(run["activity"], tool["params"]["activity"], "{run}");
+    assert_eq!(run["tools"], 1);
+    // Text after the tool changes the activity back, also inside the throttle.
+    rig.put("open", "");
+    let line = "x".repeat(200);
+    eventually("all deltas are read", || {
+        let log = c.call("agent.output", json!({"id": id})).unwrap();
+        log["text"].as_str().unwrap().matches(&line).count() == 2
+    });
+    assert_eq!(get(&mut c, &id)["run"]["activity"], "writing");
+    // At most one unchanged notice for each throttle interval that passed.
+    c.drain(Duration::from_millis(300));
+    let told = c.notices.iter().filter(|n| writing(n)).count() as u128;
+    assert!(told <= started.elapsed().as_millis() / 250 + 1, "{told}");
+    // The same activity is told again once the interval is over.
+    let mark = c.notices.len();
+    rig.put("open2", "");
+    let run = c.wait(&id);
+    c.until(|n| n["method"] == "agent.finished");
+    assert!(
+        c.notices[mark..].iter().any(writing),
+        "{:?}",
+        &c.notices[mark..]
+    );
+    assert_eq!(run["status"], "succeeded", "{run}");
+    assert_eq!(run["summary"], format!("{line}\n{line}\ndone"));
+    assert_eq!((&run["activity"], &run["tools"]), (&Value::Null, &json!(1)));
 }
 
 #[test]

@@ -276,6 +276,10 @@ impl Manager {
         }))
     }
 
+    pub(crate) fn machine_config(&self) -> Result<Config> {
+        Config::for_machines(&self.paths)
+    }
+
     pub fn get(&self, id: &str) -> Result<RunRecord> {
         if let Some(run) = self.update(id, |_| {}) {
             return Ok(run);

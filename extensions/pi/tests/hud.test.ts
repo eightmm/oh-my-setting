@@ -638,6 +638,7 @@ test("work on another computer shows its last known state, and never a guess", (
 		[{ ...job("", { phase: "failed", progress: { state: "never" } }), slurm: { job: "101", held: true, state: "", rows: [] } }, machine(), "✗ lab job 101 never started 9m"],
 		// Out of reach is no failure.
 		[job("RUNNING"), machine({ state: "offline" }), "! lab job 101 running 2 GPU offline, seen 1m ago"],
+		[job("RUNNING", { saved_only: true }), machine(), "! lab job 101 running 2 GPU saved only, seen 1m ago"],
 		[job("", { slurm: null, command: "python train.py" }), machine(), "● lab python train.py 10m"],
 		[job("", { slurm: null, command: "make", phase: "unknown", progress: { state: "lost" } }), machine(), "? lab make result unknown 9m"],
 	];

@@ -608,6 +608,7 @@ export interface Machine {
 /** A command or Slurm job of this project on another computer. */
 export interface Work {
 	id: string;
+	saved_only?: boolean;
 	/** The approved background command that launched this run, for goal evidence. */
 	launcher?: string;
 	intent?: string;

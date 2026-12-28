@@ -73,7 +73,8 @@ pub(super) async fn settle(
 /// Settles the submission that waits longest for it, one a look, where a process ended
 /// before it had: the user asked for that job. Only while no start is under way, and by
 /// what the files say now: this process may have read them long ago.
-pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, age: i64) {
+pub(super) async fn resume(link: &Link<'_>, place: &str, cwd: &Path, age: i64) {
+    let (store, name) = (link.store, link.name);
     let Ok(Some(turn)) = try_turn(store, name) else {
         return;
     };
@@ -87,25 +88,22 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
     let Some(mut record) = left.min_by_key(|r| r.seen_at) else {
         return;
     };
-    let Ok(cfg) = Paths::from_env().and_then(|paths| Config::load(&paths)) else {
+    let Ok(cfg) = Paths::from_env().and_then(|paths| Config::for_machines(&paths)) else {
         return;
     };
     let barred = Project::load(cwd).map_or(true, |project| project.bars(name));
     let machine = machines::allowed(&cfg, name, barred).ok();
-    let Some(machine) = machine.filter(|m| m.submit.is_some()) else {
-        return;
-    };
-    let link = Link::new(store, name, machine);
-    if !link.holds(&record) {
+    // A revocation still counts, but a later grant cannot authorize this look.
+    if machine != Some(link.machine) || link.machine.submit.is_none() || !link.holds(&record) {
         return;
     }
     // A machine that failed a moment ago is left alone, as by the look itself.
-    let last = cache::peek::<Found>(store, &shared(&link));
+    let last = cache::peek::<Found>(store, &shared(link));
     if last.and_then(|r| r.retry_secs()).is_some_and(|s| s > 1) {
         return;
     }
     let mut quiet = |_: Event| {};
-    let done = settle(&link, &mut record, Duration::ZERO, Some(turn), &mut quiet);
+    let done = settle(link, &mut record, Duration::ZERO, Some(turn), &mut quiet);
     // What it did not come to, the next look does. A machine that did not answer is left
     // alone for longer each time, as by the look.
     let error = match tokio::time::timeout(BRIEF, done).await {
@@ -115,7 +113,7 @@ pub(super) async fn resume(store: &Store, name: &str, place: &str, cwd: &Path, a
         Ok(_) => return,
         Err(_) => Failure::new(FailureKind::Timeout, "no answer in time"),
     };
-    cache::gave_up::<Found>(store, &shared(&link), error);
+    cache::gave_up::<Found>(store, &shared(link), error);
 }
 
 /// Looks for the schedules that wait for the end of these runs, at each machine once and side
