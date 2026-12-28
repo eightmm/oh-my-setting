@@ -245,6 +245,7 @@ export class Output {
     const last = () => this.pages.at(-1)?.next ?? 0;
     if (last() >= end) return;
     const root = document.documentElement;
+    const from = scrollY;
     const follows = this.el.isConnected && root.scrollHeight - innerHeight - scrollY < 120;
     this.atEnd = false;
     this.poking = true;
@@ -254,12 +255,19 @@ export class Output {
     }
     this.poking = false;
     this.changed();
-    if (follows) this.bottom();
+    // Whoever went up meanwhile wants to read there.
+    if (follows && scrollY >= from) this.bottom();
   }
 
-  /// Twice, as what comes into view may be higher than it was taken for.
+  /// More than once, as what comes into view may be higher than it was taken for. Not again
+  /// for somebody who has gone up since.
   bottom() {
-    const down = () => scrollTo(0, document.documentElement.scrollHeight);
+    let at = 0;
+    const down = () => {
+      if (scrollY < at) return;
+      scrollTo(0, document.documentElement.scrollHeight);
+      at = scrollY;
+    };
     down();
     requestAnimationFrame(() => { down(); setTimeout(down, 60); });
   }
