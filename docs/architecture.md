@@ -1315,9 +1315,11 @@ its creation and than the last look at which the project was still there. Where 
 is a project, for example since a run after the move, the two are not merged: that one is
 kept whole but not listed, and is back when the first one is relinked elsewhere. Its runs then
 go along only if both were the same Git directory. A mistaken relink can be put right as long
-as nothing ran at the wrong place, or that place has a project of its own. Notes, change
-history, benchmarks, schedules, `[projects.NAME]` settings and the copies on machines do not
-follow a move, and an old patch is still bound to its checkout.
+as nothing ran at the wrong place, or that place has a project of its own. After a move by copy
+and delete, as to another disk, that cannot be told from a relink to a copy, so it is not
+refused; relink back undoes it. Notes, change history, benchmarks, schedules,
+`[projects.NAME]` settings and the copies on machines do not follow a move, and an old patch
+is still bound to its checkout.
 
 Whether a directory is there is asked each time. `gone` means that its disk is mounted and
 the directory is not on it; a disk that is not mounted or refuses is `unreachable`, and one
