@@ -2359,7 +2359,7 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
         "bin/git",
         "#!/bin/sh\nPATH=${PATH#*:}\necho \"$*\" >> ~/history-git\n\
          case \" $* \" in *' status '*) if [ -e ~/move-head ]; then\n\
-           git \"$@\" && git commit --allow-empty -qm moved; exit $?\n\
+           git \"$@\" && git -c user.name=test -c user.email=test@example.invalid commit --allow-empty -qm moved && git rev-parse HEAD >> ~/moved-to; exit $?\n\
          fi;; esac\nexec git \"$@\"\n",
     );
     assert!(current());
@@ -2367,6 +2367,19 @@ fn clean_history_checks_head_again_without_an_extra_tree_lookup() {
     assert!(calls.lines().count() <= 3, "{calls}");
     rig.put("move-head", "yes");
     assert!(!current(), "HEAD moved after status");
+    assert_eq!(rig.read("moved-to").lines().count(), 1);
+    // Same tree, changed commit. The dirty path used to forget which HEAD
+    // it saw before building the filtered snapshot and silently accept it.
+    rig.put("repo/.env", "not shared\n");
+    let moved = rig.cli(&["jobs", "--machine", "lab", "--command", "true"]);
+    assert!(!moved.status.success(), "{moved:?}");
+    assert!(
+        String::from_utf8_lossy(&moved.stderr).contains("HEAD changed"),
+        "{moved:?}"
+    );
+    assert!(!current(), "same problem in benchmark history");
+    assert_eq!(rig.read("moved-to").lines().count(), 3);
+    fs::remove_file(rig.repo.join(".env")).unwrap();
     fs::remove_file(rig.home.join("bin/git")).unwrap();
     assert!(current(), "a different commit but the same tree");
 }
@@ -4855,13 +4868,19 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     rig.put("repo/new-file", "different snapshot\n");
     assert!(timing(command)["example"].is_null());
     fs::remove_file(rig.repo.join("new-file")).unwrap();
+    let public = rig.read("preview-git");
+    rig.put("preview-git", "");
     rig.put("repo/.env", "not shared\n");
     assert_eq!(timing(command)["example"], good);
     fs::remove_file(rig.repo.join(".env")).unwrap();
     let calls = rig.read("preview-git");
-    for transfer_only in ["attr:filter=lfs", "ls-tree -r", "commit-tree"] {
-        assert!(!calls.contains(transfer_only), "{calls}");
+    for trace in [&public, &calls] {
+        for redundant in ["attr:filter=lfs", "ls-tree -r", "commit-tree", " log -1 "] {
+            assert!(!trace.contains(redundant), "{trace}");
+        }
+        assert!(trace.contains("rev-parse --verify HEAD"), "{trace}");
     }
+    assert!(calls.lines().count() <= 12, "{calls}");
     assert_eq!(timing(command)["example"], good);
     results(&rig, &["out"]);
     assert!(timing(command)["example"].is_null());

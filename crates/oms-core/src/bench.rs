@@ -516,8 +516,7 @@ pub async fn matching<'a>(
         let trees = trees(cwd, &revisions).await;
         if let Some(now) = trees[0].as_ref() {
             // Check HEAD again after looking up objects, including in linked worktrees.
-            let seen = workspace::git(cwd, &["rev-parse", "--verify", "HEAD"], &[]).await;
-            if seen.as_ref().is_ok_and(|s| s.trim() == head) {
+            if workspace::ensure_head(cwd, head).await.is_ok() {
                 matches.extend(
                     commits
                         .iter()
@@ -554,13 +553,13 @@ pub async fn matching<'a>(
     {
         return matches;
     }
-    if let Ok((.., now)) = identify(cwd, store).await {
+    if let Ok(now) = remote::projected(store, cwd, head).await {
         matches.extend(
             commits
                 .iter()
                 .copied()
                 .zip(trees(cwd, commits).await)
-                .filter_map(|(c, t)| (t.as_ref() == Some(&now)).then_some(c)),
+                .filter_map(|(c, t)| (t.as_ref() == Some(&now.here)).then_some(c)),
         );
     }
     matches
@@ -581,8 +580,9 @@ pub async fn identify(cwd: &Path, store: &Store) -> Result<(String, usize, Strin
     // As it goes to another machine, without the new private files, so that a run
     // there and here on the same code have the same tree. An edit of a private file
     // stays here but was used here: it is part of the code of a run here.
-    let sent = remote::projected(store, cwd).await?;
-    Ok((sent.revision.head, sent.changed + sent.edited, sent.here))
+    let head = workspace::current_head(cwd).await?;
+    let sent = remote::projected(store, cwd, &head).await?;
+    Ok((head, sent.changed + sent.edited, sent.here))
 }
 
 fn file(store: &Store, key: &str) -> std::path::PathBuf {

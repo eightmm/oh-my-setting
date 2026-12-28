@@ -460,8 +460,13 @@ pub(crate) async fn snapshot(store: &Store, cwd: &Path) -> Result<Sendable> {
     workspace::sendable(cwd, &index(store).0).await
 }
 
-pub(crate) async fn projected(store: &Store, cwd: &Path) -> Result<workspace::Projection> {
-    workspace::projected(cwd, &index(store).0).await
+pub(crate) async fn projected(
+    store: &Store,
+    cwd: &Path,
+    head: &str,
+) -> Result<workspace::Projection> {
+    let repo = workspace::required_root(cwd).await?;
+    workspace::projected(cwd, &repo, &index(store).0, head).await
 }
 
 /// The first ten names, and how many more there are.

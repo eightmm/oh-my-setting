@@ -1558,7 +1558,7 @@ pub async fn fit(
                     preview = Some(if status.lines().all(|line| line.starts_with("# ")) {
                         workspace::history_tree(cwd, &head).await?
                     } else {
-                        let code = remote::projected(store, cwd).await?;
+                        let code = remote::projected(store, cwd, &head).await?;
                         (code.tree, code.inside.display().to_string())
                     });
                 }

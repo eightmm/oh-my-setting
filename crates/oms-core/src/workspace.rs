@@ -503,8 +503,6 @@ async fn pointers(repo: &Path, env: &[(&str, &Path)]) -> Result<Vec<String>> {
 /// Compare exactly the trees we would use locally and remotely, without
 /// making a commit or inspecting what happens to LFS and submodules in transit.
 pub(crate) struct Projection {
-    repo: PathBuf,
-    pub revision: Revision,
     pub tree: String,
     pub changed: usize,
     left_out: Vec<String>,
@@ -513,13 +511,20 @@ pub(crate) struct Projection {
     pub inside: PathBuf,
 }
 
-pub(crate) async fn projected(cwd: &Path, index: &Path) -> Result<Projection> {
-    let repo = root(cwd).await;
-    let repo = repo.ok_or_else(|| Failure::invalid("this is no git repository"))?;
-    let revision = revision(&repo).await?;
-    let head = revision.head.as_str();
-    let (mut here, mut left_out) = snapshot(&repo, index).await?;
-    ensure_head(&repo, head).await?;
+pub(crate) async fn required_root(cwd: &Path) -> Result<PathBuf> {
+    root(cwd)
+        .await
+        .ok_or_else(|| Failure::invalid("this is no git repository"))
+}
+
+pub(crate) async fn projected(
+    cwd: &Path,
+    repo: &Path,
+    index: &Path,
+    head: &str,
+) -> Result<Projection> {
+    let (mut here, mut left_out) = snapshot(repo, index).await?;
+    ensure_head(repo, head).await?;
     let args = [
         "diff-tree",
         "-r",
@@ -531,7 +536,7 @@ pub(crate) async fn projected(cwd: &Path, index: &Path) -> Result<Projection> {
         head,
         &here,
     ];
-    let names = git(&repo, &args, &[]).await?;
+    let names = git(repo, &args, &[]).await?;
     let mut changed = names.lines().count();
     let new = names.lines().filter_map(|l| l.strip_prefix("A\t"));
     let private_new: Vec<_> = new.filter(|name| private(name)).collect();
@@ -548,25 +553,25 @@ pub(crate) async fn projected(cwd: &Path, index: &Path) -> Result<Projection> {
     if !private_new.is_empty() {
         let list = (private_new.join("\n") + "\n").into_bytes();
         let args = ["update-index", "--force-remove", "--stdin"];
-        git_with(&repo, &args, &env, list).await?;
-        here = git(&repo, &["write-tree"], &env).await?.trim().into();
+        git_with(repo, &args, &env, list).await?;
+        here = git(repo, &["write-tree"], &env).await?.trim().into();
     }
     if !edited.is_empty() {
         // HEAD's entries go back in their place, names quoted as Git prints them.
-        let all = git(&repo, &["ls-tree", "-r", head], &[]).await?;
+        let all = git(repo, &["ls-tree", "-r", head], &[]).await?;
         let kept = all.lines().filter(|l| {
             l.split_once('\t')
                 .is_some_and(|(_, name)| edited.contains(name))
         });
         let list: String = kept.map(|l| format!("{l}\n")).collect();
         let args = ["update-index", "--index-info"];
-        git_with(&repo, &args, &env, list.into_bytes()).await?;
+        git_with(repo, &args, &env, list.into_bytes()).await?;
     }
     changed -= private_new.len() + edited.len();
     let tree = if edited.is_empty() {
         here.clone()
     } else {
-        git(&repo, &["write-tree"], &env).await?.trim().into()
+        git(repo, &["write-tree"], &env).await?.trim().into()
     };
     left_out.extend(private_new.into_iter().map(Into::into));
     // First what makes the code there differ from the code here, in Git's order.
@@ -577,10 +582,8 @@ pub(crate) async fn projected(cwd: &Path, index: &Path) -> Result<Projection> {
         .chain(left_out.iter().map(|name| readable(name)))
         .collect();
     let inside = std::fs::canonicalize(cwd)?;
-    let inside = inside.strip_prefix(&repo).unwrap_or(Path::new("")).into();
+    let inside = inside.strip_prefix(repo).unwrap_or(Path::new("")).into();
     Ok(Projection {
-        repo,
-        revision,
         tree,
         changed,
         left_out,
@@ -591,14 +594,16 @@ pub(crate) async fn projected(cwd: &Path, index: &Path) -> Result<Projection> {
 }
 
 pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
-    let p = projected(cwd, index).await?;
-    let commit = p.revision.commit(&p.repo, &p.tree).await?;
-    let pointers = pointers(&p.repo, &[("GIT_INDEX_FILE", index)]).await.ok();
-    let links = git(&p.repo, &["ls-tree", "-r", &commit], &[]).await?;
+    let repo = required_root(cwd).await?;
+    let revision = revision(&repo).await?;
+    let p = projected(cwd, &repo, index, &revision.head).await?;
+    let commit = revision.commit(&repo, &p.tree).await?;
+    let pointers = pointers(&repo, &[("GIT_INDEX_FILE", index)]).await.ok();
+    let links = git(&repo, &["ls-tree", "-r", &commit], &[]).await?;
     let links = links.lines().filter(|l| l.starts_with("160000 "));
     let links = links.filter_map(|l| Some(readable(l.split_once('\t')?.1)));
     Ok(Sendable {
-        head: p.revision.head,
+        head: revision.head,
         commit,
         tree: p.tree,
         changed: p.changed,
@@ -608,7 +613,7 @@ pub async fn sendable(cwd: &Path, index: &Path) -> Result<Sendable> {
         pointers,
         submodules: links.collect(),
         inside: p.inside,
-        repo: p.repo,
+        repo,
     })
 }
 
@@ -689,8 +694,8 @@ fn as_dir(name: &str) -> String {
     }
 }
 
-pub(crate) struct Revision {
-    pub head: String,
+struct Revision {
+    head: String,
     tree: String,
     date: String,
 }
@@ -717,12 +722,15 @@ async fn revision(repo: &Path) -> Result<Revision> {
     })
 }
 
-async fn ensure_head(repo: &Path, head: &str) -> Result<()> {
-    if git(repo, &["rev-parse", "--verify", "HEAD"], &[])
+pub(crate) async fn current_head(repo: &Path) -> Result<String> {
+    Ok(git(repo, &["rev-parse", "--verify", "HEAD"], &[])
         .await?
         .trim()
-        != head
-    {
+        .into())
+}
+
+pub(crate) async fn ensure_head(repo: &Path, head: &str) -> Result<()> {
+    if current_head(repo).await? != head {
         return Err(Failure::invalid(
             "HEAD changed while preparing the files; review the base again",
         ));
