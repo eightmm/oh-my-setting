@@ -1396,6 +1396,29 @@ starts and stopped after success, before grading the answer. Another CUDA
 process was present at the next preflight, so the pressure test stopped
 before sending requests. No claim of automatic rerouting or recovery.
 
+### A pending patch older than the session page
+
+The compaction checkpoint used to list up to 1,000 runs even if the branch
+identified just one patch. With 1,000 or 10,000 newer records the checkpoint
+omitted that still-undecided patch every time. `eff03a98aa28` looks up the
+single run directly. The ID still has to belong to this session and have a
+pending patch now. It never implies approval.
+
+[Offline hook comparison](evidence/pending-checkpoint.jsonl) against
+`d00827bf819a`, same release core. Median milliseconds for the hook plus
+projection after one warm-up (five repeats), and bytes of the parsed run
+lookup result:
+
+| Newer records | Before → after, ms | Bytes before → after | Patch visible including warm-up |
+| ---: | ---: | ---: | ---: |
+| 200 | 42.408 → 11.953 | 439,859 → 1,256 | 6/6 → 6/6 |
+| 1,000 | 181.690 → 12.722 | 2,193,010 → 1,256 | 0/6 → 6/6 |
+| 10,000 | 344.290 → 13.687 | 2,193,010 → 1,256 | 0/6 → 6/6 |
+
+Both versions omitted the other session and the rejected patch. Multiple
+nominations and batches still use the bounded page and may miss older
+patches. This is not a model timing or a full Pi compaction measurement.
+
 ### What compaction removes
 
 On two private session copies, the change in `7415d69ee` preserved the text

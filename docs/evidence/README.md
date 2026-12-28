@@ -592,6 +592,16 @@ process RSS in bytes. Times include the RPC client, in milliseconds.
 
 ## Repeated-usage and incident checks
 
+[One pending patch](pending-checkpoint.jsonl) uses the Pi test rig, a real
+release controller and one successful isolated fake writer per session.
+Copy its record with new IDs, one second newer, no patch and a 1,024-byte
+summary. Add a patch in another session. Nominate the original ID on the
+branch six times (repeat 0 is warm-up), then the foreign ID, an unrelated
+batch, and finally the original after rejection. `elapsed` includes the
+`session_compact` hook and the summary projection; `ms` covers only the
+single run lookup. `bytes` is the compact JSON result before filtering,
+not wire framing or provider input. No real user session or summary model.
+
 [Checkpoint state](compact-state.jsonl) compares the `session_compact` hook
 in `f65c351f05a9` and `2aa0c410a880` against one release core (`f65c351f05a9`)
 in temporary projects. Four warmups then 40 samples per condition. Git and RPC
