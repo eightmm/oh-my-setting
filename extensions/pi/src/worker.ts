@@ -62,19 +62,28 @@ export function sandboxed(wrap: string[], argv: string[], input = ""): Promise<v
 
 /** Files under `from` that match `pattern`, as Pi's own search finds them: hidden
  * ones too, not what Git ignores, links not followed. */
-async function files(rg: string | undefined, pattern: string, from: string, ignore: string[]): Promise<string[]> {
+async function files(rg: string | undefined, pattern: string, from: string, ignore: string[], limit: number, shown: (path: string) => boolean): Promise<string[]> {
+	// Pi requests one extra visible result to distinguish a full page from
+	// a truncated one. Don't resolve the rest of the tree once we have it.
+	const found: string[] = [];
+	const add = (path: string) => {
+		if (shown(path)) found.push(path);
+		return found.length >= limit;
+	};
 	// The core found ripgrep; a bare name could find a program in the copy.
 	if (rg) {
-		const args = ["--no-config", "--files", "--hidden", `--glob=${pattern}`, ...ignore.map((g) => `--glob=!${g}`)];
+		const args = ["--no-config", "--files", "--null", "--hidden", `--glob=${pattern}`, ...ignore.map((g) => `--glob=!${g}`)];
 		const listed = await new Promise<string>((done, fail) =>
 			// ripgrep exits 1 when nothing matches, and 2 when a folder could not be read.
 			execFile(rg, args, { cwd: from, maxBuffer: 1 << 28 }, (error, stdout) => (typeof error?.code === "number" || !error ? done(stdout) : fail(error))),
 		);
-		return listed.split("\n").filter(Boolean);
+		for (const [path] of listed.matchAll(/[^\0]+/g)) if (add(path)) break;
+	} else {
+		// Node's glob skips hidden files and reads no .gitignore.
+		for await (const path of glob(pattern.includes("/") ? pattern : `**/${pattern}`, { cwd: from, exclude: ignore })) {
+			if (add(path)) break;
+		}
 	}
-	// Without ripgrep, Node's glob, which skips hidden files and reads no .gitignore.
-	const found: string[] = [];
-	for await (const path of glob(pattern.includes("/") ? pattern : `**/${pattern}`, { cwd: from, exclude: ignore })) found.push(path);
 	return found;
 }
 
@@ -188,9 +197,9 @@ export default function worker(pi: ExtensionAPI): void {
 					// A pattern can climb out with `..` or be absolute, and a match can be a link.
 					const shown = (path: string) => {
 						const at = real(resolve(from, path));
-						return roots.some((root) => within(at, root)) && !git(at);
+						return roots.some((root) => within(at, root)) && !git(at) && !hide.includes(at);
 					};
-					return (await files(OMS_RG, pattern, from, ignore)).filter(shown).slice(0, limit);
+					return files(OMS_RG, pattern, from, ignore, limit, shown);
 				},
 			},
 		}),

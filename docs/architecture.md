@@ -1828,7 +1828,7 @@ type `/reload` once they have finished.
 | `agent.wait` | `id`, optionally `until` and `timeout_secs` for remote work | `run`, `wait` for bounded remote waits |
 | `agent.get`, `agent.cancel` | `id` | `run` |
 | `agent.withdraw` | `session`, `account` (all if left out) | the `runs` it stopped |
-| `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit` | `runs`, newest first |
+| `agent.list` | `session`, `cwd` (only the project that holds it, its worktrees too), `limit`; if `initialize.list_ids`, `ids` (up to 1,000 run or group IDs) | `runs`, newest first; filters before limit, empty `ids` selects none |
 | `agent.result` | `id`, optional `files` page starting at 1 | `run`, full `text` or the review file page with optional `next_page`, `checked_by`, the verifies that named it with `of` and how independent each was |
 | `projects.overview` | `cwd`, `sessions`, optional `with` (1–7 directories) | `projects` with counts, goals, sessions, last change, run IDs, summary and up to ten prioritized actions. Only explicit links query Git and return per-path `checkout` or `checkout_error`. |
 | `agent.output` | `id`, `offset` | transcript `text`, `next` offset |

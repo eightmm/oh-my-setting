@@ -7129,6 +7129,21 @@ fn permanent_storage_errors_end_the_wait_without_restarting_the_worker() {
     let newest = listed(&mut c, json!({"session":"unsaved", "limit":1}));
     assert_eq!(newest[0]["id"], ids[1], "{newest}");
     assert_eq!(newest[0]["status"], "succeeded");
+    // A branch can nominate an older member outside the newest page. Select
+    // before paging, including the owner's otherwise unreadable records.
+    let older = json!({"session":"unsaved", "limit":1, "ids":[ids[0],ids[0],"rmissing"]});
+    let selected = listed(&mut c, older.clone());
+    assert_eq!(selected.as_array().unwrap().len(), 1);
+    assert_eq!(selected[0]["id"], ids[0]);
+    assert_eq!(
+        listed(&mut c, json!({"session":"other", "ids":ids})),
+        json!([])
+    );
+    assert_eq!(listed(&mut c, json!({"ids":[]})), json!([]));
+    assert_eq!(listed(&mut c, json!({"ids":["gnone",ids[0]]})), selected);
+    for bad in [json!(["../oops"]), json!(vec!["rid"; 1001])] {
+        assert!(c.call("agent.list", json!({"ids":bad})).is_err());
+    }
     let project = listed(&mut c, json!({"cwd":rig.repo, "session":"unsaved"}));
     assert_eq!(project.as_array().unwrap().len(), 2);
     assert_eq!(project[0]["id"], ids[1]);

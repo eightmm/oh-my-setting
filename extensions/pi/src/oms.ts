@@ -38,6 +38,9 @@ const TOGETHER_MS = 400;
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
 
+/** Maximum parent entries inspected to prove recent anchors without scanning the whole branch. */
+const ANCHOR_SUFFIX = 512;
+
 /**
  * What a session leaves to the next one in this Pi process while agents still
  * work. Pi replaces the extension on /new, /resume, /fork and /reload.
@@ -121,11 +124,34 @@ export default function oms(pi: ExtensionAPI): void {
 		anchors.set(id, leaf);
 		if (context && context.sessionManager.getLeafId?.() !== leaf) branch(context);
 	}
+	function anchorsInSuffix(ctx: ExtensionContext): boolean {
+		const session = ctx.sessionManager;
+		const head = session.getLeafEntry?.();
+		if (!head || !session.getEntry || head.id !== session.getLeafId?.() || anchors.size > ANCHOR_SUFFIX) return false;
+		const needed = new Set(anchors.values());
+		let entry: typeof head | undefined = head;
+		for (let i = 0; entry; i++) {
+			needed.delete(entry.id);
+			if (!needed.size) return true;
+			if (i + 1 >= ANCHOR_SUFFIX || !entry.parentId) return false;
+			const parent = session.getEntry(entry.parentId);
+			if (parent?.id !== entry.parentId) return false;
+			entry = parent;
+		}
+		return false;
+	}
 	function branch(ctx: ExtensionContext): void {
 		away.clear();
-		if (!anchors.size) return;
-		const path = new Set(ctx.sessionManager.getBranch().map((e) => e.id));
-		for (const [id, leaf] of anchors) if (!path.has(leaf)) away.add(id);
+		if (!anchors.size || anchorsInSuffix(ctx)) return;
+		// A partial suffix is not proof. Check the original anchors against Pi's branch.
+		const missing = new Set(anchors.values());
+		const path = ctx.sessionManager.getBranch();
+		for (let i = path.length - 1; i >= 0; i--) {
+			const entry = path[i];
+			if (entry) missing.delete(entry.id);
+			if (!missing.size) return;
+		}
+		for (const [id, leaf] of anchors) if (missing.has(leaf)) away.add(id);
 	}
 	function offBranch(id: string): boolean {
 		anchors.delete(id);
@@ -551,8 +577,9 @@ export default function oms(pi: ExtensionAPI): void {
 
 	function lost(reason: string): void {
 		context?.ui.notify(`${reason}. Its running agents and commands are stopped; the next call starts a new core.`, "warning");
-		// Workers outlive a killed core until the next one finds and stops them.
-		if (live.size) core.call("agent.list", { limit: 1 }).catch(() => {});
+		// Reconnect now to stop orphaned workers. Initialization already
+		// scans the store; read a setting from its reply, not another list.
+		if (live.size) void core.policy();
 		if (groups.size) context?.ui.notify(`Groups ${[...groups].join(", ")} end without a message; oms_team result shows what they did.`, "warning");
 		groups.clear();
 		for (const run of live.values()) {
@@ -860,7 +887,7 @@ export default function oms(pi: ExtensionAPI): void {
 			// A verdict receipt is not a read. Don't cancel a pending delivery or
 			// replay up to PAGE characters of worker text to record a decision.
 			const { run } = judged;
-			const saved = reply(`${format.facts(run)}\nVerdict: ${run.verdict}. For the report and checks use oms_agents result with id ${id}, offset 0.`, run);
+			const saved = reply(`${format.facts(run, "verdict")}\nVerdict: ${run.verdict}. Report and checks: oms_agents result id ${id}, offset 0.`, run);
 			return { ...saved, details: { ...saved.details, verdict_only: true } };
 		}
 		const { run, text: full, workspace_comparison, checked_by } = await core.call("agent.result", { id, check_workspace: true });
