@@ -1,8 +1,9 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
 import { clean, h, morph, span } from "./dom.js";
-import { begin, forget, get, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
+import { begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { mark, note, title, to } from "./parts.js";
+import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
 import { runView } from "./run.js";
 
@@ -77,9 +78,11 @@ async function login(code) {
   trouble = null;
   draw();
   try {
-    const chosen = theme();
+    const [chosen, level] = [theme(), notices.level()];
     await post("/login", { code: code.trim() });
-    setTheme(chosen); // the login clears what the browser kept
+    // The login clears what the browser kept.
+    setTheme(chosen);
+    notices.keep(level);
     session = "in";
   } catch (e) {
     trouble = e.message;
@@ -194,26 +197,28 @@ function draw(at) {
     // What had it may be gone, such as the button of what was done.
     (focus?.isConnected ? focus : document.querySelector("#main h1"))?.focus({ preventScroll: true });
   const waits = use("/overview").data?.inbox_total;
+  if (notices.on()) use("/inbox"); // for as long as it is asked for, events refresh it
   settle();
   watch(); // what a view watches can depend on what it has read
   document.title = `${waits ? `(${waits}) ` : ""}${clean(view.title())} - OMS`;
   say();
 }
 
-let last = "";
+let spoken = "";
 /// Said aloud only when it changes, without the seconds.
 function say() {
   const text = net.lost ? "Connection lost. The page keeps what it had." : stream.state === "open" ? "Live updates are on." : stream.state === "closed" ? "No live updates." : "";
-  if (!text || text === last) return;
-  if (last || net.lost) said.textContent = text;
-  last = text;
+  if (!text || text === spoken) return;
+  if (spoken || net.lost) said.textContent = text;
+  spoken = text;
 }
 
 // ---- Live
 
-/// The stream is open only for somebody who is logged in and looks at the page.
+const seen = () => document.visibilityState === "visible";
+/// The stream is open only for somebody who is logged in, and looks at the page or wants notices.
 function watch() {
-  want(session === "in" && document.visibilityState === "visible" ? view?.watches?.() || "" : null);
+  want(session !== "in" || !(seen() || notices.on()) ? null : (seen() && view?.watches?.()) || "");
 }
 
 const SNAPSHOT = /^\/(overview|inbox|projects(\?|$))/;
@@ -223,18 +228,26 @@ listenLive((name, e) => {
     view?.reset?.();
   } else if (name === "broken") refresh("/overview"); // tells a lost server from a lost login
   else if (name === "run" || name === "gone") {
+    if (name === "run") notices.heard(e);
     const about = [e.id, e.project_id].filter(Boolean).map(encodeURIComponent);
     refreshShown((path) => SNAPSHOT.test(path) || path === "/jobs" || (!path.endsWith("/patch") && path.split(/[/?]/).some((p) => about.includes(p))));
     view?.event?.(name, e);
   } else if (name === "output") view?.event?.(name, e);
   draw();
 });
-document.addEventListener("visibilitychange", watch);
+document.addEventListener("visibilitychange", () => {
+  // What sends no event may have changed while the stream was open for notices alone.
+  if (seen() && stream.state === "open") refreshShown();
+  watch();
+});
 addEventListener("pagehide", () => want(null));
 addEventListener("pageshow", (e) => { if (e.persisted) watch(); });
-const looked = () => document.visibilityState === "visible" && session === "in";
+const looked = () => seen() && session === "in";
 setInterval(() => {
-  if (!looked()) return;
+  if (!looked()) {
+    if (session === "in" && notices.on()) refresh("/inbox");
+    return;
+  }
   refreshShown((path) => !path.endsWith("/patch"));
   // What else a view holds is read on by events, if there are any.
   if (stream.state !== "open") view?.reset?.();
@@ -296,6 +309,11 @@ addEventListener("keydown", (e) => {
 
 // ---- Start
 
-listen(() => { if (session === "unknown" && net.ok) session = "in"; draw(); }, leave);
+listen(() => {
+  if (session === "unknown" && net.ok) session = "in";
+  // Not with the draw, which a hidden page may put off for a minute.
+  notices.look(last("/inbox"), (id) => last("/overview")?.projects.find((p) => p.id === id)?.name);
+  draw();
+}, leave);
 setTheme(theme());
 route();

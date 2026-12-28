@@ -20,7 +20,18 @@ class Node {
   find(cls) { return this.className?.split(" ").includes(cls) ? [this] : this.childNodes.flatMap((n) => n.find(cls)); }
 }
 const dialog = new Node();
+/// What the browser was told to show, and what a phone answers to the two questions about it.
+let notified = [];
+let fingers = false;
+class Notification {
+  static permission = "default";
+  static async requestPermission() { return Notification.permission; }
+  constructor(text, { tag }) { notified.push(text); this.tag = tag; }
+}
+const stored = new Map();
 Object.assign(globalThis, {
+  Notification, matchMedia: (query) => ({ matches: query.includes("any-") ? !fingers : fingers }),
+  localStorage: { getItem: (k) => stored.get(k) ?? null, setItem: (k, v) => stored.set(k, v) },
   Node, innerHeight: 0, scrollY: 0, scrollTo() {}, requestAnimationFrame: setImmediate,
   IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
   document: { getElementById: () => dialog, createElement: () => new Node(), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
@@ -49,6 +60,7 @@ const { markdown } = await import(new URL("md.js", ui));
 const { Output } = await import(new URL("lines.js", ui));
 const { project } = await import(new URL("views.js", ui));
 const { runView } = await import(new URL("run.js", ui));
+const notices = await import(new URL("notices.js", ui));
 const { begin, forget, refreshShown, settle } = await import(new URL("api.js", ui));
 
 test("a report with a line that patterns stumble over is drawn at once", () => {
@@ -349,4 +361,86 @@ test("what waits for the end of a run is not said once it has ended", async () =
   Object.assign(run, { status: "cancelled", finished_at: 9 });
   await until("its end", () => text().includes("cancelled"));
   assert.doesNotMatch(text(), /waiting for the run to stop/);
+});
+
+/// Switches notices to `name` as the user does, and forgets what was shown before.
+async function noticing(name, allowed = "granted") {
+  Notification.permission = allowed;
+  const pick = (node) => node.onchange ?? node.childNodes.map(pick).find(Boolean);
+  let drawn = false;
+  const target = { value: name };
+  pick(notices.setting(() => { drawn = true; }))({ target });
+  await until("it is switched", () => drawn);
+  assert.equal(target.value, allowed === "granted" ? name : "off");
+}
+const waiting = (kind, run, at, more) => ({ kind, run, project: "repo", project_id: "p1", next: `see ${kind}`, at, ...more });
+const box = (items, total = items.length, at = 1000) => ({ items, total, snapshot_at: at });
+const told = (inbox) => {
+  notified = [];
+  notices.look(inbox, () => "repo");
+  return notified;
+};
+
+test("notices are off until they are asked for, and a phone is sent elsewhere", async () => {
+  assert.equal(notices.level(), "off");
+  told(box([]));
+  assert.deepEqual(told(box([waiting("patch_review", "r1", 5)])), []);
+  notified = [];
+  await noticing("decisions", "denied");
+  assert.deepEqual([notices.on(), notified], [false, []]);
+  assert.match(notices.setting(() => {}).textContent, /does not allow/);
+  await noticing("decisions");
+  assert.deepEqual([notices.on(), notified], [true, ["Notices are on."]]);
+  fingers = true;
+  assert.match(notices.setting(() => {}).textContent, /come from pi-mobile/);
+  fingers = false;
+  await noticing("off");
+});
+
+test("what waits is told once, and what was there before is not", async () => {
+  await noticing("decisions");
+  told(box([]));
+  await noticing("off");
+  await noticing("decisions");
+  const old = waiting("patch_review", "r1", 5);
+  const goal = waiting("goal_paused", null, 6);
+  const failure = waiting("agent_failed", "r2", 7);
+  assert.deepEqual(told(box([old])), [], "the first answer is only remembered");
+  const next = box([old, goal, failure]);
+  assert.deepEqual(told(next), ["repo: see goal_paused"]);
+  assert.deepEqual(told(next), [], "the same answer again");
+  assert.deepEqual(told(box([failure, goal, old])), []);
+  assert.deepEqual(told(box([])), []);
+  assert.deepEqual(told(box([old])), ["repo: see patch_review"], "it was settled and came back");
+  await noticing("failures");
+  // A run that begins to wait for its plan keeps the time it was asked for.
+  assert.deepEqual(told(box([old, waiting("usage_reset", "r3", -3600)])), ["repo: see usage_reset"]);
+});
+
+test("an old item that moves up into a list that was cut is no news", async () => {
+  await noticing("off");
+  await noticing("decisions");
+  const all = Array.from({ length: 201 }, (_, i) => waiting("patch_review", `r${i}`, 900 - i));
+  told(box(all.slice(0, 200), 201, 1000));
+  const fresh = waiting("patch_review", "new", 1005);
+  assert.deepEqual(told(box([fresh, ...all.slice(0, 199)], 202, 1010)), ["repo: see patch_review"]);
+  assert.deepEqual(told(box(all.slice(0, 200), 201, 1020)), []);
+  assert.deepEqual(told(box(all.slice(1), 200, 1030)), []);
+});
+
+test("an end is told once, and not of a run that is only judged", async () => {
+  await noticing("off");
+  await noticing("ends");
+  const event = (id, status) => notices.heard({ id, project_id: "p1", status });
+  told(box([]));
+  event("r1", "succeeded"); // it had ended long ago
+  assert.deepEqual(told(box([])), []);
+  for (const status of ["queued", "running", "succeeded", "succeeded"]) event("r1", status);
+  for (const status of ["running", "failed"]) event("r2", status);
+  assert.deepEqual(told(box([waiting("agent_failed", "r2", 5)])), ["repo: see agent_failed", "repo: run succeeded"]);
+  assert.deepEqual(told(box([])), []);
+  await noticing("decisions");
+  for (const status of ["running", "succeeded"]) event("r3", status);
+  assert.deepEqual(told(box([])), []);
+  await noticing("off");
 });

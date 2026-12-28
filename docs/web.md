@@ -106,6 +106,15 @@ connection it does not open. Being in your network is no login, nor
 is the name that Tailscale adds to a request. Never use `tailscale funnel` for it: that
 opens the login page to the internet.
 
+## Notices
+
+The inbox has a setting for notices of your desktop's browser, which are off at first:
+decisions, failures too, or also every other end of a run. They come only while a page of OMS is
+open, which can be hidden, and tell of what has changed since. Each is told once and says
+the project and what to do, never a task or a path, as it can be read on a locked screen.
+Nothing is sent to anybody for it. A phone's browser stops a hidden page: there use
+[pi-mobile](extensions.md), which has notices of its own.
+
 ## What it shows, and what not
 
 - Projects are those of `oms projects list --all`, with the names, pins and places they have
@@ -121,11 +130,11 @@ opens the login page to the internet.
 
 ## Limits
 
-64 connections with a login, 24 open pages and 8 agents whose output is followed at once; more
-get "busy". Of connections without a login the oldest ends when a 13th comes, here and through
-Tailscale each. 4 actions are under way at once and 30 begin within a minute. A report is cut
-after 256 KiB and a patch after 512 KiB; `oms result ID` and `oms result ID --patch` print all
-of it.
+64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
+and 8 agents whose output is followed at once; more get "busy". Of connections without a login
+the oldest ends when a 13th comes, here and through Tailscale each. 4 actions are under way at
+once and 30 begin within a minute. A report is cut after 256 KiB and a patch after 512 KiB;
+`oms result ID` and `oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
 the logins, the code, where the server runs, and the log of actions. Besides these it writes by

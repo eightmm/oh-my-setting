@@ -73,6 +73,9 @@ export function use(path) {
   return r;
 }
 
+/// What was read last at `path`, without asking for it.
+export const last = (path) => kept.get(path)?.data;
+
 /// Called around a draw: what it used is what events may refresh.
 export const begin = () => { wanted = new Set(); };
 export function settle() {

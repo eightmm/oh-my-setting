@@ -1,6 +1,7 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
 import { age, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
+import { setting } from "./notices.js";
 import { choice, empty, facts, flags, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
 
 const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "patches to decide", "patch to decide"],
@@ -64,12 +65,12 @@ export function overview(draw) {
   };
 }
 
-export function inbox() {
+export function inbox(draw) {
   return {
     title: () => "Inbox",
     render() {
       const r = use("/inbox");
-      return [title("Inbox", taken(r.data)), part(r, (d) => (d.items.length ? [
+      return [title("Inbox", taken(r.data)), setting(draw), part(r, (d) => (d.items.length ? [
         reads() && h("p.note.quiet", null, "This page is read-only. Decide on a patch or answer a run in Pi: /oms opens the Agent Hub."),
         waitingList(d.items),
         d.total > d.items.length && empty(`The first ${count(d.items.length)} of ${count(d.total)}.`),
