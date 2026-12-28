@@ -343,8 +343,9 @@ impl Known {
         }
     }
 
-    fn changed_at(&self) -> i64 {
-        self.stamp.map_or(0, |(_, secs, ..)| secs)
+    fn changed_at(&self) -> (i64, i64) {
+        self.stamp
+            .map_or((0, 0), |(_, secs, nanos, _)| (secs, nanos))
     }
 }
 
@@ -370,7 +371,7 @@ impl Index {
         let mut times: Vec<_> = self.runs.values().map(Known::changed_at).collect();
         let since = match times.len().checked_sub(PROMPT) {
             Some(older @ 1..) if !sweep => *times.select_nth_unstable(older).1,
-            _ => 0,
+            _ => (0, 0),
         };
         for (id, known) in &mut self.runs {
             if known.changed_at() < since && !known.live() {
