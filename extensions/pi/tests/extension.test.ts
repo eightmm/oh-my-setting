@@ -728,7 +728,9 @@ run("a core of another revision is told once and goes on; one of another protoco
 	const theirs = /\((.*)\)/.exec(execFileSync(binary, ["--version"], { encoding: "utf8" }))?.[1];
 	const other = new Core({ ...options, command: binary, revision: "000000000000" });
 	for (let i = 0; i < 2; i++) assert.ok((await other.call("providers.list", {})).providers.length > 0);
+	assert.equal(other.listIds, true);
 	await other.close();
+	await until("forget the previous core's list filter", () => !other.listIds);
 	// Built outside Git the core does not know its commit, and that is no news.
 	assert.deepEqual(told.length, theirs === "unknown" ? 0 : 1, told.join("\n"));
 	if (theirs !== "unknown") assert.ok(told[0]?.includes(`000000000000 and a core of ${theirs}. Type /reload`), told[0]);
@@ -749,6 +751,7 @@ run("a core of another revision is told once and goes on; one of another protoco
 	writeFileSync(older, `#!/bin/sh\nread -r _\necho '${hello}'\ncat >/dev/null\n`, { mode: 0o755 });
 	const before = new Core({ ...options, command: older, revision: "000000000000" });
 	assert.equal(await before.policy().then(() => before.revision), undefined);
+	assert.equal(before.listIds, false);
 	assert.deepEqual(await before.hud(), { mode: "auto", height: "auto", mouse: true }, "and no [hud] table");
 	await before.close();
 	assert.deepEqual(told, ["OMS: this Pi has the extension of 000000000000 and a core of an earlier version. Type /reload to use what is installed."]);

@@ -214,7 +214,7 @@ export class Core {
 				end = () => {}; // `error` and `close` can both fire, the first one counts.
 				resolve();
 				this.connecting = undefined;
-				this.accountsOnly = this.routePages = false;
+				this.accountsOnly = this.routePages = this.listIds = false;
 				const detail = stderr.trim() ? `${reason}: ${stderr.trim()}` : reason;
 				for (const waiter of pending.values()) waiter.reject(new CoreError(detail, "core_lost"));
 				pending.clear();
