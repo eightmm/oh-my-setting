@@ -56,17 +56,6 @@ impl Manager {
             ));
         }
         let began = std::time::SystemTime::now();
-        let mut prompt = std::borrow::Cow::Borrowed(call.prompt);
-        // Count exactly the instructions copied into this attempt. Keep the
-        // base prompt borrowed for reviews with no additional context.
-        let carried = lock(&self.live).get(call.id).map_or(0, |live| {
-            for text in &live.added {
-                let prompt = prompt.to_mut();
-                prompt.push_str("\n\n");
-                prompt.push_str(text);
-            }
-            live.added.len()
-        });
         let log = self.store.open_transcript(call.id)?;
         // The caller's subdirectory may be a symlink or absent at the target.
         let pinned = match call.review {
@@ -158,20 +147,21 @@ impl Manager {
             Some(copy) => copy.cwd.clone(),
             None => call.req.cwd.clone().into(),
         };
+        let mut prompt = call.prompt.to_string();
         let cited = self.relevant_locations(&call, &cwd).await.map(|places| {
             let names = places.join(", ");
-            prompt.to_mut().push_str(&format!(
+            prompt.push_str(&format!(
                 "\n\nEarlier accepted reports cited these unchanged locations: {names}. \
                  Start there if useful. Recheck before editing."
             ));
             places.len()
         });
         if mode == Mode::Write && goes_on.is_some() {
-            prompt.to_mut().push_str(&format!("\n\n{left}."));
+            prompt.push_str(&format!("\n\n{left}."));
         }
         if mode == Mode::Write && call.resume.is_some() {
             // The conversation names the old folder, where some CLIs still start commands.
-            prompt.to_mut().push_str(&format!(
+            prompt.push_str(&format!(
                 " Your old folder is gone. Your copy is now {}: work and run every command \
                  there. It returns a patch again: do not commit.",
                 cwd.display()
@@ -184,7 +174,6 @@ impl Manager {
         }) = &checkout
             && call.review.is_none()
         {
-            let prompt = prompt.to_mut();
             prompt.push_str(
                 "\n\nFiles that Git ignores, such as installed dependencies and build output, are \
                  not in your copy.",
@@ -207,7 +196,6 @@ impl Manager {
             // Not every model of agy has a tool that lists files, and the shell
             // is refused. One then reported that a file did not exist.
             let files = workspace::files(&cwd).await;
-            let prompt = prompt.to_mut();
             prompt.push_str(
                 "\n\nShell commands are refused in this run. Open files with your file tools",
             );
@@ -230,7 +218,7 @@ impl Manager {
         let limit = call.choice.timeout_secs(limit);
         if mode == Mode::Write && limit >= 120 {
             // One that knows of no limit works into it, and leaves no report.
-            prompt.to_mut().push_str(&format!(
+            prompt.push_str(&format!(
                 "\n\nYou are stopped after {} minutes. Leave time to end with your report.",
                 limit / 60
             ));
@@ -249,7 +237,6 @@ impl Manager {
         };
         let mut env = billing::worker_env(&self.cfg, call.login, process::own_env().into_iter());
         let command = call.login.kind.command(&job);
-        drop(prompt);
         let depth = self.depth.saturating_add(1).to_string();
         env.push((DEPTH_ENV.into(), depth));
         env.push((process::RUN_ENV.into(), call.id.into()));
@@ -313,6 +300,8 @@ impl Manager {
             .line(&format!("# {} {}", call.login.id, call.choice.model.id));
         let (halt, halted) = watch::channel(false);
         let mut spent = None;
+        // All of these are in the prompt; what comes from here on goes to the input.
+        let carried = lock(&self.live).get(call.id).map_or(0, |l| l.added.len());
         let more = call.login.kind.message("", "").map(|_| {
             let (input, more) = mpsc::channel(UNREAD);
             self.feed(call.id, Some(input));

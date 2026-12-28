@@ -49,11 +49,10 @@ pub fn command(job: &Job<'_>) -> Command {
     for (_, _, dir) in &skills {
         args.push(format!("--allowedTools=Read(/{dir}/**)").into());
     }
-    let mut prompt = std::borrow::Cow::Borrowed(job.prompt);
+    let mut prompt = job.prompt.to_string();
     if let Some(session) = job.resume {
         args.extend(["--resume", session].map(OsString::from));
     } else if !skills.is_empty() {
-        let prompt = prompt.to_mut();
         prompt.push_str("\n\nSkills: if the task matches one, read its SKILL.md first.\n");
         for (name, about, dir) in &skills {
             prompt.push_str(&format!("- {name}: {about} ({dir}/SKILL.md)\n"));
