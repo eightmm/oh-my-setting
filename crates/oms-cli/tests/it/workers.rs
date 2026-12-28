@@ -2941,6 +2941,50 @@ fn large_output_is_bounded_but_fully_stored() {
 }
 
 #[test]
+fn repeated_progress_is_throttled_without_losing_a_change_of_activity() {
+    let rig = Rig::new();
+    let mut c = rig.serve();
+    let writing =
+        |n: &Value| n["method"] == "agent.progress" && n["params"]["activity"] == "writing";
+    let get = |c: &mut Client, id: &str| c.call("agent.get", json!({"id": id})).unwrap();
+    let started = std::time::Instant::now();
+    let id = c.run("FAKE=chatty", json!({"provider": "agy"}));
+    // A tool step is told at once, however recent the last notice was.
+    let tool = c.until(|n| {
+        let activity = n["params"]["activity"].as_str();
+        activity.is_some_and(|a| a.starts_with("→ run_command"))
+    });
+    let run = get(&mut c, &id)["run"].take();
+    assert_eq!(run["activity"], tool["params"]["activity"], "{run}");
+    assert_eq!(run["tools"], 1);
+    // Text after the tool changes the activity back, also inside the throttle.
+    rig.put("open", "");
+    let line = "x".repeat(200);
+    eventually("all deltas are read", || {
+        let log = c.call("agent.output", json!({"id": id})).unwrap();
+        log["text"].as_str().unwrap().matches(&line).count() == 2
+    });
+    assert_eq!(get(&mut c, &id)["run"]["activity"], "writing");
+    // At most one unchanged notice for each throttle interval that passed.
+    c.drain(Duration::from_millis(300));
+    let told = c.notices.iter().filter(|n| writing(n)).count() as u128;
+    assert!(told <= started.elapsed().as_millis() / 250 + 1, "{told}");
+    // The same activity is told again once the interval is over.
+    let mark = c.notices.len();
+    rig.put("open2", "");
+    let run = c.wait(&id);
+    c.until(|n| n["method"] == "agent.finished");
+    assert!(
+        c.notices[mark..].iter().any(writing),
+        "{:?}",
+        &c.notices[mark..]
+    );
+    assert_eq!(run["status"], "succeeded", "{run}");
+    assert_eq!(run["summary"], format!("{line}\n{line}\ndone"));
+    assert_eq!((&run["activity"], &run["tools"]), (&Value::Null, &json!(1)));
+}
+
+#[test]
 fn parallel_runs_respect_the_limit_and_finish_once_each() {
     let rig = Rig::new();
     let mut c = rig.serve();
