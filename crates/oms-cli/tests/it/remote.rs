@@ -2466,6 +2466,28 @@ fn looking_during_collection_backoff_preserves_the_retry_and_honours_a_later_ack
     assert_eq!(connections(&rig), before);
     assert!(!path.exists());
     fs::remove_file(&fill).unwrap();
+    // A due retry is not authority for an artifacts_verified schedule to
+    // download the old report after just this project's rules changed.
+    let original = rig.read(".config/oms/config.toml");
+    let mut watcher = rig.serve();
+    for p in [
+        json!({"session":"s","cwd":rig.repo,"after_run":id,"after_condition":"artifacts_verified","remind":"read"}),
+        json!({"session":"s","cwd":rig.repo,"watch":"quota:codex","remind":"quota"}),
+    ] {
+        watcher.call("schedule.set", p).unwrap();
+    }
+    rig.config(&original.replace("/report", "/another"));
+    watcher
+        .call("schedule.list", json!({"session":"s","cwd":rig.repo}))
+        .unwrap();
+    eventually("the same pass checked its local watch", || {
+        rig.schedules()[1]["sample"]["checked"].is_number()
+    });
+    assert_eq!(rig.schedules()[0]["fires"], 0);
+    assert_eq!(connections(&rig), before);
+    assert!(!path.exists());
+    drop(watcher);
+    rig.config(&original);
     let _ = ask();
     assert_eq!(fs::read_to_string(&path).unwrap(), "ok\n");
     assert!(connections(&rig) > before);
