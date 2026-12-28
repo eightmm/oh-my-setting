@@ -785,10 +785,10 @@ pub async fn start(
     // An older version did not record where: such a job may be the same.
     let where_ = |r: &Record| r.within.clone().or(r.inside.clone());
     let there = |r: &Record| where_(r).is_none() || where_(r) == where_(&record);
-    let twin = records(store).into_iter().filter(|r| r.live());
-    let twin = twin
-        .into_iter()
-        .find(|r| same(r) == same(&record) && there(r));
+    let all = records::scan(store, asked.submit)?;
+    let twin = all
+        .iter()
+        .find(|r| r.live() && same(r) == same(&record) && there(r));
     if let Some(twin) = twin {
         if !asked.submit {
             // What is known of it may be old, so this is no reason to refuse.
@@ -803,7 +803,7 @@ pub async fn start(
                 twin.id
             )));
         } else {
-            record.again_of = Some(twin.id);
+            record.again_of = Some(twin.id.clone());
         }
     }
     let setup = machine.setup.as_deref().unwrap_or_default();
@@ -822,7 +822,7 @@ pub async fn start(
     };
     let job = format!("{setup}\n{command}");
     let inside = code.as_ref().map(|c| c.inside.display().to_string());
-    let done = storage::done(store, asked.machine, |place| place == record.place);
+    let done = storage::done(store, &all, asked.machine, |place| place == record.place);
     let read = storage::reads(store, &done);
     let vars = [
         ("DONE", done.as_str()),

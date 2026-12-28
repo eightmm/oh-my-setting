@@ -258,6 +258,19 @@ fn local_pruning_and_recovery_leave_remote_jobs_alone() {
         wrong
     );
     assert_eq!(moves(&store, "m1"), [Running]);
+    // Only a dropped record allows a read receipt to stand on its own.
+    std::fs::write(store.remote().join("m1.read"), "lab p").unwrap();
+    let done = || storage::done(&store, &records(&store), "lab", |p| p == "p");
+    assert!(forget(&store, "m1").is_err());
+    assert_eq!(
+        std::fs::read_to_string(store.remote().join("m1.read")).unwrap(),
+        "lab p"
+    );
+    assert!(done().is_empty());
+    std::fs::remove_file(store.dir("m1").join("run.json")).unwrap();
+    assert!(done().is_empty());
+    std::fs::remove_dir_all(store.dir("m1")).unwrap();
+    assert_eq!(done(), "m1");
 }
 
 #[test]

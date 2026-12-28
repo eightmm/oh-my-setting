@@ -1290,6 +1290,32 @@ fn a_job_is_submitted_once_within_the_limits_of_the_user() {
         err(&twin).contains("the same job was submitted as m"),
         "{twin:?}"
     );
+    // Losing the ability to account for a job must not make room for
+    // another submission, even with explicit permission to repeat it.
+    let first = id(&good);
+    let file = rig
+        .home
+        .join(format!(".local/state/oms/runs/{first}/run.json"));
+    let saved = fs::read(&file).unwrap();
+    let mut wrong: Value = serde_json::from_slice(&saved).unwrap();
+    wrong["id"] = json!("mwrong");
+    for data in [serde_json::to_vec(&wrong).unwrap(), b"{".to_vec()] {
+        fs::write(&file, &data).unwrap();
+        for repeat in [false, true] {
+            let mut args = vec!["--", "--gpus=1", "--time=2:00:00", "job.sh"];
+            if repeat {
+                args.insert(0, "--again");
+            }
+            let denied = submit(&args);
+            assert!(
+                !denied.status.success() && err(&denied).contains(&first),
+                "{denied:?}"
+            );
+            assert_eq!(rig.read("far/slurm/calls").matches("sbatch").count(), 1);
+            assert_eq!(fs::read(&file).unwrap(), data);
+        }
+    }
+    fs::write(&file, saved).unwrap();
     // Too much together with the first one, too long, and without any limit.
     for (words, why) in [
         (
@@ -1588,6 +1614,14 @@ fn the_next_oms_settles_what_a_dead_one_left() {
     lock.lock().unwrap();
     assert_eq!(look(&id, 100)["slurm"]["held"], true);
     drop(lock);
+    // An unaccounted job blocks a release after restart, even when the
+    // submission was recorded before the other file was damaged.
+    let misplaced = ".local/state/oms/runs/mother";
+    let file = format!("{misplaced}/run.json");
+    rig.put(&file, &run(&rig, &id).to_string());
+    assert_eq!(look(&id, 100)["slurm"]["held"], true);
+    assert_eq!((calls("scontrol release"), calls("scancel")), (0, 0));
+    fs::remove_dir_all(rig.home.join(misplaced)).unwrap();
     assert_eq!(look(&id, 100)["slurm"]["held"], false);
     look(&id, 100);
     assert_eq!((calls("sbatch"), calls("scontrol release 101")), (1, 1));
@@ -1607,7 +1641,10 @@ fn the_next_oms_settles_what_a_dead_one_left() {
         "{said}"
     );
     fs::remove_file(rig.home.join("far/slurm/fail.squeue")).unwrap();
+    // The same damage must not prevent a confirmed stop.
+    rig.put(&file, "{");
     let kept = look(lost, 100);
+    fs::remove_dir_all(rig.home.join(misplaced)).unwrap();
     assert_eq!(kept["progress"]["state"], "never", "{kept}");
     let why = kept["why"].as_str().unwrap();
     assert!(why.ends_with("before it started: you stopped it"), "{why}");

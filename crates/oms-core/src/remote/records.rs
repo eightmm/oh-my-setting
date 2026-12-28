@@ -181,15 +181,47 @@ pub fn load(store: &Store, id: &str) -> Result<Record> {
 
 /// Newest first.
 pub fn records(store: &Store) -> Vec<Record> {
-    // Their ids start with `m`, those of other runs with `r`: no other record is read.
-    let dirs = std::fs::read_dir(store.dir("")).into_iter().flatten();
-    let ids = dirs.filter_map(|d| d.ok()?.file_name().into_string().ok());
-    let ids = ids.filter(|id| id.starts_with('m'));
-    let mut all: Vec<_> = ids.filter_map(|id| load(store, &id).ok()).collect();
+    scan(store, false).unwrap_or_default()
+}
+
+// A display can omit damaged entries. A submit or a release cannot count
+// a possibly live job as free space, even if its machine is unknown.
+pub(super) fn scan(store: &Store, strict: bool) -> Result<Vec<Record>> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(store.dir(""))? {
+        let dir = match entry {
+            Ok(dir) => dir,
+            Err(e) if strict => return Err(e.into()),
+            Err(_) => continue,
+        };
+        let Ok(id) = dir.file_name().into_string() else {
+            continue;
+        };
+        if !id.starts_with('m') || !crate::store::plain_id(&id) {
+            continue;
+        }
+        match load(store, &id) {
+            Ok(record) => all.push(record),
+            Err(_) if strict && !dropped(store, &id) => {
+                return Err(Failure::invalid(format!(
+                    "cannot check submit limits: inspect the record of {id} before submitting or releasing a job"
+                )));
+            }
+            Err(_) => {}
+        }
+    }
     all.sort_by(|a, b| {
         (b.started_at, b.started_ms, &b.id).cmp(&(a.started_at, a.started_ms, &a.id))
     });
-    all
+    Ok(all)
+}
+
+pub(super) fn dropped(store: &Store, id: &str) -> bool {
+    crate::store::plain_id(id)
+        && store
+            .dir(id)
+            .symlink_metadata()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
 }
 
 impl Record {
@@ -294,6 +326,7 @@ pub fn forget(store: &Store, id: &str) -> Result<()> {
             }
             return discard(store, id);
         }
+        Err(e) if !dropped(store, id) => return Err(e),
         Err(missing) => missing,
     };
     let file = store.remote().join(format!("{id}.read"));
