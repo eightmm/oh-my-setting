@@ -721,8 +721,7 @@ impl Server {
                 let p: Wait = parse(params)?;
                 if p.timeout_secs.is_some() || p.until.is_some() {
                     let outcome = remote::wait(
-                        &manager.store,
-                        &manager.cfg,
+                        manager,
                         p.id.clone(),
                         matches!(p.until, Some(Until::End)),
                         p.timeout_secs.unwrap_or(60),

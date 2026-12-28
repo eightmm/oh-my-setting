@@ -675,7 +675,7 @@ pub async fn start(
         if prior.live() && prior.slurm.is_some() {
             // A lost submission response is resolved from the original
             // run's files. The original hold and limits still apply.
-            settle(&link, &mut prior, SOON, _turn.take(), on).await?;
+            settle(&link, &mut prior, SOON, _turn.take(), Some(asked.cwd), on).await?;
         } else if prior.slurm.is_some() && matches!(prior.progress, Progress::Ended(_)) {
             accounting::predecessor(&link, &mut prior).await?;
         }
@@ -859,7 +859,7 @@ pub async fn start(
     save(store, &record)?;
     done?;
     if let Some(limits) = machine.submit.as_ref().filter(|_| asked.submit) {
-        vet(&link, &mut record, limits).await?;
+        vet(&link, &mut record, limits, Some(asked.cwd)).await?;
     } else {
         finish(&link, &record, true, true, on).await;
     }
@@ -1192,7 +1192,7 @@ pub async fn attach(
         return Ok(record);
     };
     if slurm.job.is_none() || (record.live() && slurm.held) {
-        settle(&link, &mut record, PATIENCE, None, on).await?;
+        settle(&link, &mut record, PATIENCE, None, None, on).await?;
     }
     let sure = again(&link, &mut record, on).await?;
     on(Event::About(&record));

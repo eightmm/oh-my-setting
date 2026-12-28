@@ -3,14 +3,18 @@
 use super::{Manager, Schedule, Seen, State, When};
 use crate::{
     bench, cluster,
-    config::Project,
+    config::{Config, Project},
     machines, provider,
     quota::Overage,
     remote,
     types::{Failure, Result},
 };
 use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, OnceLock},
+};
 use tokio::{
     task::JoinSet,
     time::{Instant, timeout_at},
@@ -102,11 +106,18 @@ fn regressed(records: &[bench::Record], name: &str, metric: &str, since: i64) ->
     }))
 }
 
-async fn positive(m: &Manager, cwd: &Path, event: &str, since: i64) -> Option<i64> {
+async fn positive(
+    m: &Manager,
+    cwd: &Path,
+    event: &str,
+    since: i64,
+    access: &OnceLock<Option<Config>>,
+) -> Option<i64> {
     validate(m, cwd, event).ok()?;
+    let granted = || access.get_or_init(|| m.recovery_config().ok()).as_ref();
     match parse(event).ok()? {
         Event::Machine(name) => {
-            let machine = m.cfg.machines.get(name)?;
+            let machine = granted()?.machines.get(name)?;
             let r = remote::facts::probe(&m.store, name, machine, false)
                 .await
                 .ok()?;
@@ -125,7 +136,7 @@ async fn positive(m: &Manager, cwd: &Path, event: &str, since: i64) -> Option<i6
                 gpu_type: Some(kind.into()),
                 ..Default::default()
             };
-            let fit = cluster::fit(&m.store, &m.cfg, cwd, &want, &ask)
+            let fit = cluster::fit(&m.store, granted()?, cwd, &want, &ask)
                 .await
                 .ok()?
                 .pop()?;
@@ -161,6 +172,7 @@ pub(super) async fn observe(m: &Arc<Manager>, all: &[Schedule]) -> HashMap<Strin
     let now = crate::now();
     let mut readings = HashMap::new();
     let mut tasks = JoinSet::new();
+    let access = Arc::new(OnceLock::new());
     let end = Instant::now() + remote::SOON;
     for s in all {
         let When::Watch { event } = &s.when else {
@@ -177,7 +189,13 @@ pub(super) async fn observe(m: &Arc<Manager>, all: &[Schedule]) -> HashMap<Strin
             s.created_at,
         );
         readings.insert(id.clone(), None);
-        tasks.spawn(async move { (id, positive(&m, Path::new(&cwd), &event, since).await) });
+        let access = access.clone();
+        tasks.spawn(async move {
+            (
+                id,
+                positive(&m, Path::new(&cwd), &event, since, &access).await,
+            )
+        });
     }
     while let Ok(Some(result)) = timeout_at(end, tasks.join_next()).await {
         if let Ok((id, at)) = result {

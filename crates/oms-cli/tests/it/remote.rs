@@ -1795,6 +1795,29 @@ fn the_next_oms_settles_what_a_dead_one_left() {
     rig.config(&config.replace("max_gpus = 2", "max_gpus = 8"));
     assert_eq!(look(&id, 100)["slurm"]["held"], true);
     assert_eq!(calls("scontrol release"), 0);
+    rig.config(&format!(
+        "{config}\n[projects.repo.results]\nfiles = ['out/*']\nmax_mb = 1\n"
+    ));
+    assert_eq!(look(&id, 100)["slurm"]["held"], true);
+    assert_eq!(calls("scontrol release"), 0);
+    // Even a look authorized when it began may lose that authority while
+    // squeue is answering. Do not release or cancel on the old grant.
+    rig.config(&config);
+    let mut revoking = rig.serve();
+    age(&id, 100);
+    fs::remove_file(rig.home.join("far/paused")).unwrap();
+    rig.put("far/pause", "");
+    let status = revoking.send("machines.status", json!({"cwd":rig.repo,"refresh":true}));
+    eventually("recovery checks the queue", || {
+        rig.home.join("far/paused").exists()
+    });
+    rig.config("[machines.lab]\nenabled = false");
+    fs::remove_file(rig.home.join("far/pause")).unwrap();
+    let reply = revoking.reply(status.into());
+    assert!(reply.get("result").is_some(), "{reply}");
+    assert_eq!((calls("scontrol release"), calls("scancel")), (0, 0));
+    assert_eq!(run(&rig, &id)["remote"]["slurm"]["held"], true);
+    drop(revoking);
     // What the files say now counts, not what this process knew when it began.
     let limits = config.replace("[machines.lab]", "[machines.lab]\nuntil = \"2020-01-01\"");
     rig.config(&limits);
@@ -1962,6 +1985,40 @@ fn waiting_for_a_remote_change_neither_cancels_nor_duplicates_the_job() {
     assert_eq!(two["run"]["status"], "succeeded");
     assert_eq!(connections(&rig), before + 1);
     assert!(!rig.read("far/slurm/calls").contains("scancel"));
+}
+
+#[test]
+fn waiting_for_a_remote_change_rechecks_machine_access_without_stale_ssh() {
+    let rig = rig();
+    cluster(&rig);
+    let saved = rig.read(".config/oms/config.toml");
+    let sent = rig.cli(&["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    let id = id(&sent);
+    let mut server = rig.serve();
+    let ask = json!({"id": id, "timeout_secs": 2, "until": "change"});
+    for changed in [
+        "[machines.lab]\nenabled = false\nscheduler = \"slurm\"\n",
+        "[machines.lab]\nhost = \"other.invalid\"\nscheduler = \"slurm\"\n",
+        "",
+    ] {
+        rig.config(changed);
+        let before = connections(&rig);
+        assert!(server.call("agent.wait", ask.clone()).is_err(), "{changed}");
+        assert_eq!(connections(&rig), before, "{changed}");
+    }
+    rig.config(&saved);
+    set(&rig, "101", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &id]).status.success());
+    rig.config("");
+    let before = connections(&rig);
+    let ended = server
+        .call(
+            "agent.wait",
+            json!({"id": id, "timeout_secs": 2, "until": "end"}),
+        )
+        .unwrap();
+    assert_eq!(ended["wait"], "ended", "{ended}");
+    assert_eq!(connections(&rig), before);
 }
 
 #[test]
@@ -5516,6 +5573,38 @@ fn event_watches_share_probes_and_wait_for_confirmation() {
     assert!(rig.model_calls().is_empty());
 }
 
+#[test]
+fn a_running_core_does_not_probe_a_retargeted_machine_for_its_watches() {
+    let rig = rig();
+    let config = |lab: &str| {
+        rig.config(&format!(
+            "[machines.lab]\nhost = \"{lab}\"\n[machines.other]\nhost = \"other.invalid\""
+        ));
+    };
+    config("lab.invalid");
+    let mut server = rig.serve();
+    for event in ["online:lab", "gpu:lab:A100", "online:other"] {
+        let ask = json!({"session":"s1","cwd":rig.repo,"watch":event,"remind":"look"});
+        server.call("schedule.set", ask).unwrap();
+    }
+    config("moved.invalid");
+    // Starts this core's passes, under the settings it began with.
+    let here = json!({"session":"s1","cwd":rig.repo});
+    server.call("schedule.list", here).unwrap();
+    // One pass records all samples: the unchanged machine proves it looked.
+    crate::rig::eventually("the unchanged machine is seen", || {
+        rig.schedules()[2]["sample"]["positive"].is_number()
+    });
+    for row in &rig.schedules()[..2] {
+        assert!(row["sample"]["checked"].is_number(), "{row}");
+        assert!(row["sample"]["positive"].is_null(), "{row}");
+    }
+    let calls = rig.read("ssh-calls");
+    assert!(calls.contains("other.invalid"), "{calls}");
+    assert!(!calls.contains("lab.invalid"), "{calls}");
+    assert!(!calls.contains("moved.invalid"), "{calls}");
+}
+
 fn launch_goal(rig: &Rig, server: &mut crate::rig::Client, cmd: &str) -> Value {
     let request = json!({"command":cmd,"cwd":rig.repo,"session":"proof","env":{"HOME":rig.home,"PATH":format!("{}/bin:/usr/bin:/bin",rig.home.display())}});
     let id = server.call("job.start", request).unwrap()["run"]["id"].take();
@@ -5823,6 +5912,57 @@ fn a_goal_rejects_unfinished_and_requeued_slurm_children() {
     assert_eq!(next["goal"]["items"][0]["verified"], false);
     assert_eq!(run(&rig, &id)["status"], "running");
     assert_eq!(rig.read("far/slurm/calls").matches("sbatch").count(), 1);
+}
+
+#[test]
+fn a_goal_rechecks_machine_access_without_stale_ssh_or_new_grants() {
+    let rig = rig();
+    cluster(&rig);
+    symlink(env!("CARGO_BIN_EXE_oms"), rig.home.join("bin/oms")).unwrap();
+    let saved = rig.read(".config/oms/config.toml");
+    let mut server = rig.serve();
+    let command = "oms on lab --submit -- --time=1:00:00 job.sh";
+    let start = json!({"op":"start","session":"proof","cwd":rig.repo,"objective":"slurm","approved":true,
+        "criteria":[{"text":"simulation","command":command,"remote":{}}]});
+    server.call("goal.update", start).unwrap();
+    let launched = launch_goal(&rig, &mut server, command);
+    let child = launched["summary"]
+        .as_str()
+        .unwrap()
+        .lines()
+        .find_map(|l| l.strip_prefix("[m")?.split_once(' '))
+        .unwrap()
+        .0;
+    let id = format!("m{child}");
+    set(&rig, "101", 1, "COMPLETED");
+    assert!(rig.cli(&["attach", &id]).status.success());
+    let tick =
+        json!({"op":"update","session":"proof","item":1,"evidence":"run","run":launched["id"]});
+
+    rig.config("[machines.lab]\nenabled = false\nscheduler = \"slurm\"\n");
+    let before = connections(&rig);
+    assert!(server.call("goal.update", tick.clone()).is_err());
+    assert_eq!(connections(&rig), before);
+
+    let mut denied = rig.serve();
+    rig.config(&saved);
+    let before = connections(&rig);
+    assert!(denied.call("goal.update", tick.clone()).is_err());
+    assert_eq!(connections(&rig), before);
+    drop(denied);
+
+    server.call("goal.update", tick).unwrap();
+    rig.config("");
+    let before = connections(&rig);
+    let next = server
+        .call(
+            "goal.update",
+            json!({"op":"settle","session":"proof","tools":1,"tokens":1}),
+        )
+        .unwrap();
+    assert_eq!(next["next"], "continue");
+    assert_eq!(next["goal"]["items"][0]["verified"], false);
+    assert_eq!(connections(&rig), before);
 }
 
 #[test]

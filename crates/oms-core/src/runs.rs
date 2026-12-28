@@ -280,6 +280,15 @@ impl Manager {
         Config::for_machines(&self.paths)
     }
 
+    /// Background observations can lose access, never acquire a new target.
+    pub(crate) fn recovery_config(&self) -> Result<Config> {
+        let mut cfg = self.machine_config()?;
+        cfg.machines.retain(|name, m| {
+            self.cfg.machines.get(name) == Some(m) && crate::machines::closed(m).is_none()
+        });
+        Ok(cfg)
+    }
+
     pub fn get(&self, id: &str) -> Result<RunRecord> {
         if let Some(run) = self.update(id, |_| {}) {
             return Ok(run);
