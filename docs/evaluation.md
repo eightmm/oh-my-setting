@@ -3035,6 +3035,27 @@ This reduces memory pressure, not every latency. The plain route was slower at
 the same servers handle successive calls and retain allocator pages. The
 benchmark checks route validity and group totals, not decision quality.
 
+## One HEAD for a dirty history lookup (2026-12-28)
+
+The dirty path discarded the commit seen by `status` and compared against
+a later `log -1`. An empty commit injected between the two still produced a
+match at `d00827bf819a`. `e2016db25239` passes the observed commit into the
+projection, retains the post-snapshot HEAD check and refuses that match.
+Only preparing a transfer needs the commit tree and date. The test now gives
+the injected commit its own author and checks that it actually ran; previously
+a missing Git identity could also make the test pass. Moving away and back
+between observations is not detected.
+
+[Alternating release runs](evidence/dirty-head.csv) saved one Git process per
+dirty command lookup: 2,272 → 2,080 over 192 timed calls per build (−8.45%,
+short of 30%). Clean stayed at three. All 504 lookups including warmups
+matched the expected snapshot decision. Pooled dirty time fell 37.113 →
+36.414 s; median 135.94 → 130.21 ms, p95 **rose** 460.54 → 464.12 ms.
+Median improved in 17/24 dirty cells, p95 in 15. At 100k files, staging and
+then reverting a change on disk took 416.82 → 444.06 ms median. Each
+`jobs` invocation still queried one fake SSH endpoint; this is not the
+SSH-free `machines` benchmark or a network timing.
+
 ## Comparing earlier copies without preparing a transfer
 
 For one previous run of the same commit, `oms machines` used 13 Git processes
