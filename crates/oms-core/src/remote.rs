@@ -27,7 +27,9 @@ mod related;
 pub mod storage;
 mod transport;
 
-use accounting::{SURE, again, control, look, mine, resume, settle, submits, turn, vet};
+use accounting::{
+    SURE, again, control, gone, look, mine, resting, resume, settle, submits, turn, vet,
+};
 pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
 pub use fetch::{Collected, fetch, file, kept, results};
@@ -880,9 +882,26 @@ async fn finish(
     sure: bool,
     on: &mut (dyn FnMut(Event) + Send),
 ) {
-    if collect(link, record, sure, on).await && shown && sure {
+    if matches!(collect(link, record, sure, on).await, Ok(true)) && shown && sure {
         seen(link.store, record);
     }
+}
+
+/// Fetches what a run owes with nobody there to be told. False when its machine did not
+/// answer: then nothing else is asked of it either, until its pause is over.
+async fn unasked(link: &Link<'_>, record: &Record, sure: bool) -> bool {
+    let before = fetch::tries(link.store, record);
+    match collect(link, record, sure, &mut |_| {}).await {
+        Ok(_) => {}
+        Err(e) if matches!(e.kind, FailureKind::TransportError | FailureKind::Timeout) => {
+            gone(link, e);
+            return false;
+        }
+        // Whoever changed the settings meanwhile stopped it: that was no try.
+        Err(_) if link.check_collection().is_err() => {}
+        Err(_) => fetch::tried(link.store, record, before),
+    }
+    true
 }
 
 /// What OMS started for a project elsewhere: all that lives, and what ended in the
@@ -957,6 +976,9 @@ pub(crate) async fn work(
         looks.push(tokio::spawn(async move {
             let link = Link::new(&store, &name, &machine);
             let mut next = None;
+            if !live && let rest @ 1.. = resting(&link) {
+                return Some(rest);
+            }
             if live {
                 resume(&link, &place, &cwd, age).await;
                 let reading = look(&link, false, age).await.ok();
@@ -997,15 +1019,22 @@ pub(crate) async fn work(
                 }
                 if wait == Some(0) {
                     // Nobody has seen its output for that.
-                    let quiet = &mut |_: Event| {};
-                    if let Ok(sure) = again(&link, &mut record, quiet).await {
-                        let retry = Link {
-                            collection: Some((&record.project, rules.as_ref())),
-                            ..link
-                        };
-                        collect(&retry, &record, sure, quiet).await;
-                        wait = fetch::retry_in(&store, &record);
+                    match again(&link, &mut record, &mut |_| {}).await {
+                        Ok(sure) => {
+                            let retry = Link {
+                                collection: Some((&record.project, rules.as_ref())),
+                                ..link
+                            };
+                            if !unasked(&retry, &record, sure).await {
+                                return Some(resting(&link));
+                            }
+                        }
+                        // The record could not be saved here.
+                        Err(_) => {
+                            fetch::tried(&store, &record, fetch::tries(&store, &record));
+                        }
                     }
+                    wait = fetch::retry_in(&store, &record);
                 }
                 next = next
                     .into_iter()

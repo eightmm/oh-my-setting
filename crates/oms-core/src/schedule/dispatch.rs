@@ -423,7 +423,7 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
     let confirmed = if !strict.is_empty()
         && let Ok(cfg) = manager.recovery_config()
     {
-        remote::confirmed(manager, &cfg, strict, patience).await
+        remote::confirmed(manager, &cfg, strict, false, patience).await
     } else {
         HashMap::new()
     };

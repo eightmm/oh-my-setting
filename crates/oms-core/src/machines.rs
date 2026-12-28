@@ -861,7 +861,7 @@ pub fn met(store: &Store, name: &str, state: State, detail: Option<String>) {
     }
 }
 
-fn last(store: &Store, name: &str) -> Option<Last> {
+pub(crate) fn last(store: &Store, name: &str) -> Option<Last> {
     serde_json::from_slice(&std::fs::read(store.machines().join(name)).ok()?).ok()
 }
 

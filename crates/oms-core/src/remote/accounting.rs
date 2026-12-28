@@ -7,7 +7,7 @@ use super::{
 use crate::{
     cache::{self, Reading},
     config::{Config, Paths, Project, Submit},
-    machines,
+    machines::{self, State},
     runs::Manager,
     scrub,
     slurm::{self, Job, Phase},
@@ -25,6 +25,9 @@ const TURN: Duration = Duration::from_secs(30);
 const BRIEF: Duration = Duration::from_secs(20);
 /// More than a slow cluster takes for its login files, its queue and its accounting.
 const LONG: Duration = Duration::from_secs(150);
+/// Seconds between two tries of a machine that refused the login, as more of them can lock
+/// an address out.
+const REFUSED: i64 = 3600;
 /// Seconds after which a start nobody heard of is given up.
 const GIVEN_UP: i64 = 2 * 3600;
 
@@ -123,7 +126,21 @@ pub(super) async fn resume(link: &Link<'_>, place: &str, cwd: &Path, age: i64) {
         Ok(_) => return,
         Err(_) => Failure::new(FailureKind::Timeout, "no answer in time"),
     };
-    cache::gave_up::<Found>(store, &shared(link), error);
+    gone(link, error);
+}
+
+/// The machine did not answer: counted like a failed look, so that nobody tries at once.
+pub(super) fn gone(link: &Link<'_>, error: Failure) {
+    cache::gave_up::<Found>(link.store, &shared(link), error);
+}
+
+/// Seconds until this machine may be tried by somebody nobody waits for; 0 for now.
+pub(super) fn resting(link: &Link<'_>) -> i64 {
+    let last = cache::peek::<Found>(link.store, &shared(link));
+    let refused = machines::last(link.store, link.name)
+        .filter(|l| l.state == State::LoginRequired)
+        .map_or(0, |l| l.at + REFUSED - crate::now());
+    last.map_or(0, |r| r.rest()).max(refused).max(0)
 }
 
 /// Looks for the schedules that wait for the end of these runs, at each machine once and side
@@ -213,8 +230,10 @@ async fn refresh(store: &Store, cfg: &Config, runs: &[String], patience: Duratio
                 let link = Link::new(&store, &name, &machine);
                 let look = look(&link, false, age);
                 if tokio::time::timeout(LONG, look).await.is_err() {
-                    let error = Failure::new(FailureKind::Timeout, "no answer in time");
-                    cache::gave_up::<Found>(&store, &shared(&link), error);
+                    gone(
+                        &link,
+                        Failure::new(FailureKind::Timeout, "no answer in time"),
+                    );
                 }
             }))
         });
@@ -226,11 +245,13 @@ async fn refresh(store: &Store, cfg: &Config, runs: &[String], patience: Duratio
 }
 
 /// Strict one-shot conditions must not rely on a successful submission that
-/// Slurm has already requeued. Ask once per machine, outside the schedule lock.
+/// Slurm has already requeued. Ask once per machine, outside the schedule lock. Unless
+/// somebody `asked`, a machine that did not answer is left alone, as by a look.
 pub(crate) async fn confirmed(
     manager: &Manager,
     cfg: &Config,
     watched: std::collections::BTreeMap<String, bool>,
+    asked: bool,
     patience: Duration,
 ) -> std::collections::HashMap<String, i64> {
     let store = &manager.store;
@@ -257,6 +278,9 @@ pub(crate) async fn confirmed(
         set.spawn(async move {
             let mut confirmed = Vec::new();
             let link = Link::new(&store, &name, &machine);
+            if !asked && resting(&link) > 0 {
+                return confirmed;
+            }
             let jobs = records
                 .iter()
                 .filter(|(r, _)| link.holds(r))
@@ -266,11 +290,19 @@ pub(crate) async fn confirmed(
             let latest = if jobs.is_empty() {
                 None
             } else {
-                ask(&link, "", "", &jobs, "1")
-                    .await
-                    .ok()
-                    .filter(|f| !f.blind)
+                match ask(&link, "", "", &jobs, "1").await {
+                    Ok(found) => Some(found).filter(|f| !f.blind),
+                    Err(e) => {
+                        let away = [FailureKind::TransportError, FailureKind::Timeout];
+                        if !asked && away.contains(&e.kind) {
+                            gone(&link, e);
+                            return confirmed;
+                        }
+                        None
+                    }
+                }
             };
+            let mut answers = true;
             for (mut r, collect) in records {
                 if !link.holds(&r) {
                     continue;
@@ -303,6 +335,7 @@ pub(crate) async fn confirmed(
                     confirmed.push((r.id.clone(), attempt));
                 }
                 if let Some(rules) = collect
+                    && answers
                     && r.progress == Progress::Ended(0)
                     && super::fetch::owed(&store, &r) == Some(0)
                 {
@@ -310,7 +343,7 @@ pub(crate) async fn confirmed(
                         collection: Some((&r.project, rules.as_ref())),
                         ..link
                     };
-                    super::collect(&retry, &r, true, &mut |_| {}).await;
+                    answers = super::unasked(&retry, &r, true).await;
                 }
             }
             confirmed

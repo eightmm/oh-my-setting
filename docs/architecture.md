@@ -1411,7 +1411,10 @@ output and exit code to files; `on` follows those files.
 `slurm.rs` reads the programs' own fields with a separator no name contains, and counts a line
 it cannot read as unknown. Jobs are known by machine and number. What a look finds is kept in
 the run's record, so every display shows the last known state and its age. All sessions share one
-look per machine (`cache.rs`).
+look per machine (`cache.rs`). A fetch of results that finds no answer there counts as a failed look, so all of them
+keep to one pause. The manifest beside the results counts in `tries` how often the machine answered a fetch that
+nobody asked for; its file time is when the last one was made. A fetched file is synced to disk before its rename, and
+its directory before the manifest says that it is here.
 
 ## State
 

@@ -264,13 +264,17 @@ example is [`tests/fixtures/compute`](../tests/fixtures/compute/README.md).
 
 **Results come here once.** `attach ID --get PATTERN` fetches files of a run into
 `~/.local/state/oms/remote/files/`, in a directory for each run (and for each time Slurm ran it), and prints that
-directory. `oms machines`, `attach ID` and the agent say where they are, also without the machine. A transfer that breaks goes on where it stopped, a file gets its name only when it is whole, and
+directory. `oms machines`, `attach ID` and the agent say where they are, also without the machine. A transfer that breaks goes on where it stopped, a file gets its name only when it is whole and on disk, and
 where Git is available at both ends its checksum must be that of the file there, including
 files larger than 200 MiB. A size-only transfer stays labelled as such. A file that came is not sent again and never
 replaced, also when another run has changed it there since: then OMS says so. The manifest beside the
 directory (`.json`) names machine, size, time and checksum of each file. With `[projects.NAME.results]` the log and
 the files that match come by themselves once a run has ended: when `on` or `attach` follows it, and also when an open Pi
-or the agent looks and finds it ended. What did not come then is tried again for a day, each time after a longer pause.
+or the agent looks and finds it ended. What did not come then is tried again within 30 days of that end: after five minutes, then after twice as long each
+time, until the machine has answered nine tries, 21 hours in all. `attach ID` begins them anew. A machine that does not
+answer uses up no try. It is left alone for one minute, then for longer each time up to 15 (and up to a fifth more, so
+that not everyone comes back at once), and for an hour after it refused the login; then one connection asks again, whatever
+the number of runs with results there.
 Files that were there before the run got its copy do not come. `$OMS_RUN` may stand in a pattern, and one with `!` leaves files out. That they do not come changes
 nothing about the run: it keeps its exit code, OMS says what is missing, and `attach ID` tries again. Runs that used the same directory at the same time or since are named, as files may be theirs. Each repository has a 10 GiB automatic collection allowance. Explicit
 `--get` still works when it is used up. Required files come first, followed by JSON, CSV and

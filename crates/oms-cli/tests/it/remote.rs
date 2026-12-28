@@ -2977,6 +2977,246 @@ fn looking_during_collection_backoff_preserves_the_retry_and_honours_a_later_ack
     assert_eq!(connections(&rig), done);
 }
 
+const AWAY: &str = "ssh: connect to host lab.invalid port 22: Connection timed out";
+
+const REPORT: &str = "mkdir -p out/$OMS_RUN; echo ok > out/$OMS_RUN/report";
+/// Has each run bring a report, and what else is in `out`.
+fn reports(rig: &Rig) {
+    let text = rig.read(".config/oms/config.toml");
+    rig.config(&format!(
+        "{text}\n[projects.repo.results]\nfiles = ['out/*.json']\nrequired = ['out/$OMS_RUN/report']"
+    ));
+}
+/// Runs a script whose results do not come, as its machine goes away right after it.
+fn owing(rig: &Rig, script: &str) -> String {
+    let script = format!("{script}; echo '{AWAY}' > ~/../far.fail");
+    let done = rig.cli(&["on", "lab", "--", &script]);
+    assert!(done.status.success(), "{done:?}");
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
+    id(&done)
+}
+/// When the results of a run were last tried.
+fn tried(rig: &Rig, id: &str) -> std::time::SystemTime {
+    let file = format!(".local/state/oms/remote/files/{id}.json");
+    fs::metadata(rig.home.join(file))
+        .unwrap()
+        .modified()
+        .unwrap()
+}
+/// As if that were so many seconds ago.
+fn tried_ago(rig: &Rig, id: &str, secs: u64) {
+    let file = format!(".local/state/oms/remote/files/{id}.json");
+    let at = std::time::SystemTime::now() - std::time::Duration::from_secs(secs);
+    let file = fs::File::open(rig.home.join(file)).unwrap();
+    file.set_modified(at).unwrap();
+}
+/// As if a run had been seen to end so many seconds earlier.
+fn ended_ago(rig: &Rig, id: &str, secs: i64) {
+    let mut run = run(rig, id);
+    let at = run["remote"]["seen_at"].as_i64().unwrap();
+    run["remote"]["seen_at"] = json!(at - secs);
+    rig.put(
+        &format!(".local/state/oms/runs/{id}/run.json"),
+        &run.to_string(),
+    );
+}
+/// Ends the pause after a machine did not answer.
+fn pause_over(rig: &Rig) {
+    let _ = fs::remove_dir_all(rig.home.join(".local/state/oms/cache"));
+}
+
+#[test]
+fn a_machine_that_is_away_is_asked_once_for_all_that_it_owes() {
+    let rig = rig();
+    reports(&rig);
+    let owed =
+        [1, 2, 3].map(|n| owing(&rig, &format!("{REPORT}; echo {n} >> out/$OMS_RUN/report")));
+    let overdue = || owed.iter().for_each(|id| tried_ago(&rig, id, 900));
+    let status = |server: &mut crate::rig::Client| {
+        let ask = json!({"cwd": rig.repo, "refresh": true});
+        server.call("machines.status", ask).unwrap()["again_secs"].as_i64()
+    };
+    overdue();
+    let times = || [0, 1, 2].map(|i| tried(&rig, &owed[i]));
+    let before = (connections(&rig), times());
+    rig.put("far.fail", AWAY);
+    let mut server = rig.serve();
+    // One of them learns that nobody answers, and that is no try of any.
+    for _ in 0..2 {
+        let again = status(&mut server).unwrap();
+        assert!((1..=72).contains(&again), "{again}");
+        assert_eq!((connections(&rig), times()), (before.0 + 1, before.1));
+    }
+    for id in &owed {
+        assert_eq!(run(&rig, id)["status"], "succeeded");
+        assert_eq!(manifest(&rig, id)["collected"], "partial");
+    }
+    // What a schedule waits for keeps to the same pause.
+    let after = json!({"session": "s", "cwd": rig.repo, "after_run": owed[0],
+        "after_condition": "artifacts_verified", "remind": "read"});
+    server.call("schedule.set", after).unwrap();
+    drop(server);
+    for _ in 0..3 {
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+    }
+    assert_eq!(connections(&rig), before.0 + 1);
+    // Once the pause is over it is asked, and only once again.
+    pause_over(&rig);
+    for _ in 0..3 {
+        assert!(rig.cli(&["schedule", "tick"]).status.success());
+    }
+    assert_eq!((connections(&rig), times()), (before.0 + 2, before.1));
+
+    // A login that was refused is tried again after an hour, whatever the pause.
+    pause_over(&rig);
+    rig.put("far.fail", "me@lab.invalid: Permission denied (publickey).");
+    let mut server = rig.serve();
+    status(&mut server);
+    assert_eq!(connections(&rig), before.0 + 3);
+    pause_over(&rig);
+    let again = status(&mut server).unwrap();
+    assert!((3500..=3600).contains(&again), "{again}");
+    assert_eq!(connections(&rig), before.0 + 3);
+    let last = ".local/state/oms/machines/lab";
+    let mut met: Value = serde_json::from_str(&rig.read(last)).unwrap();
+    met["at"] = json!(met["at"].as_i64().unwrap() - 3600);
+    rig.put(last, &met.to_string());
+    status(&mut server);
+    assert_eq!((connections(&rig), times()), (before.0 + 4, before.1));
+
+    // It is back. What cannot be written here says nothing about the machine: the
+    // others come, and that try counts, once.
+    fs::remove_file(rig.home.join("far.fail")).unwrap();
+    fs::remove_file(rig.home.join(last)).unwrap();
+    pause_over(&rig);
+    let files = rig.home.join(".local/state/oms/remote/files");
+    let blocked = files.join(format!("{}.part", owed[1]));
+    fs::write(&blocked, "").unwrap();
+    status(&mut server);
+    for (id, state) in owed.iter().zip(["complete", "partial", "complete"]) {
+        let all = manifest(&rig, id);
+        assert_eq!(
+            (&all["collected"], &all["tries"]),
+            (&json!(state), &json!(1))
+        );
+    }
+    assert_eq!(connections(&rig), before.0 + 7);
+    fs::remove_file(&blocked).unwrap();
+    tried_ago(&rig, &owed[1], 301);
+    status(&mut server);
+    assert_eq!(
+        came(
+            &manifest(&rig, &owed[1]),
+            &format!("out/{}/report", owed[1])
+        ),
+        "ok\n2\n"
+    );
+    drop(server);
+    assert!(rig.cli(&["schedule", "tick"]).status.success());
+    assert_eq!(rig.schedules()[0]["fires"], 1);
+}
+
+#[test]
+fn results_are_tried_for_a_month_and_given_up_after_nine_answers() {
+    let rig = rig();
+    reports(&rig);
+    const DAY: i64 = 86_400;
+    let mut server = rig.serve();
+    let mut status = || {
+        let ask = json!({"cwd": rig.repo});
+        server.call("machines.status", ask).unwrap()["again_secs"].as_i64()
+    };
+    let state = |id: &str| {
+        let all = manifest(&rig, id);
+        (all["collected"].clone(), all["tries"].clone())
+    };
+    let file = |id: &str| format!(".local/state/oms/remote/files/{id}.json");
+    let edit = |id: &str, name: &str, value: Value| {
+        let mut all: Value = serde_json::from_str(&rig.read(&file(id))).unwrap();
+        all[name] = value;
+        if all[name].is_null() {
+            all.as_object_mut().unwrap().remove(name);
+        }
+        rig.put(&file(id), &all.to_string());
+    };
+
+    // This computer was off for days: what was never tried comes, and what nobody
+    // answered is due five minutes after that, however long ago the run ended.
+    let one = owing(&rig, REPORT);
+    ended_ago(&rig, &one, 3 * DAY);
+    fs::remove_file(rig.home.join(file(&one))).unwrap();
+    status();
+    assert_eq!(state(&one), (json!("complete"), json!(1)));
+    let two = owing(&rig, REPORT);
+    assert_eq!(state(&two), (json!("partial"), json!(0)));
+    ended_ago(&rig, &two, 3 * DAY);
+    tried_ago(&rig, &two, 200);
+    let before = connections(&rig);
+    assert!(status().is_some_and(|s| (1..=100).contains(&s)));
+    assert_eq!(connections(&rig), before);
+    tried_ago(&rig, &two, 301);
+    status();
+    assert_eq!(state(&two), (json!("complete"), json!(1)));
+
+    // One whose report is not there: each answer counts, and each wait is twice the last.
+    // A connection that breaks and is taken up again is one try.
+    let three = "mkdir out; echo 1 > out/r.json; echo 1500 > ~/../far.cut";
+    let three = id(&rig.cli(&["on", "lab", "--", three]));
+    assert!(!rig.home.join("far.cut").exists());
+    assert_eq!(state(&three), (json!("partial"), json!(1)));
+    for (wait, tries) in [(300, 1), (600, 2), (1200, 3)] {
+        let before = connections(&rig);
+        tried_ago(&rig, &three, wait - 20);
+        assert!(status().is_some_and(|s| (1..=21).contains(&s)));
+        assert_eq!(connections(&rig), before);
+        tried_ago(&rig, &three, wait + 1);
+        status();
+        assert_eq!(connections(&rig), before + 1);
+        assert_eq!(state(&three), (json!("partial"), json!(tries + 1)));
+    }
+    // What fails here, before anybody was asked, counts too.
+    let key = oms_core::cache::name(
+        "project",
+        &[manifest(&rig, &three)["project"].as_str().unwrap()],
+    );
+    let lock = rig.home.join(".local/state/oms/remote/files");
+    let lock = fs::File::open(lock.join(format!("{key}.lock"))).unwrap();
+    lock.lock().unwrap();
+    tried_ago(&rig, &three, 2401);
+    let before = connections(&rig);
+    status();
+    eventually("the try was counted", || state(&three).1 == 5);
+    drop(lock);
+    assert_eq!(connections(&rig), before);
+
+    // After the ninth nobody tries by himself, until the user follows it again.
+    let quiet = |status: &mut dyn FnMut() -> Option<i64>, id: &str| {
+        tried_ago(&rig, id, 40 * DAY as u64);
+        let before = (connections(&rig), rig.read(&file(id)));
+        assert_eq!(status(), None);
+        assert_eq!((connections(&rig), rig.read(&file(id))), before);
+    };
+    edit(&three, "tries", json!(9));
+    quiet(&mut status, &three);
+    rig.cli(&["attach", &three]);
+    assert_eq!(state(&three), (json!("partial"), json!(1)));
+    // An earlier version counted nothing, and gave up after a day.
+    edit(&three, "tries", Value::Null);
+    ended_ago(&rig, &three, 2 * DAY);
+    quiet(&mut status, &three);
+    edit(&three, "tries", json!(1));
+    ended_ago(&rig, &three, 29 * DAY);
+    quiet(&mut status, &three);
+    // What lies there is of another run, and stays as it is.
+    ended_ago(&rig, &three, -29 * DAY);
+    edit(&three, "run", json!("m0"));
+    quiet(&mut status, &three);
+
+    let path = format!("out/{one}/report");
+    let (got, all) = fetched(&rig, &one, &[&path]);
+    assert!(got.status.success() && all["tries"].is_null(), "{all}");
+}
+
 #[test]
 fn a_schedule_needs_the_requested_outcome_and_a_current_verified_artifact() {
     let rig = rig();

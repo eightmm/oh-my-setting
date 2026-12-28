@@ -109,7 +109,7 @@ pub(super) async fn read(
         true
     });
     if !jobs.is_empty() {
-        readings.confirmed = remote::confirmed(manager, &cfg, jobs, remote::SOON).await;
+        readings.confirmed = remote::confirmed(manager, &cfg, jobs, true, remote::SOON).await;
     }
     readings
 }
