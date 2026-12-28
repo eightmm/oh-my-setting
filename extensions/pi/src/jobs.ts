@@ -2,6 +2,7 @@
 // Whatever watches or blocks the call of `bash` therefore sees these commands
 // too, but not their output.
 import { ticket } from "./notify.ts";
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import {
@@ -25,6 +26,9 @@ const PUSHES = /\bgit(\s+-[cC]\s+\S+|\s+-\S+)*\s+push\b|\bgh\s+pr\s+(create|read
 export const PUBLISHES = new RegExp(`${PUSHES.source}|\\bgh\\s+(pr|run|workflow)\\s`);
 /** What Git and `gh` print once commits are where checks run: a ref that moved or is new, or the request's address. */
 const ARRIVED = /^ (  [0-9a-f]+\.\.|\+ [0-9a-f]+\.\.\.|\* \[new branch\]).* -> |\/pull\/\d+$|#\d+ is marked as "ready/m;
+/** Where a program of this computer finds an NVIDIA card; the second is WSL's. */
+const NVIDIA = ["/dev/nvidiactl", "/dev/dxg"];
+const RESERVE = "Run GPU programs as `oms reserve --require vram_mb=N -- COMMAND` (gpus=1 instead: all that is left of a card), so that no other session gets that memory.";
 /** What a line of help may cost. */
 const HINT = 2_000;
 
@@ -69,6 +73,7 @@ export function jobs(
 			promptGuidelines: [
 				...(bash.promptGuidelines ?? []),
 				"bash background: true is for long builds or tests: go on, or end your turn; a message reports the end, so never poll or sleep. It stops when Pi quits; detach what must outlast Pi.",
+				...(NVIDIA.some((path) => existsSync(path)) ? [RESERVE] : []),
 			],
 			parameters: Type.Object({
 				...bash.parameters.properties,

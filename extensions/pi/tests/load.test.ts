@@ -60,9 +60,12 @@ test("Pi's own agent loop delegates, reads the report and is woken by a backgrou
 		const tools = requests[0].tools.map((t: { function: { name: string } }) => t.function.name);
 		// Without Pi's tool_search the tools that would wait for it are declared; machines' is gone while there are none.
 		assert.deepEqual(tools.filter((name: string) => name.startsWith("oms_")), ["oms_agents", "oms_status", "oms_changes", "oms_handoff", "oms_goal", "oms_memory", "oms_team", "oms_schedule"]);
-		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true/.test(line));
+		const rules = requests[0].messages[0].content.split("\n").filter((line: string) => /oms_|background: true|oms reserve/.test(line));
 		// Cuts keep what a model gets wrong without it.
 		assert.match(rules.join("\n"), /background: true is for long builds or tests[^]*never poll or sleep[^]*detach what must outlast Pi/);
+		// Only where this computer has a card that a program could take.
+		const card = ["/dev/nvidiactl", "/dev/dxg"].some((path) => existsSync(path));
+		assert.equal(rules.some((line: string) => /oms reserve --require vram_mb=N -- COMMAND/.test(line)), card);
 		const answers = requests[1].messages.filter((m: { role: string }) => m.role === "tool");
 		assert.match(JSON.stringify(answers), /The change is fine[^]*local-only[^]*Started: r\w+[^]*Nobody answered whether to pay for codex-api/);
 		assert.equal(r.calls().length, 2);
