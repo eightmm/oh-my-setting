@@ -395,6 +395,44 @@ the maximum. This measures record copies avoided between notices, not a reductio
 in tokens or a live provider speedup. `repeated_progress_is_throttled_without_losing_a_change_of_activity`
 checks the tool transition and the next notice after a quiet interval.
 
+### Moving RPC results instead of copying them (2026-12-28)
+
+The [list comparison](evidence/rpc-ownership.csv) uses `2d94178a66a2` and
+`dc62fbcfc337` release builds. `agent.list` now moves its views into a JSON
+array. Successful responses move the result into its envelope. The returned
+objects, redactions, RPC errors and protocol version did not change.
+
+Use `scripts/route-bench.py`'s fake fixture, set `keep_runs = 1000` and clone a
+completed `true` job into 1,000 records. Give them distinct IDs and descending
+creation times, 480 ASCII task characters, and alternately 240 ASCII or Korean
+summary characters. Start a fresh server per sample. After `initialize`, time
+one `agent.list`: an explicit empty ID set, a single ID, or an unfiltered
+session page of 50 or 1,000. Compare parsed results, ordering, redactions and
+wire sizes in each pair. All 64 pairs matched. Alternate order for 16 pairs
+per case. Timings include pipe transfer and client JSON parsing. RSS is the
+server maximum sampled during the call; CPU counts only the server, in 10 ms
+ticks. The maximum of 16 is also the nearest-rank p95.
+
+For 1,000 returned rows, median time fell from 37.73 to 27.14 ms and median
+sampled peak RSS from 35.0 to 22.2 MiB. All 16 calls took less time and used
+less memory. The CPU sum fell from 410 to 260 ms. At 50 rows, time fell from
+9.21 to 8.37 ms but RSS barely changed. Empty and one-row replies used **more**
+RSS (paired median +678 and +620 KiB). A separate [no-history control](evidence/rpc-residency.csv)
+used 24 alternating pairs of fresh servers, reading Linux `/proc/PID/status`
+after initialization and after one and 32 empty list calls. File-backed RSS
+was already higher at initialization; paired median anonymous RSS changes were
+0, 0 and +2 KiB. This does not establish why those pages were resident or a
+memory win for typical sessions. No model, GPU or remote host was involved.
+
+A separate ledger layout (`89e7599f1`, not included) stored five more strings
+without spare capacity. Across 16 alternating pairs per case, plain 100k-row
+`usage.summary` used 2,168 KiB less sampled peak RSS on the first call
+(paired median). But the 200-row and two-file 10k-row controls used 794 and
+500 KiB **more**. The latter fits normal 2 MiB per-file rotation; the 100k
+fixture does not. All first and repeat replies matched after normalizing the
+moving `since` cutoff, including corrections across rotation. No consistent
+latency win. We kept the previous representation.
+
 ### Deterministic log extraction
 
 In a private `output.digest` fixture at three sizes the old reduction kept
