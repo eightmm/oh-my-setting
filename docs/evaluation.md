@@ -510,6 +510,63 @@ commit. `a_machine_says_what_it_has_once_and_what_nobody_could_read` checks that
 inspection leaves the remote work root absent. Both CLI assertions failed before the fix
 and passed with the real CLI and fake SSH. The latter is not a live network test.
 
+### When the controller outlives a machine grant
+
+On merged `269741b3e754`, five live probes again returned five matching pongs
+(three direct, two relayed). Median last-reply latency was 2 ms, but the median
+**whole command** took 3,700 ms. This is why ordinary inventory does not ping.
+Everything below used temporary homes and fake transports, not those peers.
+
+[Status queries](evidence/limits-refresh.csv): six fresh release controllers per build,
+seven successive edits each, restoring mtime each time. Compare the same controller's
+`machines.status` with a new `oms machines --json` at each step (name, state, GPU,
+hours and job caps). At `fb18ecb1133a` 30/42 disagreed, at `d04779eb19df` 0/42.
+Neither connected over SSH. RPC p50/p95 was 1.306/2.652 → 1.448/1.750 ms;
+median sampled peak RSS 11.40 → 11.61 MiB. The builds differ in more than the
+configuration reader. A zero 10 ms CPU tick does not mean no CPU work.
+
+`the_next_oms_settles_what_a_dead_one_left` pauses fake `sinfo` before recovery
+and `squeue` inside recovery. A grant added during the first pause once released
+the job and created an account directory. Disabling the machine during the second
+pause still allowed one release at `2808104776fd`. Neither change now authorizes
+release or cancellation. With the original settings restored, exactly one submission
+and one release were recorded. The file and the scheduler do not share a lock;
+this does not recall an action already dispatched.
+
+[Automatic collection](evidence/collection-policy.csv): same test-only harness against
+`2808104776fd` and the core changes in `89ec876d6`. Remove a local report and its
+read marker, age the manifest, set `artifacts_verified`, edit the config, then observe
+a local watch sampled in that pass. Five changes that should block retrieval all
+contacted the old host before the fix; none did after it. Unchanged and unrelated
+settings still fetched and fired once. `looking_during_collection_backoff` keeps the
+result-rule case in the regular suite. The wait, watch, goal and late-revocation
+regressions all failed before and passed after. Run `cargo test --locked -p oms-cli
+--test it -- remote::`.
+
+### Combined release before the last recovery changes
+
+[125 cases](evidence/release-d04779eb19df.csv), `d00827bf819a` vs the source tree
+of `2808104776fd` (disconnected build `d04779eb19df`). The build under test **still
+had the late-revocation defect**. Neither this timing nor any earlier endurance
+run covers the subsequent fix. From a clean baseline checkout, use the release
+binaries as `--baseline` and `--candidate` with `scripts/git-bench.py --fixture
+$(git rev-parse HEAD) --repeats 8`, and `scripts/route-bench.py --repeats 10 --ledger`
+for each of `plain`, `mixed`, `many-kinds`, `reordered`. 2,394 rows include
+106 untimed Git traces. Per-case p95 is the largest timed observation.
+
+* Median of the 125 paired median time ratios: 0.99844. 63 cases had lower p50,
+  62 higher. p95 improved in 70, tied in one and worsened in 54. No general speedup.
+* Median sampled peak RSS fell in 112 cases and rose in 13. CPU sums improved in
+  53, tied in 20, worsened in 52. Live controller samples exclude children (282/640
+  candidate observations below one tick); cold and Git rows include waited children.
+* At 100k files, clean history kept three Git calls and zero SSH. p50 rose from
+  54.98 to 55.47 ms. Plain 100k-row `usage.summary` p50 fell 115.96 → 108.79 ms,
+  but p95 rose 124.73 → 126.24 ms. Production rose 63,775 → 64,422 lines;
+  release binary +88,360 bytes. No dependency change.
+* In a separate fake-provider check, 60 request roots with two controller restarts
+  each yielded 260 matching usage RPC/CLI snapshots, 70 partial-cost warnings and
+  no starts over the configured limit. This is not a measurement of model tokens.
+
 ## Without a model
 
 Fake provider CLIs, release build, n = 10 unless noted.
