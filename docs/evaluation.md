@@ -2770,6 +2770,52 @@ foreground trial's three requests together fell from 90,265 to 65,269
 bytes on Pi 1.10 and from 90,139 to 65,152 on 1.12. Each arm made one
 worker call. These are serialized request sizes, not provider token savings.
 
+### What an applied patch and a green check actually prove (2026-12-28)
+
+An original worker with no recorded check used to give less warning than
+an unchecked follow-up. An `oms_changes` receipt also didn't distinguish
+applying selected paths from checking the integrated tree. Pi now states
+these gaps in the existing replies. A successful check in the worker's copy
+is still reported there. Application runs no new command, grants no approval
+and records no verdict. A no-op isn't another application.
+
+In the pilot a passing full suite followed by a failed or indeterminate
+subset on the same tree still returned `verifiedMs: 161` in a replay.
+It now returns `null` until a fresh full pass. A subsequent failed shell
+mentioning `node --test` could also leave a green time (`221` in the
+replay). A confirmed nonzero shell exit now leaves the suite unconfirmed
+without claiming that tests ran. A `duration_ms ...` footer also no longer
+proves a run. `suite.unconfirmed` separates the blocking
+condition from the historical score. `testForms` counts surface cues for
+otherwise uncredited `node --test` mentions (background first, then compound,
+pipe, redirect, other), not shell interpretation or execution. No commands
+or output are stored for that diagnosis. This cannot explain past mentions
+retroactively. No wrapper, pipeline or new test command earns credit.
+
+The old verdict path also repeated the complete file list. [18 offline
+trials](evidence/patch-replies.csv) compare `d00827bf819a` to `23ffa1e7e174`.
+We summed four tool reply bodies, in UTF-8 bytes. Each row starts with a
+fresh Git fixture and one real debug core with a fake Claude writer. In the
+Pi test rig's temporary HOME, replace the fake's `edit) begin;` with the
+same prefix followed by `for i in $(seq 1 N); do echo a >"docs-a-diagnostic-longer-than-the-normal-example-change-file-$i.txt"; done;`
+for N = 0, 5 or 522. Count a synchronous `FAKE=edit` result, an explicit
+result read, application of only `a.txt`, and a `partially_accepted` verdict.
+Each of three repetitions per size produced these totals:
+
+| Files | Before | After |
+| ---: | ---: | ---: |
+| 2 | 1,979 | 1,803 |
+| 7 | 3,029 | 2,659 |
+| 524 | 114,407 | 2,679 |
+
+The application notice grew 93 → 188 bytes. At seven files the preview
+also grew 970 → 1,047 bytes with the full-list pointer. The large saving
+is in repeated inventories, not the initial tool declarations. Pi shows
+up to six complete entries per list, stopping before a name over 240 UTF-16
+units. `oms result ID --json` retained every changed entry in all trials.
+The full structured record is not smaller. These are tool bodies, not RPC
+sizes, provider tokens, fewer calls or evidence that a model tested its work.
+
 ### Reading a transcript without the report
 
 Pi used to fetch the full report and check metadata before requesting each

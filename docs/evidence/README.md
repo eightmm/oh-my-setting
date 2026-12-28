@@ -965,6 +965,14 @@ model benchmark totals.
 
 ## A decision without a second read
 
+[Patch replies](patch-replies.csv) are the four Pi tool text bodies in
+UTF-8 bytes, not serialized RPC data. Three fresh Git fixtures per size
+and build, real debug core and fake Claude, one writer each, no model.
+`cli_entries` counts the CLI inventory, checked against the same run in
+Pi. Booleans describe notices or counts present, not completed checks.
+The [recipe](../evaluation.md#what-an-applied-patch-and-a-green-check-actually-prove-2026-12-28)
+also gives the file names used for the size measurement.
+
 [Verdict receipts](verdict-receipt.jsonl) compare `12947db90d13` and
 `b53ccbd015d2`. On both Pi versions, three alternating pairs for each of
 six cases used `tests/rig.ts` with a loopback main and a fake Codex worker.
