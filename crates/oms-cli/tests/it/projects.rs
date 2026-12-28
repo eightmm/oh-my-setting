@@ -710,12 +710,15 @@ fn only_records_that_can_have_been_removed_make_a_use_unsure() {
         list(rig);
         edit(rig, |s| s["read_at"] = json!(oms_core::now() - ago));
     };
-    // The first command ever is no sign that older ones were removed.
+    // The first command ever is no sign that older ones were removed, though a record of
+    // an agent was.
     let rig = scratch(Rig::new());
     let mut c = rig.serve();
     let (old, busy) = (clone(&rig, "old"), clone(&rig, "busy"));
     run(&rig, &mut c, &old, 60 * DAY);
+    let first = run(&rig, &mut c, &busy, 70 * DAY);
     looked(&rig, 59 * DAY);
+    fs::remove_dir_all(rig.home.join(STATE).join("runs").join(first)).unwrap();
     let job = json!({"command": "true", "cwd": busy, "env": {"PATH": "/usr/bin:/bin"}});
     let job = c.call("job.start", job).unwrap();
     let id = job["run"]["id"].as_str().unwrap();
@@ -726,6 +729,11 @@ fn only_records_that_can_have_been_removed_make_a_use_unsure() {
         said.contains(text(&old)) && !said.contains("may have been used"),
         "{said}"
     );
+    // While the settings cannot be read, nobody knows how many are kept.
+    looked(&rig, 59 * DAY);
+    rig.config("[limits]\nkeep_runs = \"many\"\n");
+    let said = unused(&rig);
+    assert!(said.contains("1 more may have been used since"), "{said}");
 
     // A record that was written again outlives younger ones.
     let rig = scratch(Rig::new());

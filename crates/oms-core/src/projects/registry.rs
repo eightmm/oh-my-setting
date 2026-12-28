@@ -115,7 +115,14 @@ struct File {
     /// Whose each run is, by its id, as long as its record is kept. Its directory tells
     /// that only until it is removed or something else is there.
     #[serde(default)]
-    runs: BTreeMap<String, String>,
+    runs: BTreeMap<String, Whose>,
+}
+
+/// The project of a run, and what kind of record it has: each kind is pruned by itself.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Whose {
+    project: String,
+    action: Action,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -433,7 +440,7 @@ impl Registry {
 
     /// The project a run was found to be of.
     fn kept(&self, run: &str) -> Option<usize> {
-        let id = self.file.runs.get(run)?;
+        let id = &self.file.runs.get(run)?.project;
         let i = self.file.projects.iter().position(|e| e.id == *id);
         i.map(|i| self.holder(i))
     }
@@ -573,7 +580,7 @@ fn expand(path: &Path) -> PathBuf {
 /// A sign that a project was used.
 struct Seen {
     /// The run that tells it.
-    run: Option<String>,
+    run: Option<(String, Action)>,
     path: PathBuf,
     job: Option<Box<remote::Record>>,
     /// The checkout a run found itself in; its directory may be gone by now.
@@ -615,7 +622,7 @@ fn evidence(store: &Store, sessions: &[Session], now: i64) -> Result<(Vec<Seen>,
             _ => run.finished_at.unwrap_or(run.created_at),
         };
         all.push(Seen {
-            run: Some(run.id),
+            run: Some((run.id, run.action)),
             path: clean(Path::new(&run.cwd)),
             job: run.remote,
             root: run.root.map(PathBuf::from),
@@ -658,13 +665,15 @@ fn evidence(store: &Store, sessions: &[Session], now: i64) -> Result<(Vec<Seen>,
 
 /// Until when records can have been removed, if any can. The store keeps so many of the
 /// last written of a kind; `lost`: some that were known are not there any more.
-fn removed(saved: [Vec<i64>; 2], lost: bool) -> Option<i64> {
+fn removed(saved: [Vec<i64>; 2], lost: [bool; 2]) -> Option<i64> {
     let cfg = Paths::from_env().and_then(|paths| Config::load(&paths));
-    let keep = cfg.unwrap_or_default().limits.keep_runs.max(1);
-    let last = saved.into_iter().filter_map(|mut saved| {
+    // Nobody knows how many while the settings cannot be read.
+    let keep = cfg.map(|cfg| cfg.limits.keep_runs.max(1));
+    let last = saved.into_iter().zip(lost).filter_map(|(mut saved, lost)| {
         saved.sort_unstable_by_key(|at| Reverse(*at));
-        let oldest = saved.get(keep - 1).or(saved.last().filter(|_| lost));
-        oldest.copied()
+        let oldest = keep.as_ref().ok().and_then(|keep| saved.get(keep - 1));
+        let unsure = lost || keep.is_err();
+        oldest.or(saved.last().filter(|_| unsure)).copied()
     });
     last.max()
 }
@@ -687,12 +696,17 @@ pub fn discover(store: &Store, sessions: &[Session], now: i64) -> Result<Registr
     registry.learn_roots();
     let saved = registry.file.clone();
     registry.refresh(now);
-    let there: HashSet<_> = seen.iter().filter_map(|s| s.run.clone()).collect();
-    let known = registry.file.runs.len();
-    // One that another process saw later than we looked is no lost one.
-    let kept = |id: &String| there.contains(id) || store.dir(id).exists();
-    registry.file.runs.retain(|id, _| kept(id));
-    let lost = registry.file.runs.len() < known;
+    let there = seen.iter().filter_map(|s| s.run.as_ref());
+    let there: HashSet<_> = there.map(|(id, _)| id.clone()).collect();
+    let mut lost = [false; 2];
+    registry.file.runs.retain(|id, whose| {
+        // One that another process saw later than we looked is no lost one.
+        let kept = there.contains(id) || store.dir(id).exists();
+        if !kept && whose.action != Action::Remote {
+            lost[usize::from(whose.action == Action::Job)] = true;
+        }
+        kept
+    });
     registry.take(store, seen, now)?;
     let gap = removed(written, lost).filter(|at| *at > registry.file.read_at);
     registry.file.gap = registry.file.gap.max(gap);
@@ -825,15 +839,17 @@ impl Registry {
     /// it ran where another repository has taken the place of the project.
     fn keep(&mut self, i: usize, s: &Seen) {
         let e = &self.file.projects[i];
-        let sure = (s.job.is_some() || self.answers(&s.path)) && !self.presence(e).1;
-        if let Some(run) = s.run.as_ref().filter(|r| sure && self.kept(r).is_none()) {
-            let id = e.id.clone();
-            self.file.runs.insert(run.clone(), id);
+        let sure = (s.job.is_some() || self.answers(&s.path)) && e.lost_at.is_none();
+        let run = s.run.as_ref();
+        if let Some((run, action)) = run.filter(|(run, _)| sure && self.kept(run).is_none()) {
+            let (project, action) = (e.id.clone(), *action);
+            let whose = Whose { project, action };
+            self.file.runs.insert(run.clone(), whose);
         }
     }
 
     fn own_seen(&self, s: &Seen) -> Option<usize> {
-        let kept = s.run.as_ref().and_then(|run| self.kept(run));
+        let kept = s.run.as_ref().and_then(|(run, _)| self.kept(run));
         kept.or_else(|| match &s.job {
             Some(job) => self.own_job(job, s.at),
             None if s.session && self.there(&s.path).is_none() => None,
@@ -1161,12 +1177,13 @@ impl Registry {
         if let (None, Some(since)) = (until, e.moved_at) {
             // What was done there meanwhile is of whom that place is.
             for run in store.matching(|r| r.created_at >= since)? {
-                if all.get(&run.id) == Some(&id) {
+                if all.get(&run.id).is_some_and(|whose| whose.project == id) {
                     all.remove(&run.id);
                 }
             }
         }
-        let whose = all.values_mut().filter(|whose| along.contains(*whose));
+        let whose = all.values_mut().map(|whose| &mut whose.project);
+        let whose = whose.filter(|whose| along.contains(*whose));
         whose.for_each(|whose| whose.clone_from(&id));
         let e = &mut self.file.projects[i];
         let was = if until.is_some() {
