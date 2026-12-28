@@ -13,7 +13,7 @@ name = "oms"
 path = "src/main.rs"
 
 [features]
-# `oms web`: OMS in a browser, read-only.
+# `oms web`: OMS in a browser.
 web = ["dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:serde", "rustix/net", "tokio/net"]
 
 [dependencies]

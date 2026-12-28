@@ -1,7 +1,8 @@
 # In a browser
 
 `oms web` shows the projects, agents, patches, machines and usage of this computer in your
-browser, also on your phone. It only reads: it starts, stops, judges and applies nothing.
+browser, also on your phone. It only reads, unless you start it with `--control`: then a login
+that you gave for it can also [act](#letting-it-act).
 
 ## Install and run
 
@@ -12,8 +13,10 @@ scripts/install.sh --pi --web   # say --web again at every update, or the comman
 oms web                         # runs until Ctrl-C and prints an address to log in with
 oms web --open                  # opens it in the browser of this computer as well; on macOS type the code
 oms web --port 8080             # instead of 7717
+oms web --control               # logins given for it may act
 oms web status                  # whether it runs, and where
-oms web link                    # another address to log in with
+oms web link                    # another address to log in with, which only reads
+oms web link --control          # the same for a login that may act
 oms web stop                    # agents and commands go on
 ```
 
@@ -36,6 +39,32 @@ them can have the port then: it gets the cookie, and what it serves can stay in 
 and read along once OMS is back. Each login with a code clears what the browser kept for the
 address; an open page goes on until you reload it. If you did open it, delete
 `web/sessions.json` while OMS is off, log in with a new code and then reload the page.
+
+## Letting it act
+
+`oms web --control` starts a server that can act, and the code it prints is for a login that
+may. `oms web link --control` prints another; one of `oms web link` only reads. Both are
+needed: a login that only reads stays so at such a server, and one that may act only reads at
+a server without `--control`. On macOS only a login through Tailscale may act, and
+`--control` asks for `--tailscale`: nothing there tells whose a connection to 127.0.0.1 is.
+
+Such a login can
+
+- cancel an agent or a command of this computer, one run at a time. That is a request: the
+  run ends when its owner has stopped it. If the process that owned it is gone, its worker is
+  told to stop and the run stays orphaned until Pi or the CLI next look. A run on another
+  machine is not cancelled.
+- accept or reject a result that nobody has decided on. A decision made meanwhile stands, by
+  whom ever; to change one, use Pi.
+
+It starts, retries and instructs nothing: that is done in Pi. An action goes on to its end when
+the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
+15 seconds for one.
+
+Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
+after: when, which login (by a name that opens nothing), what, for which run, and what came
+of it. Where the first cannot be written nothing is done. At 1 MiB it begins anew and the one
+before is kept as `actions.old.jsonl`.
 
 ## On your phone, with Tailscale
 
@@ -75,10 +104,11 @@ opens the login page to the internet.
 
 64 connections with a login, 24 open pages and 8 agents whose output is followed at once; more
 get "busy". Of connections without a login the oldest ends when a 13th comes, here and through
-Tailscale each. Nothing but the login accepts data. A report is cut after 256 KiB and a patch
+Tailscale each. 4 actions are under way at once and 30 begin within a minute. A report is cut after 256 KiB and a patch
 after 512 KiB; `oms result ID` and `oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you
-alone: the logins, the code, and where the server runs. Besides these it writes only
-`projects.json` and `projects.lock` there, as `oms projects list` does when it finds something new. To log out every browser, stop it
+alone: the logins, the code, where the server runs, and the log of actions. Besides these it
+writes by itself only `projects.json` and `projects.lock` there, as `oms projects list` does when
+it finds something new; an action also changes the run it is for. To log out every browser, stop it
 and delete `web/sessions.json`.

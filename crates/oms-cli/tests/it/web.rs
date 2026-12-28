@@ -18,6 +18,9 @@ use std::{
 
 const STATE: &str = ".local/state/oms";
 const WAIT: Duration = Duration::from_secs(30);
+#[cfg(target_os = "linux")]
+const ACTIONS: &str = ".local/state/oms/web/actions.jsonl";
+const ACTS: &str = "Content-Type: application/json\r\nX-OMS-Act: 1\r\n";
 
 /// A server of a rig, and a browser that may have logged in.
 struct Web {
@@ -41,6 +44,15 @@ impl Got {
     fn kind(&self) -> String {
         let kind = &self.json()["error"]["kind"];
         kind.as_str().unwrap_or_default().to_string()
+    }
+    /// Why it was refused: the status, the kind and the words.
+    fn refused(&self) -> (u16, String, String) {
+        let why = self.json()["error"]["message"].clone();
+        (
+            self.status,
+            self.kind(),
+            why.as_str().unwrap_or_default().into(),
+        )
     }
 }
 
@@ -106,6 +118,13 @@ impl Web {
         web.log_in();
         web
     }
+    /// With a session that may act.
+    #[cfg(target_os = "linux")]
+    fn acting(rig: &Rig) -> Self {
+        let mut web = Self::with(rig, &["--control"]);
+        web.log_in();
+        web
+    }
     fn log_in(&mut self) {
         let got = self.log_in_with(&self.code.clone());
         assert_eq!(got.status, 200, "{}", got.body);
@@ -143,6 +162,15 @@ impl Web {
     }
     fn get(&self, path: &str) -> Got {
         self.send("GET", path, "", "")
+    }
+    /// What the page sends with every action.
+    fn ours(&self) -> String {
+        format!("Origin: http://{}\r\n{ACTS}", self.host())
+    }
+    /// An action as the page asks for it: `r1/cancel`.
+    fn act(&self, what: &str, body: &Value) -> Got {
+        let path = format!("/api/v1/runs/{what}");
+        self.send("POST", &path, &self.ours(), &body.to_string())
     }
     fn read(&self, path: &str) -> Value {
         let got = self.get(&format!("/api/v1{path}"));
@@ -405,9 +433,9 @@ fn foreign_requests_are_refused() {
     assert_eq!(web.send("GET", "/", &big, "").status, 431);
 }
 
-#[test]
-fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
-    let mut rig = Rig::new();
+/// Gives a rig a Tailscale that answers as desk.t.example, and returns where its server
+/// listens for it.
+fn in_tailnet(rig: &mut Rig) -> PathBuf {
     // The path of a socket must be short.
     let state = rig.home.join("s");
     rig.env
@@ -416,10 +444,19 @@ fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
         "bin/tailscale",
         "echo \"$@\" >>$HOME/asked; cat $HOME/net.json",
     );
-    let net = |backend: &str| {
-        let me = json!({"ID": "nMe", "DNSName": "Desk.t.example.", "Online": true, "UserID": 1});
-        json!({"BackendState": backend, "Self": me, "Peer": {}}).to_string()
-    };
+    rig.put("net.json", &net("Running"));
+    state.join("oms/web/serve.sock")
+}
+
+fn net(backend: &str) -> String {
+    let me = json!({"ID": "nMe", "DNSName": "Desk.t.example.", "Online": true, "UserID": 1});
+    json!({"BackendState": backend, "Self": me, "Peer": {}}).to_string()
+}
+
+#[test]
+fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
+    let mut rig = Rig::new();
+    let socket = in_tailnet(&mut rig);
     rig.put("net.json", &net("Stopped"));
     let refused = refused(&rig, &["--port", "0", "--tailscale"]);
     assert_eq!(refused.status.code(), Some(1));
@@ -435,12 +472,8 @@ fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
     let code = link["code"].as_str().unwrap();
     let there = format!("https://desk.t.example/#login={code}");
     assert_eq!(link["tailnet_url"], there);
-    let socket = state.join("oms/web/serve.sock");
     let ask = |web: &Web, method: &str, path: &str, headers: &str, body: &str| {
-        // As Serve sends it: the name of the socket is no address.
-        let headers = format!("Host: desk.t.example\r\n{headers}");
-        let io = std::os::unix::net::UnixStream::connect(&socket).unwrap();
-        exchange(io, &web.request(method, path, &headers, body))
+        through(&socket, web, method, path, headers, body)
     };
     let ours = "X-Forwarded-Host: desk.t.example\r\n";
     assert_eq!(ask(&web, "GET", "/", ours, "").status, 200);
@@ -493,6 +526,13 @@ fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
         rig.home.join("opened").exists()
     });
     assert_eq!(rig.read("opened").trim(), url);
+}
+
+/// As Serve sends it: the name of the socket is no address.
+fn through(socket: &Path, web: &Web, method: &str, path: &str, headers: &str, body: &str) -> Got {
+    let headers = format!("Host: desk.t.example\r\n{headers}");
+    let io = std::os::unix::net::UnixStream::connect(socket).unwrap();
+    exchange(io, &web.request(method, path, &headers, body))
 }
 
 #[test]
@@ -1313,8 +1353,19 @@ fn a_server_nobody_asks_reads_nothing() {
 fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     let rig = Rig::new();
     let read_only = |web: &Web| web.read("/overview")["read_only"].clone();
+    save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let undecided = files(&rig.home.join(STATE).join("runs"), &[]);
+    let refused = |web: &Web, why: &str| {
+        let got = web.act("r1/verdict", &json!({"verdict": "accepted"}));
+        assert_eq!(got.refused(), (403, "read_only".into(), why.into()));
+        assert!(!rig.home.join(ACTIONS).exists());
+        assert_eq!(files(&rig.home.join(STATE).join("runs"), &[]), undecided);
+    };
+    let server = "this server only reads; start it with `oms web --control`";
+    let login = "this login only reads; `oms web link --control` prints one that may act";
     let web = Web::known(&rig);
     assert_eq!(read_only(&web), true);
+    refused(&web, server);
     let code = fs::read(rig.home.join(STATE).join("web/code")).ok();
     let out = rig.cli(&["web", "link", "--control"]);
     let said = "oms: invalid_request: this server only reads; start it with `oms web --control`\n";
@@ -1335,21 +1386,23 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     assert!(text(&rig.cli(&["web", "status"])).contains(line));
     web.cookie = old;
     assert_eq!(read_only(&web), true);
+    refused(&web, login);
     // The code that is printed where the flag was typed carries the right.
     web.log_in();
     let first = web.cookie.clone();
     assert_eq!(read_only(&web), false);
     let plain = text(&rig.cli(&["web", "link"]));
     assert!(!plain.contains("may also stop runs"), "{plain}");
-    let mut link = |args: &[&str]| {
+    let link = |web: &mut Web, args: &[&str]| {
         let said = rig.json(args);
         assert_eq!(said["control"], args.contains(&"--control"));
         web.code = said["code"].as_str().unwrap().into();
         web.log_in();
-        read_only(&web)
+        read_only(web)
     };
-    assert_eq!(link(&["web", "link"]), true);
-    assert_eq!(link(&["web", "link", "--control"]), false);
+    assert_eq!(link(&mut web, &["web", "link"]), true);
+    refused(&web, login);
+    assert_eq!(link(&mut web, &["web", "link", "--control"]), false);
     let more = text(&rig.cli(&["web", "link", "--control"]));
     assert!(
         more.contains("This login may also stop runs, judge results and apply patches.\n"),
@@ -1358,6 +1411,400 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     // What it was given for is worth nothing at a server that only reads.
     drop(web);
     web = Web::start(&rig);
-    web.cookie = first;
+    web.cookie = first.clone();
     assert_eq!(read_only(&web), true);
+    refused(&web, server);
+    // And all it needs is one that lets it.
+    drop(web);
+    web = Web::with(&rig, &["--control"]);
+    web.cookie = first;
+    let got = web.act("r1/verdict", &json!({"verdict": "accepted"}));
+    assert_eq!(got.status, 200, "{}", got.body);
+}
+
+/// Where nobody tells whose a connection to this computer is, only Tailscale's door acts.
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn only_a_login_through_tailscale_acts_on_this_system() {
+    let mut rig = Rig::new();
+    let out = refused(&rig, &["--port", "0", "--control"]);
+    let why = "--control needs --tailscale on this system: nothing here tells whose a \
+               connection to 127.0.0.1 is";
+    assert!(text(&out).contains(why), "{}", text(&out));
+    let socket = in_tailnet(&mut rig);
+    let mut web = Web::with(&rig, &["--control", "--tailscale"]);
+    web.log_in();
+    assert_eq!(web.read("/overview")["read_only"], true);
+    let got = web.act("r1/cancel", &json!({}));
+    let why = "on this system only a login through Tailscale may act";
+    assert_eq!(got.refused(), (403, "read_only".into(), why.into()));
+    let link = rig.json(&["web", "link", "--control"]);
+    let body = json!({"code": link["code"]}).to_string();
+    let json = "Content-Type: application/json\r\n";
+    let got = through(&socket, &web, "POST", "/api/v1/login", json, &body);
+    web.cookie = cookie(&got);
+    let ours = format!("Origin: https://desk.t.example\r\n{ACTS}");
+    let got = through(&socket, &web, "POST", "/api/v1/runs/r1/cancel", &ours, "{}");
+    assert_eq!(got.refused().2, "unknown run `r1`");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_action_of_another_page_is_refused() {
+    let mut rig = Rig::new();
+    let socket = in_tailnet(&mut rig);
+    let store = Store::open(&rig.home.join("s/oms")).unwrap();
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let state = rig.home.join("s/oms");
+    let mut web = Web::with(&rig, &["--control", "--tailscale"]);
+    web.log_in();
+    let known = || files(&state, &["web", "projects.json", "projects.lock"]);
+    let before = known();
+    let path = "/api/v1/runs/r1/verdict";
+    let yes = json!({"verdict": "accepted"}).to_string();
+    let check = |got: Got, status: u16, kind: &str, why: &str| {
+        assert_eq!(got.refused(), (status, kind.into(), why.into()));
+    };
+    let send = |headers: &str, body: &str| web.send("POST", path, headers, body);
+    let origin = format!("Origin: http://{}\r\n", web.host());
+    let kind = "Content-Type: application/json\r\n";
+    let forbid = |headers: &str, why: &str| check(send(headers, &yes), 403, "wrong_origin", why);
+    // What does not say whose page it is, in the order in which it is looked at.
+    let silent = "the request does not say which page sent it";
+    let other = "the origin of the request is not this page";
+    let site = "the site that sent the request is not this page";
+    forbid(ACTS, silent);
+    forbid("", silent);
+    forbid(&format!("{origin}{kind}"), silent);
+    forbid(&format!("{origin}{kind}X-OMS-Act: yes\r\n"), silent);
+    forbid(&format!("{origin}{ACTS}X-OMS-Act: 1\r\n"), silent);
+    // Another program's page on this computer, and one that is not told whose.
+    forbid(&format!("Origin: http://127.0.0.1:1\r\n{ACTS}"), other);
+    forbid(&format!("Origin: null\r\n{ACTS}"), other);
+    forbid(&format!("{origin}{origin}{ACTS}"), other);
+    forbid(
+        &format!("{origin}{ACTS}Sec-Fetch-Site: same-site\r\n"),
+        site,
+    );
+    forbid(
+        &format!("{origin}{ACTS}Sec-Fetch-Site: cross-site\r\n"),
+        site,
+    );
+    // Names of nobody here, which a page elsewhere could have let point here.
+    let named = web.send("POST", path, &format!("Host: evil.example\r\n{ACTS}"), &yes);
+    assert_eq!((named.status, named.kind().as_str()), (421, "wrong_host"));
+
+    let ours = web.ours();
+    let form =
+        format!("{origin}X-OMS-Act: 1\r\nContent-Type: application/x-www-form-urlencoded\r\n");
+    check(
+        send(&form, "verdict=accepted"),
+        415,
+        "not_json",
+        "send application/json",
+    );
+    let long = format!("{yes}{}", " ".repeat(64 * 1024 + 1 - yes.len()));
+    let why = "the request is larger than 64 KiB";
+    check(send(&ours, &long), 413, "too_large", why);
+    let form = "expected {\"verdict\": \"accepted\" or \"rejected\"}";
+    for body in [
+        "",
+        "{}",
+        "[\"accepted\"]",
+        "{\"verdict\":\"superseded\"}",
+        "{\"verdict\":\"accepted\",\"note\":\"x\"}",
+        "{\"verdict\":\"accepted\",\"verdict\":\"rejected\"}",
+    ] {
+        check(send(&ours, body), 400, "invalid_request", form);
+    }
+    let more = web.act("r1/cancel", &json!({"force": true}));
+    check(more, 400, "invalid_request", "expected {}");
+    for id in ["", "r0", "..", "%2e%2e", "r1%2f"] {
+        let why = format!("unknown run `{id}`");
+        check(
+            web.act(&format!("{id}/cancel"), &json!({})),
+            404,
+            "not_found",
+            &why,
+        );
+    }
+    for method in ["GET", "HEAD", "PUT", "DELETE", "OPTIONS"] {
+        let got = web.send(method, path, &ours, &yes);
+        assert_eq!(got.status, 405, "{method}");
+        assert!(got.head.contains("allow: post\r\n"), "{}", got.head);
+    }
+    // What nobody here knows is only read, so it is not sent either.
+    for path in ["r1/explode", "r1", "r1/cancel/now"] {
+        assert_eq!(web.act(path, &json!({})).status, 405, "{path}");
+    }
+    let half = web.request("POST", path, &ours, &yes).replace(&yes, "{");
+    let began = Instant::now();
+    check(
+        exchange(web.connect(), &half),
+        408,
+        "timeout",
+        "the request did not come in 5 s",
+    );
+    assert!(began.elapsed() >= Duration::from_secs(5));
+    let local = std::mem::take(&mut web.cookie);
+    let got = web.act("r1/verdict", &json!({"verdict": "accepted"}));
+    let why = "log in with a code from `oms web link`";
+    check(got, 401, "login_required", why);
+
+    // The door of Tailscale has an origin of its own, and a login of its own.
+    let link = rig.json(&["web", "link", "--control"]);
+    let body = json!({"code": link["code"]}).to_string();
+    let got = through(&socket, &web, "POST", "/api/v1/login", kind, &body);
+    web.cookie = cookie(&got);
+    let there = |web: &Web, origin: &str| {
+        let headers = format!("Origin: {origin}\r\n{ACTS}");
+        through(&socket, web, "POST", path, &headers, &yes)
+    };
+    // As pi-mobile, whose page has the same name and is sent our cookie.
+    check(
+        there(&web, "https://desk.t.example:8443"),
+        403,
+        "wrong_origin",
+        other,
+    );
+    check(
+        there(&web, &format!("http://{}", web.host())),
+        403,
+        "wrong_origin",
+        other,
+    );
+    assert!(known() == before, "something was written");
+    assert!(!state.join("web/actions.jsonl").exists());
+
+    let got = there(&web, "https://desk.t.example");
+    assert_eq!(got.json()["result"], "recorded", "{}", got.body);
+    let log = fs::read_to_string(state.join("web/actions.jsonl")).unwrap();
+    assert_eq!(log.matches("\"door\":\"tailnet\"").count(), 2, "{log}");
+    // Each door is asked with its own cookie only.
+    web.cookie = local;
+    assert_eq!(there(&web, "https://desk.t.example").status, 401);
+}
+
+/// What the log of actions holds.
+#[cfg(target_os = "linux")]
+fn actions(rig: &Rig) -> Vec<Value> {
+    let log = rig.read(ACTIONS);
+    log.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_cancel_is_a_request_and_a_remote_run_is_not_cancelled() {
+    let rig = Rig::new();
+    listen_for(&rig, &["ssh"]);
+    let mut client = rig.serve();
+    let web = Web::acting(&rig);
+    let store = store(&rig);
+    let write = || json!({"action": "delegate", "mode": "write"});
+    let edited = |n: usize| rig.read("edited").lines().count() == n;
+    let cancel = |id: &str| {
+        let got = web.act(&format!("{id}/cancel"), &json!({}));
+        let mut body = got.json();
+        body.as_object_mut().unwrap().remove("now");
+        (got.status, body)
+    };
+
+    let run = client.run("FAKE=editgate", write());
+    eventually("it works", || edited(1));
+    assert_eq!(cancel(&run), (200, json!({"result": "requested"})));
+    assert_eq!(client.wait(&run)["status"], "cancelled");
+    assert_eq!(
+        web.read(&format!("/runs/{run}"))["run"]["status"],
+        "cancelled"
+    );
+    // It has ended, and nothing is written about it any more.
+    let of = |id: &str| files(&store.dir(id), &[]);
+    let before = of(&run);
+    let ended = |status: &str| (200, json!({"result": "ended", "status": status}));
+    assert_eq!(cancel(&run), ended("cancelled"));
+    assert_eq!(of(&run), before);
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    assert_eq!(cancel("r1"), ended("succeeded"));
+    assert!(!store.dir("r1").join("cancel").exists());
+
+    // Its core is killed: what it left at work is stopped, and only a core settles the run.
+    let run = client.run("FAKE=editgate", write());
+    eventually("it works", || edited(2));
+    let worker = store.load(&run).unwrap().child.unwrap().pid.to_string();
+    client.child.kill().unwrap();
+    client.child.wait().unwrap();
+    assert!(alive(&worker));
+    assert_eq!(cancel(&run), (200, json!({"result": "orphaned"})));
+    eventually("its worker is gone", || !alive(&worker));
+    assert_eq!(
+        web.read(&format!("/runs/{run}"))["run"]["status"],
+        "orphaned"
+    );
+
+    save(&store, &remote_job(&rig, "m1", 60));
+    let before = of("m1");
+    let got = web.act("m1/cancel", &json!({}));
+    let why =
+        "m1 runs on another computer; OMS stops it only when the user runs `oms attach m1 --stop`";
+    assert_eq!(got.refused(), (409, "refused".into(), why.into()));
+    assert_eq!((of("m1"), rig.read("asked").as_str()), (before, ""));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_verdict_is_given_once_and_replaces_none() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    let web = Web::acting(&rig);
+    let judge =
+        |id: &str, verdict: &str| web.act(&format!("{id}/verdict"), &json!({"verdict": verdict}));
+    let told = |got: Got| {
+        (
+            got.status,
+            got.json()["result"].clone(),
+            got.json()["verdict"].clone(),
+        )
+    };
+    let fine = |result: &str| (200, json!(result), json!("rejected"));
+    let taken = || {
+        (
+            409,
+            "refused".to_string(),
+            "the run already has a decision".to_string(),
+        )
+    };
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    // Two clicks, and what a page shows that saw neither.
+    let both = std::thread::scope(|s| {
+        [0, 1]
+            .map(|_| s.spawn(|| told(judge("r1", "rejected"))))
+            .map(|t| t.join().unwrap())
+    });
+    assert!(
+        both.contains(&fine("recorded")) && both.contains(&fine("already")),
+        "{both:?}"
+    );
+    assert_eq!(judge("r1", "accepted").refused(), taken());
+    let kept = |id: &str| store.load(id).unwrap().verdict;
+    assert_eq!(kept("r1"), Some(oms_core::types::Verdict::Rejected));
+
+    // Decided by others since the page was drawn: replaced by a newer run, or applied.
+    let mut run = record(&rig, "r2", 5, RunStatus::Succeeded);
+    run.verdict = Some(oms_core::types::Verdict::Superseded);
+    save(&store, &run);
+    assert_eq!(judge("r2", "rejected").refused(), taken());
+    assert_eq!(kept("r2"), run.verdict);
+    (run.id, run.verdict, run.applied_at) = ("r3".into(), None, Some(1));
+    save(&store, &run);
+    assert_eq!(judge("r3", "rejected").refused(), taken());
+    // A part of its patch leaves it open.
+    (run.id, run.applied_at, run.partially_applied) = ("r4".into(), None, true);
+    save(&store, &run);
+    assert_eq!(told(judge("r4", "rejected")), fine("recorded"));
+
+    save(&store, &at_work(&rig, "r5"));
+    let live = "the run has no result to judge yet";
+    assert_eq!(
+        judge("r5", "accepted").refused(),
+        (409, "refused".into(), live.into())
+    );
+    let mut far = remote_job(&rig, "m1", 60);
+    far.status = RunStatus::Succeeded;
+    save(&store, &far);
+    let elsewhere = "m1 ran on another computer: no agent's result";
+    assert_eq!(
+        judge("m1", "accepted").refused(),
+        (409, "refused".into(), elsewhere.into())
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn every_action_is_in_the_log_and_none_is_done_without_it() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    for id in ["r1", "r2"] {
+        save(&store, &record(&rig, id, 5, RunStatus::Succeeded));
+    }
+    let web = Web::acting(&rig);
+    let yes = json!({"verdict": "accepted"});
+    let log = rig.home.join(ACTIONS);
+    // Nothing can be written there: nothing is done.
+    fs::create_dir(&log).unwrap();
+    let got = web.act("r1/verdict", &yes);
+    let (status, _, why) = got.refused();
+    let said = "the action log could not be written, so nothing was done: ";
+    assert!(status == 500 && why.starts_with(said), "{why}");
+    assert_eq!(store.load("r1").unwrap().verdict, None);
+    fs::remove_dir(&log).unwrap();
+
+    assert_eq!(web.act("r1/verdict", &yes).status, 200);
+    assert_eq!(
+        web.act("r1/verdict", &json!({"verdict": "rejected"}))
+            .status,
+        409
+    );
+    let lines = actions(&rig);
+    let steps: Vec<_> = lines
+        .iter()
+        .map(|l| [&l["step"], &l["result"], &l["message"]])
+        .collect();
+    let (none, begun, ended) = (&Value::Null, &json!("begun"), &json!("ended"));
+    assert_eq!(
+        steps,
+        [
+            [begun, none, none],
+            [ended, &json!("recorded"), none],
+            [begun, none, none],
+            [
+                ended,
+                &json!("failed"),
+                &json!("the run already has a decision")
+            ],
+        ]
+    );
+    for line in &lines {
+        assert_eq!(
+            (&line["act"], &line["run"], &line["door"]),
+            (&json!("verdict"), &json!("r1"), &json!("local"))
+        );
+        assert!(line["at"].as_i64().unwrap() > 1_700_000_000, "{line}");
+        assert_eq!(line["login"], lines[0]["login"]);
+    }
+    let name = lines[0]["login"].as_str().unwrap();
+    let token = web.cookie.strip_prefix("oms_web=").unwrap();
+    assert!(name.len() == 8 && !token.contains(name), "{name}");
+    let written = rig.read(ACTIONS);
+    assert!(
+        !written.contains(token) && !written.contains(&web.code),
+        "{written}"
+    );
+    assert_eq!(
+        fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // A long one makes room, and its place is private too.
+    fs::write(&log, "x".repeat(1024 * 1024)).unwrap();
+    assert_eq!(web.act("r2/verdict", &yes).status, 200);
+    assert_eq!(actions(&rig).len(), 2);
+    let old = log.with_file_name("actions.old.jsonl");
+    let old = fs::metadata(old).unwrap();
+    assert_eq!(
+        (old.len(), old.permissions().mode() & 0o777),
+        (1024 * 1024, 0o600)
+    );
+
+    // The refused ones that began count as well: four until now.
+    for _ in 0..26 {
+        assert_eq!(web.act("r1/cancel", &json!({})).status, 200);
+    }
+    let got = web.act("r1/cancel", &json!({}));
+    let why = "more than 30 actions within a minute; wait a little";
+    assert_eq!(got.refused(), (429, "too_many".into(), why.into()));
+    assert_eq!(actions(&rig).len(), 2 + 52);
+    // It is a limit of actions and not of the page.
+    assert_eq!(web.get("/api/v1/overview").status, 200);
 }

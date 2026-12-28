@@ -808,7 +808,12 @@ impl Manager {
         self.record_verdict(id, verdict, false)
     }
 
-    fn record_verdict(&self, id: &str, verdict: Verdict, automatic: bool) -> Result<RunRecord> {
+    /// As `judge`, for whoever saw the run undecided: a decision made since stands.
+    pub fn judge_open(&self, id: &str, verdict: Verdict) -> Result<RunRecord> {
+        self.record_verdict(id, verdict, true)
+    }
+
+    fn record_verdict(&self, id: &str, verdict: Verdict, only_open: bool) -> Result<RunRecord> {
         let run = self.decide(id, |run| {
             if run.action == Action::Remote {
                 return Err(Failure::invalid(format!(
@@ -818,9 +823,9 @@ impl Manager {
             if run.status.is_live() {
                 return Err(Failure::invalid("the run has no result to judge yet"));
             }
-            // A user may have applied or judged the patch since the follow-up read it.
-            if automatic && run.decided() {
-                return Err(Failure::invalid("the patch already has a decision"));
+            // The user may have applied or judged it since the caller read it.
+            if only_open && run.decided() {
+                return Err(Failure::invalid("the run already has a decision"));
             }
             run.verdict = Some(verdict);
             Ok(())

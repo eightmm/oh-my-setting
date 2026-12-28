@@ -330,7 +330,7 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         with: Vec<PathBuf>,
     },
-    /// Show projects, runs, patches and machines in your browser; it only reads.
+    /// Show projects, runs, patches and machines in your browser; without --control it only reads.
     #[cfg(feature = "web")]
     Web(web::Web),
     /// Open a provider's own CLI as one of your accounts, for example to log in.

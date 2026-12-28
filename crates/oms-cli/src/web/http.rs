@@ -519,7 +519,7 @@ pub fn file(method: &Method, path: &str) -> Result<Reply, Refusal> {
     Ok(reply)
 }
 
-/// Everything here but a login and its end is only read.
+/// Everything here but what [`api::posts`] names is only read.
 pub fn reads(method: &Method) -> Result<(), Refusal> {
     if matches!(*method, Method::GET | Method::HEAD) {
         return Ok(());

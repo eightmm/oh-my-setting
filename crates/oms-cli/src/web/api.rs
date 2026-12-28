@@ -1,6 +1,7 @@
-//! What is answered under `/api/v1`, as JSON: readings of the core, and a login.
+//! What is answered under `/api/v1`, as JSON: readings of the core, a login, and the
+//! actions of `act`.
 use super::{
-    Server,
+    Server, act,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
     snapshot::Snapshot,
@@ -42,9 +43,10 @@ const MOST_JOBS: usize = 100;
 /// Of a report; the rest is in the terminal.
 const REPORT: usize = 256 * 1024;
 
-/// The two that are sent and not read.
+/// What is sent and not read.
 pub fn posts(path: &str) -> bool {
-    matches!(path.strip_prefix(V1), Some("login" | "logout"))
+    let path = path.strip_prefix(V1);
+    path.is_some_and(|p| matches!(p, "login" | "logout") || act::verb(p).is_some())
 }
 
 pub async fn route(
@@ -79,6 +81,9 @@ pub async fn route(
         let mut reply = told(StatusCode::OK, json!({}));
         cookie(&mut reply, "", door, 0);
         return Ok(reply);
+    }
+    if let Some((verb, id)) = act::verb(path) {
+        return act::act(server, door, known, verb, id, request).await;
     }
     let query = Query::new(uri.query().unwrap_or_default())?;
     if path == "stream" {
@@ -294,7 +299,7 @@ async fn reading<T: Send + 'static>(
 }
 
 /// The same for the files of one run, if there is such a run.
-async fn of_run(
+pub async fn of_run(
     server: &Arc<Server>,
     id: &str,
     read: impl FnOnce(&Server, &str) -> Result<Value, Refusal> + Send + 'static,
@@ -428,7 +433,7 @@ fn jobs(server: &Server, now: Option<&Snapshot>) -> Value {
 }
 
 /// What a request brings, which must say that it is JSON.
-async fn body(request: Request<Incoming>, most: usize) -> Result<Bytes, Refusal> {
+pub async fn body(request: Request<Incoming>, most: usize) -> Result<Bytes, Refusal> {
     let kind = request.headers().get(header::CONTENT_TYPE);
     let kind = kind.and_then(|k| k.to_str().ok()?.split(';').next());
     // A form of another page cannot send this one.

@@ -14,7 +14,7 @@ you ── oms run / agents / … ───────────────�
 | Part | Owns |
 |---|---|
 | `crates/oms-core` | providers, billing guard, routing, processes, worktrees, run records |
-| `crates/oms-cli` | the `oms` command, including the `serve` endpoint and, with the Cargo feature `web`, the read-only server of [`oms web`](web.md) |
+| `crates/oms-cli` | the `oms` command, including the `serve` endpoint and, with the Cargo feature `web`, the server of [`oms web`](web.md), which acts only for a login that was given for it |
 | `extensions/pi` | the `oms_` tools, `background` for `bash`, `/oms`, the HUD, the Agent Hub. No policy |
 
 Pi keeps the conversation, the model loop, its own logins, themes and sessions.
@@ -1491,7 +1491,7 @@ weeks the newest successful run of each local model configuration, action and mo
 rejected. `cache/` holds
 the last answers of GitHub, of clusters and of provider logins, `remote/` what a start
 there keeps meanwhile and the files fetched from there, which nothing prunes, `machines/` how the last
-connection to each went, `web/` the logins of [`oms web`](web.md), `bench/` one file per project with the last 1000 measured numbers
+connection to each went, `web/` the logins of [`oms web`](web.md) and the log of what they did, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.
 

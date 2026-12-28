@@ -89,6 +89,11 @@ impl Board {
         }
     }
 
+    /// Something was changed here: the next one is to show it.
+    pub fn changed(&self) {
+        self.generation.fetch_add(1, SeqCst);
+    }
+
     /// The last one, however old.
     pub fn last(&self) -> Option<Arc<Snapshot>> {
         self.state.borrow().last.clone()

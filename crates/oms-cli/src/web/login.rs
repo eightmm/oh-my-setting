@@ -55,12 +55,15 @@ struct Session {
     until: i64,
     #[serde(default)]
     control: bool,
+    /// What the log of actions calls it. It is no part of the token.
+    #[serde(default)]
+    name: String,
 }
 
-/// What a login may do.
-#[derive(Clone)]
+/// What a login may do, and its name in the log of actions.
 pub struct Known {
     pub control: bool,
+    pub name: String,
 }
 
 /// One process at a time reads and changes the code: `oms web link` is another one.
@@ -165,6 +168,7 @@ impl Logins {
             door,
             until: now + SESSION_SECS,
             control: code.control,
+            name: hex(&random::<4>()?),
         });
         self.write(&sessions)?;
         Ok(Some(token))
@@ -174,6 +178,7 @@ impl Logins {
         let fits = |s: &&Session| s.door == door && s.until > now && same(&s.token, token);
         self.sessions().iter().find(fits).map(|s| Known {
             control: s.control && acts(door),
+            name: s.name.clone(),
         })
     }
 

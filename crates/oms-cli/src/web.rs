@@ -1,6 +1,7 @@
-//! `oms web`: what the core knows, in this user's browser. It only reads: it starts, stops
-//! and judges nothing. All it writes are its own files under `<state>/web`, and which projects
-//! it found, as every other command that lists them does.
+//! `oms web`: what the core knows, in this user's browser. It only reads, unless it was
+//! started with `--control`: then a login that was given for it can act (see `act`). It owns
+//! no run. All it writes by itself are its own files under `<state>/web`, and which projects it
+//! found, as every other command that lists them does.
 use crate::stop_signal;
 use clap::{Args, Subcommand};
 use oms_core::{
@@ -26,6 +27,7 @@ use tokio::{
     sync::Semaphore,
 };
 
+mod act;
 mod api;
 mod http;
 mod login;
@@ -34,8 +36,8 @@ mod tail;
 
 use login::{Door, Logins};
 
-/// How long `stop` waits for the server to end.
-const STOP_WAIT: Duration = Duration::from_secs(5);
+/// How long `stop` waits for the server to end, which itself waits for an action.
+const STOP_WAIT: Duration = Duration::from_secs(20);
 /// More would only wait for the same disk.
 const READS: usize = 8;
 const STREAMS: usize = 24;
@@ -104,6 +106,7 @@ pub struct Server {
     port: u16,
     tailscale: Option<String>,
     control: bool,
+    acts: act::Acts,
     manager: Arc<Manager>,
     board: snapshot::Board,
     tail: Arc<tail::Tail>,
@@ -230,6 +233,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         port: record.port,
         tailscale,
         control: web.control,
+        acts: act::Acts::new(&dir),
         board: snapshot::Board::start(manager.store.clone(), generation, move || pages.again()),
         tail,
         reads: Arc::new(Semaphore::new(READS)),
@@ -265,6 +269,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         () = stop_signal() => Ok(ExitCode::SUCCESS),
         ended = work => ended.map(|()| ExitCode::FAILURE),
     };
+    server.acts.stop().await;
     for name in ["server.json", "code", "serve.sock"] {
         let _ = fs::remove_file(dir.join(name));
     }
