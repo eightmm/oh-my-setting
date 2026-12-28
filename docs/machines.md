@@ -360,7 +360,13 @@ Where no Slurm shares out a machine, a run that says what it needs has it for it
 ```bash
 oms on lab --require gpus=1 -- python train.py          # all that is left of one GPU
 oms on lab --require vram_mb=20000 --require cpus=4 -- python train.py   # shares a GPU
+oms reserve --require vram_mb=20000 -- python train.py  # the same on this computer
+oms reserve --require gpus=1 -- bash                    # keep one for yourself until you leave that shell
 ```
+
+`oms reserve` becomes the command: its exit code, signals, input and output are the command's own. It works in
+Pi's `bash`, also with `background: true`. It sees the reservations of `oms on` on that machine and the other way
+round. A command within a reservation cannot reserve again: ask for all of it at once.
 
 - `gpus=N`, `gpu=KIND` and `vram_mb=N` (each implies one GPU) choose the cards with most memory left and set
   `CUDA_VISIBLE_DEVICES` to their UUIDs. With `vram_mb` a card is shared when that much is left on each. Without
@@ -380,6 +386,8 @@ What to know about it:
   one that starts a moment later can take what was free. A run that uses more than it said is not stopped.
 - The checks of `file`, `dir` and the like come before the wait. Time spent waiting is not running time, and
   how long it was is not known afterwards.
+- For a benchmark put it in front: `oms reserve --require gpus=1 -- oms bench NAME --metric M -- COMMAND`. The other way
+  round its wait would count as the run's time, so OMS refuses that. A script that reserves in its middle is not seen.
 - Reserved GPUs are not tried through CUDA: a broken CUDA installation shows as the program's own error. A card
   that is divided (MIG), a machine without `nvidia-smi` or `flock`, and a login node (there use `--submit`) are refused.
 - It needs `flock` on the file system of the home there. Runs of different users, or with different homes,

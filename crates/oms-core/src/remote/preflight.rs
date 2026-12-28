@@ -99,6 +99,29 @@ unset oms_held oms_cards oms_fd
     )
 }
 
+/// The lines before a command that no Slurm starts.
+fn before(data: Option<&str>, checks: &[&str], held: &[&str]) -> String {
+    let mut lines = String::new();
+    if !checks.is_empty() {
+        lines = check(data, checks) + "\n";
+    }
+    if !held.is_empty() {
+        lines += &reservation(held);
+    }
+    lines
+}
+
+/// A command of this computer after its requirements, for `bash -c`.
+pub fn reserved(required: &[String], line: &str) -> Result<String> {
+    let (checks, held) = sorted(required, None)?;
+    if held.is_empty() {
+        return Err(Failure::invalid(
+            "oms reserve needs gpus, gpu, vram_mb, cpus or ram_mb",
+        ));
+    }
+    Ok(before(None, &checks, &held) + line)
+}
+
 /// Only the requested checks run, and only inside the actual allocation. Without one,
 /// what a run asks to have for itself is reserved after them.
 pub(super) fn guards(asked: &Asked<'_>, resume: Option<&super::related::Resume>) -> Result<String> {
@@ -109,13 +132,9 @@ pub(super) fn guards(asked: &Asked<'_>, resume: Option<&super::related::Resume>)
     }
     let (mut checks, held) = sorted(required, asked.data)?;
     if !asked.submit {
-        let mut guard = String::new();
-        if !checks.is_empty() {
-            guard = check(asked.data, &checks) + "\n";
-        }
+        let mut guard = before(asked.data, &checks, &held);
         if !held.is_empty() {
             // $0 is the job's file. What it waited is no time that it ran.
-            guard += &reservation(&held);
             guard += ": >|\"${0%/*}/began\"\n";
         }
         return Ok(guard);

@@ -228,6 +228,20 @@ enum Command {
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
+    /// Run a command here with GPUs, processors or memory that no other run of OMS gets
+    /// meanwhile.
+    ///
+    /// It waits for runs that hold them and is refused where anything else does. Ends
+    /// with the command's own exit code.
+    Reserve {
+        /// gpus=N (all that is left of a card), gpu=KIND, vram_mb=N (shares a card), cpus=N
+        /// or ram_mb=N; also program, file, dir, scratch_mb and results_mb, which are checked.
+        #[arg(long, value_name = "KEY=VALUE", required = true)]
+        require: Vec<String>,
+        /// One argument is a line for the shell; several are a program's own.
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
     /// Return to a command on another machine: its output from the start, until it ends.
     Attach {
         id: String,
@@ -466,6 +480,9 @@ fn main() -> ExitCode {
             account,
             args,
         }) => return fail(&session::account(&account, &open, &args)),
+        Some(Command::Reserve { require, command }) => {
+            return fail(&session::reserve(&require, &command));
+        }
         Some(command) => command,
         None => return fail(&session::pi(&cli.open)),
     };
@@ -630,7 +647,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
                 )
             );
         }
-        Command::Cli { .. } => unreachable!("handled in main"),
+        Command::Cli { .. } | Command::Reserve { .. } => unreachable!("handled in main"),
         Command::Ci {
             follow,
             issue,

@@ -198,6 +198,7 @@ oms ci --pr 42 --follow --reviewer               # independent review, revisions
 oms machines                                     # registered hosts, remote runs and where their results are
 oms machines --discover                          # devices of your Tailscale network
 oms on lab -- make bench                         # run on a registered host named lab
+oms reserve --require gpus=1 -- python train.py  # here, with a GPU that no other run of OMS gets
 oms storage                                      # inspect remote copies of the code
 oms bench NAME --metric M -- make bench          # records M with the code, compares it with earlier runs
 ```
