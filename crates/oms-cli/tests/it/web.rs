@@ -512,28 +512,45 @@ fn a_connection_that_says_nothing_is_ended_and_one_in_use_is_not() {
 }
 
 #[test]
-fn more_connections_than_places_are_refused_and_others_go_on() {
+fn whoever_has_a_login_gets_in_however_many_come_without() {
     let rig = Rig::new();
     let web = Web::known(&rig);
-    let mut kept = BufReader::new(web.connect());
     let ask = web.request("GET", "/", "", "");
+    let keep = || {
+        let mut io = BufReader::new(web.connect());
+        io.get_mut().write_all(ask.as_bytes()).unwrap();
+        let got = read(&mut io, false);
+        (io, got)
+    };
+    let (mut kept, _) = keep();
+    // They say nothing, or begin a login that never ends.
+    let login = "POST /api/v1/login HTTP/1.1\r\nHost: x\r\nContent-Length: 9\r\n\r\n{";
+    let strangers: Vec<_> = (0..100)
+        .map(|n| {
+            let mut io = web.connect();
+            io.write_all(&login.as_bytes()[..if n % 2 == 0 { 0 } else { login.len() }])
+                .unwrap();
+            io
+        })
+        .collect();
+    let began = Instant::now();
+    for _ in 0..20 {
+        assert_eq!(web.get("/api/v1/nowhere").status, 404);
+    }
+    assert!(began.elapsed() < Duration::from_secs(2));
     kept.get_mut().write_all(ask.as_bytes()).unwrap();
     assert_eq!(read(&mut kept, false).status, 200);
-    let silent: Vec<_> = (0..63).map(|_| web.connect()).collect();
-    let refused = read(&mut BufReader::new(web.connect()), false);
-    assert_eq!(refused.status, 503);
+    let mut first = &strangers[0];
+    assert_eq!(first.read(&mut [0]).unwrap_or(0), 0, "it made room");
+
+    // Those with one are bounded as well.
+    let mut all: Vec<_> = (0..63).map(|_| keep()).collect();
+    assert!(all.iter().all(|(_, got)| got.status == 200));
+    let (_, refused) = keep();
+    assert_eq!((refused.status, refused.kind().as_str()), (503, "busy"));
     assert!(refused.head.contains("retry-after: "), "{}", refused.head);
-    kept.get_mut().write_all(ask.as_bytes()).unwrap();
-    assert_eq!(read(&mut kept, false).status, 200);
-    drop(silent);
-    eventually("the places are free again", || {
-        let mut io = web.connect();
-        io.write_all(ask.as_bytes()).is_ok()
-            && BufReader::new(io)
-                .read_line(&mut String::new())
-                .is_ok_and(|n| n > 0)
-            && web.get("/").status == 200
-    });
+    all.pop();
+    eventually("the place is free again", || keep().1.status == 200);
 }
 
 #[test]

@@ -12,11 +12,12 @@ use hyper_util::rt::TokioIo;
 use oms_core::types::{Failure, FailureKind};
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     io,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard, OnceLock},
     task::{Context, Poll, Waker, ready},
     time::Duration,
 };
@@ -24,7 +25,8 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, UnixListener},
     sync::{OwnedSemaphorePermit, Semaphore},
-    time::{Instant, Sleep, sleep_until, timeout},
+    task::AbortHandle,
+    time::{Instant, Sleep, sleep_until},
 };
 
 /// Every request with its headers, at most.
@@ -34,13 +36,9 @@ const WAITS: Waits = Waits {
     idle: Duration::from_secs(30),
     write: Duration::from_secs(10),
 };
-const CONNECTIONS: usize = 64;
-/// Requests without a session at once, and how long one more waits for a place.
-const STRANGERS: usize = 8;
-const STRANGER_WAIT: Duration = Duration::from_secs(1);
-
-const FULL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\n\
-    Content-Length: 0\r\nConnection: close\r\n\r\n";
+/// Connections with a login, and at each door those that have shown none.
+const KNOWN: usize = 64;
+const STRANGERS: usize = 12;
 
 /// The page, which is in the binary. It holds nothing of the user's.
 const FILES: &[(&str, &str, &str)] = &[
@@ -153,20 +151,27 @@ impl From<Refusal> for Reply {
 
 /// Accepts until the server stops.
 pub async fn serve(server: Arc<Server>, tcp: TcpListener, unix: Option<UnixListener>) {
-    let places = Arc::new(Semaphore::new(CONNECTIONS));
-    let strangers = Arc::new(Semaphore::new(STRANGERS));
+    let known = Arc::new(Semaphore::new(KNOWN));
+    let gate = |door| {
+        Arc::new(Gate {
+            door,
+            known: known.clone(),
+            strangers: Mutex::default(),
+        })
+    };
+    let (local, tailnet) = (gate(Door::Local), gate(Door::Tailnet));
     loop {
         let accepted = tokio::select! {
             got = tcp.accept() => got.and_then(|(io, peer)| {
                 if ours(&io, peer)? {
-                    admit(io, Door::Local, &server, &places, &strangers);
+                    admit(io, &local, &server);
                 }
                 Ok(())
             }),
             got = accept(unix.as_ref()) => got.map(|io| {
                 let me = rustix::process::getuid().as_raw();
                 if io.peer_cred().is_ok_and(|c| c.uid() == 0 || c.uid() == me) {
-                    admit(io, Door::Tailnet, &server, &places, &strangers);
+                    admit(io, &tailnet, &server);
                 }
             }),
         };
@@ -175,6 +180,8 @@ pub async fn serve(server: Arc<Server>, tcp: TcpListener, unix: Option<UnixListe
             eprintln!("oms web: {e}");
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        // However many come at once, each is read before the next ones push it out.
+        tokio::task::yield_now().await;
     }
 }
 
@@ -302,35 +309,55 @@ impl Pace {
     }
 }
 
-fn admit<T>(
-    io: T,
+/// The connections of one door. One that has shown no login makes room for a newer one:
+/// however many come without, whoever has one gets in.
+struct Gate {
     door: Door,
-    server: &Arc<Server>,
-    places: &Arc<Semaphore>,
-    strangers: &Arc<Semaphore>,
-) where
-    T: AsyncRead + AsyncWrite + Unpin + Send + Refuse + 'static,
+    known: Arc<Semaphore>,
+    strangers: Mutex<VecDeque<AbortHandle>>,
+}
+
+impl Gate {
+    fn strangers(&self) -> MutexGuard<'_, VecDeque<AbortHandle>> {
+        self.strangers.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn enter(&self, connection: AbortHandle) {
+        let mut all = self.strangers();
+        all.retain(|c| !c.is_finished());
+        if all.len() == STRANGERS
+            && let Some(oldest) = all.pop_front()
+        {
+            oldest.abort();
+        }
+        all.push_back(connection);
+    }
+    /// The connection that this is called in is that of somebody with a login.
+    fn know(&self) -> Result<OwnedSemaphorePermit, Refusal> {
+        let place = self.known.clone().try_acquire_owned();
+        let place = place.map_err(|_| Refusal::busy("too many connections are open"))?;
+        self.strangers().retain(|c| c.id() != tokio::task::id());
+        Ok(place)
+    }
+}
+
+fn admit<T>(io: T, gate: &Arc<Gate>, server: &Arc<Server>)
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let Ok(place) = places.clone().try_acquire_owned() else {
-        io.refuse();
-        return;
-    };
     let (io, pace) = Paced::new(io, WAITS);
-    let (server, strangers) = (server.clone(), strangers.clone());
-    tokio::spawn(async move {
-        let _place = place;
+    let (mine, server) = (gate.clone(), server.clone());
+    let connection = tokio::spawn(async move {
+        let place = OnceLock::new();
         let service = service_fn(|request| {
             pace.enter(Phase::Busy);
-            let (server, strangers) = (server.clone(), strangers.clone());
-            let turn = Turn {
-                pace: pace.clone(),
-                _stranger: None,
-            };
-            async move { Ok::<_, Infallible>(answer(&server, door, &strangers, turn, request).await) }
+            let turn = Turn(pace.clone());
+            let (server, gate, place) = (&server, &mine, &place);
+            async move { Ok::<_, Infallible>(answer(server, gate, place, turn, request).await) }
         });
         // A client that breaks off or keeps us waiting is no failure of ours.
         let _ = http().serve_connection(TokioIo::new(io), service).await;
     });
+    gate.enter(connection.abort_handle());
 }
 
 fn http() -> http1::Builder {
@@ -340,30 +367,12 @@ fn http() -> http1::Builder {
     http
 }
 
-/// Says that there is no room, without waiting for the client to read it.
-trait Refuse {
-    fn refuse(&self);
-}
-impl Refuse for tokio::net::TcpStream {
-    fn refuse(&self) {
-        let _ = self.try_write(FULL);
-    }
-}
-impl Refuse for tokio::net::UnixStream {
-    fn refuse(&self) {
-        let _ = self.try_write(FULL);
-    }
-}
-
 /// Lasts from a request to the end of its reply, also of one that breaks off.
-struct Turn {
-    pace: Pace,
-    _stranger: Option<OwnedSemaphorePermit>,
-}
+struct Turn(Pace);
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.pace.enter(Phase::Idle);
+        self.0.enter(Phase::Idle);
     }
 }
 
@@ -411,20 +420,18 @@ fn session(server: &Server, door: Door, headers: &HeaderMap) -> Option<String> {
 
 async fn answer(
     server: &Arc<Server>,
-    door: Door,
-    strangers: &Arc<Semaphore>,
-    mut turn: Turn,
+    gate: &Gate,
+    place: &OnceLock<OwnedSemaphorePermit>,
+    turn: Turn,
     request: Request<Incoming>,
 ) -> Response<Sent> {
+    let door = gate.door;
     let session = session(server, door, request.headers());
     let known = session.is_some();
     let posts = api::posts(request.uri().path());
     let reply = async {
-        if !known {
-            let place = strangers.clone().acquire_owned();
-            let place = timeout(STRANGER_WAIT, place).await;
-            let full = "too many requests without a login";
-            turn._stranger = Some(place.map_err(|_| Refusal::busy(full))?.map_err(no_place)?);
+        if known && place.get().is_none() {
+            let _ = place.set(gate.know()?);
         }
         guard(server, door, request.headers(), request.uri())?;
         api::route(server, door, session, request).await
@@ -440,8 +447,8 @@ async fn answer(
         let allowed = HeaderValue::from_static(if posts { "POST" } else { "GET, HEAD" });
         reply.headers_mut().insert(header::ALLOW, allowed);
     }
-    if !known {
-        // It holds one of few places.
+    if place.get().is_none() || !known {
+        // It would keep a place from others.
         let close = HeaderValue::from_static("close");
         reply.headers_mut().insert(header::CONNECTION, close);
     }
@@ -626,7 +633,10 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Paced<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt, duplex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt, duplex},
+        time::timeout,
+    };
 
     /// A connection that answers every request with `size` bytes, and its client.
     fn client(waits: Waits, size: usize) -> tokio::io::DuplexStream {
@@ -635,10 +645,7 @@ mod tests {
         tokio::spawn(async move {
             let service = service_fn(|_: Request<Incoming>| {
                 pace.enter(Phase::Busy);
-                let turn = Turn {
-                    pace: pace.clone(),
-                    _stranger: None,
-                };
+                let turn = Turn(pace.clone());
                 let out = Out::Text(vec![b'x'; size].into());
                 async { Ok::<_, Infallible>(Response::new(Sent { out, _turn: turn })) }
             });
