@@ -244,6 +244,38 @@ fn local_pruning_and_recovery_leave_remote_jobs_alone() {
     assert!(store.scan_orphans(|_| {}).unwrap().is_empty());
     store.prune(0);
     assert!(store.load("m1").is_ok() && store.load("m2").is_ok());
+
+    // Restoring only the embedded observation to a different run must
+    // neither supply a foreign result nor let a refresh erase the conflict.
+    run.remote = store.load("m2").unwrap().remote;
+    let wrong = serde_json::to_string(&run).unwrap();
+    store.put("m1", "run.json", &wrong).unwrap();
+    assert!(load(&store, "m1").is_err());
+    assert_eq!(records(&store).len(), 1);
+    assert!(save(&store, &job("m1", Progress::Ended(1))).is_err());
+    assert_eq!(
+        std::fs::read_to_string(store.dir("m1").join("run.json")).unwrap(),
+        wrong
+    );
+    assert_eq!(moves(&store, "m1"), [Running]);
+    // Only a dropped record allows a read receipt to stand on its own.
+    std::fs::write(store.remote().join("m1.read"), "lab p").unwrap();
+    let done = || storage::done(&store, &records(&store), "lab", |p| p == "p");
+    assert!(forget(&store, "m1").is_err());
+    assert_eq!(
+        std::fs::read_to_string(store.remote().join("m1.read")).unwrap(),
+        "lab p"
+    );
+    assert!(done().is_empty());
+    std::fs::remove_file(store.dir("m1").join("run.json")).unwrap();
+    assert!(done().is_empty());
+    // A stale refresh must not reinitialize a damaged directory without
+    // the original request root, stop flag, or history of allocations.
+    assert!(save(&store, &job("m1", Progress::Running)).is_err());
+    assert!(!store.dir("m1").join("run.json").exists());
+    assert!(records::scan(&store, true).is_err());
+    std::fs::remove_dir_all(store.dir("m1")).unwrap();
+    assert_eq!(done(), "m1");
 }
 
 #[test]

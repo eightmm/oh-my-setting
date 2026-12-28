@@ -633,6 +633,61 @@ warm-ups. `prior_lookups` and `after_jump` count calls to a stubbed recall
 RPC before and after a real branch jump and `session_tree` event. Checked
 that only one new offer appeared. No user notes, model or network.
 
+## Reading run pages
+
+[Identity](run-identity.csv) uses three temporary homes per build with
+`scripts/route-bench.py`'s fixture. Finish one `true` job. Copy its record
+under a second ID, then substitute a third ID inside it, truncate to 100
+bytes, finally supply the second ID. In each state check `--json agents`,
+`result ID --json`, recovery stderr and both files. Reference release vs
+candidate debug, correctness only. No live service.
+
+[Page results](scan-pages.csv) and [file calls](scan-files.csv) use two
+`oms serve` release processes sharing a fresh fixture. After initialization
+replace the job with `n` completed records, ascending 16-digit hex IDs with
+`r` prefix, timestamps cycling over 17 seconds, 1,024 ASCII summary bytes,
+every sixth row in another session. Alternate `agent.list` limit 50; check
+all IDs against the expected order, both replies against one another.
+`page` and `session` repeat 0 is warm-up, then 1–20. Other cases are single
+functional controls. Standard `route-bench.py` timing and `/proc` samples.
+A separate `strace -f -yy` run counts the named syscalls between RPCs;
+`records` is `openat` lines naming `run.json`. No provider calls.
+
+[Hub and the page reader](hub-groups.jsonl) repeats the Hub experiment
+below with only the core changed, in order old/new at 10,000, new/old at
+200 and old/new at 1,000. `build` is the shared Pi source, `controller` the
+core. The 42 phase rows retain the nonzero closed-window output. `bytes`
+counts all core stdout, not only list replies. `coreTicks` are 10 ms,
+`nodeUs` microseconds, RSS end samples in KiB; `reads` and `chars` are
+process `syscr` and `rchar`, not physical disk or open counts.
+
+[Remote identity](remote-identity.jsonl) runs real binaries with the
+repository's fake SSH and Slurm scripts inside `bwrap --unshare-all`.
+Release `d00827bf819a` / `24496ea6077e`, debug `cac6f21937f7`. Two rounds
+in opposite orders. Start one two-minute fake job, GPU limit zero, two
+jobs allowed. Count only the second command: same, different, wrong outer
+or nested ID, truncated file, missing file with directory kept, restored
+file, or wrong outer ID with `--again`. `untouched` compares the first
+record byte for byte. A legitimate second job can refresh the first job's
+scheduler observation: we checked both IDs, job number, command and no
+cancellation in that case. A preliminary trial stopped on that refresh;
+its three duplicate rows are not part of this matrix. No real job or SSH.
+
+[Publication failures](remote-publication.jsonl) use the same offline
+fixture with debug builds `cac6f21937f7` and `26071517def4`. Inject ENOSPC
+at `fdatasync` with strace for the initial event and then, in a new fixture,
+for the temporary record. Check that the one injection hit the intended
+file, no first `sbatch` ran, then submit a different job without injection.
+Reverse build order on the second pass. [Retention controls](remote-retained.jsonl)
+repeat the 48 identity cases above with the new debug build.
+
+[Exclusive rename errors](rename-injected.jsonl): two repetitions each of
+six injected `renameat2` errors on `26071517def4` and `afa34f800ce5` in the
+same networkless fake Slurm fixture. Check the only injected call is the
+staged directory's `RENAME_NOREPLACE`; `submitted` requires both `sbatch`
+and release, `duplicate` is null if the first command never started. Retry
+the same job after each successful submission, with no fault injected.
+
 ## Hub refresh under activity
 
 [Hub notices](hub-notices.jsonl) and [list syscalls](hub-files.jsonl).
@@ -964,6 +1019,33 @@ time only `usage.summary` and compare the complete request with an independent
 `reported_write` and `outside` are written and outside both caches for the
 indicated part. The retry is a subset, not a further charge. Missing and
 impossible write counts must stay unknown without losing valid input or reads.
+
+[Admission and remote clock checks](replay-clocks.jsonl) compare release
+`d8fff23a2fd7` and debug `598b491cd9ae` on 14 additional synthetic roots.
+Repeat with the first row in the archive. `observed`: wall milliseconds,
+local execution seconds, remote execution seconds, worker count, conflicting
+receipts, damaged receipts. `front` and `tail` vary the tag position of a
+malformed local run with a remote action. Both must leave the real remote
+row intact. The CLI and `usage.summary` were compared for each root.
+
+[Local clocks](local-clocks.jsonl) compare release `d00827bf819a` and
+debug `4793af414fc6` with 13 synthetic request roots in `runs.jsonl`, then
+only in `runs.jsonl.1`. Each row compares CLI and RPC. `observed` and
+`correct` positions: queue seconds, execution seconds, missing local phase
+count (new), job execution seconds, missing job execution count, wall ms.
+Decimal strings avoid rounding. Cases include absent starts, starts before
+creation or after completion, negative or reversed clocks, no runs, true
+zeros, partial sums, overlaps, and second totals beyond uint64 or wall ms
+beyond int64. A known wall uses creation and finish, not dispatch.
+
+[Pending totals](pending-overflow.jsonl) use debug cores with the same
+20-token limit, five places, fake Codex and fresh `route-bench.py` homes.
+For M = 2⁶⁴−1 the inputs are [0,0], [missing,missing], [2,missing,3],
+[M−2,2], [M−2,3], [M,2,1], [missing,M,10], [M,1,4] with the first
+resolved by a 5+2 attempt, and [M,1] replayed identically. Both orders
+with and without the first row in the archive. `pending` is a decimal
+string or null to avoid JS rounding. Check `usage.summary` against
+`status --usage --request ID --json`, then try one start per case.
 
 [Admission replays](admission-replay.jsonl): `43d6d48d190b` (same Rust
 sources as #1229) and `88b3399ee860`. Six alternating debug pairs, one

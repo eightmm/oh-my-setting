@@ -1019,6 +1019,27 @@ fn unreadable_records_are_reported_without_blocking_other_dead_workers() {
     let mut c = rig.serve();
     assert_eq!(listed(&mut c).len(), 7);
     assert_eq!(store.load(&id).unwrap().status, RunStatus::Cancelled);
+
+    // A complete record copied to the wrong directory is still unreadable.
+    let other = store.new_id().unwrap();
+    let text = read(&id);
+    fs::write(file(&other), &text).unwrap();
+    let out = rig.cli(&["--json", "agents"]);
+    assert!(out.status.success());
+    let said = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        said.contains(&format!("cannot recover run {other}:")),
+        "{said}"
+    );
+    assert!(said.contains("it is of another run"), "{said}");
+    assert_eq!(
+        serde_json::from_slice::<Vec<Value>>(&out.stdout)
+            .unwrap()
+            .len(),
+        7
+    );
+    assert_eq!(read(&other), text);
+    assert_eq!(read(&id), text);
     assert!(rig.model_calls().is_empty());
 }
 

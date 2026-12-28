@@ -422,8 +422,9 @@ pub struct Summary {
     retry: Tokens,
     main_and_workers: Tokens,
     compaction: Tokens,
-    queue_sum_secs: i64,
-    execution_sum_secs: i64,
+    queue_sum_secs: Option<u64>,
+    execution_sum_secs: Option<u64>,
+    local_missing_phases: usize,
     /// Wall clock extent of the retained rows. Parallel time counts once.
     wall_ms: Option<i64>,
     /// Actual worker admissions, including in-flight runs where a request
@@ -432,6 +433,8 @@ pub struct Summary {
     admitted_retries: usize,
     /// Only admissions still awaiting attempt or end records. Never included in usage.
     pending_estimated_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pending_estimates_overflow: bool,
     pending_without_estimate: usize,
     #[serde(skip)]
     first_ms: Option<i64>,
@@ -565,6 +568,8 @@ pub(super) fn collect(
     let mut attempts = HashMap::new();
     let mut admissions = HashMap::new();
     let mut begin = i64::MAX;
+    // Keep the admission clock independent of what can be reported.
+    let mut wall_known = true;
     let mut conflicting_receipts = false;
     let mut damaged_receipts = false;
     let mut damage = |bytes: &[u8]| roots(bytes, &mut |id| damaged_receipts |= id == root);
@@ -619,11 +624,15 @@ pub(super) fn collect(
                     created,
                     estimated_tokens,
                 }) if request_root == root => {
-                    begin = begin.min(created.saturating_mul(1000));
-                    conflicting_receipts |= conflicts(
+                    if conflicts(
                         admissions.entry((id, number)),
                         Some((created, estimated_tokens)),
-                    );
+                    ) {
+                        conflicting_receipts = true;
+                    } else {
+                        wall_known &= created >= 0 && created.checked_mul(1000).is_some();
+                        begin = begin.min(created.saturating_mul(1000));
+                    }
                 }
                 Some(Row::Attempt {
                     request_root,
@@ -662,11 +671,13 @@ pub(super) fn collect(
     );
     let (remote_observed_gpu_seconds, remote_observed_tasks_missing_gpu_seconds) =
         measured(observed.values().copied());
-    let jobs = runs
-        .values()
-        .filter_map(|(r, _)| (r.action == Action::Job).then_some(r));
+    let local = runs.values().map(|(r, _)| r);
+    let (queue_sum_secs, local_missing_phases) =
+        measured(local.clone().map(|r| Some(r.phases()?.0 as u64)));
+    let execution = |r: &super::Ran| Some(r.phases()?.1 as u64);
+    let (execution_sum_secs, _) = measured(local.clone().map(execution));
     let (job_execution_seconds, jobs_missing_execution_seconds) =
-        measured(jobs.map(|r| r.finished.checked_sub(r.started?)?.try_into().ok()));
+        measured(local.filter(|r| r.action == Action::Job).map(execution));
     let (pi_total_tokens, pi_missing_totals) = measured(turns.values().map(|t| t.pi_total));
     let mut summary = Summary {
         request_root: root.into(),
@@ -693,10 +704,14 @@ pub(super) fn collect(
         remote_missing_execution_seconds,
         job_execution_seconds,
         jobs_missing_execution_seconds,
+        queue_sum_secs,
+        execution_sum_secs,
+        local_missing_phases,
         attempts: attempts.len(),
         ..Summary::default()
     };
-    let mut end = 0;
+    // An admission at epoch zero does not prove a finish at epoch zero.
+    let mut end = i64::MIN;
     let unique_first = turns
         .values()
         .filter(|t| t.initial == Some(true))
@@ -704,6 +719,7 @@ pub(super) fn collect(
         .count()
         == 1;
     for t in turns.values() {
+        wall_known &= t.started_ms > 0 && t.started_ms <= t.finished_ms;
         begin = begin.min(t.started_ms);
         end = end.max(t.finished_ms);
         if t.compaction {
@@ -733,8 +749,13 @@ pub(super) fn collect(
             && !runs.contains_key(id)
         {
             if let Some(n) = estimate {
-                let total = summary.pending_estimated_tokens.get_or_insert(0);
-                *total = total.saturating_add(*n);
+                if !summary.pending_estimates_overflow {
+                    summary.pending_estimated_tokens = summary
+                        .pending_estimated_tokens
+                        .unwrap_or(0)
+                        .checked_add(*n);
+                    summary.pending_estimates_overflow = summary.pending_estimated_tokens.is_none();
+                }
             } else {
                 summary.pending_without_estimate += 1;
             }
@@ -778,18 +799,13 @@ pub(super) fn collect(
     for (id, (r, subtotal)) in runs {
         // A terminal row may outlast the attempt and admission. Its start
         // proves one worker, not how many providers ran or retried.
-        if r.started.is_some() && !matches!(r.action, Action::Job | Action::Remote) {
+        if r.started.is_some() && r.action != Action::Job {
             summary.admitted.insert(id);
         }
+        wall_known &=
+            r.created >= 0 && r.created <= r.finished && r.finished.checked_mul(1000).is_some();
         begin = begin.min(r.created.saturating_mul(1000));
         end = end.max(r.finished.saturating_mul(1000));
-        let start = r.started.unwrap_or(r.finished);
-        summary.queue_sum_secs = summary
-            .queue_sum_secs
-            .saturating_add(start.saturating_sub(r.created).max(0));
-        summary.execution_sum_secs = summary
-            .execution_sum_secs
-            .saturating_add(r.finished.saturating_sub(start).max(0));
         summary.cancellations += usize::from(r.status == RunStatus::Cancelled);
         if r.action == Action::Job {
             summary.jobs += 1;
@@ -824,7 +840,7 @@ pub(super) fn collect(
     }
     summary.admitted_workers = summary.admitted.len();
     summary.first_ms = (begin != i64::MAX).then_some(begin);
-    summary.wall_ms = (begin <= end).then(|| end.saturating_sub(begin));
+    summary.wall_ms = (wall_known && begin <= end).then(|| end - begin);
     Ok(summary)
 }
 
@@ -891,6 +907,11 @@ impl Summary {
         } else {
             ""
         };
+        let estimates = if self.pending_estimates_overflow {
+            " Pending estimates overflowed: sum unknown, any configured token limit is exhausted."
+        } else {
+            ""
+        };
         let unsettled = self
             .unsettled_attempts
             .as_ref()
@@ -919,7 +940,7 @@ impl Summary {
             )
         };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}.{missing}{unsettled}{refused}{remote}{endpoints}{gap}{damage}{conflict}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}.{missing}{unsettled}{refused}{remote}{endpoints}{gap}{damage}{conflict}{estimates}",
             self.request_root,
             self.turns,
             self.workers,
@@ -945,6 +966,9 @@ impl Summary {
                 .retries
                 .map(|n| n.saturating_sub(self.admitted_retries as u64)),
             tokens: limits.tokens.map(|n| {
+                if self.pending_estimates_overflow {
+                    return 0;
+                }
                 n.saturating_sub(self.tokens)
                     .saturating_sub(self.pending_estimated_tokens.unwrap_or_default())
             }),

@@ -577,6 +577,12 @@ If retained copies disagree, `conflicting_receipts` is true. Read these as
 necessarily the correct one. No new budgeted worker starts on that request. This is
 separate from rotation, terminal corrections and scheduler updates.
 
+`pending_estimated_tokens` sums the known estimates of outstanding starts.
+`pending_without_estimate` counts reservations without one. No known estimate
+or a sum too large to represent gives `null`. Only in the latter case is
+`pending_estimates_overflow: true` present, and any configured request token
+limit has no room for new starts. Neither estimate is a measured charge.
+
 `damaged_receipts` means a retained row named this request but could not
 be read. This can happen after an interrupted write or when another core
 wrote a newer format. The figures exclude that row. New budgeted starts
@@ -593,8 +599,17 @@ the attempts. The two are never added. If neither covers the other, the
 request shows unknown input, output and cache counts for that worker;
 admission keeps the larger observed count on each side. This doesn't
 rewrite the run or reconstruct attempts that never reached the ledger.
-The wall time spans retained local events. Queue and execution times sum across
-parallel runs with one-second resolution. `job_execution_seconds` is the subset
+The wall time spans retained local events. An admission alone gives no
+finish time. Only the first retained admission for each attempt can set the
+start of this span. A remote action in a local run receipt marks the request
+damaged, not a second measurement of the remote job. Missing start times need not
+hide the interval from creation to finish. Reversed or unrepresentable
+endpoints withhold wall time. Queue and execution times sum across
+parallel runs with one-second resolution. `queue_sum_secs` and
+`execution_sum_secs` count only runs with an observed start between creation
+and finish. `local_missing_phases` counts the rest, including runs refused
+before starting. Each sum is null without any readings or on overflow;
+a measured zero is still zero. `job_execution_seconds` is the subset
 of `execution_sum_secs` spent in background commands, including waits, not CPU
 time. `jobs_missing_execution_seconds` counts missing readings. The time spent
 integrating code within a turn is not measured separately.
