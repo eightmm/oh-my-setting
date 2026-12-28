@@ -1371,6 +1371,31 @@ A separate one-pass Korean check (`--cases v01,v03,v04 --repeats 1`) passed
 settled in 18.69, 51.38 and 44.07 seconds respectively. No arm launched a
 worker. This did not establish independent mid-task delegation.
 
+### Workstation contention (2026-12-28)
+
+A separate local run with source `d00827bf819a` found CUDA 13.2.78 outside
+PATH after another workload ended. It does not change the default gate's
+SKIP. All [eight kernel reports](evidence/workstation-kernels.jsonl) passed
+the CPU reference at the two fixture sizes: 56,164,354 values, no missing,
+NaN or infinite results. The hashes cover the program, inputs and reports,
+not a dump of the raw output buffers. No Slurm GPU was used.
+
+[24 batches](evidence/workstation-streams.jsonl), 90/90 correct streamed
+answers from loopback `qwen4`, at most four requests at a time. The 45
+requests with added CUDA work completed within its measured interval.
+At eight requests, [median batch throughput](evidence/workstation-load.csv)
+fell from 1,030 to 984 generated tokens/s and p95 completion from batch
+start rose from 720 to 738 ms. The two-request case went the other way.
+Three repeats per condition; no change to the cap. Sparse load samples
+missed even active requests. Zero observed queue or OOM is not a bound.
+
+These direct calls bypassed routing. A separate Pi 1.10.0 `fast` local-only
+ask in a temporary HOME picked and reported `local/qwen4` without a named
+model. The observer mistook the list of missed choices for a count of
+starts and stopped after success, before grading the answer. Another CUDA
+process was present at the next preflight, so the pressure test stopped
+before sending requests. No claim of automatic rerouting or recovery.
+
 ### What compaction removes
 
 On two private session copies, the change in `7415d69ee` preserved the text

@@ -1124,6 +1124,29 @@ controller RSS; sweep elapsed time includes the Python client.
 [Restart guard](paging-integrated.jsonl) repeats the page and sweep pairs
 with `c7e57d2d4277`, including the first-admission changes in #1201.
 
+[Workstation kernels](workstation-kernels.jsonl): `tests/fixtures/compute`
+in a scratch copy, `PARTS=4 bash run.sh prepare` with 1048576 and 33554432
+values. `nvcc -std=c++17 -O3 -arch=sm_120`, toolkit include and library
+paths supplied. Run `gpu.cu`'s binary directly for all four workloads and
+both profiles. `report_sha256` is of each original JSON file before parsing
+and adding provenance. The prepared input and raw dataset were rehashed.
+
+[Direct streams](workstation-streams.jsonl) and [quantiles](workstation-load.csv):
+local vLLM, three repeats of 1/2/4/8 requests, client concurrency capped at
+four. Idle at entry, one inference process, >12,000 MiB free, KV under 10%.
+Extra load: repeatedly increment 2^22 floats with a synchronized CUDA kernel
+for 1.75 s and compare the last value with the iteration count. Reverse
+condition order on repeat two. Temperature 0, no thinking requested, 96
+token limit, check integers 1 through 32 and the streamed model ID. For
+every CUDA row `launch_bound_us + 1000 * end_ms < cuda_us`; the bound
+includes process startup before the kernel. `wait_ms` and `end_ms` start
+at batch dispatch; `ttft_ms` starts at client request and ends at first
+content or reasoning. Rate is generated tokens per second across the batch,
+including sampling. Median and nearest-rank p95; with three rates p95 is
+the maximum. `load` is running, waiting and KV fraction sampled before,
+once near dispatch and after. Not a continuous trace. No request text,
+model outputs, GPU identifier or timestamps retained in the published rows.
+
 [Scheduler pressure](scheduler-pressure.jsonl) repeats and extends the
 conditions below on `ec2726313b78` and `dc8293c5a128`. Seven repetitions of
 25 conditions per build plus named and local-only timeouts. The `same_without_pid`
