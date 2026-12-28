@@ -432,6 +432,8 @@ pub struct Summary {
     admitted_retries: usize,
     /// Only admissions still awaiting attempt or end records. Never included in usage.
     pending_estimated_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pending_estimates_overflow: bool,
     pending_without_estimate: usize,
     #[serde(skip)]
     first_ms: Option<i64>,
@@ -733,8 +735,13 @@ pub(super) fn collect(
             && !runs.contains_key(id)
         {
             if let Some(n) = estimate {
-                let total = summary.pending_estimated_tokens.get_or_insert(0);
-                *total = total.saturating_add(*n);
+                if !summary.pending_estimates_overflow {
+                    summary.pending_estimated_tokens = summary
+                        .pending_estimated_tokens
+                        .unwrap_or(0)
+                        .checked_add(*n);
+                    summary.pending_estimates_overflow = summary.pending_estimated_tokens.is_none();
+                }
             } else {
                 summary.pending_without_estimate += 1;
             }
@@ -891,6 +898,11 @@ impl Summary {
         } else {
             ""
         };
+        let estimates = if self.pending_estimates_overflow {
+            " Pending estimates overflowed: sum unknown, any configured token limit is exhausted."
+        } else {
+            ""
+        };
         let unsettled = self
             .unsettled_attempts
             .as_ref()
@@ -909,7 +921,7 @@ impl Summary {
             )
         };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{unsettled}{refused}{remote}{endpoints}{gap}{damage}{conflict}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{unsettled}{refused}{remote}{endpoints}{gap}{damage}{conflict}{estimates}",
             self.request_root,
             self.turns,
             self.workers,
@@ -936,6 +948,9 @@ impl Summary {
                 .retries
                 .map(|n| n.saturating_sub(self.admitted_retries as u64)),
             tokens: limits.tokens.map(|n| {
+                if self.pending_estimates_overflow {
+                    return 0;
+                }
                 n.saturating_sub(self.tokens)
                     .saturating_sub(self.pending_estimated_tokens.unwrap_or_default())
             }),

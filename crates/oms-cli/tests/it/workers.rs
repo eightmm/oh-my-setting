@@ -1030,6 +1030,25 @@ fn replaying_an_admission_cannot_return_its_estimate() {
     assert_eq!(damaged["pending_estimated_tokens"], 20);
     assert_eq!(damaged["admitted_workers"], 1);
     assert_eq!(damaged["admitted_retries"], 0);
+
+    // A displayed sum at the limit is different from a sum that did not
+    // fit. Neither overflow nor another small estimate grants new room.
+    let mut second = admission.clone();
+    second["id"] = json!("r123456789abcdef1");
+    second["estimated_tokens"] = json!(u64::MAX - 20);
+    rig.put(ledger, &format!("{second}\n"));
+    assert_eq!(report(&mut c)["pending_estimated_tokens"], u64::MAX);
+    let mut third = cheaper.clone();
+    third["id"] = json!("r123456789abcdef2");
+    rig.put(ledger, &format!("{second}\n{third}\n"));
+    let over = report(&mut c);
+    assert_eq!(over["pending_estimated_tokens"], Value::Null);
+    assert_eq!(over["pending_estimates_overflow"], true);
+    assert_eq!(over["pending_without_estimate"], 0);
+    assert_eq!(over["admitted_workers"], 3);
+    let denied = c.finish("no refund", json!({"request_root":root,"provider":"codex"}));
+    assert_eq!(denied["error"]["kind"], "limit_reached", "{denied}");
+    assert!(rig.model_calls().is_empty());
 }
 
 #[test]
