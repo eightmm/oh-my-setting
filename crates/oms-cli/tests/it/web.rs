@@ -3,7 +3,7 @@ use crate::remote;
 use crate::rig::*;
 use oms_core::{
     store::Store,
-    types::{Action, Mode, ProcessId, RunRecord, RunStatus},
+    types::{Action, Mode, ProcessId, RunRecord, RunStatus, Verdict},
 };
 use serde_json::{Value, json};
 use std::{
@@ -1319,7 +1319,7 @@ fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
 
     // A patch is judged in a terminal, long after its run has ended.
     std::thread::sleep(Duration::from_millis(1500));
-    new.verdict = Some(oms_core::types::Verdict::Rejected);
+    new.verdict = Some(Verdict::Rejected);
     save(&store, &new);
     let began = Instant::now();
     let (id, _, data) = page.next();
@@ -1331,7 +1331,7 @@ fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
     // While nobody looks: a verdict from another process, and a run that is dropped.
     drop(page);
     std::thread::sleep(Duration::from_millis(2500));
-    old.verdict = Some(oms_core::types::Verdict::Accepted);
+    old.verdict = Some(Verdict::Accepted);
     save(&store, &old);
     fs::remove_dir_all(store.dir("r2")).unwrap();
     let mut page = Page::open(&web, "", Some(&id));
@@ -1364,6 +1364,35 @@ fn a_page_hears_of_changes_and_goes_on_where_it_broke_off() {
     ] {
         let (_, name, data) = Page::open(&web, "", Some(&unknown)).next();
         assert_eq!((name.as_str(), data), ("reset", json!({})), "{unknown}");
+    }
+}
+
+#[test]
+fn of_very_many_runs_a_page_hears_soon_of_those_that_changed_last() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    for n in 0..2005 {
+        let id = format!("r{n:04}");
+        fs::create_dir_all(store.dir(&id)).unwrap();
+        let run = record(&rig, &id, 50, RunStatus::Succeeded);
+        let text = serde_json::to_string(&run).unwrap();
+        fs::write(store.dir(&id).join("run.json"), text).unwrap();
+    }
+    let web = Web::known(&rig);
+    let mut page = first_page(&web, "");
+    // Every ten seconds it looks at all of them; one of these is far from that.
+    for (n, verdict) in [Verdict::Rejected, Verdict::Accepted, Verdict::Rejected]
+        .into_iter()
+        .enumerate()
+    {
+        std::thread::sleep(Duration::from_millis(2500));
+        let mut run = store.load(&format!("r200{n}")).unwrap();
+        run.verdict = Some(verdict);
+        store.save(&run).unwrap();
+        let began = Instant::now();
+        assert_eq!(page.next().2["id"], run.id);
+        let took = began.elapsed();
+        assert!(took < Duration::from_millis(2500), "{took:?}");
     }
 }
 
@@ -1904,11 +1933,11 @@ fn a_verdict_is_given_once_and_replaces_none() {
     );
     assert_eq!(judge("r1", "accepted").refused(), taken());
     let kept = |id: &str| store.load(id).unwrap().verdict;
-    assert_eq!(kept("r1"), Some(oms_core::types::Verdict::Rejected));
+    assert_eq!(kept("r1"), Some(Verdict::Rejected));
 
     // Decided by others since the page was drawn: replaced by a newer run, or applied.
     let mut run = record(&rig, "r2", 5, RunStatus::Succeeded);
-    run.verdict = Some(oms_core::types::Verdict::Superseded);
+    run.verdict = Some(Verdict::Superseded);
     save(&store, &run);
     assert_eq!(judge("r2", "rejected").refused(), taken());
     assert_eq!(kept("r2"), run.verdict);
@@ -2226,14 +2255,14 @@ fn a_patch_that_is_not_there_to_apply_is_refused_in_the_words_of_the_core() {
         assert_eq!((status, kind.as_str()), (409, "refused"));
         why
     };
-    let replaced = as_if(&|run| run.verdict = Some(oms_core::types::Verdict::Superseded));
+    let replaced = as_if(&|run| run.verdict = Some(Verdict::Superseded));
     assert_eq!(
         replaced,
         "a newer run replaced this patch, open its diff instead"
     );
     // The page was open while the user decided elsewhere.
     for decided in [
-        as_if(&|run| run.verdict = Some(oms_core::types::Verdict::Rejected)),
+        as_if(&|run| run.verdict = Some(Verdict::Rejected)),
         as_if(&|run| run.applied_at = Some(1)),
     ] {
         assert_eq!(decided, "the run already has a decision");

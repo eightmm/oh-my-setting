@@ -64,3 +64,15 @@
 {"bin": "final-plain", "case": "1000r/100p", "args": ["projects"], "n": 15, "p50": 15.98, "p95": 21.15, "max": 21.15, "cpu_p50": 15.84, "exit": 0, "bytes": 4480, "calls": {"tmux": 1}, "load": 2.7734375}
 {"bin": "final-plain", "case": "10000r/30p", "args": ["projects"], "n": 15, "p50": 85.73, "p95": 90.13, "max": 90.13, "cpu_p50": 85.62, "exit": 0, "bytes": 1360, "calls": {"tmux": 1}, "load": 2.7734375}
 {"bin": "final-plain", "case": "10000r/100p", "args": ["projects"], "n": 15, "p50": 90.0, "p95": 101.23, "max": 101.23, "cpu_p50": 89.8, "exit": 0, "bytes": 4580, "calls": {"tmux": 1}, "load": 2.7734375}
+{"bin": "main", "case": "empty", "args": ["--version"], "n": 3, "peak_rss_kib": [5552, 5796, 5864]}
+{"bin": "main", "case": "empty", "args": ["machines"], "n": 3, "peak_rss_kib": [9320, 9420, 9580]}
+{"bin": "main", "case": "empty", "args": ["projects"], "n": 3, "peak_rss_kib": [8636, 8700, 8852]}
+{"bin": "main", "case": "empty", "args": ["agents"], "n": 3, "peak_rss_kib": [9220, 9256, 9328]}
+{"bin": "final-plain", "case": "empty", "args": ["--version"], "n": 3, "peak_rss_kib": [5360, 5400, 5524]}
+{"bin": "final-plain", "case": "empty", "args": ["machines"], "n": 3, "peak_rss_kib": [8580, 8752, 8844]}
+{"bin": "final-plain", "case": "empty", "args": ["projects"], "n": 3, "peak_rss_kib": [7940, 7984, 8168]}
+{"bin": "final-plain", "case": "empty", "args": ["agents"], "n": 3, "peak_rss_kib": [8140, 8420, 8584]}
+{"bin": "final-web", "case": "empty", "args": ["--version"], "n": 3, "peak_rss_kib": [5868, 6144, 6308]}
+{"bin": "final-web", "case": "empty", "args": ["machines"], "n": 3, "peak_rss_kib": [9388, 9532, 9616]}
+{"bin": "final-web", "case": "empty", "args": ["projects"], "n": 3, "peak_rss_kib": [8508, 8828, 9020]}
+{"bin": "final-web", "case": "empty", "args": ["agents"], "n": 3, "peak_rss_kib": [8752, 9060, 9296]}
