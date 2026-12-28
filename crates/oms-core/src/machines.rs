@@ -1,5 +1,6 @@
 //! The computers the user registered, and what is known of them without asking
-//! them: Tailscale's word, and how the last connection went. Nothing here connects.
+//! them: Tailscale's word, and how the last connection went. Only explicit `ping`
+//! sends packets to a peer; it does not open an SSH connection.
 use crate::{
     cache, cluster,
     config::{Config, Machine, Project, Role, Scheduler, Submit},
@@ -174,7 +175,9 @@ impl Device {
             last_seen: text(peer.last_seen).filter(|t| t.as_str() > "0002"),
             local,
             foreign: !tagged && me.is_some() && peer.user.is_some() && peer.user != me,
-            owned: !tagged && me.is_some_and(|id| id != 0 && Some(id) == peer.user),
+            owned: !tagged
+                && peer.sharee_node != Some(true)
+                && me.is_some_and(|id| id != 0 && Some(id) == peer.user),
         }
     }
     /// The name to show, and to connect to where MagicDNS works.
@@ -217,7 +220,7 @@ pub struct Tailnet {
 }
 
 impl Tailnet {
-    fn new(answer: Answer) -> Self {
+    fn new(answer: Answer, for_ping: bool) -> Self {
         // A computer with a tag belongs to no user, and then nobody can tell whose a
         // device is.
         let me = answer.own.as_ref();
@@ -228,7 +231,8 @@ impl Tailnet {
             .peer
             .into_iter()
             .flat_map(BTreeMap::into_values)
-            .partition(|p| p.sharee_node == Some(true));
+            // A hidden peer can still make a name or address ambiguous.
+            .partition(|p| !for_ping && p.sharee_node == Some(true));
         let peers = peers.into_iter().map(|p| Device::new(p, me, false));
         let mut devices: Vec<_> = own.chain(peers).take(MOST_DEVICES).collect();
         devices.sort_by(|a, b| (!a.local, a.name()).cmp(&(!b.local, b.name())));
@@ -271,7 +275,7 @@ impl Tailnet {
 }
 
 /// Asks the local Tailscale. Nothing is sent to any other device.
-async fn tailnet() -> Result<Tailnet> {
+async fn tailnet(for_ping: bool) -> Result<Tailnet> {
     let (code, out, err) = process::capture(Spec {
         program: "tailscale".into(),
         args: ["status", "--json"].map(Into::into).into(),
@@ -289,7 +293,7 @@ async fn tailnet() -> Result<Tailnet> {
     }
     let answer: Answer = serde_json::from_str(&out)
         .map_err(|_| Failure::new(FailureKind::MalformedOutput, "unknown answer"))?;
-    Ok(Tailnet::new(answer))
+    Ok(Tailnet::new(answer, for_ping))
 }
 
 /// The network as Tailscale last told it, and why it tells nothing now. A failure is
@@ -305,7 +309,7 @@ pub struct Heard {
 pub async fn network(store: &Store, now: bool) -> Result<Heard> {
     let fresh = |_: &Heard, age| age < FRESH;
     let reading = cache::shared(store, "tailnet", now, fresh, async |last| {
-        Ok(match tailnet().await {
+        Ok(match tailnet(false).await {
             Ok(net) => Heard {
                 net: Some(net),
                 at: Some(crate::now()),
@@ -362,7 +366,7 @@ pub struct Pinged {
 /// Pings one device of the user's network, by the name that discovery shows. Nothing
 /// is logged in to or changed.
 pub async fn ping(wanted: &str) -> Result<Pinged> {
-    let net = tailnet().await?;
+    let net = tailnet(true).await?;
     if net.backend != "Running" || net.devices.len() >= MOST_DEVICES {
         return Err(Failure::invalid(
             "Tailscale does not answer or is not connected",
@@ -1069,7 +1073,7 @@ mod tests {
               "c":{"DNSName":"mute.tail.example.","Online":false,"LastSeen":"0001-01-01T00:00:00Z"},
               "d":{"DNSName":"twin.one.example.","Online":true},
               "e":{"DNSName":"twin.two.example.","Online":true}}}"#;
-        let mut net = Tailnet::new(serde_json::from_str(text).unwrap());
+        let mut net = Tailnet::new(serde_json::from_str(text).unwrap(), false);
         assert_eq!(net.sees("desk", None), Net::Local);
         assert_eq!(net.sees("LAB.tail.example", None), Net::Online);
         assert_eq!(net.sees("100.64.0.2", None), Net::Online);
@@ -1088,7 +1092,7 @@ mod tests {
         assert_eq!(net.sees("lab", None), Net::Unavailable);
         // As it answers before the first login.
         let out = r#"{"BackendState":"NeedsLogin","Self":{"DNSName":"","TailscaleIPs":null},"Peer":null}"#;
-        let net = Tailnet::new(serde_json::from_str(out).unwrap());
+        let net = Tailnet::new(serde_json::from_str(out).unwrap(), false);
         assert_eq!(net.sees("lab", None), Net::Unavailable);
     }
 

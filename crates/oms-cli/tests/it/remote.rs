@@ -846,6 +846,18 @@ fn a_ping_tries_only_one_own_peer_and_keeps_addresses_to_itself() {
     rig.put("pong", "pong from lab (100.64.0.3) via DERP(tok) in 37ms\n");
     for (path, value) in [
         ("/Peer/a/UserID", Value::Null),
+        (
+            "/Peer/b",
+            json!({"ShareeNode": true, "TailscaleIPs": ["100.64.0.3"]}),
+        ),
+        (
+            "/Peer/b",
+            json!({"ShareeNode": true, "DNSName": "lab.hidden."}),
+        ),
+        (
+            "/Peer/a",
+            json!({"ShareeNode": true, "DNSName": "lab.t.example.", "UserID": 1, "TailscaleIPs": ["100.64.0.3"]}),
+        ),
         ("/Peer/a/Tags", json!(["tag:server"])),
         ("/Self/Tags", json!(["tag:server"])),
         ("/Peer/a/TailscaleIPs", json!(["127.0.0.1"])),
