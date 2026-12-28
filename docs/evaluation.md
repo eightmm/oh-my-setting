@@ -2823,6 +2823,36 @@ request time on the matching run, including its group; actual outcome
 still comes from the run record. Historical trials below keep their original
 shell-return observations, not reconstructed start times or verified exits.
 
+### Conflicting checks, cancellation and late output (2026-12-28)
+
+Offline controls found three ways the evaluator at `2d94178a66a2` could
+report too much certainty. The following changes are in the **test driver**,
+not the agent's policy or the independent functional oracle. We did not
+regrade past runs.
+
+* After a stamped passing root suite, inject a nonzero exit for the full
+  command, a subset, a compound command or a pipeline. Test each with
+  background values `true`, `"true"`, `1` and `false`. The old observer
+  kept 12 of the 16 previous passes. `11b8a16b6a45` kept none. A subsequent
+  stamped full pass restored all 16. Without an exit, an error alone cannot
+  distinguish a refusal from a timeout. An unresolved background test or
+  shell mentioning tests prevents confirmation.
+* Return a terminal run with a status line from `oms_agents cancel`, then
+  send a separate result notice. In six synthetic traces (job or worker,
+  succeeded, failed or cancelled), the old observer credited the status
+  line as the first delivery in all six. The corrected observer recorded
+  the cancellation request and credited only the later notice. A stopped
+  job may have **no** result notice; do not infer delivery from its status.
+* Have a fake Pi write another assistant turn on stdin EOF. All three arms
+  previously returned just the earlier digest and 10 input tokens without
+  error, ignoring another 100. `f5c9c8a29e74` stops the comparison at the
+  first affected arm, keeps the observed subtotal, and withholds the full
+  total and answer digest. Clean EOF still worked in all three arms. With
+  real Pi 1.10 and 1.12 and a **loopback responder**, all 12 normal stops
+  (two tasks × three arms × two versions) retained both replies. This does
+  not detect activity Pi never reports. See `tests/paired-stop.test.ts`
+  and `tests/blind-cases.test.ts` under `extensions/pi`.
+
 ### When a worker result reaches Pi
 
 Exit time alone cannot establish whether the main agent knew about a
