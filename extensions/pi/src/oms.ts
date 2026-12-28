@@ -38,6 +38,9 @@ const TOGETHER_MS = 400;
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
 
+/** Maximum parent entries inspected to prove recent anchors without scanning the whole branch. */
+const ANCHOR_SUFFIX = 512;
+
 /**
  * What a session leaves to the next one in this Pi process while agents still
  * work. Pi replaces the extension on /new, /resume, /fork and /reload.
@@ -121,9 +124,25 @@ export default function oms(pi: ExtensionAPI): void {
 		anchors.set(id, leaf);
 		if (context && context.sessionManager.getLeafId?.() !== leaf) branch(context);
 	}
+	function anchorsInSuffix(ctx: ExtensionContext): boolean {
+		const session = ctx.sessionManager;
+		const head = session.getLeafEntry?.();
+		if (!head || !session.getEntry || head.id !== session.getLeafId?.() || anchors.size > ANCHOR_SUFFIX) return false;
+		const needed = new Set(anchors.values());
+		let entry: typeof head | undefined = head;
+		for (let i = 0; entry; i++) {
+			needed.delete(entry.id);
+			if (!needed.size) return true;
+			if (i + 1 >= ANCHOR_SUFFIX || !entry.parentId) return false;
+			const parent = session.getEntry(entry.parentId);
+			if (parent?.id !== entry.parentId) return false;
+			entry = parent;
+		}
+		return false;
+	}
 	function branch(ctx: ExtensionContext): void {
 		away.clear();
-		if (!anchors.size) return;
+		if (!anchors.size || anchorsInSuffix(ctx)) return;
 		const path = new Set(ctx.sessionManager.getBranch().map((e) => e.id));
 		for (const [id, leaf] of anchors) if (!path.has(leaf)) away.add(id);
 	}
