@@ -42,11 +42,23 @@ const FULL: &[u8] = b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\n\
     Content-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// The page, which is in the binary. It holds nothing of the user's.
-const FILES: &[(&str, &str, &str)] = &[(
-    "/",
-    "text/html; charset=utf-8",
-    include_str!("placeholder/index.html"),
-)];
+const FILES: &[(&str, &str, &str)] = &[
+    ("/", HTML, include_str!("ui/index.html")),
+    ("/app.css", CSS, include_str!("ui/app.css")),
+    ("/api.js", JS, include_str!("ui/api.js")),
+    ("/app.js", JS, include_str!("ui/app.js")),
+    ("/diff.js", JS, include_str!("ui/diff.js")),
+    ("/dom.js", JS, include_str!("ui/dom.js")),
+    ("/lines.js", JS, include_str!("ui/lines.js")),
+    ("/live.js", JS, include_str!("ui/live.js")),
+    ("/md.js", JS, include_str!("ui/md.js")),
+    ("/parts.js", JS, include_str!("ui/parts.js")),
+    ("/run.js", JS, include_str!("ui/run.js")),
+    ("/views.js", JS, include_str!("ui/views.js")),
+];
+const HTML: &str = "text/html; charset=utf-8";
+const CSS: &str = "text/css; charset=utf-8";
+const JS: &str = "text/javascript; charset=utf-8";
 
 const HEADERS: &[(&str, &str)] = &[
     (

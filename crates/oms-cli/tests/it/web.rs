@@ -210,6 +210,23 @@ fn a_code_logs_in_once_and_the_page_needs_none() {
         assert!(page.head.contains(header), "{header}: {}", page.head);
         assert!(web.get("/nowhere").head.contains(header), "{header}");
     }
+    // Every file of the page, and as the browser needs it to run one.
+    let ui = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/web/ui");
+    for file in fs::read_dir(ui).unwrap().flatten() {
+        let name = file.file_name().into_string().unwrap();
+        let (path, kind) = match name.rsplit_once('.').unwrap().1 {
+            "html" => ("/".to_string(), "text/html"),
+            "css" => (format!("/{name}"), "text/css"),
+            _ => (format!("/{name}"), "text/javascript"),
+        };
+        let got = web.get(&path);
+        assert_eq!(got.status, 200, "{name}");
+        assert!(
+            got.head.contains(&format!("content-type: {kind};")),
+            "{name}"
+        );
+        assert_eq!(got.body, fs::read_to_string(file.path()).unwrap());
+    }
     let refused = web.get("/api/v1/overview");
     assert_eq!(
         (refused.status, refused.kind().as_str()),
