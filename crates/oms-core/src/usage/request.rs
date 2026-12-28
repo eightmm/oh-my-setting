@@ -900,6 +900,16 @@ impl Summary {
                     u.reports, u.missing
                 )
             });
+        let missing = if used.missing > 0 {
+            format!(
+                " Missing token reports: {}; token counts are partial.",
+                used.missing
+            )
+        } else if self.attempts_missing_tokens > 0 {
+            " Some attempts lack usage; token counts are partial.".into()
+        } else {
+            String::new()
+        };
         let endpoints = if self.attempts == 0 {
             String::new()
         } else {
@@ -909,7 +919,7 @@ impl Summary {
             )
         };
         format!(
-            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}. {} missing reports.{unsettled}{refused}{remote}{endpoints}{gap}{damage}{conflict}",
+            "Request {} (retained results): {} main turns, {} workers ({} attempts, {} without token counts), {} jobs, wall {}. Reported input {}, cached {}, output {}.{missing}{unsettled}{refused}{remote}{endpoints}{gap}{damage}{conflict}",
             self.request_root,
             self.turns,
             self.workers,
@@ -919,8 +929,7 @@ impl Summary {
             duration,
             count(used.input),
             count(used.cached),
-            count(used.output),
-            used.missing
+            count(used.output)
         )
     }
 

@@ -2690,6 +2690,10 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
     assert_eq!(usage["attempts_missing_tokens"], 1);
     assert_eq!(usage["worker"]["input"], 10);
     assert_eq!(usage["worker"]["output"], 5);
+    assert_eq!(usage["main_and_workers"]["missing"], 0);
+    let text = history["text"].as_str().unwrap();
+    assert!(text.contains("token counts are partial"), "{text}");
+    assert!(!text.contains("0 missing reports"), "{text}");
     // A run still working has no result to check yet.
     let mut early = verify(json!({}));
     early["of"] = json!(first);
@@ -2702,6 +2706,11 @@ fn a_verify_of_a_run_gets_its_files_and_its_claim_from_another_vendor() {
         "{refused}"
     );
     c.wait(second);
+    let shown = rig.cli(&["status", "--usage", "--request", &root]);
+    assert!(
+        String::from_utf8_lossy(&shown.stdout).contains("token counts are partial"),
+        "{shown:?}"
+    );
     // Files that are not the author's are never checked in its name.
     let dir = Path::new(other["patch"].as_str().unwrap())
         .parent()
