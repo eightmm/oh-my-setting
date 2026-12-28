@@ -66,7 +66,7 @@ function phases(r) {
 function more({ r, rows }) {
   const code = (text) => text && h("code", null, text);
   return h("details", null, h("summary", null, "Details"), facts([
-    ["Run", r.from && h("a", { href: to.run(r.from) }, code(r.from))],
+    ["Run and its files", r.from && h("a", { href: to.run(r.from) }, code(r.from))],
     ["Attempt", r.attempt],
     ["Slurm job", r.job],
     ["Measurement", code(r.local_id)],

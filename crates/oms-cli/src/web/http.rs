@@ -28,7 +28,7 @@ use std::{
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     net::{TcpListener, UnixListener},
-    sync::{OwnedSemaphorePermit, Semaphore},
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
     task::AbortHandle,
     time::{Instant, Sleep, sleep_until},
 };
@@ -52,6 +52,7 @@ const FILES: &[(&str, &str, &[u8])] = &[
     ("/api.js", JS, include_bytes!("ui/api.js")),
     ("/app.js", JS, include_bytes!("ui/app.js")),
     ("/bench.js", JS, include_bytes!("ui/bench.js")),
+    ("/files.js", JS, include_bytes!("ui/files.js")),
     ("/diff.js", JS, include_bytes!("ui/diff.js")),
     ("/dom.js", JS, include_bytes!("ui/dom.js")),
     ("/lines.js", JS, include_bytes!("ui/lines.js")),
@@ -141,6 +142,11 @@ impl From<Failure> for Refusal {
 pub enum Out {
     Text(Bytes),
     Events(Box<Stream>),
+    /// Bytes of which so many are still to come.
+    File {
+        left: u64,
+        more: mpsc::Receiver<io::Result<Bytes>>,
+    },
 }
 
 pub type Reply = Response<Out>;
@@ -402,14 +408,24 @@ struct Sent {
 
 impl Body for Sent {
     type Data = Bytes;
-    type Error = Infallible;
+    type Error = io::Error;
     fn poll_frame(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+    ) -> Poll<Option<io::Result<Frame<Bytes>>>> {
         let next = match &mut self.out {
             Out::Text(text) => Some(std::mem::take(text)).filter(|t| !t.is_empty()),
             Out::Events(stream) => ready!(stream.poll_next(cx)),
+            Out::File { left: 0, .. } => None,
+            Out::File { left, more } => match ready!(more.poll_recv(cx)) {
+                Some(Ok(piece)) => {
+                    *left -= piece.len() as u64;
+                    Some(piece)
+                }
+                // Then the connection breaks, and the client knows that something is missing.
+                Some(Err(e)) => return Poll::Ready(Some(Err(e))),
+                None => return Poll::Ready(Some(Err(io::ErrorKind::UnexpectedEof.into()))),
+            },
         };
         Poll::Ready(next.map(|text| Ok(Frame::data(text))))
     }
@@ -420,6 +436,7 @@ impl Body for Sent {
         match &self.out {
             Out::Text(text) => SizeHint::with_exact(text.len() as u64),
             Out::Events(_) => SizeHint::default(),
+            Out::File { left, .. } => SizeHint::with_exact(*left),
         }
     }
 }

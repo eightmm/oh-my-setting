@@ -33,6 +33,7 @@ use tokio::{
 mod act;
 mod api;
 mod bench;
+mod files;
 mod http;
 mod login;
 mod pi;
@@ -46,6 +47,7 @@ const STOP_WAIT: Duration = Duration::from_secs(20);
 /// More would only wait for the same disk.
 const READS: usize = 8;
 const STREAMS: usize = 24;
+const DOWNLOADS: usize = 4;
 
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -160,6 +162,7 @@ pub struct Server {
     /// Places to read files at once, and for open pages.
     reads: Arc<Semaphore>,
     streams: Arc<Semaphore>,
+    downloads: Arc<Semaphore>,
 }
 
 impl Server {
@@ -294,6 +297,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         tail,
         reads: Arc::new(Semaphore::new(READS)),
         streams: Arc::new(Semaphore::new(STREAMS)),
+        downloads: Arc::new(Semaphore::new(DOWNLOADS)),
         manager,
     });
     let work = async {

@@ -326,7 +326,7 @@ fn logged(server: &Server, mut line: Value, run: impl FnOnce() -> Done) -> Done 
 }
 
 /// A refusal of the core, whose words stay as they are.
-fn refused(e: Failure) -> Refusal {
+pub fn refused(e: Failure) -> Refusal {
     let status = match e.kind {
         FailureKind::InvalidRequest => {
             return Refusal::new(StatusCode::CONFLICT, "refused", e.message);

@@ -33,7 +33,7 @@ use accounting::{
 };
 pub(crate) use accounting::{confirmed, glance, wait};
 use fetch::collect;
-pub use fetch::{Collected, fetch, file, kept, results};
+pub use fetch::{Collected, Manifest, Row, fetch, file, kept, manifest, open, results};
 pub(crate) use fetch::{collection, pending, required_text};
 pub use records::{forget, load, records};
 use records::{prune, save};

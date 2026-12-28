@@ -145,6 +145,11 @@ th.num, td.num { text-align: right; }
 .bench thead th:first-child { width: 19%; }
 .bench tbody th > div > :not(:first-child) { font-weight: 400; }
 .bench .choice { flex-wrap: nowrap; }
+.came { margin-top: 12px; }
+.came .num, .came .tools { white-space: nowrap; flex-wrap: nowrap; }
+.came .tools { margin: 0; }
+.came ~ section { scroll-margin: 44px 0 12px; }
+.came ~ section .lines { max-height: 70vh; overflow: auto; }
 .bench details .facts { gap: 0; margin: 4px 0; }
 .bench .facts > div { padding: 3px 0; }
 .compare { position: sticky; bottom: var(--foot); z-index: 2; max-height: 60vh; overflow-y: auto; margin-top: 10px; padding: 10px 14px; background: var(--sheet); border: 1px solid var(--line); border-top: 2px solid var(--accent); }

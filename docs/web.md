@@ -122,8 +122,8 @@ address, once, when it starts.
 
 ## Experiments
 
-The page of a project lists what [`oms bench`](machines.md#comparing-runs) measured in it: the values, data, seed,
-commit, machine and GPU, and below "Details" the conditions, the command and, of a run on another
+The page of a project lists what [`oms bench`](machines.md#comparing-runs) measured in it: the
+values, data, seed, commit, machine and GPU, and below "Details" the conditions, the command and, of a run on another
 machine, how long each phase took. What was not recorded is `unknown`. A measurement that failed
 or lacks one of its numbers is marked as such. The search finds names, runs, machines, commits, data
 and seeds.
@@ -134,6 +134,18 @@ loss counts, and what was measured under other conditions "cannot be compared". 
 target is only for the command. "Save as CSV" and "Save as JSON" hold all that is kept, at most the
 last 1000 numbers. The numbers from before a project moved are not among them; the page then names
 the command that shows them.
+
+## Fetched files
+
+"Files" of a run on another machine lists what [came of it](machines.md#running-something-there) to this
+computer, how each file was compared with the one there, and whether all that the project names has
+come. The page fetches nothing itself: for a file that is only there it names the command.
+
+"Preview" shows the first 64 KiB of a text, or the last of what the run printed, with keys that OMS
+recognizes left out. **"Download" gives the file as it is, with any key in it.** Browsers can go on
+with a download that broke off. What the run printed, and files whose names often hold keys, such as
+`.env`, cannot be downloaded. A file that has changed since it came is neither shown nor given out,
+and a download breaks off if it changes meanwhile.
 
 ## Notices
 
@@ -162,7 +174,7 @@ Nothing is sent to anybody for it. A phone's browser stops a hidden page: there 
 64 connections with a login, 24 open pages (a hidden one counts only if it is to give notices)
 and 8 agents whose output is followed at once; more get "busy". Of connections without a login
 the oldest ends when a 13th comes, here and through Tailscale each. 4 actions are under way at
-once and 30 begin within a minute. A report is cut after 256 KiB and a patch after 512 KiB;
+once and 30 begin within a minute, and 4 downloads run at once. A report is cut after 256 KiB and a patch after 512 KiB;
 `oms result ID` and `oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:

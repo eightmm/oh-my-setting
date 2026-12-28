@@ -1180,6 +1180,7 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
         "/runs/r999/events",
         "/runs/r999/output",
         &format!("/projects/{project}/benchmarks"),
+        "/runs/m1/files",
     ] {
         web.read(path);
     }
@@ -2716,6 +2717,11 @@ fn a_machine_whose_files_hang_is_given_up() {
     assert_eq!(stopped(&web, &id).0, 200);
 }
 
+/// A value as any browser may write it in an address.
+fn escaped(text: &str) -> String {
+    text.bytes().map(|b| format!("%{b:02X}")).collect()
+}
+
 /// Benchmarks as `oms bench` tells of them: the same rows, table and verdicts, and with the
 /// phases of the run that a number is of.
 #[test]
@@ -2865,7 +2871,7 @@ fn benchmarks_are_shown_and_compared_as_the_cli_does() {
     let saved = "content-disposition: attachment; filename=\"benchmarks.csv\"\r\n";
     assert!(csv.head.contains(saved), "{}", csv.head);
 
-    let escaped: String = name.bytes().map(|b| format!("%{b:02X}")).collect();
+    let escaped = escaped(name);
     let ask = |base: &[&str], other: &[&str], more: &str| {
         let (base, other) = (base.join(","), other.join(","));
         let query = format!("name={escaped}&base={base}&candidate={other}{more}");
@@ -2960,4 +2966,353 @@ fn benchmarks_are_shown_and_compared_as_the_cli_does() {
             shown["records"].as_array().unwrap().len() == count && shown["earlier"] == earlier
         });
     }
+}
+
+/// The files of a run, and what is said where one is not given out.
+struct Results<'a> {
+    web: &'a Web,
+    id: String,
+}
+
+impl Results<'_> {
+    fn list(&self) -> Value {
+        self.web.read(&format!("/runs/{}/files", self.id))
+    }
+    fn row(&self, from: &str) -> Value {
+        let all = self.list()["files"].take();
+        let row = all.as_array().unwrap().iter().find(|r| r["from"] == from);
+        row.unwrap_or_else(|| panic!("{from}: {all:#}")).clone()
+    }
+    fn path(&self, what: &str, from: &str) -> String {
+        format!("/api/v1/runs/{}/{what}?from={}", self.id, escaped(from))
+    }
+    fn preview(&self, from: &str) -> Value {
+        let got = self.web.get(&self.path("preview", from));
+        assert_eq!(got.status, 200, "{}", got.body);
+        got.json()
+    }
+    fn file(&self, from: &str, headers: &str) -> Got {
+        self.web.send("GET", &self.path("file", from), headers, "")
+    }
+    /// Neither shown nor handed out, for one reason, which the list has as well.
+    fn withheld(&self, from: &str, why: &str) {
+        let refused = (409, "refused".to_string(), why.to_string());
+        let preview = self.web.get(&self.path("preview", from));
+        assert_eq!(preview.refused(), refused, "{from}");
+        assert_eq!(self.file(from, "").refused(), refused, "{from}");
+    }
+}
+
+#[test]
+fn fetched_files_are_shown_and_handed_out_as_they_came() {
+    let rig = remote::rig();
+    remote::results(&rig, &["out"]);
+    let store = store(&rig);
+    save(&store, &record(&rig, "r1", 5, RunStatus::Succeeded));
+    let secret = "abcdef0123456789abcdef";
+    // Both cuts go through a key: 64 KiB from the beginning, and as much before the end.
+    let line = "all is well here\n";
+    let filler = |size: usize| line.repeat(size / line.len() + 1)[..size - 1].to_string() + "\n";
+    let cut = 64 * 1024;
+    let long = format!("{}token={secret}\n{line}", filler(cut - 12));
+    let tail = format!("{}token={secret}\ndone\n", filler(cut - 45));
+    let log = format!("begun\ntoken={secret}\n{tail}");
+    assert!(log.len() > cut && log[log.len() - cut..].starts_with("6789abcdef\n"));
+    rig.put("far/long", &long);
+    rig.put("far/log", &log);
+    let odd = "out/한 글&a=b%41.txt";
+    rig.put("far/odd", "0123456789");
+    let far = rig.cli(&[
+        "on",
+        "lab",
+        "--",
+        &format!(
+            "mkdir -p out/deep; cp ~/odd '{odd}'; cp ~/long out/long.txt; : > out/empty; \
+             echo '<script>x</script>' > out/deep/page.html; echo A=1 > out/.env; \
+             printf 'a\\0b' > out/raw; truncate -s 2M out/big; echo 1 > out/mine; \
+             echo 1 > out/linked; cat ~/log"
+        ),
+    ]);
+    let calls = || rig.read("ssh-calls").lines().count();
+    let before = calls();
+    let web = Web::known(&rig);
+    let id = remote::id(&far);
+    let files = Results { web: &web, id };
+    let all = files.list();
+    let dir = rig.home.join(STATE).join("remote/files").join(&files.id);
+    assert_eq!(
+        (&all["directory"], &all["machine"], &all["collected"]),
+        (&json!(dir), &json!("lab"), &json!("complete"))
+    );
+    assert_eq!(all["files"].as_array().unwrap().len(), 10, "{all:#}");
+    let row = files.row(odd);
+    assert_eq!(
+        (&row["size"], &row["level"]),
+        (&json!(10), &json!("checksum"))
+    );
+    assert_eq!(
+        (&row["withheld"], &row["printed"]),
+        (&Value::Null, &json!(false))
+    );
+    // OMS wrote down what the run printed at a place of its own there.
+    let printed = all["files"].as_array().unwrap().iter();
+    let printed: Vec<_> = printed.filter(|r| r["printed"] == true).collect();
+    assert_eq!(printed.len(), 1, "{all:#}");
+    let log = printed[0]["from"].as_str().unwrap().to_string();
+
+    // As text: the beginning of a file, and the end of what was printed.
+    let shown = files.preview(odd);
+    assert_eq!(
+        (&shown["text"], &shown["cut"]),
+        (&json!("0123456789"), &json!(false))
+    );
+    for (from, begins, ends) in [
+        ("out/long.txt", "all is", "here\nall i"),
+        (&*log, "all is", "token=[redacted]\ndone\n"),
+    ] {
+        let shown = files.preview(from);
+        let text = shown["text"].as_str().unwrap();
+        assert_eq!(shown["cut"], true);
+        assert!(
+            text.starts_with(begins) && text.ends_with(ends),
+            "{from}: {text}"
+        );
+        assert!(text.len() > cut - 100 && !text.contains("abcdef"), "{from}");
+    }
+    assert_eq!(files.preview("out/raw")["binary"], true);
+    assert_eq!(files.preview("out/empty")["text"], "");
+
+    // As bytes, never as a page of this origin.
+    let page = files.file("out/deep/page.html", "");
+    assert_eq!((page.status, &*page.body), (200, "<script>x</script>\n"));
+    for header in [
+        "content-type: application/octet-stream\r\n",
+        "content-disposition: attachment; filename*=utf-8''page.html\r\n",
+        "x-content-type-options: nosniff\r\n",
+        "content-security-policy: default-src 'none'",
+        "cache-control: no-store\r\n",
+    ] {
+        assert!(page.head.contains(header), "{header}: {}", page.head);
+    }
+    let named = "filename*=utf-8''%ed%95%9c%20%ea%b8%80%26a%3db%2541.txt\r\n";
+    assert!(files.file(odd, "").head.contains(named));
+    assert_eq!(files.file("out/long.txt", "").bytes, long.as_bytes());
+    assert_eq!(files.file("out/empty", "").bytes, b"");
+    let sum = rig.git(&["hash-object", rig.home.join("far/odd").to_str().unwrap()]);
+    let sum = sum.trim();
+    for (asked, status, bytes, says) in [
+        (
+            "Range: bytes=2-4\r\n",
+            206,
+            "234",
+            "content-range: bytes 2-4/10\r\n",
+        ),
+        (
+            "Range: bytes=7-\r\n",
+            206,
+            "789",
+            "content-range: bytes 7-9/10\r\n",
+        ),
+        (
+            "Range: bytes=-2\r\n",
+            206,
+            "89",
+            "content-range: bytes 8-9/10\r\n",
+        ),
+        (
+            "Range: bytes=-20\r\n",
+            206,
+            "0123456789",
+            "content-range: bytes 0-9/10\r\n",
+        ),
+        (
+            "Range: bytes=9-99\r\n",
+            206,
+            "9",
+            "content-range: bytes 9-9/10\r\n",
+        ),
+        (
+            "Range: bytes=0-1,4-5\r\n",
+            200,
+            "0123456789",
+            "accept-ranges: bytes\r\n",
+        ),
+        ("Range: bytes=4-2\r\n", 200, "0123456789", ""),
+        ("Range: bytes=+1-2\r\n", 200, "0123456789", ""),
+        ("Range: lines=1-2\r\n", 200, "0123456789", ""),
+        (
+            &format!("Range: bytes=2-4\r\nIf-Range: \"{sum}\"\r\n"),
+            206,
+            "234",
+            sum,
+        ),
+        (
+            "Range: bytes=2-4\r\nIf-Range: \"0\"\r\n",
+            200,
+            "0123456789",
+            sum,
+        ),
+    ] {
+        let got = files.file(odd, asked);
+        assert_eq!((got.status, &*got.body), (status, bytes), "{asked}");
+        assert!(got.head.contains(says), "{asked}: {}", got.head);
+        assert_eq!(got.head.contains("content-range"), status == 206);
+    }
+    for beyond in ["10-", "10-12", "-0"] {
+        let got = files.file(odd, &format!("Range: bytes={beyond}\r\n"));
+        assert_eq!((got.status, got.kind()), (416, "invalid_request".into()));
+        assert!(
+            got.head.contains("content-range: bytes */10\r\n"),
+            "{}",
+            got.head
+        );
+    }
+    let head = web.send("HEAD", &files.path("file", odd), "Range: bytes=1-2\r\n", "");
+    assert!(
+        head.status == 200 && head.head.contains("content-length: 10\r\n"),
+        "{}",
+        head.head
+    );
+
+    // What is not given out, in the words of the list.
+    let private = "its name is one that often holds keys, so OMS does not hand it out here";
+    let large = format!(
+        "it is only on lab, being large; `oms attach {} --get out/big` fetches it",
+        files.id
+    );
+    let changed = "the file here is not the one that was fetched";
+    let outside = rig.home.join("outside");
+    fs::write(&outside, "1\n").unwrap();
+    fs::write(dir.join("out/mine"), "2\n").unwrap();
+    fs::remove_file(dir.join("out/linked")).unwrap();
+    std::os::unix::fs::symlink(&outside, dir.join("out/linked")).unwrap();
+    for (from, why) in [
+        ("out/.env", private),
+        ("out/big", &large),
+        ("out/mine", changed),
+        ("out/linked", changed),
+    ] {
+        assert_eq!(files.row(from)["withheld"], why);
+        files.withheld(from, why);
+    }
+    // Also where the directory above it is another one now, with the very file in it.
+    fs::rename(dir.join("out/deep"), rig.home.join("deep")).unwrap();
+    std::os::unix::fs::symlink(rig.home.join("deep"), dir.join("out/deep")).unwrap();
+    files.withheld("out/deep/page.html", changed);
+    for from in ["../x", "out/../out/mine", "/etc/passwd", "out"] {
+        files.withheld(from, &format!("this run has no fetched file `{from}`"));
+    }
+    let printed = "this is what the run printed; it may hold keys, so it is only shown, with those \
+                   that OMS recognizes left out";
+    assert_eq!(
+        files.file(&log, "").refused(),
+        (409, "refused".into(), printed.into())
+    );
+    assert_eq!(calls(), before, "no machine is asked");
+    // A run of this computer has none.
+    let local = web.get("/api/v1/runs/r1/files").refused();
+    assert_eq!(
+        local,
+        (409, "refused".into(), "no command `r1` was started".into())
+    );
+}
+
+/// A log has the name that the user gave it, and is one all the same.
+#[test]
+fn the_log_of_a_job_is_only_shown() {
+    let rig = remote::rig();
+    remote::cluster(&rig);
+    remote::results(&rig, &["out"]);
+    let submit = ["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"];
+    let id = remote::id(&rig.cli(&submit));
+    let dir = rig.json(&["machines"])["running"][0]["directory"].take();
+    let dir = PathBuf::from(dir.as_str().unwrap());
+    fs::create_dir(dir.join("out")).unwrap();
+    fs::write(dir.join("out/r.json"), "1").unwrap();
+    fs::write(dir.join("slurm-101.out"), "token=abcdef0123456789abcdef\n").unwrap();
+    let web = Web::known(&rig);
+    let files = Results { web: &web, id };
+    let none = files.list();
+    assert_eq!(
+        (&none["files"], &none["collected"]),
+        (&json!([]), &json!("none"))
+    );
+    remote::set(&rig, "101", 1, "COMPLETED");
+    let done = rig.cli(&["attach", &files.id, "--every", "1"]);
+    assert!(done.status.success(), "{}", text(&done));
+    let shown = [files.row("slurm-101.out"), files.row("out/r.json")];
+    assert_eq!(shown.map(|r| r["printed"] == true), [true, false]);
+    assert_eq!(files.preview("slurm-101.out")["text"], "token=[redacted]\n");
+    assert_eq!(files.file("slurm-101.out", "").status, 409);
+    assert_eq!(files.file("out/r.json", "").body, "1");
+}
+
+#[test]
+fn a_large_download_holds_up_nobody_and_breaks_off_when_its_file_changes() {
+    let rig = remote::rig();
+    let far = rig.cli(&["on", "lab", "--", "mkdir -p out; seq 1 6700000 > out/big"]);
+    let id = remote::id(&far);
+    let got = rig.cli(&["attach", &id, "--get", "out/big"]);
+    assert!(got.status.success(), "{}", text(&got));
+    let web = Web::known(&rig);
+    let files = Results { web: &web, id };
+    let size = files.row("out/big")["size"].as_u64().unwrap();
+    assert!(size > 50 << 20, "{size}");
+    let ask = web.request("GET", &files.path("file", "out/big"), "", "");
+    // Each has got its beginning, and takes no more.
+    let begin = || {
+        let mut io = web.connect();
+        io.write_all(ask.as_bytes()).unwrap();
+        let mut io = BufReader::new(io);
+        let mut line = String::new();
+        io.read_line(&mut line).unwrap();
+        (line, io)
+    };
+    let mut all: Vec<_> = (0..4).map(|_| begin()).collect();
+    assert!(
+        all.iter().all(|(line, _)| line.contains(" 200 ")),
+        "{all:?}"
+    );
+    let began = Instant::now();
+    assert_eq!(
+        web.read(&format!("/runs/{}", files.id))["run"]["id"],
+        files.id
+    );
+    assert!(began.elapsed() < Duration::from_secs(2));
+    let more = files.file("out/big", "").refused();
+    assert_eq!(more, (503, "busy".into(), "4 downloads run already".into()));
+    // One that is read to its end is whole.
+    let (_, mut first) = all.pop().unwrap();
+    let mut rest = Vec::new();
+    first.get_ref().set_read_timeout(Some(WAIT)).unwrap();
+    let head = |io: &mut BufReader<TcpStream>| {
+        let mut line = String::new();
+        while line != "\r\n" {
+            line.clear();
+            io.read_line(&mut line).unwrap();
+        }
+    };
+    head(&mut first);
+    first.by_ref().take(size).read_to_end(&mut rest).unwrap();
+    let here = rig
+        .home
+        .join(STATE)
+        .join("remote/files")
+        .join(&files.id)
+        .join("out/big");
+    assert!(rest == fs::read(&here).unwrap());
+    drop(first);
+    // Whoever leaves makes room.
+    drop(all.pop());
+    eventually("there is a place", || {
+        files.file("out/big", "Range: bytes=0-0\r\n").status == 206
+    });
+    // The others are told by the end of the connection that they have not all of it.
+    let (_, mut other) = all.pop().unwrap();
+    head(&mut other);
+    let mut open = fs::File::options().append(true).open(&here).unwrap();
+    open.write_all(b"x").unwrap();
+    let mut some = Vec::new();
+    let _ = other.read_to_end(&mut some);
+    assert!((some.len() as u64) < size, "{}", some.len());
 }

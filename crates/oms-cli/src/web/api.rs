@@ -1,7 +1,7 @@
 //! What is answered under `/api/v1`, as JSON: readings of the core, a login, and the
 //! actions of `act`.
 use super::{
-    Server, act, bench,
+    Server, act, bench, files,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
     pi,
@@ -92,6 +92,9 @@ pub async fn route(
     match path.split('/').collect::<Vec<_>>()[..] {
         ["stream"] => {
             return stream(server, door, session, query, request.headers(), empty).await;
+        }
+        ["runs", id, "file"] => {
+            return files::send(server, id, &query, request.headers(), empty).await;
         }
         ["projects", id, "benchmarks.csv"] => return bench::csv(server, id, &query).await,
         _ => {}
@@ -289,6 +292,8 @@ async fn read(
             })
             .await
         }
+        ["runs", id, "files"] => files::list(server, id, &query).await,
+        ["runs", id, "preview"] => files::preview(server, id, &query).await,
         ["machines"] => {
             query.only(&[])?;
             reading(server, |server| Ok(machines(server))).await
@@ -348,11 +353,11 @@ pub async fn reading<T: Send + 'static>(
 }
 
 /// The same for the files of one run, if there is such a run.
-pub async fn of_run(
+pub async fn of_run<T: Send + 'static>(
     server: &Arc<Server>,
     id: &str,
-    read: impl FnOnce(&Server, &str) -> Result<Value, Refusal> + Send + 'static,
-) -> Result<Value, Refusal> {
+    read: impl FnOnce(&Server, &str) -> Result<T, Refusal> + Send + 'static,
+) -> Result<T, Refusal> {
     let id = id.to_string();
     reading(server, move |server| {
         if !plain_id(&id) || !server.manager.store.dir(&id).is_dir() {

@@ -7,8 +7,9 @@ import { Actions, undecided } from "./act.js";
 import { markdown } from "./md.js";
 import { Output } from "./lines.js";
 import { diff } from "./diff.js";
+import { Files } from "./files.js";
 
-const TABS = [["report", "Report"], ["activity", "Activity"], ["output", "Output"], ["changes", "Changes"]];
+const TABS = [["report", "Report"], ["activity", "Activity"], ["output", "Output"], ["changes", "Changes"], ["files", "Files"]];
 const words = (name) => (name ? String(name).replaceAll("_", " ") : "unknown");
 const list = (items) => items?.length ? h("ul.plain", null, items.map((i) => h("li", null, i))) : null;
 const at = (t) => (typeof t === "number" ? h("time", { title: age(t) }, stamp(t)) : null);
@@ -175,6 +176,7 @@ export function runView(id, asked, draw) {
   const path = `/runs/${encodeURIComponent(id)}`;
   const activity = new Activity(id, draw);
   const actions = new Actions(id, draw);
+  const files = new Files(id, draw);
   let output = null;
   let patch = null; // the patch in the page, what it was made from, and the files chosen in it
   let gone = false;
@@ -183,7 +185,7 @@ export function runView(id, asked, draw) {
   let sought = false;
   let watched = false;
 
-  const tab = () => asked || (command(body.run) ? "output" : live(body.run) ? "activity" : "report");
+  const tab = () => asked || (body.run.action === "remote" ? "files" : command(body.run) ? "output" : live(body.run) ? "activity" : "report");
 
   function changes(run) {
     if (!run.patch) return empty(live(run) && run.mode === "write" ? "No changes yet: they are collected when the run ends."
@@ -234,15 +236,16 @@ export function runView(id, asked, draw) {
               h("span.quiet", null, [!command(run) && run.model, took(run) && ` ${took(run)}`])),
             about(run, body.project_id, project(body.project_id)?.name)),
           h("div.main", null,
-            h("nav.tabs", { "aria-label": "Parts of this run" }, TABS.map(([name, text]) =>
+            h("nav.tabs", { "aria-label": "Parts of this run" }, TABS.filter(([name]) => name !== "files" || run.action === "remote").map(([name, text]) =>
               h("a", { href: to.run(id, name), "aria-current": name === now ? "page" : null }, text))),
             h("div.tab", { "data-key": now },
               now === "report" ? report(body) : now === "activity" ? activity.render(run.seq)
-                : now === "output" ? [h("div.tools", { "data-slot": "tools" }), h("div", { "data-slot": "output" })] : changes(run))));
+                : now === "files" ? files.render() : now === "output" ? [h("div.tools", { "data-slot": "tools" }), h("div", { "data-slot": "output" })] : changes(run))));
       });
     },
     /// What keeps its own nodes is put in after the draw.
     drawn(main) {
+      files.drawn(main);
       const place = main.querySelector('[data-slot="output"]');
       if (place) {
         if (!output) {
@@ -256,8 +259,8 @@ export function runView(id, asked, draw) {
         }
         tools(main.querySelector('[data-slot="tools"]'));
       }
-      const files = main.querySelector('[data-slot="patch"]');
-      const got = files && use(`${path}/patch`).data;
+      const slot = main.querySelector('[data-slot="patch"]');
+      const got = slot && use(`${path}/patch`).data;
       if (got) {
         // Drawn again only when it is another patch, or folds and place would be lost.
         if (patch?.got.text !== got.text || patch.got.tree !== got.tree) {
@@ -265,7 +268,7 @@ export function runView(id, asked, draw) {
           patch = { got, chosen, el: diff(got, chosen, draw), unpick: () => { patch = null; draw(); } };
           draw(); // what can be done with it is known now
         }
-        if (patch.el.parentNode !== files) files.replaceChildren(patch.el);
+        if (patch.el.parentNode !== slot) slot.replaceChildren(patch.el);
       }
     },
     event(name, e) {
@@ -284,6 +287,7 @@ export function runView(id, asked, draw) {
     const end = o.atEnd && !o.told;
     const say = o.error ? note("bad", "Could not load the output: ", o.error.message, ".")
       : !o.loaded ? h("p.note.quiet", null, "Loading\u2026")
+      : !first && body?.run.action === "remote" ? empty("What a run on another machine printed is fetched with its ", h("a", { href: to.run(id, "files") }, "files"), ".")
       : !first ? empty(body?.run && live(body.run) ? "No output yet." : "This run has no output.")
       : h("p.quiet.num", null, `Bytes ${count(first.start)} to ${count(o.pages.at(-1).next)}`, end ? ", the end" : "",
         end && body?.run && live(body.run) ? (stream.state === "open" ? "; new output appears here" : "; asked for once a minute") : "", ".");

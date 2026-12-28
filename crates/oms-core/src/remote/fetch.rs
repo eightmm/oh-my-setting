@@ -14,6 +14,7 @@ use crate::{
     scrub,
     store::{Store, plain_id, private_dir, stamp, write_atomic},
     types::{Failure, FailureKind, Result},
+    workspace,
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -44,6 +45,7 @@ const NAMED: usize = 5;
 const OWED: i64 = 30 * 86_400;
 /// Tries that the machine answered: with the waits between them, 21 hours.
 const TRIED: u32 = 9;
+const CHANGED: &str = "the file here is not the one that was fetched";
 const NOT_OURS: &str =
     "the file here is not the one that was fetched; move it away to fetch it again";
 
@@ -97,12 +99,45 @@ impl Row {
     fn intact(&self, to: &Path) -> bool {
         let file = self.name.as_ref().map(|name| to.join(name));
         file.and_then(|f| f.symlink_metadata().ok())
-            .is_some_and(|m| {
-                m.is_file()
-                    && self.local_stamp == Some(stamp(&m))
-                    && Some(m.len()) == self.size
-                    && (Some(m.mtime()), m.mtime_nsec()) == (self.modified_at, 0)
-            })
+            .is_some_and(|m| self.holds(&m))
+    }
+
+    /// The same of a file that is open, so that nothing can take its place meanwhile.
+    pub fn holds(&self, m: &fs::Metadata) -> bool {
+        m.is_file()
+            && self.local_stamp == Some(stamp(m))
+            && Some(m.len()) == self.size
+            && (Some(m.mtime()), m.mtime_nsec()) == (self.modified_at, 0)
+    }
+
+    /// Whether it is what the run printed: that has a name of OMS, or is a log of its job.
+    pub fn printed(&self, record: &Record) -> bool {
+        let rows = record.slurm.iter().flat_map(|s| &s.rows);
+        let mut logs = rows.flat_map(|r| [&r.output, &r.errors]).flatten();
+        self.name == Some(format!("oms/{}.out", record.id))
+            // The directory there may have another name for Slurm.
+            || logs.any(|log| Path::new(log).ends_with(&self.from))
+    }
+
+    /// Why nobody gets to read it, however it is here.
+    fn withheld(&self, record: &Record) -> Option<String> {
+        if workspace::is_private(&self.from) {
+            let why = "its name is one that often holds keys, so OMS does not hand it out here";
+            return Some(why.into());
+        }
+        match (self.level, &self.name) {
+            (Level::RemoteOnly, _) => Some(format!(
+                "it is only on {}, being large; `oms attach {} --get {}` fetches it",
+                record.machine,
+                record.id,
+                super::sh(&self.from)
+            )),
+            (Level::Failed, _) | (_, None) => {
+                let why = self.why.as_deref().unwrap_or("nobody knows why");
+                Some(format!("it did not come: {}", scrub::redact(why)))
+            }
+            _ => None,
+        }
     }
 }
 
@@ -770,6 +805,48 @@ fn directory(store: &Store, record: &Record) -> (PathBuf, Option<i64>) {
 fn manifest_at(to: &Path) -> Option<Manifest> {
     let text = fs::read(to.with_extension("json")).ok()?;
     serde_json::from_slice(&text).ok()
+}
+
+/// What came of a run's last attempt: where it is, how much of its named results is here,
+/// and for each file why [`open`] would not give it, if it would not.
+pub fn manifest(
+    store: &Store,
+    record: &Record,
+) -> Option<(PathBuf, Manifest, Vec<Option<String>>)> {
+    let to = directory(store, record).0;
+    let mut manifest = manifest_at(&to).filter(|m| m.belongs_to(record))?;
+    manifest.collected = gathered(record, &to, Some(&manifest)).unwrap_or_default();
+    let changed = |r: &Row| (!r.intact(&to)).then(|| CHANGED.to_string());
+    let why = manifest.files.iter();
+    let why = why.map(|r| r.withheld(record).or_else(|| changed(r)));
+    let why = why.collect();
+    Some((to, manifest, why))
+}
+
+/// One file of it, by its path there, if it is still as it came. No link is followed.
+pub fn open(store: &Store, record: &Record, from: &str) -> Result<(File, Row)> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    let to = directory(store, record).0;
+    let manifest = manifest_at(&to).filter(|m| m.belongs_to(record));
+    let mut rows = manifest.into_iter().flat_map(|m| m.files);
+    let row = rows.find(|r| r.from == from);
+    let row =
+        row.ok_or_else(|| Failure::invalid(format!("this run has no fetched file `{from}`")))?;
+    if let Some(why) = row.withheld(record) {
+        return Err(Failure::invalid(why));
+    }
+    let flags =
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOCTTY;
+    let reach = || {
+        let mut fd = open(&to, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+        for part in Path::new(row.name.as_ref()?) {
+            fd = openat(&fd, part, flags, Mode::empty()).ok()?;
+        }
+        let file = File::from(fd);
+        row.holds(&file.metadata().ok()?).then_some(file)
+    };
+    let file = reach().ok_or_else(|| Failure::invalid(CHANGED))?;
+    Ok((file, row))
 }
 
 /// Historical evidence for this exact attempt, not proof the files remain here.
