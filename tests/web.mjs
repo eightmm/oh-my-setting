@@ -12,24 +12,29 @@ class Node {
   prepend(...all) { this.childNodes.unshift(...all); }
   replaceChildren(...all) { this.childNodes = []; this.append(...all); }
   remove() {}
+  showModal() { this.open = true; }
+  close() { this.open = false; }
   setAttribute(name, value) { this[name] = value; }
   getBoundingClientRect() { return { top: 0 }; }
   get textContent() { return this.data ?? this.childNodes.map((n) => n.textContent).join(""); }
   find(cls) { return this.className?.split(" ").includes(cls) ? [this] : this.childNodes.flatMap((n) => n.find(cls)); }
 }
+const dialog = new Node();
 Object.assign(globalThis, {
   Node, innerHeight: 0, scrollY: 0, scrollTo() {}, requestAnimationFrame: setImmediate,
   IntersectionObserver: class { observe() {} unobserve() {} disconnect() {} },
-  document: { createElement: () => new Node(), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
+  document: { getElementById: () => dialog, createElement: () => new Node(), createTextNode: (data) => Object.assign(new Node(), { data }), documentElement: { scrollHeight: 0 } },
 });
 
-/// What the server answers now, and what it was asked.
+/// What the server answers now, what it was asked, and what it was sent.
 let answer;
 let asked = [];
-globalThis.fetch = async (path) => {
+let sent = [];
+globalThis.fetch = async (path, init) => {
   asked.push(path.replace("/api/v1", ""));
-  const body = await answer(asked.at(-1));
-  return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+  if (init.method === "POST") sent.push({ path: asked.at(-1), headers: init.headers, ...JSON.parse(init.body) });
+  const { status = 200, ...body } = await answer(asked.at(-1), init);
+  return { ok: status < 300, status, text: async () => JSON.stringify(body) };
 };
 const until = async (what, done) => {
   for (let i = 0; i < 400; i++) {
@@ -213,4 +218,135 @@ test("a patch of which a part was applied says so, and that the rest waits", asy
   await until("the run", () => shown().includes("Decision"));
   assert.match(shown(), /Decisionpartly applied/);
   assert.match(shown(), /Part of this patch is in your files\. The rest waits for your decision\./);
+});
+
+/// The page of a run whose login may act, and what is sent from it. `post` answers that.
+function acting(run, post, { files = [{ path: "a.txt", added: 1, deleted: 1 }], read_only = false } = {}) {
+  sent = [];
+  dialog.replaceChildren();
+  dialog.open = false;
+  answer = (path, init) => {
+    if (init.method === "POST") return post(JSON.parse(init.body), path);
+    if (path === "/overview" || path === "/projects?all=1") return { read_only, projects: [] };
+    if (path.endsWith("/patch")) return { files, text: "", cut: 0, tree: "4b82", redacted: false };
+    return { run, project_id: "p1", report: "" };
+  };
+  forget();
+  const view = runView(run.id, run.patch ? "changes" : "report", () => {});
+  const page = new Node();
+  const main = { querySelector: (what) => (what.includes("patch") && run.patch ? slot : null) };
+  const slot = new Node();
+  const draw = () => {
+    begin();
+    page.replaceChildren(...[view.render()].flat(9));
+    view.drawn(main);
+    settle();
+    return page;
+  };
+  const text = () => draw().textContent;
+  const press = async (word) => {
+    await until(word, () => button(draw(), word));
+    button(draw(), word).onclick();
+  };
+  return { draw, text, press, confirm: (word) => button(dialog, word).onclick() };
+}
+const buttons = (node) => (node.onclick ? [node.textContent] : node.childNodes.flatMap(buttons));
+const offered = (draw) => buttons(draw()).filter((b) => b.endsWith("\u2026"));
+
+test("a run offers what can be done with it, and only to who may", async () => {
+  const patch = { mode: "write", patch: "/p" };
+  const remote = { action: "remote", status: "running", remote: { machine: "lab" } };
+  const job = { machine: "lab", slurm: { job: "7", state: "RUNNING", stopping: true } };
+  for (const [more, all] of [
+    [{ status: "running" }, ["Cancel\u2026"]],
+    [{ status: "orphaned", action: "job" }, ["Cancel\u2026"]],
+    [remote, ["Stop on lab\u2026"]],
+    [{ ...remote, remote: job }, ["Stop again on lab\u2026"]],
+    [{}, ["Accept\u2026", "Reject\u2026"]],
+    [patch, ["Apply\u2026", "Accept\u2026", "Reject\u2026"]],
+    [{ ...patch, status: "failed", partially_applied: true }, ["Apply\u2026", "Accept\u2026", "Reject\u2026"]],
+    [{ ...patch, of: "r0" }, ["Accept\u2026", "Reject\u2026"]],
+    [{ ...patch, verdict: "rejected" }, []],
+    [{ ...patch, applied_at: 5 }, []],
+    [{ verdict: "accepted" }, []],
+    [{ action: "job" }, []],
+    [{ ...remote, status: "succeeded" }, []],
+  ]) {
+    const shown = async (read_only) => {
+      const { draw, text } = acting(made(1, more), null, { read_only });
+      // What one answer brings is asked for by the next draw.
+      for (let i = 0; i < 5; i++) {
+        text();
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.match(text(), /Runr1/);
+      return [offered(draw), text()];
+    };
+    const [able, open] = await shown(false);
+    assert.deepEqual(able, all, JSON.stringify(more));
+    const [none, said] = await shown(true);
+    assert.deepEqual(none, []);
+    assert.equal(said.includes("oms web link --control"), open.includes("for your decision"));
+  }
+});
+
+test("a patch is applied after a look at it, as it was shown", async () => {
+  const run = made(1, { mode: "write", patch: "/p", verified: { passed: false, command: "make" } });
+  const { text, press, confirm } = acting(run, ({ dry_run }) => {
+    if (!dry_run) run.applied_at = 5;
+    return { result: dry_run ? "fits" : "applied", files: [{ path: "a.txt", added: 1, deleted: 1 }], total: 1, conflicts: [], left_out: [], directory: "/repo" };
+  });
+  await press("Apply\u2026");
+  await until("the question", () => dialog.open);
+  assert.match(dialog.textContent, /1 file in \/repo\. Nothing is committed\.a\.txt\+1 -1.*Its check failed\./);
+  assert.equal(sent.length, 1, "nothing is done before the answer");
+  confirm("Apply to this file");
+  await until("it is told", () => text().includes("Applied 1 file in /repo. Nothing was committed."));
+  await until("and shown", () => text().includes("Decisionapplied"));
+  assert.ok(!dialog.open);
+  const what = { path: "/runs/r1/apply", headers: { "Content-Type": "application/json", "X-OMS-Act": "1" }, project: "p1", tree: "4b82" };
+  assert.deepEqual(sent, [{ ...what, dry_run: true }, what]);
+});
+
+test("a patch that meets other changes is no error, and one that is in place asks nothing", async () => {
+  const run = made(1, { mode: "write", patch: "/p" });
+  for (const [reply, said] of [
+    [{ status: 409, result: "conflict", conflicts: ["a.txt", "b.txt"] }, "these files have other changes in the same places: a.txt, b.txt."],
+    [{ result: "already", conflicts: [] }, "The files already are as this patch wants them"],
+    [{ status: 409, error: { kind: "refused", message: "the patch changed" } }, "Apply did not succeed: the patch changed."],
+  ]) {
+    const { text, press } = acting(run, () => reply);
+    await press("Apply\u2026");
+    await until(said, () => text().includes(said));
+    assert.ok(!dialog.open);
+    assert.equal(sent.length, 1);
+  }
+});
+
+test("an action whose answer is lost is not sent again and not called a failure", async () => {
+  const lost = () => { throw new TypeError("no server"); };
+  // As a proxy between answers when the server behind it is gone.
+  for (const post of [lost, () => ({ status: 502 })]) {
+    const { text, press, confirm } = acting(made(1, { status: "running" }), post);
+    await press("Cancel\u2026");
+    assert.equal(sent.length, 0);
+    asked = [];
+    confirm("Cancel the run");
+    await until("it is told", () => text().includes("No answer came. The action may have been carried out"));
+    assert.doesNotMatch(text(), /did not succeed/);
+    await until("the run is read again", () => asked.includes("/runs/r1"));
+    await new Promise((r) => setTimeout(r, 1200));
+    assert.equal(sent.length, 1);
+  }
+});
+
+test("what waits for the end of a run is not said once it has ended", async () => {
+  const run = made(1, { status: "running", finished_at: null });
+  const { text, press, confirm } = acting(run, () => ({ result: "requested" }));
+  await press("Cancel\u2026");
+  confirm("Cancel the run");
+  await until("it is told", () => text().includes("waiting for the run to stop"));
+  Object.assign(run, { status: "cancelled", finished_at: 9 });
+  await until("its end", () => text().includes("cancelled"));
+  assert.doesNotMatch(text(), /waiting for the run to stop/);
 });

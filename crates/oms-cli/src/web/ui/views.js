@@ -1,7 +1,7 @@
 // Every page but the one of a run. A view is {title, render()}; `draw` draws it again.
 import { age, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
-import { choice, empty, facts, flags, note, part, projectRow, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
+import { choice, empty, facts, flags, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
 
 const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "patches to decide", "patch to decide"],
   ["failed", "agents failed in 24 h", "agent failed in 24 h"], ["commands_failed", "commands failed in 24 h", "command failed in 24 h"],
@@ -70,7 +70,7 @@ export function inbox() {
     render() {
       const r = use("/inbox");
       return [title("Inbox", taken(r.data)), part(r, (d) => (d.items.length ? [
-        h("p.note.quiet", null, "This page is read-only. Decide on a patch or answer a run in Pi: /oms opens the Agent Hub."),
+        reads() && h("p.note.quiet", null, "This page is read-only. Decide on a patch or answer a run in Pi: /oms opens the Agent Hub."),
         waitingList(d.items),
         d.total > d.items.length && empty(`The first ${count(d.items.length)} of ${count(d.total)}.`),
       ] : empty("Nothing waits for you.")))];
@@ -205,7 +205,7 @@ export function project(id, draw) {
           ], "wide"),
           p.waiting || mine.length ? section("Needs you", null, part(waits, () => (mine.length ? [
             h("div.rows", null, mine.map((i) => waitingRow(i, false))),
-            h("p.note.quiet", null, "To decide, open the Agent Hub with /oms in Pi, in this project."),
+            reads() && h("p.note.quiet", null, "To decide, open the Agent Hub with /oms in Pi, in this project."),
             cut && note("warn", `This is what the inbox lists of it, and that is cut: it holds ${count(waits.data.items.length)} of ${count(waits.data.total)}. ${some(p.waiting, "decision")} in all here.`),
           ] : empty(`${some(p.waiting, "decision")} here, older than what the inbox lists. See them in Pi with /oms.`)))) : null,
           jobs.length || work.error ? section("Started on other machines", null, part(work, () => jobTable(jobs))) : null,

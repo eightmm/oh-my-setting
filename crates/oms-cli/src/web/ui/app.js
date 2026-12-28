@@ -190,7 +190,9 @@ function draw(at) {
   // The address says what is there: a view may not draw over another one.
   morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" ") }, frame()));
   view.drawn?.(document.getElementById("main"));
-  if (focus !== document.activeElement && focus?.isConnected) focus.focus({ preventScroll: true });
+  if (focus !== document.activeElement)
+    // What had it may be gone, such as the button of what was done.
+    (focus?.isConnected ? focus : document.querySelector("#main h1"))?.focus({ preventScroll: true });
   const waits = use("/overview").data?.inbox_total;
   settle();
   watch(); // what a view watches can depend on what it has read
@@ -263,7 +265,7 @@ function step(by) {
 
 let went = 0; // when g was pressed
 addEventListener("keydown", (e) => {
-  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || keys.open || !view || session === "out") return;
+  if (e.ctrlKey || e.metaKey || e.altKey || e.isComposing || document.querySelector("dialog[open]") || !view || session === "out") return;
   const field = e.target.closest?.("input, select, textarea");
   if (e.key === "Escape") {
     if (field) {

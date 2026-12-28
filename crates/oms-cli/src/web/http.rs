@@ -47,6 +47,7 @@ const STRANGERS: usize = 12;
 /// The page, which is in the binary. It holds nothing of the user's.
 const FILES: &[(&str, &str, &str)] = &[
     ("/", HTML, include_str!("ui/index.html")),
+    ("/act.js", JS, include_str!("ui/act.js")),
     ("/app.css", CSS, include_str!("ui/app.css")),
     ("/api.js", JS, include_str!("ui/api.js")),
     ("/app.js", JS, include_str!("ui/app.js")),

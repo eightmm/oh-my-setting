@@ -51,8 +51,9 @@ const long = (r) => (r.text.length <= 6000 ? r : pieces(r.text).map((text, i) =>
 const size = (f) => (!f ? null : f.added === null && f.deleted === null ? "binary" : [
   h("span.added", null, `+${count(f.added)}`), " ", h("span.deleted", null, `-${count(f.deleted)}`)]);
 
-/// `files` counts the whole patch in its order; `text` can end before that.
-export function diff({ files, text, cut }) {
+/// `files` counts the whole patch in its order; `text` can end before that. The names that the
+/// user picks go into `chosen`, and `picked` is told; the page shows the boxes only to who may.
+export function diff({ files, text, cut }, chosen, picked) {
   const parts = parse(text);
   const all = Array.from({ length: Math.max(files.length, parts.length) }, (_, i) =>
     ({ path: files[i]?.path ?? parts[i].path, counts: files[i], rows: parts[i]?.rows }));
@@ -75,6 +76,8 @@ export function diff({ files, text, cut }) {
     setTimeout(go, 80);
     blocks[i].querySelector("button").focus({ preventScroll: true });
   };
+  const pick = (path) => all.length > 1 && h("label.pick", null, h("input", { type: "checkbox", "aria-label": `Choose ${path}`,
+    onchange: (e) => { chosen[e.target.checked ? "add" : "delete"](path); picked(); } }));
   let open = true;
   const fold = h("button", { type: "button", onclick: () => {
     open = !open;
@@ -84,7 +87,7 @@ export function diff({ files, text, cut }) {
   return h("div", null,
     cut ? note("warn", `This patch goes on: its last ${count(cut)} bytes are not shown here. Read it whole in Pi or with Git.`) : null,
     h("div.title", null, h("h2", null, some(all.length, "file")), all.length > 1 && fold),
-    h("ul.files", null, all.map((f, i) => h("li", null, blocks[i]
+    h("ul.files", null, all.map((f, i) => h("li", null, pick(f.path), blocks[i]
       ? h("button.row.jump", { type: "button", onclick: () => jump(i) }, h("span.name", null, f.path), h("span.num", null, size(f.counts)))
       : h("span.row.jump", null, h("span.name", null, f.path), h("span.num", null, size(f.counts), " not in the part shown"))))),
     blocks);

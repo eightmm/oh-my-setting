@@ -68,6 +68,11 @@ A patch goes only where OMS knows the repository that it was made in: not into a
 same path, also after you moved the original. A project that is new to OMS takes a minute or two
 until then.
 
+The page asks before each of these, once, and sends it once. The buttons are on the page of the
+run, those for a patch above the patch itself. Before the question for a patch it looks at what
+would change, and says what speaks against it, such as a check that failed. If no answer comes it
+says so and does not try again: the action may have been carried out.
+
 It starts, retries and instructs nothing: that is done in Pi. An action goes on to its end when
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
 15 seconds for one, but not for another machine.

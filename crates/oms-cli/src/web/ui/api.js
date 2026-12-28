@@ -4,16 +4,19 @@ import { clock } from "./dom.js";
 
 const BASE = "/api/v1";
 const WAIT = 20_000;
+/// An action that asks another machine is answered after 150 s at the latest.
+const LONG = 180_000;
 /// A resource is asked for at most this often, however many events name it.
 export const APART = 1000;
 /// Kept for going back to a view; those on screen are always kept.
 const MOST = 40;
 
 class Fault extends Error {
-  constructor(kind, message, status) {
+  constructor(kind, message, status, told = false) {
     super(message);
     this.kind = kind;
     this.status = status;
+    this.told = told; // whether OMS said so: else nobody knows what became of the request
   }
 }
 
@@ -23,16 +26,16 @@ let changed = () => {};
 let denied = () => {};
 export const listen = (onchange, ondenied) => { changed = onchange; denied = ondenied; };
 
-async function ask(path, init) {
+async function ask(path, init, wait = WAIT) {
   let reply;
   let body;
   try {
-    reply = await fetch(BASE + path, { ...init, cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(WAIT) });
+    reply = await fetch(BASE + path, { ...init, cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(wait) });
     body = await reply.text();
   } catch (e) {
     const slow = e.name === "TimeoutError";
     net.lost ??= Date.now() / 1000;
-    throw new Fault("network", slow ? "the server did not answer within 20 s" : "the server cannot be reached", 0);
+    throw new Fault("network", slow ? `the server did not answer within ${wait / 1000} s` : "the server cannot be reached", 0);
   }
   net.ok = Date.now() / 1000;
   net.lost = null;
@@ -40,15 +43,19 @@ async function ask(path, init) {
   try { value = JSON.parse(body); } catch { /* told below */ }
   if (typeof value?.now === "number") clock(value.now);
   if (reply.ok && (value || !body)) return value;
+  // An action that changed nothing, and says why.
+  if (reply.status === 409 && value?.result) return value;
   const said = value?.error;
-  const fault = new Fault(said?.kind || "unknown", said?.message || (reply.ok ? "the answer of the server cannot be read" : `the server answered ${reply.status} without a reason`), reply.status);
+  const fault = new Fault(said?.kind || "unknown", said?.message || (reply.ok ? "the answer of the server cannot be read" : `the server answered ${reply.status} without a reason`), reply.status, Boolean(said));
   if (reply.status === 401 && path !== "/login") denied();
   throw fault;
 }
 
 export const get = (path) => ask(path);
-export const post = (path, value) =>
-  ask(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
+export const post = (path, value, more, wait) =>
+  ask(path, { method: "POST", headers: { "Content-Type": "application/json", ...more }, body: JSON.stringify(value) }, wait);
+/// Something done to a run. It is never sent again by itself, whatever came of it.
+export const act = (path, value) => post(path, value, { "X-OMS-Act": "1" }, LONG);
 
 const kept = new Map();
 let watched = new Set();

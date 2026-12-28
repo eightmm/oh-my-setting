@@ -2,13 +2,13 @@
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { stream } from "./live.js";
-import { decision, empty, facts, live, note, part, section, state, title, to, took, tokens, unheard } from "./parts.js";
+import { command, decision, empty, facts, live, note, part, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
+import { Actions, undecided } from "./act.js";
 import { markdown } from "./md.js";
 import { Output } from "./lines.js";
 import { diff } from "./diff.js";
 
 const TABS = [["report", "Report"], ["activity", "Activity"], ["output", "Output"], ["changes", "Changes"]];
-const command = (run) => run.action === "job" || run.action === "remote";
 const words = (name) => (name ? String(name).replaceAll("_", " ") : "unknown");
 const list = (items) => items?.length ? h("ul.plain", null, items.map((i) => h("li", null, i))) : null;
 const at = (t) => (typeof t === "number" ? h("time", { title: age(t) }, stamp(t)) : null);
@@ -174,8 +174,9 @@ class Activity {
 export function runView(id, asked, draw) {
   const path = `/runs/${encodeURIComponent(id)}`;
   const activity = new Activity(id, draw);
+  const actions = new Actions(id, draw);
   let output = null;
-  let patch = null; // the patch in the page and what it was made from
+  let patch = null; // the patch in the page, what it was made from, and the files chosen in it
   let gone = false;
   let body = null;
   let unfolded = false;
@@ -189,9 +190,13 @@ export function runView(id, asked, draw) {
       : run.mode === "write" && !command(run) ? "This run changed nothing that a patch could hold."
       : command(run) ? "A command works in place: its changes are not recorded with it." : "This run was read-only: it has no changes.");
     const waits = { "patch not decided": "This patch waits for your decision.", "partly applied": "Part of this patch is in your files. The rest waits for your decision." }[decision(run)];
+    const got = use(`${path}/patch`);
+    const mine = undecided(run) && !run.of && reads() === false;
     return [
-      waits && note("warn", waits, " This page cannot make it: open the Agent Hub with /oms in Pi, in this project, to apply, accept or reject it."),
-      part(use(`${path}/patch`), () => h("div", { "data-slot": "patch" })),
+      waits && note("warn", waits, reads() && [" Decide in Pi with /oms, or log in with a code from ", h("code", null, "oms web link --control"), "."]),
+      reads() === false && actions.patch(run, patch, body.project_id),
+      undecided(run) && !run.of && h("p.note.quiet", null, "To have it changed, tell Pi: ", h("code", null, `revise ${id}: \u2026`)),
+      part(got, () => h("div", { "data-slot": "patch", class: mine ? "choosing" : "" })),
     ];
   }
 
@@ -221,7 +226,8 @@ export function runView(id, asked, draw) {
             run.error && note("bad", h("b", null, words(run.error.kind)), ": ", run.error.message,
               run.error.resets_at ? ` Resets ${age(run.error.resets_at)}.` : ""),
             run.status === "orphaned" && note("warn", "The process that owned this run is gone. The next OMS that starts settles it; its worker may still run."),
-            live(run) && run.activity && h("p.note", null, h("b", null, "Now: "), run.activity)),
+            live(run) && run.activity && h("p.note", null, h("b", null, "Now: "), run.activity),
+            reads() === false && actions.head(run, now)),
           h("aside", { class: unfolded ? "unfolded" : "" },
             h("button.unfold", { type: "button", "aria-expanded": String(unfolded), onclick: () => { unfolded = !unfolded; draw(); } }, "Facts",
               h("span.quiet", null, [!command(run) && run.model, took(run) && ` ${took(run)}`])),
@@ -253,7 +259,11 @@ export function runView(id, asked, draw) {
       const got = files && use(`${path}/patch`).data;
       if (got) {
         // Drawn again only when it is another patch, or folds and place would be lost.
-        if (patch?.text !== got.text) patch = { text: got.text, el: diff(got) };
+        if (patch?.got.text !== got.text || patch.got.tree !== got.tree) {
+          const chosen = new Set();
+          patch = { got, chosen, el: diff(got, chosen, draw), unpick: () => { patch = null; draw(); } };
+          draw(); // what can be done with it is known now
+        }
         if (patch.el.parentNode !== files) files.replaceChildren(patch.el);
       }
     },
@@ -263,7 +273,7 @@ export function runView(id, asked, draw) {
       else output?.poke(name === "output" ? e.end : undefined);
     },
     reset() { output?.again(); },
-    close() { output?.close(); },
+    close() { output?.close(); actions.close(); },
   };
 
   function tools(place) {

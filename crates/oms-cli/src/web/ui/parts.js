@@ -1,6 +1,6 @@
 // Pieces that several views share.
 import { age, clean, h, known, now, short, some, span, stamp, when } from "./dom.js";
-import { refresh } from "./api.js";
+import { refresh, use } from "./api.js";
 
 /// Addresses in the page. Only these build one, so an id can never be more than an id.
 export const to = {
@@ -36,6 +36,9 @@ export function state(name) {
 }
 
 export const live = (run) => ["queued", "waiting", "starting", "running", "orphaned"].includes(run.status);
+
+/// Whether this login may only look. As long as nobody has said, it is neither yes nor no.
+export const reads = () => use("/overview").data?.read_only;
 
 export const note = (tone, ...text) => h("p", { class: `note ${tone}`, role: tone === "bad" ? "alert" : null }, text);
 
@@ -104,7 +107,8 @@ export function decision(run) {
   return !run.patch ? null : run.status === "succeeded" ? "patch not decided" : "partial patch";
 }
 
-const command = (run) => run.action === "job" || run.action === "remote";
+/// Not an agent, but a command here or on another machine.
+export const command = (run) => run.action === "job" || run.action === "remote";
 
 export function runRow(run) {
   const who = command(run) ? (run.remote ? `on ${run.remote.machine}` : "on this computer") : `${known(run.model || run.served_model)}`;
