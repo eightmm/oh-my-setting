@@ -352,7 +352,7 @@ enum Command {
 
 #[derive(Subcommand)]
 enum Later {
-    /// Rearm pending schedules when the systemd user manager starts.
+    /// Rearm pending schedules and looks at remote runs when the systemd user manager starts.
     Startup {
         /// Remove only the OMS startup unit. Leave current schedules alone.
         #[arg(long)]
@@ -362,7 +362,7 @@ enum Later {
     Restore { identity: String },
     /// End one; its id is in `oms schedule`.
     Cancel { id: String },
-    /// Fire what is due; the schedules' timer runs this.
+    /// Fire what is due and look at remote runs; the timer runs this.
     #[command(hide = true)]
     Tick,
 }

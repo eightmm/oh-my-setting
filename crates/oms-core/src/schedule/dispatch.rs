@@ -489,9 +489,9 @@ pub(super) async fn pass(manager: &Arc<Manager>, agents: bool) -> Result<(Vec<St
 
 /// The detached look: starts the agent work that is due, and stays while that runs
 /// so that its outcome is recorded, looking again meanwhile. One at a time runs;
-/// with nothing to do it ends at once and, once no agent work is scheduled, stops
-/// its timer. Beside that it looks at the remote runs that are due and brings what they owe:
-/// neither holds up the other.
+/// with nothing to do it ends at once and, once no agent work is scheduled and no
+/// remote run is followed, stops its timer. Beside that it looks at the remote runs that
+/// are due and brings what they owe: neither holds up the other.
 pub async fn tick(manager: Arc<Manager>) -> Result<()> {
     let wake = manager.store.schedules().join("wake");
     let Some(turn) = manager.store.lock("schedules/tick.lock")? else {
