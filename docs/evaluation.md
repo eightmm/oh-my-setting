@@ -2040,8 +2040,6 @@ change requires no ledger migration but loses the extra observations.
 
 ### When outstanding reservations exceed the counter (2026-12-28)
 
-The budget correctly refused new starts but reported the same exact pending
-estimate for the largest representable total and every larger total. In
 [Local clock checks](evidence/local-clocks.jsonl) found that a job created
 at second 20 and finished at 40 with no observed start was reported as 20 s
 waiting and 0 s executing. The new result is two unknowns and 20,000 ms
@@ -2052,6 +2050,17 @@ retained ledger, incorrect readings in at least one pre-existing field fell
 from 22/26 to 0/26. RPC and CLI matched throughout. These are reporting
 checks, not a change to the admission clock or actual workload timings.
 
+[Admission and remote clocks](evidence/replay-clocks.jsonl) caught three
+more cases. An admission at epoch zero looked like a completed request.
+Replaying an earlier admission with the same ID and attempt turned a
+7-second span into 14 seconds despite the conflict warning. A remote action
+wrongly tagged as a local run doubled execution from 4 to 8 seconds beside
+a separate 71-second remote receipt. Incorrect readings fell from 16/28 to
+0/28. The invalid run now marks the affected request damaged, blocking new
+starts. The valid remote receipt remains visible.
+
+The budget correctly refused new starts but reported the same exact pending
+estimate for the largest representable total and every larger total. In
 [72 offline cases](evidence/pending-overflow.jsonl) `d00827bf819a` →
 `084062f27ddc` changed 16/16 overflowing totals from a saturated number to
 `null` with an explicit flag. The exact maximum, zero, missing and resolved

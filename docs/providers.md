@@ -599,7 +599,10 @@ the attempts. The two are never added. If neither covers the other, the
 request shows unknown input, output and cache counts for that worker;
 admission keeps the larger observed count on each side. This doesn't
 rewrite the run or reconstruct attempts that never reached the ledger.
-The wall time spans retained local events. Missing start times need not
+The wall time spans retained local events. An admission alone gives no
+finish time. Only the first retained admission for each attempt can set the
+start of this span. A remote action in a local run receipt marks the request
+damaged, not a second measurement of the remote job. Missing start times need not
 hide the interval from creation to finish. Reversed or unrepresentable
 endpoints withhold wall time. Queue and execution times sum across
 parallel runs with one-second resolution. `queue_sum_secs` and

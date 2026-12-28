@@ -991,7 +991,15 @@ time only `usage.summary` and compare the complete request with an independent
 indicated part. The retry is a subset, not a further charge. Missing and
 impossible write counts must stay unknown without losing valid input or reads.
 
-[Local clocks](local-clocks.jsonl) compares release `d00827bf819a` and
+[Admission and remote clock checks](replay-clocks.jsonl) compare release
+`d8fff23a2fd7` and debug `598b491cd9ae` on 14 additional synthetic roots.
+Repeat with the first row in the archive. `observed`: wall milliseconds,
+local execution seconds, remote execution seconds, worker count, conflicting
+receipts, damaged receipts. `front` and `tail` vary the tag position of a
+malformed local run with a remote action. Both must leave the real remote
+row intact. The CLI and `usage.summary` were compared for each root.
+
+[Local clocks](local-clocks.jsonl) compare release `d00827bf819a` and
 debug `4793af414fc6` with 13 synthetic request roots in `runs.jsonl`, then
 only in `runs.jsonl.1`. Each row compares CLI and RPC. `observed` and
 `correct` positions: queue seconds, execution seconds, missing local phase
