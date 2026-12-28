@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     io,
+    net::SocketAddr,
     pin::Pin,
     sync::{Arc, Mutex, MutexGuard},
     task::{Context, Poll, Waker, ready},
@@ -156,10 +157,11 @@ pub async fn serve(server: Arc<Server>, tcp: TcpListener, unix: Option<UnixListe
     let strangers = Arc::new(Semaphore::new(STRANGERS));
     loop {
         let accepted = tokio::select! {
-            got = tcp.accept() => got.map(|(io, peer)| {
-                if ours(&io, peer) {
+            got = tcp.accept() => got.and_then(|(io, peer)| {
+                if ours(&io, peer)? {
                     admit(io, Door::Local, &server, &places, &strangers);
                 }
+                Ok(())
             }),
             got = accept(unix.as_ref()) => got.map(|io| {
                 let me = rustix::process::getuid().as_raw();
@@ -186,53 +188,74 @@ async fn accept(unix: Option<&UnixListener>) -> io::Result<tokio::net::UnixStrea
 /// Whether the other end of a loopback connection is a process of this user. Anyone with
 /// an account here can connect; elsewhere than on Linux nobody tells who did.
 #[cfg(target_os = "linux")]
-fn ours(io: &tokio::net::TcpStream, peer: std::net::SocketAddr) -> bool {
+fn ours(io: &tokio::net::TcpStream, peer: SocketAddr) -> io::Result<bool> {
     let me = rustix::process::getuid().as_raw();
-    let Ok(here) = io.local_addr() else {
-        return false;
-    };
-    // The kernel's table can skip a row while others come and go.
-    (0..3).any(|_| {
-        ["/proc/net/tcp", "/proc/net/tcp6"].iter().any(|table| {
-            let table = std::fs::read_to_string(table).unwrap_or_default();
-            owner(&table, peer, here) == Some(me)
-        })
-    })
+    Ok(owner(peer, io.local_addr()?)? == Some(me))
 }
 
 #[cfg(not(target_os = "linux"))]
-fn ours(_: &tokio::net::TcpStream, _: std::net::SocketAddr) -> bool {
-    true
+fn ours(_: &tokio::net::TcpStream, _: SocketAddr) -> io::Result<bool> {
+    Ok(true)
 }
 
-/// The user of the open connection that is at `peer` on its own end, and goes to `here`.
+/// The user of the open connection that is at `peer` on its own end, and goes to `here`. The
+/// kernel is asked for this one alone (sock_diag(7)): its table in /proc has those of
+/// everybody, and whoever is to be kept out could make it long.
 #[cfg(target_os = "linux")]
-fn owner(table: &str, peer: std::net::SocketAddr, here: std::net::SocketAddr) -> Option<u32> {
-    use std::net::{IpAddr, SocketAddr};
-    // Each 32 bits of an address as this machine reads them as a number.
-    let words = |bytes: &[u8]| -> String {
-        let words = bytes.as_chunks::<4>().0.iter();
-        words
-            .map(|b| format!("{:08X}", u32::from_ne_bytes(*b)))
-            .collect()
+fn owner(peer: SocketAddr, here: SocketAddr) -> io::Result<Option<u32>> {
+    use rustix::{
+        io::Errno,
+        net::{
+            AddressFamily, RecvFlags, SendFlags, SocketFlags, SocketType, netlink::SOCK_DIAG, recv,
+            send, socket_with,
+        },
     };
-    // A client with an IPv6 socket has its row in the other table.
-    let forms = |at: SocketAddr| {
-        let IpAddr::V4(ip) = at.ip() else {
-            return [String::new(), String::new()];
-        };
-        let (short, long) = (words(&ip.octets()), words(&ip.to_ipv6_mapped().octets()));
-        [short, long].map(|ip| format!("{ip}:{:04X}", at.port()))
+    use std::net::IpAddr;
+    const HEAD: usize = 16; // nlmsghdr
+    const ASKED: usize = HEAD + 56; // and inet_diag_req_v2
+    const TOLD: usize = HEAD + 72; // and inet_diag_msg
+    const BY_FAMILY: u16 = 20;
+    const ERROR: u16 = 2;
+    const TCP: u8 = 6;
+    const OPEN: u8 = 1;
+    let (IpAddr::V4(from), IpAddr::V4(to)) = (peer.ip(), here.ip()) else {
+        return Ok(None);
     };
-    let (theirs, mine) = (forms(peer), forms(here));
-    table.lines().skip(1).find_map(|row| {
-        let row: Vec<&str> = row.split_whitespace().take(8).collect();
-        let [_, local, remote, "01", _, _, _, uid] = row[..] else {
-            return None;
+    let mut ask = [0; ASKED];
+    let mut put = |at: usize, bytes: &[u8]| ask[at..at + bytes.len()].copy_from_slice(bytes);
+    put(0, &(ASKED as u32).to_ne_bytes());
+    put(4, &BY_FAMILY.to_ne_bytes());
+    put(6, &1_u16.to_ne_bytes()); // a request
+    put(HEAD, &[AddressFamily::INET.as_raw() as u8, TCP]);
+    put(HEAD + 4, &(1_u32 << OPEN).to_ne_bytes());
+    put(HEAD + 8, &peer.port().to_be_bytes());
+    put(HEAD + 10, &here.port().to_be_bytes());
+    put(HEAD + 12, &from.octets());
+    put(HEAD + 28, &to.octets());
+    put(HEAD + 48, &[0xff; 8]); // whichever socket is there
+
+    let (family, kind) = (AddressFamily::NETLINK, SocketType::DGRAM);
+    let kernel = socket_with(family, kind, SocketFlags::CLOEXEC, Some(SOCK_DIAG))?;
+    send(&kernel, &ask, SendFlags::empty())?;
+    let mut told = [0; 1024];
+    // It answered while it was asked.
+    let (_, n) = recv(&kernel, &mut told[..], RecvFlags::DONTWAIT)?;
+    let word = |at: usize| u32::from_ne_bytes([told[at], told[at + 1], told[at + 2], told[at + 3]]);
+    let kind = u16::from_ne_bytes([told[4], told[5]]);
+    if kind == ERROR && n >= HEAD + 4 {
+        let e = io::Error::from_raw_os_error((word(HEAD) as i32).wrapping_neg());
+        return match e.raw_os_error() == Some(Errno::NOENT.raw_os_error()) {
+            true => Ok(None),
+            false => Err(e),
         };
-        let fits = (0..2).any(|i| theirs[i] == local && mine[i] == remote);
-        fits.then(|| uid.parse().ok()).flatten()
-    })
+    }
+    if kind != BY_FAMILY || n < TOLD {
+        return Err(io::Error::other(
+            "the kernel does not say whose a connection is",
+        ));
+    }
+    // One that was closed belongs to nobody, which reads as root.
+    Ok((told[HEAD + 1] == OPEN).then(|| word(HEAD + 64)))
 }
 
 /// How long a client may take.
@@ -656,30 +679,23 @@ mod tests {
         assert!(all.expect("it never ends").is_ok() && got.len() < 1000);
     }
 
-    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_connection_belongs_to_whoever_holds_its_other_end() {
-        let row = |local: &str, remote: &str, state: &str, uid: &str| {
-            format!(
-                "   0: {local} {remote} {state} 00000000:00000000 00:00000000 00000000 {uid} 0 1 1\n"
-            )
-        };
-        let (peer, here) = ("0100007F:9C40", "0100007F:1E25");
-        let long = |at: &str| format!("0000000000000000FFFF0000{at}");
-        let owner = |rows: &[String]| {
-            let table = format!("  sl  local_address\n{}", rows.concat());
-            let at = |port| ([127, 0, 0, 1], port).into();
-            super::owner(&table, at(40000), at(7717))
-        };
-        assert_eq!(owner(&[row(peer, here, "01", "1000")]), Some(1000));
-        // The server's own end has the server's user, whoever connected.
-        assert_eq!(owner(&[row(here, peer, "01", "1000")]), None);
-        // Closed ones are listed as root's.
-        assert_eq!(owner(&[row(peer, here, "06", "0")]), None);
-        assert_eq!(owner(&[row("0100007F:9C41", here, "01", "1000")]), None);
-        assert_eq!(
-            owner(&[row(&long(peer), &long(here), "01", "1001")]),
-            Some(1001)
-        );
+        use std::net::{TcpListener, TcpStream};
+        let me = rustix::process::getuid().as_raw();
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let here = server.local_addr().unwrap();
+        // A client with an IPv6 socket is the same.
+        for name in ["127.0.0.1", "::ffff:127.0.0.1"] {
+            let client = TcpStream::connect((name, here.port())).unwrap();
+            let (io, peer) = server.accept().unwrap();
+            assert_eq!(owner(peer, here).unwrap(), Some(me), "{name}");
+            let other = (peer.ip(), if peer.port() == 1 { 2 } else { 1 }).into();
+            assert_eq!(owner(other, here).unwrap(), None);
+            drop(client);
+            let _ = std::io::Read::read(&mut &io, &mut [0]);
+            assert_eq!(owner(peer, here).unwrap(), None, "{name}");
+        }
     }
 }
