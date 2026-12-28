@@ -55,7 +55,8 @@ opens the login page to the internet.
 ## What it shows, and what not
 
 - Projects are those of `oms projects list --all`, with the names, pins and places they
-  have there; an archived one is shown on request. A new one appears within a minute or two.
+  have there; an archived one is shown on request. A new one, or a new name, takes a minute or two to
+  appear.
 - An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
 - Other machines are shown as OMS last saw them, with the time. The page connects to none
   and does not ask Tailscale. One with `tailscale` set is therefore `unknown` where it
