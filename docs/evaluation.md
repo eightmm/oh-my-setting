@@ -3030,6 +3030,26 @@ not a real cluster. A controller cannot count jobs that left no record or
 whose entire directory disappeared. It also cannot assign a broken record
 to a machine reliably: submissions elsewhere can be blocked until repair.
 
+### An interrupted first observation
+
+The stricter inventory also made an existing race costly. A failed initial
+write could leave a visible directory without a record, blocking later
+submissions. At `26071517def4` the first event and record are prepared
+under a private non-run name and published together without replacing an
+existing directory. Forget moves the directory out of view before removing
+files. Refresh refuses to recreate a record inside a damaged directory.
+The held-job regression also caught a local inventory error being saved
+as a machine failure. Background recovery now backs off on transport or
+timeout failures, not a local inventory refusal.
+
+[Eight disk-full injections](evidence/remote-publication.jsonl) at first
+event or record sync. No initial submission in either version. Partial run
+directories went from 4/4 to 0/4 and a later independent fake job from
+0/4 to 4/4 released. [The 48-case identity test](evidence/remote-retained.jsonl)
+still observed zero extra submissions or releases in all ten damaged
+cases on the new build. A process death can leave hidden staging files;
+this is not a power-loss guarantee or a repair for older damaged records.
+
 ## Idle agent and collection queries (2026-12-27)
 
 New reference `f65c351f05a9`, distinct from the December 26 comparison.

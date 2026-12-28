@@ -644,6 +644,14 @@ scheduler observation: we checked both IDs, job number, command and no
 cancellation in that case. A preliminary trial stopped on that refresh;
 its three duplicate rows are not part of this matrix. No real job or SSH.
 
+[Publication failures](remote-publication.jsonl) use the same offline
+fixture with debug builds `cac6f21937f7` and `26071517def4`. Inject ENOSPC
+at `fdatasync` with strace for the initial event and then, in a new fixture,
+for the temporary record. Check that the one injection hit the intended
+file, no first `sbatch` ran, then submit a different job without injection.
+Reverse build order on the second pass. [Retention controls](remote-retained.jsonl)
+repeat the 48 identity cases above with the new debug build.
+
 ## Hub refresh under activity
 
 [Hub notices](hub-notices.jsonl) and [list syscalls](hub-files.jsonl).

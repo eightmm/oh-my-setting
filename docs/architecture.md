@@ -1423,7 +1423,12 @@ leaves it alone. A display can skip an unreadable remote record. A new Slurm
 submission or release cannot: it could be an outstanding job on that machine.
 Until the right record is readable this can block even other machines. An explicit
 stop of a different, confirmed job still works. A prior `.read` receipt alone
-cannot release a copy while the run directory remains.
+cannot release a copy while the run directory remains. A first save publishes
+the initial event and record by renaming the staged directory; removal moves
+it out of the inventory first. A crash can leave an ignored `.remote-*`
+staging directory. Never infer from a missing file in a visible directory
+that a job was never sent. Check the scheduler and restore the matching
+record from backup; do not force a resubmission with a new ID.
 
 The 200 runs that ended last stay, and
 apart from them the last 200 commands started elsewhere (none that still runs is dropped, and one whose named
