@@ -1785,8 +1785,13 @@ fn graphics(fit: &mut Fit, f: &Facts, now: bool, want: &Want) {
     let kind = want.gpu_type.as_deref().unwrap_or_default();
     let named: Vec<_> = f.cards.iter().filter(|c| is_kind(&c.name, kind)).collect();
     let free = |c: &Card| c.free.filter(|_| now);
+    // What a reservation would give now. Without a size only an idle card counts.
+    let room = |c: &Card| match (want.vram_gb, c.left_mb.filter(|_| now)) {
+        (Some(size), Some(mb)) => Some(facts::holds(mb << 10, size)),
+        _ => free(c),
+    };
     // Display work can use some memory even on a card free of compute jobs.
-    // For a busy card report its capacity but never count it as available.
+    // For a busy card report its capacity.
     let large = |c: &Card| {
         let Some(size) = want.vram_gb else {
             return Some(true);
@@ -1798,8 +1803,8 @@ fn graphics(fit: &mut Fit, f: &Facts, now: bool, want: &Want) {
         Some(facts::holds(mb.checked_mul(1024)?, size))
     };
     let big: Vec<_> = named.iter().filter(|c| large(c) != Some(false)).collect();
-    let used = big.iter().filter(|c| free(c) == Some(false)).count();
-    let sure = |c: &&&&Card| free(c) == Some(true) && large(c) == Some(true);
+    let used = big.iter().filter(|c| room(c) == Some(false)).count();
+    let sure = |c: &&&&Card| room(c) == Some(true) && large(c) == Some(true);
     let sure = big.iter().filter(sure).count();
     let short = |n: usize| (n as u64) < want.gpus;
     if short(named.len()) {
@@ -1812,7 +1817,7 @@ fn graphics(fit: &mut Fit, f: &Facts, now: bool, want: &Want) {
             .push(format!("{n} of its {all} GPUs have {size} GB"));
     } else if short(big.len() - used) {
         let all = big.len();
-        let how = big.iter().filter(|c| free(c) == Some(false));
+        let how = big.iter().filter(|c| room(c) == Some(false));
         let how: Vec<_> = how.map(|c| c.usage()).collect();
         let how = remote::some(&how);
         fit.why
@@ -1827,7 +1832,7 @@ fn graphics(fit: &mut Fit, f: &Facts, now: bool, want: &Want) {
                 ..Gpus::default()
             });
             of.total += 1;
-            of.free += u64::from(free(card) == Some(true));
+            of.free += u64::from(room(card) == Some(true));
             of.most_on_one = of.free;
         }
         fit.free = kinds.into_values().collect();

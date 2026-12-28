@@ -523,7 +523,7 @@ A job must fit one node of a permitted partition that is up, with its GPUs, proc
 memory together, the most that the partition gives of a node, and the time limit. Where all such nodes are
 down, drained or reserved, the answer is `unknown`. OMS does not add up nodes or overlapping partitions or treat
 different models on one node as the same GPU. On a machine without Slurm, what is in use now does
-not count, as nothing queues there, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
+not count, and a `scratch` or `data` that is missing is named. It lists potential fits first, then unknowns,
 then exclusions. Within a tier it prefers enough free now, then a machine
 whose data was checked, then one where it is only registered, then GPU preference,
 a requested build cache marker, free GPUs (or processors) and finally machine name.
@@ -605,7 +605,8 @@ zero. Do not sum these ranges.
 `phase_sum_secs` instead adds the five measured phases of one run, combining
 controller milliseconds before rounding down. `history.phase_sum` ranges over
 such sums only. Missing any phase (including a collection receipt), multiple
-tasks or overflow leaves the sum unknown. The sum misses intervening waits,
+tasks or overflow leaves the sum unknown. So does a run that reserved something: how long
+it waited there is unknown, and so is its queue phase. The sum misses intervening waits,
 earlier Slurm attempts and any separate validation step.
 
 `through_collection_ms` is a separate **wall interval**, not another phase.
@@ -633,13 +634,15 @@ as CLI JSON. The comparison reuses the existing records, not an extra SSH call.
 
 The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
 of this project there with how long it took; without Slurm also the room in `root` and `scratch` and the commands of
-OMS that run there now, whose GPU use may only begin. OMS estimates no waiting or running time.
+OMS that run there now, whose GPU use may only begin; what they reserved is
+counted. OMS estimates no waiting or running time.
 
 `--gpu-type` accepts a single kind or up to eight comma-separated alternatives in
 preference order. OMS tests each kind independently on the same reading. It never
 adds together the available cards of two alternatives to satisfy the requested count.
-On idle workstation cards, `--vram-gb` compares the requested size against free
-memory after subtracting current use such as the display server.
+With `--vram-gb` a card without Slurm counts as available when that much of it can still be
+[reserved](#reserve-what-a-run-needs), also beside a program that uses the rest. Without it only a
+free card counts, though a reservation without `vram_mb` would also start on what is left of a used one.
 
 A missing reading, incomplete job array, or unverified allocation on a
 configured account cannot establish eligibility. The free count is conservative

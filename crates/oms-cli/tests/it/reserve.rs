@@ -459,6 +459,56 @@ fn a_gpu_is_shared_by_what_is_left_of_it() {
 }
 
 #[test]
+fn placement_and_reservations_go_by_the_same_memory() {
+    let rig = rig("GPU-a|Fake RTX 6000|24000|12000\n");
+    // Login files that move what the core keeps do not move this.
+    let login = "export XDG_STATE_HOME=~/elsewhere HOSTNAME=other\n";
+    rig.put("far/.bash_profile", login);
+    let lab = || rig.json(&["machines", "lab", "--refresh"])["facts"]["cards"][0].take();
+    // Used by nobody that is listed: whether it is free nobody can tell, what is left is known.
+    let card = lab();
+    assert_eq!(
+        (&card["free"], &card["left_mb"]),
+        (&Value::Null, &json!(12000)),
+        "{card}"
+    );
+    for home in ["", "far"] {
+        let place = rig.home.join(home).join(".local/state/oms-reserved");
+        assert!(!place.exists(), "a look reserves nothing");
+    }
+    let fits = |gb: &str| {
+        let all = rig.json(&["jobs", "--gpus", "1", "--vram-gb", gb, "--local"]);
+        let all = all["machines"].as_array().unwrap().clone();
+        let of = |name: &str| all.iter().find(|m| m["name"] == name).unwrap().clone();
+        ["lab", "(local)"].map(of)
+    };
+    for fit in fits("12") {
+        assert_eq!(
+            (&fit["eligible"], &fit["free"][0]["free"]),
+            (&json!(true), &json!(1)),
+            "{fit}"
+        );
+    }
+    let far = on(&rig, "vram_mb=8192", "gpu far 0");
+    let near = computes(&rig, "near", "vram_mb=8192", 0);
+    eventually("the one there runs", || begun(&rig, "far"));
+    let card = lab();
+    assert_eq!(
+        (&card["free"], &card["left_mb"]),
+        (&json!(false), &json!(3808)),
+        "{card}"
+    );
+    for fit in fits("8") {
+        assert_eq!(fit["eligible"], false, "{fit}");
+        let why = "1 of 1 GPUs are in use now (in use, 12 GB used, 3.7 GB can be reserved";
+        assert!(fit["why"][0].as_str().unwrap().starts_with(why), "{fit}");
+    }
+    assert!(fits("3").iter().all(|fit| fit["eligible"] == true));
+    go(&rig, "far near");
+    assert_eq!([far, near].map(|child| done(child).0), [0; 2]);
+}
+
+#[test]
 fn a_reservation_ends_with_its_last_process() {
     let rig = rig(ONE);
     // Its shell is killed and what it started goes on.
