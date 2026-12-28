@@ -1582,6 +1582,15 @@ One first pair excluded from timing, then eight alternating pairs. Counts per
 call; CPU includes waited children. Per-cell p95 is the maximum. To check the
 race, run `cargo test -p oms-cli --test it -- clean_history_checks placement_can_ask`.
 
+[Private-only fast path](private-head.csv) repeats the same matrix with a
+fresh baseline measurement and `80e2bf33486a`. `ls_tree` counts recursive
+walks only. The new-private case has one nonrecursive `ls-tree --full-tree`
+on literal names, included in `git`; the tracked private edit has none.
+Neither replaces the post-status tree and HEAD read. For the two additional
+regressions, run `cargo test -p oms-cli --test it -- a_new_private_file_can a_private_change_below`.
+The sparse test checks the subsequent snapshot with the real core and fake
+SSH, not merely a missing history row.
+
 ## Pi endpoint checks
 
 [Plan guard rows](pi-endpoints.jsonl) compare `6762aee1a991` with
