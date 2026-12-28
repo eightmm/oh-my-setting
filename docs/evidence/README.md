@@ -956,6 +956,15 @@ time only `usage.summary` and compare the complete request with an independent
 indicated part. The retry is a subset, not a further charge. Missing and
 impossible write counts must stay unknown without losing valid input or reads.
 
+[Pending totals](pending-overflow.jsonl) use debug cores with the same
+20-token limit, five places, fake Codex and fresh `route-bench.py` homes.
+For M = 2⁶⁴−1 the inputs are [0,0], [missing,missing], [2,missing,3],
+[M−2,2], [M−2,3], [M,2,1], [missing,M,10], [M,1,4] with the first
+resolved by a 5+2 attempt, and [M,1] replayed identically. Both orders
+with and without the first row in the archive. `pending` is a decimal
+string or null to avoid JS rounding. Check `usage.summary` against
+`status --usage --request ID --json`, then try one start per case.
+
 [Admission replays](admission-replay.jsonl): `43d6d48d190b` (same Rust
 sources as #1229) and `88b3399ee860`. Six alternating debug pairs, one
 fresh fake-provider home per condition, token limit 20, worker limit 5.

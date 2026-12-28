@@ -2038,6 +2038,17 @@ and RPC views agreed. Summary p50/p95 rose from 3.50/6.17 to 4.18/7.09 ms;
 this is an accounting correction, not a performance win. Reverting the
 change requires no ledger migration but loses the extra observations.
 
+### When outstanding reservations exceed the counter (2026-12-28)
+
+The budget correctly refused new starts but reported the same exact pending
+estimate for the largest representable total and every larger total. In
+[72 offline cases](evidence/pending-overflow.jsonl) `d00827bf819a` →
+`084062f27ddc` changed 16/16 overflowing totals from a saturated number to
+`null` with an explicit flag. The exact maximum, zero, missing and resolved
+controls stayed distinct. No overflowing request gained a start. Each arm
+started 16 fake workers in allowed cases. CLI and RPC agreed on all rows.
+These are deliberately extreme synthetic ledger values, not observed costs.
+
 ### An impossible cache write can look valid after summation
 
 A retained receipt reported 10 input tokens including 2 reads and 9 writes.

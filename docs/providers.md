@@ -577,6 +577,12 @@ If retained copies disagree, `conflicting_receipts` is true. Read these as
 necessarily the correct one. No new budgeted worker starts on that request. This is
 separate from rotation, terminal corrections and scheduler updates.
 
+`pending_estimated_tokens` sums the known estimates of outstanding starts.
+`pending_without_estimate` counts reservations without one. No known estimate
+or a sum too large to represent gives `null`. Only in the latter case is
+`pending_estimates_overflow: true` present, and any configured request token
+limit has no room for new starts. Neither estimate is a measured charge.
+
 `damaged_receipts` means a retained row named this request but could not
 be read. This can happen after an interrupted write or when another core
 wrote a newer format. The figures exclude that row. New budgeted starts
