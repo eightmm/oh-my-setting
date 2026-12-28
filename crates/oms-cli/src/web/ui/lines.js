@@ -1,0 +1,272 @@
+// Long text: only what is near the viewport is in the page. The rest is empty boxes of the
+// height it had, or would have at one row for each line.
+import { clean, h } from "./dom.js";
+import { APART, get } from "./api.js";
+
+const ROW = 18; // the line height of .lines in app.css
+const LINES = 80;
+const CHARS = 6000;
+const chunks = new WeakMap();
+
+const near = new IntersectionObserver((seen) => {
+  for (const e of seen) {
+    const c = chunks.get(e.target);
+    if (e.isIntersecting) c.show();
+    else c.hide();
+  }
+}, { rootMargin: "1000px 0px" });
+
+class Chunk {
+  constructor(rows, fill) {
+    this.fill = fill;
+    this.shown = false;
+    this.el = h("div.chunk");
+    this.high = rows * ROW;
+    this.el.style.height = `${this.high}px`;
+    chunks.set(this.el, this);
+    near.observe(this.el);
+  }
+  show() {
+    if (this.shown) return;
+    this.shown = true;
+    this.el.style.height = "";
+    this.el.replaceChildren(...this.fill());
+  }
+  hide() {
+    if (!this.shown) return;
+    // Zero in a closed file: then the last known height stays.
+    this.high = this.el.offsetHeight || this.high;
+    this.shown = false;
+    this.el.style.height = `${this.high}px`;
+    this.el.replaceChildren();
+  }
+  gone() {
+    near.unobserve(this.el);
+    this.el.remove();
+  }
+}
+
+/// A line longer than a chunk goes in pieces: one alone can be megabytes.
+export const pieces = (line) => line.match(/[^]{1,6000}/gu) || [line];
+
+/// Cuts `items` into chunks by number and by size.
+export function windowed(items, size, node) {
+  const out = [];
+  for (let i = 0; i < items.length;) {
+    const from = i;
+    for (let chars = 0; i < items.length && i - from < LINES && chars < CHARS; i++) chars += size(items[i]);
+    const to = i;
+    out.push(new Chunk(to - from, () => items.slice(from, to).map(node)));
+  }
+  return out;
+}
+
+const PAGE = 65_536; // `store::PAGE`
+/// Pages of output held at once, about 1.5 MB: the others are asked for again.
+const HELD = 24;
+/// How far below the viewport the next page is asked for.
+const AHEAD = 800;
+/// What the core puts where output is no longer kept.
+const CUT = "[\u2026 the middle of this output was not kept \u2026]\n";
+const bytes = (text) => new TextEncoder().encode(text).length;
+
+/// The output of one run. The server gives a page from a byte offset and the offset after it,
+/// and ends a page after a full line. A page here is [start, next) with its text.
+export class Output {
+  constructor(id, changed) {
+    this.id = id;
+    this.changed = changed;
+    this.pages = [];
+    this.error = null;
+    this.busy = false;
+    this.loaded = false;
+    this.atEnd = false;
+    this.told = 0; // where the output ends by the last event that was not followed yet
+    this.poking = false;
+    this.poked = -APART;
+    this.timer = 0;
+    this.cut = false; // whether the first page follows a gap
+    this.box = h("div.lines", { tabindex: "0", role: "region", "aria-label": "Output" });
+    this.foot = h("div.foot");
+    this.el = h("div", null, this.box, this.foot);
+    this.below = new IntersectionObserver(() => this.fill(), { rootMargin: `${AHEAD}px 0px` });
+    this.below.observe(this.foot);
+  }
+
+  /// Gets the next page while the end of what is here is near the viewport.
+  fill() {
+    if (this.busy || this.poking || !this.loaded || this.atEnd || this.error || !this.el.isConnected) return;
+    if (this.foot.getBoundingClientRect().top < innerHeight + AHEAD) this.more();
+  }
+
+  get atStart() { return !this.pages.length || this.pages[0].start === 0; }
+
+  page(query) { return get(`/runs/${encodeURIComponent(this.id)}/output?${query}`); }
+
+  /// One request at a time; the page is told before and after.
+  async work(job) {
+    if (this.busy) return;
+    this.busy = true;
+    this.error = null;
+    this.changed();
+    try {
+      await job();
+      this.loaded = true;
+    } catch (e) {
+      this.error = e;
+    }
+    this.busy = false;
+    this.changed();
+    if (this.told) this.poke(this.told);
+    else this.fill();
+  }
+
+  put(page, first) {
+    const lines = (clean(page.text).match(/[^\n]*\n|[^\n]+$/g) || []).flatMap(pieces);
+    page.chunks = windowed(lines, (l) => l.length, (l) => document.createTextNode(l));
+    page.el = h("div", null, page.chunks.map((c) => c.el));
+    if (first) {
+      this.pages.unshift(page);
+      this.box.prepend(page.el);
+    } else {
+      this.pages.push(page);
+      this.box.append(page.el);
+      // Without waiting for the observer, or the end of a growing output would blink.
+      for (const c of page.chunks.slice(-2)) c.show();
+    }
+  }
+
+  drop(first) {
+    const page = first ? this.pages.shift() : this.pages.pop();
+    for (const c of page.chunks) c.gone();
+    page.el.remove();
+    if (first) this.cut = false;
+    else this.atEnd = false;
+  }
+
+  clear() {
+    while (this.pages.length) this.drop(true);
+    this.cut = false;
+    this.atEnd = false;
+  }
+
+  /// Where the text of an answer begins is known only by counting back from its end. A page
+  /// asked for at any byte begins within a line: that piece goes, the page before has it.
+  /// `from` is where it was asked for, 0 for the first byte and undefined for the end.
+  whole({ text, next }, from) {
+    const cut = text.lastIndexOf(CUT);
+    if (cut >= 0) return { text: text.slice(cut + CUT.length), cut: true, start: next - bytes(text.slice(cut + CUT.length)), next };
+    if (from ?? next > bytes(text)) {
+      const line = text.indexOf("\n") + 1;
+      if (line && line < text.length) text = text.slice(line);
+      else if (from) return { text, cut: false, start: from, next };
+    }
+    return { text, cut: false, start: Math.max(0, next - bytes(text)), next };
+  }
+
+  end() {
+    return this.work(async () => {
+      const page = this.whole(await this.page("tail=1"));
+      this.clear();
+      if (page.text) this.put(page, true);
+      this.cut = page.cut;
+      this.atEnd = true;
+    });
+  }
+
+  start() {
+    return this.work(async () => {
+      const { text, next } = await this.page("offset=0");
+      this.clear();
+      if (text) this.put({ text, start: 0, next }, true);
+      this.atEnd = !text;
+    });
+  }
+
+  more() {
+    return this.work(async () => {
+      const at = this.pages.at(-1)?.next ?? 0;
+      const { text, next } = await this.page(`offset=${at}`);
+      if (!text || next <= at) { this.atEnd = true; return; }
+      const last = this.pages.at(-1);
+      // Output that comes in small pieces, or in the middle of a line, joins the page before it.
+      const held = last ? last.next - last.start : 0;
+      if (last && (held < PAGE / 2 || (held < 4 * PAGE && !/[\r\n]$/.test(last.text)))) {
+        const joined = { text: last.text + text, start: last.start, next };
+        const cut = this.cut;
+        // The height stays while the old one is taken out, or the page would jump.
+        this.box.style.minHeight = `${this.box.offsetHeight}px`;
+        this.drop(false);
+        this.put(joined, false);
+        this.cut = cut;
+        requestAnimationFrame(() => { this.box.style.minHeight = ""; });
+      } else this.put({ text, start: at, next }, false);
+      if (this.pages.length > HELD) this.drop(true);
+    });
+  }
+
+  earlier() {
+    return this.work(async () => {
+      const until = this.pages[0].start;
+      const from = Math.max(0, until - PAGE);
+      let page = this.whole(await this.page(`offset=${from}`), from);
+      // A long line made the answer end early: get the rest, a few times at most.
+      for (let i = 0; i < 4 && page.next < until; i++) {
+        const { text, next } = await this.page(`offset=${page.next}`);
+        if (next <= page.next) break;
+        page = { ...page, text: page.text + text, next };
+      }
+      if (page.next < until) throw new Error("the part before this one could not be put together");
+      const extra = page.next - until;
+      if (extra) {
+        const all = new TextEncoder().encode(page.text);
+        page = { ...page, text: new TextDecoder().decode(all.slice(0, Math.max(0, all.length - extra))), next: until };
+      }
+      if (page.text) this.put(page, true);
+      this.cut = page.cut;
+      while (this.pages.length > HELD) this.drop(false);
+    });
+  }
+
+  /// The run wrote more, up to `end` if that is known. Only a reader at the end gets it at
+  /// once, and stays at the end. However many events come, it is read once a second.
+  async poke(end = Infinity) {
+    if (!this.loaded || !this.atEnd) return;
+    this.told = Math.max(this.told, end);
+    if (this.busy || this.timer) return;
+    const wait = this.poked + APART - performance.now();
+    if (wait > 0) {
+      this.timer = setTimeout(() => { this.timer = 0; this.poke(this.told); }, wait);
+      return;
+    }
+    this.poked = performance.now();
+    end = this.told;
+    this.told = 0;
+    const last = () => this.pages.at(-1)?.next ?? 0;
+    if (last() >= end) return;
+    const root = document.documentElement;
+    const follows = this.el.isConnected && root.scrollHeight - innerHeight - scrollY < 120;
+    this.atEnd = false;
+    this.poking = true;
+    for (let i = 0; i < 8 && !this.atEnd && !this.error; i++) {
+      await this.more();
+      if (last() >= end) this.atEnd = true;
+    }
+    this.poking = false;
+    this.changed();
+    if (follows) this.bottom();
+  }
+
+  /// Twice, as what comes into view may be higher than it was taken for.
+  bottom() {
+    const down = () => scrollTo(0, document.documentElement.scrollHeight);
+    down();
+    requestAnimationFrame(() => { down(); setTimeout(down, 60); });
+  }
+
+  close() {
+    clearTimeout(this.timer);
+    this.below.disconnect();
+    this.clear();
+  }
+}

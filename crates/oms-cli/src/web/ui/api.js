@@ -1,0 +1,111 @@
+// Requests, and the resources a view looks at: each keeps its last good data, so a failure
+// never empties the page.
+import { clock } from "./dom.js";
+
+const BASE = "/api/v1";
+const WAIT = 20_000;
+/// A resource is asked for at most this often, however many events name it.
+export const APART = 1000;
+/// Kept for going back to a view; those on screen are always kept.
+const MOST = 40;
+
+class Fault extends Error {
+  constructor(kind, message, status) {
+    super(message);
+    this.kind = kind;
+    this.status = status;
+  }
+}
+
+/// When the server last answered at all, and when it began not to.
+export const net = { ok: null, lost: null };
+let changed = () => {};
+let denied = () => {};
+export const listen = (onchange, ondenied) => { changed = onchange; denied = ondenied; };
+
+async function ask(path, init) {
+  let reply;
+  let body;
+  try {
+    reply = await fetch(BASE + path, { ...init, cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(WAIT) });
+    body = await reply.text();
+  } catch (e) {
+    const slow = e.name === "TimeoutError";
+    net.lost ??= Date.now() / 1000;
+    throw new Fault("network", slow ? "the server did not answer within 20 s" : "the server cannot be reached", 0);
+  }
+  net.ok = Date.now() / 1000;
+  net.lost = null;
+  let value = null;
+  try { value = JSON.parse(body); } catch { /* told below */ }
+  if (typeof value?.now === "number") clock(value.now);
+  if (reply.ok && (value || !body)) return value;
+  const said = value?.error;
+  const fault = new Fault(said?.kind || "unknown", said?.message || (reply.ok ? "the answer of the server cannot be read" : `the server answered ${reply.status} without a reason`), reply.status);
+  if (reply.status === 401 && path !== "/login") denied();
+  throw fault;
+}
+
+export const get = (path) => ask(path);
+export const post = (path, value) =>
+  ask(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(value) });
+
+const kept = new Map();
+let watched = new Set();
+let wanted = new Set();
+
+/// The resource at `path`, for as long as the view that is drawn asks for it.
+export function use(path) {
+  wanted.add(path);
+  let r = kept.get(path);
+  if (!r) {
+    r = { path, data: null, error: null, busy: false, again: false, timer: 0, begun: -APART };
+    kept.set(path, r);
+    load(r);
+  } else if (!watched.has(path)) refresh(path);
+  return r;
+}
+
+/// Called around a draw: what it used is what events may refresh.
+export const begin = () => { wanted = new Set(); };
+export function settle() {
+  watched = wanted;
+  for (const [path, r] of kept) {
+    if (kept.size <= MOST) break;
+    if (!watched.has(path) && !r.busy) kept.delete(path);
+  }
+}
+
+export function refresh(path) {
+  const r = kept.get(path);
+  if (!r || r.timer) return;
+  if (r.busy) { r.again = true; return; }
+  const wait = r.begun + APART - performance.now();
+  if (wait <= 0) load(r);
+  else r.timer = setTimeout(() => { r.timer = 0; load(r); }, wait);
+}
+
+/// Refreshes what is on screen and passes `test`.
+export const refreshShown = (test = () => true) => [...watched].filter(test).forEach(refresh);
+
+async function load(r) {
+  r.busy = true;
+  r.begun = performance.now();
+  try {
+    r.data = await get(r.path);
+    r.error = null;
+  } catch (e) {
+    r.error = e;
+  }
+  r.busy = false;
+  // Logged out meanwhile: what came back is nobody's.
+  if (kept.get(r.path) !== r) return;
+  if (r.again) { r.again = false; refresh(r.path); }
+  changed();
+}
+
+export function forget() {
+  for (const r of kept.values()) clearTimeout(r.timer);
+  kept.clear();
+  watched = new Set();
+}
