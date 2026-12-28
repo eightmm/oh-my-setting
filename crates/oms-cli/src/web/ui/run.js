@@ -2,7 +2,7 @@
 import { age, count, h, known, morph, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { stream } from "./live.js";
-import { command, decision, empty, facts, live, note, part, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
+import { command, decision, empty, facts, live, mobile, note, part, reads, section, state, title, to, took, tokens, unheard } from "./parts.js";
 import { Actions, undecided } from "./act.js";
 import { markdown } from "./md.js";
 import { Output } from "./lines.js";
@@ -115,9 +115,9 @@ function happened(e) {
   return words(e.kind);
 }
 
-/// The name of a project; the overview leaves out archived ones.
-function named(id) {
-  const at = (path) => use(path).data?.projects.find((p) => p.id === id)?.name;
+/// What is known of a project; the overview leaves out archived ones.
+function project(id) {
+  const at = (path) => use(path).data?.projects.find((p) => p.id === id);
   return id && (at("/overview") ?? at("/projects?all=1"));
 }
 
@@ -196,6 +196,7 @@ export function runView(id, asked, draw) {
       waits && note("warn", waits, reads() && [" Decide in Pi with /oms, or log in with a code from ", h("code", null, "oms web link --control"), "."]),
       reads() === false && actions.patch(run, patch, body.project_id),
       undecided(run) && !run.of && h("p.note.quiet", null, "To have it changed, tell Pi: ", h("code", null, `revise ${id}: \u2026`)),
+      undecided(run) && !run.of && mobile(project(body.project_id)),
       part(got, () => h("div", { "data-slot": "patch", class: mine ? "choosing" : "" })),
     ];
   }
@@ -231,7 +232,7 @@ export function runView(id, asked, draw) {
           h("aside", { class: unfolded ? "unfolded" : "" },
             h("button.unfold", { type: "button", "aria-expanded": String(unfolded), onclick: () => { unfolded = !unfolded; draw(); } }, "Facts",
               h("span.quiet", null, [!command(run) && run.model, took(run) && ` ${took(run)}`])),
-            about(run, body.project_id, named(body.project_id))),
+            about(run, body.project_id, project(body.project_id)?.name)),
           h("div.main", null,
             h("nav.tabs", { "aria-label": "Parts of this run" }, TABS.map(([name, text]) =>
               h("a", { href: to.run(id, name), "aria-current": name === now ? "page" : null }, text))),

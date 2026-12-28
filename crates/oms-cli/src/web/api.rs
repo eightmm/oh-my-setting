@@ -4,6 +4,7 @@ use super::{
     Server, act,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
+    pi,
     snapshot::Snapshot,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -90,7 +91,7 @@ pub async fn route(
         let empty = method == Method::HEAD;
         return stream(server, door, session, query, request.headers(), empty).await;
     }
-    let body = read(server, &known, path, query).await?;
+    let body = read(server, door, &known, path, query).await?;
     Ok(told(StatusCode::OK, body))
 }
 
@@ -160,6 +161,7 @@ impl<'a> Query<'a> {
 
 async fn read(
     server: &Arc<Server>,
+    door: Door,
     known: &Known,
     path: &str,
     query: Query<'_>,
@@ -169,6 +171,10 @@ async fn read(
         ["overview"] => {
             query.only(&[])?;
             overview(server, known).await
+        }
+        ["pi"] => {
+            query.only(&[])?;
+            pi::state(server, door).await
         }
         ["projects"] => {
             query.only(&["all"])?;
@@ -282,7 +288,7 @@ async fn read(
 
 /// Reads files off the loop, some at once. Of a read that hangs the place stays taken, but
 /// nobody waits for it.
-async fn reading<T: Send + 'static>(
+pub async fn reading<T: Send + 'static>(
     server: &Arc<Server>,
     read: impl FnOnce(&Server) -> Result<T, Refusal> + Send + 'static,
 ) -> Result<T, Refusal> {

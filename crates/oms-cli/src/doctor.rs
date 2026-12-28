@@ -252,7 +252,7 @@ async fn pi(deep: bool) -> Vec<Tool> {
 }
 
 /// Where Pi looks, read as Pi reads it.
-fn agent_dir() -> PathBuf {
+pub(crate) fn agent_dir() -> PathBuf {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     match std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from) {
         Some(dir) if !dir.as_os_str().is_empty() => match dir.strip_prefix("~") {
@@ -269,7 +269,7 @@ fn file_json(path: &Path) -> Option<Value> {
 
 /// The entries of `packages` in Pi's settings: source, and false when switched
 /// off. `None` is a file that is there but cannot be read.
-fn settings(agent: &Path) -> Option<Vec<(String, bool)>> {
+pub(crate) fn settings(agent: &Path) -> Option<Vec<(String, bool)>> {
     let file = agent.join("settings.json");
     if !file.exists() {
         return Some(Vec::new());
@@ -610,7 +610,7 @@ fn oms_extension(
 }
 
 /// The name in `npm:NAME[@VERSION]`, where a version may be an address.
-fn npm_name(source: &str) -> Option<&str> {
+pub(crate) fn npm_name(source: &str) -> Option<&str> {
     let rest = source.strip_prefix("npm:")?.trim();
     let scope = usize::from(rest.starts_with('@'));
     let end = rest[scope..].find('@').map_or(rest.len(), |at| at + scope);
@@ -619,7 +619,7 @@ fn npm_name(source: &str) -> Option<&str> {
 
 /// The text of a file of less than `most` bytes, or None where there is none. What was opened
 /// is checked, not an earlier look at it: never a link, and no pipe keeps us waiting.
-fn read(path: &Path, most: u64) -> Result<Option<String>, String> {
+pub(crate) fn read(path: &Path, most: u64) -> Result<Option<String>, String> {
     use rustix::fs::{Mode, OFlags};
     let flags =
         OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::NOCTTY;

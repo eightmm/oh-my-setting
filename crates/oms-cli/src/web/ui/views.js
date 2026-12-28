@@ -2,7 +2,7 @@
 import { age, count, h, known, short, some, span, stamp, when } from "./dom.js";
 import { get, use } from "./api.js";
 import { setting } from "./notices.js";
-import { choice, empty, facts, flags, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
+import { choice, empty, facts, flags, mobile, note, part, projectRow, reads, runRow, section, state, table, taken, title, to, unheard, waitingRow } from "./parts.js";
 
 const COUNTS = [["running", "running"], ["waiting", "waiting"], ["patches", "patches to decide", "patch to decide"],
   ["failed", "agents failed in 24 h", "agent failed in 24 h"], ["commands_failed", "commands failed in 24 h", "command failed in 24 h"],
@@ -200,8 +200,8 @@ export function project(id, draw) {
               p.last_possible_use > (p.used_at ?? 0) && h("div.quiet", null, `maybe as late as ${age(p.last_possible_use)}`)]],
             ["First seen", typeof p.first_at === "number" ? stamp(p.first_at) : "unknown"],
             ["Goals", !p.now ? "nothing within a week" : g.active + g.paused ? [`${g.active} active, ${g.paused} paused`, g.until && `, goes on ${age(g.until)}`] : "none"],
-            ["Sessions", !p.now ? "nothing within a week" : p.now.sessions.length ? h("ul.plain", null, p.now.sessions.map((s) =>
-              h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at)))) : "none open"],
+            ["Sessions", !p.now ? "nothing within a week" : p.now.sessions.length ? [h("ul.plain", null, p.now.sessions.map((s) =>
+              h("li", null, h("b", null, s.name), ` ${some(s.terminals, "terminal")}, used `, when(s.used_at)))), mobile(p)] : "none open"],
             ["Summary", p.now?.summary || "nothing within a week"],
           ], "wide"),
           p.waiting || mine.length ? section("Needs you", null, part(waits, () => (mine.length ? [

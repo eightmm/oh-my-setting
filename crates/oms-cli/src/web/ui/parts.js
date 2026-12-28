@@ -89,6 +89,19 @@ export const table = (label, heads, rows) =>
     h("tbody", null, rows.map(({ key, cells }) => h("tr", { "data-key": key }, cells.map((cell, i) =>
       h(i ? "td" : "th", { class: heads[i][1], scope: i ? null : "row", "data-head": heads[i][0] }, h("div", null, cell)))))));
 
+/// Where to talk to Pi itself, for a project in which it is open.
+export function mobile(project) {
+  if (!project?.now?.sessions.length) return null;
+  const said = (...text) => h("p.note.quiet", null, text);
+  return part(use("/pi"), (pi) => {
+    if (!pi.installed) return said("To talk to Pi from here, add pi-mobile: ", h("code", null, "scripts/install.sh --with mobile"), ", then /remote in Pi.");
+    if (!pi.answers) return said("No Pi session shares itself now. Type /remote in Pi.");
+    if (!pi.url) return said("/remote in Pi shows its address. OMS did not find it when oms web started.");
+    return [h("a", { href: pi.url, target: "_blank", rel: "noopener noreferrer" }, "Pi on the phone and in the browser (lists all sessions)"),
+      said("A browser must be paired there once: /remote pair. One session can be left out of the list.")];
+  });
+}
+
 const first = (text) => clean(text || "").trim().split("\n", 1)[0].slice(0, 300);
 
 export function took(run) {

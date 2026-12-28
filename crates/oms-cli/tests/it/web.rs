@@ -567,6 +567,167 @@ fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
     assert_eq!(rig.read("opened").trim(), url);
 }
 
+/// Adds pi-mobile to the Pi of a rig, on this port.
+fn with_mobile(rig: &Rig, agent: &str, port: u16, more: &str) {
+    let settings = r#"{"packages":["npm:pi-mobile@0.4.0"]}"#;
+    rig.put(&format!("{agent}/settings.json"), settings);
+    let config = format!("{agent}/pi-mobile/config.json");
+    rig.put(&config, &format!("{{\"port\":{port}{more}}}"));
+}
+
+#[test]
+fn a_port_of_its_own_leaves_443_to_pi_mobile() {
+    let mut rig = Rig::new();
+    let socket = in_tailnet(&mut rig);
+    // The Tailscale that the user names is asked, and no other one is.
+    rig.program("bin/tailscale", "#!/bin/sh\necho \"$@\" >>$HOME/wrong");
+    rig.program(
+        "own/ts",
+        "#!/bin/sh\necho \"$@\" >>$HOME/asked; case \"$*\" in *serve*) cat $HOME/serve.json;; \
+         *) cat $HOME/net.json;; esac",
+    );
+    let daemon = rig.home.join("own/t.sock");
+    let _daemon = std::os::unix::net::UnixListener::bind(&daemon).unwrap();
+    rig.config("[network.tailscale]\nbinary = \"~/own/ts\"\nsocket = \"~/own/t.sock\"\n");
+    let pi = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = pi.local_addr().unwrap().port();
+    with_mobile(&rig, ".pi/agent", port, "");
+    let to = |port| json!({"Handlers": {"/": {"Proxy": format!("http://127.0.0.1:{port}")}}});
+    let serve = json!({"TCP": {"443": {"HTTPS": true}, "10000": {"HTTPS": true}},
+        "Web": {"desk.t.example:10000": to(1), "desk.t.example:443": to(port)}});
+    rig.put("serve.json", &serve.to_string());
+
+    let client = format!(
+        "{} --socket={}",
+        rig.home.join("own/ts").display(),
+        daemon.display()
+    );
+    let said = |arg: &str, end: &str| {
+        let mut child = rig
+            .command()
+            .args(["web", "--port", "0", arg])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut said = String::new();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        while !said.contains(end) && out.read_line(&mut said).unwrap() > 0 {}
+        child.kill().unwrap();
+        child.wait().unwrap();
+        said
+    };
+    let hint = "pi-mobile is there now. Use --tailscale=8443, or its phones must be paired again.";
+    let off = format!("run `{client} serve --https=443 off`");
+    let usual = said("--tailscale", &off);
+    assert!(usual.contains(hint) && usual.contains(&off), "{usual}");
+    let off = format!("run `{client} serve --https=8443 off`");
+    let other = said("--tailscale=8443", &off);
+    let to = format!("{client} serve --bg --https=8443 unix:{}", socket.display());
+    for part in [&to, &off, "\n  https://desk.t.example:8443/#login="] {
+        assert!(other.contains(part), "{part}: {other}");
+    }
+    assert!(!other.contains("pi-mobile"), "{other}");
+    let wrong = refused(&rig, &["--port", "0", "--tailscale=444"]);
+    assert_eq!(wrong.status.code(), Some(2));
+
+    rig.put("asked", "");
+    let mut web = Web::with(&rig, &["--tailscale=8443"]);
+    let get = |web: &Web, path: &str, host: &str| {
+        let host = format!("X-Forwarded-Host: {host}\r\n");
+        through(&socket, web, "GET", path, &host, "")
+    };
+    for (host, status) in [("", 200), (":443", 200), (":8443", 200), (":10000", 421)] {
+        let got = get(&web, "/", &format!("desk.t.example{host}"));
+        assert_eq!(got.status, status, "{host}");
+    }
+    assert_eq!(get(&web, "/", "desk.t.example.evil").status, 421);
+    let body = json!({"code": web.code}).to_string();
+    let login = |web: &Web, origin: &str| {
+        let headers = format!("Content-Type: application/json\r\nOrigin: {origin}\r\n");
+        through(&socket, web, "POST", "/api/v1/login", &headers, &body)
+    };
+    assert_eq!(login(&web, "https://desk.t.example").status, 403);
+    let got = login(&web, "https://desk.t.example:8443");
+    assert_eq!(got.status, 200, "{}", got.body);
+    web.cookie = cookie(&got);
+    let state = |web: &Web| get(web, "/api/v1/pi", "desk.t.example:8443").json();
+    for _ in 0..3 {
+        let said = state(&web);
+        assert_eq!(said["url"], "https://desk.t.example/", "{said}");
+        assert_eq!(said["answers"], true);
+    }
+    // It was asked about another port than this one.
+    let pi = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    with_mobile(&rig, ".pi/agent", pi.local_addr().unwrap().port(), "");
+    let said = state(&web);
+    assert_eq!(
+        (&said["answers"], &said["url"]),
+        (&json!(true), &json!(null))
+    );
+
+    let stopped = rig.cli(&["web", "stop"]);
+    assert!(text(&stopped).contains(&off), "{}", text(&stopped));
+    let asked = rig.read("asked");
+    let count = |what: &str| asked.lines().filter(|l| l.ends_with(what)).count();
+    assert_eq!(count("serve status --json"), 1, "{asked}");
+    let through = format!("--socket={} ", daemon.display());
+    assert!(asked.lines().all(|l| l.starts_with(&through)), "{asked}");
+    assert!(!rig.home.join("wrong").exists());
+}
+
+#[test]
+fn the_page_is_told_whether_pi_mobile_is_there() {
+    let mut rig = Rig::new();
+    rig.env
+        .push(("PI_CODING_AGENT_DIR".into(), "~/agent".into()));
+    let web = Web::known(&rig);
+    let state = || {
+        let said = web.read("/pi");
+        (
+            said["installed"] == true,
+            said["answers"] == true,
+            said["url"].clone(),
+        )
+    };
+    assert_eq!(state(), (false, false, json!(null)));
+    let off = r#"{"packages":[{"source":"npm:pi-mobile","extensions":[]},"npm:pi-mobile-x"]}"#;
+    rig.put("agent/settings.json", off);
+    assert_eq!(state(), (false, false, json!(null)));
+
+    let pi = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = pi.local_addr().unwrap().port();
+    let here = json!(format!("http://127.0.0.1:{port}/"));
+    // `pi --remote` shares its session while this says no.
+    with_mobile(&rig, "agent", port, r#","enabled":false"#);
+    // Its secret is not touched.
+    rig.put("agent/pi-mobile/link.secret", "x");
+    let secret = rig.home.join("agent/pi-mobile/link.secret");
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(state(), (true, true, here.clone()));
+    for (own, url) in [
+        ("https://pi.example/", json!("https://pi.example/")),
+        ("http://pi.example/", here.clone()),
+        ("https://me@pi.example/", here.clone()),
+        ("javascript:alert(1)", here.clone()),
+    ] {
+        with_mobile(&rig, "agent", port, &format!(r#","publicUrl":"{own}""#));
+        assert_eq!(state(), (true, true, url), "{own}");
+    }
+    with_mobile(&rig, "agent", port, "");
+    drop(pi);
+    assert_eq!(state(), (true, false, here));
+
+    rig.put("agent/pi-mobile/config.json", "{\"port\":\"many\"}");
+    let got = web.get("/api/v1/pi");
+    assert_eq!(got.status, 500);
+    assert!(
+        got.refused().2.ends_with("its form is unknown"),
+        "{}",
+        got.body
+    );
+}
+
 /// As Serve sends it: the name of the socket is no address.
 fn through(socket: &Path, web: &Web, method: &str, path: &str, headers: &str, body: &str) -> Got {
     let headers = format!("Host: desk.t.example\r\n{headers}");

@@ -3,9 +3,12 @@
 //! no run. All it writes by itself are its own files under `<state>/web`, and which projects it
 //! found, as every other command that lists them does.
 use crate::stop_signal;
-use clap::{Args, Subcommand};
+use clap::{
+    Args, Subcommand,
+    builder::{PossibleValuesParser, TypedValueParser},
+};
 use oms_core::{
-    config::{Config, Paths},
+    config::{Config, Paths, Tailscale},
     machines, process, remote,
     runs::Manager,
     types::{Failure, FailureKind, ProcessId, Result},
@@ -31,6 +34,7 @@ mod act;
 mod api;
 mod http;
 mod login;
+mod pi;
 mod snapshot;
 mod tail;
 
@@ -54,9 +58,13 @@ pub struct Web {
     #[arg(long)]
     open: bool,
     /// Also listen where Tailscale Serve can pass on what your other devices ask. It
-    /// prints the command for that and never runs it.
-    #[arg(long)]
-    tailscale: bool,
+    /// prints the command for that and never runs it. PORT is that of the address there; it is
+    /// 443 unless another one is named.
+    #[arg(long, value_name = "PORT", num_args = 0..=1, require_equals = true,
+        default_missing_value = "443",
+        value_parser = PossibleValuesParser::new(["443", "8443", "10000"])
+            .map(|p| p.parse::<u16>().expect("one of these")))]
+    tailscale: Option<u16>,
     /// Logins given for it may also stop runs, judge results and apply patches. Without it
     /// the page only reads.
     #[arg(long)]
@@ -87,9 +95,39 @@ struct Record {
     revision: String,
     /// This computer's name in Tailscale, if the server is for that too.
     tailscale: Option<String>,
+    #[serde(default = "https")]
+    tailnet_port: u16,
+    /// How a shell calls the Tailscale that was asked.
+    #[serde(default = "usual")]
+    client: String,
     /// Whether logins that were given for it may act.
     #[serde(default)]
     control: bool,
+}
+
+fn https() -> u16 {
+    443
+}
+
+fn usual() -> String {
+    client(&Tailscale::default())
+}
+
+fn client(tailscale: &Tailscale) -> String {
+    let program = tailscale.binary.as_deref().unwrap_or("tailscale".as_ref());
+    let mut line = remote::sh(&program.to_string_lossy());
+    if let Some(socket) = &tailscale.socket {
+        line += &format!(" {}", remote::sh(&format!("--socket={}", socket.display())));
+    }
+    line
+}
+
+/// As a browser writes it, which leaves out the usual port.
+fn address(name: &str, port: u16) -> String {
+    match port {
+        443 => format!("https://{name}"),
+        _ => format!("https://{name}:{port}"),
+    }
 }
 
 impl Record {
@@ -97,7 +135,13 @@ impl Record {
         format!("http://127.0.0.1:{}/", self.port)
     }
     fn tailnet(&self) -> Option<String> {
-        Some(format!("https://{}/", self.tailscale.as_ref()?))
+        Some(address(self.tailscale.as_ref()?, self.tailnet_port) + "/")
+    }
+    fn off(&self) -> String {
+        format!(
+            "to end the forwarding by Tailscale, run `{} serve --https={} off`",
+            self.client, self.tailnet_port
+        )
     }
 }
 
@@ -105,6 +149,8 @@ pub struct Server {
     logins: Logins,
     port: u16,
     tailscale: Option<String>,
+    tailnet_port: u16,
+    pi: Option<pi::Served>,
     control: bool,
     acts: act::Acts,
     manager: Arc<Manager>,
@@ -130,9 +176,10 @@ impl Server {
                     .then(|| format!("http://{host}"))
             }
             Door::Tailnet => {
-                let host = host.strip_suffix(":443").unwrap_or(host);
-                let ours = self.tailscale.as_deref() == Some(host);
-                ours.then(|| format!("https://{host}"))
+                let name = self.tailscale.as_deref()?;
+                let port = host.strip_prefix(name)?;
+                let ours = ["", ":443", &format!(":{}", self.tailnet_port)].contains(&port);
+                ours.then(|| address(name, self.tailnet_port))
             }
         }
     }
@@ -190,7 +237,7 @@ fn keep(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 async fn serve(web: Web, json: bool) -> Result<ExitCode> {
-    if web.control && !web.tailscale && !login::acts(Door::Local) {
+    if web.control && web.tailscale.is_none() && !login::acts(Door::Local) {
         return Err(Failure::invalid(
             "--control needs --tailscale on this system: nothing here tells whose a connection \
              to 127.0.0.1 is",
@@ -203,9 +250,13 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         .mode(0o700)
         .create(&dir)?;
     let _lock = claim(&dir)?;
-    let tailscale = match web.tailscale {
-        true => Some(own_name(&manager).await?),
-        false => None,
+    let asked = Config::load(&Paths::from_env()?)?.network.tailscale;
+    let (tailscale, pi) = match web.tailscale {
+        Some(_) => (
+            Some(own_name(&manager, &asked).await?),
+            pi::served(&asked).await,
+        ),
+        None => (None, None),
     };
     let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, web.port)).await;
     let tcp = tcp.map_err(|e| match e.kind() {
@@ -223,6 +274,8 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         since: oms_core::now(),
         revision: oms_core::build().1.into(),
         tailscale: tailscale.clone(),
+        tailnet_port: web.tailscale.unwrap_or(https()),
+        client: client(&asked),
         control: web.control,
     };
     let generation = Arc::default();
@@ -232,6 +285,8 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         logins: Logins::open(&dir),
         port: record.port,
         tailscale,
+        tailnet_port: record.tailnet_port,
+        pi,
         control: web.control,
         acts: act::Acts::new(&dir),
         board: snapshot::Board::start(manager.store.clone(), generation, move || pages.again()),
@@ -251,7 +306,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         )?;
         announce(&record, &code, told, web.control, json);
         if record.tailscale.is_some() && !json {
-            explain(&dir);
+            explain(&dir, &record, server.pi.as_ref());
         }
         if web.open {
             let url = record.url();
@@ -274,7 +329,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         let _ = fs::remove_file(dir.join(name));
     }
     if record.tailscale.is_some() {
-        eprintln!("oms web: {}", off());
+        eprintln!("oms web: {}", record.off());
     }
     ended
 }
@@ -305,9 +360,8 @@ fn claim(dir: &Path) -> Result<fs::File> {
 }
 
 /// What this computer is called in Tailscale, asked once.
-async fn own_name(manager: &Manager) -> Result<String> {
-    let cfg = Config::load(&Paths::from_env()?)?;
-    let heard = machines::network(&manager.store, &cfg.network.tailscale, true).await?;
+async fn own_name(manager: &Manager, tailscale: &Tailscale) -> Result<String> {
+    let heard = machines::network(&manager.store, tailscale, true).await?;
     let why = |what: String| Failure::invalid(format!("--tailscale needs Tailscale here: {what}"));
     if let Some(e) = heard.error {
         return Err(why(e));
@@ -361,19 +415,19 @@ fn announce(record: &Record, code: &str, local: bool, control: bool, json: bool)
 }
 
 /// Serve belongs to the user: OMS names the commands and runs neither.
-fn explain(dir: &Path) {
-    let to = format!("unix:{}", dir.join("serve.sock").display());
+fn explain(dir: &Path, record: &Record, pi: Option<&pi::Served>) {
+    let to = remote::sh(&format!("unix:{}", dir.join("serve.sock").display()));
+    let (client, port) = (&record.client, record.tailnet_port);
     say!(
         "\nTailscale passes your devices on to it after you run this once:\n  \
-         tailscale serve --bg {}\nIt takes the place of what port 443 serves now, which \
-         `tailscale serve status` shows.\n{}",
-        remote::sh(&to),
-        off()
+         {client} serve --bg --https={port} {to}\nIt takes the place of what port {port} serves \
+         now, which `{client} serve status` shows."
     );
-}
-
-fn off() -> &'static str {
-    "to end the forwarding by Tailscale, run `tailscale serve --https=443 off`"
+    if pi.is_some_and(|p| p.https == port) {
+        let free = if port == 8443 { 10000 } else { 8443 };
+        say!("pi-mobile is there now. Use --tailscale={free}, or its phones must be paired again.");
+    }
+    say!("{}", record.off());
 }
 
 /// Best effort: the address was printed as well.
@@ -454,7 +508,7 @@ async fn stop() -> Result<ExitCode> {
     }
     say!("The web has ended. Agents and commands go on.");
     if record.tailscale.is_some() {
-        say!("{}", off());
+        say!("{}", record.off());
     }
     Ok(ExitCode::SUCCESS)
 }

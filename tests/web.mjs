@@ -381,6 +381,31 @@ const told = (inbox) => {
   return notified;
 };
 
+test("a project in which Pi is open says how to reach it", async () => {
+  const { mobile } = await import(new URL("parts.js", ui));
+  const { h } = await import(new URL("dom.js", ui));
+  const open = { now: { sessions: [{ name: "s" }] } };
+  let pi;
+  answer = () => pi;
+  for (const [said, words, href] of [
+    [{ installed: false, answers: false, url: null }, /add pi-mobile: scripts\/install.sh --with mobile/],
+    [{ installed: true, answers: false, url: "https://pi.example/" }, /No Pi session shares itself now/],
+    [{ installed: true, answers: true, url: null }, /did not find it when oms web started/],
+    [{ installed: true, answers: true, url: "https://pi.example/" }, /lists all sessions.*paired there once/, "https://pi.example/"],
+  ]) {
+    pi = said;
+    forget();
+    const show = () => h("p", null, mobile(open));
+    begin(); show(); settle();
+    await until("it is told", () => words.test(show().textContent));
+    const link = show().childNodes.find((n) => n.href);
+    assert.deepEqual([link?.href, link?.rel], [href, href && "noopener noreferrer"]);
+    asked = [];
+    for (const closed of [undefined, { now: null }, { now: { sessions: [] } }]) assert.equal(mobile(closed), null);
+    assert.deepEqual(asked, []);
+  }
+});
+
 test("notices are off until they are asked for, and a phone is sent elsewhere", async () => {
   assert.equal(notices.level(), "off");
   told(box([]));

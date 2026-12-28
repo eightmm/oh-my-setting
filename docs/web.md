@@ -89,14 +89,20 @@ as `actions.old.jsonl`.
 oms web --tailscale
 ```
 
-This needs Tailscale with MagicDNS and HTTPS certificates. OMS prints two commands and
-runs neither:
+This needs Tailscale with MagicDNS and HTTPS certificates. OMS prints two commands, for the
+Tailscale that [your settings](machines.md) name, and runs neither:
 
-- `tailscale serve --bg unix:…/web/serve.sock` lets the devices of your Tailscale network
-  reach the login. It takes the place of what port 443 serves now, for example `/remote` of
-  pi-mobile; `tailscale serve status` shows that. It may need `sudo`.
+- `tailscale serve --bg --https=443 unix:…/web/serve.sock` lets the devices of your Tailscale
+  network reach the login. It takes the place of what port 443 serves now, which
+  `tailscale serve status` shows. It may need `sudo`.
 - `tailscale serve --https=443 off` ends it. Stopping `oms web` does not: until you run
   this, Tailscale goes on answering there with an error.
+
+If port 443 is in use, by [pi-mobile](extensions.md) for example, take another one with
+`oms web --tailscale=8443` or `=10000`; the address then ends in it. A phone is paired with
+pi-mobile at one address, port included: once pi-mobile has to move, each must be paired again.
+Browsers send the cookie of one port to the others of the same name, so pi-mobile's server, a
+program of your own, gets that of OMS too. Its page cannot act with it.
 
 Then open the printed `https://` address on the phone, or the address without the code and
 type the code. For another device, `oms web link` prints a new one. A login on the phone is
@@ -105,6 +111,14 @@ the home screen, where it opens without an address bar. Nothing of it is kept th
 connection it does not open. Being in your network is no login, nor
 is the name that Tailscale adds to a request. Never use `tailscale funnel` for it: that
 opens the login page to the internet.
+
+## Talking to Pi
+
+Where a session of Pi is open in a project, its page and that of a patch to decide on link to
+pi-mobile, or say what is missing for that. The link opens the list of all sessions that it
+shares, not one of them. OMS reads the port and `publicUrl` in pi-mobile's settings and looks
+whether something listens there. With `--tailscale` it also asks Tailscale for pi-mobile's
+address, once, when it starts.
 
 ## Notices
 
