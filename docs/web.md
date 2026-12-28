@@ -54,6 +54,8 @@ opens the login page to the internet.
 
 ## What it shows, and what not
 
+- Projects are those of `oms projects list --all`, with the names, pins and places they
+  have there; an archived one is shown on request. A new one appears within a minute or two.
 - An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
 - Other machines are shown as OMS last saw them, with the time. The page connects to none
   and does not ask Tailscale. One with `tailscale` set is therefore `unknown` where it
@@ -69,5 +71,6 @@ opens the login page to the internet.
 after 512 KiB; `oms result ID` and `oms result ID --patch` print all of it.
 
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you
-alone: the logins, the code, and where the server runs. To log out every browser, stop it
+alone: the logins, the code, and where the server runs. Besides these it writes only
+`projects.json` there, as `oms projects list` does when it finds something new. To log out every browser, stop it
 and delete `web/sessions.json`.

@@ -1,5 +1,6 @@
 //! `oms web`: what the core knows, in this user's browser. It only reads: it starts, stops
-//! and judges nothing, and its own files under `<state>/web` are all it writes.
+//! and judges nothing. All it writes are its own files under `<state>/web`, and which projects
+//! it found, as every other command that lists them does.
 use crate::stop_signal;
 use clap::{Args, Subcommand};
 use oms_core::{
@@ -26,7 +27,6 @@ use tokio::{
 };
 
 mod api;
-mod board;
 mod http;
 mod login;
 mod snapshot;

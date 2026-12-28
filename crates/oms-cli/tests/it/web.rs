@@ -752,6 +752,56 @@ fn a_run_is_shown_with_its_project_events_output_and_a_patch_without_keys() {
 }
 
 #[test]
+fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
+    let rig = Rig::new();
+    let store = store(&rig);
+    let other = rig.home.join("other");
+    rig.git(&["clone", "-q", ".", other.to_str().unwrap()]);
+    save(&store, &record(&rig, "r1", 50, RunStatus::Succeeded));
+    let mut run = record(&rig, "r2", 40, RunStatus::Failed);
+    run.cwd = other.display().to_string();
+    save(&store, &run);
+    let web = Web::known(&rig);
+    let ours = project(&web, &rig);
+    let run = web.read("/runs/r2");
+    let theirs = run["project_id"].as_str().unwrap();
+    // The ids are those of the other commands.
+    let said = rig.cli(&["projects", "pin", theirs]);
+    assert!(said.status.success(), "{}", text(&said));
+    rig.json(&["projects", "name", theirs, "Second"]);
+    rig.json(&["projects", "archive", &ours]);
+    let names = |path: &str| -> Vec<String> {
+        let all = web.read(path)["projects"].take();
+        let all = all.as_array().unwrap().iter();
+        all.map(|p| p["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    eventually("the archived one is left out", || {
+        names("/overview") == ["Second"]
+    });
+    assert_eq!(names("/projects"), ["Second"]);
+    assert_eq!(names("/projects?all=1"), ["Second", "repo"]);
+    let one = web.read(&format!("/projects/{ours}"));
+    assert_eq!(one["project"]["archived"], true);
+    // What waits there is not lost with it, nor are its runs.
+    assert_eq!(web.read("/runs/r1")["project_id"], ours);
+
+    let moved = rig.home.join("moved");
+    fs::rename(&other, &moved).unwrap();
+    let at = |presence: &str, root: &Path| {
+        let one = web.read(&format!("/projects/{theirs}"))["project"].take();
+        one["presence"] == presence && one["root"] == json!(root)
+    };
+    eventually("its directory is gone", || at("gone", &other));
+    rig.json(&["projects", "relink", theirs, moved.to_str().unwrap()]);
+    eventually("it is found again", || at("here", &moved));
+    let runs = web.read(&format!("/projects/{theirs}/runs"));
+    assert_eq!(runs["runs"][0]["id"], "r2", "{runs}");
+    assert_eq!(web.read("/runs/r2")["project_id"], theirs);
+    assert_eq!(web.read("/inbox")["items"][0]["project"], "Second");
+}
+
+#[test]
 fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
     let rig = Rig::new();
     rig.config(
@@ -784,7 +834,7 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
         rig.put(&format!("{STATE}/machines/{name}"), &last.to_string());
     }
     let state = rig.home.join(STATE);
-    let skip = ["web", "projects.json"];
+    let skip = ["web", "projects.json", "projects.lock"];
     let before = files(&state, &skip);
 
     let web = Web::known(&rig);

@@ -1,9 +1,12 @@
 //! All projects at one moment, which several pages show parts of. One thread works it out,
 //! since that asks file systems that may hang: then it hangs alone, and readers get what it
 //! found before.
-use super::board::{self, Registry, Row, Waiting};
 use crate::session;
-use oms_core::{store::Store, types::Failure};
+use oms_core::{
+    projects::registry::{self, Registry, Row, Waiting},
+    store::Store,
+    types::{Failure, RunRecord},
+};
 use std::{
     sync::{
         Arc,
@@ -35,6 +38,11 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// The id of the project of a run. May ask its disk, so not on the loop.
+    pub fn of(&self, run: &RunRecord) -> Option<String> {
+        self.registry.of(run).map(|e| e.id.clone())
+    }
+
     fn good(&self, generation: u64) -> bool {
         self.generation >= generation && self.began.elapsed() < FRESH
     }
@@ -137,14 +145,14 @@ fn read(
     let at = oms_core::now();
     let sessions = session::sessions();
     let registry = if discovered.is_none_or(|at| at.elapsed() >= DISCOVER) {
-        let found = board::discover(store, &sessions, at)?;
+        let found = registry::discover(store, &sessions, at)?;
         *discovered = Some(began);
         found
     } else {
-        board::load(store)?
+        registry::load(store)?
     };
-    let rows = board::board(store, &registry, "", sessions, at);
-    let (inbox, inbox_total) = board::inbox(store, &registry, at);
+    let rows = registry::board(store, &registry, "", sessions, at);
+    let (inbox, inbox_total) = registry::inbox(store, &registry, at);
     Ok(Snapshot {
         at,
         registry,

@@ -1,6 +1,6 @@
 //! Which runs changed, for the pages that are open. One task looks for all of them, and
 //! only while there is one. An event says what to read again and never what it is.
-use super::{Server, board, hex, http::Refusal, random};
+use super::{Server, hex, http::Refusal, random};
 use hyper::body::Bytes;
 use oms_core::types::{Result, RunRecord, RunStatus};
 use serde_json::{Value, json};
@@ -369,16 +369,12 @@ impl Index {
             }
         }
         let last = server.board.last();
-        news.extend(changed.into_iter().map(|run| {
-            News::Run {
-                project: last
-                    .as_ref()
-                    .and_then(|n| board::project(&n.registry, &run)),
-                status: run.status,
-                seq: run.seq,
-                live: run.status.is_live(),
-                id: run.id,
-            }
+        news.extend(changed.into_iter().map(|run| News::Run {
+            project: last.as_ref().and_then(|n| n.of(&run)),
+            status: run.status,
+            seq: run.seq,
+            live: run.status.is_live(),
+            id: run.id,
         }));
         news
     }

@@ -1,8 +1,9 @@
 //! What is answered under `/api/v1`, as JSON: readings of the core, and a login.
 use super::{
-    Server, board,
+    Server,
     http::{self, Out, Refusal, Reply, told},
     login::{Door, SESSION_SECS},
+    snapshot::Snapshot,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
 use hyper::{
@@ -11,7 +12,9 @@ use hyper::{
     header::{self, HeaderValue},
 };
 use oms_core::{
-    cache, machines, projects, remote, rpc, scrub,
+    cache, machines,
+    projects::{self, registry},
+    remote, rpc, scrub,
     store::{PAGE, plain_id},
     usage,
 };
@@ -185,7 +188,7 @@ async fn read(server: &Arc<Server>, path: &str, query: Query<'_>) -> Result<Valu
                 let report = scrub::head(&text, REPORT);
                 Ok(json!({
                     "run": rpc::view(&run),
-                    "project_id": now.and_then(|n| board::project(&n.registry, &run)),
+                    "project_id": now.and_then(|n| n.of(&run)),
                     "report": report,
                     "report_cut": text.len() - report.len(),
                 }))
@@ -234,10 +237,7 @@ async fn read(server: &Arc<Server>, path: &str, query: Query<'_>) -> Result<Valu
         ["jobs"] => {
             query.only(&[])?;
             let now = server.board.get().await.ok();
-            reading(server, move |server| {
-                Ok(jobs(server, now.as_deref().map(|n| &n.registry)))
-            })
-            .await
+            reading(server, move |server| Ok(jobs(server, now.as_deref()))).await
         }
         ["usage"] => {
             query.only(&["days", "by"])?;
@@ -351,17 +351,12 @@ async fn runs(server: &Arc<Server>, id: &str, query: Query<'_>) -> Result<Value,
     reading(server, move |server| {
         // One more says whether there is another page.
         let store = &server.manager.store;
-        let mut found = board::runs(store, &now.registry, &id, before, limit + 1)?;
+        let mut found = registry::runs(store, &now.registry, &id, before, limit + 1)?;
         let more = found.len() > limit;
         found.truncate(limit);
         let next = found.last().filter(|_| more);
         let next = next.map(|r| format!("{}.{}", r.created_at, r.id));
-        let shown = found.into_iter().map(|run| match run.status.is_live() {
-            // Whether its owner still lives, only the core tells.
-            true => server.manager.get(&run.id).unwrap_or(run),
-            false => run,
-        });
-        let runs: Vec<Value> = shown.map(|run| rpc::view(&run)).collect();
+        let runs: Vec<Value> = found.iter().map(rpc::view).collect();
         Ok(json!({"runs": runs, "next": next}))
     })
     .await
@@ -407,7 +402,7 @@ fn machines(server: &Server) -> Value {
 }
 
 /// What OMS started on other machines, as its own records last heard of it.
-fn jobs(server: &Server, registry: Option<&board::Registry>) -> Value {
+fn jobs(server: &Server, now: Option<&Snapshot>) -> Value {
     let store = &server.manager.store;
     let row = |record: &remote::Record| {
         let run = store.load(&record.id).ok();
@@ -415,7 +410,7 @@ fn jobs(server: &Server, registry: Option<&board::Registry>) -> Value {
         json!({
             "id": record.id,
             "machine": record.machine,
-            "project_id": registry.zip(run).and_then(|(r, run)| board::project(r, &run)),
+            "project_id": now.zip(run).and_then(|(n, run)| n.of(&run)),
             "phase": row.phase,
             "line": scrub::redact(&row.line),
             "started_at": record.started_at,
