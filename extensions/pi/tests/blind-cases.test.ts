@@ -705,16 +705,26 @@ test("only a confirmed budget refusal before any dispatch can close a trial with
 		id: "r1", action: "ask", status: "failed", attempts: [], usage: null, started_at: null, provider: null,
 		budget_denied_before_start: true, error: { kind: "limit_reached", message: "not an oracle" }, ...extra,
 	} as Run, 0);
-	const main = {input: 100, output: 20};
+	const main = {input: 100, output: 20, cached: 50, write: 5};
 	const other = trial.worker({id: "r2", attempts: [], usage: {input_tokens: 9, output_tokens: 2, cached_tokens: 0}} as unknown as Run, 0);
 	const summary = {rotated: false, workers: 2, admitted_workers: 1, attempts: 1, admitted_retries: 0, attempts_missing_tokens: 0,
-		budget_denied_before_start: 1, main_and_workers: { input: 109, output: 22, missing: 0 }};
+		budget_denied_before_start: 1, turns: 2, pending_without_estimate: 0, pending_estimated_tokens: null,
+		main: {reports: 2, missing: 0, input: 100, output: 20, cached: 50, cache_write: 5},
+		worker: {reports: 1, missing: 0, input: 9, output: 2}, main_and_workers: {reports: 3, input: 109, output: 22, missing: 0 }};
 	const ledger = {summary, unlinked: 0};
 	const complete = { ...summary, workers: 1, budget_denied_before_start: 0 };
 	assert.deepEqual(trialTotal(main, [other], {summary: complete, unlinked: 0}), {input: 109, output: 22});
 	assert.equal(trialTotal(main, [other], null), null, "worker costs require an independent request receipt");
 	assert.equal(trialTotal(main, [other], {summary: complete, unlinked: 1}), null);
-	assert.deepEqual(trialTotal(main, [], null), main, "native has no OMS ledger");
+	assert.deepEqual(trialTotal(main, [], null), {input: 100, output: 20}, "native has no OMS ledger");
+	// A matching grand total cannot certify the split or close pending work.
+	for (const change of [
+		{main: {...summary.main, input: 99}, worker: {...summary.worker, input: 10}},
+		{main: {...summary.main, cached: 49}}, {main: {...summary.main, cache_write: null}},
+		{worker: {...summary.worker, output: 1}}, {worker: {...summary.worker, missing: 1}},
+		{main_and_workers: {...summary.main_and_workers, reports: 2}}, {pending_without_estimate: 1},
+		{pending_estimated_tokens: 0}, {pending_estimates_overflow: true},
+	]) assert.equal(trialTotal(main, [other], {summary: {...complete, ...change}, unlinked: 0}), null, JSON.stringify(change));
 	for (const change of [{workers: 0}, {attempts: 0}, {attempts_missing_tokens: 1}, {admitted_retries: 1},
 		{main_and_workers: {input: 100, output: 22, missing: 0}}, {main_and_workers: {input: 109, output: 22, missing: 1}}])
 		assert.equal(trialTotal(main, [other], {summary: {...complete, ...change}, unlinked: 0}), null);

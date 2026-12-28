@@ -442,7 +442,7 @@ export class Trial {
 
 // A refused first admission owes no token report. Require both the run's
 // explicit receipt and matching request accounting before excluding it.
-export function trialTotal(main: {input: number; output: number} | null, workers: ReturnType<Trial["worker"]>[], ledger: ReturnType<typeof accounting>) {
+export function trialTotal(main: {input: number; output: number; cached: number; write: number} | null, workers: ReturnType<Trial["worker"]>[], ledger: ReturnType<typeof accounting>) {
 	if (!main || ledger?.summary?.damaged_receipts || ledger?.summary?.conflicting_receipts || ledger?.summary?.rotated || ledger?.summary?.unsettled_attempts !== undefined) return null;
 	const total = { input: main.input, output: main.output };
 	let refused = 0;
@@ -455,9 +455,16 @@ export function trialTotal(main: {input: number; output: number} | null, workers
 	}
 	if (ledger || workers.length) {
 		const s = ledger?.summary;
+		// A correct sum can hide a charge moved from the main to a worker.
+		// Even a zero estimate is evidence of an outstanding admission.
 		if (ledger?.unlinked !== 0 || s?.rotated !== false || s.workers !== workers.length || (s.budget_denied_before_start ?? 0) !== refused ||
+			s.pending_without_estimate !== 0 || s.pending_estimated_tokens !== null || s.pending_estimates_overflow ||
 			s.attempts !== workers.length - refused || s.admitted_workers !== s.attempts || s.admitted_retries !== 0 || s.attempts_missing_tokens !== 0 ||
-			s.main_and_workers?.missing !== 0 || s.main_and_workers.input !== total.input || s.main_and_workers.output !== total.output) return null;
+			s.main?.missing !== 0 || s.main.reports !== s.turns || s.main.input !== main.input || s.main.output !== main.output ||
+			s.main.cached !== main.cached || s.main.cache_write !== main.write || s.worker?.missing !== 0 || s.worker.reports !== s.attempts ||
+			s.worker.input !== (s.attempts ? total.input - main.input : null) || s.worker.output !== (s.attempts ? total.output - main.output : null) ||
+			s.main_and_workers?.missing !== 0 || s.main_and_workers.reports !== s.turns + s.attempts ||
+			s.main_and_workers.input !== total.input || s.main_and_workers.output !== total.output) return null;
 	}
 	return total;
 }
