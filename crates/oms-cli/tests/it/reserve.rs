@@ -772,7 +772,7 @@ fn a_reservation_that_was_cleared_away_before_it_was_locked_is_refused() {
     rig.program(
         "bin/flock",
         "#!/bin/sh\nif [ \"$1 $2\" = '-w 5' ] && mv ~/hold ~/held 2>/dev/null; then\n\
-         until [ -e ~/on ]; do sleep 0.05; done\nfi\nexec /usr/bin/flock \"$@\"\n",
+         until [ -e ~/on ] || [ ! -d ~ ]; do sleep 0.05; done\nfi\nexec /usr/bin/flock \"$@\"\n",
     );
     let a = computes(&rig, "a", "gpus=1", 0);
     rig.put("hold", "");
