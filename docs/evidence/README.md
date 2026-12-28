@@ -604,6 +604,26 @@ warm-ups. `prior_lookups` and `after_jump` count calls to a stubbed recall
 RPC before and after a real branch jump and `session_tree` event. Checked
 that only one new offer appeared. No user notes, model or network.
 
+## Reading run pages
+
+[Identity](run-identity.csv) uses three temporary homes per build with
+`scripts/route-bench.py`'s fixture. Finish one `true` job. Copy its record
+under a second ID, then substitute a third ID inside it, truncate to 100
+bytes, finally supply the second ID. In each state check `--json agents`,
+`result ID --json`, recovery stderr and both files. Reference release vs
+candidate debug, correctness only. No live service.
+
+[Page results](scan-pages.csv) and [file calls](scan-files.csv) use two
+`oms serve` release processes sharing a fresh fixture. After initialization
+replace the job with `n` completed records, ascending 16-digit hex IDs with
+`r` prefix, timestamps cycling over 17 seconds, 1,024 ASCII summary bytes,
+every sixth row in another session. Alternate `agent.list` limit 50; check
+all IDs against the expected order, both replies against one another.
+`page` and `session` repeat 0 is warm-up, then 1–20. Other cases are single
+functional controls. Standard `route-bench.py` timing and `/proc` samples.
+A separate `strace -f -yy` run counts the named syscalls between RPCs;
+`records` is `openat` lines naming `run.json`. No provider calls.
+
 ## Hub refresh under activity
 
 [Hub notices](hub-notices.jsonl) and [list syscalls](hub-files.jsonl).

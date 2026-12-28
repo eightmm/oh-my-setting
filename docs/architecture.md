@@ -1416,7 +1416,10 @@ look per machine (`cache.rs`).
 ## State
 
 `~/.local/state/oms/runs/<id>/` holds `run.json` (atomic), `events.jsonl`
-(appended), `result.md`, `transcript.txt` and `change.patch`. The 200 runs that ended last stay, and
+(appended), `result.md`, `transcript.txt` and `change.patch`. The ID in the record
+and in any embedded remote observation must match the directory. A misplaced record
+is unreadable, not absent: scans skip it, recovery reports it and remote refresh
+leaves it alone. The 200 runs that ended last stay, and
 apart from them the last 200 commands started elsewhere (none that still runs is dropped, and one whose named
 results are still to come only when 1,000 are kept). For four
 weeks the newest successful run of each local model configuration, action and mode also stays, unless

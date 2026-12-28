@@ -2937,6 +2937,48 @@ confirms each list still opens every record. This avoids one race, not the
 linear scan. These are Hub component measurements, not whole-terminal HUD
 costs or a general CPU improvement.
 
+## Run identity and the cost of listing a page (2026-12-28)
+
+An otherwise valid `run.json` restored to a different directory could show
+one job twice. Looking up the wrong ID returned a result on **6/6** trials
+against `d00827bf819a`, **0/6** against `7e96953c040b`.
+[Truncated and repaired controls](evidence/run-identity.csv) kept their
+expected behavior. Reads left both files unchanged. Store lookups and scans
+now check the directory and embedded remote observation together. A remote
+refresh no longer treats a read error like a new run. The first version
+failed the CI watch regression because it lost the existing diagnostic.
+We moved that message to the shared check, removed duplicate checks and
+reran the gate. This detects misplaced records, not tampering that preserves
+all IDs. Repair still requires the correct record; changing its ID alone
+cannot establish what ran.
+
+Each listing still opens and parses every record. `69daf66ac58d` reused one
+buffer per scan, reading the first 8 KiB without asking each file's length,
+then continuing to EOF on the same descriptor. No index, other copy of the
+record or cross-request cache. A [syscall trace](evidence/scan-files.csv)
+found 10,000 → 0 `statx` calls on a 10,000-record page request, with the
+same 10,000 record opens and 20,001 reads. This was before the message fix.
+
+[Release RPC trials](evidence/scan-pages.csv), 20 alternating pairs per
+condition after warm-up, `d00827bf819a` → `69daf66ac58d`. Both controllers
+returned identical ordered pages of 50 on the same store. Times in ms:
+
+| Records | Scope | p50 | p95 | Core CPU sum |
+| ---: | --- | ---: | ---: | ---: |
+| 200 | All | 9.219 → 9.082 | 10.760 → 9.721 | 130 → 130 |
+| 200 | Session | 9.397 → 9.077 | 9.867 → 9.324 | 140 → 140 |
+| 1,000 | All | 5.445 → 5.224 | 9.147 → 9.591 | 100 → 120 |
+| 1,000 | Session | 8.476 → 8.446 | 12.882 → 14.939 | 160 → 150 |
+| 10,000 | All | 46.474 → 43.267 | 46.996 → 43.611 | 910 → 850 |
+| 10,000 | Session | 46.332 → 43.227 | 47.079 → 43.661 | 910 → 850 |
+
+Both p95s for 1,000 records rose. The first controller also created the
+fixture job; RSS is not a matched startup comparison. CPU steps are 10 ms.
+These local measurements do not show a general UI speedup. The same-file
+controls included replacement at equal size and mtime, permissions, damage,
+repair, deletion and reuse. The unit test also rejects trailing garbage
+after an exactly 8 KiB valid prefix.
+
 ## Idle agent and collection queries (2026-12-27)
 
 New reference `f65c351f05a9`, distinct from the December 26 comparison.
