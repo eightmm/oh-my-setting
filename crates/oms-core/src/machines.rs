@@ -3,7 +3,7 @@
 //! sends packets to a peer; it does not open an SSH connection.
 use crate::{
     cache, cluster,
-    config::{Config, Machine, Project, Role, Scheduler, Submit, Tailscale},
+    config::{Config, Machine, NetworkPolicy, Project, Role, Scheduler, Submit, Tailscale},
     process::{self, Spec},
     quota,
     remote::{self, Progress, Record, Submitted, facts},
@@ -225,6 +225,17 @@ impl Device {
             || self.dns_name.as_deref().is_some_and(same)
             || same(self.name())
             || self.addresses.iter().any(|a| a == wanted)
+    }
+    /// Whether `ssh` means this device by `address`: its own address, or its name in the
+    /// network. What the device calls itself is nothing that leads to it.
+    fn answers_to(&self, address: &str) -> bool {
+        let same = |name: &str| name.eq_ignore_ascii_case(address.trim_end_matches('.'));
+        let short = |name: &str| name.split('.').next().is_some_and(same);
+        self.addresses.iter().any(|a| a == address)
+            || self
+                .dns_name
+                .as_deref()
+                .is_some_and(|n| same(n) || short(n))
     }
     fn key_notice(&self, now: i64) -> Option<String> {
         let ends = self.key_expiry.as_deref().and_then(quota::epoch);
@@ -685,6 +696,48 @@ pub async fn same_device(store: &Store, name: &str, machine: &Machine) -> Result
         ))),
         None => Ok(()),
     }
+}
+
+/// Refuses what is new for a machine with `tailscale_required`, unless Tailscale, asked
+/// now, knows its device and `ssh` goes to that one.
+pub async fn required(store: &Store, name: &str, machine: &Machine) -> Result<()> {
+    let (Some(NetworkPolicy::TailscaleRequired), Some(wanted)) =
+        (machine.network_policy, &machine.tailscale)
+    else {
+        return Ok(());
+    };
+    let there = async {
+        let daemon = machine.daemon.chosen().await;
+        let net = whole(&daemon).await?;
+        if let Net::Replaced { id } = seen(store, name, machine, Ok(&net)) {
+            return Err(format!(
+                "another device has its name in Tailscale now ({id})"
+            ));
+        }
+        let known = device(store, name, wanted);
+        let device = net.meant(wanted, known.as_deref());
+        let device = device.ok_or_else(|| format!("Tailscale does not know `{wanted}`"))?;
+        let ssh = ssh_settings(machine.host(name)).await;
+        let ssh = ssh.ok_or("`ssh -G` does not say where it goes")?;
+        // Only `ssh` itself, or this daemon, is known to go where the host name says.
+        let carried = setting(&ssh, "proxycommand").is_none_or(|c| daemon.carries(c));
+        if setting(&ssh, "proxyjump").is_some() || !carried {
+            return Err("`ssh` goes there through another host or program".into());
+        }
+        let address = setting(&ssh, "hostname").unwrap_or("?");
+        match device.answers_to(address) && net.find(address) == Some(device) {
+            true => Ok(()),
+            false => Err(format!(
+                "`ssh` goes to {address}, which is not that device ({}) in Tailscale",
+                device.name()
+            )),
+        }
+    };
+    there.await.map_err(|why: String| {
+        Failure::invalid(format!(
+            "{name}: nothing new is sent there (network_policy = \"tailscale_required\"): {why}"
+        ))
+    })
 }
 
 /// Why nothing new is started on a machine, by its own entry.
@@ -1207,6 +1260,17 @@ mod tests {
         let mute = net.find("mute").unwrap();
         assert_eq!((mute.rx_bytes, mute.expired), (None, None));
         assert_eq!(mute.key_notice(crate::now()), None);
+        for (address, own) in [
+            ("IDLE.t.example.", true),
+            ("idle", true),
+            ("100.64.0.2", true),
+            // What it calls itself, and its id, lead nowhere.
+            ("ubuntu", false),
+            ("nA", false),
+            ("idle.other.example", false),
+        ] {
+            assert_eq!(idle.answers_to(address), own, "{address}");
+        }
         let none = Tailnet::new(
             serde_json::from_str(r#"{"BackendState":"Running"}"#).unwrap(),
             false,

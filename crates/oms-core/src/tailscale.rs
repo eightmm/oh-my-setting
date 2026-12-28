@@ -125,4 +125,56 @@ impl Tailscale {
             false => crate::cache::name("tailnet", &[&text(&self.binary), &text(&self.socket)]),
         }
     }
+
+    /// Whether a `ProxyCommand` of `ssh` is `tailscale nc` through this same daemon.
+    pub(crate) fn carries(&self, command: &str) -> bool {
+        let words: Vec<_> = command.split_whitespace().collect();
+        let words = words.strip_prefix(&["exec"]).unwrap_or(&words);
+        let Some((program, args)) = words.split_first() else {
+            return false;
+        };
+        let socket = match args {
+            ["nc", "%h", "%p"] => None,
+            [one, "nc", "%h", "%p"] => match one.strip_prefix("--socket=") {
+                Some(path) => Some(path),
+                None => return false,
+            },
+            _ => return false,
+        };
+        // `ssh` hands the line to a shell, which knows `$HOME` but no `~` after a `=`.
+        let home = std::env::var("HOME").unwrap_or_default();
+        let socket = socket.map(|path| PathBuf::from(path.replacen("$HOME", &home, 1)));
+        program.rsplit('/').next() == Some("tailscale") && socket == self.socket
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_its_own_nc_carries_a_connection_of_ssh() {
+        let system = Tailscale::default();
+        let own = Tailscale {
+            socket: Some("/run/me/t.sock".into()),
+            ..Tailscale::default()
+        };
+        let through = "~/.local/bin/tailscale --socket=/run/me/t.sock nc %h %p";
+        assert!(own.carries(through) && !system.carries(through));
+        let home = Tailscale {
+            socket: Some(PathBuf::from(std::env::var_os("HOME").unwrap()).join("t.sock")),
+            ..Tailscale::default()
+        };
+        assert!(home.carries("tailscale --socket=$HOME/t.sock nc %h %p"));
+        assert!(system.carries("exec tailscale nc %h %p") && !own.carries("tailscale nc %h %p"));
+        for other in [
+            "",
+            "ssh -W %h:%p jump",
+            "nc %h %p",
+            "tailscale nc other %p",
+            "tailscale nc %h %p; true",
+        ] {
+            assert!(!system.carries(other), "{other}");
+        }
+    }
 }

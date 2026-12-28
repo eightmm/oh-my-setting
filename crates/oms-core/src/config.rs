@@ -269,6 +269,14 @@ pub struct Network {
     pub tailscale: Tailscale,
 }
 
+/// What must hold before something new is sent to a machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkPolicy {
+    /// Tailscale knows the machine's device, and `ssh` goes to that one.
+    TailscaleRequired,
+}
+
 /// A computer the user may run work on. How to reach it and as whom is in the
 /// user's own `ssh` configuration; nothing secret belongs here.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -291,6 +299,7 @@ pub struct Machine {
     pub setup: Option<String>,
     /// Its name or address in Tailscale, to know whether it is online.
     pub tailscale: Option<String>,
+    pub network_policy: Option<NetworkPolicy>,
     /// Whom to ask about it. Set from `[network]`, never by the machine's own table.
     #[serde(skip)]
     pub daemon: Tailscale,
@@ -314,6 +323,7 @@ impl Default for Machine {
             submit: None,
             setup: None,
             tailscale: None,
+            network_policy: None,
             daemon: Tailscale::default(),
             notes: None,
             enabled: true,
@@ -969,6 +979,9 @@ fn machine_of(id: &str, machine: &Machine) -> std::result::Result<(), String> {
     if machine.tailscale.as_deref() == Some("") {
         return Err("tailscale takes a name or an address".into());
     }
+    if machine.network_policy.is_some() && machine.tailscale.is_none() {
+        return Err("network_policy = \"tailscale_required\" needs `tailscale`".into());
+    }
     if machine
         .until
         .as_deref()
@@ -1162,7 +1175,7 @@ mod tests {
     }
 
     #[test]
-    fn a_daemon_of_tailscale_is_set_for_all_machines() {
+    fn a_daemon_of_tailscale_is_set_for_all_machines_and_required_only_with_a_device() {
         let load = |text: &str| Config::parse(text).and_then(|c| c.checked(Path::new(".")));
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         let cfg = load(
@@ -1183,6 +1196,14 @@ mod tests {
                 "network.tailscale.binary",
             ),
             ("[machines.lab]\ndaemon = {}", "unknown field `daemon`"),
+            (
+                "[machines.lab]\nnetwork_policy = \"tailscale_required\"",
+                "machines.lab: network_policy = \"tailscale_required\" needs `tailscale`",
+            ),
+            (
+                "[machines.lab]\ntailscale = \"lab\"\nnetwork_policy = \"ssh_only\"",
+                "expected `tailscale_required`",
+            ),
         ] {
             let e = load(text).unwrap_err();
             assert!(e.contains(said), "{text}: {e}");
