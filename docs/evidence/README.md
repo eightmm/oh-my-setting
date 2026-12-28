@@ -652,6 +652,13 @@ file, no first `sbatch` ran, then submit a different job without injection.
 Reverse build order on the second pass. [Retention controls](remote-retained.jsonl)
 repeat the 48 identity cases above with the new debug build.
 
+[Exclusive rename errors](rename-injected.jsonl): two repetitions each of
+six injected `renameat2` errors on `26071517def4` and `afa34f800ce5` in the
+same networkless fake Slurm fixture. Check the only injected call is the
+staged directory's `RENAME_NOREPLACE`; `submitted` requires both `sbatch`
+and release, `duplicate` is null if the first command never started. Retry
+the same job after each successful submission, with no fault injected.
+
 ## Hub refresh under activity
 
 [Hub notices](hub-notices.jsonl) and [list syscalls](hub-files.jsonl).
@@ -983,6 +990,16 @@ time only `usage.summary` and compare the complete request with an independent
 `reported_write` and `outside` are written and outside both caches for the
 indicated part. The retry is a subset, not a further charge. Missing and
 impossible write counts must stay unknown without losing valid input or reads.
+
+[Local clocks](local-clocks.jsonl) compares release `d00827bf819a` and
+debug `4793af414fc6` with 13 synthetic request roots in `runs.jsonl`, then
+only in `runs.jsonl.1`. Each row compares CLI and RPC. `observed` and
+`correct` positions: queue seconds, execution seconds, missing local phase
+count (new), job execution seconds, missing job execution count, wall ms.
+Decimal strings avoid rounding. Cases include absent starts, starts before
+creation or after completion, negative or reversed clocks, no runs, true
+zeros, partial sums, overlaps, and second totals beyond uint64 or wall ms
+beyond int64. A known wall uses creation and finish, not dispatch.
 
 [Pending totals](pending-overflow.jsonl) use debug cores with the same
 20-token limit, five places, fake Codex and fresh `route-bench.py` homes.

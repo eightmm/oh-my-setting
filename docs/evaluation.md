@@ -2042,6 +2042,16 @@ change requires no ledger migration but loses the extra observations.
 
 The budget correctly refused new starts but reported the same exact pending
 estimate for the largest representable total and every larger total. In
+[Local clock checks](evidence/local-clocks.jsonl) found that a job created
+at second 20 and finished at 40 with no observed start was reported as 20 s
+waiting and 0 s executing. The new result is two unknowns and 20,000 ms
+wall. Older readings could also claim more job execution than the whole
+request or report zero wall on overflow. `4793af414fc6` shares the grouped
+run clock check with request accounting. On 13 synthetic cases in each
+retained ledger, incorrect readings in at least one pre-existing field fell
+from 22/26 to 0/26. RPC and CLI matched throughout. These are reporting
+checks, not a change to the admission clock or actual workload timings.
+
 [72 offline cases](evidence/pending-overflow.jsonl) `d00827bf819a` →
 `084062f27ddc` changed 16/16 overflowing totals from a saturated number to
 `null` with an explicit flag. The exact maximum, zero, missing and resolved
@@ -3049,6 +3059,15 @@ directories went from 4/4 to 0/4 and a later independent fake job from
 still observed zero extra submissions or releases in all ten damaged
 cases on the new build. A process death can leave hidden staging files;
 this is not a power-loss guarantee or a repair for older damaged records.
+
+Some filesystems can rename directories but reject the exclusive flag.
+[24 simulated syscall results](evidence/rename-injected.jsonl) reproduced
+six refused starts with that limitation. At `afa34f800ce5`, all six started
+and released once; all six duplicate attempts were refused. Existence,
+permission and I/O errors still prevented all six starts. This is not a
+measurement on NFS. On the fallback, a non-OMS process can create an empty
+directory between the absence check and rename. A populated directory
+cannot be replaced, and OMS starts still hold the request ID claim.
 
 ## Idle agent and collection queries (2026-12-27)
 
