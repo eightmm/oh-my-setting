@@ -1,0 +1,73 @@
+# In a browser
+
+`oms web` shows the projects, agents, patches, machines and usage of this computer in your
+browser, also on your phone. It only reads: it starts, stops, judges and applies nothing.
+
+## Install and run
+
+It is not part of a usual build:
+
+```bash
+scripts/install.sh --pi --web   # say --web again at every update, or the command goes away
+oms web                         # runs until Ctrl-C and prints an address to log in with
+oms web --open                  # opens it in the browser of this computer as well
+oms web --port 8080             # instead of 7717
+oms web status                  # whether it runs, and where
+oms web link                    # another address to log in with
+oms web stop                    # agents and commands go on
+```
+
+One runs at a time. It reads the settings when it starts; after a change, or an update of
+OMS, start it again. To keep it when you close the terminal, run it inside tmux.
+
+## Logging in
+
+The printed address holds a code. It works once, for 10 minutes, and is worth nothing after
+10 wrong tries or once there is a newer one. The browser then stays logged in for 30 days,
+also over a restart. Typing the code works too; small letters and spaces do not matter.
+
+The server listens on 127.0.0.1 only. On Linux it also refuses connections of other
+accounts of this computer. macOS does not tell whose a connection is, so there the login
+alone keeps them out. Browsers send the cookie of `127.0.0.1` to every port of it: do not
+open untrusted local servers under that name in the same browser.
+
+## On your phone, with Tailscale
+
+```bash
+oms web --tailscale
+```
+
+This needs Tailscale with MagicDNS and HTTPS certificates. OMS prints two commands and
+runs neither:
+
+- `tailscale serve --bg unix:…/web/serve.sock` lets the devices of your Tailscale network
+  reach the login. It takes the place of what port 443 serves now, for example `/remote` of
+  pi-mobile; `tailscale serve status` shows that. It may need `sudo`.
+- `tailscale serve --https=443 off` ends it. Stopping `oms web` does not: until you run
+  this, Tailscale goes on answering there with an error.
+
+Then open the printed `https://` address on the phone, or the address without the code and
+type the code. For another device, `oms web link` prints a new one. A login on the phone is
+no login on this computer, and the other way round. Being in your network is no login, nor
+is the name that Tailscale adds to a request. Never use `tailscale funnel` for it: that
+opens the login page to the internet.
+
+## What it shows, and what not
+
+- An agent whose core died is shown as orphaned; it is settled when Pi or the CLI next look.
+- Other machines are shown as OMS last saw them, with the time. The page connects to none
+  and does not ask Tailscale. One with `tailscale` set is therefore `unknown` where it
+  would be available. Jobs there are as old as `seen_at` says.
+- Patches are shown with keys that OMS recognizes left out. The patch itself is unchanged.
+- An open page is told of changes, about a second later. Without one the server reads
+  nothing.
+
+## Limits
+
+64 connections, 24 open pages and 8 agents whose output is followed at once; more get
+"busy". Nothing but the login accepts data. A report is cut after 256 KiB and a patch
+after 512 KiB; `oms result ID` and `oms result ID --patch` print all of it.
+
+Its files are in `web/` of the [state directory](architecture.md#state), readable by you
+alone: the logins, the code, and where the server runs. To log out every browser, stop it
+and delete `web/sessions.json`.

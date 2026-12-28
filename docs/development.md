@@ -9,6 +9,7 @@ It calls no model. Use `oms/<topic>` branches and open PRs to `main`.
 |---|---|
 | `crates/oms-core/src` | parsers, routing, billing, processes, worktrees |
 | `crates/oms-cli/tests/it` | the real binary with fake CLIs (`tests/fake/provider.sh`) |
+| `crates/oms-cli/tests/it/web.rs` | the same for `oms web`, only with `--features web`: the usual build has neither the command nor its dependencies |
 | `extensions/pi/tests` | the extension (its longest file is cut in two, since files run side by side: `extension.test.ts` and `runs.test.ts`) with the real binary, the Hub, and real Pi driven by a local model |
 | `tests/install.sh` | install, reinstall, uninstall in a private HOME |
 | `tests/compute.sh` | the [compute fixture](../tests/fixtures/compute/README.md): references, cache and refusal without a GPU; its CUDA kernels too where there is a GPU with `nvcc` in PATH, else it says SKIP |
