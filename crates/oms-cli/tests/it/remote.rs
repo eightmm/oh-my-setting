@@ -1045,11 +1045,18 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
         .map(|r| (r["what"].as_str(), r["state"].as_str()))
         .collect();
     let want = [
-        ("root", "writable"),
+        ("root", "missing"),
         ("data", "writable"),
         ("scratch", "missing"),
     ];
     assert_eq!(rooms, want.map(|(a, b)| (Some(a), Some(b))));
+    // Looking made nothing, and still says what is free where the root would be.
+    assert!(!rig.home.join("far/.oms-v2").exists());
+    assert!(facts["rooms"][0]["free_kb"].as_u64().is_some(), "{bad}");
+    assert!(
+        bad["description"].to_string().contains("not there yet"),
+        "{bad}"
+    );
     // Kept: no other connection, also for the list and for whoever asks at once.
     assert_eq!(connections(&rig), 1);
     assert!(out(&rig.cli(&["machines"])).contains("GPU unknown (nvidia-smi fails) (now)"));
@@ -1159,6 +1166,15 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
         "{all:?}"
     );
     assert_eq!(connections(&rig), before + 3);
+    assert!(!rig.home.join("far-login/.oms-v2").exists());
+
+    // A root that is there, and one that a file stands in the way of.
+    let root = |rig: &Rig| rig.json(&["machines", "lab", "--refresh"])["facts"]["rooms"][0].clone();
+    fs::create_dir(rig.home.join("far/.oms-v2")).unwrap();
+    assert_eq!(root(&rig)["state"], "writable");
+    fs::remove_dir(rig.home.join("far/.oms-v2")).unwrap();
+    rig.put("far/.oms-v2", "");
+    assert_eq!(root(&rig)["state"], "uncreatable");
 }
 
 #[test]
@@ -3901,17 +3917,25 @@ fn work_goes_where_its_data_and_room_are() {
     let typo = rig.cli(&["jobs", "--cpus", "1", "--machine", "labb"]);
     assert!(err(&typo).contains("no machine `labb`"), "{typo:?}");
 
-    // The project's own bar, in the command and for an agent, with no connection.
+    // The project's own bar, in the command and for an agent, with no connection
+    // and no snapshot when no machine can be probed.
     let before = connections(&rig);
     fs::write(rig.repo.join(".oms.toml"), "deny_machines = [\"a\"]").unwrap();
     let barred = ask(&["--cpus", "1", "--machine", "a"]);
     let why = "a: not eligible: this project's machine policy keeps its code off";
     assert!(barred.contains(why), "{barred}");
+    rig.program(
+        "bin/git",
+        "#!/bin/sh\nPATH=${PATH#*:}\necho \"$*\" >> ~/barred-git\nexec git \"$@\"\n",
+    );
     let mut server = rig.serve();
     let want = json!({"cwd": rig.repo, "machine": "a", "cpus": 1, "build_cache": "cache/x"});
     let fit = server.call("machines.fit", want).unwrap();
     assert!(fit["text"].as_str().unwrap().contains(why), "{fit}");
     drop(server);
+    fs::remove_file(rig.home.join("bin/git")).unwrap();
+    let calls = rig.read("barred-git");
+    assert!(!calls.contains("commit-tree"), "{calls}");
     assert_eq!(connections(&rig), before);
     fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
 

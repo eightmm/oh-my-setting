@@ -101,7 +101,8 @@ impl Set {
 pub struct Room {
     /// `root`, `data` or `scratch`.
     pub what: String,
-    /// `writable`, `read_only`, `missing` or `no_answer`.
+    /// `writable`, `read_only`, `missing` or `no_answer`; `root` may be `uncreatable`.
+    /// A `missing` root can be made, and its sizes are of where it would be.
     pub state: String,
     pub free_kb: Option<u64>,
     pub total_kb: Option<u64>,
@@ -393,6 +394,13 @@ impl Facts {
         }
         for room in &self.rooms {
             out.push(match room.state.as_str() {
+                "uncreatable" => format!("{} is not there and cannot be made", room.what),
+                "missing" if room.what == "root" => format!(
+                    "root is not there yet (the first run makes it): {} of {} free{}",
+                    room.free_kb.map_or_else(unknown, gb),
+                    room.total_kb.map_or_else(unknown, gb),
+                    old(STORAGE),
+                ),
                 "missing" => format!("{} is not there", room.what),
                 "no_answer" => format!("{} does not answer", room.what),
                 state => format!(

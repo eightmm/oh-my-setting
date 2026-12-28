@@ -430,13 +430,26 @@ software() {
 }
 # WHAT PATH. A file system that is gone never answers, not even a kill: it is left behind.
 room_of() {
-	local path state sizes=
+	local path state sizes= depth
 	[ -n "$2" ] || return 0
 	path=$(place "$2")
-	read -r -t 10 state < <(exec 2>/dev/null
-		[ "$1" != root ] || mkdir -p "$path"
-		if [ ! -d "$path" ]; then echo missing; elif [ -w "$path" ]; then echo writable; else echo read_only; fi) || state=no_answer
-	case $state in writable | read_only)
+	IFS=$'\037' read -r -t 10 state path < <(exec 2>/dev/null
+		if [ -d "$path" ]; then
+			if [ -w "$path" ]; then state=writable; else state=read_only; fi
+		elif [ "$1" != root ]; then
+			state=missing
+		else
+			# Check the nearest parent without creating anything on a login node.
+			for ((depth=0; depth<64; depth++)); do
+				[ ! -e "$path" ] && [ ! -L "$path" ] || break
+				path=$(dirname -- "$path") || exit 1
+			done
+			if [ -d "$path" ] && [ -w "$path" ] && [ -x "$path" ]; then state=missing
+			elif [ -e "$path" ] || [ -L "$path" ]; then state=uncreatable
+			else state=no_answer; fi
+		fi
+		printf '%s\037%s\n' "$state" "$path") || state=no_answer
+	case $1:$state in *:writable | *:read_only | root:missing)
 		read -r -t 10 sizes < <(exec 2>/dev/null
 			df -Pk "$path" | awk 'NR == 2 { print $4 "\037" $2 }')
 		;;

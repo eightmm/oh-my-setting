@@ -1436,23 +1436,9 @@ pub async fn fit(
     if want.command.is_some() && here.is_none() {
         return Err(Failure::invalid("command history needs a Git repository"));
     }
-    let (mut preview, probe) = if let Some(marker) = &want.build_cache {
-        let (name, objects) = here
-            .as_ref()
-            .ok_or_else(|| Failure::invalid("build_cache needs a Git repository"))?;
-        let code = remote::snapshot(store, cwd).await?;
-        let preview = want
-            .command
-            .as_ref()
-            .map(|_| (code.tree, code.inside.display().to_string()));
-        (
-            preview,
-            Some((remote::place(name, objects), code.commit, marker)),
-        )
-    } else {
-        (None, None)
-    };
-    let until = Instant::now() + ask.wait;
+    if want.build_cache.is_some() && here.is_none() {
+        return Err(Failure::invalid("build_cache needs a Git repository"));
+    }
     let records = remote::records(store);
     let names = cfg.machines.keys();
     let names = names.filter(|name| ask.machine.is_none_or(|m| m == *name));
@@ -1462,6 +1448,21 @@ pub async fn fit(
     let open = |name: &String| all.iter().any(|f| f.name == *name && f.why.is_empty());
     let open = cfg.machines.iter().filter(|(name, _)| open(name));
     let (slurm, plain): (Vec<_>, Vec<_>) = open.partition(|(_, m)| m.scheduler.is_some());
+    // Validate and prepare the snapshot before any SSH, but only if it can be used.
+    let mut preview = None;
+    let probe = if let (Some(marker), Some((name, objects))) = (&want.build_cache, &here)
+        && !(slurm.is_empty() && plain.is_empty())
+    {
+        let code = remote::snapshot(store, cwd).await?;
+        preview = want
+            .command
+            .as_ref()
+            .map(|_| (code.tree, code.inside.display().to_string()));
+        Some((remote::place(name, objects), code.commit, marker))
+    } else {
+        None
+    };
+    let until = Instant::now() + ask.wait;
     // The same reading as the list of jobs, so that one look serves both.
     let (slurm, plain, local) = tokio::join!(
         gather(store, slurm.into_iter(), DAY, ask, true),
@@ -1733,7 +1734,11 @@ fn measure(fit: &mut Fit, f: &Facts, age: i64, want: &Want) {
     // Whether a job needs them, only whoever sends it knows.
     for room in &f.rooms {
         match (&*room.state, &*room.what, room.free_kb) {
-            ("missing", "root", _) => {}
+            ("missing", "root", Some(free)) => {
+                fit.notes.push(format!("root has {} free", facts::gb(free)));
+            }
+            ("missing", "root", None) => {}
+            ("uncreatable", what, _) => fit.notes.push(format!("{what} cannot be made there")),
             ("missing", what, _) => fit.notes.push(format!("{what} is not there")),
             ("read_only", what @ ("root" | "scratch"), _) => {
                 fit.notes.push(format!("{what} is read-only"));
@@ -1982,6 +1987,7 @@ fn judge(fit: &mut Fit, machine: &Machine, seen: &Seen, want: &Want) {
     partitions.retain(|p| able(p) == Some(true));
     for p in &mut partitions {
         p.nodes.retain(|n| holds(n, want, false) == Some(true));
+        p.summarize();
     }
     let nodes = || partitions.iter().flat_map(|p| &p.nodes);
     if !nodes().any(|n| n.serves) {
@@ -2246,5 +2252,95 @@ mod tests {
                 ("split".into(), Some(false)),
             ]
         );
+    }
+
+    #[test]
+    fn cpu_placement_counts_only_qualifying_and_capped_nodes() {
+        let want = Want {
+            cpus: Some(16),
+            memory_gb: Some(128),
+            ..Want::default()
+        };
+        let row = |partition: &str, state: &str, busy: u64, total: u64, mem_mb: u64| {
+            let idle = total - busy;
+            format!(
+                "{partition}~up~{state}~{busy}/{idle}/0/{total}~{mem_mb}~0~(null)~gpu:0~UNLIMITED~\n"
+            )
+        };
+        let candidate = |name: &str, text: &str| {
+            let mut fit = Fit {
+                name: name.into(),
+                eligible: Some(false),
+                ..Fit::default()
+            };
+            let seen = Seen {
+                nodes: Some(slurm::nodes(&text.replace('~', "\u{1f}"))),
+                ..Seen::default()
+            };
+            judge(&mut fit, &Machine::default(), &seen, &want);
+            fit
+        };
+        // Twenty idle small nodes cannot hold 16 CPUs / 128 GB and must not
+        // inflate idle CPU capacity or outrank a cluster with more qualifying room.
+        let mut mixed_busy = row("cpu", "idle", 0, 4, 16_000).repeat(20);
+        mixed_busy.push_str(&row("cpu", "allocated", 32, 32, 256_000));
+        let busy = candidate("mixed-busy", &mixed_busy);
+        assert_eq!(
+            (busy.eligible, busy.enough, busy.room),
+            (Some(true), false, 0)
+        );
+        assert_eq!(busy.partitions[0].cpus_idle, Some(0));
+        assert_eq!(busy.partitions[0].cpus, Some(32));
+        assert_eq!(busy.partitions[0].memory_mb, Some(256_000));
+        assert!(
+            busy.line().contains("0 of 32 CPUs idle, 250 GB a node"),
+            "{}",
+            busy.line()
+        );
+
+        let mut mixed_one = row("cpu", "idle", 0, 4, 16_000).repeat(20);
+        mixed_one.push_str(&row("cpu", "mixed", 16, 32, 256_000));
+        let mixed_one = candidate("mixed-one", &mixed_one);
+        let two_big = candidate("two-big", &row("cpu", "mixed", 16, 32, 256_000).repeat(2));
+        assert_eq!((mixed_one.room, two_big.room), (16, 32));
+        let mut ranked = [mixed_one, two_big];
+        rank(&mut ranked);
+        assert_eq!(ranked.map(|f| f.name), ["two-big", "mixed-one"]);
+
+        // MaxCPUsPerNode caps per-node capacity for CPU placement room and summary.
+        let capped_text = format!(
+            "{}\u{1d}\nPartitionName=cpu MaxCPUsPerNode=16\n",
+            row("cpu", "idle", 0, 64, 256_000).repeat(4)
+        );
+        let capped = candidate("capped", &capped_text);
+        assert_eq!(capped.room, 64);
+        assert_eq!(capped.partitions[0].cpus_idle, Some(64));
+        assert_eq!(capped.partitions[0].cpus, Some(64));
+
+        // An unrelated node with unknown CPU counts does not zero out qualifying nodes.
+        let with_unknown = format!(
+            "cpu~up~idle~N/A~16000~0~(null)~gpu:0~UNLIMITED~\n{}",
+            row("cpu", "idle", 0, 32, 256_000).repeat(2)
+        );
+        let with_unknown = candidate("with-unknown", &with_unknown);
+        assert_eq!(
+            (
+                with_unknown.eligible,
+                with_unknown.enough,
+                with_unknown.room
+            ),
+            (Some(true), true, 64)
+        );
+        assert_eq!(with_unknown.partitions[0].cpus_idle, Some(64));
+
+        // Drained qualifying node with idle ineligible siblings still reports 0 idle CPUs.
+        let mut drained = row("cpu", "idle", 0, 4, 16_000).repeat(10);
+        drained.push_str(&row("cpu", "drained", 0, 32, 256_000));
+        let drained = candidate("drained", &drained);
+        assert_eq!(
+            (drained.eligible, drained.enough, drained.room),
+            (None, false, 0)
+        );
+        assert_eq!(drained.partitions[0].cpus_idle, Some(0));
     }
 }
