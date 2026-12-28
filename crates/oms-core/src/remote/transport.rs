@@ -221,11 +221,9 @@ impl<'a> Link<'a> {
         // Each connection sends all of it; its comments are only for whoever reads the file.
         let code = |line: &&str| !line.trim_start_matches('\t').starts_with("# ");
         if vars.contains(&("DO", "look")) {
-            text.extend(
-                super::facts::HARDWARE_PROBE
-                    .split_inclusive('\n')
-                    .filter(code),
-            );
+            for part in [super::facts::HARDWARE_PROBE, super::facts::RESERVE] {
+                text.extend(part.split_inclusive('\n').filter(code));
+            }
         }
         text.extend(SCRIPT.split_inclusive('\n').filter(code));
         // Any login shell reads the one word of this. The script itself comes as input: on

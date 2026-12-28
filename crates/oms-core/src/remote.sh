@@ -1125,7 +1125,7 @@ look)
 	room_of data "$DATA"
 	room_of scratch "$SCRATCH"
 	datasets
-	graphics
+	{ graphics; reservations; } | judge
 	[ -z "$SLURM" ] || nodes
 	say end 0
 	;;
