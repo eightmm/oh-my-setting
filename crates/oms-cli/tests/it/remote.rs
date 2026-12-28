@@ -4798,6 +4798,10 @@ fn placement_ranges_require_repeated_matching_work_not_just_a_project() {
 #[test]
 fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     let rig = rig();
+    rig.put("repo/한 파일.env", "tracked");
+    rig.put("repo/secrets.py", "source");
+    rig.git(&["add", "한 파일.env", "secrets.py"]);
+    rig.git(&["commit", "-qm", "fixture"]);
     let command = "echo sample";
     let good = id(&rig.cli(&["on", "lab", "--", command]));
     let failed = id(&rig.cli(&["on", "lab", "--", command]));
@@ -4874,13 +4878,26 @@ fn placement_can_ask_about_a_command_without_running_it_or_hiding_a_failure() {
     assert_eq!(timing(command)["example"], good);
     fs::remove_file(rig.repo.join(".env")).unwrap();
     let calls = rig.read("preview-git");
-    for trace in [&public, &calls] {
+    assert!(public.contains("rev-parse --verify HEAD"), "{public}");
+    rig.put("repo/한 파일.env", "edited");
+    rig.put("preview-git", "");
+    assert_eq!(timing(command)["example"], good);
+    let edited = rig.read("preview-git");
+    rig.put("repo/secrets.py", "changed");
+    assert!(timing(command)["example"].is_null(), "source is sent");
+    rig.git(&["checkout", "--", "secrets.py"]);
+    fs::remove_file(rig.repo.join("한 파일.env")).unwrap();
+    assert!(timing(command)["example"].is_null(), "deletions are sent");
+    rig.git(&["checkout", "--", "한 파일.env"]);
+    for trace in [&public, &calls, &edited] {
         for redundant in ["attr:filter=lfs", "ls-tree -r", "commit-tree", " log -1 "] {
             assert!(!trace.contains(redundant), "{trace}");
         }
-        assert!(trace.contains("rev-parse --verify HEAD"), "{trace}");
     }
-    assert!(calls.lines().count() <= 12, "{calls}");
+    for trace in [&calls, &edited] {
+        assert!(trace.contains("HEAD^{tree} HEAD --show-prefix"), "{trace}");
+        assert!(trace.lines().count() <= 3, "{trace}");
+    }
     assert_eq!(timing(command)["example"], good);
     results(&rig, &["out"]);
     assert!(timing(command)["example"].is_null());

@@ -500,6 +500,31 @@ async fn pointers(repo: &Path, env: &[(&str, &Path)]) -> Result<Vec<String>> {
     Ok(mine.map(|(_, name)| name).collect())
 }
 
+fn private_edit(name: &str) -> bool {
+    let path = unquote(name);
+    let name = path.to_string_lossy();
+    is_private(&name) && !is_source(&name)
+}
+
+/// For remote history only: new private files and ordinary private edits
+/// leave HEAD intact there. Locally the edits count. Never infer this from
+/// a deletion (even with a replacement), conflict, gitlink or rename.
+pub(crate) fn unchanged_there(status: &str) -> bool {
+    status.lines().all(|line| {
+        if let Some(name) = line.strip_prefix("? ") {
+            return private(name);
+        }
+        let mut parts = line.splitn(9, ' ');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some("#"), _, _) => true,
+            (Some("1"), Some(".M" | "M." | "MM"), Some("N...")) => {
+                parts.nth(5).is_some_and(private_edit)
+            }
+            _ => false,
+        }
+    })
+}
+
 /// Compare exactly the trees we would use locally and remotely, without
 /// making a commit or inspecting what happens to LFS and submodules in transit.
 pub(crate) struct Projection {
@@ -543,11 +568,7 @@ pub(crate) async fn projected(
     let edited: HashSet<_> = names
         .lines()
         .filter_map(|l| l.strip_prefix("M\t").or_else(|| l.strip_prefix("T\t")))
-        .filter(|name| {
-            let name = unquote(name);
-            let name = name.to_string_lossy();
-            is_private(&name) && !is_source(&name)
-        })
+        .filter(|name| private_edit(name))
         .collect();
     let env = [("GIT_INDEX_FILE", index)];
     if !private_new.is_empty() {
