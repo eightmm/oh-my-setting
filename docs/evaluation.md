@@ -3175,6 +3175,25 @@ peak child RSS rose from 280,640 to 297,356 KiB. This measures a compact
 HUD on a pseudo-terminal, not refresh of a physical monitor or a tmux pane.
 The model was a scripted loopback server and the worker a fake CLI.
 
+## Live results after a Pi tree change (2026-12-28)
+
+A live worker belongs to the branch where it was asked for. When all its anchors
+are in the last 512 parent-linked entries, no full branch is needed. If even one
+is uncertain, use Pi's authoritative branch and index the anchors, not the history.
+This is separate from the saved-result check below.
+
+[Branch samples](evidence/live-anchors.csv) compare `c195451aeba2` and
+`69f8c3f12` using the same debug core, a gated fake Claude CLI and the real
+in-memory session manager on each Pi version. One warm-up, eight timed
+`session_tree` events per case; p95 is the maximum. With 100k entries and a live
+anchor five parents back, Pi 1.12's median went from 7.327 to 0.006 ms (five
+lookups). After appending 570 entries at the anchor, the full 100,565-entry
+fallback still ran; its median fell from 6.334 to 3.915 ms. A two-entry sibling
+branch got slower (0.0027 to 0.0050 ms); the worker remained off that branch.
+Each run ended with a single start and on-branch delivery. These timings exclude
+inference, startup and worker completion. The initial suffix-only change increased
+Pi 1.10's old-anchor p95 from 7.39 to 13.22 ms, prompting the smaller fallback index.
+
 ## A result saved during recovery (2026-12-28)
 
 `d00827bf819a` took a snapshot of saved results before the RPC. When Pi
