@@ -1394,7 +1394,20 @@ ask in a temporary HOME picked and reported `local/qwen4` without a named
 model. The observer mistook the list of missed choices for a count of
 starts and stopped after success, before grading the answer. Another CUDA
 process was present at the next preflight, so the pressure test stopped
-before sending requests. No claim of automatic rerouting or recovery.
+before sending requests.
+
+After that process left, [six fresh, unnamed fast asks](evidence/workstation-routing.jsonl)
+exercised the real dispatch path. With a two-generation limit in a separate
+fixture and two active generations, `local-only` reported waiting and
+finished on Qwen4. `prefer-local` chose Qwen4 when idle, passed over the
+busy local choice before launch, used Claude (subscription, overage off),
+then chose Qwen4 again on the next request. The three latter requests had
+one actual worker attempt each; CLI and RPC request totals agreed. The
+cloud worker reported 6,934 input tokens versus 1,440 each on the two
+local requests. All six arithmetic answers were correct. These are two
+single sequences with different conditions, not a speed comparison or
+proof of the same response to GPU utilization, a queue or KV pressure.
+No machine or service setting changed.
 
 ### A pending patch older than the session page
 

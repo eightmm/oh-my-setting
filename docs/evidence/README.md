@@ -1157,6 +1157,20 @@ the maximum. `load` is running, waiting and KV fraction sampled before,
 once near dispatch and after. Not a continuous trace. No request text,
 model outputs, GPU identifier or timestamps retained in the published rows.
 
+[Live routing](workstation-routing.jsonl) uses release `d00827bf819a`,
+Pi 1.10.0 and synthetic read-only arithmetic in a new project with empty
+history per sequence. Two simultaneous streams of 720 generated tokens
+at the middle ask. `gauge` is running, waiting and KV fraction just before
+the ask. The temporary OMS worker limit was two, not the workstation cap
+of four. `pressure_notice_ms` is time to a waiting event, not its duration.
+`elapsed_ms` is launch through result. `input` includes cache; background
+load isn't added. The local-only fixture used a temporary HOME. The second
+fixture used separate XDG state and Pi settings and the official Claude
+CLI with its existing login, checking current subscription and disabled
+overage before launch. `skipped_local` is a passed-over choice, not an
+extra provider start. Only the second fixture checked independent CLI
+receipts. Labels are provider reports, not a check of model weights.
+
 [Scheduler pressure](scheduler-pressure.jsonl) repeats and extends the
 conditions below on `ec2726313b78` and `dc8293c5a128`. Seven repetitions of
 25 conditions per build plus named and local-only timeouts. The `same_without_pid`
