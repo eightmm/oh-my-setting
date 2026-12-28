@@ -633,17 +633,17 @@ fn a_run_is_shown_with_its_project_events_output_and_a_patch_without_keys() {
     assert_eq!(run["status"], "succeeded", "{run}");
     // A worker wrote one into a file: the patch keeps it, to be applied as it is.
     let key = format!("ghp_{}", "a1B2".repeat(9));
-    let patch = rig
+    let change = rig
         .home
         .join(STATE)
         .join("runs")
         .join(id)
         .join("change.patch");
-    let text = fs::read_to_string(&patch)
+    let text = fs::read_to_string(&change)
         .unwrap()
         .replace("+changed", &format!("+{key}"));
     assert!(text.contains(&key), "{text}");
-    fs::write(&patch, &text).unwrap();
+    fs::write(&change, &text).unwrap();
 
     let web = Web::known(&rig);
     let all = web.read("/overview");

@@ -12,11 +12,13 @@ impact() { # measured request deltas and caveats in docs/extensions.md
 
 usage() {
     cat <<'TEXT'
-usage: scripts/install.sh [--dry-run] [--pi] [--binary FILE] [--with NAME]... [--without NAME]...
+usage: scripts/install.sh [--dry-run] [--pi] [--web | --binary FILE] [--with NAME]... [--without NAME]...
        scripts/install.sh [--dry-run] --uninstall
 
   --dry-run      show planned changes without building, registering or writing
   --pi           also register the extension in Pi (`pi install`)
+  --web          compile it with `oms web`, for a browser (docs/web.md); say it
+                 again at every update, or the command goes away
   --binary FILE  install this build instead of compiling one
   --with NAME    also install a tested Pi package (needs pi and node); repeat for more
   --without NAME remove a package that this script installed
@@ -44,7 +46,7 @@ config=$(xdg "${XDG_CONFIG_HOME-}" .config)
 agent=${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}
 agent=${agent/#"~/"/"$HOME/"} # as Pi does
 ops=()
-register=0 uninstall=0 preview=0 built=
+register=0 uninstall=0 preview=0 web=0 built=
 pin() { # the tested packages: one line each
     case $1 in
     lsp) echo npm:@ian-pascoe/pi-lsp@0.15.6 ;;
@@ -57,6 +59,7 @@ while [ $# -gt 0 ]; do
     case $1 in
     --dry-run) preview=1 ;;
     --pi) register=1 ;;
+    --web) web=1 ;;
     --uninstall) uninstall=1 ;;
     --binary) built=${2:?--binary needs a file}; shift ;;
     --with | --without)
@@ -68,6 +71,7 @@ while [ $# -gt 0 ]; do
     shift
 done
 [ "$uninstall" = 0 ] || [ ${#ops[@]} = 0 ] || { usage >&2; exit 2; }
+[ "$web" = 0 ] || [ -z "$built" ] || { usage >&2; exit 2; }
 [ "$register$uninstall" != 10 ] || command -v pi >/dev/null || { echo "--pi needs pi on PATH; omit --pi for CLI-only use" >&2; exit 1; }
 
 exists() { [ -e "$1" ] || [ -L "$1" ]; }
@@ -243,7 +247,7 @@ if [ "$uninstall" = 1 ]; then
     if [ "$preview" = 1 ]; then
         printf 'Remove if installed %s\n' "$bin" "$alias_bin" "$pi_dir"
         echo "$agent/settings.json would drop the OMS extension if Pi is available"
-        echo "Stop the OMS user timer if present. Keep $config and $state"
+        echo "Stop the OMS user timer and \`oms web\` if present. Keep $config and $state"
         exit "$failed"
     fi
     if [ -d "$pi_dir" ] && command -v pi >/dev/null; then
@@ -255,6 +259,7 @@ if [ "$uninstall" = 1 ]; then
         unit=$("$oms_bin" schedule 2>/dev/null | sed -n 's/^[[:space:]]*"unit":[[:space:]]*"\(oms-v2-schedule-[0-9a-f]\{8\}\)".*/\1/p' | tail -n 1 || true)
         [ -z "$unit" ] || systemctl --user stop "$unit.timer" >/dev/null 2>&1 || true
     fi
+    if [ -x "$oms_bin" ]; then "$oms_bin" web stop >/dev/null 2>&1 || true; fi
     rm -f "$bin" "$alias_bin"
     if [ "$(readlink "$share/pi" || :)" = "$share-v2/pi" ]; then rm "$share/pi"; fi
     if [ -d "$pi_dir" ]; then
@@ -273,10 +278,15 @@ if [ "$uninstall" = 1 ]; then
     exit "$failed"
 fi
 
-if [ ${#ops[@]} -gt 0 ] && [ "$register" = 0 ] && [ -z "$built" ]; then
+if [ ${#ops[@]} -gt 0 ] && [ "$register$web" = 00 ] && [ -z "$built" ]; then
     [ -x "$bin" ] || { echo "oms is not installed; run scripts/install.sh --pi first" >&2; exit 1; }
     packages "${ops[@]}"
     exit "$failed"
+fi
+# Only a build with it knows the command. The file is ours by its record above.
+if [ "$web" = 0 ] && [ -x "$bin" ] && "$bin" web --help >/dev/null 2>&1 &&
+    { [ -z "$built" ] || ! { core "$built" && "$built" web --help; } >/dev/null 2>&1; }; then
+    echo "The installed oms has \`oms web\` and the new one does not; keep it with --web"
 fi
 if [ "$preview" = 1 ]; then
     [ -z "$built" ] || core "$built" || { echo "not an OMS build: $built" >&2; exit 1; }
@@ -294,7 +304,9 @@ if [ "$preview" = 1 ]; then
     exit "$failed"
 fi
 if [ -z "$built" ]; then
-    cargo build --release --locked --manifest-path "$root/Cargo.toml" -p oms-cli
+    features=()
+    if [ "$web" = 1 ]; then features=(--features web); fi
+    cargo build --release --locked --manifest-path "$root/Cargo.toml" -p oms-cli "${features[@]}"
     built=${CARGO_TARGET_DIR:-$root/target}/release/oms
 fi
 core "$built" || { echo "not an OMS build: $built" >&2; exit 1; }
