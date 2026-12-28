@@ -55,6 +55,10 @@ pub struct Web {
     /// prints the command for that and never runs it.
     #[arg(long)]
     tailscale: bool,
+    /// Logins given for it may also stop runs, judge results and apply patches. Without it
+    /// the page only reads.
+    #[arg(long)]
+    control: bool,
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -62,7 +66,11 @@ enum Verb {
     /// Whether it runs, and where. Ends with 1 if not.
     Status,
     /// Print a new address to log in with, once, within 10 minutes.
-    Link,
+    Link {
+        /// Whoever logs in with it may also stop runs, judge results and apply patches.
+        #[arg(long)]
+        control: bool,
+    },
     /// End it. Agents and commands go on.
     Stop,
 }
@@ -77,6 +85,9 @@ struct Record {
     revision: String,
     /// This computer's name in Tailscale, if the server is for that too.
     tailscale: Option<String>,
+    /// Whether logins that were given for it may act.
+    #[serde(default)]
+    control: bool,
 }
 
 impl Record {
@@ -92,6 +103,7 @@ pub struct Server {
     logins: Logins,
     port: u16,
     tailscale: Option<String>,
+    control: bool,
     manager: Arc<Manager>,
     board: snapshot::Board,
     tail: Arc<tail::Tail>,
@@ -127,7 +139,7 @@ pub async fn run(web: Web, json: bool) -> Result<ExitCode> {
     match web.what {
         None => serve(web, json).await,
         Some(Verb::Status) => status(json),
-        Some(Verb::Link) => link(json),
+        Some(Verb::Link { control }) => link(control, json),
         Some(Verb::Stop) => stop().await,
     }
 }
@@ -175,6 +187,12 @@ fn keep(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 async fn serve(web: Web, json: bool) -> Result<ExitCode> {
+    if web.control && !web.tailscale && !login::acts(Door::Local) {
+        return Err(Failure::invalid(
+            "--control needs --tailscale on this system: nothing here tells whose a connection \
+             to 127.0.0.1 is",
+        ));
+    }
     let manager = Manager::open(None)?;
     let dir = place()?;
     fs::DirBuilder::new()
@@ -202,6 +220,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         since: oms_core::now(),
         revision: oms_core::build().1.into(),
         tailscale: tailscale.clone(),
+        control: web.control,
     };
     let generation = Arc::default();
     let tail = Arc::new(tail::Tail::new(Arc::clone(&generation))?);
@@ -210,6 +229,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         logins: Logins::open(&dir),
         port: record.port,
         tailscale,
+        control: web.control,
         board: snapshot::Board::start(manager.store.clone(), generation, move || pages.again()),
         tail,
         reads: Arc::new(Semaphore::new(READS)),
@@ -220,12 +240,12 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         // Other accounts can read what the browser is started with. Only on Linux the code
         // in it is of no use to them.
         let told = web.open && cfg!(target_os = "linux");
-        let code = login::new_code(&dir, told)?;
+        let code = login::new_code(&dir, told, web.control)?;
         keep(
             &dir.join("server.json"),
             json!(record).to_string().as_bytes(),
         )?;
-        announce(&record, &code, told, json);
+        announce(&record, &code, told, web.control, json);
         if record.tailscale.is_some() && !json {
             explain(&dir);
         }
@@ -307,7 +327,7 @@ fn login_at(url: &str, code: &str) -> String {
     format!("{url}#login={code}")
 }
 
-fn announce(record: &Record, code: &str, local: bool, json: bool) {
+fn announce(record: &Record, code: &str, local: bool, control: bool, json: bool) {
     let here = login_at(&record.url(), code);
     // A code whose address a browser got as an argument is not for other devices.
     let there = record.tailnet().filter(|_| !local);
@@ -315,17 +335,24 @@ fn announce(record: &Record, code: &str, local: bool, json: bool) {
     if json {
         say!(
             "{}",
-            json!({"pid": record.process.pid, "url": here, "tailnet_url": there, "code": code})
+            json!({"pid": record.process.pid, "url": here, "tailnet_url": there, "code": code,
+                "control": control})
         );
         return;
     }
     say!("Open this within 10 minutes. It works once:\n  {here}");
+    if control && !login::acts(Door::Local) {
+        say!("This one only reads.");
+    }
     if let Some(there) = there {
         say!("or, on another device of yours in Tailscale:\n  {there}");
     } else if let Some(url) = record.tailnet() {
         say!("For {url} on another device `oms web link` prints a code.");
     }
     say!("The code alone, to type it: {code}");
+    if control {
+        say!("This login may also stop runs, judge results and apply patches.");
+    }
 }
 
 /// Serve belongs to the user: OMS names the commands and runs neither.
@@ -378,6 +405,9 @@ fn status(json: bool) -> Result<ExitCode> {
         if let Some(url) = r.tailnet() {
             say!("{url} too, while Tailscale Serve passes it on");
         }
+        if r.control {
+            say!("Logins given for it may stop runs, judge results and apply patches.");
+        }
         if r.revision != oms_core::build().1 {
             say!("This command is of another revision; start `oms web` anew to use it there.");
         }
@@ -390,10 +420,16 @@ fn status(json: bool) -> Result<ExitCode> {
     })
 }
 
-fn link(json: bool) -> Result<ExitCode> {
+fn link(control: bool, json: bool) -> Result<ExitCode> {
     let dir = place()?;
     let record = needed(&dir)?;
-    announce(&record, &login::new_code(&dir, false)?, false, json);
+    if control && !record.control {
+        return Err(Failure::invalid(
+            "this server only reads; start it with `oms web --control`",
+        ));
+    }
+    let code = login::new_code(&dir, false, control)?;
+    announce(&record, &code, false, control, json);
     Ok(ExitCode::SUCCESS)
 }
 

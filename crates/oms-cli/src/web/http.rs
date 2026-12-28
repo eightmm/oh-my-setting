@@ -1,6 +1,10 @@
 //! Connections and what holds for every request: who may connect, for how long, under
 //! which name, and what each reply says to the browser. Ends in `api`.
-use super::{Server, api, login::Door, tail::Stream};
+use super::{
+    Server, api,
+    login::{Door, Known},
+    tail::Stream,
+};
 use hyper::{
     HeaderMap, Method, Request, Response, StatusCode,
     body::{Body, Bytes, Frame, Incoming, SizeHint},
@@ -408,16 +412,15 @@ impl Body for Sent {
     }
 }
 
-/// The session that a request brings, if it is one.
-fn session(server: &Server, door: Door, headers: &HeaderMap) -> Option<String> {
+/// The session that a request brings, if it is one, and what it may do.
+fn session(server: &Server, door: Door, headers: &HeaderMap) -> Option<(String, Known)> {
     let cookies = headers.get_all(header::COOKIE).into_iter();
     let cookies = cookies.filter_map(|c| c.to_str().ok());
     let mut tokens = cookies
         .flat_map(|c| c.split(';'))
         .filter_map(|c| c.trim().strip_prefix("oms_web="));
     let now = oms_core::now();
-    let token = tokens.find(|t| server.logins.knows(t, door, now))?;
-    Some(token.to_string())
+    tokens.find_map(|t| Some((t.to_string(), server.logins.knows(t, door, now)?)))
 }
 
 async fn answer(

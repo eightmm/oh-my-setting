@@ -2,7 +2,7 @@
 use super::{
     Server,
     http::{self, Out, Refusal, Reply, told},
-    login::{Door, SESSION_SECS},
+    login::{Door, Known, SESSION_SECS},
     snapshot::Snapshot,
 };
 use http_body_util::{BodyExt, LengthLimitError, Limited};
@@ -28,8 +28,8 @@ use std::{
 use tokio::{runtime::Handle, time::timeout};
 
 const V1: &str = "/api/v1/";
-/// A login is all that is ever sent here.
-const BODY: usize = 1024;
+/// The most that a login is.
+const LOGIN: usize = 1024;
 const BODY_WAIT: Duration = Duration::from_secs(5);
 /// How long a request waits for one of the few places to read, and then for its files.
 const PLACE_WAIT: Duration = Duration::from_secs(3);
@@ -50,7 +50,7 @@ pub fn posts(path: &str) -> bool {
 pub async fn route(
     server: &Arc<Server>,
     door: Door,
-    session: Option<String>,
+    session: Option<(String, Known)>,
     request: Request<Incoming>,
 ) -> Result<Reply, Refusal> {
     let (method, uri) = (request.method().clone(), request.uri().clone());
@@ -67,7 +67,7 @@ pub async fn route(
     } else {
         http::reads(&method)?;
     }
-    let Some(session) = session else {
+    let Some((session, known)) = session else {
         return Err(Refusal::new(
             StatusCode::UNAUTHORIZED,
             "login_required",
@@ -85,7 +85,7 @@ pub async fn route(
         let empty = method == Method::HEAD;
         return stream(server, door, session, query, request.headers(), empty).await;
     }
-    let body = read(server, path, query).await?;
+    let body = read(server, &known, path, query).await?;
     Ok(told(StatusCode::OK, body))
 }
 
@@ -110,7 +110,7 @@ async fn stream(
         Out::Text(Bytes::new())
     } else {
         let to = server.clone();
-        let allowed = move || to.logins.knows(&session, door, oms_core::now());
+        let allowed = move || to.logins.knows(&session, door, oms_core::now()).is_some();
         Out::Events(Box::new(server.tail.follow(last, run, allowed, place)?))
     };
     let mut reply = Response::new(out);
@@ -153,12 +153,17 @@ impl<'a> Query<'a> {
     }
 }
 
-async fn read(server: &Arc<Server>, path: &str, query: Query<'_>) -> Result<Value, Refusal> {
+async fn read(
+    server: &Arc<Server>,
+    known: &Known,
+    path: &str,
+    query: Query<'_>,
+) -> Result<Value, Refusal> {
     let parts: Vec<&str> = path.split('/').collect();
     match parts[..] {
         ["overview"] => {
             query.only(&[])?;
-            overview(server).await
+            overview(server, known).await
         }
         ["projects"] => {
             query.only(&["all"])?;
@@ -304,7 +309,7 @@ async fn of_run(
     .await
 }
 
-async fn overview(server: &Server) -> Result<Value, Refusal> {
+async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
     let now = server.board.get().await?;
     let rows: Vec<_> = now.rows.iter().filter(|r| !r.archived).collect();
     let mut all = projects::Counts::default();
@@ -325,7 +330,7 @@ async fn overview(server: &Server) -> Result<Value, Refusal> {
     Ok(json!({
         "version": oms_core::VERSION,
         "revision": oms_core::build().1,
-        "read_only": true,
+        "read_only": !(server.control && known.control),
         "counts": counts,
         "inbox_total": now.inbox_total,
         "projects": rows,
@@ -422,7 +427,8 @@ fn jobs(server: &Server, now: Option<&Snapshot>) -> Value {
     json!({"jobs": all.iter().take(MOST_JOBS).map(row).collect::<Vec<_>>()})
 }
 
-async fn login(server: &Server, door: Door, request: Request<Incoming>) -> Result<Reply, Refusal> {
+/// What a request brings, which must say that it is JSON.
+async fn body(request: Request<Incoming>, most: usize) -> Result<Bytes, Refusal> {
     let kind = request.headers().get(header::CONTENT_TYPE);
     let kind = kind.and_then(|k| k.to_str().ok()?.split(';').next());
     // A form of another page cannot send this one.
@@ -433,20 +439,23 @@ async fn login(server: &Server, door: Door, request: Request<Incoming>) -> Resul
             "send application/json",
         ));
     }
-    let body = Limited::new(request.into_body(), BODY).collect();
+    let body = Limited::new(request.into_body(), most).collect();
     let body = timeout(BODY_WAIT, body).await.map_err(|_| {
-        let late = "the login did not come in 5 s";
+        let late = "the request did not come in 5 s";
         Refusal::new(StatusCode::REQUEST_TIMEOUT, "timeout", late)
     })?;
     let body = body.map_err(|e| match e.is::<LengthLimitError>() {
-        true => Refusal::new(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "too_large",
-            "a login is at most 1 KiB",
-        ),
+        true => {
+            let why = format!("the request is larger than {} KiB", most / 1024);
+            Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, "too_large", why)
+        }
         false => Refusal::bad(e.to_string()),
     })?;
-    let body: Option<Value> = serde_json::from_slice(&body.to_bytes()).ok();
+    Ok(body.to_bytes())
+}
+
+async fn login(server: &Server, door: Door, request: Request<Incoming>) -> Result<Reply, Refusal> {
+    let body: Option<Value> = serde_json::from_slice(&body(request, LOGIN).await?).ok();
     let code = body.as_ref().and_then(|b| b["code"].as_str());
     let code = code.ok_or_else(|| Refusal::bad("expected {\"code\": \"...\"}"))?;
     let token = server.logins.claim(code, door, oms_core::now())?;

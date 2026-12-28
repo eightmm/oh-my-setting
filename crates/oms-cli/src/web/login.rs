@@ -1,5 +1,5 @@
-//! Who may read: a browser that was given a code of this user's terminal, by the cookie
-//! it got for it. Being on this computer or in the same network is no login.
+//! Who may read, and who may act: a browser that was given a code of this user's terminal,
+//! by the cookie it got for it. Being on this computer or in the same network is no login.
 use super::{hex, keep, random};
 use oms_core::types::Result;
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,12 @@ pub enum Door {
     Tailnet,
 }
 
+/// Whether a login may act at this door. Only on Linux the loopback port knows whose a
+/// connection is: elsewhere another account's server on another port of it is sent our cookie.
+pub fn acts(door: Door) -> bool {
+    door == Door::Tailnet || cfg!(target_os = "linux")
+}
+
 #[derive(Serialize, Deserialize)]
 struct Code {
     code: String,
@@ -35,6 +41,9 @@ struct Code {
     tries: u32,
     /// Only for [`Door::Local`]: other accounts here can read the arguments of the browser.
     local: bool,
+    /// Whoever logs in with it may act.
+    #[serde(default)]
+    control: bool,
 }
 
 /// The token itself is kept, not a digest: OMS has no cryptographic one, and the file is
@@ -44,6 +53,14 @@ struct Session {
     token: String,
     door: Door,
     until: i64,
+    #[serde(default)]
+    control: bool,
+}
+
+/// What a login may do.
+#[derive(Clone)]
+pub struct Known {
+    pub control: bool,
 }
 
 /// One process at a time reads and changes the code: `oms web link` is another one.
@@ -54,7 +71,7 @@ fn turn(dir: &Path) -> Result<fs::File> {
 }
 
 /// A new code, which ends the one before.
-pub fn new_code(dir: &Path, local: bool) -> Result<String> {
+pub fn new_code(dir: &Path, local: bool, control: bool) -> Result<String> {
     // 32 letters, so that each byte gives one without a bias.
     let bytes = random::<LENGTH>()?;
     let code: String = bytes
@@ -69,6 +86,7 @@ pub fn new_code(dir: &Path, local: bool) -> Result<String> {
             until: oms_core::now() + CODE_SECS,
             tries: 0,
             local,
+            control,
         },
     )?;
     Ok(code)
@@ -146,14 +164,17 @@ impl Logins {
             token: token.clone(),
             door,
             until: now + SESSION_SECS,
+            control: code.control,
         });
         self.write(&sessions)?;
         Ok(Some(token))
     }
 
-    pub fn knows(&self, token: &str, door: Door, now: i64) -> bool {
-        let fits = |s: &Session| s.door == door && s.until > now && same(&s.token, token);
-        self.sessions().iter().any(fits)
+    pub fn knows(&self, token: &str, door: Door, now: i64) -> Option<Known> {
+        let fits = |s: &&Session| s.door == door && s.until > now && same(&s.token, token);
+        self.sessions().iter().find(fits).map(|s| Known {
+            control: s.control && acts(door),
+        })
     }
 
     pub fn end(&self, token: &str) -> Result<()> {

@@ -1307,3 +1307,57 @@ fn a_server_nobody_asks_reads_nothing() {
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(bytes_read(&web), before);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
+    let rig = Rig::new();
+    let read_only = |web: &Web| web.read("/overview")["read_only"].clone();
+    let web = Web::known(&rig);
+    assert_eq!(read_only(&web), true);
+    let code = fs::read(rig.home.join(STATE).join("web/code")).ok();
+    let out = rig.cli(&["web", "link", "--control"]);
+    let said = "oms: invalid_request: this server only reads; start it with `oms web --control`\n";
+    assert_eq!((out.status.code(), text(&out).as_str()), (Some(1), said));
+    // The code from before is worth what it was.
+    assert_eq!(fs::read(rig.home.join(STATE).join("web/code")).ok(), code);
+    assert!(!text(&rig.cli(&["web", "status"])).contains("may stop runs"));
+    let old = web.cookie.clone();
+    // As a file from before a login could be given for it.
+    let before = |all: &mut Value| {
+        all[0].as_object_mut().unwrap().remove("control").unwrap();
+    };
+    drop(web);
+    edit(&rig, "sessions.json", before);
+
+    let mut web = Web::with(&rig, &["--control"]);
+    let line = "Logins given for it may stop runs, judge results and apply patches.\n";
+    assert!(text(&rig.cli(&["web", "status"])).contains(line));
+    web.cookie = old;
+    assert_eq!(read_only(&web), true);
+    // The code that is printed where the flag was typed carries the right.
+    web.log_in();
+    let first = web.cookie.clone();
+    assert_eq!(read_only(&web), false);
+    let plain = text(&rig.cli(&["web", "link"]));
+    assert!(!plain.contains("may also stop runs"), "{plain}");
+    let mut link = |args: &[&str]| {
+        let said = rig.json(args);
+        assert_eq!(said["control"], args.contains(&"--control"));
+        web.code = said["code"].as_str().unwrap().into();
+        web.log_in();
+        read_only(&web)
+    };
+    assert_eq!(link(&["web", "link"]), true);
+    assert_eq!(link(&["web", "link", "--control"]), false);
+    let more = text(&rig.cli(&["web", "link", "--control"]));
+    assert!(
+        more.contains("This login may also stop runs, judge results and apply patches.\n"),
+        "{more}"
+    );
+    // What it was given for is worth nothing at a server that only reads.
+    drop(web);
+    web = Web::start(&rig);
+    web.cookie = first;
+    assert_eq!(read_only(&web), true);
+}
