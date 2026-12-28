@@ -592,6 +592,19 @@ process RSS in bytes. Times include the RPC client, in milliseconds.
 
 ## Repeated-usage and incident checks
 
+[Multiple pending nominations](pending-many.jsonl) use the same hooks as
+the single patch below. One fake writer, copied records with fresh IDs,
+a hidden older patch, a separate group member, a foreign session, missing,
+already applied, rejected and unrelated IDs. `old` and `new` use the same
+release core, before and after Pi sends IDs. `compat` pairs new Pi code with
+`d00827bf819a`. `ext` is the source tree ID under `extensions/pi/src`.
+One lookup each, `bytes` measures the JSON result, not the request or model
+input. `elapsed` includes hook and projection, `ms` only the lookup. The
+initial command, including release compilation, timed out during the first
+10,000-row fixture. We kept its six partial rows out of the table and ran
+all three 10,000-row arms separately, retaining the two complete smaller
+sizes. No model or network.
+
 [One pending patch](pending-checkpoint.jsonl) uses the Pi test rig, a real
 release controller and one successful isolated fake writer per session.
 Copy its record with new IDs, one second newer, no patch and a 1,024-byte
@@ -678,6 +691,19 @@ Check the independent CLI, fake starts and distinct ledger records. Blank
 `cut` means unconfirmed, not free. No live model or private session.
 
 ## Receipts at session boundaries
+
+[Integrated cuts](integrated-cuts.jsonl) use four synthetic offline dashboard
+histories in place of the migrations below. Each has 290 or 440 closed
+units, a held patch, a separate failing check, and a final English or Korean
+correction. For manual, send `compact` on resume before the handover prompt;
+for automatic use the threshold trigger below. Same settings, single pass,
+order reversed across sizes and triggers. Compare `session_before_compact`
+to `session_compact`, and prompt or manual command to settlement. Compare
+cache-inclusive usage and each root to `status --usage --request`.
+`matched_terms` counts project, release, patch ID, color, limit, protected
+path, exact command, failing test and checklist path in the prose and the
+reply. `readback` records the separate meaning check of both. No personal
+text, no execution of the next command. Identity is what Pi reported.
 
 [Live automatic cuts](threshold-live.jsonl) used synthetic RPC session files,
 not personal text. The two repetitive migration histories are from the manual

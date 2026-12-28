@@ -1428,9 +1428,17 @@ lookup result:
 | 1,000 | 181.690 → 12.722 | 2,193,010 → 1,256 | 0/6 → 6/6 |
 | 10,000 | 344.290 → 13.687 | 2,193,010 → 1,256 | 0/6 → 6/6 |
 
-Both versions omitted the other session and the rejected patch. Multiple
-nominations and batches still use the bounded page and may miss older
-patches. This is not a model timing or a full Pi compaction measurement.
+Both versions omitted the other session and the rejected patch.
+
+[Multiple nominations and batches](evidence/pending-many.jsonl) still
+missed older patches. With `bc6366af61c1`, Pi sends the IDs in one
+`agent.list` to cores that can select before paging. With 1,000 or 10,000
+newer records, both cases recovered the expected patch 12/12 times each
+instead of 0/12, including warm-ups. At 10,000, the median hook plus
+projection went from 112.4 to 3.2 ms for named runs, 115.1 to 58.3 ms for a
+batch. Lookup replies fell from 2,193,010 bytes to 3,817 and 3,832 bytes.
+A batch still scans the store. Older cores kept the previous result, not
+the fix. This is not a model timing or a full Pi compaction measurement.
 
 ### What compaction removes
 
@@ -2671,6 +2679,31 @@ write flag only when the brief and model match. A pending write can still
 succeed later; conservatively the new session cannot start a budgeted
 worker on that request. This flag does not repair a failed ledger write or
 protect an independent process. Inspecting that ledger alone can undercount.
+
+### Reading back a long session on the integrated build
+
+[Eight live observations](evidence/integrated-cuts.jsonl) compare
+`12947db90d13` with `d00827bf819a` on Pi 1.12.0. These are new synthetic
+sessions, not a rerun of the earlier histories or a timing of a personal
+session. Durations are milliseconds. Settlement includes the cut and the
+first subsequent reply, not just reply generation.
+
+| Trigger, model | Previous characters | Cut | Through settlement | Input including cut |
+|---|---:|---:|---:|---:|
+| Manual, Sol | 60,432 | 7,216 → 6,745 | 12,092 → 12,471 | 18,034 → 18,027 |
+| Manual, Astra | 90,281 | 8,861 → 8,343 | 14,694 → 13,776 | 25,082 → 25,058 |
+| Threshold, Sol | 60,433 | 6,915 → 7,640 | 11,634 → 12,336 | 18,035 → 18,024 |
+| Threshold, Astra | 88,955 | 8,909 → 8,975 | 14,984 → 14,532 | 24,093 → 24,107 |
+
+The median of two cut ratios was 0.938 manual but 1.056 automatic.
+Settlement ratios were 0.984 and 1.015. **No general speedup.** In all
+eight saved summaries and eight replies we checked both the nine literal
+facts and the direction of the correction, ban, approval hold, unresolved
+failure and exact next check. No loss found here. Both manual arms used
+separate roots for the command and next prompt. For automatic compaction
+the baseline ledger captured only the replies (7,422 of 42,128 input).
+The integrated build attributed both cuts once, each to its own prompt
+(42,131 of 42,131). Do not count the missing cost as a saving.
 
 ### Locating a saved cut after another extension writes metadata
 
