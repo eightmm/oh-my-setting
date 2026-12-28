@@ -43,6 +43,8 @@ mod on;
 mod pane;
 mod session;
 mod storage;
+#[cfg(feature = "web")]
+mod web;
 
 #[derive(Parser)]
 #[command(
@@ -324,6 +326,9 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         with: Vec<PathBuf>,
     },
+    /// Show projects, runs, patches and machines in your browser; it only reads.
+    #[cfg(feature = "web")]
+    Web(web::Web),
     /// Open a provider's own CLI as one of your accounts, for example to log in.
     Cli {
         #[command(flatten)]
@@ -682,6 +687,8 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Sessions => sessions(json),
         Command::Schedule { what } => return later(what).await,
         Command::Projects { with } => return projects(json, &with).await,
+        #[cfg(feature = "web")]
+        Command::Web(web) => return web::run(web, json).await,
         Command::Status {
             usage: true,
             request,

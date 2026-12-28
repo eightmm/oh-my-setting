@@ -1,0 +1,467 @@
+//! `oms web`: the real server, asked over plain sockets.
+use crate::rig::*;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
+    os::unix::fs::PermissionsExt,
+    process::{Child, Output, Stdio},
+    time::{Duration, Instant},
+};
+
+const STATE: &str = ".local/state/oms";
+const WAIT: Duration = Duration::from_secs(30);
+
+/// A server of a rig, and a browser that may have logged in.
+struct Web {
+    child: Child,
+    port: u16,
+    code: String,
+    cookie: String,
+}
+
+/// What a browser would get.
+struct Got {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Got {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
+    }
+    fn kind(&self) -> String {
+        let kind = &self.json()["error"]["kind"];
+        kind.as_str().unwrap_or_default().to_string()
+    }
+}
+
+/// One request over any connection, to the end of its reply.
+fn exchange(mut io: impl Read + Write, request: &str) -> Got {
+    io.write_all(request.as_bytes()).unwrap();
+    read(&mut BufReader::new(io), request.starts_with("HEAD "))
+}
+
+fn read(io: &mut impl BufRead, empty: bool) -> Got {
+    let mut head = String::new();
+    while !head.ends_with("\r\n\r\n") {
+        let n = io.read_line(&mut head).unwrap();
+        assert!(n > 0, "cut short: {head}");
+    }
+    let head = head.to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length: "));
+    let length = length.map_or(0, |n| n.parse().unwrap());
+    let mut body = vec![0; if empty { 0 } else { length }];
+    io.read_exact(&mut body).unwrap();
+    Got {
+        status: head.split(' ').nth(1).unwrap().parse().unwrap(),
+        head,
+        body: String::from_utf8(body).unwrap(),
+    }
+}
+
+impl Web {
+    fn start(rig: &Rig) -> Self {
+        Self::with(rig, &[])
+    }
+    fn with(rig: &Rig, args: &[&str]) -> Self {
+        let mut child = rig
+            .command()
+            .args(["--json", "web", "--port", "0"])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut line = String::new();
+        let mut out = BufReader::new(child.stdout.take().unwrap());
+        out.read_line(&mut line).unwrap();
+        let said: Value = serde_json::from_str(&line).unwrap_or_default();
+        let url = said["url"].as_str().unwrap_or_default();
+        let port = url.split(['/', ':']).find_map(|p| p.parse().ok());
+        let Some(port) = port else {
+            let _ = child.kill();
+            panic!("no address: {line:?} {:?}", child.wait());
+        };
+        Self {
+            child,
+            port,
+            code: said["code"].as_str().unwrap().into(),
+            cookie: String::new(),
+        }
+    }
+    /// With a session.
+    fn known(rig: &Rig) -> Self {
+        let mut web = Self::start(rig);
+        web.log_in();
+        web
+    }
+    fn log_in(&mut self) {
+        let got = self.log_in_with(&self.code.clone());
+        assert_eq!(got.status, 200, "{}", got.body);
+        self.cookie = cookie(&got);
+    }
+    fn log_in_with(&self, code: &str) -> Got {
+        let body = json!({"code": code}).to_string();
+        let kind = "Content-Type: application/json\r\n";
+        self.send("POST", "/api/v1/login", kind, &body)
+    }
+    fn host(&self) -> String {
+        format!("127.0.0.1:{}", self.port)
+    }
+    fn connect(&self) -> TcpStream {
+        let io = TcpStream::connect(self.host()).unwrap();
+        io.set_read_timeout(Some(WAIT)).unwrap();
+        io
+    }
+    fn request(&self, method: &str, path: &str, headers: &str, body: &str) -> String {
+        let host = match headers.starts_with("Host: ") {
+            true => String::new(),
+            false => format!("Host: {}\r\n", self.host()),
+        };
+        let cookie = match self.cookie.is_empty() {
+            true => String::new(),
+            false => format!("Cookie: {}\r\n", self.cookie),
+        };
+        let length = body.len();
+        format!(
+            "{method} {path} HTTP/1.1\r\n{host}{cookie}{headers}Content-Length: {length}\r\n\r\n{body}"
+        )
+    }
+    fn send(&self, method: &str, path: &str, headers: &str, body: &str) -> Got {
+        exchange(self.connect(), &self.request(method, path, headers, body))
+    }
+    fn get(&self, path: &str) -> Got {
+        self.send("GET", path, "", "")
+    }
+    fn pid(&self) -> i32 {
+        self.child.id() as i32
+    }
+}
+
+fn cookie(got: &Got) -> String {
+    let set = got
+        .head
+        .lines()
+        .find_map(|l| l.strip_prefix("set-cookie: "));
+    let set = set.unwrap_or_else(|| panic!("no cookie: {}", got.head));
+    set.split(';').next().unwrap().to_string()
+}
+
+impl Drop for Web {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn text(out: &Output) -> String {
+    let (out, err) = (&out.stdout, &out.stderr);
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(out),
+        String::from_utf8_lossy(err)
+    )
+}
+
+/// Changes a file of `<state>/web` as time or another program would.
+fn edit(rig: &Rig, name: &str, change: impl FnOnce(&mut Value)) {
+    let name = format!("{STATE}/web/{name}");
+    let mut kept: Value = serde_json::from_str(&rig.read(&name)).unwrap();
+    change(&mut kept);
+    rig.put(&name, &kept.to_string());
+}
+
+#[test]
+fn a_code_logs_in_once_and_the_page_needs_none() {
+    let rig = Rig::new();
+    let mut web = Web::start(&rig);
+    let page = web.get("/");
+    assert_eq!(page.status, 200);
+    assert!(
+        page.head.contains("content-type: text/html"),
+        "{}",
+        page.head
+    );
+    for header in [
+        "content-security-policy: default-src 'none'; script-src 'self';",
+        "x-content-type-options: nosniff",
+        "referrer-policy: no-referrer",
+        "cache-control: no-store",
+        "cross-origin-resource-policy: same-origin",
+    ] {
+        assert!(page.head.contains(header), "{header}: {}", page.head);
+        assert!(web.get("/nowhere").head.contains(header), "{header}");
+    }
+    let refused = web.get("/api/v1/overview");
+    assert_eq!(
+        (refused.status, refused.kind().as_str()),
+        (401, "login_required")
+    );
+    assert!(refused.json()["now"].is_i64());
+
+    let code = web.code.clone();
+    assert_eq!(code.len(), 10);
+    // As a person types it.
+    let got = web.log_in_with(&format!(" {} {}", code[..5].to_lowercase(), &code[5..]));
+    assert_eq!(got.status, 200, "{}", got.body);
+    let set = "httponly; samesite=strict; path=/; max-age=2592000\r\n";
+    assert!(got.head.contains(set), "{}", got.head);
+    let again = web.log_in_with(&code);
+    assert_eq!((again.status, again.kind().as_str()), (401, "wrong_code"));
+
+    web.cookie = cookie(&got);
+    assert_eq!(web.get("/api/v1/nowhere").status, 404);
+    let mode = |name: &str| {
+        let file = rig.home.join(STATE).join("web").join(name);
+        fs::metadata(file).unwrap().permissions().mode() & 0o777
+    };
+    assert_eq!(mode(""), 0o700);
+    for name in ["sessions.json", "server.json", "lock"] {
+        assert_eq!(mode(name), 0o600, "{name}");
+    }
+    // It outlives a restart, but not its own end.
+    let kept = web.cookie.clone();
+    drop(web);
+    let mut web = Web::start(&rig);
+    web.cookie = kept;
+    assert_eq!(web.get("/api/v1/nowhere").status, 404);
+    let out = web.send("POST", "/api/v1/logout", "", "");
+    assert_eq!(out.status, 200, "{}", out.body);
+    assert!(out.head.contains("oms_web=; ") && out.head.contains("max-age=0"));
+    assert_eq!(web.get("/api/v1/nowhere").status, 401);
+}
+
+#[test]
+fn a_code_expires_is_replaced_and_burns_after_ten_wrong_tries() {
+    let rig = Rig::new();
+    let web = Web::start(&rig);
+    let link = || {
+        let said = rig.json(&["web", "link"]);
+        assert_eq!(said["pid"], web.pid());
+        said["code"].as_str().unwrap().to_string()
+    };
+    let second = link();
+    assert_ne!(second, web.code);
+    assert_eq!(web.log_in_with(&web.code).status, 401, "replaced");
+    assert_eq!(web.log_in_with(&second).status, 200);
+
+    let late = link();
+    edit(&rig, "code", |code| {
+        let left = code["until"].as_i64().unwrap() - oms_core::now();
+        assert!((595..=600).contains(&left), "{left}");
+        code["until"] = json!(oms_core::now());
+    });
+    assert_eq!(web.log_in_with(&late).status, 401, "expired");
+
+    let kept = link();
+    for _ in 0..9 {
+        assert_eq!(web.log_in_with("0000000000").status, 401);
+    }
+    assert_eq!(web.log_in_with(&kept).status, 200, "the tenth try");
+    let burnt = link();
+    for _ in 0..10 {
+        assert_eq!(web.log_in_with("0000000000").status, 401);
+    }
+    assert_eq!(web.log_in_with(&burnt).status, 401, "burnt");
+
+    // Two at once: one of them gets it.
+    let code = link();
+    let won = std::thread::scope(|s| {
+        let all: Vec<_> = (0..6)
+            .map(|_| s.spawn(|| web.log_in_with(&code).status))
+            .collect();
+        all.into_iter()
+            .filter(|_| true)
+            .map(|t| t.join().unwrap())
+            .filter(|s| *s == 200)
+            .count()
+    });
+    assert_eq!(won, 1);
+}
+
+#[test]
+fn foreign_requests_are_refused() {
+    let rig = Rig::new();
+    let web = Web::known(&rig);
+    let port = web.port;
+    let ask = |headers: &str| {
+        let got = web.send("GET", "/api/v1/nowhere", headers, "");
+        (got.status, got.kind())
+    };
+    let fine = (404, "not_found".to_string());
+    let host = (421, "wrong_host".to_string());
+    let origin = (403, "wrong_origin".to_string());
+    assert_eq!(ask(&format!("Host: LocalHost:{port}\r\n")), fine);
+    for wrong in [
+        "Host: evil.example\r\n".to_string(),
+        "Host: 127.0.0.1\r\n".into(),
+        format!("Host: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n"),
+        format!("Host: evil.example:{port}\r\nX-Forwarded-Host: 127.0.0.1:{port}\r\n"),
+    ] {
+        assert_eq!(ask(&wrong), host, "{wrong}");
+    }
+    assert_eq!(ask(&format!("Origin: http://127.0.0.1:{port}\r\n")), fine);
+    for wrong in [
+        "null",
+        "http://127.0.0.1:1",
+        &format!("http://localhost:{port}"),
+    ] {
+        assert_eq!(ask(&format!("Origin: {wrong}\r\n")), origin, "{wrong}");
+    }
+    assert_eq!(ask("Sec-Fetch-Site: same-origin\r\n"), fine);
+    assert_eq!(ask("Sec-Fetch-Site: none\r\n"), fine);
+    assert_eq!(ask("Sec-Fetch-Site: cross-site\r\n"), origin);
+    assert_eq!(ask("Sec-Fetch-Site: same-site\r\n"), origin);
+    // A link from elsewhere may open the page; what it then asks for is its own.
+    assert_eq!(
+        web.send("GET", "/", "Sec-Fetch-Site: cross-site\r\n", "")
+            .status,
+        200
+    );
+
+    for method in ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"] {
+        let got = web.send(method, "/api/v1/nowhere", "", "");
+        assert_eq!(got.status, 405, "{method}");
+        assert!(got.head.contains("allow: get, head\r\n"), "{}", got.head);
+        assert_eq!(web.send(method, "/", "", "").status, 405, "{method}");
+    }
+    assert_eq!(web.get("/api/v1/login").status, 405);
+    let head = web.send("HEAD", "/", "", "");
+    assert_eq!(head.status, 200);
+    assert!(
+        !head.head.contains("content-length: 0\r\n"),
+        "{}",
+        head.head
+    );
+
+    let login = |kind: &str, body: &str| web.send("POST", "/api/v1/login", kind, body).status;
+    let json = "Content-Type: application/json; charset=utf-8\r\n";
+    assert_eq!(login("Content-Type: text/plain\r\n", "{}"), 415);
+    assert_eq!(login("", "{}"), 415);
+    assert_eq!(login(json, "{}"), 400);
+    let long = format!("{{\"code\":\"{}\"}}", "A".repeat(1024));
+    assert_eq!(login(json, &long), 413);
+    let big = format!("X-Big: {}\r\n", "a".repeat(20_000));
+    assert_eq!(web.send("GET", "/", &big, "").status, 431);
+}
+
+#[test]
+fn a_connection_that_says_nothing_is_ended_and_one_in_use_is_not() {
+    let rig = Rig::new();
+    let web = Web::known(&rig);
+    let began = Instant::now();
+    let mut slow = web.connect();
+    slow.write_all(b"GET / HTTP/1.1\r\nHost: ").unwrap();
+    let mut kept = BufReader::new(web.connect());
+    let again = web.request("GET", "/", "", "");
+    kept.get_mut().write_all(again.as_bytes()).unwrap();
+    assert_eq!(read(&mut kept, false).status, 200);
+    let mut rest = Vec::new();
+    assert_eq!(slow.read_to_end(&mut rest).unwrap_or(0), 0);
+    let took = began.elapsed();
+    assert!((4..15).contains(&took.as_secs()), "{took:?}");
+    // The same time between two requests ends nothing.
+    kept.get_mut().write_all(again.as_bytes()).unwrap();
+    assert_eq!(read(&mut kept, false).status, 200);
+}
+
+#[test]
+fn more_connections_than_places_are_refused_and_others_go_on() {
+    let rig = Rig::new();
+    let web = Web::known(&rig);
+    let mut kept = BufReader::new(web.connect());
+    let ask = web.request("GET", "/", "", "");
+    kept.get_mut().write_all(ask.as_bytes()).unwrap();
+    assert_eq!(read(&mut kept, false).status, 200);
+    let silent: Vec<_> = (0..63).map(|_| web.connect()).collect();
+    let refused = read(&mut BufReader::new(web.connect()), false);
+    assert_eq!(refused.status, 503);
+    assert!(refused.head.contains("retry-after: "), "{}", refused.head);
+    kept.get_mut().write_all(ask.as_bytes()).unwrap();
+    assert_eq!(read(&mut kept, false).status, 200);
+    drop(silent);
+    eventually("the places are free again", || {
+        let mut io = web.connect();
+        io.write_all(ask.as_bytes()).is_ok()
+            && BufReader::new(io)
+                .read_line(&mut String::new())
+                .is_ok_and(|n| n > 0)
+            && web.get("/").status == 200
+    });
+}
+
+#[test]
+fn a_second_server_or_a_taken_port_is_refused() {
+    let rig = Rig::new();
+    let web = Web::start(&rig);
+    let out = rig.cli(&["web", "--port", "0"]);
+    assert_eq!(out.status.code(), Some(1));
+    let said = text(&out);
+    assert!(
+        said.contains(&format!("PID {} on port {}", web.pid(), web.port)),
+        "{said}"
+    );
+    let status = rig.json(&["web", "status"]);
+    assert_eq!(status["server"]["port"], web.port);
+
+    let other = Rig::new();
+    let taken = web.port.to_string();
+    let out = other.cli(&["web", "--port", &taken]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        text(&out).contains(&format!("port {taken} is taken")),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(other.cli(&["web", "status"]).status.code(), Some(1));
+    let out = other.cli(&["web", "link"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("does not run"), "{}", text(&out));
+}
+
+#[test]
+fn stop_ends_this_server_and_nothing_else() {
+    let rig = Rig::new();
+    let mut client = rig.serve();
+    let run = client.run("FAKE=hang", json!({}));
+    let worker =
+        client.until(|n| n["params"]["status"] == "running" || n["method"] == "agent.started");
+    assert!(worker.is_object());
+    let mut web = Web::known(&rig);
+    let out = rig.cli(&["web", "stop"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(web.child.wait().unwrap().code(), Some(0));
+    assert!(!rig.home.join(STATE).join("web/server.json").exists());
+    let kept = client.call("agent.get", json!({"id": run})).unwrap();
+    assert!(
+        ["starting", "running"].contains(&kept["run"]["status"].as_str().unwrap()),
+        "{kept}"
+    );
+
+    // The number of a server that was killed is another program's now.
+    let mut other = std::process::Command::new("sleep")
+        .arg("300")
+        .env("HOME", &rig.home)
+        .spawn()
+        .unwrap();
+    let record = json!({"pid": other.id(), "started": "1", "port": 1, "since": 1, "revision": "x",
+        "tailscale": null});
+    rig.put(&format!("{STATE}/web/server.json"), &record.to_string());
+    let out = rig.cli(&["web", "stop"]);
+    assert!(
+        out.status.success() && text(&out).contains("does not run"),
+        "{}",
+        text(&out)
+    );
+    assert!(other.try_wait().unwrap().is_none(), "signalled");
+    // And a new server takes its place.
+    let web = Web::start(&rig);
+    assert_eq!(rig.json(&["web", "status"])["server"]["pid"], web.pid());
+    other.kill().unwrap();
+    other.wait().unwrap();
+}

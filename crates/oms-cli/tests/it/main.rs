@@ -9,4 +9,6 @@ mod remote;
 mod rig;
 mod schedule;
 mod session;
+#[cfg(feature = "web")]
+mod web;
 mod workers;

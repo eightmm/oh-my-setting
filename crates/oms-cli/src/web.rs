@@ -1,0 +1,403 @@
+//! `oms web`: what the core knows, in this user's browser. It only reads: it starts, stops
+//! and judges nothing, and its own files under `<state>/web` are all it writes.
+use crate::stop_signal;
+use clap::{Args, Subcommand};
+use oms_core::{
+    config::Paths,
+    machines, process, remote,
+    runs::Manager,
+    types::{Failure, FailureKind, ProcessId, Result},
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::{
+    fs,
+    io::{ErrorKind, Read, Write},
+    net::Ipv4Addr,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::{ExitCode, Stdio},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tokio::net::{TcpListener, UnixListener};
+
+mod api;
+mod http;
+mod login;
+
+use login::{Door, Logins};
+
+/// How long `stop` waits for the server to end.
+const STOP_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct Web {
+    #[command(subcommand)]
+    what: Option<Verb>,
+    /// On 127.0.0.1; 0 takes a free one.
+    #[arg(long, default_value_t = 7717)]
+    port: u16,
+    /// Also open it in the browser of this computer.
+    #[arg(long)]
+    open: bool,
+    /// Also listen where Tailscale Serve can pass on what your other devices ask. It
+    /// prints the command for that and never runs it.
+    #[arg(long)]
+    tailscale: bool,
+}
+
+#[derive(Clone, Copy, Subcommand)]
+enum Verb {
+    /// Whether it runs, and where. Ends with 1 if not.
+    Status,
+    /// Print a new address to log in with, once, within 10 minutes.
+    Link,
+    /// End it. Agents and commands go on.
+    Stop,
+}
+
+/// The server that runs, for the other commands: `<state>/web/server.json`.
+#[derive(Serialize, Deserialize)]
+struct Record {
+    #[serde(flatten)]
+    process: ProcessId,
+    port: u16,
+    since: i64,
+    revision: String,
+    /// This computer's name in Tailscale, if the server is for that too.
+    tailscale: Option<String>,
+}
+
+impl Record {
+    fn url(&self) -> String {
+        format!("http://127.0.0.1:{}/", self.port)
+    }
+    fn tailnet(&self) -> Option<String> {
+        Some(format!("https://{}/", self.tailscale.as_ref()?))
+    }
+}
+
+pub struct Server {
+    logins: Logins,
+    port: u16,
+    tailscale: Option<String>,
+}
+
+impl Server {
+    /// The origin of the page that is asked for as `host`, if that is a name of this server.
+    fn origin(&self, door: Door, host: &str) -> Option<String> {
+        match door {
+            Door::Local => {
+                let names = [
+                    format!("127.0.0.1:{}", self.port),
+                    format!("localhost:{}", self.port),
+                ];
+                names
+                    .iter()
+                    .any(|n| n == host)
+                    .then(|| format!("http://{host}"))
+            }
+            Door::Tailnet => {
+                let host = host.strip_suffix(":443").unwrap_or(host);
+                let ours = self.tailscale.as_deref() == Some(host);
+                ours.then(|| format!("https://{host}"))
+            }
+        }
+    }
+}
+
+pub async fn run(web: Web, json: bool) -> Result<ExitCode> {
+    match web.what {
+        None => serve(web, json).await,
+        Some(Verb::Status) => status(json),
+        Some(Verb::Link) => link(json),
+        Some(Verb::Stop) => stop().await,
+    }
+}
+
+fn place() -> Result<PathBuf> {
+    Ok(Paths::from_env()?.state.join("web"))
+}
+
+/// The server that `server.json` names, if it still runs.
+fn running(dir: &Path) -> Option<Record> {
+    let record: Record = serde_json::from_slice(&fs::read(dir.join("server.json")).ok()?).ok()?;
+    process::is_alive(&record.process).then_some(record)
+}
+
+fn needed(dir: &Path) -> Result<Record> {
+    running(dir).ok_or_else(|| Failure::invalid("the web does not run; start it with `oms web`"))
+}
+
+fn random<const N: usize>() -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Replaces a file of this user alone; a reader sees the old or the new one.
+fn keep(path: &Path, bytes: &[u8]) -> Result<()> {
+    let new = path.with_extension(format!("new-{}", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    let written = options
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&new)
+        .and_then(|mut f| f.write_all(bytes))
+        .and_then(|()| fs::rename(&new, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    Ok(written?)
+}
+
+async fn serve(web: Web, json: bool) -> Result<ExitCode> {
+    let manager = Manager::open(None)?;
+    let dir = place()?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    let _lock = claim(&dir)?;
+    let tailscale = match web.tailscale {
+        true => Some(own_name(&manager).await?),
+        false => None,
+    };
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, web.port)).await;
+    let tcp = tcp.map_err(|e| match e.kind() {
+        ErrorKind::AddrInUse => Failure::invalid(format!(
+            "port {} is taken by another program; name another with --port",
+            web.port
+        )),
+        _ => Failure::from(e),
+    })?;
+    let unix = tailscale.is_some().then(|| socket(&dir)).transpose()?;
+    let record = Record {
+        process: process::identify(std::process::id() as i32)
+            .ok_or_else(|| Failure::invalid("this process cannot be told from others"))?,
+        port: tcp.local_addr()?.port(),
+        since: oms_core::now(),
+        revision: oms_core::build().1.into(),
+        tailscale: tailscale.clone(),
+    };
+    let server = Arc::new(Server {
+        logins: Logins::open(&dir),
+        port: record.port,
+        tailscale,
+    });
+    let work = async {
+        let code = login::new_code(&dir, web.open)?;
+        keep(
+            &dir.join("server.json"),
+            json!(record).to_string().as_bytes(),
+        )?;
+        announce(&record, &code, web.open, json);
+        if record.tailscale.is_some() && !json {
+            explain(&dir);
+        }
+        if web.open {
+            open(&login_at(&record.url(), &code));
+        }
+        http::serve(server, tcp, unix).await;
+        Ok(())
+    };
+    // The signal first: it is listened for before anyone can know of this server.
+    let ended = tokio::select! {
+        biased;
+        () = stop_signal() => Ok(ExitCode::SUCCESS),
+        ended = work => ended.map(|()| ExitCode::FAILURE),
+    };
+    for name in ["server.json", "code", "serve.sock"] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    if record.tailscale.is_some() {
+        eprintln!("oms web: {}", off());
+    }
+    ended
+}
+
+/// Held for as long as the server lives, also one that is killed.
+fn claim(dir: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    let options = options.write(true).create(true).truncate(false).mode(0o600);
+    let lock = options.open(dir.join("lock"))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::Error(e)) => Err(e.into()),
+        Err(fs::TryLockError::WouldBlock) => Err(Failure::invalid(match running(dir) {
+            Some(r) => format!(
+                "the web runs already, as PID {} on port {}; `oms web link` prints an address",
+                r.process.pid, r.port
+            ),
+            None => "another `oms web` is just starting or ending".into(),
+        })),
+    }
+}
+
+/// What this computer is called in Tailscale, asked once.
+async fn own_name(manager: &Manager) -> Result<String> {
+    let heard = machines::network(&manager.store, true).await?;
+    let why = |what: String| Failure::invalid(format!("--tailscale needs Tailscale here: {what}"));
+    if let Some(e) = heard.error {
+        return Err(why(e));
+    }
+    let net = heard.net.unwrap_or_default();
+    if net.backend != "Running" {
+        return Err(why(format!("it is {}", net.backend)));
+    }
+    let own = net.devices.into_iter().find(|d| d.local);
+    let name = own.and_then(|d| d.dns_name).map(|n| n.to_ascii_lowercase());
+    name.ok_or_else(|| why("it gives this computer no name; switch MagicDNS on".into()))
+}
+
+fn socket(dir: &Path) -> Result<UnixListener> {
+    let path = dir.join("serve.sock");
+    // Of a server that was killed: this one holds the lock.
+    let _ = fs::remove_file(&path);
+    UnixListener::bind(&path).map_err(|e| Failure::invalid(format!("{}: {e}", path.display())))
+}
+
+fn login_at(url: &str, code: &str) -> String {
+    format!("{url}#login={code}")
+}
+
+fn announce(record: &Record, code: &str, local: bool, json: bool) {
+    let here = login_at(&record.url(), code);
+    // A code whose address a browser got as an argument is not for other devices.
+    let there = record.tailnet().filter(|_| !local);
+    let there = there.map(|url| login_at(&url, code));
+    if json {
+        say!(
+            "{}",
+            json!({"pid": record.process.pid, "url": here, "tailnet_url": there, "code": code})
+        );
+        return;
+    }
+    say!("Open this within 10 minutes. It works once:\n  {here}");
+    if let Some(there) = there {
+        say!("or, on another device of yours in Tailscale:\n  {there}");
+    } else if let Some(url) = record.tailnet() {
+        say!("For {url} on another device `oms web link` prints a code.");
+    }
+    say!("The code alone, to type it: {code}");
+}
+
+/// Serve belongs to the user: OMS names the commands and runs neither.
+fn explain(dir: &Path) {
+    let to = format!("unix:{}", dir.join("serve.sock").display());
+    say!(
+        "\nTailscale passes your devices on to it after you run this once:\n  \
+         tailscale serve --bg {}\nIt takes the place of what port 443 serves now, which \
+         `tailscale serve status` shows.\n{}",
+        remote::sh(&to),
+        off()
+    );
+}
+
+fn off() -> &'static str {
+    "to end the forwarding by Tailscale, run `tailscale serve --https=443 off`"
+}
+
+/// Best effort: the address was printed as well.
+fn open(url: &str) {
+    let program = match cfg!(target_os = "macos") {
+        true => "open",
+        false => "xdg-open",
+    };
+    let started = tokio::process::Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Ctrl-C ends the server and not the browser.
+        .process_group(0)
+        .spawn();
+    if let Err(e) = started {
+        eprintln!("oms web: {program}: {e}");
+    }
+}
+
+fn status(json: bool) -> Result<ExitCode> {
+    let record = running(&place()?);
+    if json {
+        say!("{}", json!({"running": record.is_some(), "server": record}));
+    } else if let Some(r) = &record {
+        let age = oms_core::projects::ago(oms_core::now() - r.since);
+        say!(
+            "{} runs since {age}, as PID {}, revision {}",
+            r.url(),
+            r.process.pid,
+            r.revision
+        );
+        if let Some(url) = r.tailnet() {
+            say!("{url} too, while Tailscale Serve passes it on");
+        }
+        if r.revision != oms_core::build().1 {
+            say!("This command is of another revision; start `oms web` anew to use it there.");
+        }
+    } else {
+        say!("the web does not run");
+    }
+    Ok(match record {
+        Some(_) => ExitCode::SUCCESS,
+        None => ExitCode::FAILURE,
+    })
+}
+
+fn link(json: bool) -> Result<ExitCode> {
+    let dir = place()?;
+    let record = needed(&dir)?;
+    announce(&record, &login::new_code(&dir, false)?, false, json);
+    Ok(ExitCode::SUCCESS)
+}
+
+async fn stop() -> Result<ExitCode> {
+    let Some(record) = running(&place()?) else {
+        say!("the web does not run");
+        return Ok(ExitCode::SUCCESS);
+    };
+    terminate(&record.process);
+    let until = Instant::now() + STOP_WAIT;
+    while process::is_alive(&record.process) {
+        if Instant::now() > until {
+            let text = format!("PID {} was asked to end and still runs", record.process.pid);
+            return Err(Failure::new(FailureKind::Timeout, text));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    say!("The web has ended. Agents and commands go on.");
+    if record.tailscale.is_some() {
+        say!("{}", off());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Asks exactly this process to end: its number may be another's by now.
+fn terminate(id: &ProcessId) {
+    use rustix::process::{Pid, Signal};
+    let Some(pid) = Pid::from_raw(id.pid) else {
+        return;
+    };
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{PidfdFlags, pidfd_open, pidfd_send_signal};
+        // Opened before the check, so that it stays with the process that was checked.
+        if let Ok(handle) = pidfd_open(pid, PidfdFlags::empty())
+            && process::is_alive(id)
+        {
+            let _ = pidfd_send_signal(&handle, Signal::TERM);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    if process::is_alive(id) {
+        let _ = rustix::process::kill_process(pid, Signal::TERM);
+    }
+}
