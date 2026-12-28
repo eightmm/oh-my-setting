@@ -282,6 +282,12 @@ fn local_pruning_and_recovery_leave_remote_jobs_alone() {
 fn a_look_under_way_does_not_bring_back_a_forgotten_job() {
     let store = store("gone");
     save(&store, &job("m1", Progress::Running)).unwrap();
+    // ENOENT opening the lock is not enough: the directory may still exist.
+    let lock = store.dir("m1").join("remote.lock");
+    std::os::unix::fs::symlink("missing/lock", &lock).unwrap();
+    assert!(save(&store, &job("m1", Progress::Ended(0))).is_err());
+    assert_eq!(moves(&store, "m1"), [Running]);
+    std::fs::remove_file(lock).unwrap();
     forget(&store, "m1").unwrap();
     save(&store, &job("m1", Progress::Ended(0))).unwrap();
     assert!(!store.dir("m1").exists());

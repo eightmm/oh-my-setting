@@ -26,10 +26,12 @@ pub(super) fn save_with_request(
     }
     // Stage the first observation outside the inventory. An existing run
     // directory without its record is damage, never a fresh start.
-    let turn = if dropped(store, id) {
-        None
-    } else {
-        Some(turn_of(store, id)?)
+    // A concurrent forget can move the directory just before the open.
+    // Check for absence after the lock attempt, then honor the tombstone.
+    let turn = match turn_of(store, id) {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && dropped(store, id) => None,
+        Err(e) => return Err(e.into()),
     };
     if retired(store, id)? {
         return Ok(());
@@ -166,7 +168,7 @@ fn staging(store: &Store) -> Result<(crate::history::Temp, String)> {
 
 /// Each process that looks writes the record: one at a time, so that a change of
 /// status is logged once.
-fn turn_of(store: &Store, id: &str) -> Result<std::fs::File> {
+fn turn_of(store: &Store, id: &str) -> std::io::Result<std::fs::File> {
     let turn = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
