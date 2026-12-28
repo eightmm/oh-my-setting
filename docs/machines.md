@@ -18,6 +18,7 @@ data = "~/data"                   # becomes $OMS_DATA of every command
 scratch = "/scratch/me"           # becomes $OMS_SCRATCH
 setup = "module load cuda"        # runs before every command, also Slurm's
 tailscale = "nXyZ1CNTRL"          # its id there (or name, address), to show whether it is online
+# network_policy = "tailscale_required"   # nothing new goes there but over Tailscale
 notes = "A100s; long queue on weekdays"
 until = "2027-03-31"              # nothing new is started after this day
 enabled = true
@@ -55,6 +56,46 @@ that it first belonged to: a renamed device stays that machine, and one that tak
 name does not become it. Commands to that machine are then refused until you write
 the new id. Without Tailscale, or while it does not answer, all else works as before, and `ssh`
 and its host keys alone decide.
+
+**Which Tailscale is asked.** The one that `tailscale` in your `PATH` talks to by itself.
+For another program or daemon, such as one you run without root, name it:
+
+```toml
+[network.tailscale]               # both optional; from `/` or `~/`
+binary = "~/.local/bin/tailscale"
+socket = "~/.local/run/tailscale/tailscaled.sock"   # given to each command as --socket=PATH
+```
+
+`oms machines`, `--discover`, `--ping`, `tailscale_required` below and `oms doctor` all ask
+that one. When it does not answer they say so and name it; no other daemon is asked in its place.
+With neither set, and only while nothing listens at the usual socket, OMS uses a daemon of
+yours at `~/.local/run/tailscale/tailscaled.sock` if you own that socket and it answers.
+Tailscale has no standard place for such a socket, so start `tailscaled` with that `--socket`
+or name yours above. `oms doctor` shows the program, the socket, the state and this
+device's id. OMS never starts, stops or changes a daemon.
+
+`--discover --json` also has `relay`, `cur_addr`, `last_handshake`, `rx_bytes`, `tx_bytes`,
+`key_expiry` and `expired` of each device and how many troubles the daemon reports (`health`),
+`null` where Tailscale does not tell. An idle device has a relay, no current address and an old
+handshake, and is online all the same: OMS takes none of them for offline. `oms machines` says when
+a machine's key has expired or does so within 7 days.
+
+**Only over Tailscale.** `network_policy = "tailscale_required"` in `[machines.NAME]`, which
+needs `tailscale` there, refuses a new command, job or code transfer before anything is sent unless
+Tailscale, asked at that moment, knows the device, no other one has its name, and `ssh -G` gives one
+of that device's own Tailscale addresses or names as `hostname`. A `ProxyJump` is refused, as
+another computer then decides where the name leads, and so is a `ProxyCommand` other than
+`tailscale nc %h %p` through the same daemon. A daemon without root, in userspace networking,
+needs that one in `~/.ssh/config`:
+
+```
+ProxyCommand ~/.local/bin/tailscale --socket=$HOME/.local/run/tailscale/tailscaled.sock nc %h %p
+```
+
+Earlier runs are still followed, stopped and collected, and the machine can be looked at, under the
+checks that hold without the policy. Host keys are checked by `ssh` as you have set it. There is no
+other value: leave `tailscale` out for a machine that only `ssh` decides about; with `tailscale` and
+no policy, Tailscale is asked and `ssh` decides alone while it does not answer.
 
 **Testing a route.** `oms machines --ping lab` explicitly sends up to five Tailscale pings
 (two seconds each) to one uniquely named device of your own, even if `online` is false.

@@ -1794,7 +1794,8 @@ with its directory and session, to `/reload` there.
 The extension tells once when its core is of another commit (it goes on) or protocol (only
 running work finishes).
 `gh` login is only whether `gh auth token` succeeds, its output going to `/dev/null`; from
-`tailscale status` only `BackendState` is kept. The pins in `doctor.rs` and in
+`tailscale status` `doctor` tells only `BackendState` and the id of this device. It asks
+the daemon that `oms machines` asks, through `tailscale.rs`. The pins in `doctor.rs` and in
 `install.sh` are kept equal by a test. `/oms doctor` adds a note when `bash`, `read`,
 `edit` or `write` comes from another extension; another `bash` turns off background
 commands and short output.
