@@ -274,6 +274,22 @@ including 3,063 / 3,050 ms of measured pacing; median per-case wall minus
 pacing was 837 / 875 ms. The unpaired file was correct before the next
 request was refused. This is a partial trial, not a speed or quality win.
 
+### Which parts of a declaration are expensive? (2026-12-28)
+
+`9086bf011` extends `node tests/context.ts` without changing the tool
+registry. Relative to standalone Pi, the 3,387 extra JSON UTF-16 units
+break down as 910 system, 301 names and framing, 986 parameter schema and
+1,190 descriptions (including field descriptions). A first call and the
+same prefix after `read` stayed stable in three captures each with Pi 1.10
+and 1.12. The conversation contributed zero extra units.
+
+The loopback `--tokenize` check with the local Qwen4 template measured
+912–913 extra tokens: system 213–214, framing 111, schema 326, descriptions
+262. `oms_agents` alone was 379 (37 + 238 + 104). Only the size function
+sees the empty-object schema used for attribution. Costs are marginal in
+replacement order; no component is added twice. This is a measurement,
+not an input saving or a count from a subscription model.
+
 ### Comparing two builds (A09)
 
 One run of `node tests/context.ts` is one pair of requests. To check a change, save
