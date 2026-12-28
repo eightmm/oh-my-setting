@@ -266,6 +266,10 @@ enum Command {
         /// Nothing connects to them.
         #[arg(long, conflicts_with_all = ["name", "refresh"])]
         discover: bool,
+        /// Ping this device of your Tailscale network, by the name --discover shows,
+        /// also if it counts as offline: whether it answers, and directly or relayed.
+        #[arg(long, value_name = "DEVICE", conflicts_with_all = ["name", "refresh", "discover"])]
+        ping: Option<String>,
     },
     /// The copies of projects that runs left on your machines, and who used them.
     ///

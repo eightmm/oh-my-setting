@@ -823,6 +823,82 @@ fn a_fetched_result_is_never_replaced_by_that_of_another_run() {
 }
 
 #[test]
+fn a_ping_tries_only_one_own_peer_and_keeps_addresses_to_itself() {
+    let rig = Rig::new();
+    rig.program(
+        "bin/tailscale",
+        "#!/bin/sh\n[ $1 = status ] && exec cat $HOME/net.json\necho \"$*\" >>$HOME/pings\ncat $HOME/pong\nexit 1",
+    );
+    let peer = |name: &str, user: u64| json!({"DNSName": name, "Online": false, "UserID": user, "Tags": [], "TailscaleIPs": ["100.64.0.2"]});
+    let mut net = json!({"BackendState": "Running", "Self": peer("desk.t.example.", 1), "Peer": {
+        "a": peer("lab.t.example.", 1), "b": peer("theirs.t.example.", 2),
+        "c": peer("twin.one.example.", 1), "d": peer("twin.two.example.", 1)}});
+    net["Peer"]["a"]["TailscaleIPs"] = json!(["100.64.0.3"]);
+    rig.put("net.json", &net.to_string());
+    rig.cli(&["machines", "--discover"]);
+    assert!(!rig.home.join("pings").exists(), "nothing pings unasked");
+    for refused in ["desk", "theirs", "twin", "other", "100.64.0.2"] {
+        let out = rig.cli(&["machines", "--ping", refused]);
+        assert!(!out.status.success(), "{refused}: {out:?}");
+    }
+    assert!(!rig.home.join("pings").exists());
+
+    rig.put("pong", "pong from lab (100.64.0.3) via DERP(tok) in 37ms\n");
+    for (path, value) in [
+        ("/Peer/a/UserID", Value::Null),
+        (
+            "/Peer/b",
+            json!({"ShareeNode": true, "TailscaleIPs": ["100.64.0.3"]}),
+        ),
+        (
+            "/Peer/b",
+            json!({"ShareeNode": true, "DNSName": "lab.hidden."}),
+        ),
+        (
+            "/Peer/a",
+            json!({"ShareeNode": true, "DNSName": "lab.t.example.", "UserID": 1, "TailscaleIPs": ["100.64.0.3"]}),
+        ),
+        ("/Peer/a/Tags", json!(["tag:server"])),
+        ("/Self/Tags", json!(["tag:server"])),
+        ("/Peer/a/TailscaleIPs", json!(["127.0.0.1"])),
+        ("/Peer/a/TailscaleIPs", json!(["100.64.0.2"])),
+    ] {
+        let mut bad = net.clone();
+        *bad.pointer_mut(path).unwrap() = value;
+        rig.put("net.json", &bad.to_string());
+        let out = rig.cli(&["machines", "--ping", "lab"]);
+        assert!(
+            !out.status.success() && !rig.home.join("pings").exists(),
+            "{path}"
+        );
+    }
+    rig.put("net.json", &net.to_string());
+    let said = |pong: &str| {
+        rig.put("pong", pong);
+        let out = rig.cli(&["--json", "machines", "--ping", "lab"]);
+        let all = format!("{}{}", self::out(&out), err(&out));
+        assert!(!all.contains("100.64") && !all.contains("192.0.2"), "{all}");
+        let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+        (out.status.success(), json)
+    };
+    let (ok, seen) = said(
+        "pong from lab (100.64.0.3) via DERP(nyc) in 80ms\npong from lab (100.64.0.3) via 192.0.2.7:41641 in 4ms\n",
+    );
+    assert!(ok, "{seen}");
+    assert_eq!(seen["result"], "pong");
+    assert_eq!(seen["path"], "direct");
+    assert_eq!(seen["latency_ms"], 4);
+    assert_eq!(seen["online"], false);
+    assert_eq!(rig.read("pings"), "ping --c=5 --timeout=2s 100.64.0.3\n");
+    let (ok, seen) = said("pong from lab (100.64.0.2) via DERP(tok) in 4ms\n");
+    assert!(!ok && seen["result"] == "error", "{seen}");
+    let (ok, seen) = said("ping \"100.64.0.3\" timed out\n");
+    assert!(!ok && seen["result"] == "timeout", "{seen}");
+    let (ok, seen) = said("500 100.64.0.2 key refused\n");
+    assert!(!ok && seen["result"] == "error", "{seen}");
+}
+
+#[test]
 fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
     let rig = rig();
     let settings =
@@ -981,11 +1057,18 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
         .map(|r| (r["what"].as_str(), r["state"].as_str()))
         .collect();
     let want = [
-        ("root", "writable"),
+        ("root", "missing"),
         ("data", "writable"),
         ("scratch", "missing"),
     ];
     assert_eq!(rooms, want.map(|(a, b)| (Some(a), Some(b))));
+    // Looking made nothing, and still says what is free where the root would be.
+    assert!(!rig.home.join("far/.oms-v2").exists());
+    assert!(facts["rooms"][0]["free_kb"].as_u64().is_some(), "{bad}");
+    assert!(
+        bad["description"].to_string().contains("not there yet"),
+        "{bad}"
+    );
     // Kept: no other connection, also for the list and for whoever asks at once.
     assert_eq!(connections(&rig), 1);
     assert!(out(&rig.cli(&["machines"])).contains("GPU unknown (nvidia-smi fails) (now)"));
@@ -1095,6 +1178,15 @@ fn a_machine_says_what_it_has_once_and_what_nobody_could_read() {
         "{all:?}"
     );
     assert_eq!(connections(&rig), before + 3);
+    assert!(!rig.home.join("far-login/.oms-v2").exists());
+
+    // A root that is there, and one that a file stands in the way of.
+    let root = |rig: &Rig| rig.json(&["machines", "lab", "--refresh"])["facts"]["rooms"][0].clone();
+    fs::create_dir(rig.home.join("far/.oms-v2")).unwrap();
+    assert_eq!(root(&rig)["state"], "writable");
+    fs::remove_dir(rig.home.join("far/.oms-v2")).unwrap();
+    rig.put("far/.oms-v2", "");
+    assert_eq!(root(&rig)["state"], "uncreatable");
 }
 
 #[test]
@@ -3837,17 +3929,25 @@ fn work_goes_where_its_data_and_room_are() {
     let typo = rig.cli(&["jobs", "--cpus", "1", "--machine", "labb"]);
     assert!(err(&typo).contains("no machine `labb`"), "{typo:?}");
 
-    // The project's own bar, in the command and for an agent, with no connection.
+    // The project's own bar, in the command and for an agent, with no connection
+    // and no snapshot when no machine can be probed.
     let before = connections(&rig);
     fs::write(rig.repo.join(".oms.toml"), "deny_machines = [\"a\"]").unwrap();
     let barred = ask(&["--cpus", "1", "--machine", "a"]);
     let why = "a: not eligible: this project's machine policy keeps its code off";
     assert!(barred.contains(why), "{barred}");
+    rig.program(
+        "bin/git",
+        "#!/bin/sh\nPATH=${PATH#*:}\necho \"$*\" >> ~/barred-git\nexec git \"$@\"\n",
+    );
     let mut server = rig.serve();
     let want = json!({"cwd": rig.repo, "machine": "a", "cpus": 1, "build_cache": "cache/x"});
     let fit = server.call("machines.fit", want).unwrap();
     assert!(fit["text"].as_str().unwrap().contains(why), "{fit}");
     drop(server);
+    fs::remove_file(rig.home.join("bin/git")).unwrap();
+    let calls = rig.read("barred-git");
+    assert!(!calls.contains("commit-tree"), "{calls}");
     assert_eq!(connections(&rig), before);
     fs::remove_file(rig.repo.join(".oms.toml")).unwrap();
 

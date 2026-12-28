@@ -645,6 +645,17 @@ pub struct Partition {
 }
 
 impl Partition {
+    /// Count the nodes in this view, before grouping or after placement filters.
+    pub(crate) fn summarize(&mut self) {
+        let sum = |of: fn(&Node) -> Option<u64>| {
+            self.nodes
+                .iter()
+                .try_fold(0u64, |acc, n| acc.checked_add(of(n)?.checked_mul(n.count)?))
+        };
+        (self.cpus_idle, self.cpus) = (sum(|n| n.cpus_idle), sum(|n| n.cpus));
+        self.memory_mb = self.nodes.iter().map(|n| n.memory_mb).min().flatten();
+    }
+
     /// `then` marks what is of an earlier time.
     pub fn line(&self, then: &str) -> String {
         let number = |n: Option<u64>| n.map_or("unknown".into(), |n| n.to_string());
@@ -830,14 +841,7 @@ pub fn nodes(text: &str) -> Nodes {
         }
     }
     for p in partitions.values_mut() {
-        let sum = |of: fn(&Node) -> Option<u64>| {
-            p.nodes
-                .iter()
-                .try_fold(0u64, |n, node| n.checked_add(of(node)?))
-        };
-        (p.cpus_idle, p.cpus) = (sum(|n| n.cpus_idle), sum(|n| n.cpus));
-        let memory: Option<Vec<_>> = p.nodes.iter().map(|n| n.memory_mb).collect();
-        p.memory_mb = memory.and_then(|all| all.into_iter().min());
+        p.summarize();
         // A job gets no more of a node than the partition gives, however large it is.
         if let Some(rules) = rules.get(&p.name) {
             let cap = |has: &mut Option<u64>, most: Option<u64>| {

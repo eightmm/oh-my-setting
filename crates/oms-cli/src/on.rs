@@ -127,6 +127,9 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
             refresh,
             ..
         } => return look(&store, &cfg, &cwd, &name, refresh, json).await,
+        Command::Machines {
+            ping: Some(device), ..
+        } => return ping(&device, json).await,
         Command::Machines { discover: true, .. } => return discover(&store, &cfg, json).await,
         other => {
             if matches!(other, Command::Machines { refresh: true, .. }) {
@@ -266,6 +269,39 @@ async fn refresh_all(store: &Store, cfg: &Config) {
         }
     });
     oms_core::runs::together(looks).await;
+}
+
+async fn ping(device: &str, json: bool) -> Result<ExitCode> {
+    let seen = machines::ping(device).await?;
+    if json {
+        let mut all = serde_json::json!(seen);
+        all["source"] = "tailscale ping".into();
+        say!("{all:#}");
+    } else {
+        let told = match seen.result {
+            machines::Reply::Pong => {
+                let path = match seen.path {
+                    machines::Route::Direct => "directly",
+                    machines::Route::Derp => "over a DERP relay",
+                    machines::Route::Unknown => "over an unknown path",
+                };
+                let ms = seen.latency_ms.map(|ms| format!(" in {ms} ms"));
+                format!("answers {path}{}", ms.unwrap_or_default())
+            }
+            machines::Reply::Timeout => "did not answer in time".into(),
+            machines::Reply::Error => "could not be pinged: `tailscale ping` failed".into(),
+        };
+        let online = match seen.online {
+            Some(true) => "online",
+            Some(false) => "offline",
+            None => "unknown",
+        };
+        say!("{} {told} (Tailscale lists it as {online})", seen.device);
+    }
+    Ok(match seen.result {
+        machines::Reply::Pong => ExitCode::SUCCESS,
+        _ => ExitCode::FAILURE,
+    })
 }
 
 async fn discover(store: &Store, cfg: &Config, json: bool) -> Result<ExitCode> {
