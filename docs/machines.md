@@ -390,6 +390,10 @@ What to know about it:
   round its wait would count as the run's time, so OMS refuses that. A script that reserves in its middle is not seen.
 - Reserved GPUs are not tried through CUDA: a broken CUDA installation shows as the program's own error. A card
   that is divided (MIG), a machine without `nvidia-smi` or `flock`, and a login node (there use `--submit`) are refused.
+- `sudo` closes the lock and drops the environment, and a container gets neither, so the program sees all GPUs unless
+  it is told. After `sudo` alone the reservation ends at once; here the shell keeps it:
+  `-- 'sudo env CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES PROGRAM; exit $?'`. For Docker:
+  `-- 'docker run --gpus "\"device=$CUDA_VISIBLE_DEVICES\"" IMAGE'`.
 - It needs `flock` on the file system of the home there. Runs of different users, or with different homes,
   do not see each other's reservations, only the memory in use.
 - Many that wait look one after the other, each about every ten seconds. Where `nvidia-smi` is slow, a new run may be
@@ -634,8 +638,8 @@ as CLI JSON. The comparison reuses the existing records, not an extra SSH call.
 
 The line of a machine that is not ruled out also has your `notes`, the project's use of it and the last run
 of this project there with how long it took; without Slurm also the room in `root` and `scratch` and the commands of
-OMS that run there now, whose GPU use may only begin; what they reserved is
-counted. OMS estimates no waiting or running time.
+OMS that run there now, whose GPU use may only begin; GPU memory that they reserved is
+counted, processors and memory are not. OMS estimates no waiting or running time.
 
 `--gpu-type` accepts a single kind or up to eight comma-separated alternatives in
 preference order. OMS tests each kind independently on the same reading. It never

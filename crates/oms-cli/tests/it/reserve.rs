@@ -665,6 +665,64 @@ fn nobody_waits_behind_later_runs() {
 }
 
 #[test]
+fn one_that_waits_keeps_back_only_what_it_could_use() {
+    let mut rig = rig(TWO);
+    // Its environment leaves it one of two cards; the other one is for whoever comes.
+    rig.env = vec![("CUDA_VISIBLE_DEVICES".into(), "GPU-b".into())];
+    let a = computes(&rig, "a", "gpus=1", 0);
+    let b = waits(&rig, "b", "gpus=1");
+    rig.env.clear();
+    let c = computes(&rig, "c", "gpus=1", 0);
+    assert!(rig.read("smi/log").contains("begin c GPU-a\n") && !begun(&rig, "b"));
+    go(&rig, "a b c");
+    assert_eq!([a, b, c].map(|child| done(child).0), [0; 3]);
+
+    // One that could not start even with a GPU, as fewer processors are left to this login
+    // than it asked for, keeps its turn and no GPU.
+    rig.put("smi/cards", ONE);
+    rig.put("nproc", "4");
+    rig.program("bin/nproc", "#!/bin/sh\ncat ~/nproc\n");
+    let d = computes(&rig, "d", "gpus=1", 0);
+    let e = waits(&rig, "e", "gpus=1 cpus=2");
+    let f = waits(&rig, "f", "gpus=1");
+    rig.put("nproc", "1");
+    go(&rig, "d f");
+    eventually("f has the GPU", || begun(&rig, "f"));
+    assert_eq!([d, f].map(|child| done(child).0), [0; 2]);
+    assert!(!begun(&rig, "e"));
+    rig.put("nproc", "4");
+    go(&rig, "e");
+    assert_eq!(done(e).0, 0);
+}
+
+#[test]
+fn one_that_waits_does_not_spin_and_ends_with_its_shell_where_no_lock_can_be_taken() {
+    let rig = rig(ONE);
+    rig.program(
+        "bin/flock",
+        "#!/bin/sh\n[ ! -e ~/broken ] || { echo >>~/tries; exit 1; }\nexec /usr/bin/flock \"$@\"\n",
+    );
+    let a = computes(&rig, "a", "gpus=1", 0);
+    let mut b = waits(&rig, "b", "gpus=1");
+    let tries = || rig.read("tries").lines().count();
+    rig.put("broken", "");
+    // It looks again once the one that it waits for has ended.
+    go(&rig, "a");
+    assert_eq!(done(a).0, 0);
+    eventually("it tries", || tries() > 2);
+    let before = tries();
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert!(tries() - before < 5, "{before} {}", tries());
+    kill(&b.id().to_string());
+    b.wait().unwrap();
+    // The rest of it held the other end of its output.
+    let mut said = String::new();
+    std::io::Read::read_to_string(b.stderr.as_mut().unwrap(), &mut said).unwrap();
+    assert!(said.contains("waits for a"), "{said}");
+    assert!(!begun(&rig, "b"));
+}
+
+#[test]
 fn processors_and_memory_are_counted_together() {
     let rig = rig(ONE);
     let all = usable(&rig);

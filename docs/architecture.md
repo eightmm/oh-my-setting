@@ -1424,7 +1424,8 @@ daemon, and neither the core nor a run's record takes part. Each reservation is 
 waits|holds RUN COUNT MB|all KIND|- CPUS RAM_MB GPUS
 ```
 
-`GPUS` are UUIDs, `none` where none was asked for, or `-` while the run waits for one.
+`GPUS` are UUIDs, `none` where none was asked for, or, while the run waits for one, `-` and the UUIDs that its
+`CUDA_VISIBLE_DEVICES` leaves it.
 
 - **The lock belongs to the command.** Its shell locks the file and then becomes the command, so all that it
   starts inherits the lock, and the kernel gives it back with the last of them. A line counts only while the
@@ -1435,7 +1436,8 @@ waits|holds RUN COUNT MB|all KIND|- CPUS RAM_MB GPUS
 - A program on a GPU is of the reservation that it or its nearest parent shows. What a run was promised and
   does not use yet is taken off the free memory that the driver reports.
 - One that waits for a GPU keeps back the cards it could use from later ones, but no processors or memory. One
-  that has its GPUs and lacks only those keeps back all it asked for.
+  that has its GPUs and lacks only those keeps back all it asked for. One that could not start even without the
+  others, as a program outside OMS came, keeps its turn and nothing else (`0 all - 0 0 none`).
 - The place does not follow `XDG_STATE_HOME`: a login file may set that for a command and not for a look. The
   boot ID keeps machines that share a home apart, and after a restart nothing of before counts. A start removes the directory of another boot in which nothing was
   reserved for a year.

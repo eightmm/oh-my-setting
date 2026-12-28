@@ -44,7 +44,8 @@ reservations() {
 # Reads those facts and the ones of hardware.sh. Without `count`, `cpus` and `ram` it passes
 # the latter on and adds, for each GPU, the memory that a run may still reserve on it and
 # whether it is free: 1, 0 or, where nobody can tell, nothing. With them it says `take GPUS`,
-# `wait GPUS NAMES RUNS` or `no WHY`, GPUS being `none` where none was asked for.
+# `wait GPUS NAMES RUNS` or `no WHY`, GPUS being `none` where none was asked for and, for one
+# that waits for them, `-` and those that its environment leaves it.
 judge() {
 	LC_ALL=C awk -F '\037' -v me="${1-}" -v count="${2:-0}" -v mb="${3-}" -v kind="${4-}" -v cpus="${5:-0}" \
 		-v ram="${6:-0}" '
@@ -78,7 +79,10 @@ judge() {
 	# does not say how much it needs may use all that is left, so nobody else gets any.
 	function need(mb) { return mb == "all" ? 1 : mb + 0 }
 	function fits(id, mb) { return left[id] != "" && left[id] >= need(mb) && (mb != "all" || !claims[id]) }
-	function could(id, mb, kind) { return left[id] != "" && of_kind(name[id], kind) && spare[id] + ours[id] >= need(mb) }
+	function could(id, mb, kind, among) {
+		return left[id] != "" && of_kind(name[id], kind) && spare[id] + ours[id] >= need(mb) &&
+			(among == "" || index("," among ",", "," id ","))
+	}
 	# What the environment leaves of them, by UUID or by the place in the list.
 	function allowed(c,   v, n, i) {
 		if (preset == "") return 1
@@ -111,10 +115,10 @@ judge() {
 	$1 == "mark" { owner[$2] = $3 }
 	# Of those that wait only the ones before me. One that has its GPUs, or needs none, and
 	# lacks the rest counts as if it held all of it; one that waits for a GPU keeps no more
-	# than the GPUs, which can take long.
+	# than the GPUs that it could use, which can take long.
 	$1 == "claim" && $2 != me && NF == 10 && ($3 == "holds" || me == "" || $2 < me) {
 		order[++all] = $2; run[$2] = $4; n_of[$2] = $5; mb_of[$2] = $6; kind_of[$2] = $7
-		if ($10 == "-") queued[$2] = 1; else { cpus_of[$2] = $8; ram_of[$2] = $9; cards_of[$2] = "," $10 "," }
+		if ($10 ~ /^-/) queued[$2] = substr($10, 2); else { cpus_of[$2] = $8; ram_of[$2] = $9; cards_of[$2] = "," $10 "," }
 	}
 	$1 == "usable" && number($2) { if (threads == "" || $2 < threads) threads = $2 }
 	$1 == "quota" && number($2) && number($3) && $3 > 0 {
@@ -145,12 +149,8 @@ judge() {
 				if (left[id] < 0) left[id] = 0
 			}
 		}
-		# One that could not start even without the others keeps nothing from them.
-		for (i = 1; i <= all; i++) if ((who = order[i]) in queued && n_of[who]) {
-			n = 0
-			for (c = 1; c <= cards; c++) n += could(ids[c], mb_of[who], kind_of[who])
-			for (c = 1; c <= cards && n >= n_of[who]; c++) if (could(ids[c], mb_of[who], kind_of[who])) first[ids[c]] = who
-		}
+		for (i = 1; i <= all; i++) if ((who = order[i]) in queued && n_of[who])
+			for (c = 1; c <= cards; c++) if (could(ids[c], mb_of[who], kind_of[who], queued[who])) first[ids[c]] = who
 		if (!count && !cpus && !ram) {
 			for (c = 1; c <= cards; c++) print "left\037" ids[c] "\037" (ids[c] in first ? 0 : left[ids[c]]) "\037" is_free(ids[c])
 			exit
@@ -174,7 +174,9 @@ judge() {
 			}
 			for (c = 1; c <= cards; c++) {
 				id = ids[c]
-				if (!allowed(c) || !of_kind(name[id], kind)) continue
+				if (!allowed(c)) continue
+				if (preset != "") among = among (among == "" ? "" : ",") id
+				if (!of_kind(name[id], kind)) continue
 				named++; told = told "; " state(id)
 				if (!could(id, mb, kind)) continue
 				possible++
@@ -186,7 +188,7 @@ judge() {
 					(named ? told : "; there is none that it may use")
 				exit
 			}
-			given = "-"
+			given = "-" among
 			if (free >= count) {
 				names = ""; runs = ""; split("", blamed); given = ""
 				for (k = 1; k <= count; k++) {
@@ -196,7 +198,7 @@ judge() {
 				}
 			} else if (mb == "all") hint = "; vram_mb=N shares a GPU"
 		}
-		lack = given == "-"
+		lack = given ~ /^-/
 		if (cpus) {
 			if (threads == "") { print "no nobody can tell how many processors this login may use"; exit }
 			if (cpus + 0 > threads) { print "no " cpus " processors, and this login may use " threads; exit }
@@ -229,10 +231,15 @@ reserve_file() {
 	find "${spot%/*}" -mindepth 1 -maxdepth 1 -type d ! -path "$spot" -mtime +365 -exec rm -rf -- {} + 2>/dev/null
 	printf '%s' "$spot/$(date +%s%N)-$$"
 }
+# Ends a wait of `reserve` that took a day, or that would start a shell that was killed.
+still_waits() {
+	kill -0 $$ 2>/dev/null || exit 78
+	[ $SECONDS -lt $until ] || unreserved "waited a day for ${why:-room}"
+}
 # FILE and its open descriptor, then KEY=VALUE. Prints the GPUs it got. It waits only for
 # what other reservations hold, a day at most; for anything else nobody knows an end.
 reserve() {
-	local file=$1 fd=$2 one answer cards why= told= turn= until=$((SECONDS + 86400))
+	local file=$1 fd=$2 one answer needs cards why= told= turn= until=$((SECONDS + 86400))
 	local count= mb=all kind=- cpus=0 ram=0
 	local run=${OMS_RUN-}
 	shift 2
@@ -249,6 +256,7 @@ reserve() {
 		ram_mb=*) ram=${one#*=} ;;
 		esac
 	done
+	needs="${count:-0} $mb $kind $cpus $ram"
 	command -v flock >/dev/null || unreserved "flock is not installed"
 	flock -w 5 "$fd" 2>/dev/null || unreserved "no lock can be taken in ${file%/*}"
 	# One that stood still for a minute before this may have lost its file to another start.
@@ -257,6 +265,8 @@ reserve() {
 	while :; do
 		until flock -w 60 8 2>/dev/null; do
 			[ -n "$told" ] || unreserved "others have been looking at this machine for a minute"
+			still_waits
+			sleep 1
 		done
 		answer=$({
 			[ $cpus$ram = 00 ] || hardware
@@ -266,27 +276,27 @@ reserve() {
 		case $answer in
 		'take '*)
 			cards=${answer#take }
-			printf '%s\n' "holds $run ${count:-0} $mb $kind $cpus $ram $cards" >"$file" ||
+			printf '%s\n' "holds $run $needs $cards" >"$file" ||
 				unreserved "cannot write to $file"
 			[ "$cards" = none ] || printf '%s' "$cards"
 			exit 0
 			;;
-		'wait '*) read -r _ cards turn why <<<"$answer" ;;
-		# A place in the queue is not lost to a reading that fails or a program that came;
-		# until that is over it keeps nothing from others but a GPU that it could use.
+		'wait '*) read -r _ cards turn why <<<"$answer" && one="$needs $cards" ;;
+		# A place in the queue is not lost to a reading that fails or a program that came.
+		# Until the next look it keeps from others no more than a GPU that it could use, and
+		# nothing if it could not start even without them.
 		*)
-			[ -n "$told" ] || unreserved "$([[ $answer = 'no '* ]] && printf '%s' "${answer#no }" || echo 'nobody can tell what is free')"
-			cards=-
+			[ -n "$answer" ] || answer='no nobody can tell what is free'
+			[ -n "$told" ] || unreserved "${answer#no }"
+			one="$needs -"
+			[[ $answer = 'no nobody '* ]] || one="0 all - 0 0 none"
 			;;
 		esac
-		printf '%s\n' "waits $run ${count:-0} $mb $kind $cpus $ram $cards" >"$file" ||
-			unreserved "cannot write to $file"
+		printf '%s\n' "waits $run $one" >"$file" || unreserved "cannot write to $file"
 		flock -u 8
-		[ $SECONDS -lt $until ] || unreserved "waited a day for ${why:-room}"
 		[ -n "$told" ] || printf 'OMS reservation on %s: waits for %s\n' "${HOSTNAME:-this machine}" "${why:-room}" >&2
 		told=1
-		# Whoever waits only to start a shell that was killed waits for nobody.
-		kill -0 $$ 2>/dev/null || exit 78
+		still_waits
 		# Until the first of them ends; a look every ten seconds sees the rest.
 		one=$SECONDS
 		[ ! -e "${file%/*}/${turn%%,*}" ] || flock -s -w 10 "${file%/*}/${turn%%,*}" true 2>/dev/null
