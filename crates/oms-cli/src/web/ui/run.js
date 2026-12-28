@@ -114,6 +114,12 @@ function happened(e) {
   return words(e.kind);
 }
 
+/// The name of a project; the overview leaves out archived ones.
+function named(id) {
+  const at = (path) => use(path).data?.projects.find((p) => p.id === id)?.name;
+  return id && (at("/overview") ?? at("/projects?all=1"));
+}
+
 /// The event log, newest first. It is asked for what comes after the last one known.
 class Activity {
   constructor(id, changed) {
@@ -217,7 +223,7 @@ export function runView(id, asked, draw) {
           h("aside", { class: unfolded ? "unfolded" : "" },
             h("button.unfold", { type: "button", "aria-expanded": String(unfolded), onclick: () => { unfolded = !unfolded; draw(); } }, "Facts",
               h("span.quiet", null, [!command(run) && run.model, took(run) && ` ${took(run)}`])),
-            about(run, body.project_id, use("/overview").data?.projects.find((p) => p.id === body.project_id)?.name)),
+            about(run, body.project_id, named(body.project_id))),
           h("div.main", null,
             h("nav.tabs", { "aria-label": "Parts of this run" }, TABS.map(([name, text]) =>
               h("a", { href: to.run(id, name), "aria-current": name === now ? "page" : null }, text))),

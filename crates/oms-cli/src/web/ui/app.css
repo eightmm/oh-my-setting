@@ -114,7 +114,8 @@ a.row:hover, button.row:hover { background: var(--press) !important; }
 .row > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row .age, .row .took, .row .seen { text-align: right; color: var(--dim); }
 .row .root, .row .who, .row .did, .row .id { color: var(--dim); }
-.row .root { font-family: var(--mono); font-size: 12px; }
+/* A path is cut at its start: its end tells projects of one name apart. */
+.row .root { font-family: var(--mono); font-size: 12px; direction: rtl; text-align: left; }
 .row b { font-weight: 600; }
 .project > .name { display: flex; align-items: center; gap: 6px; }
 .project > .name b { overflow: hidden; text-overflow: ellipsis; }
