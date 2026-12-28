@@ -148,7 +148,7 @@ impl<'a> Link<'a> {
     }
 
     /// Whether the machine is still the device that this ran on, as far as is known.
-    pub(super) fn holds(&self, record: &super::Record) -> bool {
+    pub(crate) fn holds(&self, record: &super::Record) -> bool {
         let Some(then) = record.device.as_ref() else {
             return true;
         };

@@ -948,6 +948,23 @@ fn tailscale_names_devices_and_a_name_that_changed_hands_gets_no_work() {
         );
     }
     assert_eq!(connections(&rig), before);
+    // Starting a new server does not certify a missing pin. Show the saved
+    // observation, with another opportunity to check local settings, but no SSH.
+    let file = format!(".local/state/oms/runs/{old}/run.json");
+    let original = rig.read(&file);
+    let mut pending = run(&rig, &old);
+    pending["remote"]["progress"] = json!({"state":"running"});
+    rig.put(&file, &pending.to_string());
+    let mut reloaded = rig.serve();
+    let status = reloaded
+        .call("machines.status", json!({"cwd":rig.repo,"refresh":true}))
+        .unwrap();
+    assert_eq!(status["work"][0]["id"], old);
+    assert_eq!(status["work"][0]["saved_only"], true, "{status}");
+    assert_eq!(status["again_secs"], 120);
+    assert_eq!(connections(&rig), before);
+    drop(reloaded);
+    rig.put(&file, &original);
     // Restoring the authoritative stable ID lets the pinned run attach again, even offline.
     rig.program("bin/tailscale", "echo stopped >&2; exit 1");
     rig.config(&settings.replace("tailscale = \"lab\"", "tailscale = \"nLab\""));

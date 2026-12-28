@@ -885,10 +885,10 @@ async fn finish(
 /// repository may have the same name. A look first settles a submission that a process
 /// left unfinished when it ended, and brings the named results of what has ended.
 /// With `one`, only that machine is asked and told of.
-pub async fn work(
+pub(crate) async fn work(
     store: &Store,
     cfg: &Config,
-    recovery: impl Fn(&str) -> bool,
+    recovery: impl Fn(&Record) -> bool,
     cwd: &Path,
     place: &str,
     one: Option<&str>,
@@ -904,7 +904,7 @@ pub async fn work(
     // A status refresh can resume a submission or fetch results. A newly
     // configured target or result policy is visible, not a new recovery grant.
     for r in all.iter().filter(|r| of(r)) {
-        if !recovery(&r.machine) {
+        if !recovery(r) {
             if r.live() {
                 next_look = Some(next_look.unwrap_or(PACE).min(PACE));
             }
@@ -913,7 +913,7 @@ pub async fn work(
         let Some(machine) = cfg.machines.get(&r.machine) else {
             continue;
         };
-        if !machine.enabled || !Link::new(store, &r.machine, machine).holds(r) {
+        if !machine.enabled {
             continue;
         }
         if !r.live() {

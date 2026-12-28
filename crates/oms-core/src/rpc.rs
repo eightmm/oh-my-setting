@@ -920,8 +920,12 @@ impl Server {
                     None => Vec::new(),
                 };
                 let same_results = cfg.results(&project) == manager.cfg.results(&project);
-                let recovery = |name: &str| {
-                    same_results && cfg.machines.get(name) == manager.cfg.machines.get(name)
+                let recovery = |r: &remote::Record| {
+                    same_results
+                        && cfg.machines.get(&r.machine).is_some_and(|machine| {
+                            manager.cfg.machines.get(&r.machine) == Some(machine)
+                                && remote::Link::new(store, &r.machine, machine).holds(r)
+                        })
                 };
                 let (work, again) =
                     remote::work(store, cfg, recovery, cwd, &place, one, p.refresh).await;
@@ -933,14 +937,14 @@ impl Server {
                 let rows: Vec<_> = work
                     .iter()
                     .map(|r| machines::Row {
-                        saved_only: !recovery(&r.machine),
+                        saved_only: !recovery(r),
                         ..machines::row(store, r, &all)
                     })
                     .collect();
                 let here = machines::here(cfg, &project).filter(|_| one.is_none());
                 let mut text = machines::text(&all, &detail, &rows, here);
                 if rows.iter().any(|r| r.saved_only) {
-                    text.push_str("\nMachine or result settings changed. Affected runs show saved state only; check the settings before reloading OMS.");
+                    text.push_str("\nAffected runs show saved state only. Check machine identity, limits and result rules before reloading OMS.");
                 }
                 json!({"machines": all, "work": rows, "text": text, "again_secs": again})
             }
