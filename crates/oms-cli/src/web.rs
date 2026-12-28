@@ -259,17 +259,24 @@ fn claim(dir: &Path) -> Result<fs::File> {
     let mut options = fs::OpenOptions::new();
     let options = options.write(true).create(true).truncate(false).mode(0o600);
     let lock = options.open(dir.join("lock"))?;
-    match lock.try_lock() {
-        Ok(()) => Ok(lock),
-        Err(fs::TryLockError::Error(e)) => Err(e.into()),
-        Err(fs::TryLockError::WouldBlock) => Err(Failure::invalid(match running(dir) {
-            Some(r) => format!(
+    // A killed server's last child has the lock too until it becomes another program.
+    for _ in 0..100 {
+        match lock.try_lock() {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::Error(e)) => return Err(e.into()),
+            Err(fs::TryLockError::WouldBlock) => {}
+        }
+        if let Some(r) = running(dir) {
+            return Err(Failure::invalid(format!(
                 "the web runs already, as PID {} on port {}; `oms web link` prints an address",
                 r.process.pid, r.port
-            ),
-            None => "another `oms web` is just starting or ending".into(),
-        })),
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    Err(Failure::invalid(
+        "another `oms web` is just starting or ending",
+    ))
 }
 
 /// What this computer is called in Tailscale, asked once.

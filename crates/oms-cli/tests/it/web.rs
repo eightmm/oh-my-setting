@@ -584,6 +584,17 @@ fn a_second_server_or_a_taken_port_is_refused() {
     let out = other.cli(&["web", "link"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out).contains("does not run"), "{}", text(&out));
+
+    // One that was killed leaves the lock to its last child for a moment.
+    drop(web);
+    let lock = fs::File::open(rig.home.join(STATE).join("web/lock")).unwrap();
+    lock.lock().unwrap();
+    let freed = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        drop(lock);
+    });
+    let _web = Web::start(&rig);
+    freed.join().unwrap();
 }
 
 #[test]
