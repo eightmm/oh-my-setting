@@ -172,6 +172,27 @@ impl Drop for Web {
     }
 }
 
+/// A server that must not start. One that does would run for ever.
+fn refused(rig: &Rig, args: &[&str]) -> Output {
+    let mut child = rig
+        .command()
+        .arg("web")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let until = Instant::now() + WAIT;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() > until {
+            let _ = child.kill();
+            panic!("it started: {}", text(&child.wait_with_output().unwrap()));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    child.wait_with_output().unwrap()
+}
+
 fn text(out: &Output) -> String {
     let (out, err) = (&out.stdout, &out.stderr);
     format!(
@@ -396,7 +417,7 @@ fn tailscale_passes_on_only_what_is_asked_under_this_computers_name() {
         json!({"BackendState": backend, "Self": me, "Peer": {}}).to_string()
     };
     rig.put("net.json", &net("Stopped"));
-    let refused = rig.cli(&["web", "--port", "0", "--tailscale"]);
+    let refused = refused(&rig, &["--port", "0", "--tailscale"]);
     assert_eq!(refused.status.code(), Some(1));
     assert!(
         text(&refused).contains("it is Stopped"),
@@ -519,7 +540,7 @@ fn more_connections_than_places_are_refused_and_others_go_on() {
 fn a_second_server_or_a_taken_port_is_refused() {
     let rig = Rig::new();
     let web = Web::start(&rig);
-    let out = rig.cli(&["web", "--port", "0"]);
+    let out = refused(&rig, &["--port", "0"]);
     assert_eq!(out.status.code(), Some(1));
     let said = text(&out);
     assert!(
@@ -531,7 +552,7 @@ fn a_second_server_or_a_taken_port_is_refused() {
 
     let other = Rig::new();
     let taken = web.port.to_string();
-    let out = other.cli(&["web", "--port", &taken]);
+    let out = refused(&other, &["--port", &taken]);
     assert_eq!(out.status.code(), Some(1));
     assert!(
         text(&out).contains(&format!("port {taken} is taken")),
