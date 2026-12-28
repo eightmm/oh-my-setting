@@ -2,12 +2,13 @@
 // try another version. The model is a local server, so nothing is charged.
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer as listenOn } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { sandboxed } from "../src/worker.ts";
+import { pilotCommand } from "./pilot-files.ts";
 import { binary, type Call, launch, model, onCluster, type Request, rig, start, until } from "./rig.ts";
 
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
@@ -1241,6 +1242,27 @@ function given(home: string, dir: string, ...flags: string[]): Record<string, st
 }
 const boundary = spawnSync("bwrap", ["--ro-bind", "/", "/", "true"]).status === 0;
 const required = !!process.env.OMS_REQUIRE_BWRAP;
+
+test("the pilot shell sees Pi's project path but not the surrounding files", { skip: !boundary && !required && "bwrap does not work here" }, () => {
+	const base = mkdtempSync("/tmp/oms-alias-");
+	const cwd = join(base, "copy 'one'");
+	try {
+		mkdirSync(join(cwd, ".git"), { recursive: true });
+		writeFileSync(join(base, "other"), "private");
+		writeFileSync(join(cwd, ".git/HEAD"), "original");
+		const run = (command: string) => spawnSync("bash", ["-c", pilotCommand(cwd, process.execPath, command)], { cwd, timeout: 5000, encoding: "utf8" });
+		const check = run(`cd "${cwd}" && test . -ef /work && test ! -e ../other && test ! -e "${base}/other" && echo visible > local`);
+		assert.equal(check.status, 0, check.stderr);
+		assert.equal(readFileSync(join(cwd, "local"), "utf8"), "visible\n");
+		for (const path of [cwd, "/work"]) {
+			const denied = run(`echo changed > "${path}/.git/HEAD"`);
+			assert.equal(denied.status, 1, denied.stderr);
+			assert.match(denied.stderr, /Read-only file system/);
+		}
+		assert.equal(readFileSync(join(cwd, ".git/HEAD"), "utf8"), "original");
+		assert.equal(run(`cd "${cwd}" && exit 37`).status, 37);
+	} finally { rmSync(base, { recursive: true, force: true }); }
+});
 
 test("a Pi worker reads only what the core shows it and writes only its copy, also through its shell", { skip: !boundary && !required && "bwrap does not work here", timeout: 120_000 }, async () => {
 	const r = rig();

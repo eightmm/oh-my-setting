@@ -13,7 +13,11 @@ export function pilotCommand(cwd: string, node: string, command: string) {
 		"--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib",
 		"--symlink", "usr/lib64", "/lib64", "--ro-bind", node, "/usr/bin/node",
 		"--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--bind", cwd, "/work",
-		"--ro-bind", resolve(cwd, ".git"), "/work/.git", "--chdir", "/work",
+		"--ro-bind", resolve(cwd, ".git"), "/work/.git",
+		// Pi reports the host cwd. Alias it inside the private tmpfs only,
+		// pointing at the same mount (including its read-only .git).
+		...(cwd.startsWith("/tmp/") && resolve(cwd) === cwd ? ["--symlink", "/work", cwd] : []),
+		"--chdir", "/work",
 		"bash", "-c", command];
 	return `exec ${args.map(quote).join(" ")}`;
 }
