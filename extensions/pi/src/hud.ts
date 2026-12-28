@@ -87,7 +87,7 @@ export class Hud {
 	private git: { timer?: NodeJS.Timeout; busy: boolean; again: boolean; next: number } = { busy: false, again: false, next: 0 };
 	/** What GitHub was asked about last, and how often. */
 	private hosted: { at?: string; ahead?: number | null; turn: number; asking?: boolean; timer?: NodeJS.Timeout } = { turn: 0 };
-	private afar: { work: Work[]; machines: Machine[]; timer?: NodeJS.Timeout } = { work: [], machines: [] };
+	private afar: { work: Work[]; machines: Machine[]; timer?: NodeJS.Timeout; turn: number } = { work: [], machines: [], turn: 0 };
 	/** Failures from before this time were there when the user last spoke. */
 	private asked = 0;
 	private resizing: NodeJS.Timeout | undefined;
@@ -429,14 +429,16 @@ export class Hud {
 		const { ctx } = this;
 		if (!ctx) return;
 		clearTimeout(this.afar.timer);
-		// A failed look keeps the last one.
+		// A failed look keeps the last one, marked as saved. A late answer changes nothing.
+		const turn = ++this.afar.turn;
 		const reply = await this.host.core.call("machines.status", { cwd: ctx.cwd }).catch(() => undefined);
-		if (this.ctx !== ctx) return;
+		if (this.ctx !== ctx || this.afar.turn !== turn) return;
 		clearTimeout(this.afar.timer);
-		if (reply) this.afar = { work: reply.work, machines: reply.machines };
+		if (reply) this.afar = { work: reply.work, machines: reply.machines, turn };
+		else this.afar.work = this.afar.work.map((w) => ({ ...w, saved_only: true }));
 		const again = reply ? reply.again_secs : RETRY_SECS;
 		if (again) this.afar.timer = setTimeout(() => void this.elsewhere(), again * 1000).unref();
-		if (reply) this.paint();
+		this.paint();
 	}
 
 	listen(pi: ExtensionAPI): void {

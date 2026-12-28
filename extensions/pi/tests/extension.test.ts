@@ -1669,7 +1669,10 @@ test("the status asks for this session's runs by session, so other sessions cann
 	const pi = { on() {}, registerTool: (t: typeof tool & { name: string }) => t.name === "oms_status" && (tool = t) } as never;
 	const lists: (string | undefined)[] = [];
 	let unread = false;
+	let unreachable = false;
+	let registered: boolean | undefined = true;
 	const core = {
+		machines: async () => registered,
 		// The core filters by session, then cuts to the limit, newest first.
 		call: async (method: string, p: { session?: string; limit?: number }) => {
 			if (method === "agent.list") {
@@ -1677,6 +1680,7 @@ test("the status asks for this session's runs by session, so other sessions cann
 				return { runs: all.filter((r) => !p.session || r.session === p.session).slice(0, p.limit) };
 			}
 			if (method === "providers.list") return { providers: [{ id: "codex", provider: "codex", program: "codex", auth: "ok", billing: "subscription", state: "exhausted", quota: { observed_at: Date.now() / 1000, windows: [{ id: "weekly", used_percent: 98.5, resets_at: null }] } }] };
+			if (method === "machines.status" && unreachable) throw new Error("/secret/config: invalid");
 			if (method === "machines.status") return { machines: [], work: [] };
 			if (method === "goal.get" && unread) throw new Error("its file cannot be read");
 			if (method === "goal.get") return { goal: { objective: "ship the parser", state: "active", turns: 3, max_turns: 20, checks: [{ at: 1, said: "two tests fail", passed: false }] } };
@@ -1704,6 +1708,13 @@ test("the status asks for this session's runs by session, so other sessions cann
 	assert.match(recap, /^Goal \(active, turn 3\/20\): ship the parser; last check: two tests fail\n/);
 	unread = true;
 	assert.match(await recapped(), /^Goal: unknown \(its file cannot be read\)\n/);
+	// A failed look at registered machines is said, without the error.
+	unreachable = true;
+	const failed = await recapped();
+	assert.match(failed, /\nOther computers: status unavailable/);
+	assert.doesNotMatch(failed, /secret/);
+	registered = undefined;
+	assert.doesNotMatch(await recapped(), /Other computers/);
 });
 
 run("a handoff moves only the goal it saw when it began", async (r) => {
