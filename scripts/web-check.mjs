@@ -1041,6 +1041,8 @@ esac
     await box.evaluate((e) => { e.first = e.firstChild; e.scrollLeft = 120; });
     for (let i = 0; i < 4; i++) { pi.live = { text: `${live}then $b_${i}$ and ${"more ".repeat(i)}`, cut: 0 }; pi.touch(); await t.until(`draw ${i}`, async () => (await t.text(".now")).includes("more ".repeat(i).trim()) && (await count(".now .katex")) === 3); }
     ok("they are not drawn again, and stay where they were scrolled to", await box.evaluate((e) => e.isConnected && e.firstChild === e.first && e.scrollLeft === 120));
+    const last = await page.locator(".now annotation").last().textContent();
+    ok("one that became another is drawn anew", last === "b_3", last);
     ok("the page does not scroll sideways", await page.evaluate(() => document.documentElement.scrollWidth === innerWidth));
     pi.live = null; pi.put({ state: "idle" });
     await page.setViewportSize({ width: 1440, height: 900 });
