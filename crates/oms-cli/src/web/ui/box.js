@@ -73,7 +73,7 @@ export function write(key, words, project) {
   const r = record(key);
   const before = r.draft;
   const rest = project && r.put && before.endsWith(r.put) ? before.slice(0, -r.put.length).trimEnd() : before;
-  r.draft = rest.includes(words) ? rest : join(rest, words);
+  r.draft = (project ? rest.includes(words) : rest.endsWith(words)) ? rest : join(rest, words);
   if (r.draft !== before) r.id = null;
   r.put = project && r.draft !== rest ? words : null;
   if (project) r.project = project;

@@ -49,8 +49,8 @@ failed. Pointing at one side shows its lines. On a phone there are no lines: eac
 place, and only the places where something is wrong stand above. A job that failed stays for a day, until the project sends the next one there, or until you
 mark it as seen in the inbox of this browser. Projects where something failed or waits for you
 come first, the others and the places go by their names. At most 8 projects and 8 places are drawn,
-and the others counted. Machines that are down or out of service are drawn before others, also
-when nothing runs.
+and the others counted. Machines that are down or out of service are the last to be left out, and
+are drawn also when nothing runs.
 
 ## Today
 

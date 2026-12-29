@@ -301,13 +301,23 @@ fn a_question_that_fails_goes_nowhere_else_and_ends_with_the_server() {
     let clear = json!({"op": "clear", "session": "s1"});
     client.call("goal.update", clear).unwrap();
     goal(&mut client, "s1", &rig.repo, "FAKE=gate finish");
-    press(&web);
-    eventually("a model is at work", || {
-        let said = web.read("/today");
-        assert_eq!(said["state"], "working", "{said}");
-        rig.model_calls().len() == 2
-    });
-    let id = web.read("/today")["run"].as_str().unwrap().to_string();
+    let at_work = |web: &Web, calls| {
+        press(web);
+        eventually("a model is at work", || {
+            let said = web.read("/today");
+            assert_eq!(said["state"], "working", "{said}");
+            rig.model_calls().len() == calls
+        });
+        web.read("/today")["run"].as_str().unwrap().to_string()
+    };
+    // It can be cancelled as any other run.
+    let id = at_work(&web, 2);
+    let path = format!("/api/v1/runs/{id}/cancel");
+    let done = web.send("POST", &path, &web.ours(), "{}");
+    assert_eq!(done.json()["result"], "requested");
+    assert_eq!(ended(&web)["state"], "failed");
+    assert_eq!(store(&rig).load(&id).unwrap().status, RunStatus::Cancelled);
+    let id = at_work(&web, 3);
     let out = rig.cli(&["web", "stop"]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(web.child.wait().unwrap().code(), Some(0));

@@ -590,12 +590,14 @@ esac
     await t.until("the picture", async () => (await page.locator(".flow .work").count()) === 10);
     await t.look("main-none", null, sizes);
     ok("nothing is asked without a press", !asked.length);
-    await page.click('button:text-is("Suggest what to do")');
+    await page.focus('button:text-is("Suggest what to do")');
+    await page.keyboard.press("Enter");
     await t.until("a press asks", async () => /Reading your projects/.test(await card()));
     ok("once, as an action", JSON.stringify(asked) === '[["1","{}"]]', JSON.stringify(asked));
     await t.look("main-working", null, sizes);
     today = good;
     await t.until("the answer comes by itself", async () => (await page.locator(".today .row").count()) === 3);
+    ok("the button that was pressed has the focus still", await page.evaluate(() => document.activeElement.matches(".today button")), await page.evaluate(() => document.activeElement.outerHTML.slice(0, 200)));
     await t.look("main-ready", null, sizes);
     await shows({ ...good, state: "failed", message: "claude: the usage limit is reached", left_out: ["shop", LONG] }, /No new suggestions: claude: the usage limit is reached\.[^]*Suggest again/);
     ok("with the list from before", (await page.locator(".today .row").count()) === 3 && /From \dm ago/.test(await card()), await card());

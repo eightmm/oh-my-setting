@@ -1938,6 +1938,9 @@ test("Pi is asked about a run in its own conversation, or one of its project, an
     // What stood there before is not lost.
     boxes.write(to, "more");
     assert.ok(draft(to).startsWith(words.trim()) && draft(to).endsWith("more"), draft(to));
+    // Words that the user goes on from can come twice.
+    boxes.write(to, words);
+    assert.equal(draft(to).split(words.trim()).length, 3);
     view.close();
   }
   // Not where nothing can be done.
