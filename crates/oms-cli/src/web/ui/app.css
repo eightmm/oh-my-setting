@@ -195,9 +195,8 @@ a.row:hover, button.row:hover { background: var(--raise) !important; }
 .meta { display: flex; flex-wrap: wrap; gap: 0 14px; color: var(--dim); font-size: 13px; line-height: 19px; }
 .meta > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .meta > :is(.last, .off, .stands, .why) { flex: 0 1 100%; }
-.meta > :is(.off, .stands) { white-space: normal; }
+.meta > :is(.off, .stands, .why) { white-space: normal; overflow-wrap: anywhere; }
 .meta > .off { color: var(--warn); }
-.meta > .why { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; white-space: normal; overflow-wrap: anywhere; }
 .meta > .what { flex: 0 1 100%; white-space: normal; }
 .machine { align-items: start !important; }
 .row .what code { font-size: 12.5px; }
@@ -327,7 +326,7 @@ h3:has(.fold) { display: contents; }
 [data-page^="session "] { overflow-anchor: none; } /* talk.js holds the place, in every browser alike */
 .talk { display: flex; flex-direction: column; max-width: 820px; margin: 0 auto; min-height: calc(100dvh - 72px); }
 .talk > .top { position: sticky; top: var(--bar); z-index: 2; margin: -24px 0 8px; padding: 10px 0; background: var(--page); }
-.talk .title { position: relative; flex-wrap: nowrap; gap: 9px; width: fit-content; max-width: 100%; margin: 0; }
+.talk .title { position: relative; min-height: 0; flex-wrap: nowrap; gap: 9px; width: fit-content; max-width: 100%; margin: 0; }
 .talk h1 { font-size: 15px; line-height: 24px; letter-spacing: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .talk .title > .tile { width: 24px; height: 24px; border-radius: 7px; font-size: 10px; }
 .down > .icon { display: block; }

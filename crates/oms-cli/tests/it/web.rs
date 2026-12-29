@@ -1203,6 +1203,12 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
     save(&store, &lost);
     let job = remote_job(&rig, "m1", 60);
     save(&store, &job);
+    let mut never = remote_job(&rig, "m2", 90);
+    never.status = RunStatus::Failed;
+    let kept = never.remote.as_mut().unwrap();
+    kept.progress = serde_json::from_value(json!({"state": "never"})).unwrap();
+    kept.why = Some(format!("no partition, sk-{}", "a1".repeat(12)));
+    save(&store, &never);
     for (name, state) in [("lab", "available"), ("away", "available")] {
         let last = json!({"at": 1000, "state": state, "detail": null});
         rig.put(&format!("{STATE}/machines/{name}"), &last.to_string());
@@ -1256,6 +1262,10 @@ fn reads_change_nothing_settle_nothing_and_ask_no_other_machine() {
         (&json!(true), &json!("lab"))
     );
     assert!(jobs["jobs"][0]["task"].is_string(), "{jobs}");
+    // One that runs needs no reason; of one that never started it comes without a key.
+    let why = [&jobs["jobs"][0]["why"], &jobs["jobs"][1]["why"]];
+    let said = json!("never started: no partition, [redacted]");
+    assert_eq!(why, [&Value::Null, &said], "{jobs}");
     for path in [
         "/overview",
         "/inbox",
