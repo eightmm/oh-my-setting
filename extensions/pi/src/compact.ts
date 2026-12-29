@@ -2,6 +2,7 @@
 // the last one: in a long session it only grows, and writing it takes ten minutes. Here
 // the model writes what changed, as edits of numbered lines. What no edit names stays as
 // it was, word for word. A first summary, and any that fails here, is Pi's own.
+import { setTimeout } from "node:timers/promises";
 import { convertToLlm, serializeConversation } from "@earendil-works/pi-coding-agent";
 import type { ExtensionContext, SessionBeforeCompactEvent, SessionBeforeCompactResult } from "@earendil-works/pi-coding-agent";
 
@@ -9,6 +10,7 @@ import type { ExtensionContext, SessionBeforeCompactEvent, SessionBeforeCompactR
 const SUMMARY = 40_000;
 /** Characters the model may write for one update: it is what the user waits for. */
 const NEW = 8_000;
+const PAUSE = 3000;
 
 type Lists = { readFiles: string[]; modifiedFiles: string[] };
 
@@ -61,32 +63,45 @@ The user waits while you write: all new lines together have at most ${NEW} chara
 - The last section is "## Current Request": the user's last request that is not finished, in full, and what has been done for it. Replace what stands there or in an older section "Turn Context".
 - Do NOT go on with the conversation, answer its questions or call a tool.`;
 
+/** The head of an edit, also as models vary it. A hunk of a quoted diff is text: it begins with a minus. */
+const HEAD = /^\s*@@\s*(?:(\d+)(?:\s*[-\u2013]\s*(\d+))?|\+\s*(\d+))\s*(?:@@)?\s*$/;
+
+/** What an edit puts in: without the numbers of the lines, a fence that only closes, and blank lines at its end. */
+function added(text: string[]): string[] {
+	const bare = (line: string) => !line.trim();
+	const cut = () => { while (text.length && bare(text.at(-1)!)) text.pop(); };
+	cut();
+	if (/^\s*```\s*$/.test(text.at(-1) ?? "") && text.filter((line) => /^\s*```/.test(line)).length % 2) text.pop();
+	cut();
+	return text.every((line) => bare(line) || /^\d+\t/.test(line)) ? text.map((line) => line.replace(/^\d+\t/, "")) : text;
+}
+
 /** The summary after these edits, or why it cannot be had from them. */
 function edit(lines: string[], answer: string): string {
 	const edits: { from: number; to: number; text: string[] }[] = [];
-	for (const line of answer.trim().split("\n")) {
-		const at = /^@@ (?:(\d+)(?:-(\d+))?|\+(\d+))\s*$/.exec(line);
+	for (const line of answer.split(/\r?\n/)) {
+		const at = HEAD.exec(line);
 		// What is put in after a line replaces the empty range behind it.
 		if (at) edits.push(at[3] ? { from: +at[3] + 1, to: +at[3], text: [] } : { from: +at[1]!, to: +(at[2] ?? at[1]!), text: [] });
-		else if (edits.length) edits.at(-1)!.text.push(line);
-		else throw new Error("the answer is not a list of edits");
+		else if (/^\s*@@\s*[+\d]/.test(line)) throw new Error(`\`${line.trim().slice(0, 40)}\` names no lines`);
+		else edits.at(-1)?.text.push(line);
 	}
+	if (!edits.length) throw new Error("the answer is not a list of edits");
 	edits.sort((a, b) => a.from - b.from || a.to - b.to);
+	let head = "";
+	const part = lines.map((line) => (head = line.startsWith("## ") ? line : head));
 	const out: string[] = [];
 	let done = 0;
 	for (const { from, to, text } of edits) {
 		if (from <= done || to < from - 1 || to > lines.length) throw new Error(`lines ${from}-${to} of ${lines.length} cannot be edited`);
-		out.push(...lines.slice(done, from - 1), ...text);
-		if (!text.some((line) => line.trim())) {
-			let part = "";
-			lines.slice(0, to).forEach((line, i) => {
-				if (/^#{1,3} /.test(line)) part = line;
-				if (i >= from - 1 && /^## (Goal|Constraints)/.test(part)) out.push(line);
-			});
-		}
+		const fresh = added(text), old = lines.slice(from - 1, to), of = part.slice(from - 1, to);
+		out.push(...lines.slice(done, from - 1));
+		// The user's own words go only for words in their place, not with a range that is deleted or runs on into another section.
+		if (!fresh.length || new Set(of).size > 1) out.push(...old.filter((line, i) => /^## (Goal|Constraints)/.test(of[i]!) && !fresh.includes(line)));
+		out.push(...fresh);
 		done = to;
 	}
-	return [...out, ...lines.slice(done)].join("\n").replace(/\n{3,}/g, "\n\n").trim();
+	return [...out, ...lines.slice(done)].join("\n").trim();
 }
 
 export async function update(event: SessionBeforeCompactEvent, ctx: ExtensionContext, thinking: string): Promise<SessionBeforeCompactResult | undefined> {
@@ -100,19 +115,26 @@ export async function update(event: SessionBeforeCompactEvent, ctx: ExtensionCon
 <summary>\n${lines.map((line, i) => `${i + 1}\t${line}`).join("\n")}\n</summary>\n\n${ORDER}${
 		over > 0 ? `\n- The summary is too long: delete about ${over} characters of lines, first finished work, superseded results, earlier attempts, checksums and what a named file holds.` : ""}${
 		customInstructions ? `\n- The user asks for this summary: ${customInstructions}` : ""}`;
+	const late = AbortSignal.timeout(300_000), stop = AbortSignal.any([signal, late]);
 	try {
 		// The model, its login and its thinking are those Pi would use.
-		const answer = await ctx.modelRegistry.streamSimple(model, { messages: [{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }] }, {
-			signal: AbortSignal.any([signal, AbortSignal.timeout(300_000)]), cacheRetention: "none", sessionId: crypto.randomUUID(),
+		const ask = () => ctx.modelRegistry.streamSimple(model, { messages: [{ role: "user", content: [{ type: "text", text }], timestamp: Date.now() }] }, {
+			signal: stop, cacheRetention: "none", sessionId: crypto.randomUUID(),
 			...(model.reasoning && thinking !== "off" && { reasoning: thinking as "low" }),
 		}).result();
+		let answer = await ask();
+		// Once more after a passing trouble of the provider: the whole summary takes far longer.
+		if (answer.stopReason === "error") {
+			await setTimeout(PAUSE, undefined, { signal: stop });
+			answer = await ask();
+		}
 		if (answer.stopReason !== "stop") throw new Error(answer.errorMessage ?? `the answer ended with ${answer.stopReason}`);
-		const summary = edit(lines, answer.content.map((c) => (c.type === "text" ? c.text : "")).join(""));
+		const summary = edit(lines, answer.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n"));
 		const changed = new Set([...edited, ...written]);
 		const details = { readFiles: [...read].filter((path) => !changed.has(path)).sort(), modifiedFiles: [...changed].sort() };
 		return { compaction: { summary: summary + files(details), firstKeptEntryId, tokensBefore, usage: answer.usage, details } };
 	} catch (error) {
-		if (!signal.aborted) ctx.ui.notify(`OMS could not update the summary, so Pi writes it anew: ${(error as Error).message}`, "warning");
+		if (!signal.aborted) ctx.ui.notify(`OMS could not update the summary, so Pi writes it anew: ${late.aborted ? "no answer in five minutes" : (error as Error).message}`, "warning");
 		return undefined;
 	}
 }

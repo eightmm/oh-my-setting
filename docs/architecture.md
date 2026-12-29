@@ -856,12 +856,15 @@ Pi then has the model write the whole summary again. For any but the first, OMS 
 of its numbered lines instead (`compact.ts`), which takes a minute or two and not ten. It is
 one request to the model Pi would ask, with the same login and thinking; a main that OMS refuses
 is not asked. The edits are put in by OMS: lines that none names stay word for word, a deletion
-in the goal or in the user's constraints is not carried out, and new text is asked to stay
+in the goal or in the user's constraints is not carried out, nor by a range that runs on into another section, and new text is asked to stay
 under 8,000 characters. Over 40,000 characters the model is told how much to delete. The file
 lists are taken out before and written again after. They count as lists only if they match
-those of the last entry exactly; else they stay in the text. If the request fails, takes over
-five minutes or gives edits that do not fit the lines, OMS says why and Pi writes the summary
-itself; what the failed request used is not in the usage record. The transcript is never changed.
+those of the last entry exactly; else they stay in the text. A failed
+request is made once more after three seconds. If that fails too, takes over
+five minutes in all or gives edits that do not fit the lines, OMS says why and Pi writes the summary
+itself; what the failed requests used is not in the usage record. Of several extensions that
+give a summary Pi takes that of the one loaded last, so OMS's replaces that of one loaded before
+it. Pi's `before_provider_headers` hook does not run for this request. The transcript is never changed.
 
 `about: "context"` splits what Pi sends: Pi's prompt, the project's instructions (`AGENTS.md`
 and the like) and the skills, as the sections of Pi's system message; the tool schemas; then
