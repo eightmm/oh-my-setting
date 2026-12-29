@@ -358,6 +358,15 @@ enum Command {
         #[arg(conflicts_with_all = ["new", "session", "view", "takeover"])]
         args: Vec<OsString>,
     },
+    /// Run a command of this project under resource limits, in place of oms.
+    Limit {
+        /// Parallelism hint for builds and numeric runtimes, within your configured limit.
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u16).range(1..=65535))]
+        threads: Option<u16>,
+        /// The program and its arguments, passed on as they are, without a shell.
+        #[arg(last = true, required = true, value_name = "PROGRAM [ARG]")]
+        command: Vec<OsString>,
+    },
     /// Show what Pi draws in a side pane; the extension starts this itself.
     #[command(hide = true)]
     Pane { socket: PathBuf },
@@ -484,6 +493,16 @@ fn main() -> ExitCode {
         return fail(&Failure::invalid(text));
     }
     let command = match cli.command {
+        Some(Command::Limit { threads, command }) => {
+            if cli.json {
+                let text = "oms limit has no --json: the program's output is its own";
+                return fail(&Failure::invalid(text));
+            }
+            if command.first().is_none_or(|program| program.is_empty()) {
+                return fail(&Failure::invalid("oms limit needs a program after --"));
+            }
+            return fail(&oms_core::resources::launch(command, threads));
+        }
         Some(Command::Cli {
             open,
             account,
@@ -698,6 +717,7 @@ async fn run(command: Command, json: bool) -> Result<ExitCode> {
         Command::Serve => {
             rpc::serve(tokio::io::stdin(), tokio::io::stdout(), stop_signal()).await?;
         }
+        Command::Limit { .. } => unreachable!("handled before starting the runtime"),
         Command::Pane { socket } => pane::show(&socket).await?,
         Command::Sandbox { dir, write } => {
             let paths = Paths::from_env()?;
