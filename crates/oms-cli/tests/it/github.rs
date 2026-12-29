@@ -796,7 +796,7 @@ fn ci_wakes_once_for_what_others_wrote_and_ends_with_the_pull_request() {
             "{text}"
         );
         assert!(!text.contains("c.txt"), "{text}");
-        let quoted = "\n  > by the[0m way!\n  > bye\n  > [redacted]\n- other (none) at a.txt:3:\n";
+        let quoted = "\n  > by the way!\n  > bye\n  > [redacted]\n- other (none) at a.txt:3:\n";
         assert!(text.contains(quoted), "{text}");
         assert!(!text.contains(['\u{1b}', '\u{202e}', '\r']), "{text:?}");
     }

@@ -3973,7 +3973,7 @@ fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
     read(&mut core, &news);
     assert_eq!(
         news["fire"]["note"],
-        "CANCELLED, and OMS knows of no stop by its user"
+        "CANCELLED, and OMS knows of no stop by its user\nIt ran for 5 s."
     );
     // Also when the connection broke before Slurm could say that it took the user's own.
     for cut in [false, true] {
@@ -4102,7 +4102,11 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     ended_ago(&rig, &id, 601);
     let mut late = rig.serve();
     let news = told(&rig, &mut late, "s1").unwrap();
-    assert_eq!(news["fire"]["note"], Value::Null, "{news}");
+    let note = news["fire"]["note"].as_str().unwrap();
+    assert!(
+        note.starts_with("It ran for ") && note.ends_with(" s."),
+        "{note}"
+    );
     // That core has gone over to another session.
     assert!(told(&rig, &mut late, "s2").is_none());
     ended_ago(&rig, &id, -601);
@@ -4126,7 +4130,7 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     assert_eq!((&schedule["id"], &fire["run"]), (&json!(id), &json!(id)));
     assert_eq!(fire["status"], "succeeded");
     let note = fire["note"].as_str().unwrap();
-    assert!(note.starts_with("results: in "), "{note}");
+    assert!(note.contains("\nresults: in "), "{note}");
     assert!(told(&rig, &mut second, "s1").is_none(), "once");
     // Pi died before it kept that, so the next one is told.
     drop(second);

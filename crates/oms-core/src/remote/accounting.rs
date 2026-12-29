@@ -709,7 +709,7 @@ async fn ask(
     let failed = |why: String| Failure::new(FailureKind::CommandFailed, why);
     let (jobs, odd) = slurm::queue(queue).map_err(failed)?;
     if code != Progress::Ended(0) {
-        let said = scrub::visible(&scrub::redact(queue.trim()), false);
+        let said = scrub::foreign(queue.trim(), false);
         return Err(failed(format!("squeue: {}", scrub::tail(&said, 300))));
     }
     found.queued = jobs.len();

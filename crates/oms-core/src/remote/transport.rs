@@ -298,7 +298,7 @@ impl<'a> Link<'a> {
             exit = run => exit?,
             () = watchdog => unreachable!("it never ends"),
         };
-        let words = scrub::redact(exit.stderr.trim()).into_owned();
+        let words = scrub::foreign(exit.stderr.trim(), true);
         if last.load(Relaxed) {
             machines::met(self.store, self.name, State::Available, None);
             return Ok(Contact::Said);
@@ -364,7 +364,7 @@ impl<'a> Link<'a> {
                 FailureKind::TransportError,
                 format!(
                     "could not send the code: {}{}",
-                    scrub::redact(err.trim()),
+                    scrub::foreign(err.trim(), true),
                     hint
                 ),
             )),
@@ -456,7 +456,7 @@ pub(super) enum Word {
 
 pub(super) fn word(line: &str) -> Word {
     let (what, rest) = line.split_once(' ').unwrap_or((line, ""));
-    let text = || scrub::visible(&scrub::redact(rest), false);
+    let text = || scrub::foreign(rest, false);
     // `-` for what left no trace.
     let span = |words: &str| {
         let mut times = words.split(' ').map(|w| w.trim().parse().ok());

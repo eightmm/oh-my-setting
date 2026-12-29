@@ -169,7 +169,7 @@ fn whole(text: &str) -> Option<u64> {
 }
 
 fn some(text: &str) -> Option<String> {
-    let text = scrub::visible(&scrub::redact(text.trim()), false);
+    let text = scrub::foreign(text.trim(), false);
     (!text.is_empty()).then(|| scrub::head(&text, 200).to_string())
 }
 

@@ -300,11 +300,7 @@ impl Manager {
         }
         let say = |line: &str| {
             // A closed stderr pipe must not break recovery.
-            let _ = writeln!(
-                std::io::stderr(),
-                "oms: {}",
-                scrub::visible(&scrub::redact(line), false)
-            );
+            let _ = writeln!(std::io::stderr(), "oms: {}", scrub::foreign(line, false));
         };
         for (id, why) in &unread.examples {
             let file = self.store.dir(id).join("run.json");
@@ -428,8 +424,7 @@ impl Manager {
             .await;
         started.map(|r| r.run.id).map_err(|e| {
             // Keep the diagnostic, not the source lines a parser may quote below it.
-            let said = scrub::visible(&scrub::plain(&e.to_string()), true);
-            let said = scrub::redact(&said);
+            let said = scrub::foreign(&e.to_string(), true);
             let first = said.lines().next().unwrap_or_default();
             format!("it could not be started again: {}", scrub::head(first, 500))
         })

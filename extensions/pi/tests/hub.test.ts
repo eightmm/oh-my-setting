@@ -4,6 +4,7 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import { Hub, type HubHost } from "../src/hub.ts";
 import { clock, facts, spent } from "../src/format.ts";
 import type { Run } from "../src/protocol.ts";
+import { visible } from "../src/review.ts";
 
 test("worker cache shares exclude unreported inputs and keep reported zeroes", () => {
 	const usage = { input_tokens: 100, output_tokens: 2, cached_tokens: 0 };
@@ -747,6 +748,12 @@ test("a diff fits every size, drops no character and has only our colours", asyn
 		assert.ok(h.hub.render(width).length <= 13);
 	}
 	h.hub.dispose();
+});
+
+test("a review marks what a reader would not see", () => {
+	for (const c of ["\u200b", "\u202e", "\u034f", "\u115f", "\u1160", "\u3164", "\uffa0", "\u{e0041}", "\u{e0100}"])
+		assert.equal(visible(`a${c}b`), `a<U+${c.codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0")}>b`);
+	assert.equal(visible("한글 \u2708\ufe0f"), "한글 \u2708\ufe0f");
 });
 
 test("a patch is applied after a second key only, and says when it does not fit", async () => {

@@ -201,25 +201,27 @@ fn patterns(text: &str) -> Cow<'_, str> {
     }
 }
 
-/// Others' text as a terminal and a model would see it: without controls, line and
-/// paragraph separators, direction marks and invisible characters, which could hide
-/// words or pass for a line of ours. Newlines stay only where `lines` allows them.
+/// What a reader does not see and what moves the text around it: controls, line and paragraph
+/// separators, direction marks and invisible characters.
+pub fn unseen(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
+                | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
+        )
+        || ('\u{200b}'..='\u{200f}').contains(&c)
+        || ('\u{202a}'..='\u{202e}').contains(&c)
+        || ('\u{2060}'..='\u{2069}').contains(&c)
+        || ('\u{fff9}'..='\u{fffb}').contains(&c)
+        || ('\u{e0000}'..='\u{e007f}').contains(&c)
+        // An emoji needs only the selectors below U+FE10.
+        || ('\u{e0100}'..='\u{e01ef}').contains(&c)
+}
+
+/// Others' text as a terminal and a model would see it: without what is unseen, which could
+/// hide words or pass for a line of ours. Newlines stay only where `lines` allows them.
 pub fn visible(text: &str, lines: bool) -> String {
-    let unseen = |c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                '\u{ad}' | '\u{34f}' | '\u{61c}' | '\u{115f}' | '\u{1160}' | '\u{180e}'
-                    | '\u{2028}' | '\u{2029}' | '\u{3164}' | '\u{feff}' | '\u{ffa0}'
-            )
-            || ('\u{200b}'..='\u{200f}').contains(&c)
-            || ('\u{202a}'..='\u{202e}').contains(&c)
-            || ('\u{2060}'..='\u{2069}').contains(&c)
-            || ('\u{fff9}'..='\u{fffb}').contains(&c)
-            || ('\u{e0000}'..='\u{e007f}').contains(&c)
-            // An emoji needs only the selectors below U+FE10.
-            || ('\u{e0100}'..='\u{e01ef}').contains(&c)
-    };
     let one = |c: char| match c {
         '\n' if lines => Some('\n'),
         '\n' | '\t' => Some(' '),
@@ -227,6 +229,20 @@ pub fn visible(text: &str, lines: bool) -> String {
         c => Some(c),
     };
     text.chars().filter_map(one).collect()
+}
+
+/// Others' text to keep and show: `visible`, without secrets, whatever stood in or before one.
+pub fn foreign(text: &str, lines: bool) -> String {
+    let hidden = |c: char| unseen(c) && !c.is_control();
+    if !text.contains(hidden) {
+        return visible(&redact(text), lines);
+    }
+    let mut clean = redact(&text.replace(hidden, "")).into_owned();
+    // As in `redact`: a token can have joined the word before it.
+    for token in TOKENS.find_iter(&plain(text).replace(hidden, "\0")) {
+        clean = clean.replace(token.as_str(), MARK);
+    }
+    visible(&clean, lines)
 }
 
 /// Remote commands and benchmark records share this display bound. Near
@@ -434,6 +450,27 @@ mod tests {
         let text = "password=\u{1b}[31mhunter2";
         assert_eq!(plain(text), "password=hunter2");
         assert_eq!(redact(text), format!("password={MARK}"));
+    }
+
+    #[test]
+    fn nothing_unseen_hides_a_secret_in_the_text_of_others() {
+        let (one, two) = ("ghp_abcdefghij", "klmnopqrstuvwxyz0123");
+        for text in [
+            format!("say {one}\u{200b}{two}"),
+            format!("say {one}\u{1b}[31m{two}"),
+            format!("say\u{1b}[31m{one}\u{200b}{two}"),
+            format!("say\u{200b}{one}{two}"),
+            format!("say\u{3164}{one}\u{1b}[0m{two}"),
+            "password=\u{1b}[31mhunt\u{2060}er2".into(),
+        ] {
+            let clean = foreign(&text, false);
+            assert!(clean.contains(MARK), "{text:?}: {clean}");
+            for part in [one, two, "hunt", "er2", "\u{1b}"] {
+                assert!(!clean.contains(part), "{text:?}: {clean}");
+            }
+        }
+        assert_eq!(foreign("a\u{202e}b\tc\nd", true), "ab c\nd");
+        assert_eq!(foreign("a\nb", false), "a b");
     }
 
     #[test]

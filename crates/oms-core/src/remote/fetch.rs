@@ -134,7 +134,7 @@ impl Row {
             )),
             (Level::Failed, _) | (_, None) => {
                 let why = self.why.as_deref().unwrap_or("nobody knows why");
-                Some(format!("it did not come: {}", scrub::redact(why)))
+                Some(format!("it did not come: {}", scrub::foreign(why, false)))
             }
             _ => None,
         }

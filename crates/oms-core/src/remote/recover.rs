@@ -6,9 +6,12 @@
 use super::{
     By, Collected, Event, Link, PACE, Progress, Record, accounting,
     fetch::{brought, collected, retry_in},
-    load, tend,
+    load,
+    records::outcome,
+    tend,
 };
 use crate::{
+    cluster,
     config::{Config, Paths, Project},
     machines::{self, State},
     projects, scrub,
@@ -312,13 +315,20 @@ pub(super) fn untold(store: &Store, id: &str, file: &File, session: &str) -> Opt
 /// cancelled is as unexpected as a failure.
 pub(crate) fn ending(store: &Store, record: &Record) -> (RunStatus, Option<String>) {
     let mut status = record.status();
-    let mut why = record.why.clone();
+    let mut why = match status {
+        RunStatus::Failed | RunStatus::Interrupted => outcome(record).1.map(|f| f.message),
+        _ => record.why.clone(),
+    };
     if status == RunStatus::Cancelled && record.slurm.as_ref().is_some_and(|s| !s.stopping) {
         status = RunStatus::Failed;
         let state = why.unwrap_or_else(|| "cancelled".into());
         why = Some(format!("{state}, and OMS knows of no stop by its user"));
     }
-    let note: Vec<_> = why.into_iter().chain(brought(store, record)).collect();
+    let ran = record.ran_for();
+    let ran = ran.map(|secs| format!("It ran for {}.", cluster::span(secs)));
+    let note: Vec<_> = (why.into_iter().chain(ran))
+        .chain(brought(store, record))
+        .collect();
     (status, (!note.is_empty()).then(|| note.join("\n")))
 }
 
