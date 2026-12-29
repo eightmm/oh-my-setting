@@ -52,6 +52,9 @@ const READS: usize = 8;
 const STREAMS: usize = 24;
 const DOWNLOADS: usize = 4;
 
+/// What else a login may do that was given for it.
+const WRITES: &str = "It can also write to your Pi sessions, which is as good as a shell of yours.";
+
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct Web {
@@ -71,8 +74,9 @@ pub struct Web {
         value_parser = PossibleValuesParser::new(["443", "8443", "10000"])
             .map(|p| p.parse::<u16>().expect("one of these")))]
     tailscale: Option<u16>,
-    /// Logins given for it may also stop runs, judge results, apply patches and look at machines. Without it
-    /// the page only reads.
+    /// Logins given for it may also write to your Pi sessions, which is as good as a shell of
+    /// yours, stop runs, judge results, apply patches and look at machines. Without it the page
+    /// only reads.
     #[arg(long)]
     control: bool,
 }
@@ -83,7 +87,8 @@ enum Verb {
     Status,
     /// Print a new address to log in with, once, within 10 minutes.
     Link {
-        /// Whoever logs in with it may also stop runs, judge results, apply patches and look at machines.
+        /// Whoever logs in with it may also write to your Pi sessions, which is as good as a
+        /// shell of yours, stop runs, judge results, apply patches and look at machines.
         #[arg(long)]
         control: bool,
     },
@@ -431,6 +436,7 @@ fn announce(record: &Record, code: &str, local: bool, control: bool, json: bool)
     say!("The code alone, to type it: {code}");
     if control {
         say!("This login may also stop runs, judge results, apply patches and look at machines.");
+        say!("{WRITES}");
     } else {
         say!("It reads all that OMS shows, also what is said in your open Pi sessions.");
     }
@@ -491,6 +497,7 @@ fn status(json: bool) -> Result<ExitCode> {
             say!(
                 "Logins given for it may stop runs, judge results, apply patches and look at machines."
             );
+            say!("{WRITES}");
         }
         if r.revision != oms_core::build().1 {
             say!("This command is of another revision; start `oms web` anew to use it there.");

@@ -4,14 +4,19 @@
 //! here, once, and only fields that are known go on to a page.
 use super::{
     Server,
+    act::Done,
     api::{Query, reading, shown},
     files::whole,
     http::Refusal,
 };
 use crate::session::{self, Terminal};
 use hyper::StatusCode;
-use oms_core::{projects::registry::Registry, scrub, types::Failure};
-use serde::{Deserialize, Serialize};
+use oms_core::{
+    projects::registry::Registry,
+    scrub,
+    types::{Delivery, Failure},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
@@ -42,6 +47,10 @@ const LOOKS: usize = 4;
 const GREETING: Duration = Duration::from_millis(300);
 /// For a request and all of its answer.
 const TALK: Duration = Duration::from_secs(3);
+/// The same for a message: Pi may start the core first to know whether it may ask its model.
+const SEND: Duration = Duration::from_secs(10);
+/// Bytes of what the user writes, so that it fits a request with all that JSON adds.
+const WORDS: usize = 16 * 1024;
 const PLACE_WAIT: Duration = Duration::from_secs(3);
 const TERMINALS: Duration = Duration::from_secs(1);
 /// Bytes of a greeting and of an answer.
@@ -85,6 +94,8 @@ enum Fate {
     Returned,
     Lost,
     Unknown,
+    /// Only as an answer: Pi keeps none that it did not take.
+    Refused,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -187,6 +198,126 @@ struct Page {
 #[derive(Deserialize)]
 struct Refused {
     error: Why,
+    /// What became of the message in the conversation that Pi has left.
+    was: Option<Taken>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Taken {
+    state: Fate,
+    why: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Stop {
+    Asked,
+    Ended,
+}
+
+#[derive(Deserialize)]
+struct Stopped {
+    result: Stop,
+}
+
+#[derive(Deserialize)]
+struct Told {
+    result: Delivery,
+    why: Option<String>,
+}
+
+/// What a page sends to a conversation. `id` is the page's, and the same one is not delivered
+/// twice: Pi knows it, and nothing of it is kept here.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Message {
+    pub id: String,
+    pub text: String,
+    when: When,
+    /// Of one that is sent again: the process that may have had it, and how long ago.
+    first: Option<First>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum When {
+    Now,
+    After,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct First {
+    boot: String,
+    age: u64,
+}
+
+/// What a page tells the worker of a run.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Instruction {
+    pub id: String,
+    pub text: String,
+}
+
+/// Digits as Pi and a page write a random number: two ways to write one would be two ids.
+fn digits(text: &str, count: usize) -> bool {
+    let digit = |b: u8| matches!(b, b'0'..=b'9' | b'a'..=b'f');
+    text.len() == count && text.bytes().all(digit)
+}
+
+/// The words of the user, if all of them can be seen: a hidden one could be anybody's.
+fn words(text: &str) -> Result<String, Refusal> {
+    let text = text.replace("\r\n", "\n");
+    if text.len() > WORDS {
+        return Err(Refusal::bad("the text is longer than 16 KiB"));
+    }
+    // Emoji are joined by this one.
+    let hidden =
+        |c: &char| *c != '\u{200d}' && scrub::visible(c.encode_utf8(&mut [0; 4]), true).is_empty();
+    if let Some(c) = text.chars().find(hidden) {
+        let c = u32::from(c);
+        return Err(Refusal::bad(format!(
+            "the text holds a control or invisible character (U+{c:04X})"
+        )));
+    }
+    if first(&text).is_none() {
+        return Err(Refusal::bad("the text is empty"));
+    }
+    Ok(text)
+}
+
+fn first(text: &str) -> Option<char> {
+    let blank = |c: char| c.is_whitespace() || c == '\u{200d}';
+    text.chars().find(|c| !blank(*c))
+}
+
+impl Message {
+    /// None if it is none; refused if it is one that Pi must not get.
+    pub fn read(mut self) -> Result<Option<Self>, Refusal> {
+        let known = self.first.as_ref().is_none_or(|f| digits(&f.boot, 8));
+        if !digits(&self.id, 32) || !known {
+            return Ok(None);
+        }
+        self.text = words(&self.text)?;
+        // Taken back into the terminal's input line it would be one Enter from running.
+        if matches!(first(&self.text), Some('/' | '!')) {
+            return Err(Refusal::bad(
+                "Pi runs no commands from here; begin with a word",
+            ));
+        }
+        Ok(Some(self))
+    }
+}
+
+impl Instruction {
+    pub fn read(mut self) -> Result<Option<Self>, Refusal> {
+        if !digits(&self.id, 32) {
+            return Ok(None);
+        }
+        self.text = words(&self.text)?;
+        Ok(Some(self))
+    }
 }
 
 #[derive(Deserialize)]
@@ -472,13 +603,7 @@ impl Talk {
 
     /// The Pi processes that have this conversation open now, at least one.
     async fn find(&self, id: &str) -> Result<Vec<(Greeting, UnixStream)>, Refusal> {
-        let closed = || {
-            let why = "this conversation is not open in any Pi now";
-            Refusal::new(StatusCode::NOT_FOUND, "not_open", why)
-        };
-        if !plain(id) {
-            return Err(closed());
-        }
+        known(id)?;
         let (mut open, mut silent) = (Vec::new(), Vec::new());
         for met in self.look(Some(id)).await? {
             match met {
@@ -515,6 +640,16 @@ impl Talk {
     }
 }
 
+fn closed() -> Refusal {
+    let why = "this conversation is not open in any Pi now";
+    Refusal::new(StatusCode::NOT_FOUND, "not_open", why)
+}
+
+/// Refuses what is no id of a conversation.
+pub fn known(id: &str) -> Result<(), Refusal> {
+    plain(id).then_some(()).ok_or_else(closed)
+}
+
 /// Certainly nothing was carried out.
 fn unheard(why: &str) -> Refusal {
     Refusal::new(StatusCode::SERVICE_UNAVAILABLE, "silent", why)
@@ -525,13 +660,145 @@ fn odd(pid: u32) -> Refusal {
     Refusal::new(StatusCode::BAD_GATEWAY, "failed", why)
 }
 
-/// Writes one request and waits for its answer, a line.
-async fn ask(io: &mut UnixStream, request: &Value, within: Duration) -> Option<Vec<u8>> {
+/// It was written, and what came of it nobody can say.
+fn unsure(why: &str) -> Refusal {
+    Refusal::new(StatusCode::GATEWAY_TIMEOUT, "timeout", why)
+}
+
+enum Asked {
+    /// Not to its end, and Pi carries out no part of a line.
+    Unsent,
+    Unanswered,
+    Answer(Vec<u8>),
+}
+
+/// Writes one request, once, and waits for its answer, a line. Our end stays open until then:
+/// Pi does nothing for an asker that has left.
+async fn ask(io: &mut UnixStream, request: &Value, within: Duration) -> Asked {
     let by = Instant::now() + within;
     let request = format!("{request}\n");
     let sent = timeout_at(by, io.write_all(request.as_bytes())).await;
-    sent.ok()?.ok()?;
-    timeout_at(by, line(io, ANSWER)).await.ok().flatten()
+    if !matches!(sent, Ok(Ok(()))) {
+        return Asked::Unsent;
+    }
+    let answer = timeout_at(by, line(io, ANSWER)).await.ok().flatten();
+    answer.map_or(Asked::Unanswered, Asked::Answer)
+}
+
+/// Has the one Pi with this conversation do something, on the connection on which it has just
+/// said that it has it. Whatever comes of that, nobody here asks a second time.
+async fn once<T: DeserializeOwned>(
+    server: &Server,
+    session: &str,
+    request: &Value,
+    within: Duration,
+    said: impl FnOnce(T) -> (StatusCode, Value),
+) -> Done {
+    let mut open = server.talk.find(session).await?;
+    if open.len() > 1 {
+        let mut pids: Vec<_> = open.iter().map(|(met, _)| met.pid).collect();
+        pids.sort();
+        let pids: Vec<_> = pids.iter().map(ToString::to_string).collect();
+        let pids = pids.join(" and ");
+        return Ok(refused(&format!(
+            "this conversation is open in two Pi processes (PID {pids}); close one"
+        )));
+    }
+    let (met, mut io) = open.swap_remove(0);
+    let pid = met.pid;
+    let answer = match ask(&mut io, request, within).await {
+        Asked::Answer(answer) => answer,
+        Asked::Unsent => return Err(unheard(&format!("Pi (PID {pid}) does not read"))),
+        Asked::Unanswered => {
+            return Err(unsure(&format!("Pi (PID {pid}) got it and did not answer")));
+        }
+    };
+    if let Ok(Refused { error, mut was }) = serde_json::from_slice(&answer) {
+        let why = clean(&error.message, NAME);
+        if let Some(was) = &mut was {
+            some(&mut was.why, NAME);
+        }
+        return match &*error.kind {
+            "elsewhere" => Ok((
+                StatusCode::CONFLICT,
+                json!({"result": "elsewhere", "was": was}),
+            )),
+            "unsupported" => Ok(refused(&why)),
+            // Nobody knows how far it came before that.
+            _ => Err(unsure(&format!("Pi (PID {pid}) got it and says: {why}"))),
+        };
+    }
+    let answer = serde_json::from_slice(&answer);
+    answer.map(said).map_err(|_| {
+        unsure(&format!(
+            "Pi (PID {pid}) got it and answered something that OMS does not understand"
+        ))
+    })
+}
+
+fn refused(why: &str) -> (StatusCode, Value) {
+    let body = json!({"result": "refused", "why": why});
+    (StatusCode::CONFLICT, body)
+}
+
+/// Gives Pi a message of the user.
+pub async fn send(server: &Server, session: &str, message: &Message) -> Done {
+    let mut request = json!({
+        "v": 1,
+        "op": "send",
+        "session": session,
+        "id": message.id,
+        "text": message.text,
+        "when": message.when,
+    });
+    if let Some(first) = &message.first {
+        request["first"] = json!(first);
+    }
+    once(server, session, &request, SEND, |mut taken: Taken| {
+        some(&mut taken.why, NAME);
+        let status = match taken.state {
+            Fate::Refused => StatusCode::CONFLICT,
+            _ => StatusCode::OK,
+        };
+        (status, json!({"result": taken.state, "why": taken.why}))
+    })
+    .await
+}
+
+/// Ends the turn with this number, if Pi is still at it.
+pub async fn stop(server: &Server, session: &str, turn: u64) -> Done {
+    let request = json!({"v": 1, "op": "stop", "session": session, "turn": turn});
+    let said = |s: Stopped| (StatusCode::OK, json!({"result": s.result}));
+    once(server, session, &request, TALK, said).await
+}
+
+/// Tells the worker of a run something, through the conversation that it works for: only the
+/// core of that Pi has its input.
+pub async fn tell(server: &Server, run: &str, what: &Instruction) -> Done {
+    let session = server
+        .manager
+        .get(run)
+        .map_err(super::act::refused)?
+        .session;
+    let Some(session) = session.filter(|s| plain(s)) else {
+        return Ok(refused(
+            "this run was not started from a conversation in Pi",
+        ));
+    };
+    let request = json!({
+        "v": 1,
+        "op": "tell",
+        "session": session,
+        "run": run,
+        "id": what.id,
+        "text": what.text,
+    });
+    once(server, &session, &request, TALK, |mut told: Told| {
+        some(&mut told.why, NAME);
+        let body = json!({"result": told.result, "why": told.why});
+        (StatusCode::OK, body)
+    })
+    .await
 }
 
 /// The project of each directory. May ask its disk, so not on the loop.
@@ -606,13 +873,11 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
     let twice = open.len() > 1;
     let (met, mut io) = open.swap_remove(0);
     let pid = met.pid;
-    let answer = ask(&mut io, &request, TALK).await;
-    let answer = answer.ok_or_else(|| {
-        unheard(&format!(
-            "Pi (PID {pid}) did not answer in {} s",
-            TALK.as_secs()
-        ))
-    })?;
+    let Asked::Answer(answer) = ask(&mut io, &request, TALK).await else {
+        let secs = TALK.as_secs();
+        let why = format!("Pi (PID {pid}) did not answer in {secs} s");
+        return Err(unheard(&why));
+    };
     let terminals = match met.pane {
         Some(_) => server.talk.terminals().await,
         None => Vec::new(),
@@ -624,7 +889,7 @@ pub async fn show(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<V
     };
     let id = id.to_string();
     reading(server, move |_| {
-        if let Ok(Refused { error }) = serde_json::from_slice(&answer) {
+        if let Ok(Refused { error, .. }) = serde_json::from_slice(&answer) {
             let why = clean(&error.message, NAME);
             return Err(match &*error.kind {
                 "elsewhere" => Refusal::new(StatusCode::NOT_FOUND, "not_open", why),

@@ -1707,7 +1707,7 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
     let undecided = files(&rig.home.join(STATE).join("runs"), &[]);
     let refused = |web: &Web, why: &str| {
-        for verb in ["verdict", "cancel", "apply", "stop"] {
+        for verb in ["verdict", "cancel", "apply", "stop", "tell"] {
             let got = web.act(&format!("r1/{verb}"), &json!({"verdict": "accepted"}));
             assert_eq!(got.refused(), (403, "read_only".into(), why.into()));
         }
@@ -1726,7 +1726,7 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     assert_eq!((out.status.code(), text(&out).as_str()), (Some(1), said));
     // The code from before is worth what it was.
     assert_eq!(fs::read(rig.home.join(STATE).join("web/code")).ok(), code);
-    assert!(!text(&rig.cli(&["web", "status"])).contains("may stop runs"));
+    assert!(!text(&rig.cli(&["web", "status"])).contains("Logins given for it"));
     let old = web.cookie.clone();
     // As a file from before a login could be given for it.
     let before = |all: &mut Value| {
@@ -1747,7 +1747,7 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     let first = web.cookie.clone();
     assert_eq!(read_only(&web), false);
     let plain = text(&rig.cli(&["web", "link"]));
-    assert!(!plain.contains("may also stop runs"), "{plain}");
+    assert!(!plain.contains("This login may"), "{plain}");
     let reads = "It reads all that OMS shows, also what is said in your open Pi sessions.\n";
     assert!(plain.contains(reads), "{plain}");
     let link = |web: &mut Web, args: &[&str]| {
@@ -1767,6 +1767,9 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
         ),
         "{more}"
     );
+    let writes = "It can also write to your Pi sessions, which is as good as a shell of yours.\n";
+    assert!(more.contains(writes), "{more}");
+    assert!(text(&rig.cli(&["web", "status"])).contains(writes));
     // What it was given for is worth nothing at a server that only reads.
     drop(web);
     web = start(&[]);

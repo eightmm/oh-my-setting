@@ -1,11 +1,12 @@
 //! What a login that was given for it may do. Each action is a function of the core, runs off
 //! the loop to its end whether or not the browser is still there, and is kept in a log. The
-//! run's record is the truth about it, and not the reply. One is for no run: to look at a
-//! machine now.
+//! run's record is the truth about it, and not the reply. Some are for no run: to look at a
+//! machine now, and to write to a conversation in Pi, which is asked for it (see `talk`).
 use super::{
     Server, api,
     http::{Refusal, Reply, told},
     login::{Door, Known, acts},
+    talk,
 };
 use hyper::{
     HeaderMap, Request, StatusCode,
@@ -70,12 +71,24 @@ pub enum Verb {
     Verdict,
     Apply,
     Look,
+    Tell,
+    /// To a conversation, and the end of its turn.
+    Send,
+    Halt,
 }
 
-/// The action that a path below `/api/v1/` stands for, and the run or machine it is for.
+/// The action that a path below `/api/v1/` stands for, and the run, machine or conversation
+/// it is for.
 pub fn verb(path: &str) -> Option<(Verb, &str)> {
     if let Some(name) = path.strip_prefix("machines/") {
         return Some((Verb::Look, name.strip_suffix("/look")?));
+    }
+    if let Some(rest) = path.strip_prefix("sessions/") {
+        return match rest.split_once('/')? {
+            (id, "send") => Some((Verb::Send, id)),
+            (id, "stop") => Some((Verb::Halt, id)),
+            _ => None,
+        };
     }
     let (id, verb) = path.strip_prefix("runs/")?.split_once('/')?;
     let verb = match verb {
@@ -83,6 +96,7 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
         "stop" => Verb::Stop,
         "verdict" => Verb::Verdict,
         "apply" => Verb::Apply,
+        "tell" => Verb::Tell,
         _ => return None,
     };
     Some((verb, id))
@@ -95,11 +109,21 @@ enum Act {
     Verdict(Verdict),
     Apply(Apply),
     Look,
+    Tell(talk::Instruction),
+    Send(talk::Message),
+    Halt(Turn),
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Nothing {}
+
+/// As the page showed it: another one that began since goes on.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Turn {
+    turn: u64,
+}
 
 /// Of the verdicts there are, those that a user gives.
 #[derive(Deserialize)]
@@ -160,6 +184,18 @@ impl Verb {
                     false => Err(expected(form)),
                 }
             }
+            Self::Tell => {
+                let form = "{\"id\": 32 hex digits, \"text\": TEXT}";
+                let what: talk::Instruction = parse(body, form)?;
+                what.read()?.map(Act::Tell).ok_or_else(|| expected(form))
+            }
+            Self::Send => {
+                let form = "{\"id\": 32 hex digits, \"text\": TEXT, \"when\": \"now\" or \"after\", \
+                            \"first\": {\"boot\": BOOT, \"age\": SECONDS}, or none}";
+                let what: talk::Message = parse(body, form)?;
+                what.read()?.map(Act::Send).ok_or_else(|| expected(form))
+            }
+            Self::Halt => parse(body, "{\"turn\": NUMBER}").map(Act::Halt),
         }
     }
 }
@@ -187,12 +223,15 @@ impl Act {
                 let files = apply.files.as_ref().map(Vec::len);
                 json!({"act": "apply", "tree": apply.tree, "files": files})
             }
+            Self::Tell(what) => json!({"act": "tell", "id": what.id, "bytes": what.text.len()}),
+            Self::Send(what) => json!({"act": "send", "id": what.id, "bytes": what.text.len()}),
+            Self::Halt(what) => json!({"act": "stop", "turn": what.turn}),
         }
     }
 }
 
 /// What came of an action, and with which status it is told.
-type Done = Result<(StatusCode, Value), Refusal>;
+pub type Done = Result<(StatusCode, Value), Refusal>;
 
 pub async fn act(
     server: &Arc<Server>,
@@ -204,19 +243,27 @@ pub async fn act(
 ) -> Result<Reply, Refusal> {
     allowed(server, door, &known, request.headers())?;
     let act = verb.read(&api::body(request, BODY).await?)?;
-    let of = if let Act::Look = act {
-        let name = id.to_string();
-        // Only the configuration names a machine, never a page.
-        let known = api::reading(server, move |_| {
-            Ok(settings()?.machines.contains_key(&name))
-        });
-        if !known.await? {
-            return Err(Refusal::missing(format!("unknown machine `{id}`")));
+    let of = match act {
+        Act::Look => {
+            let name = id.to_string();
+            // Only the configuration names a machine, never a page.
+            let known = api::reading(server, move |_| {
+                Ok(settings()?.machines.contains_key(&name))
+            });
+            if !known.await? {
+                return Err(Refusal::missing(format!("unknown machine `{id}`")));
+            }
+            "machine"
         }
-        "machine"
-    } else {
-        api::of_run(server, id, |_, _| Ok(Value::Null)).await?;
-        "run"
+        // Whether it is open is asked when something is sent to it, and not before.
+        Act::Send(_) | Act::Halt(_) => {
+            talk::known(id)?;
+            "session"
+        }
+        _ => {
+            api::of_run(server, id, |_, _| Ok(Value::Null)).await?;
+            "run"
+        }
     };
     let place = server.acts.begin()?;
     let mut line = act.line();
@@ -337,18 +384,26 @@ fn logged(server: &Server, mut line: Value, run: impl FnOnce() -> Done) -> Done 
     let done = run();
     line["at"] = oms_core::now().into();
     line["step"] = "ended".into();
+    // Pi may repeat what it was sent, and nobody's words are kept here.
+    let talks = line["session"].is_string() || line["act"] == "tell";
     match &done {
         Ok((_, body)) => line["result"] = body["result"].clone(),
         Err(e) => {
             let unsure = e.status == StatusCode::GATEWAY_TIMEOUT;
             line["result"] = if unsure { "unknown" } else { "failed" }.into();
-            line["message"] = scrub::redact(&e.message).into();
+            line["message"] = match talks {
+                true => e.kind.clone(),
+                false => scrub::redact(&e.message).into(),
+            };
         }
     }
     if let Err(e) = server.acts.note(&line) {
         eprintln!("oms web: the action log could not be written: {e}");
     }
-    server.board.changed();
+    // A conversation is no part of what the board shows.
+    if line["session"].is_null() {
+        server.board.changed();
+    }
     done
 }
 
@@ -378,6 +433,9 @@ async fn run(server: &Server, id: &str, act: &Act) -> Done {
         Act::Verdict(verdict) => judge(server, id, *verdict),
         Act::Apply(what) => apply(server, id, what).await,
         Act::Look => look(server, id).await,
+        Act::Tell(what) => talk::tell(server, id, what).await,
+        Act::Send(what) => talk::send(server, id, what).await,
+        Act::Halt(what) => talk::stop(server, id, what.turn).await,
     }
 }
 

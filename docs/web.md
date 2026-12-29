@@ -51,8 +51,16 @@ needed: a login that only reads stays so at such a server, and one that may act 
 a server without `--control`. On macOS only a login through Tailscale may act, and
 `--control` asks for `--tailscale`: nothing there tells whose a connection to 127.0.0.1 is.
 
-Such a login can
+**Such a login is as strong as a shell of yours.** What it writes to a Pi session is a message of
+yours: Pi's model does it, with the tools and rights that Pi has. Give one only to a browser that
+you would give your terminal.
 
+It can
+
+- write to a conversation that is open in Pi, now or after the turn, and end the turn. The page
+  says what became of each message. The text goes to Pi as you wrote it: commands (`/…`, `!…`)
+  are refused, as are control and invisible characters and more than 16 KiB.
+- instruct an agent at work that a conversation in Pi started, while that is open there.
 - cancel an agent or a command of this computer, one run at a time. That is a request: the
   run ends when its owner has stopped it. If the process that owned it is gone, its worker is
   told to stop and the run stays orphaned until Pi or the CLI next look.
@@ -77,18 +85,24 @@ A patch goes only where OMS knows the repository that it was made in: not into a
 same path, also after you moved the original. A project that is new to OMS takes a minute or two
 until then.
 
-The page asks before each of these, once, and sends it once. The buttons are on the page of the
+The page asks before each of these but a message, once, and sends it once. The buttons are on the page of the
 run, or of the machine, those for a patch above the patch itself. Before the question for a patch
 it looks at what would change, and says what speaks against it, such as a check that failed. If no answer comes it
 says so and does not try again: the action may have been carried out.
 
-It starts, retries and instructs nothing: that is done in Pi. An action goes on to its end when
+A message goes only to the Pi process that has said, on the same connection, that the conversation
+is open in it. If two have it open, neither gets it. "Pi does not answer" means that nothing was
+sent; "it is not known whether" that Pi had the message and did not say what it did with it.
+Sending the same one again is safe, as Pi knows it by its id.
+
+It starts and retries no agent: ask for that in a conversation. An action goes on to its end when
 the browser leaves, and what the run then shows is what happened. `oms web stop` waits up to
 15 seconds for one, but not for another machine.
 
 Every action leaves two lines in `web/actions.jsonl` of the state directory, one before and one
-after: when, which login (by a name that opens nothing), what, for which run or machine, and what came of
-it, `unknown` where it may have been done. A look at what a patch would do is not among them, though it counts for the limits. Where
+after: when, which login (by a name that opens nothing), what, for which run, machine or
+conversation, and what came of it, `unknown` where it may have been done. Of a message it has the id and the length,
+never the text. A look at what a patch would do is not among them, though it counts for the limits. Where
 the first cannot be written nothing is done. At 1 MiB it begins anew and the one before is kept
 as `actions.old.jsonl`.
 
@@ -247,7 +261,7 @@ of a patch the first 8 MiB can be read, 512 KiB at a time; `oms result ID` and
 Its files are in `web/` of the [state directory](architecture.md#state), readable by you alone:
 the logins, the code, where the server runs, and the log of actions. Besides these it writes by
 itself only `projects.json` and `projects.lock` there, as `oms projects list` does when it finds
-something new; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
+something new, and nothing of a conversation; an action also changes the run it is for, a look what OMS keeps of the machine, and one that applies a patch the files
 of its repository and the list of changes. To log out every browser, stop it and delete
 `web/logins.json`.
 

@@ -653,3 +653,306 @@ fn a_pi_that_does_not_answer_holds_up_no_other_news() {
         );
     }
 }
+
+/// Asks as the page does, below `/api/v1/`.
+#[cfg(target_os = "linux")]
+fn post(web: &Web, what: &str, body: &Value) -> Got {
+    let path = format!("/api/v1/{what}");
+    web.send("POST", &path, &web.ours(), &body.to_string())
+}
+
+/// The status and the body, but for the time that each has.
+#[cfg(target_os = "linux")]
+fn said(got: &Got) -> (u16, Value) {
+    let mut body = got.json();
+    assert!(body.as_object_mut().unwrap().remove("now").is_some());
+    (got.status, body)
+}
+
+/// One that carries out what it is told, in the words of the sample.
+#[cfg(target_os = "linux")]
+fn obeys(rig: &Rig, pid: u32) -> Pi {
+    Pi::open(rig, greeting(rig, pid, json!({})), |_, asked| {
+        let op = asked["op"].as_str().unwrap();
+        Some(format!("{}\n", sample()["answer"][op]))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn log(rig: &Rig) -> Vec<Value> {
+    let lines = rig.read(ACTIONS);
+    let lines = lines.lines().map(|l| serde_json::from_str(l).unwrap());
+    lines.collect()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_message_reaches_the_one_pi_that_it_is_for_and_the_log_has_no_word_of_it() {
+    let rig = Rig::new();
+    let mut run = at_work(&rig, "r1");
+    run.session = Some(S1.into());
+    save(&store(&rig), &run);
+    run.id = "alone".into();
+    run.session = None;
+    save(&store(&rig), &run);
+    let pi = obeys(&rig, 4242);
+    let other = Pi::talks(&rig, greeting(&rig, 4243, json!({"session": S2})));
+    let mut web = Web::acting(&rig);
+    let (http, request) = (sample()["http"].take(), sample()["request"].take());
+    let (send, stop) = (format!("sessions/{S1}/send"), format!("sessions/{S1}/stop"));
+    for (path, body, asked, answer) in [
+        (&*send, "send", "send", "sent"),
+        (&*stop, "stop", "stop", "stopped"),
+        ("runs/r1/tell", "tell", "tell", "told"),
+    ] {
+        let got = post(&web, path, &http[body]);
+        assert_eq!(said(&got), (200, http[answer].clone()), "{path}");
+        assert_eq!(pi.heard().last(), Some(&request[asked]));
+    }
+    // A server that was started anew knows of no message, and Pi knows them all by their id.
+    drop(web);
+    web = Web::acting(&rig);
+    assert_eq!(post(&web, &send, &http["again"]).status, 200);
+    assert_eq!(pi.heard().last(), Some(&request["again"]));
+    assert_eq!(pi.heard().len(), 4);
+    let got = post(&web, "runs/alone/tell", &http["tell"]);
+    let why = "this run was not started from a conversation in Pi";
+    let refused = json!({"result": "refused", "why": why});
+    assert_eq!(said(&got), (409, refused));
+    assert_eq!(pi.heard().len(), 4);
+    assert_eq!(other.heard(), Vec::<Value>::new());
+
+    let log = log(&rig);
+    let ended: Vec<_> = log.iter().filter(|l| l["step"] == "ended").collect();
+    assert_eq!((log.len(), ended.len()), (10, 5));
+    let id = &http["send"]["id"];
+    for (line, want) in ended.iter().zip([
+        json!({"act": "send", "session": S1, "id": id, "bytes": 13, "result": "handed"}),
+        json!({"act": "stop", "session": S1, "turn": 3, "result": "asked"}),
+        json!({"act": "tell", "run": "r1", "id": id, "bytes": 18, "result": "acknowledged"}),
+        json!({"act": "send", "session": S1, "id": id, "bytes": 13, "result": "handed"}),
+        json!({"act": "tell", "run": "alone", "id": id, "bytes": 18, "result": "refused"}),
+    ]) {
+        for (name, value) in want.as_object().unwrap() {
+            assert_eq!(&line[name], value, "{line}");
+        }
+    }
+    let log = rig.read(ACTIONS);
+    for word in ["run the tests", "other file"] {
+        assert!(!log.contains(word), "{log}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nothing_that_hides_or_runs_something_gets_to_pi() {
+    let rig = Rig::new();
+    let mut run = at_work(&rig, "r1");
+    run.session = Some(S1.into());
+    save(&store(&rig), &run);
+    let pi = obeys(&rig, 4242);
+    let mut web = Web::acting(&rig);
+    let send = format!("sessions/{S1}/send");
+    let with = |more: Value| with(sample()["http"]["send"].take(), more);
+    let hidden = |c: &str| format!("the text holds a control or invisible character (U+{c})");
+    let command = "Pi runs no commands from here; begin with a word";
+    for (text, why) in [
+        ("a\u{1b}[31mb", &*hidden("001B")),
+        ("a\rb", &hidden("000D")),
+        ("a\u{202e}b", &hidden("202E")),
+        ("a\u{200b}b", &hidden("200B")),
+        ("a\u{e0041}b", &hidden("E0041")),
+        ("a\0b", &hidden("0000")),
+        ("", "the text is empty"),
+        (" \n\t\u{200d}", "the text is empty"),
+        (&"é".repeat(8193), "the text is longer than 16 KiB"),
+        ("/quit", command),
+        (" \n\u{200d}!rm -rf x", command),
+    ] {
+        let got = post(&web, &send, &with(json!({"text": text}))).refused();
+        assert_eq!(got, (400, "invalid_request".into(), why.into()), "{text:?}");
+        if why != command {
+            let body = json!({"id": "0".repeat(32), "text": text});
+            assert_eq!(post(&web, "runs/r1/tell", &body).refused().2, why);
+        }
+    }
+    let id = sample()["http"]["send"]["id"].as_str().unwrap().to_string();
+    for wrong in [
+        json!({"id": id.to_uppercase()}),
+        json!({"id": id[1..]}),
+        json!({"when": "later"}),
+        json!({"text": 5}),
+        json!({"model": "x"}),
+        json!({"first": {"boot": "../../x1", "age": 1}}),
+        json!({"first": {"boot": "a1b2c3d4", "age": -1}}),
+    ] {
+        assert_eq!(
+            post(&web, &send, &with(wrong.clone())).status,
+            400,
+            "{wrong}"
+        );
+    }
+    let stop = format!("sessions/{S1}/stop");
+    for wrong in [
+        json!({}),
+        json!({"turn": "3"}),
+        json!({"turn": 3, "all": true}),
+    ] {
+        assert_eq!(post(&web, &stop, &wrong).status, 400, "{wrong}");
+    }
+    // One that may only read, and another site.
+    let writes = web.cookie.clone();
+    web.code = rig.json(&["web", "link"])["code"].as_str().unwrap().into();
+    web.log_in();
+    let reads = std::mem::replace(&mut web.cookie, writes);
+    for path in [&*send, &stop, "runs/r1/tell"] {
+        let (path, body) = (
+            format!("/api/v1/{path}"),
+            sample()["http"]["send"].to_string(),
+        );
+        let ours = web.ours();
+        let writes = std::mem::replace(&mut web.cookie, reads.clone());
+        let got = web.send("POST", &path, &ours, &body).refused();
+        assert_eq!((got.0, &*got.1), (403, "read_only"));
+        web.cookie = writes;
+        let theirs = ours.replace("127.0.0.1", "localhost");
+        assert_eq!(web.send("POST", &path, &theirs, &body).status, 403);
+    }
+    assert_eq!(pi.met.load(SeqCst), 0);
+    assert!(!rig.home.join(ACTIONS).exists());
+
+    // What is only unusual gets there as it is, and an instruction may begin as it likes.
+    let text = "é\t👩\u{200d}💻 \"$(x)\"\r\n/quit";
+    assert_eq!(post(&web, &send, &with(json!({"text": text}))).status, 200);
+    assert_eq!(pi.heard()[0]["text"], text.replace('\r', ""));
+    let long = "\"".repeat(16 * 1024);
+    assert_eq!(post(&web, &send, &with(json!({"text": long}))).status, 200);
+    let body = json!({"id": id, "text": "/x"});
+    assert_eq!(post(&web, "runs/r1/tell", &body).status, 200);
+    assert_eq!(pi.heard()[2]["text"], "/x");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn whether_a_message_got_there_is_said_only_when_it_is_known() {
+    let rig = Rig::new();
+    let web = Web::acting(&rig);
+    let body = sample()["http"]["send"].take();
+    let send = |session: &str| post(&web, &format!("sessions/{session}/send"), &body);
+    // Each has a conversation of its own.
+    let of = |n: u32| format!("s{n}");
+    let pi = |n: u32, answer: Option<&str>| {
+        let answer = answer.map(ToString::to_string);
+        let said = greeting(&rig, n, json!({"session": of(n)}));
+        Pi::open(&rig, said, move |_, _| answer.clone())
+    };
+    let got = send("s1").refused();
+    let why = "this conversation is not open in any Pi now";
+    assert_eq!(got, (404, "not_open".into(), why.into()));
+
+    // Certainly not: it left before a word was sent, or none says that it has it.
+    let gone = {
+        let said = greeting(&rig, 1, json!({"session": of(1)}));
+        Pi::raw(&rig, 1, move |io| {
+            io.write_all(format!("{said}\n").as_bytes())
+        })
+    };
+    let silent = Pi::raw(&rig, 2, |io| io.read(&mut [0]).map(drop));
+    for (session, pid) in [("s1", 1), ("s2", 2)] {
+        let got = send(session);
+        assert!(got.head.contains("retry-after: 5\r\n"), "{}", got.head);
+        let (status, kind, why) = got.refused();
+        assert_eq!((status, &*kind), (503, "silent"), "{why}");
+        assert!(why.contains(&format!("(PID {pid})")), "{why}");
+    }
+    drop((gone, silent));
+
+    // It had all of it.
+    let failed =
+        r#"{"v":1,"error":{"kind":"failed","message":"run the tests: password=hunter2hunter2"}}"#;
+    let failed = format!("{failed}\n");
+    for (n, answer) in [
+        (3, "{\"v\":1,\"state\":\"han"),
+        (4, "{\"v\":1}\n"),
+        (5, "{\"v\":1,\"state\":\"eaten\",\"why\":null}\n"),
+        (6, "no\n"),
+        (7, "\n"),
+        (8, &failed),
+    ] {
+        let pi = pi(n, Some(answer));
+        let (status, kind, why) = send(&of(n)).refused();
+        assert_eq!((status, &*kind), (504, "timeout"), "{answer}: {why}");
+        assert!(!why.contains("hunter2"), "{why}");
+        assert_eq!(pi.heard().len(), 1, "nothing is sent twice");
+    }
+    let mute = pi(9, None);
+    let began = Instant::now();
+    let got = post(&web, "sessions/s9/stop", &json!({"turn": 3})).refused();
+    let why = "Pi (PID 9) got it and did not answer";
+    assert_eq!(got, (504, "timeout".into(), why.into()));
+    assert!((3..9).contains(&began.elapsed().as_secs()));
+    assert_eq!(mute.heard().len(), 1);
+    // A message may take longer.
+    let slow = Pi::open(
+        &rig,
+        greeting(&rig, 10, json!({"session": "s10"})),
+        |_, _| {
+            std::thread::sleep(Duration::from_millis(3500));
+            Some(format!("{}\n", sample()["answer"]["send"]))
+        },
+    );
+    assert_eq!(send("s10").status, 200);
+    assert_eq!(slow.heard().len(), 1);
+
+    let http = sample()["http"].take();
+    let answer = |name: &str| format!("{}\n", sample()["answer"][name]);
+    let secret = answer("refused").replace("no model is chosen", "password=hunter2hunter2");
+    for (n, answer, want) in [
+        (11, answer("refused"), http["refused"].clone()),
+        (12, answer("elsewhere"), http["elsewhere"].clone()),
+        (
+            13,
+            answer("unsupported"),
+            json!({"result": "refused", "why": "this Pi does not know that"}),
+        ),
+        (
+            14,
+            secret,
+            json!({"result": "refused", "why": "password=[redacted]; use /model in the terminal"}),
+        ),
+    ] {
+        let _pi = pi(n, Some(&answer));
+        let got = send(&of(n));
+        assert_eq!(said(&got), (409, want));
+    }
+
+    // Which of two it is for nobody can say.
+    let two = [20, 21].map(|n| {
+        let said = greeting(&rig, n, json!({"session": "both"}));
+        Pi::open(&rig, said, |_, _| {
+            Some(format!("{}\n", sample()["answer"]["send"]))
+        })
+    });
+    let got = send("both");
+    let why = "this conversation is open in two Pi processes (PID 20 and 21); close one";
+    assert_eq!(said(&got), (409, json!({"result": "refused", "why": why})));
+    assert!(two.iter().all(|pi| pi.heard().is_empty()));
+
+    let log = log(&rig);
+    let results: Vec<_> = log.iter().filter_map(|l| l["result"].as_str()).collect();
+    let mut want = vec!["failed"; 3];
+    want.extend(["unknown"; 7]);
+    want.extend([
+        "handed",
+        "refused",
+        "elsewhere",
+        "refused",
+        "refused",
+        "refused",
+    ]);
+    assert_eq!(results, want);
+    let log = rig.read(ACTIONS);
+    for word in ["run the tests", "hunter2", "model", "does not know"] {
+        assert!(!log.contains(word), "{log}");
+    }
+}
