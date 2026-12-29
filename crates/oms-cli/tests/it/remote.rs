@@ -3931,11 +3931,14 @@ fn nobody_asks_for_a_run_under_other_settings_until_they_are_restored() {
     assert_eq!(tick(&rig), 1);
     // Whoever follows it under other rules takes these over.
     rig.config(&config.replace("*.json", "*.csv"));
+    let before = connections(&rig);
     let mut attach = rig.command();
     let mut attach = attach.args(["attach", &live]).spawn().unwrap();
     eventually("the rules are taken over", || {
         followed(&rig, &live).unwrap().1 == "a client follows it"
     });
+    // Its `ssh` outlives it, and must not be counted as one of the next tick.
+    eventually("it has connected", || connections(&rig) > before);
     attach.kill().unwrap();
     attach.wait().unwrap();
     pause_over(&rig);
