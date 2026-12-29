@@ -222,7 +222,7 @@ export function talk(id, draw) {
   let when = "now";
   let stopping = null; // {turn, tone, text}
   let held = null;
-  const box = new Box(id, `${path}/send`, draw, { twice: true, look: () => look() });
+  const box = new Box(id, `${path}/send`, draw, { twice: true, look: () => look(), goes: () => newest() });
 
   const gone = () => error?.status === 404;
   const silent = () => error?.status === 503 && error.told;
@@ -323,6 +323,13 @@ export function talk(id, draw) {
     look();
   }
 
+  /// Goes to the end, where a message that is sent and what becomes of it stand.
+  function newest() {
+    fresh = 0;
+    if (apart) look(true);
+    else { place.end(); draw(); }
+  }
+
   function elsewhere() {
     const now = row && use("/sessions").data?.sessions.find((s) => s.pid === row.pid && s.id !== id);
     return now && [" Pi went on to ", h("a", { href: to.session(now.id) }, now.name || "another conversation"), "."];
@@ -336,11 +343,7 @@ export function talk(id, draw) {
       gone() ? mark("dash", "not open") : silent() ? mark("bang", "no answer") : state(row.state),
       works && may && choice("When Pi reads it", [["now", "Now"], ["after", "When it is done"]], when, (v) => { when = v; draw(); }),
       works && may && button("Stop", stop, stopping),
-      (apart || !place.follow) && button(fresh ? `Newest (${count(fresh)} more)` : "Newest", () => {
-        fresh = 0;
-        if (apart) look(true);
-        else { place.end(); draw(); }
-      }));
+      (apart || !place.follow) && button(fresh ? `Newest (${count(fresh)} more)` : "Newest", newest));
   }
 
   function writing() {

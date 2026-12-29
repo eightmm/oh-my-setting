@@ -10,8 +10,9 @@ import { note, tell } from "./parts.js";
 const LONGEST = 16 * 1024;
 /// The server gives up after 10 s.
 const WAIT = 20_000;
-/// Boxes whose text is kept.
+/// Boxes whose text is kept, and messages of one that are not settled.
 const MOST = 40;
+const OPEN = 32;
 
 // ---- What is kept: {draft, id, said, sent: [{id, text, when, boot, at, state, why, queued, doubt}]}
 
@@ -99,6 +100,8 @@ function said(m, idle) {
 }
 /// Nothing more comes of these.
 const DONE = ["delivered", "begun"];
+/// Nor of these: they are shown until the worker is told something else.
+const TOLD = ["in_prompt", "acknowledged"];
 /// What was not taken: the text goes back into the box.
 const NOT = ["refused", "rejected", "unsupported"];
 
@@ -115,9 +118,10 @@ function rows(text) {
 
 export class Box {
   /// `twice` is for a session: it takes `when`, and with `first` finds out whether another Pi may
-  /// have had the message. `look` is called when it is worth asking what is known now.
-  constructor(key, path, draw, { twice = false, look = () => {} } = {}) {
-    Object.assign(this, { key, path, draw, twice, look, boot: null });
+  /// have had the message. `look` is called when it is worth asking what is known now, and `goes`
+  /// when the user sends what stands in the box.
+  constructor(key, path, draw, { twice = false, look = () => {}, goes = () => {} } = {}) {
+    Object.assign(this, { key, path, draw, twice, look, goes, boot: null });
     this.el = null; // the text field in the page
     this.composing = false;
     this.told = null; // of what it was said aloud last
@@ -143,9 +147,17 @@ export class Box {
     }
     const { r } = this;
     if (this.way || !r.draft.trim() || bytes(r.draft) > LONGEST) return;
+    r.sent = r.sent.filter((m) => !TOLD.includes(m.state));
+    if (r.sent.length >= OPEN) {
+      r.said = `Not sent: ${OPEN} messages above are not settled. Put one aside first.`;
+      keep(this.key);
+      this.draw();
+      return;
+    }
     const m = { id: r.id ?? random(), text: r.draft, at: Date.now(), ...(this.twice && { when, boot: this.boot }) };
     r.sent.push(m);
     Object.assign(r, { draft: "", id: null, said: null });
+    this.goes();
     await this.send(m);
   }
 

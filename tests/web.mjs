@@ -932,9 +932,10 @@ test("a message without an answer is looked for, and sent again only by the user
     await look();
     await look();
     assert.equal(sent.length, 1);
-    // As if five seconds had gone by.
+    // As if almost six seconds had gone by.
     const real = Date.now;
-    Date.now = () => real() + 5000;
+    const { at } = JSON.parse(tab[`oms-box ${ID}`]).sent[0];
+    Date.now = () => at + 5900;
     post = () => ({ status: 503, error: { kind: "silent", message: "Pi does not answer" } });
     button(draw(), "Send again").onclick();
     await until("this try", () => /Not known whether it arrived\. The last try was not sent: Pi does not answer\./.test(mine()[0]));
@@ -944,7 +945,7 @@ test("a message without an answer is looked for, and sent again only by the user
     Date.now = real;
     for (const again of sent.slice(1)) {
       assert.deepEqual([again.id, again.text, again.when, again.first.boot], [sent[0].id, "run it", "now", chat.again.first.boot]);
-      assert.ok(again.first.age >= 5 && again.first.age < 8, `${again.first.age}`);
+      assert.equal(again.first.age, 5, "whole seconds that surely went by");
     }
     assert.equal(sent[0].first, undefined);
     // An answer that was lost, while the message was not.
@@ -966,9 +967,15 @@ test("a look that began before a message was sent does not call it missing", asy
   type("run it");
   press();
   await until("it is handed over", () => mine().length === 1);
+  // The next look does not end yet.
+  const next = Promise.withResolvers();
+  fail(() => next.promise);
+  slow.resolve();
+  await new Promise((r) => setTimeout(r, 5));
+  assert.match(mine()[0], /Pi has it\./);
   fail(null);
   state.sent = [{ id: sent[0].id, state: "handed", why: null, queued: false, entry: null }];
-  slow.resolve();
+  next.resolve({ ...state, entries: [] });
   await new Promise((r) => setTimeout(r, 5));
   assert.match(mine()[0], /Pi has it\./);
   // One that began after it does: Pi was ended and started again.
@@ -1044,6 +1051,20 @@ test("a login that only reads, and a conversation that is open twice, cannot wri
   twice.view.close();
 });
 
+test("messages that are not settled do not grow without an end", async () => {
+  const { type, press, mine, text, field, view } = await talking({ post: () => ({ status: 504 }) });
+  for (let i = 1; i <= 32; i++) {
+    type(`number ${i}`);
+    press();
+    await until(`message ${i}`, () => mine().length === i && field().value === "");
+  }
+  type("one more");
+  press();
+  assert.match(text(), /Not sent: 32 messages above are not settled\. Put one aside first\./);
+  assert.deepEqual([field().value, sent.length], ["one more", 32]);
+  view.close();
+});
+
 test("a turn is stopped by its number, and a message waits for its end if the user says so", async () => {
   const { text, draw, type, press, view, state, look } = await talking({ now: { session: chat.session.session }, post: (_, path) => (path.endsWith("/stop") ? chat.stopped : chat.sent) });
   button(draw(), "Stop").onclick();
@@ -1074,14 +1095,14 @@ test("the conversation is shown as text, with a call and its result in one place
   const call = slot.find("call")[0];
   call.open = true;
   const link = "https://example.invalid/a?b=1";
-  state.entries = [...state.entries, { id: "e8", at: 5, kind: "assistant", text: `See ${link}. [x](javascript:alert(1)) <b>no</b>`, cut: 0, images: 1 }, { id: "e9", at: 6, kind: "newer", text: "of a later Pi", cut: 0, images: 0 }];
+  state.entries = [...state.entries, { id: "e8", at: 5, kind: "assistant", text: `See ${link}. [x](javascript:alert(1)) <b>no</b> javascript://x/%0aalert(1) file:///etc/x`, cut: 0, images: 1 }, { id: "e9", at: 6, kind: "newer", text: "of a later Pi", cut: 0, images: 0 }];
   state.live = null;
   await look();
   draw();
   assert.ok(slot.find("call")[0] === call && call.open, "what is there stays the same node");
   const links = (node) => [...(node.href ? [node.href] : []), ...node.childNodes.flatMap(links)];
   assert.deepEqual(links(slot), [link]);
-  assert.match(slot.textContent, /\[x\]\(javascript:alert\(1\)\) <b>no<\/b>1 picture, not shown here\..*of a later Pi/s);
+  assert.match(slot.textContent, /\[x\]\(javascript:alert\(1\)\) <b>no<\/b> javascript:\/\/x\/%0aalert\(1\) file:\/\/\/etc\/x1 picture, not shown here\..*of a later Pi/s);
   assert.doesNotMatch(text(), /undefined|writes/);
   view.close();
 });
@@ -1302,6 +1323,7 @@ test("a running worker is told something, once, and only where it can take it", 
   field().oninput({ target: { value: "and this" } });
   button(draw(), "Tell it").onclick();
   await until("it is not taken", () => /run r1 is being stopped/.test(text()));
+  assert.doesNotMatch(text(), /The worker took it in/, "what was settled goes with the next one");
   assert.equal(field().value, "and this");
   view.close();
   for (const [more, open] of [[{ provider: "codex" }, [session()]], [{ action: "job" }, [session()]], [{ action: "remote", remote: { machine: "lab" } }, [session()]], [{}, []], [{ status: "succeeded" }, [session()]]]) {
