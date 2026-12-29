@@ -83,6 +83,9 @@ pub struct Last {
     pub state: State,
     /// What `ssh` said when it did not work.
     pub detail: Option<String>,
+    /// The first try in vain after the last one that worked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -850,10 +853,14 @@ pub fn known<'a>(cfg: &'a Config, name: &str) -> Result<&'a Machine> {
 
 /// Keeps how a connection went, for everybody who shows the machine.
 pub fn met(store: &Store, name: &str, state: State, detail: Option<String>) {
+    let at = crate::now();
+    let before = last(store, name).filter(|l| l.state != State::Available);
+    let since = before.map_or(at, |l| l.since.unwrap_or(l.at));
     let last = Last {
-        at: crate::now(),
+        at,
         state,
         detail,
+        since: (state != State::Available).then_some(since),
     };
     // Only a display depends on it.
     if let Ok(text) = serde_json::to_vec(&last) {

@@ -9,13 +9,14 @@ const at = (id, what) => `/projects/${encodeURIComponent(id)}/${what}`;
 /// Where the files of a project stand in Git, read when the page is opened and each minute.
 export function checkout(p) {
   if (p.presence !== "here" || p.replaced) return null;
-  return part(use(at(p.id, "checkout")), ({ checkout: c }) => {
+  return part(use(at(p.id, "checkout")), ({ checkout: c, bare }) => {
     if (!c) return "unknown";
+    if (bare) return "no files of its own: a bare Git repository";
     if (!c.name) return "no Git repository";
     const all = [[c.changed, "changed"], [c.staged, "of them staged"], [c.conflicts, "of them in conflict"], [c.untracked, "untracked"]].filter(([n]) => n);
     return [c.branch ? h("b", null, c.branch) : "no branch", c.commit ? [" at ", h("code", null, c.commit)] : ", no commit yet",
       c.ahead + c.behind > 0 && `, ${count(c.ahead)} ahead of and ${count(c.behind)} behind its upstream as last fetched`,
-      h("div.quiet", null, all.length ? `${all.map(([n, what]) => `${count(n)} ${what}`).join(", ")}${c.added + c.deleted ? ` (+${count(c.added)} \u2212${count(c.deleted)})` : ""}` : "nothing changed")];
+      h("div.quiet", null, all.length ? `${all.map(([n, what]) => `${count(n)} ${what}`).join(", ")}${c.changed && c.added === null ? " (lines not counted)" : c.added + c.deleted ? ` (+${count(c.added)} \u2212${count(c.deleted)})` : ""}` : "nothing changed")];
   });
 }
 
@@ -72,9 +73,9 @@ const named = (c) => [c.files.join(", "), c.total > c.files.length && ` and ${co
 const source = (c) => c.of && (/^r/.test(c.of) ? h("a", { href: to.run(c.of) }, h("code", null, c.of)) : h("code", null, c.of));
 
 const changed = (id, root) => (c) => h("li", { "data-key": c.id },
-  c.gone ? what(c) : h("a", { href: to.change(id, c.id) }, what(c)),
+  c.gone !== false ? what(c) : h("a", { href: to.change(id, c.id) }, what(c)),
   h("div.quiet", null, DID[c.kind] || known(c.kind), c.of && [" of ", source(c)], ", ", when(c.at), ", ", some(c.total, "file"), c.total > 0 && [": ", named(c)],
-    c.directory !== root && [", in ", h("code", null, known(c.directory))], c.gone && ". Its text is gone"));
+    c.directory !== root && [", in ", h("code", null, known(c.directory))], c.gone ? ". Its text is gone" : c.gone === null && ". It cannot be read while the directory of the project is not there"));
 
 const FEW = 5;
 /// What turns and patches changed in the files. They are only shown: Pi takes one back.

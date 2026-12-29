@@ -227,6 +227,20 @@ test("the checkout of a project that is here is shown", async () => {
   await until("the branch", () => /Checkouttopic at 1a2b3c4d, 2 ahead of and 0 behind its upstream as last fetched3 changed, 1 of them staged \(\+5 \u22121\)/.test(draw().textContent));
 });
 
+test("a checkout says what it is and what is not known of it", async () => {
+  const git = { name: "repo", branch: "topic", commit: "1a2b3c4d", ahead: null, behind: null, changed: 3, staged: 0, untracked: 0, conflicts: 0, added: null, deleted: null };
+  for (const [said, words] of [
+    [{ checkout: git, bare: false }, /Checkouttopic at 1a2b3c4d3 changed \(lines not counted\)/],
+    [{ checkout: { ...git, name: null }, bare: true }, /Checkoutno files of its own: a bare Git repository/],
+    [{ checkout: { ...git, name: null }, bare: false }, /Checkoutno Git repository/],
+  ]) {
+    const { draw } = listed([made(1)]);
+    const plain = answer;
+    answer = (path) => (path.endsWith("/checkout") ? said : plain(path));
+    await until(String(words), () => words.test(draw().textContent));
+  }
+});
+
 test("the changes of a project are listed, and one is read", async () => {
   const row = (n, more) => ({ id: `k-c${n}`, at: n, label: `turn ${n}`, kind: "turn", of: null, files: ["a", "b", "c"], total: 5, left_out: [], kept_until: null, directory: "/linked", gone: false, ...more });
   const all = [7, 6, 5, 4, 3, 2].map((n) => row(n));
@@ -237,15 +251,20 @@ test("the changes of a project are listed, and one is read", async () => {
   assert.match(draw().textContent, /1 beforeturn 2/);
   const links = (node) => [...(node.href?.startsWith("#/change") ? [node.href] : []), ...node.childNodes.flatMap(links)];
   assert.deepEqual(links(draw()), [6, 5, 4, 3, 2].map((n) => `#/change/p1/k-c${n}`));
+  // Nobody can look now: that says nothing of what Git still has.
+  const away = listed([made(1)], undefined, 0, [], [], [row(7, { gone: null })]);
+  await until("the change", () => /turn 7a turn of Pi/.test(away.draw().textContent));
+  assert.match(away.draw().textContent, /in \/linked\. It cannot be read while the directory of the project is not there/);
+  assert.deepEqual(links(away.draw()), []);
 
-  answer = () => ({ change: row(6, { left_out: [".env"] }), files: [{ path: "a", added: 1, deleted: 0 }, { path: "b", added: 1, deleted: 0 }], more_files: 0, text: "diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\n", next: null, cut: 0, redacted: true, tree: "t" });
+  answer = () => ({ change: row(6, { left_out: [".env"] }), files: [{ path: "a", added: 1, deleted: 0 }, { path: "b", added: 1, deleted: 0 }], more_files: 0, text: "diff --git a/a b/a\n@@ -0,0 +1 @@\n+x\n", next: null, cut: 0, redacted: true, tree: "t", withheld: { files: [".env"], total: 1 } });
   const view = change("p1", "k-c6", () => {});
   const page = new Node();
   const slot = new Node();
   const show = () => { begin(); page.replaceChildren(...[view.render()].flat(9)); view.drawn({ querySelector: () => slot }); settle(); };
   await until("the change", () => { show(); return slot.childNodes.length; });
   assert.match(page.textContent, /turn 6.*To take it back, ask Pi\..*Not in it\.env.*Keys that OMS recognizes/);
-  assert.match(slot.textContent, /2 files.*\+x/s);
+  assert.match(slot.textContent, /^The text of \.env is not shown here: files with such names often hold keys\..*2 files.*\+x/s);
   assert.equal(slot.find("pick").length, 0, "nothing is chosen here");
 });
 
@@ -327,7 +346,7 @@ test("fetched files say how they came, and only what the core gives can be taken
   refreshShown();
   await until("a picture", () => draw().find("picture").length);
   assert.match(draw().textContent, /640 \u00d7 480 pixels/);
-  assert.match(draw().find("picture")[0].src, /^\/api\/v1\/runs\/r1\/picture\?from=out%2Fs#/);
+  assert.match(draw().find("picture")[0].src, /^\/api\/v1\/runs\/r1\/picture\?from=out%2Fs&at=1$/);
   button(draw(), "Close").onclick();
   assert.doesNotMatch(draw().textContent, /no text/);
   collected = "complete";
@@ -603,6 +622,14 @@ test("a patch is read page by page, and an apply knows what was not shown", asyn
   await press("Apply\u2026");
   await until("the question again", () => dialog.open);
   assert.doesNotMatch(dialog.textContent, /not shown/);
+
+  // What the page never shows is named there, with where it can be read.
+  const secret = acting(run, () => ({ result: "fits", total: 1, files: files.slice(0, 1), directory: "/r" }));
+  const other = answer;
+  answer = (path, init) => (path.endsWith("/patch") ? { ...first, cut: 0, next: null, withheld: { files: [".env", "a.pem"], total: 21 } } : other(path, init));
+  await secret.press("Apply\u2026");
+  await until("the question", () => dialog.open);
+  assert.match(dialog.textContent, /The text of \.env, a\.pem and 19 more is not shown here: files with such names often hold keys\. It goes in as it is; oms result r1 --patch prints it\./);
 });
 
 test("all that can be chosen is not all where the page cannot name every file", async () => {
@@ -696,6 +723,27 @@ test("the inbox is filtered, and what is only told can be put aside", async () =
   const rows = () => draw().find("wait").map((r) => r["data-key"]);
   await until("both", () => rows().length === 2);
   assert.match(draw().textContent, /inspect failure \(quota exhausted\)/);
+  // Projects of one name are not one project.
+  const [plain, was] = [answer, [...items]];
+  const failed = (run, project_id) => ({ ...was[1], project: "api", project_id, run });
+  items.splice(0, 9, failed("r3", "p1"), failed("r4", "p2"), failed("r5", "p3"), { ...was[0], project_id: null });
+  answer = (path) => (path === "/overview" ? { projects: [{ id: "p1", name: "api", root: "/work/api" }, { id: "p2", name: "api", root: "/old/api" }] } : plain(path));
+  forget();
+  const select = (node) => (node.nodeName === "select" && node.childNodes[0].textContent === "all" ? [node] : node.childNodes.flatMap(select));
+  // The third one is archived, and so in no list that names its directory.
+  const names = () => select(draw())[0]?.childNodes.map((o) => o.textContent).join("|");
+  await until("the projects", () => names() === "all|api old|api p3|api work|one");
+  const pick = (value) => { select(draw())[0].onchange({ target: { value } }); return rows().join(); };
+  for (const [name, run] of [["old", "r4"], ["work", "r3"], ["p3", "r5"], ["one", "r1"]]) {
+    const option = select(draw())[0].childNodes.find((o) => o.textContent.endsWith(name));
+    const shown = pick(option.value);
+    assert.ok(shown.includes(run) && !shown.includes(","), `${name}: ${shown}`);
+  }
+  assert.equal(pick("").split(",").length, 4);
+  items.splice(0, 9, ...was);
+  answer = plain;
+  forget();
+  await until("both", () => rows().length === 2);
   button(draw(), "Mark 1 as seen").onclick();
   assert.match(draw().textContent, /review patch.*Seen in this browser.*inspect failure/s);
   assert.equal(button(draw(), "Mark 1 as seen"), undefined, "a decision cannot be put aside");

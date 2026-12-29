@@ -1,6 +1,6 @@
 //! Repository overview and change counts from snapshots or existing patches.
 
-use super::{found, git, root, snapshot_in, tree, unquote};
+use super::{alone, found, git, root, snapshot_in, tree, unquote};
 use crate::types::{Failure, FailureKind, Result};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -49,9 +49,13 @@ pub struct Overview {
     /// A new directory counts once: looking into it could take long.
     pub untracked: u64,
     pub conflicts: u64,
-    /// Lines since the last commit, without untracked files.
-    pub added: u64,
-    pub deleted: u64,
+    /// Lines since the last commit, without untracked files; None where Git lacks a file to
+    /// count them.
+    pub added: Option<u64>,
+    pub deleted: Option<u64>,
+    /// A repository without files of its own, whose linked worktrees may have some.
+    #[serde(skip)]
+    pub bare: bool,
 }
 
 pub async fn overview(cwd: &Path) -> Result<Overview> {
@@ -69,6 +73,7 @@ pub async fn overview(cwd: &Path) -> Result<Overview> {
     };
     let mut lines = out.lines();
     if lines.next() != Some("true") {
+        seen.bare = true;
         return Ok(seen);
     }
     // Relative to `cwd`, and `--path-format` is missing before Git 2.31.
@@ -92,7 +97,14 @@ pub async fn overview(cwd: &Path) -> Result<Overview> {
         "--branch",
         "--untracked-files=normal",
     ];
-    for line in git(cwd, &args, &[]).await?.lines() {
+    let state = match git(cwd, &args, &alone()).await {
+        // To know a renamed file it may need one that a partial clone lacks. Then that counts twice.
+        Err(e) if e.kind == FailureKind::InvalidRequest => {
+            git(cwd, &[&args[..], &["--no-renames"]].concat(), &alone()).await?
+        }
+        state => state?,
+    };
+    for line in state.lines() {
         let mut words = line.split(' ');
         match words.next() {
             Some("#") => match (words.next(), words.next()) {
@@ -123,16 +135,20 @@ pub async fn overview(cwd: &Path) -> Result<Overview> {
             _ => {}
         }
     }
+    (seen.added, seen.deleted) = (Some(0), Some(0));
     if seen.changed > 0 && seen.commit.is_some() {
         // `git diff` writes the index where a file was only touched, whatever the locks.
-        let args = ["diff-index", "--shortstat", "--no-ext-diff", "HEAD"];
-        let text = git(cwd, &args, &[]).await?;
+        let args = ["diff-index", "--shortstat", "--no-ext-diff", "-M", "HEAD"];
+        let Ok(text) = git(cwd, &args, &alone()).await else {
+            (seen.added, seen.deleted) = (None, None);
+            return Ok(seen);
+        };
         for part in text.trim().split(", ") {
             let count = part.split(' ').next().and_then(|n| n.parse().ok());
             if part.contains("insertion") {
-                seen.added = count.unwrap_or(0);
+                seen.added = count;
             } else if part.contains("deletion") {
-                seen.deleted = count.unwrap_or(0);
+                seen.deleted = count;
             }
         }
     }
@@ -238,7 +254,7 @@ pub async fn counts(patch: &Path) -> Result<Vec<Changed>> {
     Ok(numstat(&git(dir, &args, &env).await?).collect())
 }
 
-pub(crate) fn numstat(text: &str) -> impl Iterator<Item = Changed> {
+fn numstat(text: &str) -> impl Iterator<Item = Changed> {
     text.lines().map(|line| {
         let mut parts = line.splitn(3, '\t');
         let mut count = || parts.next().and_then(|n| n.parse().ok());

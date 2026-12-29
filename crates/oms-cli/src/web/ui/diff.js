@@ -59,6 +59,13 @@ const long = (r) => (r.text.length <= 6000 ? r : pieces(r.text).map((text, i) =>
 const size = (f) => (!f ? null : f.added === null && f.deleted === null ? "binary" : [
   h("span.added", null, `+${count(f.added)}`), " ", h("span.deleted", null, `-${count(f.deleted)}`)]);
 
+/// What is said of files whose text the server keeps back.
+export function withheld(got) {
+  const { files = [], total = 0 } = got.withheld || {};
+  const more = total - files.length;
+  return total > 0 && `The text of ${files.join(", ")}${more > 0 ? ` and ${count(more)} more` : ""} is not shown here: files with such names often hold keys.`;
+}
+
 /// `got` is the first page of a patch. Its `files` count the whole patch in its order, while `text`
 /// can end before that: then `more(offset)` reads on, and `got` says what is still not shown. The
 /// names that the user picks go into `chosen`, and `told` hears of that and of each page; the page
@@ -138,7 +145,8 @@ export function diff(got, more, told, chosen) {
   const on = h("button", { type: "button", onclick: go });
   const say = () => {
     const left = `its last ${count(got.cut)} bytes are not shown`;
-    top.replaceChildren(...(got.cut ? [note("warn", got.next ? `This patch goes on: ${left} yet. \u201cShow more\u201d below reads on.`
+    const secret = withheld(got);
+    top.replaceChildren(...(secret ? [note("quiet", secret)] : []), ...(got.cut ? [note("warn", got.next ? `This patch goes on: ${left} yet. \u201cShow more\u201d below reads on.`
       : `This patch goes on: ${left} here. Read it whole in Pi or with Git.`)] : []));
     on.textContent = busy ? "Loading\u2026" : "Show more";
     on.setAttribute("aria-disabled", String(busy));

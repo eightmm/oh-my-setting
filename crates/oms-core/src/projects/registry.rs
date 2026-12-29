@@ -458,6 +458,11 @@ impl Registry {
         self.own(path, at).map(|i| &self.file.projects[i])
     }
 
+    /// The same for a goal, by the directory that it was set in.
+    pub fn owner_of_goal(&self, path: &Path, at: i64) -> Option<&Entry> {
+        self.own_label(path, at).map(|i| &self.file.projects[i])
+    }
+
     /// The project of a run.
     pub fn of(&self, run: &RunRecord) -> Option<&Entry> {
         self.own_run(run).map(|i| &self.file.projects[i])
@@ -613,8 +618,7 @@ fn evidence(store: &Store, sessions: &[Session], now: i64) -> Result<(Vec<Seen>,
         orphaned(&mut run);
         let live = run.status.is_live() && run.status != crate::types::RunStatus::Orphaned;
         if run.remote.is_none() {
-            let file = fs::metadata(store.dir(&run.id).join("run.json"));
-            let at = file.and_then(|m| m.modified()).map_or(now, seconds);
+            let at = written(store, &run.id).unwrap_or(now);
             saved[usize::from(run.action == Action::Job)].push(at);
         }
         let used = match &run.remote {
@@ -1308,15 +1312,24 @@ pub struct Waiting {
 pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usize) {
     let line = |next: &str, at: i64| format!("{next} · {}", ago(now - at));
     let mut all = Vec::new();
-    for mut run in store.matching(|_| true).unwrap_or_default() {
-        orphaned(&mut run);
+    for run in store.matching(|_| true).unwrap_or_default() {
+        let Some(run) = settled(store, run) else {
+            continue;
+        };
         let recent = run.finished_at.is_some_and(|at| at >= now - DAY);
         let urgent = matter(&run, recent).filter(|(priority, ..)| *priority <= 3);
         let quiet = || asks(&run, recent).or_else(|| away(store, &run, recent));
         let Some((priority, kind, next)) = urgent.or_else(quiet) else {
             continue;
         };
-        let at = run.finished_at.unwrap_or(run.created_at);
+        // Since when it is so, not how old the run is: the same as long as it stays so, and
+        // another one when it comes again.
+        let since = match kind {
+            "connection_lost" => lost(store, &run),
+            "orphaned" | "usage_reset" => written(store, &run.id),
+            _ => run.finished_at,
+        };
+        let at = since.unwrap_or(run.created_at);
         let own = registry.of(&run);
         let elsewhere = || {
             let name = Path::new(&run.cwd).file_name();
@@ -1338,9 +1351,7 @@ pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usi
     }
     let next = "resume or stop the goal";
     for (cwd, at) in paused(store, now) {
-        let own = registry
-            .own_label(&cwd, at)
-            .map(|i| &registry.file.projects[i]);
+        let own = registry.owner_of_goal(&cwd, at);
         let name = cwd.file_name().unwrap_or(cwd.as_os_str()).to_string_lossy();
         all.push((
             1,
@@ -1359,6 +1370,24 @@ pub fn inbox(store: &Store, registry: &Registry, now: i64) -> (Vec<Waiting>, usi
     all.sort_by_key(|(priority, w)| (*priority, Reverse(w.at)));
     let total = all.len();
     (all.into_iter().take(INBOX).map(|(_, w)| w).collect(), total)
+}
+
+/// The run with its owner looked at. One that is gone may have written its end since the record
+/// was read: a run is an orphan only where it says that it goes on after that, too.
+fn settled(store: &Store, mut run: RunRecord) -> Option<RunRecord> {
+    let was = run.status;
+    orphaned(&mut run);
+    if run.status != was {
+        run = store.load(&run.id).ok()?;
+        orphaned(&mut run);
+    }
+    Some(run)
+}
+
+/// When the record of a run was last written.
+fn written(store: &Store, id: &str) -> Option<i64> {
+    let file = fs::metadata(store.dir(id).join("run.json")).ok()?;
+    file.modified().ok().map(seconds)
 }
 
 /// What failed, by the kind that OMS gave it: a name of ours and none of the worker's words.
@@ -1385,18 +1414,26 @@ fn asks(run: &RunRecord, recent: bool) -> Option<(u8, &'static str, &'static str
     (open && recent).then_some((1, "question", "answer it in Pi"))
 }
 
-/// What only a remote job can need: its results are not all here, or its machine has not
-/// let us in since the job was last seen. That says nothing about the job.
+/// Since when the machine of a live job lets nobody in. When the job was last seen says nothing
+/// of that: a try to reach it in vain counts there too.
+fn lost(store: &Store, run: &RunRecord) -> Option<i64> {
+    let job = run.remote.as_deref().filter(|_| run.status.is_live())?;
+    let last = machines::last(store, &job.machine)?;
+    let shut = matches!(
+        last.state,
+        machines::State::Unreachable | machines::State::LoginRequired
+    );
+    // One from before the job began was over then.
+    (shut && last.at > job.started_at).then(|| last.since.unwrap_or(last.at))
+}
+
+/// What only a remote job can need: its results are not all here, or its machine lets nobody
+/// in now. That says nothing about the job.
 fn away(store: &Store, run: &RunRecord, recent: bool) -> Option<(u8, &'static str, &'static str)> {
     let job = run.remote.as_deref()?;
     if run.status.is_live() {
-        let last = machines::last(store, &job.machine)?;
-        let shut = matches!(
-            last.state,
-            machines::State::Unreachable | machines::State::LoginRequired
-        );
         let next = "its state is as last seen; check the machine";
-        return (shut && last.at > job.seen_at).then_some((3, "connection_lost", next));
+        return lost(store, run).map(|_| (3, "connection_lost", next));
     }
     let owed = recent && !job.results.is_empty() && remote::collection(store, job).is_none();
     owed.then_some((3, "collection_partial", "check collected files"))
@@ -1866,7 +1903,8 @@ mod tests {
             job("running", now - 9, &[])(r);
             r.remote.as_mut().unwrap().machine = "shut".into();
         });
-        let shut = json!({"at": now - 5, "state": "unreachable", "detail": "SECRET"});
+        let shut =
+            json!({"at": now - 5, "state": "unreachable", "detail": "SECRET", "since": now - 7});
         fs::write(store.machines().join("shut"), shut.to_string()).unwrap();
         let goal = json!({"cwd": repo, "state": "paused", "until": null, "objective": "SECRET"});
         fs::write(store.cache().join("goal-1"), goal.to_string()).unwrap();
@@ -1883,21 +1921,25 @@ mod tests {
                 ("verification_failed", "r2"),
                 ("question", "r17"),
                 ("patch_review", "r1"),
-                ("agent_failed", "r19"),
                 ("orphaned", "r16"),
+                ("agent_failed", "r19"),
                 ("command_failed", "r15"),
                 ("interrupted", "r7"),
                 ("timed_out", "r6"),
                 ("command_failed", "r5"),
                 ("agent_failed", "r4"),
+                ("usage_reset", "r9"),
                 ("connection_lost", "r20"),
                 ("collection_partial", "r13"),
-                ("usage_reset", "r9"),
             ]
         );
         assert_eq!(total, all.len());
         let why = all.iter().find(|w| w.run.as_deref() == Some("r19"));
         assert_eq!(why.unwrap().why, Some(json!("quota_exhausted")));
+        // As old as what they tell: the records were written just now.
+        let at = |kind: &str| all.iter().find(|w| w.kind == kind).unwrap().at;
+        assert_eq!(at("connection_lost"), now - 7);
+        assert!(at("orphaned") >= now && at("usage_reset") >= now);
         let own = &known.owner(&repo, now).unwrap().id;
         assert!(
             all.iter()
@@ -1913,5 +1955,76 @@ mod tests {
         let rows = board(&store, &known, "/", Vec::new(), now);
         assert_eq!((rows.len(), rows[0].waiting), (2, 3));
         assert!(!serde_json::to_string(&rows).unwrap().contains("SECRET"));
+    }
+
+    #[test]
+    fn each_loss_of_a_connection_is_one_item() {
+        use machines::State::{Available, LoginRequired, Unknown, Unreachable};
+        let top = Top::new("lost");
+        let store = Store::open(&top.0.join("state")).unwrap();
+        let now = crate::now();
+        let known = registry(Vec::new());
+        let (task, cwd) = ("t".into(), top.0.display().to_string());
+        let mut run = RunRecord::new("m1".into(), Action::Remote, Mode::Write, task, cwd);
+        // It was seen last when it was asked for in vain, as whoever follows it notes that.
+        job("running", now + 5, &[])(&mut run);
+        (run.status, run.created_at) = (RunStatus::Running, now - DAY);
+        store.make_dir("m1").unwrap();
+        store.save(&run).unwrap();
+        let lost = || {
+            let all = inbox(&store, &known, now).0;
+            let all = all.iter().filter(|w| w.kind == "connection_lost");
+            all.map(|w| w.at).collect::<Vec<_>>()
+        };
+        let met = |state| machines::met(&store, "lab", state, None);
+        assert!(lost().is_empty());
+        // One that an OMS from before noted, without its beginning.
+        let old = json!({"at": now - 50, "state": "unreachable", "detail": null});
+        fs::write(store.machines().join("lab"), old.to_string()).unwrap();
+        assert_eq!(lost(), [now - 50]);
+        for state in [Unreachable, Unknown, LoginRequired] {
+            met(state);
+            assert_eq!(
+                lost(),
+                if state == Unknown {
+                    vec![]
+                } else {
+                    vec![now - 50]
+                }
+            );
+        }
+        met(Available);
+        assert!(lost().is_empty());
+        met(Unreachable);
+        assert!(lost()[0] >= now);
+        // One that was over before the job began.
+        job("running", now, &[])(&mut run);
+        run.remote.as_mut().unwrap().started_at = crate::now() + 1;
+        store.save(&run).unwrap();
+        assert!(lost().is_empty());
+    }
+
+    #[test]
+    fn a_run_that_ended_while_the_records_were_read_is_no_orphan() {
+        let top = Top::new("settled");
+        let store = Store::open(&top.0.join("state")).unwrap();
+        let mut run = RunRecord::new(
+            "r1".into(),
+            Action::Ask,
+            Mode::ReadOnly,
+            "t".into(),
+            "/".into(),
+        );
+        run.status = RunStatus::Running;
+        store.make_dir("r1").unwrap();
+        store.save(&run).unwrap();
+        let read = |run: &RunRecord| settled(&store, run.clone()).map(|run| run.status);
+        assert_eq!(read(&run), Some(RunStatus::Orphaned));
+        let mut ended = run.clone();
+        ended.status = RunStatus::Succeeded;
+        store.save(&ended).unwrap();
+        assert_eq!(read(&run), Some(RunStatus::Succeeded));
+        fs::remove_dir_all(store.dir("r1")).unwrap();
+        assert_eq!(read(&run), None);
     }
 }

@@ -3,10 +3,10 @@
 //! nothing is written, neither to the state of OMS nor to Git.
 use crate::{
     history::Entry,
-    patches::Patch,
+    patches::{Patch, Reader},
     store::Store,
     types::Result,
-    workspace::{self, PATCH, PLAIN_NAMES, git, git_with},
+    workspace::{PATCH, PLAIN_NAMES, alone, git_pour, git_with},
 };
 use serde::Deserialize;
 use std::{
@@ -54,16 +54,16 @@ pub fn all(store: &Store) -> Vec<Past> {
     lists.take(MOST).filter_map(read).collect()
 }
 
-/// Git would ask the server of a partial clone for what it lacks.
-const ALONE: [(&str, &str); 1] = [("GIT_NO_LAZY_FETCH", "1")];
-
 /// Notes which of them Git has cleaned up, as the repository at `root` has it.
 pub async fn look_up(root: &Path, entries: &mut [&mut Entry]) -> Result<()> {
+    if entries.is_empty() {
+        // There may be no repository to ask.
+        return Ok(());
+    }
     let names = entries.iter().flat_map(|e| [&e.before, &e.after]);
     let names: String = names.map(|tree| format!("{tree}\n")).collect();
-    let env = ALONE.map(|(name, value)| (name, Path::new(value)));
     let args = ["cat-file", "--batch-check"];
-    let found = git_with(root, &args, &env, names.into_bytes()).await?;
+    let found = git_with(root, &args, &alone(), names.into_bytes()).await?;
     let found: Vec<bool> = found.lines().map(|l| !l.ends_with(" missing")).collect();
     for (entry, trees) in entries.iter_mut().zip(found.chunks(2)) {
         entry.gone = trees.contains(&false);
@@ -73,21 +73,68 @@ pub async fn look_up(root: &Path, entries: &mut [&mut Entry]) -> Result<()> {
 
 /// What a change did to the files, with at most `limit` bytes of its text.
 pub async fn diff(root: &Path, change: &Entry, limit: usize) -> Result<Patch> {
-    let env = ALONE.map(|(name, value)| (name, Path::new(value)));
-    // Unlike `git diff` this looks at no file and no index. The counts come first, then an
-    // empty line, which no name can hold.
-    let how = ["diff-tree", "-r", "--no-renames", "--numstat", "--patch"];
+    // Unlike `git diff` this looks at no file and no index.
+    let how = ["diff-tree", "-r", "--no-renames", "--patch"];
     let trees = [&*change.before, &change.after];
     let args = [&PLAIN_NAMES[..], &how, &PATCH, &trees].concat();
-    let out = git(root, &args, &env).await?;
-    let (counts, text) = out.split_once("\n\n").unwrap_or((&out, ""));
-    let mut end = text.len();
-    if end > limit {
-        let line = text.as_bytes()[..limit].iter().rposition(|b| *b == b'\n');
-        end = line.map_or(0, |at| at + 1);
+    let mut seen = Reader::new(limit);
+    git_pour(root, &args, &alone(), |bytes| seen.push(bytes)).await?;
+    Ok(seen.done(Some(change.after.clone())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace;
+    use serde_json::json;
+    use std::process::Command;
+
+    #[tokio::test]
+    async fn a_change_is_read_to_its_limit_however_large_it_is() {
+        let dir = std::env::temp_dir().join(format!("oms-past-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tree = || {
+            let script = "git init -q; git add -A; git write-tree";
+            let mut sh = Command::new("sh");
+            let out = sh.args(["-ec", script]).current_dir(&dir).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        let mut change: Entry = serde_json::from_value(json!({"id": "c1", "at": 1,
+            "session": null, "label": "", "kind": "turn", "of": null, "before": tree(),
+            "after": "", "files": [], "total": 0, "left_out": []}))
+        .unwrap();
+        // One line that is too long for a helper's output, and more in all than that may have.
+        fs::write(dir.join("a"), "small\n").unwrap();
+        fs::write(dir.join("b"), "x".repeat(5 << 20)).unwrap();
+        let line = "y".repeat(99) + "\n";
+        fs::write(dir.join("c"), line.repeat(180_000)).unwrap();
+        fs::write(dir.join("d"), line.repeat(180_000)).unwrap();
+        change.after = tree();
+        let read = async |limit| diff(&dir, &change, limit).await.unwrap();
+        let whole = read(usize::MAX).await;
+        let few = read(6 << 20).await;
+        let none = read(64 << 10).await;
+        fs::remove_dir_all(&dir).unwrap();
+        let counts = |patch: &Patch| -> Vec<_> {
+            let of = |f: &workspace::Changed| (f.path.clone(), f.added, f.deleted);
+            patch.files.iter().map(of).collect()
+        };
+        let made = |name: &str, lines| (name.to_string(), Some(lines), Some(0));
+        let all = [
+            made("a", 1),
+            made("b", 1),
+            made("c", 180_000),
+            made("d", 180_000),
+        ];
+        for patch in [&whole, &few, &none] {
+            assert_eq!(counts(patch), all);
+            assert_eq!(patch.text.len() as u64 + patch.cut, whole.text.len() as u64);
+            assert!(whole.text.starts_with(&patch.text) && patch.text.ends_with('\n'));
+        }
+        assert_eq!(whole.cut, 0);
+        assert!(few.text.contains("+yyy") && few.text.len() > (6 << 20) - 200);
+        assert!(none.text.contains("+small\n") && !none.text.contains("+x"));
     }
-    let cut = (text.len() - end) as u64;
-    let files = workspace::numstat(counts).collect();
-    let tree = Some(change.after.clone());
-    Ok(Patch::of(files, text[..end].into(), cut, tree))
 }
