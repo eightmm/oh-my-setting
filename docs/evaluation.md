@@ -3953,13 +3953,28 @@ had ended and the Pi sessions were there. A new run was on an open page after 0.
 = 6). This shows that the parts work together and says nothing about how well a model chooses
 to delegate: it was told to.
 
+### A long run with real sessions
+
+For 75 minutes three Pi sessions with the local Qwen4 worked in three projects while a program asked
+for every page and followed two event streams (`docs/evidence/web-long-run.jsonl`, b625545d0). All 98
+messages from the page ran once. The program counted 97 answers as right; it read one too early.
+63,921 requests had no error, p50 0.8 ms, p95 7.3 ms, 50 ms at most. The server's memory went from
+17.1 to 18.5 MiB and stood still for the last 50 minutes, its open files from 21 to 15, and no process
+was left behind.
+
+Two Slurm jobs of eleven minutes on a real cluster (CPU, one after the other) ended with success. While
+the first ran, the main did two other tasks and did not ask about the job once. It got one notice at the
+end with the files fetched, and said nothing by itself until it was asked. The second went on after
+its Pi was closed. After a restart of the server the old login was refused and the sessions were
+there; after a SIGKILL of a core all three projects answered. One trial of each.
+
 ### Talking to Pi from the page
 
 Three Pi sessions in terminals of a private home, the local Qwen4, headless Chromium
-(`docs/evidence/web-chat-live.jsonl`, build @CHAT@). All @N@ checks passed. Words from the page and
+(`docs/evidence/web-chat-live.jsonl`, build 0a995de78). All 28 checks passed. Words from the page and
 words typed in the terminal went to the same session, and each saw the other's. Three orders that
 were sent at the same time stayed in their own projects. The answer was on the page while it was
-written, first after @FIRST@ s. Pi went on while the browser was closed, and a second browser of a
+written, first after 0.3 s. Pi went on while the browser was closed, and a second browser of a
 phone's size had all of it. The same message id sent five more times gave one run. Stop ended the
 turn and its command, not Pi. Twenty seconds of looking at three conversations asked the model
 nothing: a counter of the model server says so. New words are on the page after one to two
