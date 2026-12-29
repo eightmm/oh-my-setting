@@ -2203,7 +2203,7 @@ function panel(t, project = "p1", allowed = true) {
     if (state.down) throw new TypeError("no server");
     if (path === "/resources" || path === "/resources?project=p1") return { cpus: 8, load: [1, null, 3], memory_mib: 2048, available_mib: null };
     if (["type", "resize"].includes(sent.at(-1)?.action)) state.seq++;
-    return { pane: "%1", seq: state.seq, screen: state.screen, program: "shell", cols: 80, rows: 24, x: 1, y: 1 };
+    return { result: "ok", pane: "%1", seq: state.seq, screen: state.screen, program: "shell", cols: 80, rows: 24, x: 1, y: 1 };
   };
   sent = [];
   asked = [];
@@ -2246,6 +2246,9 @@ test("a terminal is opened only after a question; resize and key batches have di
   ]);
   assert.equal(sent[0].path, "/projects/p1/terminal");
   assert.equal(view.keys, "");
+  type("\x03"); type("next");
+  await view.read(); await view.read();
+  assert.deepEqual(sent.slice(-2).map((s) => s.data), ["\x03", "next"]);
   state.screen = "\x1b[6n";
   await view.read();
   assert.match(view.error, /Invalid terminal frame/);
@@ -2266,6 +2269,22 @@ test("an input without an answer is discarded and is not sent again", async (t) 
   press("Read the screen again");
   await until("read", () => !view.error);
   assert.deepEqual(sent.map((s) => s.action), ["open", "type", "view"]);
+});
+
+test("changing panels drops unsent keys and stale views cannot revive a revoked pane", async (t) => {
+  const { view, state, open, type } = panel(t);
+  await open();
+  type("discard");
+  view.show("agents");
+  assert.equal(view.keys, "");
+  state.slow = Promise.withResolvers();
+  view.show("terminal");
+  const reading = view.flight;
+  view.render("p1", false);
+  state.slow.resolve();
+  await reading;
+  assert.deepEqual([view.pane, view.frame, view.keys], [null, null, ""]);
+  assert.deepEqual(sent.map((s) => s.action), ["open", "view"]);
 });
 
 test("a panel asks nothing while hidden or closed, and close forgets the terminal", async (t) => {

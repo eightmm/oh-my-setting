@@ -75,7 +75,10 @@ export class Console {
 
   show(tab) {
     if (!this.open) document.addEventListener("visibilitychange", this.heard);
-    if (tab !== this.tab) this.unmount();
+    if (tab !== this.tab) {
+      this.unmount();
+      this.expanded = false;
+    }
     this.open = true;
     this.tab = tab;
     this.before = null;
@@ -109,11 +112,11 @@ export class Console {
 
   /// One request at a time. `send` is called when its turn has come.
   async request(send, took, failed) {
-    const epoch = this.epoch;
+    const { epoch, tab } = this;
     if (this.flight) await this.flight;
-    if (epoch !== this.epoch || this.flight) return;
+    if (epoch !== this.epoch || this.flight || tab !== this.tab || !visible()) return;
     clearTimeout(this.timer);
-    this.flight = Promise.resolve().then(() => epoch === this.epoch && document.visibilityState === "visible" ? send() : null).then((value) => [value], (error) => [null, error]);
+    this.flight = send().then((value) => [value], (error) => [null, error]);
     const [value, error] = await this.flight;
     this.flight = null;
     if (epoch === this.epoch) {
@@ -132,7 +135,7 @@ export class Console {
     import("./terminal.js").then(({ mount }) => {
       if (slot !== this.slot || !slot.isConnected) return;
       this.display = mount(slot, (data) => this.type(data), (cols, rows) => {
-        if (this.frame?.cols === cols && this.frame?.rows === rows) return;
+        if (this.frame?.cols === cols && this.frame?.rows === rows && !this.flight) { this.size = null; return; }
         this.size = { cols, rows };
         this.schedule();
       }, (message) => this.warn(message));
@@ -149,7 +152,7 @@ export class Console {
 
   type(data) {
     if (!data || !this.pane || this.error || this.busy || !this.allowed || !visible() || this.tab !== "terminal") return;
-    if (data.includes("\0") || bytes.encode(this.keys + data).length > 4096) return this.warn("Input too long or invalid. Unsent keys were discarded.");
+    if (data.length > 4096 || data.includes("\0") || bytes.encode(this.keys + data).length > 4096) return this.warn("Input too long or invalid. Unsent keys were discarded.");
     this.keys += data;
     this.idle = 0;
     if (this.keys === data) this.schedule();
@@ -170,29 +173,34 @@ export class Console {
       value = { action: "resize", pane, seq, ...this.size };
       this.size = null;
     } else if (!this.error && this.keys) {
-      value = { action: "type", pane, seq, data: this.keys };
-      this.keys = ""; // consumed even if the response never comes
+      // The PTY may flush the rest of the write after an interrupt. Keep later keys separate.
+      const end = this.keys.indexOf("\x03") + 1 || this.keys.length;
+      value = { action: "type", pane, seq, data: this.keys.slice(0, end) };
+      this.keys = this.keys.slice(end); // consumed even if the response never comes
     }
     const writing = value.action !== "view";
     const retry = this.error;
     return this.request(() => this.say(value), (reply) => {
-      if (this.tab !== "terminal") return;
       if (!validFrame(reply) || reply.program !== this.program) return this.warn("Invalid terminal frame.");
       if (!retry && reply.seq !== seq + Number(writing)) return this.warn("The terminal changed elsewhere. Check it before typing.");
       this.seq = reply.seq;
+      if (this.tab !== "terminal" || !visible()) return;
       this.frame = reply;
       const changed = this.display?.paint(reply);
       this.idle = changed || writing ? 0 : Math.min(17, this.idle + 1);
       if (retry) { this.error = null; this.draw(); this.display?.focus(); }
     }, (e) => {
-      if (e.status === 404) { this.forget(); this.warn("The terminal ended. Choose a program to start another."); }
+      if (e.status === 403 || e.status === 404) {
+        this.forget();
+        this.warn(e.status === 403 ? "Terminal access is no longer available." : "The terminal ended. Choose a program to start another.");
+      }
       else this.warn(`${e.message}. ${writing ? "Input may or may not have reached the terminal. " : ""}Check the screen before continuing.`);
     });
   }
 
   async say(value) {
     const reply = await post(`/projects/${encodeURIComponent(this.project)}/terminal`, value, { "X-OMS-Act": "1" });
-    if (!reply || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
+    if (!reply || reply.result !== "ok" || typeof reply.pane !== "string" || typeof reply.screen !== "string" || !Number.isSafeInteger(reply.seq)
         || (value.pane && value.pane !== reply.pane) || (value.program && value.program !== reply.program)) throw new Error("the answer of the server cannot be read");
     return reply;
   }
@@ -212,7 +220,7 @@ export class Console {
     this.forget();
     const epoch = this.epoch;
     this.busy = true;
-    this.draw();
+    this.draw(true);
     await this.request(() => this.say({ action: "open", program }), (reply) => {
       this.pane = reply.pane;
       this.seq = reply.seq;

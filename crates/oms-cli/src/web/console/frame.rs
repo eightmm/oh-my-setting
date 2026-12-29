@@ -15,13 +15,17 @@ const COLOURED: usize = 768 * 1024;
 /// `out` is a line of META, then as many lines of `capture-pane -ep` as the pane has rows,
 /// then `capture-pane -pJ`. All are of one tmux command list, so of one moment.
 pub fn frame(out: &str) -> Option<Value> {
-    let mut lines = out.split('\n');
-    let meta: Vec<_> = lines.next()?.split(',').collect();
+    let (header, captures) = out.split_once('\n')?;
+    let meta: Vec<_> = header.splitn(9, ',').collect();
     let [cols, rows, x, y, cursor, application, bracketed, alternate] = meta[..] else {
         return None;
     };
     let (cols, rows): (usize, usize) = (cols.parse().ok()?, rows.parse().ok()?);
     let (x, y): (usize, usize) = (x.parse().ok()?, y.parse().ok()?);
+    if !(1..=300).contains(&cols) || !(1..=100).contains(&rows) {
+        return None;
+    }
+    let mut lines = captures.splitn(rows + 1, '\n');
     let (mut shown, mut raw, mut acs, mut seen) = (String::new(), String::new(), false, 0);
     for line in lines.by_ref().take(rows) {
         if seen > 0 {
@@ -30,15 +34,15 @@ pub fn frame(out: &str) -> Option<Value> {
         sanitize(line, &mut acs, &mut shown, &mut raw);
         seen += 1;
     }
-    let joined = lines.collect::<Vec<_>>().join("\n");
-    let joined = joined.trim_end();
+    let joined = lines.next().unwrap_or_default().trim_end();
     let clean = scrub::foreign(joined, true);
     // Colour only when nothing was redacted, also not across a wrapped line, and the plain
     // capture accounts for every character of the coloured one.
     let safe = seen == rows
         && shown.len() <= COLOURED
         && clean == scrub::visible(joined, true)
-        && squash(&raw) == squash(joined);
+        && squash(&raw) == squash(joined)
+        && scrub::redact(&raw) == raw;
     let screen = if safe { shown + "\x1b[0m" } else { clean };
     Some(json!({
         "screen": screen,
@@ -173,6 +177,7 @@ mod tests {
         assert_eq!(got["screen"], "one two");
         assert_eq!(got["cursor"], false);
         assert_eq!(frame("20,2,0,0,1,0,0,0\nshort").unwrap()["cursor"], false);
+        assert!(frame("301,1,0,0,1,0,0,0\nwide\nwide").is_none());
         assert!(frame("no meta").is_none());
     }
 }

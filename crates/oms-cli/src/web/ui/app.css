@@ -734,6 +734,7 @@ main:has(.shell-panel) { max-width: none; }
 .tty-error { padding: 8px 12px; background: var(--sheet); color: #ffd186; }
 .term-view { flex: 1; min-height: 0; min-width: 0; margin: 9px; overflow: hidden; }
 .term-view .xterm { height: 100%; }
+.term-view .xterm .xterm-viewport { background-color: #111317; }
 .term-view textarea { padding: 0; min-height: 0; border: 0; }
 .console.shell-panel.expanded { position: fixed; inset: 0; z-index: 12; }
 @media (min-width: 1001px) and (max-width: 1200px) {
