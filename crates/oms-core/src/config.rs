@@ -608,6 +608,8 @@ pub struct Resources {
     /// The memory and task bounds apply per project.
     pub memory_high_mib: Option<u64>,
     pub memory_max_mib: Option<u64>,
+    /// 0 disables swap. Unset sends no swap setting.
+    pub memory_swap_max_mib: Option<u64>,
     pub tasks_max: Option<u32>,
 }
 
@@ -643,6 +645,12 @@ impl Resources {
             && high > max
         {
             return Err("resources.memory_high_mib: at most memory_max_mib".into());
+        }
+        if self
+            .memory_swap_max_mib
+            .is_some_and(|n| n.checked_mul(1 << 20).is_none())
+        {
+            return Err("resources.memory_swap_max_mib: its bytes must fit in 64 bits".into());
         }
         if self.tasks_max == Some(0) {
             return Err("resources.tasks_max: at least 1".into());
@@ -1381,8 +1389,17 @@ mod tests {
         let set = load("cpus = 2\nmemory_high_mib = 8\nmemory_max_mib = 8\ntasks_max = 1");
         let set = set.unwrap().resources.unwrap();
         assert_eq!((set.cpus, set.threads, set.tasks_max), (2, None, Some(1)));
+        assert_eq!(set.memory_swap_max_mib, None);
+        for mib in [0, 17592186044415_u64] {
+            let set = load(&format!("cpus = 2\nmemory_swap_max_mib = {mib}")).unwrap();
+            assert_eq!(set.resources.unwrap().memory_swap_max_mib, Some(mib));
+        }
         for (text, said) in [
             ("", "cpus"),
+            (
+                "cpus = 2\nmemory_swap_max_mib = 17592186044416",
+                "resources.memory_swap_max_mib",
+            ),
             ("cpus = 0", "resources.cpus"),
             ("cpus = 2\nproject_cpus = 0", "resources.project_cpus"),
             ("cpus = 2\nproject_cpus = 3", "resources.project_cpus"),

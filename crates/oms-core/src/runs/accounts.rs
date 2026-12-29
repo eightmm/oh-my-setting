@@ -124,6 +124,49 @@ impl Manager {
         cache::peek(&self.store, &cache::name("provider", &[&key]))
     }
 
+    /// An interactive CLI chooses its own model. Do not assume the cheapest route
+    /// will be used, or start it with an unconfirmed identity or a stale plan.
+    pub fn check_interactive(&self, id: &str, dir: &Path) -> Result<()> {
+        let refused = || {
+            Failure::new(
+                FailureKind::BillingBlocked,
+                format!("{id}: need a recent subscription reading; check `oms status` on the host"),
+            )
+        };
+        let (login, _) = self.login(id).ok_or_else(refused)?;
+        let project = Project::load(dir)?;
+        let reading = self
+            .saved_login(login)
+            .filter(|r| r.error.is_none())
+            .ok_or_else(refused)?;
+        let s = reading.value.ok_or_else(refused)?;
+        let age = crate::now().saturating_sub(s.checked_at);
+        if s.id != id
+            || s.provider != login.kind.id()
+            || s.auth != Auth::Ok
+            || !(0..=STATUS_TTL).contains(&age)
+            || s.standing_in()
+            || s.program.is_none()
+            || s.program != login.kind.find(&self.cfg)
+            || s.billing != Billing::Subscription
+            || s.models.is_empty()
+            || s.quota
+                .as_ref()
+                .is_none_or(|q| q.overage != Overage::Disabled)
+        {
+            return Err(refused());
+        }
+        for model in &s.models {
+            if project.denies(&s.provider, &model.id)
+                || billing::source(&s, model) != Billing::Subscription
+            {
+                return Err(refused());
+            }
+            billing::admit(&self.cfg, &s, model, false, None)?;
+        }
+        Ok(())
+    }
+
     /// The last state a session of this user read for a login, without asking its CLI.
     /// Without one only the program is known, and `checked_at` is 0.
     pub fn kept_status(&self, id: &str) -> Option<Status> {

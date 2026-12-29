@@ -15,7 +15,11 @@ use std::{
     time::Duration,
 };
 
+mod metrics;
+mod pressure;
 mod threads;
+pub use metrics::Snapshot;
+pub use pressure::host;
 pub(crate) use threads::hint;
 
 const POOL: &str = "omscompute.slice";
@@ -23,7 +27,7 @@ const SECOND: u64 = 1_000_000;
 
 /// Explicit opt-in for a shell, a build or an independent CLI. Without a user
 /// policy leave a fifth of available CPU time outside the shared budget.
-pub fn launch(args: Vec<OsString>, threads: Option<u16>) -> Failure {
+pub fn launch(args: Vec<OsString>, threads: Option<u16>, wait: Option<u16>) -> Failure {
     let run = || -> Result<()> {
         let (program, args) = args
             .split_first()
@@ -48,6 +52,7 @@ pub fn launch(args: Vec<OsString>, threads: Option<u16>) -> Failure {
                     threads: None,
                     memory_high_mib: None,
                     memory_max_mib: None,
+                    memory_swap_max_mib: None,
                     tasks_max: None,
                 }
             }
@@ -61,6 +66,19 @@ pub fn launch(args: Vec<OsString>, threads: Option<u16>) -> Failure {
             policy.threads = Some(n);
         }
         enter(&mut command, policy)?;
+        let _turn = if let Some(seconds) = wait {
+            let (guard, available) = pressure::admit(policy, seconds)?;
+            verify(
+                group()?
+                    .parent()
+                    .ok_or_else(|| Failure::invalid("missing project scope"))?,
+                policy,
+            )?;
+            threads::apply(&mut command, available);
+            Some(guard)
+        } else {
+            None
+        };
         Err(Failure::invalid(format!(
             "cannot start {}: {}",
             program.display(),
@@ -108,6 +126,22 @@ fn pool_path() -> Result<PathBuf> {
         ));
     }
     Ok(manager.join(POOL))
+}
+
+/// Read effective kernel limits and usage for a project's existing cgroup
+/// slice, without running external commands or creating slices.
+pub fn snapshot(dir: &Path) -> Result<Option<Snapshot>> {
+    let slice = project_name(dir)?;
+    let pool = match group().ok().and_then(|current| {
+        current
+            .ancestors()
+            .find(|p| p.ends_with(POOL))
+            .map(Path::to_path_buf)
+    }) {
+        Some(pool) => pool,
+        None => pool_path()?,
+    };
+    metrics::read(&pool, &pool.join(slice))
 }
 
 /// Diagnose incompatible settings before handing the terminal to tmux.
@@ -205,7 +239,7 @@ fn group() -> Result<PathBuf> {
     Ok(Path::new("/sys/fs/cgroup").join(path))
 }
 
-fn bounds(r: Resources) -> [(Option<u64>, &'static str, &'static str); 3] {
+fn bounds(r: Resources) -> [(Option<u64>, &'static str, &'static str); 4] {
     [
         (
             r.memory_high_mib.map(|n| n << 20),
@@ -213,6 +247,11 @@ fn bounds(r: Resources) -> [(Option<u64>, &'static str, &'static str); 3] {
             "memory.high",
         ),
         (r.memory_max_mib.map(|n| n << 20), "MemoryMax", "memory.max"),
+        (
+            r.memory_swap_max_mib.map(|n| n << 20),
+            "MemorySwapMax",
+            "memory.swap.max",
+        ),
         (r.tasks_max.map(u64::from), "TasksMax", "pids.max"),
     ]
 }
@@ -360,6 +399,33 @@ async fn join(r: Resources, project: &str) -> Result<()> {
         }
     }
     Err(Failure::invalid(why))
+}
+
+#[test]
+fn a_swap_cap_must_be_in_the_kernel() {
+    let pool = std::env::temp_dir().join(format!("oms-swap-{}", std::process::id()));
+    let project = pool.join("project.slice");
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(&pool).unwrap();
+    fs::create_dir(&project).unwrap();
+    for (file, text) in [
+        (pool.join("cpu.max"), "200000 100000"),
+        (project.join("cpu.max"), "max 100000"),
+        (project.join("cpu.weight"), "100"),
+    ] {
+        fs::write(file, text).unwrap();
+    }
+    let unset: Resources = toml::from_str("cpus = 2").unwrap();
+    let off: Resources = toml::from_str("cpus = 2\nmemory_swap_max_mib = 0").unwrap();
+    // No swap accounting: fine unless a cap was asked for.
+    assert!(verify(&project, unset).is_ok());
+    assert!(verify(&project, off).is_err());
+    for (text, without, with) in [("max", true, false), ("0", false, true)] {
+        fs::write(project.join("memory.swap.max"), text).unwrap();
+        assert_eq!(verify(&project, unset).is_ok(), without, "{text}");
+        assert_eq!(verify(&project, off).is_ok(), with, "{text}");
+    }
+    fs::remove_dir_all(pool).unwrap();
 }
 
 #[test]

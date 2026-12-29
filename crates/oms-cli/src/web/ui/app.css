@@ -92,11 +92,12 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .links a[aria-current] > .icon { color: var(--accent); }
 .links .badge, .projs .badge { margin-left: auto; }
 .projs { flex: 1; overflow-y: auto; min-height: 0; font-size: 13px; line-height: 18px; margin: 0 -4px; padding: 0 4px; }
-.projs > div { position: relative; border-radius: 9px; }
+.projs summary { padding: 5px 10px; color: var(--dim); }
+.projs div { position: relative; border-radius: 9px; }
 .projs > .here { background: var(--press); }
 .projs a[aria-current] { background: none; }
-.projs > div > a { padding: 5px 10px; }
-.projs > :has(> p) > a { align-items: start; padding-bottom: 20px; }
+.projs div > a { padding: 5px 10px; }
+.projs div:has(> p) > a { align-items: start; padding-bottom: 20px; }
 .projs p { position: absolute; left: 45px; bottom: 5px; display: flex; gap: 10px; font-size: 12px; line-height: 16px; }
 .projs p > a { padding: 0; border-radius: 4px; color: inherit; }
 .projs p > a:hover { background: none; text-decoration: underline; }
@@ -504,4 +505,23 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
 
 @media (prefers-reduced-motion: no-preference) {
   .links a, .projs a, a.row, button { transition: background-color .08s; }
+}
+
+/* A terminal and the resources beside a conversation */
+.with-console { display: grid; grid-template-columns: minmax(0, 1fr) minmax(320px, 44%); gap: 20px; align-items: start; }
+.with-console > * { min-width: 0; }
+.with-console > .talk { width: 100%; } /* its auto margins would else shrink it to its words */
+.console { position: sticky; top: 12px; display: flex; flex-direction: column; gap: 10px; max-height: calc(100dvh - 72px); overflow: auto; padding: 12px; background: var(--sheet); border: 1px solid var(--line); border-radius: 14px; }
+.console-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.console-head [aria-pressed="true"] { background: var(--mine); }
+.console-body { display: flex; flex-direction: column; gap: 10px; }
+.console-screen { height: 50dvh; min-height: 160px; overflow: auto; padding: 8px; background: var(--raise); border-radius: 8px; font-size: 12px; line-height: 16px; white-space: pre; }
+.console-send { display: flex; gap: 8px; }
+.console-send input { flex: 1; min-width: 0; font-family: var(--mono); }
+
+@media (max-width: 1000px) {
+  .with-console { display: block; }
+  /* Over the conversation, between the two bars; Close leads back. */
+  .console { position: fixed; inset: var(--bar) 0 var(--foot); z-index: 6; max-height: none; margin: 0; border: 0; border-radius: 0; }
+  .console-screen { height: 45dvh; }
 }
