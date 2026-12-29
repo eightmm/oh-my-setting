@@ -1,26 +1,29 @@
 // How much of each computer is in use: its processors, memory and GPUs, side by side.
-import { count, h, icon, known, some, when } from "./dom.js";
+import { count, h, icon, some, when } from "./dom.js";
 import { refresh, use } from "./api.js";
 import { Actions, ask, button } from "./act.js";
 import { CLOSED, empty, ill, line, part, reads, section, stands, to } from "./parts.js";
 
-const gb = (mb) => { const n = mb / 1024; return n < 10 ? n.toFixed(1) : count(Math.round(n)); };
 const share = (n, all) => (Number.isFinite(n) && all > 0 ? Math.min(100, Math.max(0, (100 * n) / all)) : null);
 
-/// One of them: how full it is, and in what numbers. What nobody knows has no bar.
+/// One of them: how full it is, and in what numbers. What nobody knows has no bar. Only memory
+/// that runs out is trouble.
 function meter(of, what, percent, words, title) {
-  const text = percent === null ? "unknown" : `${Math.round(percent)}%`;
   return h("span.window", { "data-key": what, title }, h("span.name", null, what),
-    percent === null ? h("span") : h("progress", { max: 100, value: percent, class: percent >= 95 ? "bad" : percent >= 85 ? "warn" : "", "aria-label": `${what} of ${of}, in use` }),
-    h("span.num", null, text), h("span.of", null, percent === null ? null : words));
+    percent === null ? h("span") : h("progress", { max: 100, value: percent, class: percent >= 95 && what === "Memory" ? "bad" : percent >= 90 ? "warn" : "", "aria-label": `${what} of ${of}, in use` }),
+    h("span.num", null, percent !== null && `${Math.round(percent)}%`), h("span.of", null, percent === null ? "unknown" : words));
 }
 /// From how much is free and all of it.
 const used = (of, what, pair, words) => {
   const [free, all] = pair ?? [];
-  if (all === 0) return h("span.window", { "data-key": what }, h("span.name", null, what), h("span"), h("span.num", null, "none"), h("span.of"));
+  if (all === 0) return h("span.window", { "data-key": what }, h("span.name", null, what), h("span"), h("span.num"), h("span.of", null, "none"));
   return meter(of, what, share(all - free, all), words(all - free, all));
 };
-const size = (n, all) => `${gb(n)} of ${gb(all)} GB`;
+const size = (n, all) => {
+  const [unit, by] = all >= 1024 * 1024 ? ["TB", 1024 * 1024] : ["GB", 1024];
+  const [a, b] = [n, all].map((mb) => (mb && mb / by < 10 ? (mb / by).toFixed(1) : String(Math.round(mb / by))));
+  return `${a} of ${b} ${unit}`;
+};
 
 /// Of a computer without a reading as this version makes it: what the last one said.
 const said = (m) => m.hardware || "OMS has not looked at it yet.";
@@ -37,7 +40,7 @@ function here() {
   const load = host?.load?.[0];
   const cards = gpu?.cards ?? [];
   return row("div.row.machine", { "data-key": "here" }, "This computer", h("span.meters", null,
-    meter(name, "CPU", share(load, host?.cpus), `load ${known(load)} of ${known(host?.cpus)}`),
+    meter(name, "CPU", share(load, host?.cpus), `${load?.toFixed(1)} of ${host?.cpus}`, "Programs that ran or waited in the last minute, of its processors"),
     meter(name, "Memory", share(host?.memory_mib - host?.available_mib, host?.memory_mib), size(host?.memory_mib - host?.available_mib, host?.memory_mib)),
     cards.map((c, i) => meter(name, cards.length > 1 ? `GPU ${i + 1}` : "GPU", share(c.busy_percent, 100), Number.isFinite(c.used_mb) && c.memory_mb > 0 ? size(c.used_mb, c.memory_mb) : c.usage, `${c.name}: ${c.usage}`))),
   [error && error.kind !== "network" && !host && h("span.off", null, `${error.message}.`), why && h("span.off", null, `GPU: ${why}.`),
@@ -45,9 +48,9 @@ function here() {
 }
 
 const machine = (m, told) => row("a.row.machine", { href: to.machine(m.name), "data-key": m.name }, m.name,
-  m.room ? h("span.meters", null, used(m.name, "CPU", m.room.cpus, (n, all) => `${count(n)} of ${count(all)}`),
+  m.room && Object.values(m.room).some(Boolean) ? h("span.meters", null, used(m.name, "CPU", m.room.cpus, (n, all) => `${count(n)} of ${count(all)}`),
     used(m.name, "Memory", m.room.memory_mb, size), used(m.name, "GPU", m.room.gpus, (n, all) => `${count(n)} of ${count(all)}`)) : h("span.what", null, said(m)),
-  [told, ill(m, false), m.state === "available" ? null : stands(m), m.looked_at && h("span.stands", null, "as of ", when(m.looked_at))]);
+  [told, ill(m, false), m.last?.state !== "available" && stands(m), m.looked_at && h("span.stands", null, "as of ", when(m.looked_at))]);
 
 export class Computers {
   constructor(draw) {

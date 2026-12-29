@@ -786,6 +786,9 @@ mod tests {
         let silent = both.replace("0/8/0/8", "N/A").replace('~', "\u{1f}");
         let silent = slurm::nodes(&silent).room;
         assert_eq!((silent.cpus, silent.memory_mb), (None, room.memory_mb));
+        let kept = both.replace("~mixed~", "~mixed-~").replace('~', "\u{1f}");
+        let kept = slurm::nodes(&kept).room;
+        assert_eq!((kept.cpus, kept.gpus), (Some((8, 12)), Some((0, 4))));
         let down = rows.lines().last().unwrap().replace('~', "\u{1f}");
         assert_eq!(slurm::nodes(&down).room, slurm::Room::default());
         let nodes = slurm::nodes(&rows.replace('~', "\u{1f}"));

@@ -424,7 +424,7 @@ esac
     ok("those that cannot be shown", /PID 4343\) does not answer/.test(await t.main()), await t.main());
     // The server learns of these from tmux, which it does not have here.
     if (!opt.socket) ok("and those without the extension", /old is not reachable from here/.test(await t.main()), await t.main());
-    await t.says(/in use\s+40 GB used[^]*87% busy/, "how the GPU is used");
+    await t.says(/This computer\s+CPU\s+\d+%[^]*Memory\s+\d+%[^]*GPU\s+87%\s+40 of 48 GB/, "how the GPU is used");
     const asks = new Pi({ id: "s-asks", pid: 4244, name: "a question", project_id: all.find((p) => p.root === two).id, directory: two, state: "asking", asks: { kind: "confirm", title: "Run it?" } });
     pis.push(asks);
     f.join(asks);

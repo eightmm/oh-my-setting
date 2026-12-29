@@ -69,8 +69,9 @@ function standing(d) {
   const [wait, asks, works] = [d.inbox_total, talks("asking"), d.counts.running + talks("working")];
   if (!wait && !asks && !works) return "Overview";
   // What Pi asks is not in the inbox, so it is not in that number.
-  const waits = [wait > 0 && some(wait, "decision"), asks > 0 && some(asks, "question")].filter(Boolean).join(" and ");
-  return [waits && h("span", null, `${waits} for you${works ? "," : ""}`), waits && works ? " " : "", works > 0 && h("span", null, `${count(works)} at work`)];
+  const parts = [wait > 0 && `${some(wait, "decision")}${asks ? " and" : " for you"}`, asks > 0 && `${some(asks, "question")} for you`, works > 0 && `${count(works)} at work`].filter(Boolean);
+  // Each part stays on one line.
+  return parts.map((text, i) => [i > 0 && " ", h("span", null, text, i < parts.length - 1 && !text.endsWith(" and") && ",")]);
 }
 
 /// A project that has something to say: its conversations, and what is going on in it.

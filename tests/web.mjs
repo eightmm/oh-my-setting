@@ -1834,24 +1834,25 @@ test("each computer shows how much of its processors, memory and GPUs is in use,
   const card = (more) => ({ name: "RTX 6000", usage: "in use, 40 GB used", busy_percent: 87, used_mb: 40_960, memory_mb: 49_152, ...more });
   host = { cpus: 20, load: [11.65, 1, 1], memory_mib: 131_072, available_mib: 87_040 };
   gpu = { state: "works", why: null, looked_at: 5, cards: [card()] };
-  assert.deepEqual(await open(/CPU58%.*GPU87%/), ["This computerCPU58%load 11.65 of 20Memory34%43 of 128 GBGPU87%40 of 48 GBRTX 6000"]);
+  assert.deepEqual(await open(/CPU58%.*GPU87%/), ["This computerCPU58%11.7 of 20Memory34%43 of 128 GBGPU87%40 of 48 GBRTX 6000"]);
   gpu = { ...gpu, why: "it broke", cards: [card(), card({ busy_percent: null, used_mb: null })] };
-  assert.match((await open(/GPU 2/))[0], /GPU 187%40 of 48 GBGPU 2unknownNot|GPU 2unknown.*GPU: Not read again: it broke\./);
+  assert.match((await open(/GPU 2/))[0], /GPU 187%40 of 48 GBGPU 2unknownGPU: Not read again: it broke\./);
   // More waits than there are processors: it is full, not more than that.
   host = { cpus: 4, load: [9, 1, 1], memory_mib: null, available_mib: null };
   gpu = { state: "fails", why: "no answer in 15 s", cards: [] };
-  assert.match((await open(/fails/))[0], /CPU100%load 9 of 4Memoryunknown.*GPU: nvidia-smi fails: no answer in 15 s\./);
+  assert.match((await open(/fails/))[0], /CPU100%9.0 of 4Memoryunknown.*GPU: nvidia-smi fails: no answer in 15 s\./);
   gpu = { state: "none", why: null, cards: [] };
   assert.doesNotMatch((await open(/CPU100%/))[0], /GPU/);
   gpu = { status: 503, error: { kind: "busy", message: "the GPUs did not answer in 18 s" } };
   assert.match((await open(/18 s/))[0], /GPU: the GPUs did not answer in 18 s\./);
 
   const lab = (name, room, more) => ({ name, state: "available", last: { at: 5, state: "available" }, hardware: "24 cores", looked_at: 5, off: [], room, ...more });
-  machines = [lab("hub", { cpus: [62, 128], memory_mb: [307_200, 512_000], gpus: [2, 24] }, { off: ["n4 is down"] }), lab("plain", { cpus: [8, 8], memory_mb: null, gpus: [0, 0] }),
+  machines = [lab("hub", { cpus: [62, 128], memory_mb: [307_200, 512_000], gpus: [2, 24] }, { off: ["n4 is down"] }), lab("plain", { cpus: [8, 8], memory_mb: null, gpus: [0, 0] }), lab("big", { cpus: null, memory_mb: [0, 4_194_304], gpus: null }),
     lab("old", null), lab("far", null, { state: "unreachable", last: { at: 5, state: "unreachable" }, hardware: null, looked_at: null }), lab("shut", null, { state: "disabled" })];
-  const [, hub, plain, old, far, ...none] = await open(/hub/);
+  const [, hub, plain, big, old, far, ...none] = await open(/hub/);
   assert.match(hub, /^hubCPU52%66 of 128Memory40%200 of 500 GBGPU92%22 of 24n4 is downas of /);
   assert.match(plain, /^plainCPU0%0 of 8MemoryunknownGPUnoneas of /);
+  assert.match(big, /^bigCPUunknownMemory100%4\.0 of 4\.0 TBGPUunknownas of /);
   assert.match(old, /^old24 coresas of /);
   assert.match(far, /^farOMS has not looked at it yet\.unreachable/);
   assert.deepEqual(none, []);
@@ -1862,11 +1863,11 @@ test("each computer shows how much of its processors, memory and GPUs is in use,
   read_only = false;
   await open(/hub/);
   button(show(), "Look at the machines now\u2026").onclick();
-  assert.match(dialog.textContent, /hub, plain, old, far, one after the other/);
+  assert.match(dialog.textContent, /hub, plain, big, old, far, one after the other/);
   assert.deepEqual(looks, []);
   button(dialog, "Look now").onclick();
-  await until("all were asked", () => looks.length === 4 && /No answer: timed out/.test(rows()[4]));
-  assert.deepEqual(looks, ["/machines/hub/look", "/machines/plain/look", "/machines/old/look", "/machines/far/look"]);
+  await until("all were asked", () => looks.length === 5 && /No answer: timed out/.test(rows()[5]));
+  assert.deepEqual(looks, ["/machines/hub/look", "/machines/plain/look", "/machines/big/look", "/machines/old/look", "/machines/far/look"]);
   view.close();
 });
 

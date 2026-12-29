@@ -832,15 +832,17 @@ pub fn nodes(text: &str) -> Nodes {
         let free_mb = memory
             .zip(number(allocated))
             .map(|(all, given)| all.saturating_sub(given));
-        if usable {
+        if up && serves {
+            // Nothing of one that Slurm keeps for a job to come is free.
+            let free = |n: u64| if usable { n } else { 0 };
             let gpus = cards(gres).zip(cards(used)).and_then(|(all, used)| {
                 let sum = |of: BTreeMap<_, u64>| of.into_values().try_fold(0, u64::checked_add);
                 let all = sum(all)?;
-                Some((all.saturating_sub(sum(used)?), all))
+                Some((free(all.saturating_sub(sum(used)?)), all))
             });
             let room = Room {
-                cpus: count(1).zip(count(3)),
-                memory_mb: free_mb.zip(memory),
+                cpus: count(1).map(free).zip(count(3)),
+                memory_mb: free_mb.map(free).zip(memory),
                 gpus,
             };
             whole.insert(node, room);
