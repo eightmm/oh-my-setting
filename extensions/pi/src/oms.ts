@@ -109,6 +109,8 @@ export default function oms(pi: ExtensionAPI): void {
 	const reports: ReturnType<typeof groupMessage>[] = [];
 	/** Whether a turn goes on. Not `isIdle`, which also says no while a compaction runs and no turn's end follows. */
 	let working = false;
+	/** The user stopped the turn in which these ended, before OMS had looked at all of them. */
+	let halted = false;
 	const owners = kept?.owners ?? new Map<string, string>();
 	const owner = (run: Run) => owners.get(run.id) ?? run.session;
 	const anchors = kept?.anchors ?? new Map<string, string>();
@@ -501,7 +503,7 @@ export default function oms(pi: ExtensionAPI): void {
 		void Promise.all(looks.values()).then(() => {
 			if (soon !== timer) return;
 			soon = undefined;
-			if (!working) flush();
+			if (!working) flush(false, halted);
 		});
 	}
 
@@ -517,7 +519,10 @@ export default function oms(pi: ExtensionAPI): void {
 		const report = reports.shift();
 		if (report) pi.sendMessage(report, { deliverAs: "steer", triggerTurn: true });
 	});
-	pi.on("agent_start", () => void (working = true));
+	pi.on("agent_start", () => {
+		working = true;
+		halted = false;
+	});
 
 	/** What no end of a step took: a turn that failed is followed by one that reads it, one the user stopped is not. */
 	function rest(stopped: boolean): void {
@@ -526,12 +531,15 @@ export default function oms(pi: ExtensionAPI): void {
 			else pi.sendMessage(report, { deliverAs: "steer", triggerTurn: true });
 		}
 		if (ready.size && !soon) flush(false, stopped);
+		// What OMS still looks at ended in this turn too.
+		halted = stopped && ready.size > 0;
 	}
 
 	/** A session that is being left gets them without a turn. */
 	function flush(leaving = false, stopped = false): void {
 		clearTimeout(soon);
 		soon = undefined;
+		halted = false;
 		const all = [...ready.values()].filter((run) => {
 			if (!offBranch(run.id)) return true;
 			forget(run.id);
