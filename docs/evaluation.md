@@ -3926,7 +3926,9 @@ and 5.7 to 9.2 MiB on `main` (median of 3 each). The binary grows from 15,032,51
 
 In headless Chromium 67 checks at the six sizes from 1920 x 1080 to 360 x 800, light and dark,
 found nothing wrong: every view, live output, a restart of the server, hostile text, and runs of
-fake providers. Not measured: another browser, a phone, and Tailscale Serve in between.
+fake providers. The same 67 checks passed in Firefox and in WebKit (Playwright 1.60,
+headless Linux builds, so not Safari itself). Not measured: a phone, and Tailscale Serve in between:
+Serve refused the web's Unix socket without root ("Serving a path or Unix socket requires root").
 
 ### Three projects with real sessions and workers
 
@@ -3950,12 +3952,29 @@ original, and then ended. In a second run the SSH connection of the timer's fetc
 at 103 and at 403 of 700 MB: the same look connected again and went on, and the file has the
 checksum of the original. A file that was damaged here afterwards was named and not
 overwritten; once moved away by hand it came again, alone, in 6 s. A command stopped from the
-page was gone there 1.3 s later. Not tried: a Slurm job, a requeue, a reboot, a power loss.
+page was gone there 1.3 s later. A Slurm job and a requeue follow below.
 
 On the same computer a rootless `tailscaled` runs with a socket of its own and no system
 daemon. With both named in `[network.tailscale]`, `oms machines --discover` listed the 8
 devices that the daemon's own CLI knows, and a path without a socket was named instead of
 asking another (`docs/evidence/remote-tailscale-user.jsonl`).
+
+### A real Slurm cluster, CPU only
+
+One small job at a time on a CPU partition, with limits of its own in a private configuration
+(`max_gpus = 0`, `max_jobs = 1`, `max_hours = 1`), build `918f1a748`. One trial each, so this shows
+that a path works and gives no rate ([records](evidence/remote-slurm-live.jsonl)).
+
+- Nobody waited: the timer fetched four files with equal checksums and ended itself.
+- The same request id sent twice, and an answer of `sbatch` that was lost on the way, each led to
+  one job.
+- Refused before any work: a time over the limit, a partition that is not allowed, a dataset version
+  that is not registered, and on the node a missing program and a missing GPU (exit 78).
+- A cancelled job was CANCELLED, and the second cancel was refused. Of a failed array only the failed
+  index ran again. A requeue in the middle was followed as the same run to its end.
+- A job sent without OMS was listed, its stop was refused, and it ended by itself.
+
+No GPU job was sent.
 
 ### A reserved GPU beside a model server
 

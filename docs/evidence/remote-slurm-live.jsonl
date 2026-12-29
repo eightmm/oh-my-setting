@@ -9,3 +9,4 @@
 {"series":"requeue while it ran","build":"918f1a748","sacct":["REQUEUED","COMPLETED"],"restarts":1,"seen_as":"the same run, PENDING (BeginTime)"}
 {"series":"answer to sbatch lost","build":"918f1a748","how":"one real connection whose whole answer was dropped","jobs":1,"same_id_again":"the same job","exit":0}
 {"series":"a job that is not of OMS","build":"918f1a748","listed":true,"stop":"refused","ended":"COMPLETED after its own 40 s"}
+{"series":"program missing on the node","build":"918f1a748","exit":78,"work_started":false}
