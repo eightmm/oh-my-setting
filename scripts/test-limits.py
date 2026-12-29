@@ -22,6 +22,8 @@ quota, period = map(int, (project / 'cpu.max').read_text().split())
 assert quota == 2 * period > 0
 for key, n in [('cpu.weight', 100), ('memory.high', 256 << 20), ('memory.max', 512 << 20), ('pids.max', 64)]:
     assert int((project / key).read_text()) == n, key
+if 'memory_swap_max_mib' in (Path(os.environ['XDG_CONFIG_HOME']) / 'oms/config.toml').read_text():
+    assert int((project / 'memory.swap.max').read_text()) == 0
 assert os.environ['CARGO_BUILD_JOBS'] == '2' and os.environ['RAYON_NUM_THREADS'] == '1'
 ids = [hashlib.sha256(bytes(p)).hexdigest()[:16] for p in (leaf, project, pool)]
 print(json.dumps([os.getpid(), ids, sys.argv[1:]]), flush=True)
@@ -29,10 +31,12 @@ sys.exit(42 if sys.stdin.read(1) == '' else 1)
 '''
 
 
-def check(oms, root):
+def check(oms, root, swap):
     cfg = root / 'cfg' / 'oms' / 'config.toml'
     cfg.parent.mkdir(parents=True)
     settings = '[resources]\ncpus=4\nproject_cpus=2\nthreads=2\nmemory_high_mib=256\nmemory_max_mib=512\ntasks_max=64\n'
+    if swap:
+        settings += 'memory_swap_max_mib=0\n'
     cfg.write_text(settings)
     env = dict(HOME=str(root), PATH='/usr/bin:/bin', XDG_CONFIG_HOME=str(root / 'cfg'),
                XDG_RUNTIME_DIR=os.environ['XDG_RUNTIME_DIR'], GIT_CONFIG_NOSYSTEM='1',
@@ -68,9 +72,16 @@ def check(oms, root):
         assert len(set(leaves)) == 4 and len(set(pools)) == 1
         assert projects[0] == projects[1] == projects[2] != projects[3]
         # Do not replace live limits or start outside the pool on a mismatch.
-        for setting, changed, key in [('cpus=4', 'cpus=3', 'cpu.max'), ('project_cpus=2', '', 'cpu.max'),
-                                      ('high_mib=256', 'high_mib=128', 'memory.high'),
-                                      ('memory_max_mib=512', '', 'memory.max'), ('tasks_max=64', '', 'pids.max')]:
+        conflicts = [('cpus=4', 'cpus=3', 'cpu.max'), ('project_cpus=2', '', 'cpu.max'),
+                     ('high_mib=256', 'high_mib=128', 'memory.high'),
+                     ('memory_max_mib=512', '', 'memory.max'), ('tasks_max=64', '', 'pids.max')]
+        if swap:
+            conflicts += [('swap_max_mib=0', 'swap_max_mib=1', 'memory.swap.max'),
+                          ('memory_swap_max_mib=0', '', 'memory.swap.max')]
+        else:
+            # Without swap accounting a requested cap must refuse the launch.
+            conflicts += [('tasks_max=64', 'tasks_max=64\nmemory_swap_max_mib=0', 'memory.swap.max')]
+        for setting, changed, key in conflicts:
             cfg.write_text(settings.replace(setting, changed))
             failed = sp.run([oms, 'limit', '--', '/usr/bin/touch', 'forbidden'], cwd=first,
                             env=env, stderr=sp.PIPE, timeout=12)
@@ -136,6 +147,8 @@ if __name__ == '__main__':
     if pool.exists():
         sys.exit('run this test without an active OMS pool')
     with tempfile.TemporaryDirectory() as tmp:
-        check(Path(sys.argv[1]).resolve(strict=True), Path(tmp))
+        swap = (pool.parent / 'memory.swap.max').is_file()
+        check(Path(sys.argv[1]).resolve(strict=True), Path(tmp), swap)
+    print('swap cap: checked' if swap else 'swap cap: no kernel support, checked refusal only')
     print('ok: pooled projects, worktrees, limits, conflicting settings, threads, PID, argv, status and fake Pi')
     print('Test slices remain. See docs/usage.md#limit-compute-use before resetting them.')

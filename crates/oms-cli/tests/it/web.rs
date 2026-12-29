@@ -17,6 +17,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod archive;
+mod console;
 mod talk;
 
 const STATE: &str = ".local/state/oms";
@@ -1295,6 +1297,7 @@ fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
     eventually("the archived one is left out", || {
         names("/overview") == ["Second"]
     });
+    assert!(web.read("/overview")["projects"][0]["idle_temporary"].is_null());
     assert_eq!(names("/projects"), ["Second"]);
     assert_eq!(names("/projects?all=1"), ["Second", "repo"]);
     let one = web.read(&format!("/projects/{ours}"));
@@ -2283,6 +2286,173 @@ fn an_action_needs_a_server_and_a_login_that_were_given_for_it() {
     web.cookie = first;
     let got = web.act("r1/verdict", &json!({"verdict": "accepted"}));
     assert_eq!(got.status, 200, "{}", got.body);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_terminal_needs_control_server_and_link_opt_in_and_ends_on_restart() {
+    let mut rig = Rig::new();
+    in_tailnet(&mut rig);
+    rig.env.clear();
+    let start = |args: &[&str]| {
+        let mut web = Web::with(&rig, &[&["--tailscale"], args].concat());
+        web.door = Some(rig.home.join(STATE).join("web/serve.sock"));
+        web
+    };
+    let overview = |web: &Web| {
+        let body = web.read("/overview");
+        (body["read_only"].clone(), body["terminal"].clone())
+    };
+    save(&store(&rig), &record(&rig, "r1", 5, RunStatus::Succeeded));
+    save(&store(&rig), &record(&rig, "r2", 5, RunStatus::Succeeded));
+
+    // --terminal requires --control on both serve and link.
+    assert_eq!(
+        refused(&rig, &["--port", "0", "--terminal"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        rig.cli(&["web", "link", "--terminal"]).status.code(),
+        Some(2)
+    );
+
+    // Default (read-only) server: record.terminal is false, overview.terminal is false.
+    let mut web = start(&[]);
+    let status = rig.json(&["web", "status"]);
+    assert_eq!(status["server"]["control"], false);
+    assert_eq!(status["server"]["terminal"], false);
+    web.log_in();
+    assert_eq!(overview(&web), (json!(true), json!(false)));
+    let out = rig.cli(&["web", "link", "--control", "--terminal"]);
+    assert_eq!(out.status.code(), Some(1));
+    drop(web);
+
+    // Control-only server: record.terminal is false, link --control --terminal is refused.
+    let mut web = start(&["--control"]);
+    let status = rig.json(&["web", "status"]);
+    assert_eq!(status["server"]["control"], true);
+    assert_eq!(status["server"]["terminal"], false);
+    let warning = "Warning: this grants a real shell as your user for up to 8 hours, and ends when the server restarts.\n";
+    assert!(!text(&rig.cli(&["web", "status"])).contains(warning));
+    let code_before = fs::read(rig.home.join(STATE).join("web/code")).ok();
+    let out = rig.cli(&["web", "link", "--control", "--terminal"]);
+    let denied = "oms: invalid_request: this server does not allow a terminal; start it with `oms web --control --terminal`\n";
+    assert_eq!((out.status.code(), text(&out).as_str()), (Some(1), denied));
+    assert_eq!(
+        fs::read(rig.home.join(STATE).join("web/code")).ok(),
+        code_before
+    );
+    web.log_in();
+    assert_eq!(overview(&web), (json!(false), json!(false)));
+    let legacy_cookie = web.cookie.clone();
+    drop(web);
+    // Simulate an old persisted login without terminal fields.
+    edit(&rig, "logins.json", |all| {
+        let obj = all[0].as_object_mut().unwrap();
+        obj.remove("terminal");
+        obj.remove("terminal_until");
+    });
+
+    // Non-JSON serve output warns explicitly about granting a real shell.
+    let mut child = rig
+        .command()
+        .args([
+            "web",
+            "--port",
+            "0",
+            "--tailscale",
+            "--control",
+            "--terminal",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut announced = String::new();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    while !announced.contains(warning) && out.read_line(&mut announced).unwrap() > 0 {}
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(announced.contains(warning), "{announced}");
+
+    // Server with --control --terminal.
+    let mut web = start(&["--control", "--terminal"]);
+    let status = rig.json(&["web", "status"]);
+    assert_eq!(status["server"]["control"], true);
+    assert_eq!(status["server"]["terminal"], true);
+    assert!(text(&rig.cli(&["web", "status"])).contains(warning));
+
+    // Old persisted control login does not inherit terminal.
+    web.cookie = legacy_cookie;
+    assert_eq!(overview(&web), (json!(false), json!(false)));
+
+    // Startup code carries both control and terminal, with <= 8h grant.
+    web.log_in();
+    assert_eq!(overview(&web), (json!(false), json!(true)));
+    let kept: Value = serde_json::from_str(&rig.read(&format!("{STATE}/web/logins.json"))).unwrap();
+    let latest = kept.as_array().unwrap().last().unwrap();
+    assert_eq!(latest["terminal"], true);
+    let left = latest["terminal_until"].as_i64().unwrap() - oms_core::now();
+    assert!((8 * 3600 - 5..=8 * 3600).contains(&left), "{left}");
+
+    // Plain link: read-only, no terminal, no warning.
+    let plain_text = text(&rig.cli(&["web", "link"]));
+    assert!(!plain_text.contains(warning), "{plain_text}");
+    let plain = rig.json(&["web", "link"]);
+    assert_eq!(
+        (&plain["control"], &plain["terminal"]),
+        (&json!(false), &json!(false))
+    );
+    web.code = plain["code"].as_str().unwrap().into();
+    web.log_in();
+    assert_eq!(overview(&web), (json!(true), json!(false)));
+
+    // Control-only link: does not inherit terminal, no terminal warning, control still works.
+    let ctrl_text = text(&rig.cli(&["web", "link", "--control"]));
+    assert!(!ctrl_text.contains(warning), "{ctrl_text}");
+    let ctrl = rig.json(&["web", "link", "--control"]);
+    assert_eq!(
+        (&ctrl["control"], &ctrl["terminal"]),
+        (&json!(true), &json!(false))
+    );
+    web.code = ctrl["code"].as_str().unwrap().into();
+    web.log_in();
+    assert_eq!(overview(&web), (json!(false), json!(false)));
+    assert_eq!(
+        web.act("r1/verdict", &json!({"verdict": "accepted"}))
+            .status,
+        200
+    );
+
+    // Control + terminal link: explicit warning, grants terminal.
+    let term_text = text(&rig.cli(&["web", "link", "--control", "--terminal"]));
+    assert!(term_text.contains(warning), "{term_text}");
+    let term = rig.json(&["web", "link", "--control", "--terminal"]);
+    assert_eq!(
+        (&term["control"], &term["terminal"]),
+        (&json!(true), &json!(true))
+    );
+    web.code = term["code"].as_str().unwrap().into();
+    web.log_in();
+    assert_eq!(overview(&web), (json!(false), json!(true)));
+    let term_cookie = web.cookie.clone();
+
+    // Server restart strips terminal on loaded sessions, while READ/CONTROL stay intact.
+    drop(web);
+    let mut web = start(&["--control", "--terminal"]);
+    web.cookie = term_cookie.clone();
+    assert_eq!(overview(&web), (json!(false), json!(false)));
+    assert_eq!(
+        web.act("r2/verdict", &json!({"verdict": "rejected"}))
+            .status,
+        200
+    );
+
+    // Server restart without --terminal also keeps terminal false.
+    drop(web);
+    let mut web = start(&["--control"]);
+    web.cookie = term_cookie;
+    assert_eq!(overview(&web), (json!(false), json!(false)));
 }
 
 /// Where nobody tells whose a connection to this computer is, only Tailscale's door acts.

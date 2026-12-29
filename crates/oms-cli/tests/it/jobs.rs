@@ -1716,6 +1716,9 @@ fn limit_refuses_what_it_cannot_launch() {
     refused(&["limit"], "PROGRAM");
     refused(&["limit", "--"], "PROGRAM");
     refused(&["limit", "--threads", "2"], "PROGRAM");
+    for wait in ["0", "3601"] {
+        refused(&["limit", "--wait", wait, "--", program], "--wait");
+    }
     refused(&["limit", "--", ""], "needs a program");
     refused(&["limit", program], "unexpected argument");
     for threads in ["0", "65536", "-1", "two", ""] {

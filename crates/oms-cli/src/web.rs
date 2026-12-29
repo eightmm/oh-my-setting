@@ -34,6 +34,7 @@ use tokio::{
 mod act;
 mod api;
 mod bench;
+mod console;
 mod files;
 mod front;
 mod http;
@@ -57,6 +58,8 @@ const DOWNLOADS: usize = 4;
 
 /// What else a login may do that was given for it.
 const WRITES: &str = "It can also write to your Pi sessions, which is as good as a shell of yours.";
+/// What a terminal login additionally grants.
+const TERMINAL: &str = "Warning: this grants a real shell as your user for up to 8 hours, and ends when the server restarts.";
 
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -81,6 +84,10 @@ pub struct Web {
     /// only reads.
     #[arg(long)]
     control: bool,
+    /// Also allow logins given for it to open a real shell as your user (up to 8 hours; ends when
+    /// the server restarts). Requires --control.
+    #[arg(long, requires = "control", conflicts_with = "open")]
+    terminal: bool,
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -93,6 +100,10 @@ enum Verb {
         /// shell of yours, stop runs, judge results, apply patches and look at machines.
         #[arg(long)]
         control: bool,
+        /// Whoever logs in with it also gets a real shell as your user (up to 8 hours; ends when
+        /// the server restarts). Requires --control.
+        #[arg(long, requires = "control")]
+        terminal: bool,
     },
     /// End it. Agents and commands go on.
     Stop,
@@ -119,6 +130,9 @@ struct Record {
     /// The client of Tailscale that serves for this server alone.
     #[serde(default)]
     front: Option<ProcessId>,
+    /// Whether logins that were given for it may open a real shell.
+    #[serde(default)]
+    terminal: bool,
 }
 
 fn https() -> u16 {
@@ -168,7 +182,9 @@ pub struct Server {
     tailnet_port: u16,
     pi: Option<pi::Served>,
     control: bool,
+    terminal: bool,
     acts: act::Acts,
+    consoles: console::Panes,
     manager: Arc<Manager>,
     board: snapshot::Board,
     tail: Arc<tail::Tail>,
@@ -205,7 +221,7 @@ pub async fn run(web: Web, json: bool) -> Result<ExitCode> {
     match web.what {
         None => serve(web, json).await,
         Some(Verb::Status) => status(json),
-        Some(Verb::Link { control }) => link(control, json),
+        Some(Verb::Link { control, terminal }) => link(control, terminal, json),
         Some(Verb::Stop) => stop().await,
     }
 }
@@ -240,6 +256,9 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
             "--control needs --tailscale on this system: nothing here tells whose a connection \
              to 127.0.0.1 is",
         ));
+    }
+    if web.terminal && !cfg!(target_os = "linux") {
+        return Err(Failure::invalid("web terminals need Linux and tmux"));
     }
     let manager = Manager::open(None)?;
     let dir = place()?;
@@ -288,6 +307,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         _ => None,
     };
     let forwarded = front.as_ref().map(|f| f.listener()).transpose()?;
+    let terminal = web.control && web.terminal;
     let mut record = Record {
         process: process::identify(std::process::id() as i32)
             .ok_or_else(|| Failure::invalid("this process cannot be told from others"))?,
@@ -302,6 +322,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         client: client(&asked),
         control: web.control,
         front: None,
+        terminal,
     };
     let generation = Arc::default();
     let tail = Arc::new(tail::Tail::new(Arc::clone(&generation))?);
@@ -313,7 +334,9 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         tailnet_port: record.tailnet_port,
         pi,
         control: web.control,
+        terminal,
         acts: act::Acts::new(&dir),
+        consoles: console::Panes::default(),
         board: snapshot::Board::start(manager.store.clone(), generation, move || pages.again()),
         tail,
         talk: talk::Talk::new(&paths.state),
@@ -329,7 +352,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         // Other accounts can read what the browser is started with. Only on Linux the code
         // in it is of no use to them.
         let told = web.open && cfg!(target_os = "linux");
-        let code = login::new_code(&dir, told, web.control)?;
+        let code = login::new_code(&dir, told, web.control, terminal)?;
         let write = |record: &Record| {
             let text = json!(record).to_string();
             write_atomic(&dir.join("server.json"), text.as_bytes())
@@ -353,7 +376,15 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         }
         write(&record)?;
         let served = client.is_some() || matches!(way, Some(front::Way::Stands(_)));
-        announce(&record, &code, told, web.control, Some(served), json);
+        announce(
+            &record,
+            &code,
+            told,
+            web.control,
+            terminal,
+            Some(served),
+            json,
+        );
         if record.tailscale.is_some() && !json {
             match client.is_some() {
                 true => say!("\nTailscale leads your devices to it for as long as it runs."),
@@ -486,6 +517,7 @@ fn announce(
     code: &str,
     local: bool,
     control: bool,
+    terminal: bool,
     served: Option<bool>,
     json: bool,
 ) {
@@ -497,7 +529,8 @@ fn announce(
         say!(
             "{}",
             json!({"pid": record.process.pid, "url": here, "tailnet_url": there,
-                "tailnet_served": served, "code": code, "control": control})
+                "tailnet_served": served, "code": code, "control": control,
+                "terminal": terminal})
         );
         return;
     }
@@ -514,6 +547,9 @@ fn announce(
     if control {
         say!("This login may also stop runs, judge results, apply patches and look at machines.");
         say!("{WRITES}");
+        if terminal {
+            say!("{TERMINAL}");
+        }
     } else {
         say!("It reads all that OMS shows, also what is said in your open Pi sessions.");
     }
@@ -574,6 +610,9 @@ fn status(json: bool) -> Result<ExitCode> {
                 "Logins given for it may stop runs, judge results, apply patches and look at machines."
             );
             say!("{WRITES}");
+            if r.terminal {
+                say!("{TERMINAL}");
+            }
         }
         if r.revision != oms_core::build().1 {
             say!("This command is of another revision; start `oms web` anew to use it there.");
@@ -587,16 +626,24 @@ fn status(json: bool) -> Result<ExitCode> {
     })
 }
 
-fn link(control: bool, json: bool) -> Result<ExitCode> {
+fn link(control: bool, terminal: bool, json: bool) -> Result<ExitCode> {
     let dir = place()?;
     let record = needed(&dir)?;
+    if terminal && !control {
+        return Err(Failure::invalid("--terminal requires --control"));
+    }
     if control && !record.control {
         return Err(Failure::invalid(
             "this server only reads; start it with `oms web --control`",
         ));
     }
-    let code = login::new_code(&dir, false, control)?;
-    announce(&record, &code, false, control, None, json);
+    if terminal && !record.terminal {
+        return Err(Failure::invalid(
+            "this server does not allow a terminal; start it with `oms web --control --terminal`",
+        ));
+    }
+    let code = login::new_code(&dir, false, control, terminal)?;
+    announce(&record, &code, false, control, terminal, None, json);
     Ok(ExitCode::SUCCESS)
 }
 

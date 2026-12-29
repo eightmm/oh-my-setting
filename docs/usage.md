@@ -240,6 +240,7 @@ systemd hierarchy, delegated controllers and transient scopes supporting
 ```bash
 oms limit [--threads N] -- PROGRAM [ARG ...]
 oms limit -- cargo test
+oms limit --wait 60 -- cargo test               # wait at most a minute for spare CPU
 oms limit -- pi                                  # plain Pi, foreground or background
 oms limit -- oms run --action review "Check the retry logic"
 ```
@@ -266,12 +267,17 @@ project_cpus = 8         # optional: at most 8 across all sessions of one projec
 threads = 4              # optional: default 4 or the smaller CPU limit
 memory_high_mib = 24576  # per project: throttle and reclaim above this
 memory_max_mib = 40960   # per project: hard limit
+memory_swap_max_mib = 0  # optional, per project: swap limit; 0 disables swap
 tasks_max = 1024         # per project: processes and threads
 ```
 
 Memory and task limits apply to **each project's sessions combined**, not to each
 session. Reaching the memory maximum can get processes killed (OOM); it does not
-cap swap. CPU limits are CPU time, not reserved cores or a bound on load average.
+cap swap. `memory_swap_max_mib` does, separately from the memory maximum. Without
+that key OMS sends no swap setting; as with the other limits, an existing project
+slice must then have no swap limit. With it, a system that cannot show the limit
+in `memory.swap.max` (for example, without cgroup swap accounting) refuses to
+start the program. CPU limits are CPU time, not reserved cores or a bound on load average.
 Projects have equal scheduling weights, **not guaranteed equal shares**. A project
 with many busy processes can consume more. Set `project_cpus` to cap it, or omit
 that key to let a single busy project use the whole pool. `--threads` cannot
@@ -305,6 +311,16 @@ shared budget as another session closes. To change slice limits, **first close
 all limited sessions and jobs**. Check `systemctl --user show omscompute.slice
 -p TasksCurrent` and only when empty and no new work is starting, run
 `systemctl --user stop omscompute.slice`. Stopping a busy slice kills its work.
+For a batch job you would rather delay than add to a busy host, use `oms limit
+--wait SECONDS -- PROGRAM` (1–3600). After entering the scope, competing starts
+in the same OMS state directory take turns sampling the pool and project CPU
+counters for 250 ms. A start needs at least half a CPU free in both budgets and
+host CPU pressure (`some avg10`) below 25%. The available CPU count, rounded to
+whole cores, further reduces the thread hints at launch. It does not change the
+quota or retune a running process. Missing measurements or timeout prevent the
+start. This is a bounded wait, not a persistent or FIFO job queue. There is no
+wait for normal interactive launches or `limit` without `--wait`.
+
 Remove `[resources]` to turn off automatic grouping for future sessions.
 
 This is not a security boundary. It does not limit GPUs or control remote

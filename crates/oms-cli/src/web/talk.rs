@@ -301,7 +301,7 @@ fn digits(text: &str, count: usize) -> bool {
 }
 
 /// The words of the user, if all of them can be seen: a hidden one could be anybody's.
-fn words(text: &str) -> Result<String, Refusal> {
+pub(super) fn words(text: &str) -> Result<String, Refusal> {
     let text = text.replace("\r\n", "\n");
     if text.len() > WORDS {
         return Err(Refusal::bad("the text is longer than 16 KiB"));
@@ -644,6 +644,21 @@ impl Talk {
                 None => return Ok(met.into_values().collect()),
             }
         }
+    }
+
+    /// For archiving: only the greetings, not a word of the conversations.
+    pub async fn in_project(&self, known: &Registry, id: &str) -> Result<bool, Refusal> {
+        let now = oms_core::now();
+        for met in self.look(Keep::All).await? {
+            if let Met::Open(said, _) = met
+                && known
+                    .owner(Path::new(&said.cwd), now)
+                    .is_some_and(|e| e.id == id)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// What was last said in each of these, by process. Only one in which something changed is

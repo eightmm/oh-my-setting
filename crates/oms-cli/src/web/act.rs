@@ -3,6 +3,7 @@
 //! run's record is the truth about it, and not the reply. Some are for no run: to look at a
 //! machine now, to open Pi in a project, and to write to a conversation in Pi, which is asked
 //! for it (see `talk`).
+use super::console;
 use super::{
     Server, api,
     http::{Refusal, Reply, told},
@@ -18,7 +19,7 @@ use hyper::{
 use oms_core::{
     config::{Config, Paths},
     history, machines,
-    projects::registry::{self, Presence},
+    projects::registry::{self, Change, Presence, Row},
     remote, scrub,
     store::Store,
     types::{Action, Failure, FailureKind, RunRecord, RunStatus, Verdict},
@@ -81,7 +82,11 @@ pub enum Verb {
     /// To a conversation, and the end of its turn.
     Send,
     Halt,
+    Terminal,
     Open,
+    /// Out of the list of projects, and back into it.
+    Archive,
+    Unarchive,
 }
 
 /// The action that a path below `/api/v1/` stands for, and the run, machine, project or
@@ -92,7 +97,14 @@ pub fn verb(path: &str) -> Option<(Verb, &str)> {
     }
     if let Some(rest) = path.strip_prefix("projects/") {
         let (id, verb) = rest.split_once('/')?;
-        return (verb == "open").then_some((Verb::Open, id));
+        let verb = match verb {
+            "terminal" => Verb::Terminal,
+            "open" => Verb::Open,
+            "archive" => Verb::Archive,
+            "unarchive" => Verb::Unarchive,
+            _ => return None,
+        };
+        return Some((verb, id));
     }
     if let Some(rest) = path.strip_prefix("sessions/") {
         return match rest.split_once('/')? {
@@ -123,7 +135,10 @@ enum Act {
     Tell(talk::Instruction),
     Send(talk::Message),
     Halt(talk::Turn),
+    Terminal(console::Action),
     Open,
+    /// Whether it is to be left out of the list.
+    Archive(bool),
 }
 
 #[derive(Deserialize)]
@@ -173,6 +188,13 @@ impl Verb {
             Self::Stop => parse(body, "{}").map(|Nothing {}| Act::Stop),
             Self::Look => parse(body, "{}").map(|Nothing {}| Act::Look),
             Self::Open => parse(body, "{}").map(|Nothing {}| Act::Open),
+            Self::Terminal => {
+                let action: console::Action = parse(body, "a terminal action")?;
+                action.check()?;
+                Ok(Act::Terminal(action))
+            }
+            Self::Archive => parse(body, "{}").map(|Nothing {}| Act::Archive(true)),
+            Self::Unarchive => parse(body, "{}").map(|Nothing {}| Act::Archive(false)),
             Self::Verdict => {
                 let form = "{\"verdict\": \"accepted\" or \"rejected\"}";
                 let said: Judged = parse(body, form)?;
@@ -229,6 +251,9 @@ impl Act {
             Self::Stop => json!({"act": "stop"}),
             Self::Look => json!({"act": "look"}),
             Self::Open => json!({"act": "open"}),
+            Self::Terminal(_) => json!({"act":"terminal"}),
+            Self::Archive(true) => json!({"act": "archive"}),
+            Self::Archive(false) => json!({"act": "unarchive"}),
             Self::Verdict(verdict) => json!({"act": "verdict", "verdict": verdict}),
             Self::Apply(apply) => {
                 let files = apply.files.as_ref().map(Vec::len);
@@ -253,6 +278,13 @@ pub async fn act(
     request: Request<Incoming>,
 ) -> Result<Reply, Refusal> {
     allowed(server, door, &known, request.headers())?;
+    if matches!(verb, Verb::Terminal) && !(server.terminal && known.terminal) {
+        return Err(Refusal::new(
+            StatusCode::FORBIDDEN,
+            "terminal_required",
+            "a separate terminal login is required",
+        ));
+    }
     let act = verb.read(&api::body(request, BODY).await?)?;
     let of = match act {
         Act::Look => {
@@ -271,26 +303,44 @@ pub async fn act(
             talk::known(id)?;
             "session"
         }
-        Act::Open => {
+        Act::Open | Act::Archive(_) | Act::Terminal(console::Action::Open { .. }) => {
             project::project(server, id).await?;
             "project"
         }
+        Act::Terminal(_)
+            if id.len() == 9
+                && id.starts_with('p')
+                && id[1..].bytes().all(|c| c.is_ascii_hexdigit()) =>
+        {
+            "project"
+        }
+        Act::Terminal(_) => return Err(Refusal::bad("expected a project id")),
         _ => {
             api::of_run(server, id, |_, _| Ok(Value::Null)).await?;
             "run"
         }
     };
-    let place = server.acts.begin()?;
+    let screen = matches!(act, Act::Terminal(console::Action::Screen { .. }));
+    let place = if screen {
+        server
+            .reads
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Refusal::busy("too many reads"))?
+    } else {
+        server.acts.begin()?
+    };
     let mut line = act.line();
-    line["login"] = known.name.into();
+    line["login"] = known.name.clone().into();
     line["door"] = json!(door);
     line[of] = id.into();
     let (server, id) = (server.clone(), id.to_string());
     let work = tokio::task::spawn_blocking(move || {
-        let run = || Handle::current().block_on(run(&server, &id, &act));
+        let run = || Handle::current().block_on(run(&server, &id, &act, &known.name));
         let done = match &act {
             // It changes nothing.
             Act::Apply(apply) if apply.dry_run => run(),
+            _ if screen => run(),
             _ => logged(&server, line, run),
         };
         // Held until the reply is on its way: the server does not end before.
@@ -412,7 +462,7 @@ fn logged(server: &Server, mut line: Value, run: impl FnOnce() -> Done) -> Done 
     line["at"] = oms_core::now().into();
     line["step"] = "ended".into();
     // Pi may repeat what it was sent, and nobody's words are kept here.
-    let talks = line["session"].is_string() || line["act"] == "tell";
+    let talks = line["session"].is_string() || line["act"] == "tell" || line["act"] == "terminal";
     match &done {
         Ok((_, body)) => line["result"] = body["result"].clone(),
         Err(e) => {
@@ -428,7 +478,7 @@ fn logged(server: &Server, mut line: Value, run: impl FnOnce() -> Done) -> Done 
         eprintln!("oms web: the action log could not be written: {e}");
     }
     // A conversation is no part of what the board shows.
-    if line["session"].is_null() {
+    if line["session"].is_null() && line["act"] != "terminal" {
         server.board.changed();
     }
     done
@@ -453,8 +503,9 @@ pub fn refused(e: Failure) -> Refusal {
     }
 }
 
-async fn run(server: &Server, id: &str, act: &Act) -> Done {
+async fn run(server: &Server, id: &str, act: &Act, login: &str) -> Done {
     match act {
+        Act::Terminal(request) => server.consoles.run(server, login, id, request).await,
         Act::Cancel => cancel(server, id),
         Act::Stop => stop(server, id).await,
         Act::Verdict(verdict) => judge(server, id, *verdict),
@@ -464,6 +515,7 @@ async fn run(server: &Server, id: &str, act: &Act) -> Done {
         Act::Send(what) => talk::send(server, id, what).await,
         Act::Halt(what) => talk::stop(server, id, what).await,
         Act::Open => open(server, id).await,
+        Act::Archive(yes) => archive(server, id, *yes).await,
     }
 }
 
@@ -526,17 +578,22 @@ async fn look(server: &Server, name: &str) -> Done {
     Ok((StatusCode::OK, body))
 }
 
-/// Opens Pi in a project, where OMS knows it to be, or says that it is open there.
-async fn open(server: &Server, id: &str) -> Done {
+pub(super) fn root(server: &Server, id: &str) -> Result<PathBuf, Refusal> {
     let known = registry::load(&server.manager.store).map_err(refused)?;
     let project = known.entries().find(|e| e.id == id);
     let project = project.ok_or_else(|| Refusal::missing(format!("unknown project `{id}`")))?;
     // Another one may be at its path by now.
-    let here = known.presence(project) == (Presence::Here, false);
+    let here = !project.archived && known.presence(project) == (Presence::Here, false);
     let root = project.root.clone().filter(|_| here).ok_or_else(|| {
         let why = "this project is not where OMS knows it, so nothing was opened";
         Refusal::new(StatusCode::CONFLICT, "refused", why)
     })?;
+    Ok(root)
+}
+
+/// Opens Pi in a project, where OMS knows it to be, or says that it is open there.
+async fn open(server: &Server, id: &str) -> Done {
+    let root = root(server, id)?;
     // A tmux that hangs takes this one place, and no more of those for all actions.
     let by = Instant::now() + OPEN;
     let place = timeout(OPEN, server.acts.open.clone().acquire_owned()).await;
@@ -557,6 +614,69 @@ async fn open(server: &Server, id: &str) -> Done {
     let (new, name) = done.map_err(refused)?;
     let result = if new { "opened" } else { "already" };
     Ok((StatusCode::OK, json!({"result": result, "terminal": name})))
+}
+
+/// Leaves a project out of the list or lists it again, as `oms projects archive` does: nothing
+/// is deleted or stopped. One that somebody is busy with is not left out.
+async fn archive(server: &Server, id: &str, yes: bool) -> Done {
+    let store = &server.manager.store;
+    let now = oms_core::now();
+    // As it is now: what the board shows may be old.
+    let sessions = session::sessions();
+    let known = registry::discover(store, &sessions, now).map_err(refused)?;
+    // By its id only: the core would also take a name or a directory.
+    let project = known.entries().find(|e| e.id == id);
+    let project = project.ok_or_else(|| Refusal::missing(format!("unknown project `{id}`")))?;
+    if project.archived == yes {
+        return Ok((StatusCode::OK, json!({"result": "already"})));
+    }
+    if yes {
+        let rows = registry::board(store, &known, "", sessions.clone(), now);
+        let row = rows
+            .iter()
+            .find(|r| r.id == id)
+            .ok_or_else(|| Refusal::missing("project no longer listed"))?;
+        let mut why = in_use(row);
+        if why.is_none() && server.consoles.active(id)? {
+            why = Some("a web terminal is open in it");
+        }
+        if why.is_none() && server.talk.in_project(&known, id).await? {
+            why = Some("Pi is open in it");
+        }
+        if let Some(why) = why {
+            let why = format!("{why}, so the project stays in the list");
+            return Err(Refusal::new(StatusCode::CONFLICT, "refused", why));
+        }
+    }
+    registry::change(
+        store,
+        &sessions,
+        id,
+        Path::new("/"),
+        Change::Archive(yes),
+        now,
+    )
+    .map_err(refused)?;
+    let result = if yes { "archived" } else { "restored" };
+    Ok((StatusCode::OK, json!({"result": result})))
+}
+
+/// Why a project is not to be left out of the list now.
+pub(super) fn in_use(row: &Row) -> Option<&'static str> {
+    if row.pinned {
+        return Some("it is pinned");
+    }
+    if row.waiting > 0 {
+        return Some("something in it waits for you");
+    }
+    let now = row.now.as_ref()?;
+    if !now.sessions.is_empty() {
+        return Some("a terminal session is open in it");
+    }
+    if now.counts.running + now.counts.waiting > 0 {
+        return Some("work in it is running or queued");
+    }
+    (now.goals.active > 0 || now.goals.paused > 0).then_some("a goal in it is active or paused")
 }
 
 /// Ends a run on another machine, which is asked for it: only this and a look connect anywhere.
