@@ -3,7 +3,7 @@
 import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import { HARMLESS } from "./changes.ts";
-import { accountSnapshot, type Core } from "./core.ts";
+import { accountSnapshot, type Core, lasting } from "./core.ts";
 import { allowed, describe, inspect, type Main } from "./main.ts";
 import { PUBLISHES } from "./jobs.ts";
 import { above, area, inTmux, type Look, mouseBack, mouseOn, Pane, place, tmuxColour } from "./pane.ts";
@@ -36,7 +36,7 @@ const RENEW = ": type /reload";
 /** The same for an agent; a few minutes, so that the pane still lists it. */
 const ENDED = 300;
 /** Commands after which there is something new on another computer. */
-const AFAR = /\boms(-v2)?\s+(on|attach)\s/;
+const AFAR = /\boms\s+(on|attach)\s/;
 /** New sizes often come in rows. */
 const RESIZE_MS = 100;
 /** Words that only say to go on. A separator must stand between two of them, so a long run of words cannot be split in many ways. */
@@ -53,7 +53,7 @@ export function goesOn(prompt: string): boolean {
 const BILLING: Partial<Record<Main["billing"], string>> = { verified_metered: "paid per use", unknown_billing: "billing unknown" };
 
 /** The pane outlives /new and /reload, for which Pi builds the extension anew. */
-const PANES = Symbol.for("oms-v2.pane");
+const PANES: unique symbol = lasting("pane") as never;
 const shelf = globalThis as { [PANES]?: Pane };
 
 export interface HudHost {

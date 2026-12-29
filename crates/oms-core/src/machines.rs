@@ -1593,7 +1593,7 @@ mod tests {
         };
         let lab = [lab];
         let running = record("running", "RUNNING");
-        let root = std::env::temp_dir().join(format!("oms-v2-lines-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-lines-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let words = |record: &Record, on: &[View]| row(&store, record, on).line;
         assert_eq!(

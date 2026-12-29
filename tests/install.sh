@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install, use, reinstall and uninstall in a private HOME next to a fake V1.
+# Install, use, reinstall and uninstall in a private HOME beside a command of another.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 root=$PWD
@@ -12,11 +12,11 @@ unset "${!XDG_@}" "${!OMS_@}" "${!PI_@}"
 export TMUX_TMPDIR=$home HOME=$home PATH="$home/.local/bin:$root/extensions/pi/node_modules/.bin:$PATH"
 
 mkdir -p "$home/.local/bin" "$home/.local/share/oms"
-echo v1 | tee "$home/.local/bin/oms" >"$home/.local/share/oms/data"
+echo other | tee "$home/.local/bin/oms" >"$home/.local/share/oms/data"
 binary=${CARGO_TARGET_DIR:-$root/target}/debug/oms
 refute scripts/install.sh --binary "$binary" >/dev/null 2>&1
 refute scripts/install.sh --uninstall >/dev/null 2>&1
-[ "$(cat "$home/.local/bin/oms")" = v1 ]
+[ "$(cat "$home/.local/bin/oms")" = other ]
 rm "$home/.local/bin/oms"
 out=$(PATH=/usr/bin:/bin scripts/install.sh --pi --binary "$binary" 2>&1) && exit 1
 grep -q -- '--pi needs pi on PATH' <<<"$out"
@@ -29,8 +29,7 @@ for _ in 1 2; do
     scripts/install.sh --pi --binary "$binary" >/dev/null
 done
 oms --version | grep -q '^oms 2\.'
-[ "$(oms --version)" = "$(oms-v2 --version)" ]
-[ "$home/.local/bin/oms-v2" -ef "$home/.local/bin/oms" ]
+[ "$(ls "$home/.local/bin")" = oms ]
 # Both halves say which commit they came from.
 revision=$(git rev-parse --short=12 HEAD) # and "+dirty" with uncommitted changes
 grep -qxE "$revision(\+dirty)?" "$home/.local/share/oms/pi/revision"
@@ -48,7 +47,7 @@ echo 'tmux = false' >"$home/.config/oms/config.toml"
 PATH=$home/stub:$PATH script -qec oms /dev/null </dev/null | grep -q "opened -e $home/.local/share/oms/pi"
 refute env PATH="$home/stub:$PATH" oms </dev/null >/dev/null 2>&1
 
-# A failed upgrade restores the old extension, command and alias.
+# A failed upgrade restores the old extension and command.
 mkdir "$home/refuse"
 printf '#!/bin/sh\nexit 6\n' >"$home/refuse/pi"
 chmod +x "$home/refuse/pi"
@@ -56,7 +55,7 @@ echo old >"$home/.local/share/oms/pi/marker"
 printf 'old\0' >>"$home/.local/bin/oms"
 refute env PATH="$home/refuse:$PATH" scripts/install.sh --pi --binary "$binary" >/dev/null 2>&1
 test -f "$home/.local/share/oms/pi/marker"
-test "$(stat -Lc %s "$home/.local/bin/oms-v2")" -eq "$(( $(stat -c %s "$binary") + 4 ))"
+test "$(stat -c %s "$home/.local/bin/oms")" -eq "$(( $(stat -c %s "$binary") + 4 ))"
 # Registration may fail after somebody changed the new files. Never roll
 # back over that change; keep the previous version available for recovery.
 (
@@ -69,8 +68,8 @@ test "$(stat -Lc %s "$home/.local/bin/oms-v2")" -eq "$(( $(stat -c %s "$binary")
 #!/bin/sh
 set -eu
 printf 'user edit\n' >"$2/src/oms.ts"
-rm "$HOME/.local/bin/oms-v2"
-ln -s elsewhere "$HOME/.local/bin/oms-v2"
+rm "$HOME/.local/bin/oms"
+ln -s elsewhere "$HOME/.local/bin/oms"
 exit 6
 PI
     chmod +x "$HOME/bin/pi"
@@ -78,7 +77,7 @@ PI
     out=$(PATH=$HOME/bin:$PATH scripts/install.sh --pi --binary "$binary" 2>&1) || rc=$?
     [ "$rc" = 6 ]
     grep -qx 'user edit' "$HOME/.local/share/oms/pi/src/oms.ts"
-    [ "$(readlink "$HOME/.local/bin/oms-v2")" = elsewhere ]
+    [ "$(readlink "$HOME/.local/bin/oms")" = elsewhere ]
     grep -qx old "$HOME"/.local/share/oms/pi.*.old/marker
     [ "$(stat -c %s "$HOME"/.local/bin/oms.*/previous)" -eq "$(( $(stat -c %s "$binary") + 4 ))" ]
     grep -Fq 'changed during registration' <<<"$out"
@@ -98,7 +97,7 @@ CARGO
     chmod +x "$HOME/bin/cargo"
     export binary PATH=$HOME/bin:$PATH
     with=$HOME/.local/bin/oms
-    printf '#!/bin/sh\necho "$*" >>"$HOME/asked"\nexit 0\n\0oms-v2 build 1 1\0' >"$with"
+    printf '#!/bin/sh\necho "$*" >>"$HOME/asked"\nexit 0\n\0oms build 1 1\0' >"$with"
     chmod +x "$with"
     refute scripts/install.sh --web --binary "$binary" >/dev/null 2>&1
     grep -q 'this build does not' < <(scripts/install.sh --dry-run --binary "$binary")
@@ -276,7 +275,7 @@ mkdir "$home/systemd"
 ln -s "$root/tests/fake/systemd.sh" "$home/systemd/systemctl"
 ln -s "$root/tests/fake/systemd.sh" "$home/systemd/systemd-run"
 : >"$home/timer.active"
-unit=$(PATH=$home/systemd:$PATH oms schedule | sed -n 's/.*"unit": "\(oms-v2-schedule-[0-9a-f]\{8\}\)".*/\1/p' | tail -n 1)
+unit=$(PATH=$home/systemd:$PATH oms schedule | sed -n 's/.*"unit": "\(oms-schedule-[0-9a-f]\{8\}\)".*/\1/p' | tail -n 1)
 [ -n "$unit" ]
 PATH=$home/systemd:$PATH scripts/install.sh --uninstall >/dev/null
 refute test -e "$home/timer.active"
@@ -296,12 +295,11 @@ scripts/install.sh --uninstall >/dev/null
 echo oms >"$profile/.oms-profile"
 scripts/install.sh --uninstall >/dev/null
 refute test -e "$profile"
-refute test -L "$home/.local/bin/oms-v2"
 refute test -e "$home/.local/bin/oms"
 refute test -e "$home/.local/share/oms/pi"
 refute grep -q '/oms/pi' "$settings"
 [ -d "$home/.local/state/oms/runs" ]
-[ "$(cat "$home/.local/share/oms/data")" = v1 ]
+[ "$(cat "$home/.local/share/oms/data")" = other ]
 
 # A package listed twice, by us and by the user. Pi replaces the first entry of a name and
 # removes them all, so it is not asked: both stay, in either order, with filters or without.
@@ -352,41 +350,69 @@ twice=$home/twice
     refute test -e "$owned"
 )
 
-# Upgrade with a pre-rename Pi registration and unrelated V1 config files.
-move=$home/upgrade
-(
-    export HOME=$move TMUX_TMPDIR=$move
-    bin=$move/.local/bin share=$move/.local/share state=$move/.local/state cfg=$move/.config
+# An installation of the old name gets the one name, also where links joined both. What runs
+# meanwhile keeps its paths until `rename.sh --clean`, which waits for it.
+move() (
+    export HOME=$home/$1 TMUX_TMPDIR=$home/$1
+    bin=$HOME/.local/bin share=$HOME/.local/share state=$HOME/.local/state cfg=$HOME/.config
     PATH=$bin:$root/extensions/pi/node_modules/.bin:$(dirname "$(command -v node)"):/usr/bin:/bin
-    mkdir -p "$bin" "$share/oms-v2/pi" "$state/oms-v2/runs" "$cfg/oms-v2" "$cfg/oms"
+    mkdir -p "$bin" "$share/oms-v2/pi" "$state/oms-v2/runs/r1" "$cfg/oms-v2" "$cfg/oms"
     cp "$binary" "$bin/oms-v2"
     cp -R extensions/pi/src extensions/pi/package.json "$share/oms-v2/pi/"
     sed -i 's/"oms-pi"/"oms-v2-pi"/' "$share/oms-v2/pi/package.json"
     echo old >"$share/oms-v2/pi/revision"
-    echo keep >"$state/oms-v2/runs/marker"
     echo other >"$cfg/oms/other"
     echo 'tmux = false' >"$cfg/oms-v2/config.toml"
+    echo notes >"$cfg/oms-v2/clusters.md"
+    if [ "$1" = linked ]; then
+        mv "$bin/oms-v2" "$bin/oms"
+        mkdir "$share/oms"
+        ln -s oms "$bin/oms-v2"
+        ln -s oms-v2 "$state/oms"
+        ln -s "$share/oms-v2/pi" "$share/oms/pi"
+        ln -s "$cfg/oms-v2/config.toml" "$cfg/oms/config.toml"
+        echo "{\"log\":\"$state/oms-v2/runs/r1/log\"}" >"$state/oms-v2/runs/r1/run.json"
+    else
+        # Two stores are never merged, and nothing moves.
+        mkdir "$state/oms"
+        refute scripts/install.sh --binary "$binary" >/dev/null 2>&1
+        refute test -e "$bin/oms"
+        test ! -L "$cfg/oms-v2"
+        rmdir "$state/oms"
+    fi
     pi install "$share/oms-v2/pi" >/dev/null
-    # A second store must neither shadow approvals nor be merged automatically.
-    mkdir "$state/oms"
-    refute scripts/install.sh --binary "$binary" >/dev/null 2>&1
-    refute "$binary" agents >/dev/null 2>&1
-    refute test -e "$bin/oms"
-    rmdir "$state/oms"
-    for _ in 1 2; do scripts/install.sh --pi --binary "$binary" >/dev/null; done
-    [ "$state/oms" -ef "$state/oms-v2" ]
-    [ "$cfg/oms/config.toml" -ef "$cfg/oms-v2/config.toml" ]
-    [ "$share/oms/pi" -ef "$share/oms-v2/pi" ]
-    node -e 'if (require(process.argv[1]).packages.length !== 1) process.exit(1)' "$move/.pi/agent/settings.json"
-    PATH=$home/stub:$PATH script -qec oms-v2 /dev/null </dev/null | grep -q "opened -e $share/oms-v2/pi"
-    scripts/install.sh --uninstall >/dev/null
-    refute test -L "$share/oms/pi"
-    refute test -e "$share/oms-v2/pi"
-    refute grep -q '/oms-v2/pi' "$move/.pi/agent/settings.json"
-    grep -qx keep "$state/oms/runs/marker"
-    grep -qx other "$cfg/oms/other"
-    grep -qx 'tmux = false' "$cfg/oms/config.toml"
+    tmux -L oms-v2 new-session -ds here "exec 3>>'$state/oms-v2/runs/r1/log'; sleep 60; echo"
+    before=$(find "$HOME" | sort)
+    grep -q "^Rename: mv" <<<"$(scripts/install.sh --dry-run --binary "$binary")"
+    [ "$(find "$HOME" | sort)" = "$before" ]
+    for _ in 1 2; do scripts/install.sh --binary "$binary" >/dev/null; done
+    for at in "$state/oms" "$share/oms" "$cfg/oms"; do
+        [ -d "$at" ] && [ ! -L "$at" ] && [ "$(readlink "$at-v2")" = oms ]
+    done
+    [ "$(cat "$cfg/oms/config.toml" "$cfg/oms/clusters.md" "$cfg/oms/other")" = $'tmux = false\nnotes\nother' ]
+    [ "$(ls "$bin")" = oms ]
+    node -e 'const p = require(process.argv[1]).packages; if (p.length !== 1 || !p[0].endsWith("/oms/pi")) process.exit(1)' "$HOME/.pi/agent/settings.json"
+    # The open session is found by its new name, and what it writes still arrives.
+    [ "$(tmux -L oms list-sessions -F '#{session_name}')" = here ]
+    [ "$(tmux -L oms-v2 list-sessions -F '#{session_name}')" = here ]
+    out=$(refute scripts/rename.sh --clean 2>&1)
+    grep -q "tmux -L oms-v2" <<<"$out"
+    tmux -L oms kill-server
+    # The link stays while Tailscale leads through it.
+    mkdir "$HOME/fake"
+    printf '#!/bin/sh\necho "|-- / proxy unix:%s-v2/web/serve.sock"\n' "$state/oms" >"$HOME/fake/tailscale"
+    chmod +x "$HOME/fake/tailscale"
+    until out=$(refute env PATH="$HOME/fake:$PATH" scripts/rename.sh --clean 2>&1) && grep -q "^  sudo tailscale serve .*$state/oms/web/serve.sock" <<<"$out"; do sleep 0.1; done
+    [ -L "$state/oms-v2" ]
+    rm -r "$HOME/fake"
+    until scripts/rename.sh --clean >/dev/null 2>&1; do sleep 0.1; done
+    [ "$1" = former ] || [ "$(cat "$state/oms/runs/r1/run.json")" = "{\"log\":\"$state/oms/runs/r1/log\"}" ]
+    refute grep -r oms-v2 "$HOME/.pi/agent/settings.json" "$state" "$cfg"
+    [ -z "$(find "$HOME" -name '*oms-v2*')" ]
+    scripts/rename.sh --clean | grep -q 'nothing has the old name'
 )
+move linked
+move former
 
 # Concurrent user edits to settings.json during a failed package install/upgrade
 # must never be overwritten by rollback or claimed as OMS-owned.

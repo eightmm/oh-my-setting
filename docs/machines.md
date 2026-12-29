@@ -13,7 +13,7 @@ In `~/.config/oms/config.toml`, any number of them:
 host = "lab"                      # what you would give to ssh; the name above when left out
 role = "slurm-login"              # workstation, development, slurm-login or compute
 scheduler = "slurm"
-root = "~"                        # OMS keeps its copies in ROOT/.oms-v2
+root = "~"                        # OMS keeps its copies in ROOT/.oms
 data = "~/data"                   # becomes $OMS_DATA of every command
 scratch = "/scratch/me"           # becomes $OMS_SCRATCH
 setup = "module load cuda"        # runs before every command, also Slurm's
@@ -138,7 +138,7 @@ minute another call does not connect again, `--refresh` does, and `oms machines
 age, and load, free memory and free GPUs as they were `then`; the command then ends with
 exit code 1. `fresh` in the JSON says which part still counts: hardware for a day, programs
 for 6 hours, room for 5 minutes, the rest for a minute. `oms machines` alone never connects.
-Inspection does not create `ROOT/.oms-v2`. A `missing` root reports the nearest existing
+Inspection does not create `ROOT/.oms`. A `missing` root reports the nearest existing
 parent's space when measurable; `uncreatable` means a file, link or permission blocks creation.
 A writable parent is not a guarantee of quota or future access.
 
@@ -180,8 +180,7 @@ ambiguous changes. It does not contact the machine or certify its current files.
 `oms --json machines` has them as `ended`, beside registrations and `running`; `oms --json machines lab`
 returns `facts` with one field for each thing above, and `description` with the lines of the text.
 
-A project keeps its code off some or all of them in `.oms.toml`. Denials in
-`.oms-v2.toml` also count:
+A project keeps its code off some or all of them in `.oms.toml`:
 `deny_machines = ["lab"]` or `["*"]`.
 
 ## Running something there
@@ -324,7 +323,7 @@ fetch it again, or explicitly give up recovery with `oms attach ID --forget`.
 
 What you delete after the output was read does not come back by itself; `attach ID --get PATTERN` fetches it.
 
-Each run gets a copy of the code (`ROOT/.oms-v2/NAME-…/trees`) for itself: one that a run has
+Each run gets a copy of the code (`ROOT/.oms/NAME-…/trees`) for itself: one that a run has
 not finished with, whose output was not read here yet, whose named results are not
 all here, or that holds a changed file or a new one Git does not ignore, is never given to another run. Otherwise a copy of the same commit is used again with what Git ignores, such as
 `target/` or `__pycache__`, so builds go on where they stopped; the code is sent only once, and
@@ -394,7 +393,7 @@ ends nothing, and asks no model. While a client follows a command, the timer lea
 
 ```bash
 oms schedule                              # `remote`: each run, when it is asked for next, or why not; `timer`: its unit
-systemctl --user list-timers 'oms-v2-*'   # the same from systemd
+systemctl --user list-timers 'oms-schedule-*'   # the same from systemd
 ```
 
 **A Pi session is told when a run that it started ends**, once and without asking a model to look: within
@@ -484,7 +483,8 @@ What to know about it:
 
 ## Slurm
 
-OMS was tried with Slurm 21.08, 23.11 and 24.11; before 20.02 `squeue` lacks a field it needs.
+OMS was tried with Slurm 19.05, 21.08, 23.11, 24.11 and 25.11. What a Slurm before 20.11 does not know, `--me` and separators of
+fields, OMS words another way for it; versions between 20.02 and 20.11 were not tried.
 
 A job is submitted on hold. OMS reads from `squeue` what Slurm made of all its options
 (`#SBATCH` lines too), compares it with `[machines.NAME.submit]`, and then releases it. One

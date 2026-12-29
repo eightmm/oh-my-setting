@@ -38,7 +38,6 @@ TEXT
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 bin=$HOME/.local/bin/oms
-alias_bin=$bin-v2
 xdg() { if [[ $1 = /* ]]; then echo "$1/oms"; else echo "$HOME/$2/oms"; fi; }
 share=$(xdg "${XDG_DATA_HOME-}" .local/share)
 state=$(xdg "${XDG_STATE_HOME-}" .local/state)
@@ -78,28 +77,15 @@ exists() { [ -e "$1" ] || [ -L "$1" ]; }
 conflict() { echo "not replacing $1; resolve the conflict before installing OMS" >&2; exit 1; }
 # The core embeds this NUL-delimited record for doctor. Never execute a file
 # discovered in PATH or the install location to find out who owns it.
-core() { [ -f "$1" ] && [ ! -L "$1" ] && LC_ALL=C grep -azEq '^oms-v2 build [^ ]+ [^ ]+$' "$1"; }
+core() { [ -f "$1" ] && [ ! -L "$1" ] && LC_ALL=C grep -azEq '^oms(-v2)? build [^ ]+ [^ ]+$' "$1"; }
 if exists "$bin" && ! core "$bin"; then conflict "$bin"; fi
-if exists "$alias_bin" && [ "$(readlink "$alias_bin" || :)" != oms ] && ! core "$alias_bin"; then conflict "$alias_bin"; fi
+if [ "$preview" = 1 ]; then "$root/scripts/rename.sh" --dry-run; else "$root/scripts/rename.sh"; fi
 pi_dir=$share/pi
-if exists "$share-v2/pi"; then pi_dir=$share-v2/pi; fi
 if exists "$pi_dir"; then
     [ ! -L "$pi_dir" ] && [ -f "$pi_dir/revision" ] && [ -f "$pi_dir/src/oms.ts" ] &&
         grep -Eq '"name"[[:space:]]*:[[:space:]]*"oms(-v2)?-pi"' "$pi_dir/package.json" || conflict "$pi_dir"
 fi
-# Old absolute paths remain valid, including worktree metadata, systemd unit
-# hashes and Pi's relative package entry. Refuse a split store before writing.
-check_pair() {
-    if exists "$2"; then
-        [ -e "$2" ] || conflict "$2"
-        if exists "$1" && ! [ "$1" -ef "$2" ]; then conflict "$1 and $2"; fi
-    fi
-}
-check_pair "$share/pi" "$share-v2/pi"
-check_pair "$state" "$state-v2"
-check_pair "$config/config.toml" "$config-v2/config.toml"
 owned=$state/packages # one line per source string this script added to Pi
-if [ -d "$state-v2" ]; then owned=$state-v2/packages; fi
 failed=0
 # Source strings in settings.json that name npm package $1 in any version, read
 # as Pi reads them. Exit 3 when the file is not valid JSON.
@@ -245,7 +231,7 @@ if [ "$uninstall" = 1 ]; then
         fi
     fi
     if [ "$preview" = 1 ]; then
-        printf 'Remove if installed %s\n' "$bin" "$alias_bin" "$pi_dir"
+        printf 'Remove if installed %s\n' "$bin" "$pi_dir"
         echo "$agent/settings.json would drop the OMS extension if Pi is available"
         echo "Stop the OMS user timer and \`oms web\` if present. Keep $config and $state"
         exit "$failed"
@@ -254,14 +240,12 @@ if [ "$uninstall" = 1 ]; then
         pi remove "$pi_dir" >/dev/null 2>&1 || true
     fi
     oms_bin=$bin
-    [ -x "$oms_bin" ] || oms_bin=$alias_bin
     if [ -x "$oms_bin" ] && command -v systemctl >/dev/null; then
-        unit=$("$oms_bin" schedule 2>/dev/null | sed -n 's/^[[:space:]]*"unit":[[:space:]]*"\(oms-v2-schedule-[0-9a-f]\{8\}\)".*/\1/p' | tail -n 1 || true)
+        unit=$("$oms_bin" schedule 2>/dev/null | sed -n 's/^[[:space:]]*"unit":[[:space:]]*"\(oms-schedule-[0-9a-f]\{8\}\)".*/\1/p' | tail -n 1 || true)
         [ -z "$unit" ] || systemctl --user stop "$unit.timer" >/dev/null 2>&1 || true
     fi
     if [ -x "$oms_bin" ]; then "$oms_bin" web stop >/dev/null 2>&1 || true; fi
-    rm -f "$bin" "$alias_bin"
-    if [ "$(readlink "$share/pi" || :)" = "$share-v2/pi" ]; then rm "$share/pi"; fi
+    rm -f "$bin"
     if [ -d "$pi_dir" ]; then
         old=$(mktemp -d "$pi_dir.XXXXXXXX")
         trap 'rm -rf "$old"' EXIT
@@ -271,7 +255,7 @@ if [ "$uninstall" = 1 ]; then
     # An option that is gone kept a Pi profile there, with a mark of this script.
     old=$share/subagents
     if [ -f "$old/.oms-profile" ] && [ ! -L "$old" ]; then rm -rf "$old"; fi
-    rmdir "$share" "$share-v2" 2>/dev/null || true
+    rmdir "$share" 2>/dev/null || true
     echo "Removed OMS. Kept, if present:"
     echo "  $config"
     echo "  $state"
@@ -294,15 +278,10 @@ if [ "$web" = 0 ] && [ -x "$bin" ] && "$bin" web --help >/dev/null 2>&1; then
 fi
 if [ "$preview" = 1 ]; then
     [ -z "$built" ] || core "$built" || { echo "not an OMS build: $built" >&2; exit 1; }
-    for dest in "$bin" "$alias_bin" "$pi_dir"; do
+    for dest in "$bin" "$pi_dir"; do
         if exists "$dest"; then echo "Update $dest"; else echo "Create $dest"; fi
     done
     echo "Keep configuration contents in $config/config.toml"
-    if [ -f "$config-v2/config.toml" ] && ! exists "$config/config.toml"; then
-        echo "Link $config/config.toml -> $config-v2/config.toml"
-    fi
-    if [ -d "$state-v2" ] && ! exists "$state"; then echo "Link $state -> $state-v2"; fi
-    if [ "$pi_dir" != "$share/pi" ] && ! exists "$share/pi"; then echo "Link $share/pi -> $pi_dir"; fi
     if [ "$register" = 1 ]; then echo "$agent/settings.json would register $pi_dir through Pi"; fi
     [ ${#ops[@]} = 0 ] || packages "${ops[@]}"
     exit "$failed"
@@ -315,12 +294,6 @@ if [ -z "$built" ]; then
 fi
 core "$built" || { echo "not an OMS build: $built" >&2; exit 1; }
 mkdir -p "$(dirname "$bin")" "$share"
-if [ -d "$state-v2" ] && ! exists "$state"; then ln -sT oms-v2 "$state"; fi
-if [ -f "$config-v2/config.toml" ] && ! exists "$config/config.toml"; then
-    if exists "$config"; then ln -sT "$config-v2/config.toml" "$config/config.toml"
-    else ln -sT oms-v2 "$config"; fi
-fi
-if [ "$pi_dir" != "$share/pi" ] && ! exists "$share/pi"; then ln -sT "$pi_dir" "$share/pi"; fi
 # Stage on each destination filesystem; don't follow a pre-existing .new link.
 stage=$(mktemp -d "$bin.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -328,7 +301,6 @@ bundle=$(mktemp -d "$pi_dir.XXXXXXXX")
 if exists "$bundle.old"; then rmdir "$bundle"; conflict "$bundle.old"; fi
 trap 'rm -rf "$stage" "$bundle"' EXIT
 install -m 755 "$built" "$stage/oms"
-ln -s oms "$stage/oms-v2"
 cp -R "$root/extensions/pi/package.json" "$root/extensions/pi/src" "$bundle/"
 # The commit of these files, which `oms doctor` and the extension compare with the core's.
 revision=unknown # also for a copy of the sources inside another repository
@@ -338,14 +310,13 @@ if [ "$(git -C "$root" rev-parse --show-toplevel 2>/dev/null)" = "$root" ]; then
     [ -z "$changed" ] || revision=$revision+dirty
 fi
 echo "$revision" >"$bundle/revision"
-# Preserve both old command names before replacing either. Pi owns settings.json.
+# Preserve the old command before replacing it. Pi owns settings.json.
 # Never snapshot its contents or overwrite a concurrent change to those settings.
 if exists "$bin"; then cp -a "$bin" "$stage/previous"; fi
-if exists "$alias_bin"; then cp -a "$alias_bin" "$stage/alias"; fi
 # Pi runs outside this script. Compare identities and change times of the
-# commands and staged extension, never following links or reading settings.
+# command and staged extension, never following links or reading settings.
 registration_files() {
-    LC_ALL=C find "$bin" "$alias_bin" "$pi_dir" -maxdepth 2 -printf '%D:%i:%C@:%s:%p\0' | sha256sum
+    LC_ALL=C find "$bin" "$pi_dir" -maxdepth 2 -printf '%D:%i:%C@:%s:%p\0' | sha256sum
 }
 registered_files=
 rollback() {
@@ -365,21 +336,16 @@ rollback() {
     elif ! exists "$bundle"; then
         mv -T "$pi_dir" "$bundle"
     fi
-    for dest in "$bin" "$alias_bin"; do
-        backup=$stage/previous
-        if [ "$dest" = "$alias_bin" ]; then backup=$stage/alias; fi
-        if exists "$backup"; then
-            mv -fT "$backup" "$dest" || { echo "Previous command kept at $backup" >&2; exit "$rc"; }
-        else
-            rm -f "$dest"
-        fi
-    done
+    if exists "$stage/previous"; then
+        mv -fT "$stage/previous" "$bin" || { echo "Previous command kept at $stage/previous" >&2; exit "$rc"; }
+    else
+        rm -f "$bin"
+    fi
     rm -rf "$stage" "$bundle"
     exit "$rc"
 }
 trap rollback EXIT
 mv -fT "$stage/oms" "$bin"
-mv -fT "$stage/oms-v2" "$alias_bin"
 if exists "$pi_dir"; then mv -T "$pi_dir" "$bundle.old"; fi
 mv -T "$bundle" "$pi_dir"
 if [ "$register" = 1 ]; then

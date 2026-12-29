@@ -13,7 +13,7 @@ const hasTmux = spawnSync("tmux", ["-V"]).status === 0;
 
 /** A tmux server of this test only, and an environment as if Pi ran in it. */
 async function inside(work: (tmux: (...args: string[]) => string, pane: string, dir: string) => Promise<void>, server = "t"): Promise<void> {
-	const dir = realpathSync(mkdtempSync(join(tmpdir(), "oms-v2-pane-")));
+	const dir = realpathSync(mkdtempSync(join(tmpdir(), "oms-pane-")));
 	const saved = { ...process.env };
 	const run = (...args: string[]) => execFileSync("tmux", ["-L", server, ...args], { env: { ...saved, TMUX_TMPDIR: dir, TMUX: "" }, encoding: "utf8" }).trim();
 	try {
@@ -132,13 +132,13 @@ test("on OMS's own tmux server the pane stands apart from Pi, and nothing else c
 		await last.open(BESIDE);
 		last.close();
 		await until("the hook is gone", () => !hook().includes("oms-hud"));
-	}, "oms-v2");
+	}, "oms");
 	// A server of the user's at another path is theirs, whatever its name.
 	await inside(async () => {
 		assert.equal(inTmux(), "ours");
-		process.env.TMUX = `/elsewhere/oms-v2,${process.env.TMUX?.split(",").slice(1).join(",")}`;
+		process.env.TMUX = `/elsewhere/oms,${process.env.TMUX?.split(",").slice(1).join(",")}`;
 		assert.equal(inTmux(), "theirs");
-	}, "oms-v2");
+	}, "oms");
 });
 
 test("the pane moves with the shape of the window without a new program", { skip: !hasTmux && "no tmux here" }, async () => {

@@ -7,7 +7,7 @@ import { Type } from "typebox";
 import { changes } from "./changes.ts";
 import { chat } from "./chat.ts";
 import { type Approval, Consent, denied, type SessionGuard } from "./consent.ts";
-import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, replaced } from "./core.ts";
+import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, replaced } from "./core.ts";
 import * as format from "./format.ts";
 import { Hub, TABS, type Revision, type Tab, terminals } from "./hub.ts";
 import { goals } from "./goal.ts";
@@ -67,9 +67,9 @@ function heightIn(args: string): HudHeight | undefined {
 	return rows >= 2 && rows <= 60 ? rows : undefined;
 }
 
-const KEPT = Symbol.for("oms-v2.kept");
+const KEPT: unique symbol = lasting("kept") as never;
 /** What the user switched, until Pi quits. Pi builds the extension anew for each session. */
-const CHOSEN = Symbol.for("oms-v2.chosen");
+const CHOSEN: unique symbol = lasting("chosen") as never;
 const shelf = globalThis as {
 	[KEPT]?: Kept;
 	[CHOSEN]?: { deferred?: Deferred[]; limited?: boolean; footer?: boolean; hud?: HudMode; height?: HudHeight; accounts?: Record<string, string>; approvals?: Map<string, Approval>; told?: Set<string> };
@@ -109,6 +109,8 @@ export default function oms(pi: ExtensionAPI): void {
 	const reports: ReturnType<typeof groupMessage>[] = [];
 	/** Whether a turn goes on. Not `isIdle`, which also says no while a compaction runs and no turn's end follows. */
 	let working = false;
+	/** When the user stopped the last turn, in seconds, until the next one. */
+	let halted = 0;
 	const owners = kept?.owners ?? new Map<string, string>();
 	const owner = (run: Run) => owners.get(run.id) ?? run.session;
 	const anchors = kept?.anchors ?? new Map<string, string>();
@@ -517,7 +519,10 @@ export default function oms(pi: ExtensionAPI): void {
 		const report = reports.shift();
 		if (report) pi.sendMessage(report, { deliverAs: "steer", triggerTurn: true });
 	});
-	pi.on("agent_start", () => void (working = true));
+	pi.on("agent_start", () => {
+		working = true;
+		halted = 0;
+	});
 
 	/** What no end of a step took: a turn that failed is followed by one that reads it, one the user stopped is not. */
 	function rest(stopped: boolean): void {
@@ -525,11 +530,12 @@ export default function oms(pi: ExtensionAPI): void {
 			if (stopped || goal.limited()) defer(context, report);
 			else pi.sendMessage(report, { deliverAs: "steer", triggerTurn: true });
 		}
-		if (ready.size && !soon) flush(false, stopped);
+		halted = stopped ? Date.now() / 1000 : 0;
+		if (ready.size && !soon) flush();
 	}
 
 	/** A session that is being left gets them without a turn. */
-	function flush(leaving = false, stopped = false): void {
+	function flush(leaving = false): void {
 		clearTimeout(soon);
 		soon = undefined;
 		const all = [...ready.values()].filter((run) => {
@@ -539,6 +545,8 @@ export default function oms(pi: ExtensionAPI): void {
 		});
 		ready.clear();
 		if (!all.length) return;
+		// Also of one that OMS heard of, or was still looking at, only after the turn it ended in.
+		const stopped = all.every((run) => (run.finished_at ?? Infinity) <= halted);
 		const result = message(all);
 		for (const run of all) forget(run.id);
 		if (!leaving && (stopped || goal.limited())) {

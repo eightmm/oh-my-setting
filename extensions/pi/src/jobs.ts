@@ -215,7 +215,7 @@ async function checks(event: ToolResultEvent, ctx: ExtensionContext, core: Core)
 	const command = String(event.input.command);
 	const [part] = event.content;
 	const said = part?.type === "text" ? part.text : "";
-	if (!PUSHES.test(command) || !ARRIVED.test(said) || /--dry-run|\boms(-v2)? ci\b/.test(command)) return undefined;
+	if (!PUSHES.test(command) || !ARRIVED.test(said) || /--dry-run|\boms ci\b/.test(command)) return undefined;
 	const { reading } = await core.call("github.status", { cwd: ctx.cwd });
 	// It may have gone somewhere else than this repository.
 	const { repo, pull } = reading?.value ?? {};

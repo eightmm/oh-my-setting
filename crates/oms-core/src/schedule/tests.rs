@@ -147,7 +147,7 @@ fn each_due_time_fires_once_and_a_missed_one_once_late() {
 
 #[test]
 fn immediate_approval_is_single_use_even_after_expiry_and_pruning() {
-    let root = std::env::temp_dir().join(format!("oms-v2-approve-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("oms-approve-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let store = Store::open(&root).unwrap();
     let client = Client::default();
@@ -185,7 +185,7 @@ fn immediate_approval_is_single_use_even_after_expiry_and_pruning() {
 
 #[test]
 fn two_cores_then_a_restart_never_replay_a_claimed_due_time() {
-    let root = std::env::temp_dir().join(format!("oms-v2-claim-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("oms-claim-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let now = utc("2026-07-01T12:00Z");
     let work = schedule(
@@ -244,7 +244,7 @@ fn recovering(_: &str) -> Result<Option<Going>> {
 
 #[test]
 fn a_run_is_gone_with_its_directory_and_not_for_a_record_that_cannot_be_read() {
-    let root = std::env::temp_dir().join(format!("oms-v2-known-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!("oms-known-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
     let store = Store::open(&root).unwrap();
     let id = store.new_id().unwrap();

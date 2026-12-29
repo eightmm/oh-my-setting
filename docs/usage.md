@@ -4,8 +4,7 @@
 
 ## Update or uninstall
 
-The installer also provides the legacy `oms-v2` alias. Moving from V1?
-Read [migration](migration.md) before updating an older checkout.
+Read [updating](migration.md) before you update an older checkout.
 
 From a clean checkout on `main`, run `git pull --ff-only` and then `scripts/install.sh --pi`
 (omit `--pi` for CLI-only use). Once running agents finish, use `/reload` in an
@@ -62,9 +61,9 @@ Its window has the size of the terminal you typed in last; with tmux 3.0, as in 
 20.04, that of the smallest one, a viewer's included. A Git worktree has one session:
 `oms` in any of its subdirectories joins it. Another worktree, a submodule or a
 directory outside Git has its own, and so does each account you open with
-`oms cli ACCOUNT`. The sessions run on a tmux server of OMS's own (`-L oms-v2`), so the
+`oms cli ACCOUNT`. The sessions run on a tmux server of OMS's own (`-L oms`), so the
 options OMS sets stay away from your tmux; a plain `tmux ls` does not list them, but
-`oms sessions` or `tmux -L oms-v2 ls` does.
+`oms sessions` or `tmux -L oms ls` does.
 
 To read your Pi sessions and look on from a browser or a phone, and to write to them, stop runs
 and decide on patches there if you allow it, there is [`oms web`](web.md).

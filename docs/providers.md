@@ -1241,9 +1241,7 @@ show each account's models from the core's one view (`models` of
 
 OMS uses `oms` under the XDG config, state and data directories (by default
 `~/.config/oms`, `~/.local/state/oms` and `~/.local/share/oms`). [Reservations](architecture.md#reservations)
-are always in `~/.local/state/oms-reserved`, whatever those variables say. The former
-`oms-v2` paths remain in use on [upgrades](migration.md). Separate stores
-are an error, not a choice between histories. Use `OMS_BIN` to select a
+are always in `~/.local/state/oms-reserved`, whatever those variables say. Use `OMS_BIN` to select a
 core in Pi.
 
 Unknown configuration keys stop startup. For example, the obsolete top-level
@@ -1314,8 +1312,7 @@ deep = ["neon"]
 exclude = ["argon", "orchestrator"]                 # never automatic, still usable by name
 ```
 
-A repository can only narrow this, in `.oms.toml`. Denials in `.oms-v2.toml`
-still apply, even if both files exist:
+A repository can only narrow this, in `.oms.toml`.
 
 ```toml
 deny_providers = ["agy", "kiro"]    # or one login of Pi: "pi/xai"

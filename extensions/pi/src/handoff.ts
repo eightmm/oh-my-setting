@@ -5,7 +5,7 @@
 import { defineTool, type ExtensionAPI, type ExtensionCommandContext, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import type { SessionGuard } from "./consent.ts";
-import type { Core } from "./core.ts";
+import { type Core, lasting } from "./core.ts";
 import * as format from "./format.ts";
 import { allowed, describe, inspect } from "./main.ts";
 import type { MainPolicy, Run } from "./protocol.ts";
@@ -49,7 +49,7 @@ interface Handed {
 	expected?: string;
 	finish?: () => Promise<void>;
 }
-const HANDED = Symbol.for("oms-v2.handed");
+const HANDED: unique symbol = lasting("handed") as never;
 const shelf = globalThis as { [HANDED]?: Handed };
 
 const name = (m: Pick<Model, "provider" | "id">): string => `${m.provider}/${m.id}`;

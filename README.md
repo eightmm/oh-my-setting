@@ -15,7 +15,7 @@ scripts/install.sh --pi
 oms doctor
 ```
 
-For **CLI only**, omit `--pi`. To preview the installation without changing anything, run `scripts/install.sh --dry-run --pi` first. Coming from V1? Read the [migration guide](docs/migration.md).
+For **CLI only**, omit `--pi`. To preview the installation without changing anything, run `scripts/install.sh --dry-run --pi` first. Updating an older one? Read [updating](docs/migration.md).
 
 ## Try it in a project
 

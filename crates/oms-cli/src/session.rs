@@ -330,7 +330,7 @@ pub fn open_at(dir: &Path) -> Result<(bool, String)> {
 /// A server of its own: options set here do not reach the user's sessions.
 fn tmux() -> Command {
     let mut tmux = Command::new("tmux");
-    tmux.args(["-L", "oms-v2"]);
+    tmux.args(["-L", "oms"]);
     tmux
 }
 
@@ -350,11 +350,12 @@ pub fn is_ours(socket: &Path) -> bool {
     let dir = Path::new(dir.as_deref().unwrap_or(OsStr::new("/tmp")));
     let ours = dir.join(format!("tmux-{}", rustix::process::getuid().as_raw()));
     let real = |p: &Path| std::fs::canonicalize(p).ok();
-    real(&ours.join("oms-v2")).is_some_and(|o| real(socket) == Some(o))
+    real(&ours.join("oms")).is_some_and(|o| real(socket) == Some(o))
 }
 
 fn in_our_tmux() -> bool {
-    std::env::var("TMUX").is_ok_and(|t| t.contains("/oms-v2,"))
+    let socket = std::env::var("TMUX").unwrap_or_default();
+    is_ours(Path::new(socket.split(',').next().unwrap_or_default()))
 }
 
 /// tmux gives each pane a systemd scope, and systemd ends a whole scope when the

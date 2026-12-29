@@ -383,8 +383,8 @@ fn doctor_compares_the_installed_revisions_with_every_running_core() {
     let mut rig = rigged();
     // A core of the build under test, which is not the installed file, in a pane of our tmux.
     let uid = rustix::process::getuid().as_raw();
-    rig.put(&format!("tmux-{uid}/oms-v2"), "");
-    let tmux = format!("{}/tmux-{uid}/oms-v2,1,0", rig.home.display());
+    rig.put(&format!("tmux-{uid}/oms"), "");
+    let tmux = format!("{}/tmux-{uid}/oms,1,0", rig.home.display());
     rig.env
         .extend([("TMUX".into(), tmux), ("TMUX_PANE".into(), "%7".into())]);
     let core = rig.serve();
@@ -463,7 +463,7 @@ esac"#,
     drop(core);
 
     // A core whose file was replaced since it started is older, whatever it says.
-    let file = rig.copy_of_oms("old/oms-v2");
+    let file = rig.copy_of_oms("old/oms");
     let env = rig.command();
     let env = env.get_envs().filter_map(|(k, v)| Some((k, v?)));
     let mut old = std::process::Command::new(&file);

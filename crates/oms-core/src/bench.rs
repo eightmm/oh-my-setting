@@ -296,7 +296,7 @@ pub fn settle(text: &str, metric: &str, exit: i32) -> (Option<(f64, String)>, i3
 }
 
 /// The mark of a non-finite number in a results file once it can be read.
-const NOT_FINITE: &str = "oms-v2 not finite: ";
+const NOT_FINITE: &str = "oms not finite: ";
 
 /// Conditions a results file may hold without being asked, and where; other places
 /// only with `--pick`, as a metric at the top may share a condition's name.

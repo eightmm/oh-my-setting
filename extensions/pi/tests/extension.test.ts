@@ -4,7 +4,7 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpat
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { Consent, PATIENCE } from "../src/consent.ts";
-import { Core, findCore, kept, replaced, stateRoot } from "../src/core.ts";
+import { Core, findCore, kept, lasting, replaced, stateRoot } from "../src/core.ts";
 import { group, HANDED, report } from "../src/format.ts";
 import { PLANS } from "../src/main.ts";
 import { memory } from "../src/memory.ts";
@@ -22,15 +22,22 @@ run("Pi honors the explicit core and finds an existing installation before PATH"
 	assert.equal(findCore(), "oms");
 	const bin = join(r.home, ".local/bin");
 	mkdirSync(bin, { recursive: true });
-	writeFileSync(join(bin, "oms-v2"), "");
-	assert.equal(findCore(), join(bin, "oms-v2"));
 	writeFileSync(join(bin, "oms"), "");
 	assert.equal(findCore(), join(bin, "oms"));
 	process.env.XDG_STATE_HOME = "relative";
 	assert.equal(stateRoot(), join(r.home, ".local/state/oms"));
 	process.env.XDG_STATE_HOME = r.home;
-	mkdirSync(join(r.home, "oms-v2"));
-	assert.equal(stateRoot(), join(r.home, "oms-v2"));
+	assert.equal(stateRoot(), join(r.home, "oms"));
+});
+
+test("what an extension of the former name left over /reload is taken over once", () => {
+	const all = globalThis as { [key: symbol]: unknown };
+	const former = Symbol.for("oms-v2.proof");
+	all[former] = "core";
+	assert.equal(all[lasting("proof")], "core");
+	assert.ok(!(former in all));
+	assert.equal(all[lasting("proof")], "core");
+	delete all[lasting("proof")];
 });
 
 test("the types agree with the shared protocol contract", () => {
@@ -704,7 +711,7 @@ run("a core of an older version only finishes its agents", async (r) => {
 	await r.tool("oms_agents", { action: "ask", task: "x FAKE=gate", provider: "claude", background: true });
 	await until("claude works", () => r.calls().length === 1);
 	// What a core kept by an older extension looks like: it never said its protocol.
-	const kept = Symbol.for("oms-v2.kept");
+	const kept = Symbol.for("oms.kept");
 	await r.replace("new", "session-2", () => {
 		const old = (globalThis as { [kept]?: { protocol?: number; core: object } })[kept];
 		delete old?.protocol;
@@ -1918,7 +1925,10 @@ run("news of the agents waits while a handoff is under way and comes after the b
 	await hand();
 	assert.equal(r.messages.length, 0);
 	await r.emit("agent_settled", { aborted: true });
-	await until("the result: the user stopped it, so this session hears of it", () => r.messages.length === 1);
+	await until("the result: the user stopped it, so this session hears of it", () => r.notes.some((n) => n.startsWith("You stopped the turn: ")));
+	assert.equal(r.messages.length, 0);
+	await r.emit("before_agent_start", { messageType: "user", prompt: "go on" });
+	assert.equal(r.messages.length, 1);
 	await hand();
 	r.ctx.sessionManager.getSessionFile = () => "/x/old.jsonl";
 	r.ctx.newSession = async () => ({ cancelled: true });

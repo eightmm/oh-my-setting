@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn a_failed_opening_journal_never_leaves_a_live_check_on_disk() {
-        let root = std::env::temp_dir().join(format!("oms-v2-first-log-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("oms-first-log-{}", std::process::id()));
         let store = Store::open(&root).unwrap();
         let id = store.new_id().unwrap();
         let mut run = RunRecord::new(

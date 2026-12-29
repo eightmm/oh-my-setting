@@ -4033,7 +4033,7 @@ fn a_machine_whose_files_hang_is_given_up() {
     waits.wait().unwrap();
     let kept = store(&rig).load(&other).unwrap();
     let place = serde_json::to_value(kept).unwrap()["remote"]["place"].take();
-    let at = format!("far/.oms-v2/{}/runs/{other}/exit", place.as_str().unwrap());
+    let at = format!("far/.oms/{}/runs/{other}/exit", place.as_str().unwrap());
     let made = std::process::Command::new("mkfifo")
         .arg(rig.home.join(&at))
         .status();
