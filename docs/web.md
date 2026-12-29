@@ -296,17 +296,18 @@ tests of both sides read it.
 | `tell` | gives a running worker of this session an instruction, once, as Pi's own tool does |
 
 A message has an id that the page makes. Pi keeps it with the message in the conversation, so the
-same id is not delivered twice, also after Pi or the web was started again. The id is not sent to
-a model. What became of a message:
+same id is not delivered twice, also after Pi or the web was started again. If another Pi process
+got the message first, Pi looks for the id in the file of the conversation too, and says `unknown`
+if it cannot read that file. The id is not sent to a model. What became of a message:
 
 | State | Means |
 |---|---|
 | `refused` | not taken, for the reason given |
 | `handed` | Pi has it, and it is not in the conversation yet |
 | `delivered`, `begun` | it is in the conversation; the model has begun to answer |
-| `returned` | Pi put it back into the terminal's input line |
+| `returned` | Pi put it back into the terminal's input line, and it is there |
 | `lost` | it will not arrive: Pi went on to another conversation or could not store it |
-| `unknown` | nobody can say; the page does not send it again by itself |
+| `unknown` | nobody can say, for example because another extension took or changed it; the page does not send it again by itself |
 
 Every request names the conversation. If another one is open by then, Pi answers `elsewhere` and
 does nothing. A request whose asker has gone before Pi read it is not carried out.
