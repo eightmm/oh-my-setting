@@ -461,7 +461,7 @@ export function talk(id, draw) {
       standing(),
       h("div", { "data-key": "why" },
         !gone() && row.asks && row.state === "asking" && note("warn", "Pi waits for an answer in its terminal: ", h("b", null, row.asks.title || row.asks.kind)),
-        !gone() && row.state === "asking" && MIRRORED.includes(row.asks?.kind) && [note("quiet", "pi-mobile can answer it too."), phone()],
+        !gone() && row.state === "asking" && MIRRORED.includes(row.asks?.kind) && [note("quiet", "It may be answered in pi-mobile too."), phone()],
         !gone() && row.state === "busy" && note("quiet", `Pi takes no message now: ${known(row.why)}.`),
         stopping && note(stopping.tone, stopping.text),
         !gone() && row.twice && note("warn", "Open in two Pi processes; close one to write from here."),

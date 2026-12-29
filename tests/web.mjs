@@ -1167,7 +1167,7 @@ test("a turn is stopped by its number, and a message waits for its end if the us
   state.session = { ...state.session, state: "asking", asks: { kind: "confirm", title: "Run it?" } };
   await look();
   assert.match(text(), /Pi waits for an answer in its terminal: Run it\?/);
-  await until("where else it can be answered", () => /pi-mobile can answer it too\..*lists all sessions/.test(text()));
+  await until("where else it can be answered", () => /may be answered in pi-mobile too\..*lists all sessions/.test(text()));
   state.session = { ...state.session, asks: { kind: "editor", title: "Write it" } };
   await look();
   assert.match(text(), /in its terminal: Write it/);
