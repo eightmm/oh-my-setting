@@ -395,6 +395,7 @@ fn discard(store: &Store, id: &str) -> Result<()> {
     // First the mark, so that a look under way does not write it again.
     std::fs::write(tombstone(store, id), "")?;
     recover::revoke(store, id);
+    recover::heard(store, id);
     let _turn = turn_of(store, id)?;
     // Drop the visible name in one step, before deleting any files.
     let (_stage, name) = staging(store)?;

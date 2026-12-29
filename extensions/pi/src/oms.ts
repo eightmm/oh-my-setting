@@ -20,7 +20,7 @@ import { handoff } from "./handoff.ts";
 import { meter } from "./usage.ts";
 import { memory } from "./memory.ts";
 import { type Deferred, deliveries, nextPrompt, ticket, waits } from "./notify.ts";
-import { schedules } from "./schedule.ts";
+import { schedules, TOGETHER_MS } from "./schedule.ts";
 import { bridge, later, status } from "./status.ts";
 
 /** A plain JSON Schema enum, which every model provider accepts. */
@@ -32,9 +32,6 @@ const requirementsSchema = Type.Optional(Type.Unsafe<RouteRequirements>({
 	type: "object",
 	description: `preference: ${ROUTE_PREFERENCES.join("|")}`,
 }));
-
-/** Runs that end within this time share a message, and so a model call. */
-const TOGETHER_MS = 400;
 
 /** One page of a report or transcript for the model. */
 const PAGE = 24_000;
@@ -996,6 +993,7 @@ export default function oms(pi: ExtensionAPI): void {
 			owners.set(run, to);
 			incoming.push(run);
 		},
+		take: (runs, ctx) => void scheduling.take(runs, ctx),
 	});
 
 	const goal = goals(pi, {
@@ -1214,7 +1212,7 @@ export default function oms(pi: ExtensionAPI): void {
 	const changesTool = changes(pi, core);
 	pi.registerTool({ ...teamTool, exposure: "deferred" });
 	const { tool: memoryTool } = memory(pi, core, sessionGuard, consent);
-	const scheduling = schedules(pi, core, () => stale, goal.limited, sessionGuard, consent);
+	const scheduling = schedules(pi, core, () => stale, goal.limited, () => passing.busy, sessionGuard, consent);
 
 	/** Whether the user has other computers; while that is unknown their tool stays findable. */
 	let machinesHere: boolean | undefined;

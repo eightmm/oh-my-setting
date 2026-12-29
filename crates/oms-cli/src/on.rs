@@ -84,7 +84,15 @@ pub async fn run(command: Command, json: bool) -> Result<ExitCode> {
                     } else {
                         format!("submitted to {machine} as job {job}")
                     };
-                    say!("{status}; `oms attach {}` waits for its end", record.id);
+                    let id = &record.id;
+                    if remote::tells(&store, id) {
+                        say!(
+                            "{status}; this Pi session is told of its end while it is open, or \
+                             once it is opened again; `oms attach {id}` shows its output"
+                        );
+                    } else {
+                        say!("{status}; `oms attach {id}` waits for its end");
+                    }
                     return Ok(ExitCode::SUCCESS);
                 }
             } else if record.live() {

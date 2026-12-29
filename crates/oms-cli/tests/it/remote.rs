@@ -2114,7 +2114,8 @@ fn a_run_whose_files_a_power_loss_emptied_is_lost_and_not_running() {
 #[test]
 fn whoever_follows_a_run_is_noted_before_the_run_is() {
     use std::os::unix::fs::PermissionsExt;
-    let rig = rig();
+    let mut rig = rig();
+    in_session(&mut rig, "s1");
     assert!(rig.cli(&["on", "lab", "--", "true"]).status.success());
     let state = rig.home.join(".local/state/oms");
     let mode = |mode| {
@@ -2124,7 +2125,8 @@ fn whoever_follows_a_run_is_noted_before_the_run_is() {
     let marks = || {
         let all = fs::read_dir(state.join("remote")).unwrap();
         let all = all.map(|f| f.unwrap().path());
-        all.filter(|f| f.extension().is_some_and(|e| e == "follow"))
+        let kind = |f: &std::path::PathBuf| f.extension().map(|e| e.to_owned());
+        all.filter(|f| kind(f).is_some_and(|e| e == "follow" || e == "tell"))
             .collect::<Vec<_>>()
     };
     // As when the power goes between the two.
@@ -2135,12 +2137,13 @@ fn whoever_follows_a_run_is_noted_before_the_run_is() {
     assert_eq!(rig.read("far/starts"), "");
     // A record may come yet, and after a minute none will.
     rig.cli(&["schedule"]);
-    let [mark] = &marks()[..] else {
-        panic!("{:?}", marks());
-    };
-    let file = fs::File::options().write(true).open(mark).unwrap();
+    // Which place follows it, and which session is told of its end.
+    assert_eq!(marks().len(), 2, "{:?}", marks());
     let old = std::time::SystemTime::now() - std::time::Duration::from_secs(61);
-    file.set_modified(old).unwrap();
+    for mark in marks() {
+        let file = fs::File::options().write(true).open(mark).unwrap();
+        file.set_modified(old).unwrap();
+    }
     rig.cli(&["schedule"]);
     assert!(marks().is_empty());
     // What a write left that was cut goes with a later start, one under way does not.
@@ -3803,9 +3806,154 @@ fn left(rig: &Rig, script: &str) -> String {
 }
 const GO: &str = "echo x >> ~/starts; until [ -e ~/go ]; do sleep 0.1; done";
 
+/// As if a Pi session ran every command from here on.
+fn in_session(rig: &mut Rig, session: &str) {
+    rig.env.push(("PI_SESSION_ID".into(), session.into()));
+    let file = format!("/sessions/{session}.jsonl");
+    rig.env.push(("PI_SESSION_FILE".into(), file));
+}
+/// What a core of that session tells it now of a remote run, if anything new.
+fn told(rig: &Rig, core: &mut crate::rig::Client, session: &str) -> Option<Value> {
+    core.notices.clear();
+    let here = json!({"session": session, "cwd": rig.repo});
+    core.call("schedule.list", here).unwrap();
+    core.drain(std::time::Duration::from_millis(700));
+    let mut all = core.notices.iter();
+    let one = all.find(|n| n["method"] == "schedule.fired")?;
+    assert!(
+        all.all(|n| n["method"] != "schedule.fired"),
+        "one at a time"
+    );
+    Some(one["params"].clone())
+}
+
+#[test]
+fn the_session_that_submitted_a_job_is_told_once_how_it_ended() {
+    let mut rig = rig();
+    cluster(&rig);
+    in_session(&mut rig, "s1");
+    let rig = rig;
+    let submit = |change: &dyn Fn(&mut std::process::Command)| {
+        let mut on = rig.command();
+        on.args(["on", "lab", "--submit", "--again", "--request-id"]);
+        let key = connections(&rig).to_string();
+        on.args([&key, "--", "--time=1:00:00", "job.sh"]);
+        change(&mut on);
+        let sent = on.output().unwrap();
+        assert!(sent.status.success(), "{sent:?}");
+        (id(&sent), out(&sent), on)
+    };
+    let mark = |id: &str| rig.home.join(format!(".local/state/oms/remote/{id}.tell"));
+    let see = |id: &str| {
+        eventually("a tick sees its end", || {
+            pause_over(&rig);
+            tick(&rig);
+            run(&rig, id)["status"] != "running"
+        })
+    };
+    let mut core = rig.serve();
+
+    // From a terminal, or in a session that Pi does not save, there is nobody to tell.
+    let same = |_: &mut std::process::Command| {};
+    let (first, text, _) = submit(&same);
+    assert!(
+        text.contains("this Pi session is told of its end"),
+        "{text}"
+    );
+    for name in ["PI_SESSION_ID", "PI_SESSION_FILE"] {
+        let (other, text, _) = submit(&|on| _ = on.env_remove(name));
+        assert!(text.contains("` waits for its end"), "{text}");
+        assert_eq!(
+            (mark(&first).exists(), mark(&other).exists()),
+            (true, false)
+        );
+    }
+    assert!(told(&rig, &mut core, "s1").is_none());
+    // Who waits elsewhere does not take the news away, nor who was killed as he waited.
+    let mut wait = rig.command();
+    wait.args(["attach", &first, "--every", "1"]);
+    let mut killed = wait.spawn().unwrap();
+    let queue = || run(&rig, &first)["remote"]["slurm"]["rows"][0]["reason"] == "Priority";
+    eventually("it waits", queue);
+    killed.kill().unwrap();
+    killed.wait().unwrap();
+    set(&rig, "101", 1, "COMPLETED");
+    let seen = wait.env_remove("PI_SESSION_ID").output().unwrap();
+    assert!(out(&seen).contains("COMPLETED"), "{seen:?}");
+    let news = told(&rig, &mut core, "s1").unwrap();
+    assert_eq!(
+        (&news["fire"]["run"], &news["fire"]["status"]),
+        (&json!(first), &json!("succeeded"))
+    );
+    assert_eq!(news["schedule"]["do"]["text"], "lab: --time=1:00:00 job.sh");
+    let read = json!({"id": first, "op": "delivered", "due": news["fire"]["due"]});
+    core.call("schedule.set", read).unwrap();
+    assert!(!mark(&first).exists());
+
+    // One that a client of this session saw end, or its repeated request, is no news.
+    let (second, _, mut again) = submit(&same);
+    let (third, ..) = submit(&same);
+    set(&rig, "104", 1, "COMPLETED");
+    set(&rig, "105", 1, "FAILED");
+    assert_eq!(
+        (mark(&second).exists(), mark(&third).exists()),
+        (true, true)
+    );
+    see(&second);
+    assert!(again.output().unwrap().status.success());
+    let seen = rig.cli(&["attach", &third]);
+    assert!(out(&seen).contains("FAILED"), "{seen:?}");
+    assert_eq!(
+        (mark(&second).exists(), mark(&third).exists()),
+        (false, false)
+    );
+    assert!(told(&rig, &mut core, "s1").is_none());
+
+    // A cancel that nobody here asked for is as unexpected as a failure.
+    let (by_admin, ..) = submit(&same);
+    set(&rig, "106", 1, "CANCELLED");
+    see(&by_admin);
+    let news = told(&rig, &mut core, "s1").unwrap();
+    assert_eq!(
+        (&news["fire"]["run"], &news["fire"]["status"]),
+        (&json!(by_admin), &json!("failed"))
+    );
+    assert_eq!(
+        news["fire"]["note"],
+        "CANCELLED, and OMS knows of no stop by its user"
+    );
+    let (by_user, ..) = submit(&same);
+    rig.cli(&["attach", &by_user, "--stop"]);
+    see(&by_user);
+    let news = told(&rig, &mut core, "s1").unwrap();
+    assert_eq!(
+        (&news["fire"]["run"], &news["fire"]["status"]),
+        (&json!(by_user), &json!("cancelled"))
+    );
+
+    // The session that goes on with the work is told instead.
+    let (taken, ..) = submit(&same);
+    let take = json!({"id": taken, "op": {"take": "s2"}});
+    core.call("schedule.set", take).unwrap();
+    set(&rig, "108", 1, "TIMEOUT");
+    see(&taken);
+    assert!(told(&rig, &mut core, "s1").is_none());
+    let news = told(&rig, &mut core, "s2").unwrap();
+    assert_eq!(
+        (&news["fire"]["run"], &news["fire"]["status"]),
+        (&json!(taken), &json!("failed"))
+    );
+    // Nor is anybody told of one that is given up.
+    assert!(mark(&taken).exists());
+    assert!(rig.cli(&["attach", &taken, "--forget"]).status.success());
+    assert!(!mark(&taken).exists());
+    assert!(rig.model_calls().is_empty());
+}
+
 #[test]
 fn a_run_settles_and_its_results_come_with_nobody_there() {
-    let rig = rig();
+    let mut rig = rig();
+    in_session(&mut rig, "s1");
     reports(&rig);
     let (mut on, id) = following(&rig, &format!("{GO}; {REPORT}"));
     let state = || run(&rig, &id)["status"].clone();
@@ -3849,6 +3997,12 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     // Its own client may be just fetching what it left, for a minute.
     assert_eq!(tick(&rig), 0);
     assert_eq!(timer(&rig), (1, true));
+    // Its session is told once they are here: only that one, by one core of the two.
+    let mark = rig.home.join(format!(".local/state/oms/remote/{id}.tell"));
+    let (mut second, mut first) = (rig.serve(), rig.serve());
+    assert!(told(&rig, &mut second, "s1").is_none());
+    assert!(told(&rig, &mut rig.serve(), "s2").is_none());
+    assert!(mark.exists());
     ended_ago(&rig, &id, 61);
     assert_eq!(tick(&rig), 1);
     let all = manifest(&rig, &id);
@@ -3860,6 +4014,22 @@ fn a_run_settles_and_its_results_come_with_nobody_there() {
     assert_eq!(file(&all, &path)["level"], "checksum");
     assert_eq!(came(&all, &path), "ok\n");
     assert_eq!(run(&rig, &id)["exit_code"], 0);
+    assert!(told(&rig, &mut first, "s1").is_none());
+    let next = told(&rig, &mut second, "s1").unwrap();
+    let (schedule, fire) = (&next["schedule"], &next["fire"]);
+    assert_eq!((&schedule["id"], &fire["run"]), (&json!(id), &json!(id)));
+    assert_eq!(fire["status"], "succeeded");
+    let note = fire["note"].as_str().unwrap();
+    assert!(note.starts_with("results: in "), "{note}");
+    assert!(told(&rig, &mut second, "s1").is_none(), "once");
+    // Pi died before it kept that, so the next one is told.
+    drop(second);
+    assert_eq!(told(&rig, &mut first, "s1"), Some(next.clone()));
+    let read = json!({"id": id, "op": "delivered", "due": fire["due"]});
+    first.call("schedule.set", read).unwrap();
+    drop(first);
+    assert!(told(&rig, &mut rig.serve(), "s1").is_none());
+    assert!(!mark.exists());
     // Nothing is left to do, so nothing stays behind.
     assert_eq!(timer(&rig), (1, false));
     assert_eq!(followed(&rig, &id), None);

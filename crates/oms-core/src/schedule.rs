@@ -9,7 +9,7 @@
 //! is never part of that work.
 
 use crate::{
-    blocking,
+    blocking, remote,
     runs::{Manager, Notice, lock},
     scrub,
     store::{Store, write_atomic},
@@ -582,7 +582,7 @@ pub fn add(store: &Store, mut schedule: Schedule, approved: bool) -> Result<Sche
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
     Pause,
@@ -590,6 +590,8 @@ pub enum Op {
     Cancel,
     /// The session has told its model of the fire due at `due`.
     Delivered,
+    /// This session goes on with the work of the one that started the remote run `id`.
+    Take(String),
 }
 
 #[derive(Debug, Deserialize)]
@@ -600,6 +602,41 @@ pub struct Change {
     pub due: Option<i64>,
     #[serde(default)]
     pub approved: bool,
+}
+
+/// The end of a remote run as its session is told of it: a fire of no schedule that the book
+/// holds, so it meets no limit, never expires and is in no list.
+fn end_of(store: &Store, r: &remote::Record, session: &str, cwd: &str) -> Schedule {
+    // The start does not change, so the end is told once.
+    let (due, at) = (r.started_at, r.seen_at);
+    let (status, note) = remote::ending(store, r);
+    let fire = Fire {
+        run: Some(r.id.clone()),
+        status: Some(status),
+        ..Fire::new(due, at, Outcome::Ended, note)
+    };
+    let line = r.command.lines().next().unwrap_or_default();
+    Schedule {
+        schema: SCHEMA,
+        id: r.id.clone(),
+        session: Some(session.into()),
+        cwd: cwd.into(),
+        when: When::AfterRun { run: r.id.clone() },
+        action: Do::Remind {
+            text: format!("{}: {}", r.machine, scrub::head(line, 200)),
+        },
+        until: None,
+        approved: false,
+        state: State::Done,
+        why: None,
+        created_at: due,
+        ended_at: Some(at),
+        next_due: None,
+        sample: None,
+        fires: 1,
+        history: vec![fire],
+        pending: vec![due],
+    }
 }
 
 /// Cancels a run that has not begun, also one whose owner died: the core that settles it
@@ -627,6 +664,16 @@ fn call_off(store: &Store, run: &str) -> std::result::Result<(), String> {
 /// Changes one schedule. A cancel that the book holds is still an error if a run that may
 /// not have begun could not be told: it names that run, which needs a cancel of its own.
 pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Schedule> {
+    // The book holds nothing of a remote run.
+    let ended = ch.op == Op::Delivered && ch.id.starts_with('m');
+    if ended || matches!(ch.op, Op::Take(_)) {
+        let record = remote::load(store, &ch.id)?;
+        match &ch.op {
+            Op::Take(session) => remote::pass_on(store, &ch.id, session)?,
+            _ => remote::heard(store, &ch.id),
+        }
+        return Ok(end_of(store, &record, "", ""));
+    }
     let mut left = Vec::new();
     let s = change(store, |all| {
         let s = all
@@ -637,7 +684,7 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
         let wrong = |what: &str| {
             Failure::invalid(format!("{} is {state:?}, so it cannot {what}", s.id).to_lowercase())
         };
-        match ch.op {
+        match &ch.op {
             Op::Pause if state == State::Active => s.state = State::Paused,
             Op::Pause => return Err(wrong("pause")),
             Op::Resume if state == State::Paused => {
@@ -681,6 +728,7 @@ pub fn update(store: &Store, ch: &Change, now: i64, offset: Offset) -> Result<Sc
                     .ok_or_else(|| Failure::invalid("delivered needs due"))?;
                 s.pending.retain(|d| *d != due);
             }
+            Op::Take(_) => return Err(wrong("be taken")),
         }
         Ok(s.clone())
     })?;
@@ -808,11 +856,12 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
     let store = manager.store.clone();
     let mut place = None;
     let mut delivery = None;
+    let mut ends = None;
     loop {
         let ready = matches!(pass(&manager, false).await, Ok((_, true)));
         let here = lock(&client.inbox).place.clone();
         if place != here {
-            delivery = None;
+            (delivery, ends) = (None, None);
             place = here;
         }
         // One reader of a session's inbox, even across cores. Acquire before
@@ -823,9 +872,17 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
             let key = crate::cache::name("schedule", &[session, cwd]);
             delivery = store.claim_request(&key).ok();
         }
+        // A remote run knows its session only, which can be open in another directory too.
+        if delivery.is_some()
+            && ends.is_none()
+            && let Some((session, _)) = &place
+        {
+            let key = crate::cache::name("ends", &[session]);
+            ends = store.claim_request(&key).ok();
+        }
         let book = load(&store);
         let readable = book.is_ok();
-        let all = book.unwrap_or_default();
+        let mut all = book.unwrap_or_default();
         let now = crate::now();
         // Arms the timer again after a logout, a stop by hand, or a tick that stopped
         // it as work came; where it cannot, hands what is due to a tick.
@@ -833,7 +890,7 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
         let kept = store.clone();
         let refused = blocking(move || {
             // Also for remote runs, so that a Pi that closes need not do anything for them.
-            let work = work || crate::remote::next(&kept).is_some();
+            let work = work || remote::next(&kept).is_some();
             Ok(work.then(|| arm(&kept)).flatten())
         });
         if refused.await.ok().flatten().is_some()
@@ -842,6 +899,17 @@ pub async fn watch(manager: Arc<Manager>, client: Arc<Client>, tx: mpsc::Sender<
             && let Err(e) = hand_over()
         {
             eprintln!("oms: could not start schedule tick: {e}");
+        }
+        if ends.is_some()
+            && let Some((session, cwd)) = place.clone()
+        {
+            let kept = store.clone();
+            let news = blocking(move || {
+                let news = remote::news(&kept, &session);
+                let end = |r| end_of(&kept, r, &session, &cwd);
+                Ok(news.iter().map(end).collect::<Vec<_>>())
+            });
+            all.extend(news.await.unwrap_or_default());
         }
         if readable
             && delivery.is_some()

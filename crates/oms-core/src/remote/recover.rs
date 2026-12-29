@@ -3,13 +3,17 @@
 //! come to mean another machine meanwhile, and one that does not know a run would settle it
 //! as lost.
 
-use super::{By, Event, Link, PACE, Record, accounting, fetch::retry_in, load, tend};
+use super::{
+    By, Collected, Event, Link, PACE, Progress, Record, accounting,
+    fetch::{brought, collected, retry_in},
+    load, tend,
+};
 use crate::{
     config::{Config, Paths, Project},
     machines::{self, State},
     projects, scrub,
     store::{self, Store, plain_id, write_atomic},
-    types::{Failure, FailureKind, Instruction, Result},
+    types::{Failure, FailureKind, Instruction, Result, RunStatus},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -27,6 +31,10 @@ const DEAF: u32 = 700;
 const SILENT: i64 = 7 * 86_400;
 /// How long a mark may be without its record: a start has died then.
 const STARTS: Duration = Duration::from_secs(60);
+/// Seconds that the end of a run waits for its named results before it is told without them.
+const RESULTS: i64 = 600;
+/// Ends that are told at once.
+const MOST_NEWS: usize = 20;
 
 #[derive(PartialEq, Serialize, Deserialize)]
 struct Grant {
@@ -178,6 +186,142 @@ pub(super) fn mine(store: &Store, id: &str) -> Option<File> {
     file.lock_shared().ok().map(|()| file)
 }
 
+/// Names the Pi session that is told of the end of a run. A client that is about to show it
+/// that end holds a lock on this file, so what is there is never replaced by another file.
+fn mark(store: &Store, id: &str) -> PathBuf {
+    store.remote().join(format!("{id}.tell"))
+}
+
+/// The Pi session that runs this. One that Pi does not save, as of a worker, nobody opens again.
+fn session() -> Option<String> {
+    std::env::var_os("PI_SESSION_FILE")?;
+    std::env::var("PI_SESSION_ID").ok().filter(|id| named(id))
+}
+
+fn named(session: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_');
+    (1..=128).contains(&session.len()) && session.bytes().all(plain)
+}
+
+/// Whose it is, read from the open mark: none once somebody removed it.
+fn whose(file: &File) -> Option<String> {
+    use std::{io::Read, os::unix::fs::MetadataExt};
+    let mut text = String::new();
+    let there = file.metadata().ok()?.nlink() > 0;
+    file.take(256).read_to_string(&mut text).ok()?;
+    let line = text.lines().next().unwrap_or_default();
+    there.then(|| line.to_string())
+}
+
+/// The session that starts a run is told of its end, unless this client shows it first.
+pub(super) fn tell(store: &Store, id: &str, on: &mut (dyn FnMut(Event) + Send)) -> Option<File> {
+    let session = session()?;
+    match write_atomic(&mark(store, id), format!("{session}\n").as_bytes()) {
+        Ok(()) => show(store, id),
+        Err(e) => {
+            on(Event::Note(format!(
+                "this session is not told when {id} ends: {e}"
+            )));
+            None
+        }
+    }
+}
+
+/// Held by a client of that session which waits for the end: only one of the two tells it.
+pub(super) fn show(store: &Store, id: &str) -> Option<File> {
+    let file = File::open(mark(store, id)).ok()?;
+    file.lock_shared().ok()?;
+    (whose(&file)? == session()?).then_some(file)
+}
+
+/// `held` is of a client that says how the run ended, or in its failure that it never began.
+/// Any other failure says nothing of the end, and the session is still told.
+pub(super) fn shown(held: Option<&File>, store: &Store, record: &Record, failed: bool) {
+    let never = record.progress == Progress::Never;
+    if held.is_some() && !record.live() && (!failed || never) {
+        heard(store, &record.id);
+    }
+}
+
+/// Its session knows the end, or nobody is to be told any more.
+pub(crate) fn heard(store: &Store, id: &str) {
+    let _ = std::fs::remove_file(mark(store, id));
+}
+
+/// Whether the session that runs this is told when it ends, and somebody asks for that end.
+pub fn tells(store: &Store, id: &str) -> bool {
+    show(store, id).is_some() && granted(store, id).is_some()
+}
+
+/// Another session goes on with the work of the one that started it.
+pub(crate) fn pass_on(store: &Store, id: &str, session: &str) -> Result<()> {
+    use std::io::Write;
+    if !plain_id(id) || !named(session) {
+        return Err(Failure::invalid("take needs a remote run and a session"));
+    }
+    let mut file = match File::options().write(true).open(mark(store, id)) {
+        Ok(file) => file,
+        // It was told meanwhile.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    // The line first: a reader between the two finds one name or the other.
+    let line = format!("{session}\n");
+    file.write_all(line.as_bytes())?;
+    Ok(file.set_len(line.len() as u64)?)
+}
+
+/// Runs that have ended and whose end this session is still to be told, the first ones first.
+pub(crate) fn news(store: &Store, session: &str) -> Vec<Record> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(store.remote())
+        .into_iter()
+        .flatten()
+        .flatten()
+    {
+        let name = entry.file_name();
+        let id = name.to_str().and_then(|n| n.strip_suffix(".tell"));
+        let Some(id) = id.filter(|id| plain_id(id)) else {
+            continue;
+        };
+        let Ok(file) = File::open(entry.path()) else {
+            continue;
+        };
+        all.extend(untold(store, id, &file, session));
+    }
+    all.sort_by(|a, b| (a.started_at, &a.id).cmp(&(b.started_at, &b.id)));
+    // The rest once these were told.
+    all.truncate(MOST_NEWS);
+    all
+}
+
+/// The end of one, by its open mark. Whose it is and how the run stands count only under the
+/// lock: a client that just showed the end removes the mark before it lets go.
+pub(super) fn untold(store: &Store, id: &str, file: &File, session: &str) -> Option<Record> {
+    file.try_lock().ok()?;
+    if whose(file)? != session {
+        return None;
+    }
+    let record = load(store, id).ok().filter(|r| !r.live())?;
+    // Its named results come right after, unless its machine went away: that is told too.
+    let soon = collected(store, &record) == Some(Collected::None);
+    (!soon || record.seen_at < crate::now() - RESULTS).then_some(record)
+}
+
+/// How a run ended, for its session, and what more is known of that. One that somebody else
+/// cancelled is as unexpected as a failure.
+pub(crate) fn ending(store: &Store, record: &Record) -> (RunStatus, Option<String>) {
+    let mut status = record.status();
+    let mut why = record.why.clone();
+    if status == RunStatus::Cancelled && record.slurm.as_ref().is_some_and(|s| !s.stopping) {
+        status = RunStatus::Failed;
+        let state = why.unwrap_or_else(|| "cancelled".into());
+        why = Some(format!("{state}, and OMS knows of no stop by its user"));
+    }
+    let note: Vec<_> = why.into_iter().chain(brought(store, record)).collect();
+    (status, (!note.is_empty()).then(|| note.join("\n")))
+}
+
 /// A run that is asked for by itself, or that would be.
 #[derive(Serialize)]
 pub struct Followed {
@@ -210,6 +354,7 @@ pub fn followed(store: &Store) -> Vec<Followed> {
             // A start writes its mark first and its record right after.
             if store::age(&entry).is_none_or(|age| age > STARTS) {
                 revoke(store, id);
+                heard(store, id);
             }
             continue;
         }

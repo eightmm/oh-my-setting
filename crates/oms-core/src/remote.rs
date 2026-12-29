@@ -39,8 +39,8 @@ pub use preflight::reserved;
 pub(crate) use preflight::reserves;
 pub use records::{forget, load, records};
 use records::{prune, save};
-pub(crate) use recover::recover;
-pub use recover::{Followed, followed, next};
+pub use recover::{Followed, followed, next, tells};
+pub(crate) use recover::{ending, heard, news, pass_on, recover};
 pub(crate) use transport::Contact;
 use transport::{Span, Word, ended, word};
 
@@ -706,14 +706,18 @@ pub async fn start(
         on(Event::Note(format!(
             "request already recorded as {id}; use oms attach {id} for output"
         )));
-        if prior.live() && prior.slurm.is_some() {
+        let held = recover::show(store, &id);
+        let done = if prior.live() && prior.slurm.is_some() {
             // A lost submission response is resolved from the original
             // run's files. The original hold and limits still apply.
-            settle(&link, &mut prior, SOON, _turn.take(), Some(asked.cwd), on).await?;
+            settle(&link, &mut prior, SOON, _turn.take(), Some(asked.cwd), on).await
         } else if prior.slurm.is_some() && matches!(prior.progress, Progress::Ended(_)) {
-            accounting::predecessor(&link, &mut prior).await?;
-        }
-        return Ok(*prior);
+            accounting::predecessor(&link, &mut prior).await
+        } else {
+            Ok(())
+        };
+        recover::shown(held.as_ref(), store, &prior, done.is_err());
+        return done.map(|()| *prior);
     }
     // Only what is new: earlier runs were looked at above.
     machines::required(store, asked.machine, machine).await?;
@@ -880,6 +884,11 @@ pub async fn start(
     // First the mark: a power loss between the two would leave a run that nobody follows.
     let link = Link::new(store, asked.machine, machine);
     recover::grant(&link, cfg, &record, Some(asked.cwd), on);
+    // The check of a goal is read by the goal.
+    let held = match record.launcher {
+        None => recover::tell(store, &record.id, on),
+        Some(_) => None,
+    };
     records::save_with_request(store, &record, request_root)?;
     drop(claim);
     prune(store);
@@ -895,13 +904,17 @@ pub async fn start(
     )
     .await;
     save(store, &record)?;
-    done?;
-    if let Some(limits) = machine.submit.as_ref().filter(|_| asked.submit) {
-        vet(&link, &mut record, limits, Some(asked.cwd)).await?;
-    } else {
-        finish(&link, cfg, &record, true, true, on).await;
-    }
-    Ok(record)
+    let limits = machine.submit.as_ref().filter(|_| asked.submit);
+    let done = match (done, limits) {
+        (Ok(()), Some(limits)) => vet(&link, &mut record, limits, Some(asked.cwd)).await,
+        (Ok(()), None) => {
+            finish(&link, cfg, &record, true, true, on).await;
+            Ok(())
+        }
+        (failed, _) => failed,
+    };
+    recover::shown(held.as_ref(), store, &record, done.is_err());
+    done.map(|()| record)
 }
 
 /// Its named results come first, and only then its output counts as read: until both
@@ -1319,6 +1332,7 @@ pub async fn attach(
     let link = Link::new(store, &name, machine);
     machines::same_device(store, &name, machine).await?;
     link.held(&record)?;
+    let held = recover::show(store, id);
     if record.live() {
         recover::grant(&link, cfg, &record, None, on);
     }
@@ -1327,12 +1341,18 @@ pub async fn attach(
         // One read again is no newer for it.
         record.seen_at = ended.unwrap_or(record.seen_at);
         save(store, &record)?;
-        done?;
-        finish(&link, cfg, &record, true, true, on).await;
-        return Ok(record);
+        if done.is_ok() {
+            finish(&link, cfg, &record, true, true, on).await;
+        }
+        recover::shown(held.as_ref(), store, &record, done.is_err());
+        return done.map(|()| record);
     };
     if slurm.job.is_none() || (record.live() && slurm.held) {
-        settle(&link, &mut record, PATIENCE, None, None, on).await?;
+        let done = settle(&link, &mut record, PATIENCE, None, None, on).await;
+        if done.is_err() {
+            recover::shown(held.as_ref(), store, &record, true);
+        }
+        done?;
     }
     let sure = again(&link, &mut record, on).await?;
     if record.live() {
@@ -1342,6 +1362,7 @@ pub async fn attach(
     on(Event::About(&record));
     let shown = outlast(&link, &mut record, every.into(), on).await?;
     finish(&link, cfg, &record, shown, sure, on).await;
+    recover::shown(held.as_ref(), store, &record, false);
     Ok(record)
 }
 

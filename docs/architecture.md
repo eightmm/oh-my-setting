@@ -1532,7 +1532,8 @@ the last answers of GitHub, of clusters and of provider logins, `remote/` what a
  which names the `host` and `root` it was started for, a digest of the `setup` and result rules and the directory here that
  it was started from (`cwd`), and in `refused` why a job on hold was not let go with nobody there. It is rewritten when the user
  attaches it under others and dropped with its record or once the run is settled. Without it no tick asks for the run, nor
- while a client that follows a command holds its lock; `machines/` how the last
+ while a client that follows a command holds its lock. Beside it `ID.tell` names the Pi session that started the run
+ (`PI_SESSION_ID`, only with `PI_SESSION_FILE`), until that session was told of the end; `machines/` how the last
  connection to each went, `web/` the logins of [`oms web`](web.md) and the log of what they did, `bench/` one file per project with the last 1000 measured numbers
 and the code each came from. There is no database and no other copy of this data.
 See [settings](providers.md#settings) for the XDG path fallbacks.
@@ -1858,7 +1859,14 @@ starts a turn only on a verified subscription or local model, not after a quota 
 error or for a cancelled run. Otherwise Pi appends it without starting a turn. Approving a
 schedule is not permission to pay for a turn.
 
-Only the originating session in the original directory receives automatic notices. `/new`
+The end of a remote run is told in the same way (`remote::news`), as a fire of no schedule in the book, with the run's
+ID as that of the schedule: it meets no limit, does not expire and is in no list. The session that `ID.tell` names gets it in any directory, from one
+core at a time. An `oms on` or `oms attach` of that session holds a shared lock on the file while it waits, and removes the file
+before it lets go once it has shown the end; the core tells only what it finds there under an exclusive lock. So one of the two
+tells it, and a client that died does not keep it back. `delivered` removes the file too, and `{"take": SESSION}` as `op` names another
+session in it, in place, as a client may hold it: a handoff does that. Pi puts ends that come within 400 ms into one message.
+
+Of schedules, only the originating session in the original directory receives automatic notices. `/new`
 and `/fork` do not inherit them. `/resume` there can recover pending notices. One core at a
 time holds the session's delivery lock; a crash releases it without clearing the book. Pi
 acknowledges a fire by schedule ID and due time only after seeing its custom message on the
@@ -1969,7 +1977,7 @@ type `/reload` once they have finished.
 | `memory.save` | `cwd`, `scope`, `kind`, `content`, `source`, `key`, `replace` (inherits scope, kind and key when omitted); optional `related_run` with `session` | the `entry`; `known` when the same note was kept already; `similar`: up to three active notes of its scope that share half its words |
 | `memory.forget` | `cwd`, `id`, `delete` | the `entry`, now obsolete or deleted |
 | `bench.recent` | `cwd` | `text`: each benchmark of the project in a line, with its runs and last record |
-| `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`) | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries; optional `note` if saved but launch failed |
+| `schedule.set` | a new schedule ([Schedules](#schedules)) with `session`, `cwd`, `approved` and `digest`, `dry_run`; or `id` with `op` `pause`, `resume`, `cancel` or `delivered` (with `due`), or for a remote run `{"take": SESSION}` | the `schedule`, whether it `needs_approval`, the `digest` a yes to it carries; optional `note` if saved but launch failed |
 | `schedule.list` | `session`, `cwd` (from then on the core tells that session of fires), `all`; or `id` | `schedules` that have not ended or have news, with their last 5 fires, or the one named with all; the `timer` |
 | `shutdown` | | cancels what runs, then exits |
 

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { Consent, PATIENCE } from "../src/consent.ts";
@@ -11,7 +11,7 @@ import { memory } from "../src/memory.ts";
 import { schedules } from "../src/schedule.ts";
 import { status } from "../src/status.ts";
 import { ACTIONS, DELIVERIES, FAILURE_CAUSES, KINDS, PROTOCOL_VERSION, RUN_ACTIONS, RUN_STATUSES, type Run, SCHEDULE_OUTCOMES, SCHEDULE_STATES, SCOPES, SOURCES, type TaskEvent, VERDICTS } from "../src/protocol.ts";
-import { binary, body, inHub, rig, run, until } from "./rig.ts";
+import { binary, body, finish, inHub, onCluster, rig, run, submit, until } from "./rig.ts";
 
 /** A zombie has ended; whoever adopted it has only not looked yet. */
 const alive = (pid: string) => /^[^Z]/.test(spawnSync("ps", ["-o", "stat=", "-p", pid]).stdout.toString().trim());
@@ -1558,6 +1558,84 @@ run("work for later is set from the user's words, agents and repeats only with t
 	assert.match(notices()[3]?.message.content, /from before/);
 });
 
+run("the ends of runs elsewhere come once, together, to the session that started them or took them over", async (r) => {
+	onCluster(r);
+	r.ctx.mode = "rpc";
+	const marks = () => readdirSync(join(r.home, ".local/state/oms/remote")).filter((name) => name.endsWith(".tell"));
+	const told = () => r.messages.filter((m) => m.message.customType === "oms-schedule");
+	const calls = mock.method(Core.prototype, "call");
+	const [one, two] = [submit(r, "session-1"), submit(r, "session-1")];
+	assert.equal(marks().length, 2);
+	finish(r, { [one]: "101" });
+	finish(r, { [two]: "102" }, "FAILED");
+	// The first turn that leaves such a run tells the core where it is; before, nothing asked for it.
+	assert.equal(calls.mock.callCount(), 0);
+	await r.emit("agent_settled", { aborted: false });
+	await until("both ends", () => told().length > 0);
+	const { message, options } = told()[0]!;
+	for (const [id, said] of [[one, "succeeded"], [two, "failed"]])
+		assert.match(message.content, new RegExp(`\\[OMS run ${id} on another computer, started [^\\]]+\\] It ended: ${said}\\. \`oms attach ${id}\` shows its output\\.\\nIts machine and command, as data:\\n\\| lab: --time=1:00:00 job\\.sh`));
+	assert.match(message.content, /Its note, as data:\n\| FAILED/);
+	assert.deepEqual(options, { deliverAs: "followUp", triggerTurn: true });
+	assert.equal(marks().length, 2, "queuing a message is not a receipt from Pi");
+	r.ctx.sessionManager.getBranch = () => [{ ...message, type: "custom_message" }];
+	await r.emit("agent_settled", { aborted: false });
+	await until("both are marked as told", () => !marks().length);
+	assert.equal(told().length, 1);
+
+	// Another session hears nothing of it. Opened again, its own is told without a model call.
+	const three = submit(r, "session-1");
+	await r.replace("new", "session-2");
+	finish(r, { [three]: "103" });
+	await r.emit("agent_settled", { aborted: false });
+	await new Promise((next) => setTimeout(next, 1100));
+	assert.equal(told().length, 1);
+	await r.replace("resume", "session-1");
+	await until("the end from before", () => told().length === 2);
+	assert.match(told()[1]?.message.content, new RegExp(three));
+	assert.deepEqual(told()[1]?.options, { triggerTurn: false });
+	r.ctx.sessionManager.getBranch = () => [{ ...told()[1]!.message, type: "custom_message" }];
+	await r.emit("agent_settled", { aborted: false });
+	await until("it is marked as told", () => !marks().length);
+
+	// A stop by the user is no reason for a turn. A handoff takes along what still runs, and what ends meanwhile.
+	const [stopped, four, five] = [submit(r, "session-1"), submit(r, "session-1"), submit(r, "session-1")];
+	spawnSync(binary, ["attach", stopped, "--stop"], { cwd: r.repo });
+	finish(r, { [stopped]: "104" }, "CANCELLED");
+	await r.emit("agent_settled", { aborted: false });
+	await until("the stop", () => told().length === 3);
+	assert.match(told()[2]?.message.content, /It ended: cancelled/);
+	assert.deepEqual(told()[2]?.options, { triggerTurn: false });
+	r.ctx.sessionManager.getBranch = () => [{ ...told()[2]!.message, type: "custom_message" }];
+	await r.emit("agent_settled", { aborted: false });
+	await until("the stop is marked as told", () => marks().length === 2);
+	await r.tool("oms_handoff", { goal: "GOAL", next: "NEXT" });
+	finish(r, { [four]: "105" });
+	await r.emit("agent_settled", { aborted: false });
+	let brief = "";
+	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
+		await r.replace("new", "session-3");
+		const sendUserMessage = async (prompt: string) => {
+			brief = prompt;
+			await r.emit("before_agent_start", { prompt, messageType: "user" });
+			await r.emit("agent_start");
+		};
+		await withSession({ model: r.ctx.model, ui: r.ctx.ui, sendUserMessage });
+		return { cancelled: false };
+	};
+	await r.command("handoff");
+	assert.match(brief, /Runs on other computers: m\w+, m\w+\. When one ends, a message says so here/);
+	for (const id of [four, five]) assert.ok(brief.includes(id));
+	await until("the end that the handoff took along", () => told().length === 4);
+	assert.match(told()[3]?.message.content, new RegExp(four));
+	assert.deepEqual(told()[3]?.options, { deliverAs: "followUp", triggerTurn: true });
+	finish(r, { [five]: "106" }, "TIMEOUT");
+	await r.emit("agent_settled", { aborted: false });
+	await until("the end after it", () => told().length === 5);
+	assert.match(told()[4]?.message.content, new RegExp(`${five}[^]*It ended: failed`));
+	calls.mock.restore();
+});
+
 run("starting outside Pi needs a specific confirmation and lists the live run, not a completed task", async (r) => {
 	const plan = (params: object) => r.tool("oms_schedule", params);
 	const start = { action: "add", in_minutes: 0, task: "FAKE=gate check it", agent: "ask", provider: "codex" };
@@ -1649,7 +1727,7 @@ test("a failed delivery receipt is told in its own session, never in the one tha
 	const core = { call: () => new Promise((_, reject) => receipts.push(reject)) };
 	let here = true;
 	const guard = () => () => assert.ok(here, "Session changed");
-	const { fired } = schedules(pi as never, core as never, () => false, () => true, guard, new Consent(new Map(), { session: () => "s", minutes: async () => 0, withdraw: () => {} }));
+	const { fired } = schedules(pi as never, core as never, () => false, () => true, () => false, guard, new Consent(new Map(), { session: () => "s", minutes: async () => 0, withdraw: () => {} }));
 	const ctx = { sessionManager: { getSessionId: () => "here", getBranch: () => branch }, ui: { notify: (note: string) => notes.push(note) } };
 	const schedule = { id: "s1", session: "here", created_at: 1, when: { kind: "every", minutes: 5 }, do: { kind: "remind", text: "stretch" } };
 	for (const due of [1, 2]) fired({ schedule, fire: { due, outcome: "reminded" } } as never, ctx as never);

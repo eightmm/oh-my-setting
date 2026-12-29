@@ -217,7 +217,7 @@ older jobs or on trouble, it waits a minute between looks. `--every SECONDS`
 sets a fixed interval (1–3600) instead. Sessions share a machine's reading.
 
 A successful submission is **not** a successful calculation. Run `oms attach ID`
-to wait for the outcome before `oms --json attach ID --get PATH`. Fetching
+to wait for the outcome, or let your Pi session be [told of it](#when-nobody-looks), before `oms --json attach ID --get PATH`. Fetching
 while the job can still write yields provisional files or no match yet.
 
 The key identifies one execution across projects in this OMS state directory.
@@ -395,6 +395,15 @@ ends nothing, and asks no model. While a client follows a command, the timer lea
 oms schedule                              # `remote`: each run, when it is asked for next, or why not; `timer`: its unit
 systemctl --user list-timers 'oms-v2-*'   # the same from systemd
 ```
+
+**A Pi session is told when a run that it started ends**, once and without asking a model to look: within
+about three minutes of the end, and with the named results if they came within ten more. That message starts a turn,
+also when the job was lost or somebody else cancelled it. It starts none when you stopped the run through OMS, on a login
+that is not a verified subscription, or for what ended before the session was opened: then you see the message, and the
+model reads it with your next one. If Pi is closed, the session is told when you open it again. An `oms on` or `oms attach` of that session
+that shows the end itself takes the place of the message; one that was killed, or failed before the end, does not. A handoff
+passes this on to the new session; `/new` and `/fork` do not. Nobody is told of a run from a terminal or from a Pi session that is not saved,
+nor of the check of a goal, which the goal reads itself, and not of a run that nobody asks for any more, as below.
 
 To end it:
 

@@ -10,7 +10,7 @@ import { text } from "node:stream/consumers";
 import { test } from "node:test";
 import { sandboxed } from "../src/worker.ts";
 import { pilotCommand } from "./pilot-files.ts";
-import { ask, binary, type Call, dial, launch, look, model, onCluster, type Request, rig, shortState, start, until } from "./rig.ts";
+import { ask, binary, type Call, dial, finish, launch, look, model, onCluster, type Request, rig, shortState, start, until } from "./rig.ts";
 
 const pi = process.env.PI_TEST_BIN ?? join(import.meta.dirname, "../node_modules/.bin/pi");
 
@@ -1151,6 +1151,47 @@ test("a first reminder reaches real Pi without listing schedules and is acknowle
 		await until("reopened Pi reconciles the receipt", () => !JSON.parse(readFileSync(file, "utf8")).schedules[0].pending.length);
 		assert.equal(receipts().length, 1);
 		assert.equal(requests.length, count, "a replay must not call the model");
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
+test("real Pi is told of the end of a job that its shell submitted, and only once", async () => {
+	const r = rig();
+	onCluster(r);
+	const remote = join(r.home, ".local/state/oms/remote");
+	const mark = () => readdirSync(remote).find((name) => name.endsWith(".tell"));
+	let kept = ["", ""];
+	const { requests, close } = await model(r.home, (turn) => {
+		if (turn === 1) return [["bash", { command: `${binary} on lab --submit -- --time=1:00:00 job.sh` }]];
+		if (turn === 2) {
+			const name = mark() ?? "";
+			kept = [name, readFileSync(join(remote, name), "utf8")];
+			finish(r, { [name.slice(0, -5)]: "101" });
+		}
+		return `turn ${turn}`;
+	});
+	const dir = join(r.home, "sessions");
+	const launch = (...more: string[]) => start(r.repo, "--model", "local/local", "--session-dir", dir, ...more);
+	let session = launch();
+	try {
+		session.send({ id: "1", type: "prompt", message: "submit it" });
+		await session.until(/"customType":"oms-schedule"/);
+		await until("the session acknowledged the end", () => !mark());
+		assert.match(JSON.stringify(requests[1].messages), /this Pi session is told of its end/);
+		assert.match(JSON.stringify(requests[2].messages), /OMS run m\w+ on another computer[^]*It ended: succeeded/);
+		const saved = join(dir, readdirSync(dir)[0]!);
+		const receipts = () => readFileSync(saved, "utf8").split("\n").filter((l) => l.includes('"customType":"oms-schedule"')).length;
+		assert.equal(receipts(), 1);
+		// As if Pi had died just before the ack.
+		await session.stop();
+		const count = requests.length;
+		writeFileSync(join(remote, kept[0]!), kept[1]!);
+		session = launch("--session", saved);
+		await until("reopened Pi reconciles the receipt", () => !mark());
+		assert.deepEqual([receipts(), requests.length], [1, count], "a replay must not call the model");
 	} finally {
 		await session.stop();
 		close();
