@@ -145,19 +145,24 @@ impl Logins {
     /// was off any account here could have that, and was sent their cookies. Terminal rights
     /// never carry across a restart.
     /// `clean`: nobody else can have been where the last server was reached from Tailscale.
-    pub fn open(dir: &Path, clean: bool) -> Self {
-        let kept = fs::read(dir.join("logins.json")).ok();
+    /// Else they are gone for good, as only this start can tell.
+    pub fn open(dir: &Path, clean: bool) -> Result<Self> {
+        let file = dir.join("logins.json");
+        if !clean {
+            write_atomic(&file, b"[]")?;
+        }
+        let kept = fs::read(file).ok();
         let kept = kept.and_then(|text| serde_json::from_slice(&text).ok());
         let mut kept: Vec<Session> = kept.unwrap_or_default();
-        kept.retain(|s| clean && s.door == Door::Tailnet);
+        kept.retain(|s| s.door == Door::Tailnet);
         for s in &mut kept {
             s.terminal = false;
             s.terminal_until = None;
         }
-        Self {
+        Ok(Self {
             dir: dir.into(),
             sessions: Mutex::new(kept),
-        }
+        })
     }
 
     fn sessions(&self) -> MutexGuard<'_, Vec<Session>> {
@@ -289,7 +294,7 @@ mod tests {
             &serde_json::to_vec(&saved).unwrap(),
         )
         .unwrap();
-        let logins = Logins::open(&dir.0, true);
+        let logins = Logins::open(&dir.0, true).unwrap();
         let mut first = logins.knows("first", Door::Tailnet, now).unwrap();
         assert!(!logins.terminal(&first, true));
         first.terminal = true; // Serve identified the owner on this request only.
@@ -308,7 +313,7 @@ mod tests {
     #[test]
     fn terminal_grant_requires_control_expires_at_eight_hours_and_strips_on_restart() {
         let dir = TempDir::new();
-        let logins = Logins::open(&dir.0, true);
+        let logins = Logins::open(&dir.0, true).unwrap();
         let now = oms_core::now();
 
         // Terminal without control is never granted, even if requested or written to disk.
@@ -370,7 +375,7 @@ mod tests {
         );
 
         // Restarting (re-opening Logins) strips terminal rights while keeping Tailnet control.
-        let reopened = Logins::open(&dir.0, true);
+        let reopened = Logins::open(&dir.0, true).unwrap();
         let after_restart = reopened.knows(&term_token, Door::Tailnet, now).unwrap();
         assert!(after_restart.control && !after_restart.terminal);
 
@@ -388,7 +393,7 @@ mod tests {
             .as_bytes(),
         )
         .unwrap();
-        let legacy = Logins::open(&dir.0, true);
+        let legacy = Logins::open(&dir.0, true).unwrap();
         let known = legacy.knows("oldtoken", Door::Tailnet, now).unwrap();
         assert!(known.control && !known.terminal);
     }

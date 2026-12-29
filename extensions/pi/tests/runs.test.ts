@@ -1322,31 +1322,91 @@ run("only a successful Pi compaction bridges local goal state, once per projecte
 	await r.emit("session_tree", { oldLeafId: "a", newLeafId: "b" });
 	await pending;
 	assert.deepEqual(await projected(), messages);
-	// Pi keeps all of an earlier summary, so an overgrown one is told its limits; a small one is Pi's alone.
-	// With no new message Pi stores the earlier one as it stands, so nothing is added to it.
-	for (const [size, more, told] of [[40_000, [{}], false], [40_001, [{}], true], [40_001, [], false]] as const) {
-		const preparation = { messagesToSummarize: more, previousSummary: "s".repeat(size), fileOps: { read: new Set(), written: new Set(), edited: new Set() } };
-		await r.emit("session_before_compact", { preparation, branchEntries: [] });
-		assert.ok(preparation.previousSummary.startsWith("s".repeat(size)));
-		assert.equal(/\[Limits of this update[^]*Write at most 40000 [^]*the user's constraints/.test(preparation.previousSummary), told);
-		assert.equal(preparation.previousSummary.length > size, told);
-	}
-	const text = "사용자 정정: 외부 전송 금지. 미완료 패치 유지.\n" + "s".repeat(39_960);
-	const previous = text + "\n\n<read-files>\na.txt\n</read-files>\n\n<modified-files>\nb.txt\n</modified-files>";
-	const details = { readFiles: ["a.txt"], modifiedFiles: ["b.txt"] };
-	const original = { type: "compaction", summary: previous, details };
-	for (const [entry, trim] of [[original, true], [{ ...original, fromHook: true }, false],
-		[{ ...original, summary: "other branch" }, false], [{ ...original, details: { ...details, readFiles: [] } }, false]] as const) {
-		const fileOps = { read: new Set(["a.txt"]), edited: new Set(["b.txt"]), written: new Set() };
-		const preparation = { messagesToSummarize: [{}], previousSummary: previous, fileOps };
-		await r.emit("session_before_compact", { preparation, branchEntries: [entry] });
-		if (trim) assert.equal(preparation.previousSummary, text);
-		else assert.ok(preparation.previousSummary.startsWith(previous));
-		assert.equal(original.summary, previous);
-		assert.deepEqual([...fileOps.edited], ["b.txt"]);
-	}
 	assert.equal(r.messages.length, 0, "no wake or durable conversation copy");
 	assert.equal(r.calls().length, 0);
+});
+
+run("the model writes only what changed in a summary, and Pi the whole one where that fails", async (r) => {
+	const kept = ["## Goal", "- 노트를 유지한다", "## Constraints & Preferences", "- 외부 전송 금지"];
+	const text = [...kept, "## Progress", "### Done", "- [x] old", "- [x] older", "### In Progress", "- [ ] review"].join("\n");
+	const lists = "\n\n<read-files>\na.txt\n</read-files>\n\n<modified-files>\nb.txt\n</modified-files>";
+	const details = { readFiles: ["a.txt"], modifiedFiles: ["b.txt"] };
+	const asked: any[] = [];
+	let answer: any;
+	const model = (r.ctx.model = { ...r.ctx.model, reasoning: true });
+	r.ctx.modelRegistry.streamSimple = (model: any, context: any, options: any) => {
+		asked.push({ model, options, text: context.messages[0].content[0].text });
+		return { result: async () => ({ stopReason: "stop", usage: { output: 7 }, content: [{ type: "text", text: answer }], ...(typeof answer === "object" && answer) }) };
+	};
+	const stop = new AbortController();
+	const compact = async (says: any, entry: object = {}, previousSummary: string | undefined = text + lists) => {
+		answer = says;
+		const preparation = { messagesToSummarize: [{ role: "user", content: "앞 부분", timestamp: 1 }], turnPrefixMessages: [{ role: "user", content: "지금 요청", timestamp: 2 }],
+			firstKeptEntryId: "k", tokensBefore: 9, previousSummary, fileOps: { read: new Set(["c.txt"]), written: new Set(), edited: new Set() } };
+		const result = await r.emit("session_before_compact", { preparation, signal: stop.signal,
+			branchEntries: [{ type: "compaction", id: "e", summary: previousSummary, details, fromHook: true, ...entry }] });
+		return { result, preparation };
+	};
+	const edits = "@@ 7-8\n- [x] both\n@@ +10\n## Current Request\n- 지금 요청\n@@ 1-4";
+	const { result: { compaction } } = await compact(edits);
+	assert.equal(compaction.summary, [...kept, "## Progress", "### Done", "- [x] both", "### In Progress", "- [ ] review", "## Current Request", "- 지금 요청"].join("\n")
+		+ lists.replace("a.txt", "a.txt\nc.txt"), "the user's own words stay, and so do the files of the summary before");
+	assert.deepEqual(compaction.details, { readFiles: ["a.txt", "c.txt"], modifiedFiles: ["b.txt"] });
+	assert.deepEqual([compaction.firstKeptEntryId, compaction.tokensBefore, compaction.usage], ["k", 9, { output: 7 }]);
+	assert.match(asked[0].text, /앞 부분[^]*지금 요청[^]*\n4\t- 외부 전송 금지\n[^]*\n10\t- \[ \] review\n<\/summary>/);
+	assert.ok(!asked[0].text.includes("a.txt") && !asked[0].text.includes("too long"));
+	assert.deepEqual([asked[0].model, asked[0].options.reasoning], [model, "high"]);
+	await compact("@@ 1-1\n## Goal", {}, text + "\n" + "s".repeat(40_000));
+	assert.match(asked[1].text, /delete about 1\d\d characters/);
+	// Pi gets what it needs to go on alone: the text without the lists, and the lists as its own.
+	r.notes.length = 0;
+	for (const bad of ["Here is the summary", "@@ 7-8\n@@ 8-9", "@@ 11\nx", "@@ 9-7", "@@ 7\nx\n@@ 9,2\ny", { stopReason: "length" }, { stopReason: "error", errorMessage: "overloaded" }]) {
+		const { result, preparation } = await compact(bad);
+		assert.equal(result, undefined);
+		assert.equal(preparation.previousSummary, text);
+		assert.deepEqual([[...preparation.fileOps.read].sort(), [...preparation.fileOps.edited]], [["a.txt", "c.txt"], ["b.txt"]]);
+	}
+	assert.equal(r.notes.length, 7);
+	assert.match(r.notes[6]!, /Pi writes it anew: overloaded/);
+	// As models vary the form. None of it may stay in the text, where it would be for good.
+	const lines = text.split("\n");
+	for (const [says, from, count, ...fresh] of [
+		["Sure:\n```\n@@ 7 - 8 @@\n7\t- [x] both\n\n@@+10\n- more\n```", 6, 2, "- [x] both"],
+		["@@ 7\u20138\r\n- [x] both\r\n\r\n  @@ + 10\r\n- more\r\n", 6, 2, "- [x] both"],
+		[{ content: [{ type: "text", text: "@@ 7-8\n- [x] both" }, { type: "text", text: "@@ +10\n- more" }] }, 6, 2, "- [x] both"],
+		["@@ 8\n```\n@@ -1 +1 @@\n```\n@@ +10\n- more", 7, 1, "```", "@@ -1 +1 @@", "```"],
+	] as const) assert.equal((await compact(says, {}, text)).result.compaction.summary.split("\n\n<")[0], [...lines.toSpliced(from, count, ...fresh), "- more"].join("\n"));
+	// Neither a heading within the constraints nor a range that runs on takes them away.
+	const own = ["## Constraints & Preferences", "### Git", "- never push", "```", "# note", "```", "- no network"];
+	for (const says of ["@@ 2-7", "@@ 1-9\n## Progress\n- [x] merged"]) {
+		const { result } = await compact(says, {}, [...own, "## Progress", "- [ ] merge"].join("\n"));
+		assert.equal(result.compaction.summary.split("\n\n<")[0], [...own, "## Progress", says.length > 9 ? "- [x] merged" : "- [ ] merge"].join("\n"));
+	}
+	assert.equal((await compact("@@ 7\n- network for tests only", {}, own.join("\n"))).result.compaction.summary.split("\n\n<")[0], [...own.slice(0, 6), "- network for tests only"].join("\n"));
+	// One failure that passes is asked again.
+	r.notes.length = 0;
+	const real = r.ctx.modelRegistry.streamSimple;
+	let failed = 0;
+	r.ctx.modelRegistry.streamSimple = (...all: any[]) => (failed++ ? real(...all) : { result: async () => ({ stopReason: "error", errorMessage: "429", content: [] }) });
+	assert.ok((await compact(edits)).result.compaction);
+	assert.deepEqual(r.notes, []);
+	r.ctx.modelRegistry.streamSimple = real;
+	// Lists that are not exactly those of this branch's last entry stay in the text.
+	for (const other of [{ summary: "other branch" }, { details: { ...details, readFiles: [] } }, { details: undefined }, { fromHook: undefined }])
+		assert.equal((await compact("no", other)).preparation.previousSummary, text + lists);
+	const calls = asked.length;
+	assert.equal((await compact(edits, {}, "")).result, undefined, "a first summary is Pi's own");
+	assert.equal(asked.length, calls);
+	r.ctx.model = { provider: "paid", id: "paid", baseUrl: "https://paid.example" };
+	r.ctx.modelRegistry.isUsingOAuth = () => false;
+	assert.deepEqual((await compact(edits)).result, { cancel: true });
+	assert.equal(asked.length, calls, "a model that OMS refuses is not asked for a summary either");
+	r.ctx.model = model;
+	r.ctx.modelRegistry.isUsingOAuth = () => true;
+	stop.abort();
+	r.notes.length = 0;
+	await compact({ stopReason: "aborted" });
+	assert.deepEqual(r.notes, [], "who stops it needs no word about it");
 });
 
 run("a goal check cannot be approved for another session or after cancellation", async (r) => {

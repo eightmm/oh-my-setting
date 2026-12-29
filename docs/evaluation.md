@@ -1238,10 +1238,11 @@ input in all, most of it cached. Between two runs of one task the input differed
 
 Pi asks for an earlier compaction summary to be preserved in full, so it only grew: in two
 long sessions to 94,249 and 236,627 characters, which every request carries. The median
-compaction took 50 s under 40,000 characters and over 7 minutes above. OMS now adds limits
-to a summary over 40,000. On copies of these two sessions the next compaction wrote 62,604
-and 79,043 characters, in 449 and 379 s; the model does not reach the limit at once. Every
-name in the constraints and key decisions was kept; what went was mostly finished work.
+compaction took 50 s under 40,000 characters and over 7 minutes above. OMS then told
+the model a limit of 40,000 characters, which it did not keep: on copies of these sessions it
+wrote 62,604 and 79,043 characters in 449 and 379 s, and in later real use every one of 98
+updates came out above the limit. That note is gone; see
+[the short update](#a-summary-is-updated-by-edits-2026-12-29).
 
 A background command waited for five walks over the files; now it waits for three. Medians of
 24 starts each, old and new in turn: in a repository of 973 files it began after 93 ms, not 120,
@@ -3986,17 +3987,21 @@ and 0.2% with five, a change told after 0.8 s (n = 50). At 0a995de78, on a busie
 In headless Chromium 67 checks at the six sizes from 1920 x 1080 to 360 x 800, light and dark,
 found nothing wrong: every view, live output, a restart of the server, hostile text, and runs of
 fake providers. The same 67 checks passed in Firefox and in WebKit (Playwright 1.60,
-headless Linux builds, so not Safari itself). Not measured: a phone, and Tailscale Serve in between:
-Serve refused the web's Unix socket without root ("Serving a path or Unix socket requires root").
+headless Linux builds, so not Safari itself). Not measured: a phone.
 
+Tailscale Serve refused the web's Unix socket without root ("Serving a path or Unix socket requires root").
 Without root the client of the user serves instead ([evidence](evidence/web-serve.jsonl)). On a shared
 server with a `tailscaled` of the user's own, `oms web --tailscale` had port 443 in its settings
 while it ran and nothing after `oms web stop`. Another computer of the tailnet got the page, no data
 without a login, and 421 by any other name; that went over a second mapping without TLS, as the first
 request over TLS would have put the name of that server into the public list of certificates. On this
-computer, where Tailscale runs as root and no operator is set, the client was refused, no setting
+computer, where Tailscale runs as root and no operator was set, the client was refused, no setting
 changed, and OMS said so. What happens when OMS or the client is killed was tried with a stand-in for
 Tailscale only.
+
+Since then the user has used it on this computer through the real Serve. On the evening of 2026-12-29 the action
+log held, from the tailnet, at least 26 messages that Pi got, one verdict and one opening of a Pi that was there already, and
+no action without a known result. It does not say which device sent them, and looking at pages is not in it.
 
 ### Three projects with real sessions and workers
 
@@ -4029,7 +4034,8 @@ there; after a SIGKILL of a core all three projects answered. One trial of each.
 Once more with 0a995de78 (`docs/evidence/web-chat-live.jsonl`, the last lines): the main sent a job of
 eleven minutes away, had two other tasks done after 14 s and did not ask about the job. When it ended the
 main was told once and named the right checksum of the result by itself. Here it had put `oms attach ID` in
-the background, as the answer to the submission says; without that nobody tells it.
+the background, as the answer to the submission said then: that build told nobody without it. Since 550a807b3 the
+Pi session that started the run is told by itself.
 
 ### Browsers without a login at the same time
 
@@ -4037,7 +4043,7 @@ The server ends the oldest connection without a login when there are too many. T
 browser takes 6 at once, or up to 11 through a proxy that speaks HTTP/2 as Tailscale Serve does (a stand-in
 made for this). With two browsers behind it 1 of 144 openings stayed at "Loading" for ever, and with four
 direct ones 6 of 201. With the limit of 48 since 0a995de78 none did: 489 openings by four direct ones, and 123,
-233 and 402 by one, two and four behind the proxy. The real Serve was not tried.
+233 and 402 by one, two and four behind the proxy. This was not tried behind the real Serve.
 
 ### Talking to Pi from the page
 
@@ -4134,8 +4140,43 @@ Not covered: what the command itself writes. A run that had ended 12 s and 32 s 
 lost, and its small result files came empty in a collection that is called complete. In a virtual
 machine the host keeps what the disk was told, so nothing here shows how a real disk with a cache
 of its own behaves, and NFS and Lustre were not tried. After a loss `sacct` can show a job as
-RUNNING for ever. The builds measured here counted it and refused new jobs; since then a job that
-only the accounting shows ends as lost after three looks.
+RUNNING for ever. The builds of this series counted it and refused new jobs; those of the next do not.
+
+#### Jobs on hold, and jobs that Slurm forgets
+
+A second series with two such virtual machines, Slurm 23.11 with accounting, one node and the
+installed timer ([records](evidence/slurm-power-loss.jsonl)), 401 submissions in all. The builds are
+`415d7197b`, `550a807b3` and `67ddb6f63`, and `58f94f73b` for some of the killed clients. No build had
+all of the cases.
+
+| Case | Result |
+| --- | --- |
+| Power loss there 1 to 5 s after `sbatch`, 54 jobs, accounting not repaired | Slurm kept 21, brought 7 back on hold and forgot 26. Of these 23 ended as lost after 166 to 435 s, and **3 as a success** that was another job's |
+| Client killed before the release, a timer runs | 12 of 12 released once, 125 to 140 s after the launch |
+| The same, no timer runs | **14 of 14 stayed on hold** until the user submitted something else |
+| Power loss here around `sbatch` | 10 of 10 that Slurm had were released once; 2 had never been sent, and were told as that |
+| Tick killed, or power loss here, between the note of a release and the release | 19 of 19 released once |
+| Power loss there at that point | 8 of 8 on hold again and left to the user, as intended |
+| Job in a partition with `Hidden=YES` | **5 of 5 called lost while they ran**. `f1441eb4b`, from before, followed the one that was tried |
+| User holds a job on top of the hold of OMS | 7 of 7 released by the timer: Slurm shows no difference |
+| User releases such a job and holds it again, no look between | **7 of 7 released by the timer** |
+| User holds a job after OMS released it, or after a look saw it free | 10 of 10 left alone |
+| Controller restarted, down for 300 s, or slow | no run wrongly lost. While each `squeue` took 25 s **no job on hold was released** |
+
+OMS submitted nothing twice and released nothing twice, and it cancelled only the 28 jobs that its
+client refused right after their `sbatch`. 13 jobs that Slurm started a second time all ended as a success.
+The extra disk sync before a release could not be measured: 682 ms with it and 687 ms without from the
+answer of `sbatch` to the release, by the medians of 7.
+
+What is in bold was fixed after these builds. **The fixes were not tried in that lab, only with the
+stand-in Slurm of the tests**: a submission starts the timer before `sbatch`; `squeue` is asked with
+`-a`; a number that Slurm gave again brings nothing to the run before; the timer leaves a job alone
+whose `AccrueTime` shows that it was free; it uses the look that it has just made, so that a slow
+`squeue` is waited for once; and looks less than a minute apart count as one towards lost. By hand,
+`AccrueTime` was set in 5 of 6 tries some seconds after a release, in two of which the job had already
+started, and in none of 3 right after one, so the timer can still release a job that its user holds. The source of Slurm 19.05, 23.11 and 25.11 has that
+field in `squeue`; it was read there and not asked of a real one. Nor was a federation tried,
+where `-a` also lists jobs that run on another cluster of it.
 
 ### A reserved GPU beside a model server
 
@@ -4146,12 +4187,68 @@ products equal the CPU's. 60,000 MB was refused with vLLM's PID. After `SIGKILL`
 the next command had the memory in 0.2 s. vLLM's memory did not change; its speed was not
 measured. One computer: no GPU machine over SSH was tried.
 
+### A summary is updated by edits (2026-12-29)
+
+At a compaction Pi has the model write the whole summary again and preserve all of the last
+one. In 119 compactions of real sessions over five days that took a median of 494 s and up to
+12 minutes at the 90th percentile, at a steady 49 output tokens a second: the time is the
+length of the text. OMS now asks the same model, with the same login and thinking, for edits
+of numbered lines, and puts them in itself.
+
+Three points of one long session were cut again on copies, with the real Pi 1.12.0 and the
+whole extension. "Pi" is what Pi had written there at the time.
+[Numbers](evidence/summary-edits.jsonl):
+
+| Point | Pi: output tokens | about, at 49/s | Pi: characters | Edits: output tokens | measured | Edits: characters | List price |
+|---|---|---|---|---|---|---|---|
+| 6th | 24,942 | 509 s | 65,734 | 3,734 | 87 s | 40,364 | 2.38 → 1.52 USD |
+| 36th | 35,120 | 717 s | 95,359 | 3,346 | 78 s | 39,908 | 2.74 → 1.45 USD |
+| 51st | 29,719 | 607 s | 80,970 | 4,183 | 99 s | 33,779 | 2.35 → 1.34 USD |
+
+Every line of the goal and of the user's constraints was the same afterwards, in all three.
+What went was finished work, older results and details of the code that the files hold. The
+times include the start and end of Pi. This is one session and one model with three samples;
+whether later work goes as well from the shorter summary was not measured. Without a bound on
+the new text the model wrote whole sections again and took 251 and 260 s.
+
+### Workers in real use (2026-12-18 to 12-29)
+
+Read from the run records of one installation; no model was asked for this. In twelve days the
+mains of six real projects started 207 agent runs, over half of them in OMS's own repository.
+205 succeeded and two hit their time limit (120 and 300 s). None fell back to another provider.
+
+| | |
+|---|---|
+| Runs that may write | 106, of which 105 gave a patch |
+| Verdict noted by the main | 71 of the 106: 16 accepted, 50 in part, 3 rejected, 2 superseded |
+| Patch put in by OMS itself | 32; others were taken over by hand or not noted |
+| Median and 90th percentile of the time | Claude 71 and 153 s (115 runs), Antigravity 240 and 447 s (68), Codex 241 and 453 s (17), local Qwen4 5 and 76 s (7) |
+| Input read from the provider's cache | 85%, 89%, 96%, none known |
+
+So workers are used without being asked for and their patches mostly serve, if seldom as they
+are. What the main would have spent without them cannot be read from these records.
+
+### Four clusters and a request in plain words (2026-12-29)
+
+With the installed build f581f7348, on four real Slurm clusters, each of another version
+([rows](evidence/four-clusters.jsonl)): the CPU part of the compute fixture ran on one, its four
+CUDA kernels on three, and every result was within its bound. On the cluster with Slurm 19.05
+the first try failed, as the default `nvcc` there is 10.1 and knows no C++17; with CUDA 12.8
+loaded it passed. One job waited over ten minutes for a GPU.
+
+A new Pi was then asked in Korean to run a program to its end and fetch the results, not on this
+busy computer, and to write three lines of a README meanwhile. No machine, command or tool was
+named. The main looked at the machines, sent the job to a CPU cluster after 35 s, wrote the
+README and answered after 57 s. The job ran 4 minutes. One notice of its end came by itself after
+447 s, with no `oms attach` before it; the main then fetched the files, checked their SHA-256
+and all 80 rows, and reported. That took 12 requests, 0.24 USD at list price. It is one trial.
+
 ## Not measured
 
 The quality of Gemini models beyond single runs, Google AI Ultra in Pi (no login),
 crossing a real plan limit, `useG1Credits: false` at 100%, a model rerouted by
 codex (its notice is parsed from a made-up example), the Hub over SSH, an SSH
-connection lost during a turn, edits in a large repository, real work in several projects at once,
+connection lost during a turn, edits in a large repository,
 more than two requests at once to a local model (the default of 4 is a choice), a change
 by an unasked worker that the main model then takes over, and rates over many tasks.
 

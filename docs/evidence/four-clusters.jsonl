@@ -1,0 +1,6 @@
+{"check": "plain-request", "rev": "f581f7348", "real": ["model", "slurm"], "place_named_by_user": false, "cpus": 8, "ran_min": 4, "submitted_s": 35, "answered_s": 57, "notice_s": 447, "notices": 1, "attach_before_notice": false, "files_checked": true, "sha256": "61100b12514291f38ecb404619dd6c676f7a7cb3ca4924f95891f95e47f4e4b1", "main_requests": 12, "usd_list": 0.239}
+{"check": "gpu-kernels", "rev": "f581f7348", "gpu": "RTX 4070 Ti SUPER", "state": "COMPLETED", "whole_s": 10, "matmul_gflops": 2212.19}
+{"check": "gpu-kernels", "rev": "f581f7348", "gpu": "RTX 4090", "slurm": "19.05", "state": "FAILED", "whole_s": 4, "why": "the default nvcc 10.1 has no c++17"}
+{"check": "gpu-kernels", "rev": "f581f7348", "gpu": "RTX 4090", "slurm": "19.05", "state": "COMPLETED", "whole_s": 11, "cuda": "12.8", "matmul_gflops": 3339.41}
+{"check": "gpu-kernels", "rev": "f581f7348", "gpu": null, "state": "COMPLETED", "whole_s": 673, "matmul_gflops": 1560.38, "note": "over ten minutes in the queue; the name of its GPU was not kept"}
+{"check": "cpu-prepare", "rev": "f581f7348", "cpus": 4, "state": "COMPLETED", "whole_s": 9}

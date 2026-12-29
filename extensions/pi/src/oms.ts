@@ -6,6 +6,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { changes } from "./changes.ts";
 import { chat } from "./chat.ts";
+import { update } from "./compact.ts";
 import { type Approval, Consent, denied, type SessionGuard } from "./consent.ts";
 import { accountSnapshot, Core, type CoreOptions, kept as keptNotice, lasting, replaced } from "./core.ts";
 import * as format from "./format.ts";
@@ -1276,4 +1277,6 @@ export default function oms(pi: ExtensionAPI): void {
 	});
 	// Last: Pi asks its handlers in order, and this one has to see what the others let through.
 	chat(pi, core, { session: activeSession, barred, busy: () => passing.busy });
+	// After every refusal and preparation of the others, as this one asks the model.
+	pi.on("session_before_compact", (event, ctx) => update(event, ctx, pi.getThinkingLevel()));
 }

@@ -431,6 +431,18 @@ esac
     await t.go("#/projects");
     await t.until("the row of a project says that its Pi asks", async () => /Pi asks/.test(await t.text(`a.project[data-key="${asks.row.project_id}"]`)));
     await t.look("projects-asking");
+    // Between the sizes too: how much stands beside the filters goes by the width and their counts.
+    const filters = (await t.text(".choice")).replace(/\s+/g, " ").trim();
+    ok("every filter counts some", /^All [1-9]\d* Needs you [1-9]\d* At work [1-9]\d* Failed [1-9]/.test(filters), filters);
+    const tight = [];
+    for (let width = 320; width <= 700; width += 10) {
+      await t.page.setViewportSize({ width, height: 844 });
+      const [over, order] = await t.page.evaluate(() => [document.documentElement.scrollWidth - document.documentElement.clientWidth, document.querySelector(".tools select").getBoundingClientRect().width]);
+      if (over > 0 || order < 100) tight.push(`${width}: ${over} too wide, the order ${Math.round(order)}`);
+    }
+    await t.page.setViewportSize({ width: 1440, height: 900 });
+    ok("the list of projects fits every phone", !tight.length, tight.join("\n"));
+    ok("a keyboard is told of its key for the search", (await t.page.getAttribute("input[type=search]", "placeholder")).endsWith("(/)"));
     // The list is another one with those, and the choice stays where it is meanwhile.
     await t.page.route("**/api/v1/projects?all=1", async (r) => { await sleep(500); await r.continue(); });
     const chosen = () => t.page.evaluate(() => document.activeElement.matches(".check input:checked"));
@@ -1045,6 +1057,13 @@ esac
       });
       ok(`with a keyboard at ${width} what was said can be read beside the field`, place.box - place.top >= 66 && place.end <= place.foot, JSON.stringify(place));
     }
+    // Send /help from there: its list is what the reader asked for.
+    await box.fill("/help"); await page.click('.write button:text-is("Send")');
+    await t.until("the commands are listed above the keyboard", () => page.locator('.tools[data-key="commands"]').isVisible());
+    // As low without one, such as a window beside others.
+    await page.evaluate(() => document.activeElement.blur());
+    ok("a low window without a keyboard keeps its ways and what stands above the field", await page.locator(".links").isVisible() && await page.locator('.tools[data-key="standing"]').isVisible());
+    await page.click('.tools[data-key="standing"] button:text-is("/help")');
     await page.setViewportSize({ width: 1440, height: 900 });
     if (opt.browser === "chromium") {
       const cdp = await t.context.newCDPSession(page);
@@ -1119,6 +1138,8 @@ esac
     const seen = await phone.page.evaluate(() => { const [b, n] = [".write textarea", ".links"].map((s) => document.querySelector(s).getBoundingClientRect()); return [b.bottom, n.top, innerHeight, parseFloat(getComputedStyle(document.querySelector("textarea")).fontSize)]; });
     ok("the box stands above the bar, in letters that do not zoom", seen[0] <= seen[1] && seen[1] < seen[2] && seen[3] >= 16, seen);
     if (opt.out) await phone.page.screenshot({ path: join(opt.out, "phone.png") });
+    await phone.go("#/projects");
+    if (opt.browser === "chromium") ok("a phone is not told of a key", !(await phone.page.getAttribute("input[type=search]", "placeholder")).includes("(/)"));
     return [home, f];
   },
 

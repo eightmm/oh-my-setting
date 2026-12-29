@@ -1,0 +1,3 @@
+{"cut": 5, "model": "gpt-6.3-astra", "thinking": "high", "pi": {"chars": 65734, "input": 172756, "output": 24942, "usd_list": 2.38}, "edits": {"chars": 40364, "input": 171151, "output": 3734, "usd_list": 1.52, "wall_s": 87}}
+{"cut": 35, "model": "gpt-6.3-astra", "thinking": "high", "pi": {"chars": 95359, "input": 166360, "output": 35120, "usd_list": 2.74}, "edits": {"chars": 39908, "input": 164267, "output": 3346, "usd_list": 1.45, "wall_s": 78}}
+{"cut": 50, "model": "gpt-6.3-astra", "thinking": "high", "pi": {"chars": 80970, "input": 145710, "output": 29719, "usd_list": 2.35}, "edits": {"chars": 33779, "input": 146028, "output": 4183, "usd_list": 1.34, "wall_s": 99}}

@@ -593,7 +593,7 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .window { grid-column: 2; grid-template-columns: minmax(0, 11ch) minmax(24px, 1fr) minmax(4.5ch, auto) 5.5ch; padding: 1px 0; }
   .window > .num { text-align: right; }
   .tools label:has(select) { flex: 1 1 100%; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
-  .tools label:has(select):has(+ .check) { flex: 1; flex-wrap: nowrap; }
+  .tools label:has(select):has(+ .check) { flex-basis: calc(100% - 10em); flex-wrap: nowrap; }
   .tools select { flex: 1; min-width: 0; max-width: 100%; }
   .entries > .user, .mine { max-width: 90%; }
   .tabs a { flex: 1; text-align: center; padding: 12px 4px; }
@@ -639,14 +639,14 @@ kbd { border: 1px solid var(--line); border-radius: 3px; padding: 1px 5px; }
   .home > :is(.quota, .first) { margin-top: 12px; }
 }
 
-/* And with its keyboard open: what was said, and the field. */
+/* And with its keyboard open: what was said, and the field. A low window has none open. */
 @media (max-width: 1000px) and (max-height: 260px) {
-  :root { --foot: 0px; }
-  .links, .box > .tools { display: none; }
+  :root:has(.write :focus) { --foot: 0px; }
+  :root:has(.write :focus) :is(.links, .box > [data-key="standing"]) { display: none; }
   /* Keep the audio notice and the mic together. Never hide an active recording or error. */
-  .write:has(.voice):not(:has(.listening, .note)) > :is(.voice, .mic) { display: none; }
-  .write:has(.voice):not(:has(.listening, .note)) { grid-template-columns: minmax(0, 1fr) auto; }
-  .write.sees:has(.voice):not(:has(.listening, .note)) { grid-template-columns: auto minmax(0, 1fr) auto; }
+  .write:has(.voice):has(:focus):not(:has(.listening, .note)) > :is(.voice, .mic) { display: none; }
+  .write:has(.voice):has(:focus):not(:has(.listening, .note)) { grid-template-columns: minmax(0, 1fr) auto; }
+  .write.sees:has(.voice):has(:focus):not(:has(.listening, .note)) { grid-template-columns: auto minmax(0, 1fr) auto; }
   .box { padding: 4px 0; }
 }
 

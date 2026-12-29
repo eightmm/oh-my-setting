@@ -42,6 +42,9 @@ impl Rig {
     pub fn new() -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         static SWEPT: std::sync::Once = std::sync::Once::new();
+        // A hook and `git rebase --exec` set it, and then every `git` here is about the real one.
+        let real = std::env::var_os("GIT_DIR");
+        assert!(real.is_none(), "GIT_DIR is set: unset it to run the tests");
         SWEPT.call_once(sweep_stale);
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         let (pid, ns) = (std::process::id(), namespace());
@@ -178,6 +181,10 @@ impl Rig {
     pub fn uninstall(&self, name: &str) {
         fs::remove_file(self.home.join("bin").join(name)).unwrap();
     }
+    /// Whether nothing runs in it any more, nor on its other machines.
+    pub fn quiet(&self) -> bool {
+        leftovers(|at| at.starts_with(&self.home)).is_empty()
+    }
     /// Model calls so far, without probes.
     pub fn model_calls(&self) -> Vec<String> {
         let calls = self.read("calls");
@@ -292,7 +299,7 @@ const PREFIX: &str = "oms-it-";
 /// What still runs may write into it while it goes.
 fn remove(home: &Path) {
     for _ in 0..50 {
-        let left = leftovers(|at| at == home);
+        let left = leftovers(|at| at.starts_with(home));
         if left.is_empty() {
             break;
         }
@@ -318,17 +325,18 @@ fn namespace() -> u64 {
     fs::metadata("/proc/self/ns/pid").map_or(0, |m| m.ino())
 }
 
-/// The rig a test process made, if that process is gone: it was killed, or exited
-/// before its rigs were dropped. A rig with its lock is judged by that alone; one
-/// without (a rig already removed, where something still runs) by its maker's PID,
-/// but only in this namespace.
+/// A place in a rig whose test process is gone: that was killed, or exited before its
+/// rigs were dropped. A rig with its lock is judged by that alone; one without (a rig
+/// already removed, where something still runs) by its maker's PID, but only in this
+/// namespace.
 fn stale(home: &Path) -> bool {
     let tmp = std::env::temp_dir();
     let real = fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
-    let parent = home.parent();
-    if parent != Some(tmp.as_path()) && parent != Some(real.as_path()) {
+    // The other machines of a rig are folders in it.
+    let at = [&tmp, &real].map(|tmp| Some(tmp.as_path()));
+    let Some(home) = home.ancestors().find(|p| at.contains(&p.parent())) else {
         return false;
-    }
+    };
     let name = home
         .file_name()
         .and_then(|n| n.to_str())
@@ -379,7 +387,8 @@ pub fn sweep_stale() {
 }
 
 /// This user's processes whose HOME passes, other than this one. Every command of a
-/// rig gets its HOME, and so does whatever that starts.
+/// rig gets its HOME or, on another machine, a folder in it, and so does whatever that
+/// starts.
 #[cfg(target_os = "linux")]
 pub fn leftovers(home: impl Fn(&Path) -> bool) -> Vec<rustix::process::Pid> {
     let me = std::process::id().to_string();
@@ -565,19 +574,23 @@ fn a_failed_test_leaves_no_rig_and_nothing_running_in_it() {
     let (tell, told) = channel();
     let failed = std::thread::spawn(move || {
         let rig = Rig::new();
-        let mut sleep = Command::new("sleep");
-        let hung = sleep.arg("300").env_clear().env("HOME", &rig.home);
-        tell.send((rig.home.clone(), hung.spawn().unwrap()))
-            .unwrap();
+        let hung = [rig.home.clone(), rig.home.join("far")].map(|home| {
+            let mut sleep = Command::new("sleep");
+            sleep.arg("300").env_clear().env("HOME", home);
+            sleep.spawn().unwrap()
+        });
+        tell.send((rig.home.clone(), hung)).unwrap();
         panic!("a test that fails");
     });
     assert!(failed.join().is_err());
-    let (home, mut hung) = told.recv().unwrap();
+    let (home, hung) = told.recv().unwrap();
     assert!(!home.exists(), "{}", home.display());
-    #[cfg(target_os = "linux")]
-    assert!(hung.try_wait().unwrap().is_some(), "still running");
-    let _ = hung.kill();
-    let _ = hung.wait();
+    for mut hung in hung {
+        #[cfg(target_os = "linux")]
+        assert!(hung.try_wait().unwrap().is_some(), "still running");
+        let _ = hung.kill();
+        let _ = hung.wait();
+    }
 }
 
 #[test]
@@ -600,9 +613,28 @@ fn a_sweep_removes_only_rigs_nobody_holds() {
     // Without a lock: of another namespace, or of this one.
     let elsewhere = dir(format!("{}-{}-2", gone.id(), ns + 1));
     let here = dir(format!("{}-{ns}-3", gone.id()));
-    sweep_stale();
+    // What still runs on the other machine of a rig that is held, and of one that is gone.
+    let past = tmp.join(format!("{PREFIX}{}-{ns}-4", gone.id()));
+    let mut runs = [&held, &past].map(|rig| {
+        let mut sleep = Command::new("sleep");
+        sleep.arg("300").env_clear().env("HOME", rig.join("far"));
+        sleep.spawn().unwrap()
+    });
+    // Another sweep at the same moment may have the lock, and is still removing the rig.
+    eventually("those that nobody holds go", || {
+        sweep_stale();
+        !free.exists() && !here.exists()
+    });
     assert!(held.exists() && elsewhere.exists());
-    assert!(!free.exists() && !here.exists());
+    #[cfg(target_os = "linux")]
+    {
+        assert!(runs[0].try_wait().unwrap().is_none(), "of a rig in use");
+        assert!(!runs[1].wait().unwrap().success());
+    }
+    for run in &mut runs {
+        let _ = run.kill();
+        let _ = run.wait();
+    }
     // A concurrent spawn can retain the same open file description between
     // fork and exec. Model that window without depending on thread timing.
     let inherited = lock.try_clone().unwrap();

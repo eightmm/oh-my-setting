@@ -43,7 +43,7 @@ function projectList(draw, more) {
     if (ORDERS[by]) shown.sort(ORDERS[by]);
     return [
       h("div.tools", null,
-        h("input", { type: "search", "aria-label": "Search projects", placeholder: "Search projects (/)", value: text, oninput: (e) => { text = e.target.value; draw(); } }),
+        h("input", { type: "search", "aria-label": "Search projects", placeholder: `Search projects${matchMedia("(hover: hover) and (pointer: fine)").matches ? " (/)" : ""}`, value: text, oninput: (e) => { text = e.target.value; draw(); } }),
         choice("Show", Object.entries(FILTERS).filter(([name, [, test]]) => name !== "away" || name === only || projects.some(test))
           .map(([name, [word, test]]) => [name, [word, r.data && h("span.num", null, ` ${found.filter(test).length}`)]]), only, (v) => { only = v; draw(); }),
         h("label", null, "Order ", h("select", { onchange: (e) => { by = e.target.value; draw(); } },

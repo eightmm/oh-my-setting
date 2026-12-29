@@ -659,6 +659,15 @@ in temporary projects. Four warmups then 40 samples per condition. Git and RPC
 arrays list distinct counts per invocation. Times are in milliseconds. The
 active goal and stop rule were checked on every projection; no model ran.
 
+[Four clusters](four-clusters.jsonl): `tests/fixtures/compute` through `oms on NAME --submit`, and one
+request in plain Korean to a new `pi --mode rpc`. Seconds count from the request; `whole_s`
+includes the queue. Names of machines are left out.
+
+[Summary edits](summary-edits.jsonl): one private session copied up to the entry before its
+6th, 36th and 51st compaction, with a new session id, then `/compact` over `pi --mode rpc` with
+only the OMS extension and an empty state folder. `pi` is the entry that the session already
+had there. `wall_s` is the whole command. No session text is kept here.
+
 [Checkpoint replay](checkpoint-replay.jsonl) contains counts and hook timings,
 not session text. [Incident follow-up](incident-followup.jsonl) records v07/v08
 on the three arms, with local identifiers removed. The two series use different
@@ -1208,6 +1217,22 @@ with a fake Claude edit. `finished` let the check exit normally. We checked
 the request totals on two new controllers and tried a distinct worker
 on the second. `summary_ms` includes one local RPC round trip. These are
 fixture tokens, not paid calls or a power-loss test.
+
+[Slurm and power loss](slurm-power-loss.jsonl) has one row per question and
+build, with `columns` and one entry in `runs` for each submission: a client
+killed or not, when the job was released or cancelled, how often it started
+and ended by its own ledger, and the last state in the record. Seconds are
+since the launch. Two virtual machines, Slurm 23.11 with one node, `SIGKILL`
+of the virtual machine as the power loss, the installed timer. A `runs` entry
+with 0 starts and the record `ended 0` is a success that was another job's
+(L3-5, L5-5, L6-5). The first letter and number of a label name the round.
+The log of calls there counted 401 submissions; 307 of them have an entry in
+`runs`, with 2 that were never sent.
+Rounds L4 and N4 are not clean, as the node had drained itself. Job
+and run numbers, host names and the log of what was done to the machines are
+left out. The rows are of the builds they name; what was fixed after them is in
+[the evaluation](../evaluation.md#jobs-on-hold-and-jobs-that-slurm-forgets).
+No model calls.
 
 [Budget replay](budget-refusal.jsonl) compares `02953a690b65` with
 `cadd86b533b7`, debug builds, real CLI RPC and fake providers, eight pairs

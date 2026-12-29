@@ -77,7 +77,7 @@ busy() {
 slurmed() {
 	[ -z "$jobs_asked" ] || return 0
 	jobs_asked=1
-	jobs_now=$(quiet squeue --me -h -t all -o '%i %T %V %r %Z') && jobs_known=1
+	jobs_now=$(quiet squeue --me -a -h -t all -o '%i %T %V %r %Z') && jobs_known=1
 	return 0
 }
 # Without this number nothing there stops the job or keeps its copy.
@@ -558,10 +558,11 @@ datasets() {
 			fi
 		done <<<"$SETS")
 }
+# With `-a` also those in a hidden partition, which otherwise look as if Slurm had lost them.
 queue() {
-	rows=$(quiet squeue --me --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
+	rows=$(quiet squeue --me -a --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
 		Partition NumNodes MaxNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
-		TimeLimit SubmitTime StartTime EndTime exit_code Account Reason WorkDir StdOut StdErr Name)")
+		TimeLimit SubmitTime StartTime EndTime AccrueTime exit_code Account Reason WorkDir StdOut StdErr Name)")
 	code=$?
 	say queue
 	printf '%s\n' "$rows"
