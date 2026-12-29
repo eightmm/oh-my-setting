@@ -4096,8 +4096,8 @@ Not covered: what the command itself writes. A run that had ended 12 s and 32 s 
 lost, and its small result files came empty in a collection that is called complete. In a virtual
 machine the host keeps what the disk was told, so nothing here shows how a real disk with a cache
 of its own behaves, and NFS and Lustre were not tried. After a loss `sacct` can show a job as
-RUNNING for ever; OMS counts it and refuses new jobs until its record is forgotten or an
-administrator repairs the accounting.
+RUNNING for ever. The builds measured here counted it and refused new jobs; since then a job that
+only the accounting shows ends as lost after three looks.
 
 ### A reserved GPU beside a model server
 

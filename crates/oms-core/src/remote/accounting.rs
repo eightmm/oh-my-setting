@@ -1,8 +1,8 @@
 //! Match live and historical Slurm rows to submissions before updating or controlling jobs.
 
 use super::{
-    Contact, Event, Link, MOST_ROWS, Progress, Record, Span, Word, follow, load, records, save,
-    transport::settled, unread, word,
+    By, Contact, Event, Link, MOST_ROWS, Progress, Record, Span, Word, follow, load, records,
+    recover, save, transport::settled, unread, word,
 };
 use crate::{
     cache::{self, Reading},
@@ -90,8 +90,8 @@ pub(super) async fn settle(
 /// Settles the submission among these runs that waits longest for it, one a look, where a
 /// process ended before it had: the user asked for that job. Only while no start is under
 /// way, and by what the files say now: this process may have read them long ago. Without the
-/// directory `cwd` of its project nobody is there, and this only finds its number: whether
-/// it may be let go is not to be told then, so it stays on hold.
+/// directory `cwd` of its project nobody is there, and this only finds its number:
+/// [`let_go`] does the rest.
 pub(super) async fn resume(link: &Link<'_>, ids: &[String], cwd: Option<&Path>, age: i64) {
     let (store, name) = (link.store, link.name);
     let Ok(Some(turn)) = try_turn(store, name) else {
@@ -101,9 +101,12 @@ pub(super) async fn resume(link: &Link<'_>, ids: &[String], cwd: Option<&Path>, 
     let left = ids.iter().filter_map(|id| load(store, id).ok());
     let left = left.filter(|r| {
         let held = || r.slurm.as_ref().is_some_and(|s| s.held);
-        r.live() && r.seen_at <= before && (!r.numbered() || cwd.is_some() && held())
+        let held = || cwd.is_some() && held() && !recover::given_up(store, &r.id, link.by);
+        r.live() && r.seen_at <= before && (!r.numbered() || held())
     });
-    let Some(mut record) = left.min_by_key(|r| r.seen_at) else {
+    // One look saw all that have a number: then the one that was refused last comes last.
+    let key = |r: &Record| (r.seen_at, recover::written(store, &r.id));
+    let Some(mut record) = left.min_by_key(key) else {
         return;
     };
     let Ok(cfg) = Paths::from_env().and_then(|paths| Config::for_machines(&paths)) else {
@@ -141,10 +144,47 @@ pub(super) async fn resume(link: &Link<'_>, ids: &[String], cwd: Option<&Path>, 
         // Local records, user limits and command outcomes say nothing
         // about whether the machine will answer an unrelated attach.
         Ok(Err(e)) if matches!(e.kind, FailureKind::TransportError | FailureKind::Timeout) => e,
-        Ok(_) => return,
+        Ok(Err(e)) => return recover::refuse(store, &record.id, &e),
+        Ok(Ok(())) => return,
         Err(_) => Failure::new(FailureKind::Timeout, "no answer in time"),
     };
     gone(link, error);
+}
+
+/// Lets one job go that a process left on hold as it ended, with nobody there, from where the
+/// user started it. What stands against it is only kept for whoever asks: it says nothing
+/// about the machine, where others wait for their next look.
+pub(super) async fn let_go(link: &Link<'_>, ids: &[String]) {
+    let (store, name) = (link.store, link.name);
+    let Ok(Some(_turn)) = try_turn(store, name) else {
+        return;
+    };
+    let Ok(cfg) = Paths::from_env().and_then(|paths| Config::for_machines(&paths)) else {
+        return;
+    };
+    let same = cfg.machines.get(name) == Some(link.machine);
+    let Some(limits) = link.machine.submit.as_ref().filter(|_| same) else {
+        return;
+    };
+    let held = ids.iter().filter_map(|id| load(store, id).ok());
+    let held = held.filter(|r| {
+        let held = |s: &super::Submitted| s.held && !s.stopping;
+        r.live() && r.numbered() && link.holds(r) && r.slurm.as_ref().is_some_and(held)
+    });
+    let held = held.filter_map(|r| Some((recover::home(store, &cfg, &r).ok()?, r)));
+    // One a round, the one that was refused last after the others.
+    let Some((cwd, mut record)) = held.min_by_key(|(_, r)| recover::written(store, &r.id)) else {
+        return;
+    };
+    // Another submission waits for its turn meanwhile.
+    let done = vet(link, &mut record, limits, Some(&cwd));
+    let done = tokio::time::timeout(BRIEF, done).await.unwrap_or_else(|_| {
+        let why = format!("its check took more than {} s", BRIEF.as_secs());
+        Err(Failure::new(FailureKind::Timeout, why))
+    });
+    if let Err(e) = done {
+        recover::refuse(store, &record.id, &e);
+    }
 }
 
 /// The machine did not answer: counted like a failed look, so that nobody tries at once.
@@ -354,6 +394,14 @@ pub(crate) async fn confirmed(
                 if !reading.jobs.iter().any(|j| r.owns(j)) || !learn(&mut r, &reading) {
                     continue;
                 }
+                // What nobody can tell for sure, as of an accounting that lags behind, undoes
+                // no end that is known.
+                if r.live()
+                    && r.attempt() == before
+                    && r.slurm.as_ref().is_some_and(|s| s.unsure > 0)
+                {
+                    continue;
+                }
                 if before != r.attempt() || r.live() {
                     r.seen_at = crate::now();
                     if save(&store, &r).is_ok() {
@@ -437,10 +485,11 @@ pub(super) async fn vet(
         return save(link.store, record);
     }
     if !seen.confirms(record, &job) {
-        return Err(Failure::invalid(format!(
+        let why = format!(
             "cannot confirm that held job {job} belongs to {}; nothing was released or cancelled",
             record.id
-        )));
+        );
+        return Err(Failure::new(FailureKind::PermissionDenied, why));
     }
     let over = record
         .slurm
@@ -460,6 +509,18 @@ pub(super) async fn vet(
                 .filter(|r| r.live() && r.machine == record.machine)
                 .filter_map(|r| r.slurm.as_ref()?.job.as_ref())
                 .collect();
+            // It has ended for sure only once enough looks agree: until then it is neither
+            // counted nor left out.
+            let mut gone = seen.jobs.iter().skip(seen.queued);
+            if let Some(old) =
+                gone.find(|j| j.id != job && j.phase() == Phase::Unknown && ours.contains(&&j.id))
+            {
+                return Err(Failure::invalid(format!(
+                    "{0} stays on hold: job {1} is {2}, and may count until {SURE} looks in a \
+                     row find it so; `oms attach {0}` looks again and releases this one",
+                    record.id, old.id, old.state
+                )));
+            }
             let jobs = seen
                 .jobs
                 .iter()
@@ -482,6 +543,14 @@ pub(super) async fn vet(
     }
     link.held(record)?;
     if let Some(why) = why {
+        if link.by == By::Timer {
+            // The end of another job makes no room for what is too much by itself.
+            let kind = match over || slurm::beyond(limits, &job, &rows).is_some() {
+                true => FailureKind::LimitReached,
+                false => FailureKind::InvalidRequest,
+            };
+            return Err(Failure::new(kind, why));
+        }
         control(link, record, "scancel").await?;
         let why = format!("job {job} was cancelled before it started: {why}");
         record.progress = Progress::Never;
@@ -495,6 +564,15 @@ pub(super) async fn vet(
         return Err(Failure::invalid(format!(
             "{id} stays on hold: {name}: {why}"
         )));
+    }
+    let other = |row: &&&Job| row.reason.as_deref() != Some("JobHeldUser");
+    if link.by != By::User
+        && let Some(row) = rows.iter().find(other)
+    {
+        // `sbatch --hold` gives no other reason.
+        let why = row.reason.as_deref().unwrap_or_default();
+        let why = format!("somebody else holds job {job}: {why}");
+        return Err(Failure::new(FailureKind::PermissionDenied, why));
     }
     control(link, record, "scontrol release").await?;
     if let Some(slurm) = &mut record.slurm {
@@ -515,7 +593,14 @@ pub(super) async fn vet(
 /// Does something to exactly the job that this run submitted.
 async fn control(link: &Link<'_>, record: &Record, how: &str) -> Result<()> {
     let (contact, heard) = order(link, record, how).await?;
-    settled(contact, heard).map(drop)
+    // A refusal, unlike trouble on the way, is no reason to ask again.
+    let refused = matches!(heard, Some(Word::No(_)));
+    settled(contact, heard)
+        .map(drop)
+        .map_err(|e| match refused {
+            true => Failure::new(FailureKind::CommandFailed, e.message),
+            false => e,
+        })
 }
 
 /// The same, with all that is known of how it went.
@@ -532,6 +617,7 @@ pub(super) async fn order(
         ("ID", &*record.id),
         ("JOB", job),
         ("HOW", how),
+        ("ALONE", if link.by == By::User { "" } else { "1" }),
     ];
     let mut heard = None;
     let mut said = |line: &str| heard = Some(word(line));
@@ -647,7 +733,13 @@ async fn ask(
                 row.failed_steps = job.failed_steps;
             }
         } else if !found.jobs[..found.queued].iter().any(|r| r.id == job.id) {
-            found.jobs.push(job);
+            // The controller was asked just before and has no such job, so nothing of it waits
+            // or runs, whatever is left of it here, as after the loss of a node.
+            let state = match job.live() {
+                true => format!("{} only in the accounting", job.state),
+                false => job.state.clone(),
+            };
+            found.jobs.push(Job { state, ..job });
         }
     }
     Ok(found)
@@ -746,6 +838,8 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     // Its number alone may be another job's by now.
     let owned: Vec<_> = found.jobs.iter().filter(|j| record.owns(j)).collect();
     let listed = found.jobs.iter().take(found.queued).any(|j| record.owns(j));
+    // Somebody let it go: a hold after that is not the one of OMS.
+    let free = listed && owned.iter().any(|j| !j.held());
     let Some(slurm) = &mut record.slurm else {
         let mine = found.runs.iter().find(|(id, ..)| *id == record.id);
         if let Some((_, code, span)) = mine {
@@ -897,7 +991,7 @@ fn learn(record: &mut Record, found: &Found) -> bool {
     }
     // One that ended on hold, as cancelled, is not waiting to be checked.
     let live = record.live();
-    if let Some(slurm) = record.slurm.as_mut().filter(|_| !live) {
+    if let Some(slurm) = record.slurm.as_mut().filter(|_| !live || free) {
         slurm.held = false;
     }
     true

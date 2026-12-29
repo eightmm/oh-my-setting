@@ -140,6 +140,7 @@ impl<'a> Link<'a> {
             name,
             machine,
             collection: None,
+            by: super::By::User,
         }
     }
 
