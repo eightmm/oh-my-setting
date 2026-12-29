@@ -256,6 +256,33 @@ test("a project says when the inbox does not list all that waits there", async (
   const items = [{ kind: "patch_review", project_id: "p1", run: "r1", next: "review patch", at: 1 }];
   const { draw } = listed([made(1)], { items, total: 5 }, 5);
   await until("the rest", () => draw().textContent.includes("5 decisions in all"));
+  // Where every decision is there, only the failures can be more.
+  const more = listed([made(1)], { items: [...items, { ...items[0], kind: "timed_out", why: "timeout", run: "r2" }], total: 230 }, 1);
+  await until("the failures", () => more.draw().find("group").length === 2);
+  assert.doesNotMatch(more.draw().textContent, /in all here/);
+  assert.match(more.draw().find("group")[1].textContent, /^At least 1 failedreview patch/);
+});
+
+test("the page of a project leads with what is to be decided, and does not repeat its name in the rows", async () => {
+  const goals = [["g1", "make it fast", 7], ["g2", "make it small", 9]].map(([id, objective, touched_at]) => ({ id, objective, touched_at, state: "paused", criteria: [], progress: "done so far ".repeat(60), turns: 1, max_turns: 9, started_at: 1 }));
+  const items = [{ kind: "goal_paused", project_id: "p1", project: "one", run: null, next: "resume or stop the goal", at: 9 }, waiting("command_failed", "r2", 4)];
+  const { draw } = listed([made(1)], { items, total: 2 }, 1, [], goals);
+  const plain = answer;
+  const work = { project_id: "p1", action: "delegate", status: "running", task: "Fix the parser", activity: "Reads", provider: "codex", at: 1 };
+  answer = (path) => (path === "/overview" ? { projects: [], live: [{ ...work, id: "r9" }, { ...work, id: "r8", action: "job", task: "make" }, { ...work, id: "m1", action: "remote" }, { ...work, id: "r7", project_id: "p2" }] } : plain(path));
+  await until("all of it", () => draw().find("at").length === 2 && draw().find("goal").length === 2);
+  const page = draw();
+  assert.match(page.textContent, /Needs you.*Pi sessions.*At work.*1 failed.*Goals.*Runs/);
+  const [goal, failure] = page.find("wait");
+  assert.match(goal.textContent, /^make it smallgoal paused/);
+  assert.equal(goal.href, undefined, "the page is here already");
+  assert.equal(page.find("group")[1].find("wait")[0], failure);
+  assert.equal(page.find("group")[1].open, undefined);
+  assert.deepEqual(page.find("at").map((n) => [n["data-key"], n.find("tile").length, /one/.test(n.textContent)]), [["r9", 0, false], ["r8", 0, false]]);
+  // What came long after the beginning of a note is a press away, and none of it is left out.
+  const long = page.find("goal")[0].querySelector("details");
+  assert.ok(long.childNodes[0].textContent.length < 250);
+  assert.equal(long.textContent.replace("\u2026", ""), goals[0].progress);
 });
 
 test("the checkout of a project that is here is shown", async () => {
@@ -325,8 +352,8 @@ test("a goal tells what is verified from what is only said", async () => {
 test("a job whose cancel Slurm took says so until it has ended", async () => {
   const slurm = { job: "101", state: "RUNNING", stopping: true };
   const page = new Node();
-  for (const [status, said] of [["running", "101, RUNNING, cancel requested"], ["cancelled", "101, RUNNING"]]) {
-    listed([made(1, { status, remote: { slurm } })]);
+  for (const [status, said, changed, commit] of [["running", "101, RUNNING, cancel requested", 1, " and 1 uncommitted file"], ["cancelled", "101, RUNNING", 0, ""]]) {
+    listed([made(1, { status, action: "remote", remote: { slurm, head: "1a2b3c4d5e6f", changed } })]);
     const view = runView("r1", "result", () => {});
     const job = () => {
       page.replaceChildren(...[view.render()].flat(9));
@@ -334,6 +361,7 @@ test("a job whose cancel Slurm took says so until it has ended", async () => {
     };
     await until("the job", () => job());
     assert.equal(job(), said);
+    assert.ok(page.textContent.includes(`Commit1a2b3c4d${commit}Last heard of`), page.textContent);
   }
 });
 
@@ -705,7 +733,7 @@ test("the machine list says when each last answered, and folds those that OMS do
   await until("new inventory", () => draw().textContent.includes("lab2"));
   // An answer from then is not said to be one of now, and Tailscale is named only where it differs.
   assert.deepEqual(draw().find("machine").slice(0, 4).map((m) => m.textContent.replace(/\d+d ago/g, "AGO")), ["plainnever connectedOMS has not looked at it yet.",
-    "worksanswered AGOworks is good", "awayanswered AGO, offline on Tailscale AGOaway is goodn4 is down, AGO", "shutunreachable AGOshut is good"]);
+    "worksanswered AGOworks is good", "awayanswered AGO, offline on Tailscale AGOn4 is down, AGOaway is good", "shutunreachable AGOshut is good"]);
   const [closed] = draw().find("group");
   assert.match(closed.textContent, /^3 machines that OMS does not connect tolab0linux.*lab1linux.*lab2linux/);
   assert.equal(closed.open, undefined);
@@ -728,8 +756,10 @@ test("a machine is looked at only where that is allowed, and says what came of i
     await new Promise((r) => setTimeout(r, 20));
     assert.deepEqual(offered(draw), all, JSON.stringify([more, read_only]));
   }
-  const { draw } = open({});
+  const { draw } = open({ off: ["n4 is down"], tailscale: { state: "offline", at: 9 }, jobs: [{ id: "m1", phase: "succeeded", live: false }, { id: "m2", phase: "running", live: true }] });
   await until("the button", () => button(draw(), "Look now\u2026"));
+  assert.match(draw().textContent, /^labavailable .* ago, offline on Tailscale .* agon4 is down, .* ago/, "what is wrong with it stands at the top");
+  assert.deepEqual(draw().find("job").map((j) => j["data-key"]), ["m2", "m1"], "what still runs comes first");
   button(draw(), "Look now\u2026").onclick();
   assert.deepEqual(sent, []);
   button(dialog, "Look now").onclick();
@@ -859,12 +889,14 @@ test("what waits is told once, and what was there before is not", async () => {
   await noticing("decisions");
   const old = waiting("patch_review", "r1", 5);
   const goal = waiting("goal_paused", null, 6);
+  const unchecked = waiting("verification_failed", "r4", 8);
   const failure = waiting("agent_failed", "r2", 7);
   assert.deepEqual(told(box([old])), [], "the first answer is only remembered");
   const next = box([old, goal, failure]);
   assert.deepEqual(told(next), ["repo: see goal_paused"]);
   assert.deepEqual(told(next), [], "the same answer again");
   assert.deepEqual(told(box([failure, goal, old])), []);
+  assert.deepEqual(told(box([unchecked, failure, goal, old])), ["repo: see verification_failed"], "its patch waits for a yes or no too");
   assert.deepEqual(told(box([])), []);
   assert.deepEqual(told(box([old])), ["repo: see patch_review"], "it was settled and came back");
   await noticing("failures");
@@ -1320,8 +1352,8 @@ test("the overview shows each project with what was last said, what is at work, 
   const quota = [{ login: "codex", window: "weekly", last_used: 90, last_at: 1, resets_at: 9e9 }];
   answer = (path) => (path === "/sessions" ? { ...chat.sessions, sessions: [{ ...chat.sessions.sessions[0], last }, { ...chat.sessions.sessions[0], id: "s2", name: null, project_id: null, state: "asking" }] }
     : path === "/jobs" ? { jobs: [job, { ...job, id: "m2", live: false }] } : path.startsWith("/usage") ? { summary: { quota } } : path === "/machines" ? { machines: [] }
-    : path === "/inbox" ? { items: [waiting("command_failed", "r8", 4), waiting("patch_review", "r7", 3)], total: 2, decisions: 1 }
-    : { read_only: false, counts, inbox_total: 2, projects: known, live: [work] });
+    : path === "/inbox" ? { items: [waiting("command_failed", "r8", 4), waiting("patch_review", "r7", 3), waiting("connection_lost", "r6", 2)], total: 3, decisions: 1 }
+    : { read_only: false, counts, inbox_total: 7, projects: known, live: [work] });
   forget();
   const view = overview();
   const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
@@ -1335,7 +1367,9 @@ test("the overview shows each project with what was last said, what is at work, 
   assert.match(page.find("card")[0].textContent, /^SHshop.*2 decisions$/);
   assert.deepEqual(page.find("wait").map((n) => n["data-key"]), ["patch_review r7"], "only what is to be decided needs somebody");
   assert.equal(page.find("names")[0].textContent, "BCBioColony");
-  assert.match(page.textContent, /1 at work, 2 decisions for you3 done and 1 failed/);
+  const ways = (node) => [...(node.href === "#/inbox" ? [node.textContent] : []), ...node.childNodes.flatMap(ways)];
+  assert.deepEqual(ways(page), ["1 failed", "1 more to look at", "All 7", "2 decisions"]);
+  assert.match(page.textContent, /1 at work, 7 decisions for you3 done and 1 failed in 24 hours1 more to look at/);
   assert.match(page.find("at")[0].textContent, /^BCFix the parsersolReads parser\.rs/);
   assert.deepEqual(page.find("job").map((j) => j.find("what")[0].textContent), ["fold-7"], "only what still runs there, by the name it was given");
   assert.match(page.find("plan")[0].textContent, /^codex weekly10% left/);
@@ -1356,7 +1390,7 @@ test("the row of a project tells what its Pi does, what waits and what failed", 
     [["idle"], 0, /shopPi is idle1 failed in 24h/, [0, 0]],
     [["idle", "working"], 0, /shopPi works1 failed in 24h/, [0, 1]],
     [["working", "asking"], 0, /shopPi asks1 failed in 24h/, [1, 1]],
-    [["asking"], 2, /shopPi asks1 failed in 24h.*2 decisionschanged/, [1, 0]],
+    [["asking"], 2, /shopPi asks1 failed in 24h.*2 decisionsused/, [1, 0]],
   ]) {
     open = states?.map((state, i) => session({ id: `s${i}`, project_id: "p1", state }));
     waiting = waits;
@@ -1373,7 +1407,7 @@ test("the row of a project tells what its Pi does, what waits and what failed", 
 test("the GPUs of this computer are shown as they are used, and nothing where there is none", async () => {
   const { overview } = await import(new URL("views.js", ui));
   let gpu;
-  answer = (path) => (path === "/gpu" ? gpu : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines: [] } : path.startsWith("/usage") ? { summary: { quota: [] } }
+  answer = (path) => (path === "/gpu" ? gpu : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines: [] } : path === "/inbox" ? box([]) : path.startsWith("/usage") ? { summary: { quota: [] } }
     : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
   const cards = [{ name: "RTX 6000", usage: "in use, 40 GB used" }, { name: "RTX 6000", usage: "free" }];
   for (const [said, words] of [
@@ -1401,16 +1435,21 @@ test("the GPUs of this computer are shown as they are used, and nothing where th
 test("the overview shows each machine that OMS may use, and what of a cluster is out of service", async () => {
   const { overview } = await import(new URL("views.js", ui));
   const one = (name, state, off) => ({ name, state, off, looked_at: 5, last: null, tailscale: { state: "online" } });
-  const machines = [one("lab", "unknown", ["partition old is closed", "n4 is down (gpu, 2 GPUs)"]), one("small", "available", []), one("closed", "disabled", [])];
+  const machines = [one("lab", "unknown", ["partition old is closed", "n4 is down (gpu, 2 GPUs)", "n5 is down"]), one("small", "available", []), one("closed", "disabled", ["n1 is down"])];
   answer = (path) => (path === "/gpu" ? { state: "none" } : path === "/sessions" ? { sessions: [], silent: [], others: [] } : path === "/jobs" ? { jobs: [] } : path === "/machines" ? { machines }
-    : path.startsWith("/usage") ? { summary: { quota: [] } } : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
+    : path === "/inbox" ? box([]) : path.startsWith("/usage") ? { summary: { quota: [] } } : { read_only: true, counts: { done: 0 }, inbox_total: 0, projects: [], live: [] });
   forget();
   const view = overview();
   const show = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
   await until("the machines", () => show().find("machine").length === 2);
   const page = show();
-  assert.match(page.find("off")[0].textContent, /^partition old is closed; n4 is down \(gpu, 2 GPUs\), .+ ago$/);
-  assert.equal(page.find("off").length, 1);
+  // At the top the first two, and in its row further down all of it.
+  const [top, row, ...more] = page.find("off");
+  assert.equal(top.href, "#/machine/lab");
+  assert.match(top.textContent, /^lab: partition old is closed; n4 is down \(gpu, 2 GPUs\) and 1 more, .+ ago$/);
+  assert.match(row.textContent, /^partition old is closed; n4 is down \(gpu, 2 GPUs\); n5 is down, .+ ago$/);
+  assert.deepEqual(more, []);
+  assert.ok(page.textContent.indexOf("lab: partition") < page.textContent.indexOf("Plan limits"));
   assert.match(page.textContent, /lab.*small.*1 machine not in use\./);
 });
 
@@ -1428,7 +1467,7 @@ test("the overview leads with every saved plan and a week of worker usage, even 
     answer = (path) => {
       asked.push(path);
       if (path.startsWith("/usage")) return { plans: readings, unreported: ["other"], summary: { groups, quota: [{ ...q, login: "old" }] } };
-      return { projects: [], counts: { done: 0 }, machines: [], jobs: [], sessions: [], others: [], silent: [] };
+      return { projects: [], counts: { done: 0 }, machines: [], jobs: [], items: [], sessions: [], others: [], silent: [] };
     };
     const view = overview();
     const draw = () => { begin(); const node = new Node(); node.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return node; };
@@ -1452,15 +1491,15 @@ test("the overview leads with every saved plan and a week of worker usage, even 
 
 test("jobs at work come first, and why one waits or failed can be read without a mouse", async () => {
   const job = (id, more) => ({ id, project_id: null, machine: "hub", job: "77", task: "train.sh", why: null, started_at: 1, seen_at: 2, ...more });
-  answer = (path) => (path === "/jobs" ? { jobs: [job("m1", { phase: "failed", live: false, why: "never started: job 77 was cancelled before it started" }), job("m2", { phase: "queued", live: true, why: "Resources" })] } : { projects: [] });
+  answer = (path) => (path === "/jobs" ? { jobs: [job("m1", { phase: "failed", live: false, why: "never started: job 77 was cancelled before it started" }), job("m2", { phase: "queued", live: true, why: "waits: Resources" })] } : { projects: [] });
   forget();
   const view = jobs();
   const draw = () => { begin(); const page = new Node(); page.replaceChildren(...[view.render()].flat(9).filter((n) => n instanceof Node)); settle(); return page; };
   await until("the jobs", () => draw().find("job").length === 2);
-  assert.match(draw().textContent, /Running and queued.*Resources.*Ended.*Never started: job 77 was cancelled/);
+  assert.match(draw().textContent, /Not ended.*Waits: Resources.*Ended.*Never started: job 77 was cancelled/);
   const [waits, failed] = draw().find("job").map((j) => j.find("meta")[0].textContent);
-  assert.match(waits, /^hubjob 77started .*seen .*Resources$/);
-  assert.match(failed, /^hubstarted .*Never started/, "the number stands there once");
+  assert.match(waits, /^hubjob 77sent .*seen .*Waits: Resources$/);
+  assert.match(failed, /^hubsent .*Never started/, "the number stands there once");
   assert.equal(draw().find("tile")[0].textContent, "", "a drawing, where no project is known");
 });
 
@@ -1475,7 +1514,7 @@ test("tokens that runs did not report are not shown as none", async () => {
   assert.deepEqual(tokens(), ["5,6", "at least 5,at least 6", "unknown,unknown"]);
   button(draw(), "All numbers").onclick();
   assert.equal(draw().find("lean").length, 0);
-  assert.ok(button(draw(), "Fewer numbers"));
+  assert.equal(button(draw(), "Fewer numbers")["aria-pressed"], undefined, "its words tell the state");
 });
 
 /// The page of a run or of a project beside the sessions `open`, for a login that may act unless `read_only`.

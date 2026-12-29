@@ -431,6 +431,15 @@ esac
     await t.go("#/projects");
     await t.until("the row of a project says that its Pi asks", async () => /Pi asks/.test(await t.text(`a.project[data-key="${asks.row.project_id}"]`)));
     await t.look("projects-asking");
+    // The list is another one with those, and the choice stays where it is meanwhile.
+    await t.page.route("**/api/v1/projects?all=1", async (r) => { await sleep(500); await r.continue(); });
+    const chosen = () => t.page.evaluate(() => document.activeElement.matches(".check input:checked"));
+    await t.page.focus(".check input");
+    await t.page.keyboard.press("Space");
+    await t.says("Loading\u2026", "the archived ones are loaded");
+    ok("the choice of them has the focus meanwhile", await chosen());
+    await t.until("they are there", async () => (await t.page.locator("a.project").count()) > 1);
+    ok("and has it still", await chosen());
     // Beside every page: what each Pi does, as the way to it.
     const side = async (id) => t.text(`.projs [data-key="${id}"]`);
     await t.until("the list at the side says that a Pi asks", async () => /asks you/.test(await side(asks.row.project_id)));
@@ -447,6 +456,8 @@ esac
     await t.go("#/inbox");
     const counted = await t.text('nav.links [href="#/inbox"] .badge');
     ok("the number at the inbox is that of the decisions", counted === "2" && (await t.page.locator(".wait:visible").count()) === 2, counted);
+    for (let i = 0; i < 4; i++) await t.page.keyboard.press("j");
+    ok("j stops at the last row that is not folded", await t.page.evaluate(() => document.activeElement === [...document.querySelectorAll(".wait")].filter((e) => e.checkVisibility()).at(-1)));
     await t.page.click('.group > summary:has-text("1 failed")');
     await t.look("inbox-failed");
     await t.page.click('.group .wait');
@@ -463,14 +474,26 @@ esac
     const job = (id, phase, more) => ({ id, phase, machine: "a-cluster", project_id: project, job: "153832", live: false, task: `--job-name=${id} run.sh`, why: null, started_at: now - 9000, seen_at: now - 60, ...more });
     const never = "never started: sbatch: error: CPU-only jobs take memory from the partition default (DefMemPerCPU) for each CPU they get: ask for more CPUs (-c, -n) for more memory. Remove --mem, --mem-per-cpu and --mem-per-gpu and submit again.";
     for (const [path, body] of [["machines", { local: { hardware: "8 cores, 32 GB memory", looked_at: now }, machines: [lab("a-cluster", { off: ["partition old is closed", "n4 is down (gpu, 2 GPUs)"], tailscale: { state: "offline", at: now - 60 } }), lab("shut", { state: "unreachable", last: { at: now - 60, state: "unreachable" } }), lab(LONG), lab("laptop", { state: "disabled", role: "development" })] }],
-      ["jobs", { jobs: [job("fold", "failed", { job: null, why: never }), job("done", "succeeded", { project_id: null }), job("wait", "queued", { live: true, why: "QOSMaxGRESPerUser" }), job("work", "running", { live: true }), job("lost", "unknown", { why: "ended, result unknown" })] }]]) {
+      ["jobs", { jobs: [job("fold", "failed", { job: null, why: never }), job("done", "succeeded", { project_id: null }), job("wait", "queued", { live: true, why: "waits: QOSMaxGRESPerUser" }), job("work", "running", { live: true }), job("lost", "unknown", { why: "ended, result unknown" })] }]]) {
       await t.page.route(`**/api/v1/${path}`, (r) => r.fulfill({ json: body }));
       await t.go(`#/${path}`);
       await t.until(`${path} are listed`, async () => (await t.main()).includes("a-cluster"));
       await t.look(`${path}-all`);
     }
     const listed = await t.main();
-    ok("a job that waits or failed says why", /Running and queued[^]*QOSMaxGRESPerUser[^]*Ended[^]*Never started: sbatch/.test(listed), listed);
+    ok("a job that waits or failed says why", /Not ended[^]*Waits: QOSMaxGRESPerUser[^]*Ended[^]*Never started: sbatch/.test(listed), listed);
+    // With many plans, and a cluster that is not whole, the main page still leads to what waits.
+    const plan = (login, window, more) => ({ login, window, last_used: 40, last_at: now - 60, resets_at: now + 9000, ...more });
+    const plans = [plan("codex", "weekly"), plan("codex", "5h", { resets_at: now - 5 }), plan("claude-subscription", "weekly (all models)", { last_used: 90, kept: true }), plan("agy", "5h", { resets_at: null }), plan("agy", "weekly"), plan("pi", "monthly")];
+    const groups = [{ key: "codex", runs: 2, unmeasured: 1, input_tokens: 1250, output_tokens: 50, cached_tokens: 250, cache_read_input: 1250 }];
+    await t.page.route("**/api/v1/usage*plans=1", (r) => r.fulfill({ json: { plans, unreported: [], summary: { groups, quota: [] } } }));
+    await t.go("#/");
+    await t.says(/a-cluster: partition old is closed; n4 is down/, "what of a cluster is out of service");
+    await t.look("overview-full");
+    await t.page.setViewportSize({ width: 390, height: 844 });
+    const first = (await t.page.locator(".first .wait").first().boundingBox()).y;
+    ok("on a phone the first decision is on the first screen", first < 700, first);
+    await t.page.setViewportSize({ width: 1440, height: 900 });
     // A page on the way.
     await t.page.route("**/api/v1/usage*", async (r) => { await sleep(3000); await r.continue().catch(() => {}); });
     await t.page.evaluate(() => { location.hash = "#/usage"; });

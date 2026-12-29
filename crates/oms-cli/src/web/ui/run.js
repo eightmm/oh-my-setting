@@ -67,7 +67,7 @@ function about(run, project, name) {
     ["Likely cause", run.failure_cause && [words(run.failure_cause.cause), run.failure_cause.evidence && h("div.quiet", null, run.failure_cause.evidence)]],
     ["Machine", r && [r.machine, r.computer && ` (${r.computer})`]],
     ["Slurm job", r?.slurm && `${known(r.slurm.job)}, ${known(r.slurm.state)}${live(run) && r.slurm.stopping ? ", cancel requested" : ""}`],
-    ["Commit", r?.head && [h("code", null, r.head.slice(0, 8)), r.changed > 0 && ` and ${count(r.changed)} uncommitted files`]],
+    ["Commit", r?.head && [h("code", null, r.head.slice(0, 8)), r.changed > 0 && ` and ${some(r.changed, "uncommitted file")}`]],
     ["Last heard of", r && [when(r.seen_at)]],
     ["Asked", at(run.created_at)],
     ["Started", at(run.started_at) || (live(run) ? "not yet" : "never")],

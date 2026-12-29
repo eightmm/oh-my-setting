@@ -179,8 +179,8 @@ opens the login page to the internet.
 
 The overview shows each project that has a session of Pi open on this computer, a run at work or a
 decision for you, with the last thing that was said in it, its model and whether Pi works or asks; the
-others stand below it by name. Of a cluster it names the nodes that are down and the partitions that are closed, as
-OMS last saw them. The list at the side, on every page of a wide screen, says of each project whether its Pi works, is
+others stand below it by name. Right below its first line it names
+the nodes of a cluster that are down and the partitions that are closed, as OMS last saw them. The list at the side, on every page of a wide screen, says of each project whether its Pi works, is
 idle or asks. A conversation can be opened and read: what was said, which tools ran and the
 beginning of what they printed, the answer that is being written, and why one broke off. The
 newest 50 entries come first, "Show earlier" goes back. Thinking and system messages are not
@@ -323,7 +323,7 @@ patch that waits or a login that is needed: for those look into the inbox.
   word of Tailscale and its age, marked stale after 30 seconds. It is not a ping, SSH check or
   permission to run. Run `oms machines --discover` on the OMS host to update that reading.
   **Reload list** rereads the configuration and saved results only.
-- **Jobs** lists what runs or is queued first. One that waits or failed says why, as Slurm or OMS put it.
+- **Jobs** lists first what has not ended, as far as OMS heard. One that waits or failed says why, as Slurm or OMS put it.
 - **Usage** on a phone begins with runs, failures and tokens; "All numbers" shows the rest. Where some
   runs reported no tokens the sum is "at least", and where none did "unknown".
 - Patches are shown with keys that OMS recognizes left out, and control characters by their

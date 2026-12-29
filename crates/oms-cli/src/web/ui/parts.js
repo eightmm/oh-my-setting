@@ -58,8 +58,6 @@ export function tailscale(t) {
     " ", h("span.quiet", null, "as of ", when(t.at)));
 }
 
-export const networkNote = () => note("quiet", "Tailscale shows a saved status, not an SSH check. Update it on the OMS host with ", h("code", null, "oms machines --discover"), ".");
-
 export const live = (run) => ["queued", "waiting", "starting", "running", "orphaned"].includes(run.status);
 
 /// Whether this login may only look. As long as nobody has said, it is neither yes nor no.
@@ -160,7 +158,7 @@ const sentence = (text) => clean(text).replace(/^./u, (c) => c.toUpperCase());
 /// What OMS started on other machines, as it last heard, with the reason where one waits or failed.
 export const jobRow = (j) => line("a.row.job", { href: to.run(j.id), "data-key": j.id }, {
   lead: tile(j.project_id), text: h("b", null, jobName(j)),
-  meta: [h("span.name", null, j.machine), j.job && !j.why?.includes(`job ${j.job}`) && `job ${j.job}`, h("span", null, "started ", when(j.started_at)),
+  meta: [h("span.name", null, j.machine), j.job && !j.why?.includes(`job ${j.job}`) && `job ${j.job}`, h("span", null, "sent ", when(j.started_at)),
     j.live && h("span.seen", null, "seen ", when(j.seen_at)), j.why && h("span.why", null, sentence(j.why))],
   side: state(j.phase),
 });
@@ -174,6 +172,9 @@ export function stands({ state: name, last, tailscale: t }) {
   return h("span.stands", null, last?.state === "available" ? mark("ring", ["answered ", at]) : [state(name), at && [" ", at]],
     against && !(t.at <= last?.at) && [", ", against, typeof t.at === "number" && when(t.at)]);
 }
+
+/// The nodes and partitions of a cluster that take no job, as of the last look.
+export const ill = (m) => m.off?.length > 0 && h("span.off", null, m.off.join("; "), ", ", when(m.looked_at));
 
 /// The beginning of a text without its marks, on one line.
 const gist = (text) => clean(text).replace(/\[([^\]\n]{1,200})\]\([^)\s]{1,500}\)/g, "$1").replace(/[*`#>|]+/g, "").replace(/\s+/g, " ").trim().slice(0, 220);
@@ -244,25 +245,27 @@ export function runRow(run) {
 }
 
 /// A run that is at work now, by what it does at this moment.
-export const liveRow = (r, name) => line("a.row.at", { href: to.run(r.id), "data-key": r.id }, {
-  lead: tile(r.project_id, name), text: command(r) ? h("code", null, first(r.task) || r.id) : first(r.task) || "no task text",
+export const liveRow = (r, name, named = true) => line("a.row.at", { class: named ? "" : "alone", href: to.run(r.id), "data-key": r.id }, {
+  lead: named && tile(r.project_id, name), text: command(r) ? h("code", null, first(r.task) || r.id) : first(r.task) || "no task text",
   // The last line that a command printed says little without the others.
-  meta: command(r) ? known(name) : [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || known(r.status))],
+  meta: command(r) ? named && known(name) : [h("span", null, known(r.model || r.provider)), h("span.last", null, first(r.activity) || known(r.status))],
   side: h("span.age", null, span(now() - r.at)),
 });
 
 /// What waits for a yes or no, as the server counts it. That cannot be put aside as seen.
 export const DECISIONS = ["patch_review", "verification_failed", "goal_paused", "question"];
 export const decides = (item) => DECISIONS.includes(item.kind);
+export const broke = (item) => STATES[item.kind]?.[1] === "cross";
 /// What only tells that something went wrong, by its number.
 export function troubles(items) {
-  const failed = items.filter((i) => STATES[i.kind]?.[1] === "cross").length;
+  const failed = items.filter(broke).length;
   return [failed && `${count(failed)} failed`, items.length > failed && `${count(items.length - failed)} to look at`].filter(Boolean).join(", ");
 }
 
 export function waitingRow(item, named = true) {
-  const where = item.run ? to.run(item.run) : item.project_id ? to.project(item.project_id) : null;
-  const why = item.why && item.why !== item.kind && item.why !== "unknown" && ` (${item.why.replaceAll("_", " ")})`;
+  // What is no run waits in its project, whose own page needs no way there.
+  const where = item.run ? to.run(item.run) : named && item.project_id ? to.project(item.project_id) : null;
+  const why = item.why && ![item.kind, "unknown", item.kind === "timed_out" && "timeout"].includes(item.why) && ` (${item.why.replaceAll("_", " ")})`;
   return line(where ? "a.row.wait" : "div.row.wait", { class: named ? "" : "alone", href: where, "data-key": `${item.kind} ${item.run || item.project_id || item.project}` }, {
     lead: named && tile(item.project_id, item.project),
     // What to do says itself beside a task: a patch is there to be reviewed.
@@ -307,7 +310,7 @@ export function projectRow(p) {
   return line("a.row.project", { href: to.project(p.id), "data-key": p.id }, {
     lead: tile(p.id, p.name), text: [h("b", null, known(p.name)), flags(p)],
     meta: [doing(p), h("span.root", { title: p.root }, h("bdi", null, p.root || "known only from remote work"))],
-    side: [p.waiting > 0 && mark("diamond", some(p.waiting, "decision")), h("span.age", null, p.now?.changed_at ? ["changed ", when(p.now.changed_at)] : ["used ", when(p.used_at)])],
+    side: [p.waiting > 0 && mark("diamond", some(p.waiting, "decision")), h("span.age", null, "used ", when(p.used_at))],
   });
 }
 
@@ -320,11 +323,11 @@ export function plan(q) {
   const over = reset !== null && reset <= now();
   const percent = left > 0 && left < 1 ? "<1" : Math.floor(left);
   return h("div.plan", { "data-key": `${q.login} ${q.window}` },
-    h("span.name", null, h("b", null, q.login), ` ${q.window}`), h("span.num", null, over ? "reset · unknown" : left === null ? "unknown" : `${percent}% left`),
+    h("span.name", null, h("b", null, q.login), ` ${q.window}`), h("span.num", null, over ? "unknown" : left === null ? "unknown" : `${percent}% left`),
     !over && left !== null && h("progress", { max: 100, value: left, class: left < 15 ? "bad" : left < 35 ? "warn" : "", "aria-label": `${q.login} ${q.window}, left` }),
     h("span.meta", null,
-      h("span", null, reset === null ? "no reset known" : `${over ? "reset" : "resets"} ${age(reset)} \u00b7 ${stamp(reset).slice(0, 16)}`),
-      h("span", null, "read ", when(q.last_at)), q.kept && h("span.tag", null, "old reading")));
+      h("span", null, reset === null ? "no reset known" : `${over ? "reset" : "resets"} ${age(reset)}`),
+      reset !== null && h("span.more", null, stamp(reset).slice(0, 16)), h("span.more", null, "read ", when(q.last_at)), q.kept && h("span.tag", null, "old reading")));
 }
 
 export function tokens(u) {
