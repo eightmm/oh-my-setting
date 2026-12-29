@@ -78,6 +78,12 @@ slurmed() {
 	jobs_now=$(quiet squeue --me -h -t all -o '%i %T %V %r %Z') && jobs_known=1
 	return 0
 }
+# Without this number nothing there stops the job or keeps its copy.
+numbered() {
+	printf '%s' "$1" >"$run/slurm"
+	keep
+	say job "$1"
+}
 # After a submission whose answer never came: the job, if Slurm shows exactly one that can
 # only be it. That one is on hold, as OMS submits them, in the copy OMS made for this run,
 # not older than the submission and not the job of another run. Otherwise it says what
@@ -115,8 +121,7 @@ taken() {
 		if [ "${mine:-$job}" = "$job" ]; then mine=$job; else mine=several; fi
 	done < <(printf '%s\n' "$jobs_now")
 	if [ -n "$mine" ] && [ "$mine" != several ] && [ -z "$IN" ]; then
-		printf '%s' "$mine" >"$run/slurm"
-		say job "$mine"
+		numbered "$mine"
 	elif [ -n "$maybe" ]; then
 		say lost many
 	elif abroad; then
@@ -213,6 +218,18 @@ prepare() {
 	rev=$COMMIT changed=0
 }
 
+# On disk, and not only in memory: a power loss would leave these files with nothing
+# in them, and a script of nothing ends well. The whole file system at once takes
+# less than file by file. A disk that needs longer is left behind, as it may never
+# answer. `sync` before coreutils 8.24 knows no -f.
+keep() {
+	read -r -t 30 _ < <(
+		exec 2>/dev/null
+		sync -f "$run" || sync
+		echo
+	) || say note "the disk there takes long to write: a power loss there now could leave empty files"
+}
+
 # Into the directory where it runs, with all that is known about it written down.
 enter() {
 	local version='' wanted=${SET#*@}
@@ -254,6 +271,7 @@ unreached="the login files of this machine ended the shell before the command; \
 start() {
 	command -v setsid >/dev/null && [ -r "/proc/$$/stat" ] || no "only Linux with setsid can run commands"
 	enter
+	keep
 	# Its own session, so it outlives this connection. It begins only if it can be found again.
 	setsid bash -c 'why=$1
 		read -r line <"/proc/$$/stat"
@@ -296,8 +314,13 @@ end() { kill "-$1" $(members) 2>/dev/null; }
 # Nothing of it is alive and it left no exit code. On another login node of the
 # same cluster nobody can tell.
 elsewhere() { [ "$(cat "$run/host" 2>/dev/null)" != "$me" ]; }
-# The same machine, started anew.
-anew() { elsewhere && [ "$(cut -d' ' -f1 "$run/host" 2>/dev/null)" = "${me%% *}" ]; }
+# The same machine, started anew. What it had written just before a power loss is empty.
+anew() {
+	elsewhere || return
+	[ "$(cut -d' ' -f1 "$run/host" 2>/dev/null)" != "${me%% *}" ] || return 0
+	[ -e "$run/host" ] && [ ! -s "$run/host" ] &&
+		[ "$(stat -c %Y "$run/host")" -lt "$(sed -n 's/^btime //p' /proc/stat)" ]
+}
 lost() {
 	if elsewhere; then
 		anew || return 1
@@ -553,6 +576,12 @@ found() {
 		exit 0
 	}
 	tree=$(cat "$run/tree" 2>/dev/null) || no "it is only just starting"
+	[ -z "$tree" ] || return 0
+	case $DO in follow | stop) ! anew || {
+		say lost
+		exit 0
+	} ;; esac
+	no "what OMS wrote about it there is empty, as after a power loss"
 }
 
 # How a run that used a copy stands: its exit code, or job (Slurm has it no more),
@@ -737,6 +766,7 @@ submit)
 	enter
 	finish
 	echo $$ >"$run/trying" && [ -s "$run/trying" ] || no "cannot write to $run"
+	keep
 	report
 	[ ! -e "$run/refused" ] || no "this run was given up before it was submitted"
 	answer=$(timeout 60 bash -l "$run/job" 2>"$run/out")
@@ -774,8 +804,7 @@ submit)
 		esac
 		;;
 	*)
-		printf '%s' "$id" >"$run/slurm"
-		say job "$id"
+		numbered "$id"
 		;;
 	esac
 	;;
@@ -813,7 +842,7 @@ state)
 		if [ -e "$run/exit" ]; then
 			[ ! -e "$run/stopped" ] || say run "${one##*/}" stopped
 			say run "${one##*/}" "$(cat "$run/exit")" $(times)
-		elif [ -e "$run/pid" ]; then
+		elif [ -e "$run/pid" ] || anew; then
 			began=$SECONDS
 			if lost; then
 				say run "${one##*/}" "$(cat "$run/exit" 2>/dev/null || echo lost)" $(times)

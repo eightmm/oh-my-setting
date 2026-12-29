@@ -864,11 +864,12 @@ pub async fn start(
         ("SET", asked.data.unwrap_or_default()),
         ("SET_PATH", &set_path),
     ];
+    // First the mark: a power loss between the two would leave a run that nobody follows.
+    let link = Link::new(store, asked.machine, machine);
+    recover::grant(&link, cfg, &record, on);
     records::save_with_request(store, &record, request_root)?;
     drop(claim);
     prune(store);
-    let link = Link::new(store, asked.machine, machine);
-    recover::grant(&link, cfg, &record, on);
     let done = follow(
         &link,
         &mut record,

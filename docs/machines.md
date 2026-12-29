@@ -405,6 +405,13 @@ never asks: a key that wants a password, a touch or a confirmation needs an agen
 it. Without systemd `on` and `attach` say that no timer runs; then an open Pi or `attach`
 brings the results.
 
+If the machine there loses power, a run on it is lost: OMS says so and starts nothing again. Slurm itself may run
+a job again. Before a command starts, or `sbatch` gets a job, OMS has the copy and the files of the run written to
+the disk there and waits up to 30 seconds for it; after that it says so and goes on. What your command writes is
+not covered: a file from about the last half minute before the loss can be there with nothing in it, and it is
+fetched like that, also as a `required` result. Look at the results of a lost run before you use them, or let the
+command `sync` what must survive.
+
 ### Reserve what a run needs
 
 Where no Slurm shares out a machine, a run that says what it needs has it for itself until it ends:
