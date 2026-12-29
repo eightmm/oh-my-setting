@@ -720,12 +720,28 @@ fn without_root_the_users_own_client_serves_for_as_long_as_the_web_runs() {
     web.child.wait().unwrap();
     assert!(alive(&left) && std::net::TcpListener::bind(("127.0.0.1", held)).is_err());
     let kept = web.cookie.clone();
-    let mut web = Web::with(&rig, &["--tailscale"]);
+    let had = fs::read(rig.home.join("s/oms/web/logins.json")).unwrap();
+
+    // It starts only once the logins are gone for good, and they do not come back later.
+    let logins = rig.home.join("s/oms/web/logins.json");
+    fs::remove_file(&logins).unwrap();
+    fs::create_dir(&logins).unwrap();
+    assert!(
+        !refused(&rig, &["--port", "0", "--tailscale"])
+            .status
+            .success()
+    );
     eventually("the one left over has ended", || !alive(&left));
-    web.cookie = kept;
-    assert_eq!(ask(&web, "GET", overview, "", "").status, 401);
-    drop(web);
-    rig.cli(&["web", "stop"]);
+    fs::remove_dir(&logins).unwrap();
+    fs::write(&logins, &had).unwrap();
+    for _ in 0..2 {
+        let mut web = Web::with(&rig, &["--tailscale"]);
+        web.cookie = kept.clone();
+        assert_eq!(ask(&web, "GET", overview, "", "").status, 401);
+        let last = rig.read("client");
+        rig.cli(&["web", "stop"]);
+        assert!(!alive(&last));
+    }
 
     // What leads to the socket already is known, also by a linked path, unless all can get in.
     std::os::unix::fs::symlink(rig.home.join("s"), rig.home.join("link")).unwrap();
