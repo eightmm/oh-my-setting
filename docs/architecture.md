@@ -953,7 +953,7 @@ word goes with it: `low` at a tenth left, `used up` at none.
 Pi 1.10 has no slot for a sidebar: an overlay covers the conversation and the
 header scrolls away with it. So the pane is tmux's own. `oms pane` copies
 frames from a private socket to its terminal and reports its size; it reads no
-state and no credential, and it ends with Pi. `place` in `pane.ts` decides from the
+state and no credential, and it ends with Pi. Pi has a second socket, for the web: see [In a browser](web.md#the-socket-of-a-pi-session). `place` in `pane.ts` decides from the
 size of the whole window whether it stands beside Pi or above it. Above, it is as high as
 its content: four rows at least, 16 and 40% of the window at most, and Pi keeps 40 lines.
 It grows at once and shrinks only after its content has needed fewer rows for ten

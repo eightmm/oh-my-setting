@@ -191,3 +191,39 @@ itself only `projects.json` and `projects.lock` there, as `oms projects list` do
 something new; an action also changes the run it is for, and one that applies a patch the files
 of its repository and the list of changes. To log out every browser, stop it and delete
 `web/sessions.json`.
+
+## The socket of a Pi session
+
+Each Pi with the OMS extension, in a terminal or in RPC mode, listens on `pi/PID.sock` in the
+state directory of OMS, a private directory. Only programs of the same user can open it. `oms web`
+is its one client: it opens no file of a conversation and starts no second agent.
+
+Lines are JSON. On a connection Pi writes a **greeting** at once: its process, the conversation
+that is open, its directory, what it does (`idle`, `working`, `asking` or `busy`), a number that
+grows with each change, and the last messages from the web with what became of them. The web may
+then write one **request**, Pi writes one **answer** and closes. No greeting means that nothing was
+sent. `tests/fixtures/pi-chat.json` has one sample of each line and of each body over HTTP; the
+tests of both sides read it.
+
+| Request | Does |
+|---|---|
+| `talk` | one page of the conversation, the answer that is being written, the tools at work |
+| `send` | gives the user's message to Pi, `now` (after the current step) or `after` (the turn) |
+| `stop` | ends the turn with this number and no other |
+| `tell` | gives a running worker of this session an instruction, once, as Pi's own tool does |
+
+A message has an id that the page makes. Pi keeps it with the message in the conversation, so the
+same id is not delivered twice, also after Pi or the web was started again. The id is not sent to
+a model. What became of a message:
+
+| State | Means |
+|---|---|
+| `refused` | not taken, for the reason given |
+| `handed` | Pi has it, and it is not in the conversation yet |
+| `delivered`, `begun` | it is in the conversation; the model has begun to answer |
+| `returned` | Pi put it back into the terminal's input line |
+| `lost` | it will not arrive: Pi went on to another conversation or could not store it |
+| `unknown` | nobody can say; the page does not send it again by itself |
+
+Every request names the conversation. If another one is open by then, Pi answers `elsewhere` and
+does nothing. A request whose asker has gone before Pi read it is not carried out.

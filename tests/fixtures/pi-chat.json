@@ -1,0 +1,467 @@
+{
+  "greeting": {
+    "working": {
+      "v": 1,
+      "pid": 4242,
+      "boot": "a1b2c3d4",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "name": "a talk",
+      "cwd": "/work/repo",
+      "pane": "%5",
+      "rev": 7,
+      "state": "working",
+      "why": null,
+      "asks": null,
+      "turn": 3,
+      "model": "vllm/qwen4",
+      "sent": [
+        {
+          "id": "0123456789abcdef0123456789abcdef",
+          "state": "delivered",
+          "why": null,
+          "queued": false,
+          "entry": "e1"
+        }
+      ]
+    },
+    "asking": {
+      "v": 1,
+      "pid": 4242,
+      "boot": "a1b2c3d4",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "name": "a talk",
+      "cwd": "/work/repo",
+      "pane": "%5",
+      "rev": 7,
+      "state": "asking",
+      "why": null,
+      "asks": {
+        "kind": "confirm",
+        "title": "Run it?"
+      },
+      "turn": 3,
+      "model": "vllm/qwen4",
+      "sent": []
+    },
+    "busy": {
+      "v": 1,
+      "pid": 4242,
+      "boot": "a1b2c3d4",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "name": "a talk",
+      "cwd": "/work/repo",
+      "pane": "%5",
+      "rev": 7,
+      "state": "busy",
+      "why": "a handoff is under way",
+      "asks": null,
+      "turn": 3,
+      "model": "vllm/qwen4",
+      "sent": []
+    },
+    "outside": {
+      "v": 1,
+      "pid": 4242,
+      "boot": "a1b2c3d4",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "name": null,
+      "cwd": "/work/repo",
+      "pane": null,
+      "rev": 7,
+      "state": "idle",
+      "why": null,
+      "asks": null,
+      "turn": 3,
+      "model": null,
+      "sent": []
+    }
+  },
+  "request": {
+    "talk": {
+      "v": 1,
+      "op": "talk",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "after": "e1",
+      "limit": 50
+    },
+    "earlier": {
+      "v": 1,
+      "op": "talk",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "before": "e1",
+      "limit": 50
+    },
+    "send": {
+      "v": 1,
+      "op": "send",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "id": "0123456789abcdef0123456789abcdef",
+      "text": "run the tests",
+      "when": "now"
+    },
+    "again": {
+      "v": 1,
+      "op": "send",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "id": "0123456789abcdef0123456789abcdef",
+      "text": "run the tests",
+      "when": "after",
+      "first": {
+        "boot": "a1b2c3d4",
+        "age": 12
+      }
+    },
+    "stop": {
+      "v": 1,
+      "op": "stop",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "turn": 3
+    },
+    "tell": {
+      "v": 1,
+      "op": "tell",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "run": "r1",
+      "id": "0123456789abcdef0123456789abcdef",
+      "text": "use the other file"
+    }
+  },
+  "answer": {
+    "talk": {
+      "v": 1,
+      "pid": 4242,
+      "boot": "a1b2c3d4",
+      "session": "0199aa00-0000-7000-8000-000000000001",
+      "name": "a talk",
+      "cwd": "/work/repo",
+      "pane": "%5",
+      "rev": 7,
+      "state": "working",
+      "why": null,
+      "asks": null,
+      "turn": 3,
+      "model": "vllm/qwen4",
+      "sent": [
+        {
+          "id": "0123456789abcdef0123456789abcdef",
+          "state": "delivered",
+          "why": null,
+          "queued": false,
+          "entry": "e1"
+        }
+      ],
+      "entries": [
+        {
+          "id": "e1",
+          "at": 1798509000,
+          "kind": "user",
+          "text": "run the tests",
+          "cut": 0,
+          "images": 0,
+          "web": "0123456789abcdef0123456789abcdef"
+        },
+        {
+          "id": "e2",
+          "at": 1798509001,
+          "kind": "assistant",
+          "text": "I run them.",
+          "cut": 0,
+          "images": 0,
+          "model": "vllm/qwen4",
+          "calls": [
+            {
+              "id": "c1",
+              "name": "bash",
+              "args": "command: curl -d {\"password\":\"hunter2hunter2\"} localhost\ntimeout: 5"
+            }
+          ]
+        },
+        {
+          "id": "e3",
+          "at": 1798509002,
+          "kind": "tool",
+          "text": "no such host",
+          "cut": 12,
+          "images": 0,
+          "call": "c1",
+          "tool": "bash",
+          "failed": true
+        },
+        {
+          "id": "e4",
+          "at": 1798509003,
+          "kind": "note",
+          "text": "model vllm/qwen4",
+          "cut": 0,
+          "images": 0
+        },
+        {
+          "id": "e5",
+          "at": 1798509004,
+          "kind": "command",
+          "text": "$ ls\nREADME.md",
+          "cut": 0,
+          "images": 0
+        },
+        {
+          "id": "e6",
+          "at": 1798509005,
+          "kind": "summary",
+          "text": "Earlier: tests were run.",
+          "cut": 0,
+          "images": 0
+        },
+        {
+          "id": "e7",
+          "at": 1798509006,
+          "kind": "assistant",
+          "text": "",
+          "cut": 0,
+          "images": 0,
+          "model": "vllm/qwen4",
+          "error": "usage limit reached"
+        }
+      ],
+      "more": "e0",
+      "reset": false,
+      "live": {
+        "text": "The tests ",
+        "cut": 0
+      },
+      "tools": [
+        {
+          "id": "c2",
+          "name": "read",
+          "args": "path: README.md"
+        }
+      ]
+    },
+    "send": {
+      "v": 1,
+      "state": "handed",
+      "why": null
+    },
+    "refused": {
+      "v": 1,
+      "state": "refused",
+      "why": "no model is chosen; use /model in the terminal"
+    },
+    "stop": {
+      "v": 1,
+      "result": "asked"
+    },
+    "tell": {
+      "v": 1,
+      "result": "acknowledged",
+      "why": null
+    },
+    "elsewhere": {
+      "v": 1,
+      "error": {
+        "kind": "elsewhere",
+        "message": "another conversation is open here"
+      },
+      "was": {
+        "state": "lost",
+        "why": "Pi went on to another conversation"
+      }
+    },
+    "unsupported": {
+      "v": 1,
+      "error": {
+        "kind": "unsupported",
+        "message": "this Pi does not know that"
+      }
+    }
+  },
+  "http": {
+    "sessions": {
+      "sessions": [
+        {
+          "id": "0199aa00-0000-7000-8000-000000000001",
+          "pid": 4242,
+          "boot": "a1b2c3d4",
+          "name": "a talk",
+          "project_id": "p1",
+          "directory": "/work/repo",
+          "terminal": "repo",
+          "state": "working",
+          "why": null,
+          "asks": null,
+          "turn": 3,
+          "model": "vllm/qwen4",
+          "twice": false
+        }
+      ],
+      "silent": [
+        {
+          "pid": 4343
+        }
+      ],
+      "others": [
+        {
+          "terminal": "other",
+          "project_id": "p2"
+        }
+      ]
+    },
+    "session": {
+      "session": {
+        "id": "0199aa00-0000-7000-8000-000000000001",
+        "pid": 4242,
+        "boot": "a1b2c3d4",
+        "name": "a talk",
+        "project_id": "p1",
+        "directory": "/work/repo",
+        "terminal": "repo",
+        "state": "working",
+        "why": null,
+        "asks": null,
+        "turn": 3,
+        "model": "vllm/qwen4",
+        "twice": false
+      },
+      "entries": [
+        {
+          "id": "e1",
+          "at": 1798509000,
+          "kind": "user",
+          "text": "run the tests",
+          "cut": 0,
+          "images": 0,
+          "web": "0123456789abcdef0123456789abcdef"
+        },
+        {
+          "id": "e2",
+          "at": 1798509001,
+          "kind": "assistant",
+          "text": "I run them.",
+          "cut": 0,
+          "images": 0,
+          "model": "vllm/qwen4",
+          "calls": [
+            {
+              "id": "c1",
+              "name": "bash",
+              "args": "command: curl -d {\"password\":\"hunter2hunter2\"} localhost\ntimeout: 5"
+            }
+          ]
+        },
+        {
+          "id": "e3",
+          "at": 1798509002,
+          "kind": "tool",
+          "text": "no such host",
+          "cut": 12,
+          "images": 0,
+          "call": "c1",
+          "tool": "bash",
+          "failed": true
+        },
+        {
+          "id": "e4",
+          "at": 1798509003,
+          "kind": "note",
+          "text": "model vllm/qwen4",
+          "cut": 0,
+          "images": 0
+        },
+        {
+          "id": "e5",
+          "at": 1798509004,
+          "kind": "command",
+          "text": "$ ls\nREADME.md",
+          "cut": 0,
+          "images": 0
+        },
+        {
+          "id": "e6",
+          "at": 1798509005,
+          "kind": "summary",
+          "text": "Earlier: tests were run.",
+          "cut": 0,
+          "images": 0
+        },
+        {
+          "id": "e7",
+          "at": 1798509006,
+          "kind": "assistant",
+          "text": "",
+          "cut": 0,
+          "images": 0,
+          "model": "vllm/qwen4",
+          "error": "usage limit reached"
+        }
+      ],
+      "more": "e0",
+      "reset": false,
+      "live": {
+        "text": "The tests ",
+        "cut": 0
+      },
+      "tools": [
+        {
+          "id": "c2",
+          "name": "read",
+          "args": "path: README.md"
+        }
+      ],
+      "sent": [
+        {
+          "id": "0123456789abcdef0123456789abcdef",
+          "state": "delivered",
+          "why": null,
+          "queued": false,
+          "entry": "e1"
+        }
+      ]
+    },
+    "send": {
+      "id": "0123456789abcdef0123456789abcdef",
+      "text": "run the tests",
+      "when": "now"
+    },
+    "again": {
+      "id": "0123456789abcdef0123456789abcdef",
+      "text": "run the tests",
+      "when": "after",
+      "first": {
+        "boot": "a1b2c3d4",
+        "age": 12
+      }
+    },
+    "sent": {
+      "result": "handed",
+      "why": null
+    },
+    "refused": {
+      "result": "refused",
+      "why": "no model is chosen; use /model in the terminal"
+    },
+    "elsewhere": {
+      "result": "elsewhere",
+      "was": {
+        "state": "lost",
+        "why": "Pi went on to another conversation"
+      }
+    },
+    "stop": {
+      "turn": 3
+    },
+    "stopped": {
+      "result": "asked"
+    },
+    "opened": {
+      "result": "opened",
+      "terminal": "repo"
+    },
+    "tell": {
+      "id": "0123456789abcdef0123456789abcdef",
+      "text": "use the other file"
+    },
+    "told": {
+      "result": "acknowledged",
+      "why": null
+    }
+  }
+}
