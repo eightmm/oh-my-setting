@@ -55,6 +55,8 @@ async function open(work: (r: {
 	path: string;
 	ctx: Any;
 	host: { -readonly [K in keyof ChatHost]: ChatHost[K] };
+	/** The core, whose calls end up here. */
+	core: Any;
 	/** What Pi was given with `sendUserMessage`. */
 	given: Any[];
 	emit(event: string, data?: object): Promise<Any>;
@@ -80,12 +82,13 @@ async function open(work: (r: {
 	};
 	const host = { session: () => SESSION, barred: async () => undefined as string | undefined, busy: () => false };
 	const given: Any[] = [];
+	const core: Any = { started: false, call: async () => assert.fail("nothing starts a core") };
 	const api = { on: (event: string, handler: Any) => void (handlers[event] ??= []).push(handler), sendUserMessage: (text: string, how: object) => given.push([text, how]) };
-	chat(api as unknown as ExtensionAPI, host);
+	chat(api as unknown as ExtensionAPI, core, host);
 	try {
 		before(path);
 		await emit("session_start", { reason: "startup" });
-		await work({ path, ctx, host, given, emit });
+		await work({ path, ctx, host, core, given, emit });
 	} finally {
 		await emit("session_shutdown", { reason: "quit" });
 		assert.equal(existsSync(path), false, "its own file goes with it");
@@ -395,6 +398,27 @@ test("a run that goes on in a session Pi has left still sends no id, and no hand
 		await emit("context", { messages });
 		await emit("agent_settled");
 		assert.deepEqual(messages, [{ role: "user", content: "hello" }]);
+	});
+});
+
+test("an instruction goes to the core that runs, with its id as the key", async () => {
+	await open(async ({ path, core }) => {
+		const { session: _s, ...tell } = samples.request.tell;
+		assert.deepEqual(await ask(path, tell), { v: 1, result: "rejected", why: "no agent of this session works now" });
+		const calls: Any[] = [];
+		core.started = true;
+		core.call = async (...call: Any[]) => {
+			calls.push(call);
+			return { delivery: "acknowledged", why: null, run: {}, duplicate: false };
+		};
+		assert.deepEqual(await ask(path, tell), samples.answer.tell);
+		assert.deepEqual(calls, [["agent.steer", { id: tell.run, text: tell.text, key: tell.id, session: SESSION }]]);
+		for (const bad of [{ id: "x" }, { text: "" }, { text: "가".repeat(6000) }, { run: 1 }]) assert.equal((await ask(path, { ...tell, ...bad })).error.kind, "failed");
+		assert.equal(calls.length, 1);
+		core.call = async () => {
+			throw new Error("run r1 is not known");
+		};
+		assert.deepEqual(await ask(path, tell), { v: 1, error: { kind: "failed", message: "run r1 is not known" } });
 	});
 });
 

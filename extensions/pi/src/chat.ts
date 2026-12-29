@@ -7,7 +7,7 @@ import { chmodSync, mkdirSync, rmSync } from "node:fs";
 import { connect, createServer, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { stateRoot } from "./core.ts";
+import { type Core, stateRoot } from "./core.ts";
 import { inTmux } from "./pane.ts";
 
 const KIB = 1024;
@@ -218,7 +218,7 @@ export interface ChatHost {
 	busy(): boolean;
 }
 
-export function chat(pi: ExtensionAPI, host: ChatHost): void {
+export function chat(pi: ExtensionAPI, core: Pick<Core, "call" | "started">, host: ChatHost): void {
 	const self = (shelf[CHAT] ??= { boot: randomBytes(4).toString("hex"), rev: 0, turn: 0, sent: [] });
 	let here: ExtensionContext | undefined;
 	let server: Server | undefined;
@@ -315,12 +315,13 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 
 	const error = (kind: "elsewhere" | "unsupported" | "failed", message: string) => ({ v: 1, error: { kind, message } });
 
+	const isId = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f]{32}$/.test(id);
+	const isText = (text: unknown): text is string => typeof text === "string" && text !== "" && Buffer.byteLength(text) <= TEXT;
+
 	/** Gives Pi a message of the user, once for each id. No `await` in here: what is looked at first still holds when Pi gets it. */
 	function send(ctx: ExtensionContext, ask: Record<string, unknown>, barred: string | undefined) {
 		const { id, text, when } = ask;
-		if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id) || typeof text !== "string" || !text || Buffer.byteLength(text) > TEXT || (when !== "now" && when !== "after")) {
-			return error("failed", "not a message");
-		}
+		if (!isId(id) || !isText(text) || (when !== "now" && when !== "after")) return error("failed", "not a message");
 		const say = (state: Sent["state"] | "refused", why: string | null = null) => ({ v: 1, state, why });
 		look(ctx);
 		const known = self.sent.find((m) => m.id === id);
@@ -363,9 +364,18 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 		return { v: 1, result: same ? "asked" : "ended" };
 	}
 
+	/** An instruction for a worker of this session, as OMS's own tool gives it. The core delivers an id once and says how far it got. */
+	async function tell({ run, text, id }: Record<string, unknown>) {
+		if (typeof run !== "string" || !isId(id) || !isText(text)) return error("failed", "not an instruction");
+		// Its workers live as long as the core of this session: one that did not start has none.
+		if (!core.started) return { v: 1, result: "rejected", why: "no agent of this session works now" };
+		const { delivery, why } = await core.call("agent.steer", { id: run, text, key: id, session });
+		return { v: 1, result: delivery, why };
+	}
+
 	/** Nothing when the asker has left: what nobody waits for is not carried out. */
 	async function answer(ask: Record<string, unknown> | null, gone: () => boolean): Promise<object | undefined> {
-		if (ask?.v !== 1 || !["talk", "send", "stop"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
+		if (ask?.v !== 1 || !["talk", "send", "stop", "tell"].includes(ask.op as string)) return error("unsupported", "this Pi does not know that");
 		// It can start the core, so the rest is looked at after it.
 		const barred = ask.op === "send" && here && ask.session === host.session() ? await host.barred(here) : undefined;
 		if (gone() || !here) return undefined;
@@ -374,6 +384,7 @@ export function chat(pi: ExtensionAPI, host: ChatHost): void {
 			return { ...error("elsewhere", "another conversation is open here"), ...(was ? { was: { state: was.state, why: was.why } } : {}) };
 		}
 		if (ask.op === "send") return send(here, ask, barred);
+		if (ask.op === "tell") return tell(ask);
 		return ask.op === "stop" ? stop(here, ask.turn) : talk(here, ask);
 	}
 

@@ -1269,5 +1269,5 @@ export default function oms(pi: ExtensionAPI): void {
 		shelf[KEPT] = { core, protocol: core.protocol, live, background, groups, owners, anchors, missed };
 	});
 	// Last: Pi asks its handlers in order, and this one has to see what the others let through.
-	chat(pi, { session: activeSession, barred, busy: () => passing.busy });
+	chat(pi, core, { session: activeSession, barred, busy: () => passing.busy });
 }

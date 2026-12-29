@@ -1421,6 +1421,35 @@ test("a message from the web and a handoff do not cross", async () => {
 	}
 });
 
+test("the web instructs a worker that the real Pi waits for, once", async () => {
+	const r = rig();
+	const state = shortState(r.home);
+	const { requests, close } = await model(r.home, (turn) => (turn === 1 ? [["oms_agents", { action: "ask", task: "FAKE=steer", provider: "claude" }]] : "done"));
+	const session = start(r.repo, "--session-dir", join(r.home, "sessions"), "--model", "local/local");
+	const tell = async (path: string, run: string, n = 1) => ask(path, { op: "tell", run, id: id(n), text: "use the other file" });
+	try {
+		const path = await listening(state, session);
+		session.send({ type: "prompt", message: "ask it" });
+		await session.until(/at work/);
+		const [run] = readdirSync(join(state, "../runs")).filter((name) => /^r\w+$/.test(name)) as [string];
+		assert.deepEqual((await ask(path, { op: "talk" })).tools.map((t: { name: string }) => t.name), ["oms_agents"]);
+		assert.deepEqual(await tell(path, run), { v: 1, result: "acknowledged", why: null });
+		await session.until(/"type":"agent_settled"/);
+		assert.match(readFileSync(join(r.home, "more.claude"), "utf8"), /use the other file/);
+		assert.match(JSON.stringify(requests[1].messages.at(-1)), /heard it/);
+		// The same id is the same instruction, also after the end; another one comes too late.
+		assert.equal((await tell(path, run)).result, "acknowledged");
+		const late = await tell(path, run, 2);
+		assert.equal(late.result, "rejected");
+		assert.match(late.why, /has ended/);
+		assert.equal((await tell(path, "r404", 3)).error.kind, "failed");
+	} finally {
+		await session.stop();
+		close();
+		await r.close();
+	}
+});
+
 test("a message Pi cannot store is lost, and one OMS does not pay for is refused and leaves no trace", async () => {
 	const r = rig();
 	const state = shortState(r.home);
