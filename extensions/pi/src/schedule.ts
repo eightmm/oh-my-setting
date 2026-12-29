@@ -245,6 +245,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 
 	let opened = Date.now() / 1000;
 	const ends: Fired[] = [];
+	const read = new Set<string>(); // ends that the model has read itself
 	let soon: NodeJS.Timeout | undefined;
 	pi.on("session_shutdown", (_event, ctx) => {
 		clearTimeout(soon);
@@ -290,7 +291,7 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 		// Consent to schedule work is not consent to spend on a model turn.
 		const free = /^(verified_subscription|local)$/.test(inspect(ctx)?.billing ?? "");
 		// Nor is opening a session, for what ended elsewhere before that.
-		const calm = all.every(({ schedule, fire }) => fire.status === "cancelled" || (remote(schedule) && fire.at < opened));
+		const calm = all.every(({ schedule, fire }) => fire.status === "cancelled" || (remote(schedule) && (fire.at < opened || read.delete(schedule.id))));
 		if (quiet || limited() || !free || calm) {
 			pi.sendMessage(message, { triggerTurn: false });
 			reconcile(ctx);
@@ -320,5 +321,5 @@ export function schedules(pi: ExtensionAPI, core: Pick<Core, "call" | "started">
 		void core.call("schedule.list", { session, cwd: ctx.cwd }).catch(() => {});
 	}
 
-	return { tool, fired, arrive, take };
+	return { tool, fired, arrive, take, known: (id: string) => void (read.size < 4096 && read.add(id)) };
 }

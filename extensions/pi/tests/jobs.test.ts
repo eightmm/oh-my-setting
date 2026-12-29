@@ -3,8 +3,9 @@ import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { createBashToolDefinition } from "@earendil-works/pi-coding-agent";
+import { Core } from "../src/core.ts";
 import { binary, onGitHub, type Rig, rig, until } from "./rig.ts";
 
 const body = (result: { content: { text: string }[] }) => result.content.map((part) => part.text).join("\n");
@@ -189,6 +190,18 @@ run("work in the tree of a running job is told once per job, and so is its resul
 	// Each note at the end of its own job's part.
 	const parts = String(content).split(/\n\n(?=\[r\w+ · )/);
 	for (const id of [first, second]) assert.match(parts.find((part) => part.startsWith(`[${id} `)) ?? "", new RegExp(`${note}$`));
+});
+
+run("a job that found its tree and left it as Pi saw it is not asked about again", async (r) => {
+	const calls = mock.method(Core.prototype, "call");
+	const looks = () => calls.mock.calls.filter(({ arguments: [method, params] }) => method === "workspace.changes" && (params as { since?: string }).since).length;
+	await start(r, "true");
+	await until("its message", () => r.messages.length === 1);
+	assert.equal(looks(), 0);
+	await start(r, "echo x > made.txt");
+	await until("the next message", () => r.messages.length === 2);
+	assert.equal(looks(), 1);
+	assert.match(r.messages[1]?.message.content, /files of its repository changed[^]*made\.txt/);
 });
 
 run("after a push the model hears once how to wait for the checks", async (r) => {

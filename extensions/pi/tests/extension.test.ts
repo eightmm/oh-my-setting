@@ -457,7 +457,7 @@ run("a write run returns a patch and leaves the tree alone", async (r) => {
 	const dense = "검증".repeat(160);
 	const objective = `${dense.slice(0, 299)}🔎확인`;
 	await r.tool("oms_goal", { action: "set", objective, stop_when: `외부 전송 금지 ${dense}`, criteria: Array.from({ length: 5 }, (_, i) => ({ text: `${i}: ${dense}` })) });
-	await r.tool("oms_goal", { action: "update", note: dense });
+	assert.equal(body(await r.tool("oms_goal", { action: "update", note: dense })), "Noted. OMS checks the goal when this turn has ended.");
 	const crowded = await compact();
 	assert.match(crowded, /외부 전송 금지/);
 	assert.ok(crowded.includes(`Pending patches: ${result.details.run.id}`));
@@ -593,7 +593,7 @@ run("a lost core interrupts its runs once and the next call starts another", asy
 run("a long report is paged and a verdict is recorded", async (r) => {
 	const huge = await r.tool("oms_agents", { action: "ask", task: "FAKE=huge" });
 	const { details } = huge;
-	assert.match(body(huge), new RegExp(`bytes omitted; read the full result …\\][^]*\\n\\[end \\w{8}\\]\\nThe report is cut in the middle; all of it: oms_agents result with id ${details.run.id}\\.$`));
+	assert.match(body(huge), new RegExp(`bytes omitted; read the full result …\\][^]*\\n\\[end \\w{8}\\]\\nThe report is cut in the middle; the rest: oms_agents result with id ${details.run.id}, offset \\d+\\.$`));
 	await assert.rejects(r.tool("oms_agents", { action: "result" }), /result needs id/);
 	await assert.rejects(r.tool("oms_agents", { action: "ask" }), /ask needs task/);
 	const paged = await r.tool("oms_agents", { action: "result", id: details.run.id });
@@ -1623,19 +1623,36 @@ run("the ends of runs elsewhere come once, together, to the session that started
 	await r.emit("agent_settled", { aborted: false });
 	await until("it is marked as told as well", () => !marks().length);
 
-	// A stop by the user is no reason for a turn. A handoff takes along what still runs, and what ends meanwhile.
-	const [stopped, four, five] = [submit(r, "session-1"), submit(r, "session-1"), submit(r, "session-1")];
-	spawnSync(binary, ["attach", stopped, "--stop"], { cwd: r.repo });
-	finish(r, { [stopped]: "106" }, "CANCELLED");
+	// Nor does what it read by the tool start one: the message is only the receipt.
+	const read = submit(r, "session-1");
+	// While it runs, a compaction leaves the model its name.
+	await r.emit("session_compact", { compactionEntry: { id: "c", summary: "Pi summary", timestamp: new Date(42).toISOString() } });
+	const { messages: [summary] } = await r.emit("context_with_system", { messages: [{ role: "compactionSummary", summary: "Pi summary", timestamp: 42 }] });
+	assert.match(summary.summary, new RegExp(`On other computers, end not told yet: ${read}\n`));
+	r.ctx.isIdle = () => false;
+	finish(r, { [read]: "106" });
+	assert.match(body(await r.tool("oms_agents", { action: "result", id: read })), /succeeded/);
 	await r.emit("agent_settled", { aborted: false });
-	await until("the stop", () => told().length === 4);
-	assert.match(told()[3]?.message.content, /It ended: cancelled/);
+	r.ctx.isIdle = () => true;
+	await until("its receipt", () => told().length === 4);
 	assert.deepEqual(told()[3]?.options, { triggerTurn: false });
 	r.ctx.sessionManager.getBranch = () => [{ ...told()[3]!.message, type: "custom_message" }];
 	await r.emit("agent_settled", { aborted: false });
+	await until("that is told as well", () => !marks().length);
+
+	// A stop by the user is no reason for a turn. A handoff takes along what still runs, and what ends meanwhile.
+	const [stopped, four, five] = [submit(r, "session-1"), submit(r, "session-1"), submit(r, "session-1")];
+	spawnSync(binary, ["attach", stopped, "--stop"], { cwd: r.repo });
+	finish(r, { [stopped]: "107" }, "CANCELLED");
+	await r.emit("agent_settled", { aborted: false });
+	await until("the stop", () => told().length === 5);
+	assert.match(told()[4]?.message.content, /It ended: cancelled/);
+	assert.deepEqual(told()[4]?.options, { triggerTurn: false });
+	r.ctx.sessionManager.getBranch = () => [{ ...told()[4]!.message, type: "custom_message" }];
+	await r.emit("agent_settled", { aborted: false });
 	await until("the stop is marked as told", () => marks().length === 2);
 	r.ctx.isIdle = () => false;
-	finish(r, { [four]: "107" });
+	finish(r, { [four]: "108" });
 	await r.emit("agent_settled", { aborted: false });
 	await new Promise((next) => setTimeout(next, 1100));
 	await r.tool("oms_handoff", { goal: "GOAL", next: "NEXT" });
@@ -1643,7 +1660,7 @@ run("the ends of runs elsewhere come once, together, to the session that started
 	r.ctx.isIdle = () => true;
 	await r.emit("agent_settled", { aborted: false });
 	await new Promise((next) => setTimeout(next, 600));
-	assert.equal(told().length, 4);
+	assert.equal(told().length, 5);
 	let brief = "";
 	r.ctx.newSession = async ({ withSession }: { withSession(next: object): Promise<void> }) => {
 		await r.replace("new", "session-3");
@@ -1658,13 +1675,13 @@ run("the ends of runs elsewhere come once, together, to the session that started
 	await r.command("handoff");
 	assert.match(brief, /Runs on other computers: m\w+, m\w+\. When one ends, a message says so here/);
 	for (const id of [four, five]) assert.ok(brief.includes(id));
-	await until("the end that the handoff took along", () => told().length === 5);
-	assert.match(told()[4]?.message.content, new RegExp(four));
-	assert.deepEqual(told()[4]?.options, { deliverAs: "followUp", triggerTurn: true });
-	finish(r, { [five]: "108" }, "TIMEOUT");
+	await until("the end that the handoff took along", () => told().length === 6);
+	assert.match(told()[5]?.message.content, new RegExp(four));
+	assert.deepEqual(told()[5]?.options, { deliverAs: "followUp", triggerTurn: true });
+	finish(r, { [five]: "109" }, "TIMEOUT");
 	await r.emit("agent_settled", { aborted: false });
-	await until("the end after it", () => told().length === 6);
-	assert.match(told()[5]?.message.content, new RegExp(`${five}[^]*It ended: failed`));
+	await until("the end after it", () => told().length === 7);
+	assert.match(told()[6]?.message.content, new RegExp(`${five}[^]*It ended: failed`));
 	calls.mock.restore();
 });
 

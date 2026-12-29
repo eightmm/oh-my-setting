@@ -11,6 +11,8 @@ const SUMMARY = 40_000;
 /** Characters the model may write for one update: it is what the user waits for. */
 const NEW = 8_000;
 const PAUSE = 3000;
+/** So many characters of the user's words of a turn that is cut. */
+const REQUEST = 4_000;
 
 type Lists = { readFiles: string[]; modifiedFiles: string[] };
 
@@ -96,12 +98,22 @@ function edit(lines: string[], answer: string): string {
 		if (from <= done || to < from - 1 || to > lines.length) throw new Error(`lines ${from}-${to} of ${lines.length} cannot be edited`);
 		const fresh = added(text), old = lines.slice(from - 1, to), of = part.slice(from - 1, to);
 		out.push(...lines.slice(done, from - 1));
-		// The user's own words go only for words in their place, not with a range that is deleted or runs on into another section.
+		// The user's own words go only for words in their place, not with a range that is deleted, or runs on into another section.
 		if (!fresh.length || new Set(of).size > 1) out.push(...old.filter((line, i) => /^## (Goal|Constraints)/.test(of[i]!) && !fresh.includes(line)));
 		out.push(...fresh);
 		done = to;
 	}
 	return [...out, ...lines.slice(done)].join("\n").trim();
+}
+
+/** With what the user asked in the turn that is cut here, where the answer left that out: nothing else of the context has it. */
+function asked(summary: string, before: string, turn: SessionBeforeCompactEvent["preparation"]["turnPrefixMessages"]): string {
+	const words = serializeConversation(convertToLlm(turn.filter((m) => m.role === "user"))).slice(0, REQUEST);
+	const last = (text: string) => /^## Current Request[^]*?(?=\n## |$(?![^]))/m.exec(text)?.[0].trim();
+	const now = last(summary);
+	if (!words || (now && (now !== last(before) || now.includes(words)))) return summary;
+	const fresh = `## Current Request\n${words}`;
+	return now ? summary.replace(now, () => fresh) : `${summary}\n\n${fresh}`;
 }
 
 export async function update(event: SessionBeforeCompactEvent, ctx: ExtensionContext, thinking: string): Promise<SessionBeforeCompactResult | undefined> {
@@ -129,7 +141,7 @@ export async function update(event: SessionBeforeCompactEvent, ctx: ExtensionCon
 			answer = await ask();
 		}
 		if (answer.stopReason !== "stop") throw new Error(answer.errorMessage ?? `the answer ended with ${answer.stopReason}`);
-		const summary = edit(lines, answer.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n"));
+		const summary = asked(edit(lines, answer.content.flatMap((c) => (c.type === "text" ? [c.text] : [])).join("\n")), previousSummary, turnPrefixMessages);
 		const changed = new Set([...edited, ...written]);
 		const details = { readFiles: [...read].filter((path) => !changed.has(path)).sort(), modifiedFiles: [...changed].sort() };
 		return { compaction: { summary: summary + files(details), firstKeptEntryId, tokensBefore, usage: answer.usage, details } };
