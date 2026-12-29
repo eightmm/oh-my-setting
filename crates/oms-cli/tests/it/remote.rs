@@ -4499,6 +4499,45 @@ fn on_hold(rig: &Rig, from: &Path, words: &[&str]) -> (String, String, String) {
 }
 
 #[test]
+fn a_client_killed_before_it_lets_its_job_go_leaves_a_timer_that_does() {
+    let rig = rig();
+    cluster(&rig);
+    fs::create_dir(rig.home.join("far/real")).unwrap();
+    for (name, first) in [
+        ("sbatch", "[ ! -e ~/../timer.active ] || : >~/armed"),
+        // The client is killed while this waits, as nobody has let the job go then.
+        (
+            "squeue",
+            "[ ! -e ~/pause ] || { : >~/paused; n=200; while [ -e ~/pause ] && [ $n -gt 0 ]; do n=$((n-1)); sleep 0.05; done; }",
+        ),
+    ] {
+        let real = rig.home.join("far/real").join(name);
+        fs::rename(rig.home.join("far/modules").join(name), real).unwrap();
+        let text = format!("#!/bin/sh\n{first}\nexec ~/real/{name} \"$@\"\n");
+        tool(&rig, name, &text);
+    }
+    rig.put("far/pause", "");
+    let mut on = rig.command();
+    on.args(["on", "lab", "--submit", "--", "--time=1:00:00", "job.sh"]);
+    let mut on = on.spawn().unwrap();
+    eventually("it checks the job", || rig.home.join("far/paused").exists());
+    on.kill().unwrap();
+    on.wait().unwrap();
+    fs::remove_file(rig.home.join("far/pause")).unwrap();
+    // Slurm had the job only once there was a timer.
+    assert!(rig.home.join("far/armed").exists());
+    assert_eq!(timer(&rig), (1, true));
+    let held = rig.json(&["machines"])["running"][0].take();
+    assert_eq!(held["slurm"]["held"], true, "{held}");
+    ended_ago(&rig, held["id"].as_str().unwrap(), 100);
+    pause_over(&rig);
+    tick(&rig);
+    let calls = rig.read("far/slurm/calls");
+    assert_eq!(calls.matches("release 101").count(), 1, "{calls}");
+    assert!(timer(&rig).1);
+}
+
+#[test]
 fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
     let rig = rig();
     cluster(&rig);

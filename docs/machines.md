@@ -495,7 +495,7 @@ and `attach`, or the next look at that project's jobs, checks again, unless the 
 used any more.
 
 With no Pi open the [timer](#when-nobody-looks) checks such a job, as after OMS or this computer
-stopped between `sbatch` and the release. It uses the same checks, and the `.oms.toml` of the directory
+stopped between `sbatch` and the release. A submission starts that timer before Slurm gets the job. It uses the same checks, and the `.oms.toml` of the directory
 where you submitted it. It never cancels: what is over a limit stays on hold. `oms schedule` says why
 one stays. What can pass, such as other jobs that fill the limits or a directory that is not there, is
 tried again with each look, for seven days after the submission. All else waits for `oms attach ID`,

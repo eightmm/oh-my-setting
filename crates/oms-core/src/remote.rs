@@ -51,6 +51,8 @@ const MOST_ROWS: usize = 20;
 const MOST_TEXT: usize = 4 << 20;
 /// Logins in a row that lead nowhere. More of them can lock an address out.
 const TRIES: u32 = 3;
+/// How long a submission waits for its timer: a user manager that hangs stops none.
+const ARMING: Duration = Duration::from_secs(5);
 /// Seconds between two looks at what lives on a machine.
 const PACE: i64 = 120;
 /// How long a display waits for an answer.
@@ -891,6 +893,13 @@ pub async fn start(
     };
     records::save_with_request(store, &record, request_root)?;
     drop(claim);
+    if asked.submit {
+        // Before Slurm has the job: it is on hold, and with this process killed only the timer
+        // lets it go. What goes wrong is said at the end.
+        let kept = store.clone();
+        let arm = tokio::task::spawn_blocking(move || crate::schedule::rearm(&kept));
+        let _ = tokio::time::timeout(ARMING, arm).await;
+    }
     prune(store);
     let done = follow(
         &link,
