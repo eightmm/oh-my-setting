@@ -347,7 +347,14 @@ p.call { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding
 .write textarea { border: 0; background: none; border-radius: 10px; }
 .write button { border-radius: 11px; min-height: 38px; }
 .write.sees { grid-template-columns: auto minmax(0, 1fr) auto; }
-.write .word, .write .added { grid-column: 1 / -1; }
+.write:has(> .mic) { grid-template-columns: minmax(0, 1fr) auto auto; }
+.write.sees:has(> .mic) { grid-template-columns: auto minmax(0, 1fr) auto auto; }
+.write .word, .write .added, .write .voice { grid-column: 1 / -1; }
+.write .mic { display: grid; place-items: center; width: 40px; padding: 0; color: var(--accent); }
+.write .mic.listening { color: var(--sheet); background: var(--bad); }
+.voice { padding: 8px; border-top: 1px solid var(--line); font-size: 14px; overflow-wrap: anywhere; }
+.voice .tools { margin: 8px 0 0; gap: 6px; }
+.voice [role="status"] { max-height: 5em; overflow: auto; margin-top: 6px; }
 .write .add { position: relative; display: grid; place-items: center; width: 38px; height: 38px; border-radius: 11px; color: var(--dim); font-size: 24px; line-height: 1; cursor: pointer; }
 .write .add:hover { color: var(--accent); background: var(--page); }
 .write .add:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
