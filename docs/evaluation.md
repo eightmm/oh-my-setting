@@ -3957,7 +3957,9 @@ page was gone there 1.3 s later. A Slurm job and a requeue follow below.
 On the same computer a rootless `tailscaled` runs with a socket of its own and no system
 daemon. With both named in `[network.tailscale]`, `oms machines --discover` listed the 8
 devices that the daemon's own CLI knows, and a path without a socket was named instead of
-asking another (`docs/evidence/remote-tailscale-user.jsonl`).
+asking another (`docs/evidence/remote-tailscale-user.jsonl`). Twenty pings to each of the three devices that were on began over a
+relay (median 66 to 69 ms) and changed to a direct path (median 1 to 2 ms), with none lost. OMS has no
+part in that choice; no command of OMS was timed over a relay.
 
 ### A real Slurm cluster, CPU only
 
