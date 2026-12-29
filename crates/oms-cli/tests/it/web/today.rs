@@ -1,5 +1,8 @@
 //! What to do today: one question to a model for a press, and none without one.
-use super::*;
+use super::{
+    talk::{Pi, greeting},
+    *,
+};
 
 const TODAY: &str = "/api/v1/today";
 
@@ -61,6 +64,8 @@ fn a_press_asks_one_model_once_and_its_answer_is_checked_and_kept() {
     (run.cwd, run.task) = (other.join("sub").display().to_string(), "BARRED".into());
     save(&store, &run);
 
+    let asks = json!({"state": "asking", "asks": {"kind": "confirm", "title": "Run it?"}});
+    let _pi = Pi::talks(&rig, greeting(&rig, 4242, asks));
     let mut web = Web::acting(&rig);
     let id = project(&web, &rig);
     let told = web.read("/projects")["projects"].take();
@@ -118,6 +123,7 @@ fn a_press_asks_one_model_once_and_its_answer_is_checked_and_kept() {
         "파서를 끝낸다 | 1 open: it builds",
         "ask r1: (kept on",
         "- lab: unreachable",
+        "- Pi is asking, it asks: Run it? | Pi said last: I run them.",
         &id,
     ] {
         assert!(asked.contains(has), "{has}: {asked}");

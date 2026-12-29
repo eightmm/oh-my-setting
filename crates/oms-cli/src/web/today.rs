@@ -425,10 +425,13 @@ fn machines(server: &Server) -> Vec<String> {
     let all = api::machines(server).unwrap_or_default();
     let all = all["machines"].as_array().into_iter().flatten();
     let one = |m: &Value| {
-        let state = m["state"].as_str().filter(|state| {
-            let out = ["offline", "unreachable", "login_required"];
-            out.contains(state)
-        });
+        let state = m["state"].as_str()?;
+        // What the user closed is not missed.
+        if ["disabled", "expired"].contains(&state) {
+            return None;
+        }
+        let out = ["offline", "unreachable", "login_required"];
+        let state = out.contains(&state).then_some(state);
         let off = m["off"].as_array().into_iter().flatten();
         let what: Vec<_> = state
             .into_iter()
