@@ -1034,6 +1034,10 @@ fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
     let mut run = record(&rig, "r2", 40, RunStatus::Failed);
     run.cwd = other.display().to_string();
     save(&store, &run);
+    let mut client = rig.serve();
+    let goal = json!({"op": "start", "session": "s1", "cwd": other, "objective": "it is done",
+        "check": "make", "approved": true});
+    client.call("goal.update", goal).unwrap();
     let web = Web::known(&rig);
     let ours = project(&web, &rig);
     let run = web.read("/runs/r2");
@@ -1071,7 +1075,17 @@ fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
     let runs = web.read(&format!("/projects/{theirs}/runs"));
     assert_eq!(runs["runs"][0]["id"], "r2", "{runs}");
     assert_eq!(web.read("/runs/r2")["project_id"], theirs);
-    assert_eq!(web.read("/inbox")["items"][0]["project"], "Second");
+    // A goal keeps the path it was set in, also when it is written after the move.
+    let pause = json!({"op": "pause", "session": "s1", "reason": "wait"});
+    client.call("goal.update", pause).unwrap();
+    eventually("it waits", || web.read("/inbox")["total"] == 2);
+    let waits = web.read("/inbox")["items"][0].take();
+    assert_eq!(
+        (&waits["kind"], &waits["project_id"], &waits["project"]),
+        (&json!("goal_paused"), &json!(theirs), &json!("Second"))
+    );
+    let goals = web.read(&format!("/projects/{theirs}/goals"));
+    assert_eq!(goals["goals"][0]["state"], "paused", "{goals}");
 }
 
 #[test]
@@ -2886,6 +2900,31 @@ fn a_run_on_another_machine_is_stopped_by_its_own_way() {
         "{away:?}"
     );
     assert!(away.2.contains("No route to host"), "{away:?}");
+    // Its time is in seconds, and that of the job is one of them.
+    std::thread::sleep(Duration::from_millis(1100));
+    let away = web.act(&format!("{id}/stop"), &json!({})).refused();
+    assert!(away.2.contains("No route to host"), "{away:?}");
+    // The inbox says so, and goes on saying it after somebody tried in vain to attach.
+    let lost = || {
+        let all = web.read("/inbox")["items"].take();
+        let one = all.as_array().unwrap().iter();
+        let one = one.filter(|i| i["kind"] == "connection_lost");
+        one.map(|i| (i["run"].clone(), i["at"].clone())).next()
+    };
+    eventually("its connection is lost", || lost().is_some());
+    let first = lost().unwrap();
+    assert_eq!(first.0, json!(id));
+    std::thread::sleep(Duration::from_millis(1100));
+    let mut attach = rig.command();
+    let attach = attach.args(["attach", &id]).stdout(Stdio::null());
+    let mut attach = attach.stderr(Stdio::piped()).spawn().unwrap();
+    let mut said = BufReader::new(attach.stderr.take().unwrap()).lines();
+    assert!(said.any(|l| l.unwrap().contains("looking again")));
+    attach.kill().unwrap();
+    attach.wait().unwrap();
+    // The page gets a new inbox within a second or two.
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(lost(), Some(first));
     fs::remove_file(rig.home.join("far.fail")).unwrap();
     let pid = rig.read("far/pid").trim().to_string();
     assert!(alive(&pid));

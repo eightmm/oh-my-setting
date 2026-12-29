@@ -723,6 +723,27 @@ test("the inbox is filtered, and what is only told can be put aside", async () =
   const rows = () => draw().find("wait").map((r) => r["data-key"]);
   await until("both", () => rows().length === 2);
   assert.match(draw().textContent, /inspect failure \(quota exhausted\)/);
+  // Projects of one name are not one project.
+  const [plain, was] = [answer, [...items]];
+  const failed = (run, project_id) => ({ ...was[1], project: "api", project_id, run });
+  items.splice(0, 9, failed("r3", "p1"), failed("r4", "p2"), failed("r5", "p3"), { ...was[0], project_id: null });
+  answer = (path) => (path === "/overview" ? { projects: [{ id: "p1", name: "api", root: "/work/api" }, { id: "p2", name: "api", root: "/old/api" }] } : plain(path));
+  forget();
+  const select = (node) => (node.nodeName === "select" && node.childNodes[0].textContent === "all" ? [node] : node.childNodes.flatMap(select));
+  // The third one is archived, and so in no list that names its directory.
+  const names = () => select(draw())[0]?.childNodes.map((o) => o.textContent).join("|");
+  await until("the projects", () => names() === "all|api old|api p3|api work|one");
+  const pick = (value) => { select(draw())[0].onchange({ target: { value } }); return rows().join(); };
+  for (const [name, run] of [["old", "r4"], ["work", "r3"], ["p3", "r5"], ["one", "r1"]]) {
+    const option = select(draw())[0].childNodes.find((o) => o.textContent.endsWith(name));
+    const shown = pick(option.value);
+    assert.ok(shown.includes(run) && !shown.includes(","), `${name}: ${shown}`);
+  }
+  assert.equal(pick("").split(",").length, 4);
+  items.splice(0, 9, ...was);
+  answer = plain;
+  forget();
+  await until("both", () => rows().length === 2);
   button(draw(), "Mark 1 as seen").onclick();
   assert.match(draw().textContent, /review patch.*Seen in this browser.*inspect failure/s);
   assert.equal(button(draw(), "Mark 1 as seen"), undefined, "a decision cannot be put aside");

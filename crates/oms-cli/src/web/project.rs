@@ -39,7 +39,7 @@ pub async fn goals(server: &Arc<Server>, id: &str, query: &Query<'_>) -> Result<
     reading(server, move |server| {
         let mut all = goal::all(&server.manager.store);
         all.retain(|(goal, at)| {
-            let owner = now.registry.owner(Path::new(&goal.cwd), *at);
+            let owner = now.registry.owner_of_goal(Path::new(&goal.cwd), *at);
             owner.is_some_and(|e| e.id == project.id)
         });
         let shown: Vec<_> = all.iter().take(GOALS).map(aim).collect();

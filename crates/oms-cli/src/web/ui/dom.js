@@ -109,6 +109,16 @@ export function age(at) {
   return s < 0 ? `in ${text}` : `${text} ago`;
 }
 
+/// As much of the directories above as tells projects of one name apart, and null without any.
+export function apart(p, all) {
+  const above = (o, n) => String(o.root ?? "").split("/").slice(0, -1).slice(-n).join("/");
+  const twins = all.filter((o) => o.name === p.name && o !== p);
+  if (!p.root || !twins.length) return null;
+  let n = 1;
+  while (n < 6 && twins.some((o) => above(o, n) === above(p, n))) n++;
+  return above(p, n);
+}
+
 export function stamp(at) {
   if (typeof at !== "number") return "unknown";
   const d = new Date(at * 1000);
