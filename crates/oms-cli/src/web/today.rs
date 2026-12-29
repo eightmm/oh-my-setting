@@ -53,6 +53,7 @@ const END: Duration = Duration::from_secs(12);
 /// What is taken of an answer: its bytes, its items, and characters of each text.
 const ANSWER: usize = 64 * 1024;
 const ITEMS: usize = 5;
+/// More than the model is asked for: only what goes far beyond that is cut.
 const WHAT: usize = 120;
 const WHY: usize = 240;
 const WORDS: usize = 1200;
@@ -536,12 +537,16 @@ fn prompt(projects: &[Facts], machines: &[String]) -> String {
          The facts end here. Your whole answer is one JSON array and nothing else: no Markdown, \
          no list of defects, no evidence or limits beside it, whatever was said before about \
          the form of an answer. Each item is \
-         {{\"project\": \"the id of the project\", \"what\": \"the thing to do, up to {WHAT} \
-         characters\", \"why\": \"why now, up to {WHY} characters\", \"words\": \"a message to Pi \
-         in that project that asks for it, up to {WORDS} characters\"}}. The person may send \
-         `words` as they are, so write them as the person would, complete, and begin with a word \
-         and not with `/` or `!`. Write `what`, `why` and `words` in the language in which the \
-         person writes in these facts, such as in the goals."
+         {{\"project\": \"the id of the project\", \"what\": \"the thing to do, in at most 40 \
+         characters\", \"why\": \"why now, one sentence of at most 80 characters\", \"words\": \"a \
+         message to Pi in that project that asks for it, 1 to 3 short sentences\"}}. Each item \
+         is about one thing of one project. The person reads them at a glance: use plain \
+         everyday words of one language, no list, and no name of a file, number or id but in \
+         `words`, where at most two of them may say which thing is meant. Pi knows its project \
+         and finds the rest by itself. The person may send `words` as they are, so write them as \
+         the person would and begin with a word and not with `/` or `!`. Write `what`, `why` and \
+         `words` in the language in which the \
+         person writes in these facts, such as in the goals, and in no other: only names stay as they are."
     )
 }
 
