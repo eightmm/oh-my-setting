@@ -3921,8 +3921,18 @@ rounds of 15 in turns (`docs/evidence/web-cli.jsonl`). `--version`, `machines` a
 over 0 to 10,000 runs differ by -5% to +6% at the median of the rounds, in both directions,
 and single rounds by more: no regression above the noise, and no proof of the goal of 5%. Peak
 memory of `--version`, `machines`, `projects` and `agents` in an empty home is 5.3 to 8.5 MiB,
-and 5.7 to 9.2 MiB on `main` (median of 3 each). The binary grows from 15,032,512 to
-15,820,880 bytes; the web adds 1,205,200 more where it is asked for.
+and 5.7 to 9.2 MiB on `main` (median of 3 each).
+
+Again at 869423843 against `main` at 932245838, each command of one build right beside the same of
+the other, in random order on one core, an empty home, n = 200 to 400 pairs: `--version` takes 0.62
+instead of 0.61 ms, `machines` 1.53 instead of 1.50, `projects` 0.87 instead of 0.84 and `agents`
+0.88 instead of 0.85. The median pair differs by 0.02 to 0.04 ms, 2.5 to 4%: slower, and within
+the goal of 5%. The binary grows from 15,034,568 to 15,804,808 bytes; the web adds 1.8 MB more
+where it is asked for.
+
+The server at b625545d0, with conversations and all other pages, beside the long run below: an
+overview from an old snapshot p50 / p95 32 / 42 ms (n = 12), 20 MiB, 0.0% CPU without a page
+and 0.2% with five, a change told after 0.8 s (n = 50).
 
 In headless Chromium 67 checks at the six sizes from 1920 x 1080 to 360 x 800, light and dark,
 found nothing wrong: every view, live output, a restart of the server, hostile text, and runs of
@@ -3942,6 +3952,23 @@ changed. After 30 changes of project, closing the page and coming back, the othe
 had ended and the Pi sessions were there. A new run was on an open page after 0.3 to 0.4 s (n
 = 6). This shows that the parts work together and says nothing about how well a model chooses
 to delegate: it was told to.
+
+### Talking to Pi from the page
+
+Three Pi sessions in terminals of a private home, the local Qwen4, headless Chromium
+(`docs/evidence/web-chat-live.jsonl`, build @CHAT@). All @N@ checks passed. Words from the page and
+words typed in the terminal went to the same session, and each saw the other's. Three orders that
+were sent at the same time stayed in their own projects. The answer was on the page while it was
+written, first after @FIRST@ s. Pi went on while the browser was closed, and a second browser of a
+phone's size had all of it. The same message id sent five more times gave one run. Stop ended the
+turn and its command, not Pi. Twenty seconds of looking at three conversations asked the model
+nothing: a counter of the model server says so. New words are on the page after one to two
+seconds, not within the one second that was the goal. One trial each.
+
+The browser check of the repository (`scripts/web-check.mjs`: conversations, questions, messages
+whose fate is unknown, a lost server, long texts, all states at six sizes, light and dark) passes in
+Chromium, Firefox and WebKit (Playwright's headless Linux builds). It is against a Pi made up for
+the test; the runs above are against the real one.
 
 ### Remote runs that nobody waits for
 
