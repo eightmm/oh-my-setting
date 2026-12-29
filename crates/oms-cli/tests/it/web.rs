@@ -4136,6 +4136,11 @@ fn a_picture_is_shown_as_what_its_bytes_are_and_nothing_else_is() {
     ] {
         assert!(got.head.contains(header), "{header}: {}", got.head);
     }
+    // One that was fetched again has another address: a browser would keep the one it has.
+    let path = files.path("picture", "out/plot.txt");
+    assert_eq!(web.get(&format!("{path}&at=17")).bytes, png(5));
+    let file = files.path("file", "out/plot.txt");
+    assert_eq!(web.get(&format!("{file}&at=17")).status, 400);
     // To download it is still only bytes.
     let file = files.file("out/plot.txt", "").head;
     assert!(

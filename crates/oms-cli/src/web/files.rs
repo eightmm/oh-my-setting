@@ -139,7 +139,8 @@ pub async fn send(
     empty: bool,
     shown: bool,
 ) -> Result<Reply, Refusal> {
-    query.only(&["from"])?;
+    // Another `at` is another address of the picture, for a browser that keeps the last one.
+    query.only(if shown { &["from", "at"] } else { &["from"] })?;
     let from = query.need("from")?.to_string();
     let name = from.clone();
     let place = server.downloads.clone().try_acquire_owned();

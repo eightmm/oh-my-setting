@@ -346,7 +346,7 @@ test("fetched files say how they came, and only what the core gives can be taken
   refreshShown();
   await until("a picture", () => draw().find("picture").length);
   assert.match(draw().textContent, /640 \u00d7 480 pixels/);
-  assert.match(draw().find("picture")[0].src, /^\/api\/v1\/runs\/r1\/picture\?from=out%2Fs#/);
+  assert.match(draw().find("picture")[0].src, /^\/api\/v1\/runs\/r1\/picture\?from=out%2Fs&at=1$/);
   button(draw(), "Close").onclick();
   assert.doesNotMatch(draw().textContent, /no text/);
   collected = "complete";

@@ -90,8 +90,9 @@ fn jpeg(file: &mut (impl Read + Seek)) -> io::Result<Option<(u64, u64)>> {
             // Tables, which have numbers of the same row.
             0xc4 | 0xc8 | 0xcc => {}
             0xc0..=0xcf => return Ok(Some((big(&[w1, w2]), big(&[h1, h2])))),
-            // The picture itself, or its end.
-            0xd8..=0xda => break,
+            // The picture itself, or its end. The others have no length: a decoder goes on right
+            // after them, and what is read here as one could lead past the true header.
+            0 | 1 | 0xd0..=0xda | 0xff => break,
             _ => {}
         }
         // On to the next: the length counts itself, but not the two bytes of the mark.
@@ -157,6 +158,12 @@ mod tests {
         // Cut off, or with a part that says it is nothing long.
         for cut in [3, 10, jpeg.len() - 2] {
             assert_eq!(of(&jpeg[..cut], 100), Some(Kind::TooLarge));
+        }
+        // A mark without a length leads whoever reads one into the comment, to a false size.
+        for mark in [0, 1, 0xd0, 0xd7, 0xff] {
+            let comment = [&b"\xff\xfe\xff\xff"[..], &[7; 0xfffe - 4], frame, &[7; 99]].concat();
+            let hides = [&b"\xff\xd8\xff"[..], &[mark], &comment].concat();
+            assert_eq!(of(&hides, 100), Some(Kind::TooLarge), "{mark}");
         }
         assert_eq!(
             of(b"\xff\xd8\xff\xe1\0\0abcdefghij", 100),
