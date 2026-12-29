@@ -105,11 +105,16 @@ export const section = (text, more, ...body) =>
 export const empty = (...text) => h("p.note.quiet", null, text);
 
 const unfolded = new Map();
+const MAX_FOLDS = 200;
+function remember(key, open) {
+  if (unfolded.size >= MAX_FOLDS && !unfolded.has(key)) unfolded.delete(unfolded.keys().next().value);
+  unfolded.set(key, open);
+}
 /// A group below its heading, `open` until somebody folds or unfolds it. That holds until the page
 /// is loaded anew, so who comes back from a row of it finds that row.
 export const fold = (key, open, head, ...body) =>
   h("details.group", { "data-key": key, open: unfolded.get(key) ?? open },
-    h("summary", { onclick: (e) => unfolded.set(key, !e.currentTarget.parentNode.open) }, h("h2", null, head)), body);
+    h("summary", { onclick: (e) => remember(key, !e.currentTarget.parentNode.open) }, h("h2", null, head)), body);
 
 /// Pairs of a name and a value; a null value leaves the pair out.
 export const facts = (rows, cls) =>
@@ -145,29 +150,72 @@ export function tile(id, name) {
   return h("span.tile", { class: at < 0 ? "" : `h${at % HUES}`, "aria-hidden": "true" }, letters(name ?? all[at].name));
 }
 
-/// What the Pi of a project does, as the way into its conversation, and how many runs are at work.
-function talks(p, all = []) {
+const SESSION_RANK = { asking: 0, working: 1, busy: 2, idle: 3 };
+const MAX_SESSIONS_PER_PROJECT = 12;
+
+function sessionItem(s, p, current, duplicate) {
+  const [word, shape] = STATES[s.state] ?? [known(s.state), "query"];
+  const title = s.name?.trim() || gist(s.last?.text ?? "") || (s.terminal !== p.name && s.terminal) || "Conversation";
+  const label = title.length > 80 ? `${title.slice(0, 79)}…` : title;
+  const extra = duplicate && `PID ${s.pid}`;
+  const aria = [label, extra, word].filter(Boolean).join(", ");
+  return h("li", { "data-key": `session:${s.id}:${s.pid}` },
+    h("a.proj-session", { href: to.session(s.id), "data-state": known(s.state), title: aria,
+      "aria-current": current && !duplicate ? "page" : null, "aria-label": aria },
+      h("i", { class: `proj-session-dot shape ${shape} ${TONES[shape]}`, "aria-hidden": "true" }),
+      h("span.proj-session-title", null, label),
+      s.state === "asking" && h("span.badge", null, "asks you"),
+      extra && h("span.proj-session-meta.quiet", null, extra)));
+}
+
+/// Nested session links under a project: open for the active project or active sessions,
+/// and folded compactly when there are multiple inactive ones.
+function projectSessions(p, all = [], { activeProject, currentSessionId }) {
   const runs = p.now?.counts.running;
-  if (!all.length && !runs) return null;
-  const of = ["asking", "working", "busy", "idle"].map((name) => all.filter((s) => s.state === name)).find((some) => some.length) ?? all;
-  return h("p", null,
-    all.length > 0 && h("a", { href: of.length === 1 ? to.session(of[0].id) : to.project(p.id), "aria-label": `${p.name}: Pi, ${known(of[0].state)}` },
-      of[0].state === "asking" ? mark("diamond", "asks you") : state(of[0].state), of.length > 1 && ` ${of.length}`),
-    runs > 0 && h("span.quiet", null, all.length ? some(runs, "run") : mark("half", some(runs, "run"))));
+  if (!all.length) return runs > 0 ? h("p", null, mark("half", some(runs, "run"))) : null;
+
+  const current = (s) => activeProject && s.id === currentSessionId;
+  const rank = (s) => SESSION_RANK[s.state] ?? 2;
+  const sorted = all.toSorted((a, b) => rank(a) - rank(b) || (b.last?.at ?? 0) - (a.last?.at ?? 0));
+  const shown = sorted.slice(0, MAX_SESSIONS_PER_PROJECT);
+  const here = sorted.find(current);
+  if (here && !shown.includes(here)) shown[shown.length - 1] = here;
+  const active = (s) => current(s) || s.state !== "idle";
+  const idle = shown.filter((s) => !active(s));
+  const direct = shown.filter(active);
+  const n = activeProject ? 3 : 0;
+  direct.push(...idle.splice(0, idle.length <= n + 1 ? idle.length : n));
+  const hidden = all.length - shown.length;
+  const key = `sessions-${direct.length ? "more" : "fold"}:${p.id}`;
+  const list = (rows) => h("ul.proj-sessions", { "aria-label": `Sessions in ${p.name}` }, rows.map((s) =>
+    sessionItem(s, p, current(s), all.some((other) => other !== s && other.id === s.id))));
+  return [runs > 0 && h("span.proj-runs", null, mark("half", some(runs, "run"))),
+    direct.length > 0 && list(direct),
+    idle.length > 0 && h("details", { class: direct.length ? "proj-sessions-more" : "proj-sessions-fold", "data-key": key, open: unfolded.get(key) },
+      h("summary", { onclick: (e) => remember(key, !e.currentTarget.parentNode.open) },
+        direct.length ? `More sessions (${count(idle.length)})` : some(idle.length, "idle session")), list(idle)),
+    hidden > 0 && h("a.proj-sessions-all", { href: to.project(p.id) }, `${count(hidden)} more on project page`)];
 }
 
 /// The projects in the sidebar; `current` is the one that the page is about.
-export function sidebar(projects = [], current = null, session = false) {
+export function sidebar(projects = [], current = null, session = false, currentSessionId = null) {
   const open = new Map();
   if (projects.length) for (const s of use("/sessions").data?.sessions ?? []) {
+    if (!s?.id) continue;
     if (!open.has(s.project_id)) open.set(s.project_id, []);
     open.get(s.project_id).push(s);
   }
-  const link = (p) => h("div", { "data-key": p.id, class: p.id === current ? "here" : null },
-    h("a", { href: to.project(p.id), title: p.root, "aria-current": p.id !== current ? null : session ? "true" : "page" },
-      tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))),
-      p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting) : null),
-    talks(p, open.get(p.id)));
+  const onSession = Boolean(session || currentSessionId);
+  const link = (p) => {
+    const list = open.get(p.id) ?? [];
+    const activeProject = p.id === current;
+    const cls = [activeProject && "here", list.length > 0 && "has-sessions"].filter(Boolean).join(" ") || null;
+    return h("div", { "data-key": p.id, class: cls },
+      h("a.proj-link", { href: to.project(p.id), title: p.root, "aria-current": !activeProject ? null : onSession ? "true" : "page" },
+        tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))),
+        p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting) : null),
+      projectSessions(p, list, { activeProject, currentSessionId }));
+  };
   const away = new Set(projects.filter((p) => p.id !== current && p.idle_temporary === true && !open.has(p.id)));
   return h("nav.projs", { "aria-label": "Projects" }, projects.filter((p) => !away.has(p)).map(link),
     away.size > 0 && h("details", { "data-key": "temporary" }, h("summary", null, `Temporary (${away.size})`), [...away].map(link)));

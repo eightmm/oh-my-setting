@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard},
+    sync::{Arc, Mutex, MutexGuard},
 };
 
 /// Crockford's, without letters that pass for another when they are read off a screen.
@@ -16,7 +16,7 @@ pub const CODE_SECS: i64 = 600;
 /// Wrong codes after which the right one is worth nothing either.
 const TRIES: u32 = 10;
 pub const SESSION_SECS: i64 = 30 * 86_400;
-/// Terminal rights last at most 8 hours and never survive a server restart.
+/// Explicit terminal grants last at most 8 hours and never survive a server restart.
 pub const TERMINAL_SECS: i64 = 8 * 3600;
 const MOST_SESSIONS: usize = 16;
 
@@ -55,6 +55,9 @@ struct Code {
 /// this user's alone like the runs that the token opens.
 #[derive(Serialize, Deserialize)]
 struct Session {
+    /// Process-local pane identity. Older audit names may be short or absent.
+    #[serde(skip)]
+    id: Arc<()>,
     token: String,
     door: Door,
     until: i64,
@@ -71,6 +74,7 @@ struct Session {
 
 /// What a login may do, and its name in the log of actions.
 pub struct Known {
+    pub id: Arc<()>,
     pub control: bool,
     pub terminal: bool,
     pub name: String,
@@ -192,6 +196,7 @@ impl Logins {
         let terminal = code.control && code.terminal;
         let terminal_until = terminal.then_some((now + TERMINAL_SECS).min(until));
         sessions.push(Session {
+            id: Arc::default(),
             token: token.clone(),
             door,
             until,
@@ -215,6 +220,7 @@ impl Logins {
             let terminal =
                 control && s.terminal && s.terminal_until.is_some_and(|until| until > now);
             Known {
+                id: s.id.clone(),
                 control,
                 terminal,
                 name: s.name.clone(),
@@ -223,15 +229,19 @@ impl Logins {
     }
 
     /// Recheck after reading the body and waiting for the project disk.
-    pub fn terminal(&self, name: &str) -> bool {
+    pub fn terminal(&self, known: &Known, owner_mode: bool) -> bool {
         let now = oms_core::now();
-        self.sessions().iter().any(|s| {
-            s.name == name
-                && s.control
-                && s.terminal
-                && s.until > now
-                && s.terminal_until.is_some_and(|end| end > now)
-        })
+        known.terminal
+            && self.sessions().iter().any(|s| {
+                Arc::ptr_eq(&s.id, &known.id)
+                    && s.control
+                    && s.until > now
+                    && if owner_mode {
+                        s.door == Door::Tailnet
+                    } else {
+                        s.terminal && s.terminal_until.is_some_and(|end| end > now)
+                    }
+            })
     }
 
     pub fn end(&self, token: &str) -> Result<()> {
@@ -267,6 +277,37 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn an_owner_request_rechecks_the_session_not_its_audit_name() {
+        let dir = TempDir::new();
+        let now = oms_core::now();
+        let saved = ["first", "second"].map(|token| {
+            serde_json::json!({
+                "token": token, "door": "tailnet", "until": now + SESSION_SECS - TERMINAL_SECS - 1,
+                "control": true, "name": "same"
+            })
+        });
+        write_atomic(
+            &dir.0.join("logins.json"),
+            &serde_json::to_vec(&saved).unwrap(),
+        )
+        .unwrap();
+        let logins = Logins::open(&dir.0, true);
+        let mut first = logins.knows("first", Door::Tailnet, now).unwrap();
+        assert!(!logins.terminal(&first, true));
+        first.terminal = true; // Serve identified the owner on this request only.
+        assert!(logins.terminal(&first, true));
+        assert!(!logins.terminal(&first, false));
+        logins.end("first").unwrap();
+        assert!(!logins.terminal(&first, true));
+        let mut second = logins.knows("second", Door::Tailnet, now).unwrap();
+        assert!(!second.terminal);
+        second.terminal = true;
+        assert!(logins.terminal(&second, true));
+        logins.sessions()[0].until = now;
+        assert!(!logins.terminal(&second, true));
     }
 
     #[test]

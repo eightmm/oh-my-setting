@@ -60,6 +60,7 @@ const DOWNLOADS: usize = 4;
 const WRITES: &str = "It can also write to your Pi sessions, which is as good as a shell of yours.";
 /// What a terminal login additionally grants.
 const TERMINAL: &str = "Warning: this grants a real shell as your user for up to 8 hours, and ends when the server restarts.";
+const OWNER: &str = "Warning: through Tailscale Serve, this computer's Tailscale owner gets a real shell with any control login, including existing ones, for as long as that login lasts.";
 
 #[derive(Args)]
 #[command(args_conflicts_with_subcommands = true)]
@@ -88,6 +89,10 @@ pub struct Web {
     /// the server restarts). Requires --control.
     #[arg(long, requires = "control", conflicts_with = "open")]
     terminal: bool,
+    /// Let this computer's Tailscale owner use a real shell with any control login, including
+    /// existing ones. Only through Tailscale Serve, for the lifetime of the login.
+    #[arg(long, requires_all = ["control", "tailscale"], conflicts_with_all = ["terminal", "open"])]
+    owner_terminal: bool,
 }
 
 #[derive(Clone, Copy, Subcommand)]
@@ -133,6 +138,9 @@ struct Record {
     /// Whether logins that were given for it may open a real shell.
     #[serde(default)]
     terminal: bool,
+    /// A distinct policy, not an invitation to issue shell codes.
+    #[serde(default)]
+    owner_terminal: bool,
 }
 
 fn https() -> u16 {
@@ -183,6 +191,8 @@ pub struct Server {
     pi: Option<pi::Served>,
     control: bool,
     terminal: bool,
+    /// Only compared with Serve's identity for this request; never in the server record.
+    owner: Option<String>,
     acts: act::Acts,
     consoles: console::Panes,
     manager: Arc<Manager>,
@@ -257,7 +267,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
              to 127.0.0.1 is",
         ));
     }
-    if web.terminal && !cfg!(target_os = "linux") {
+    if (web.terminal || web.owner_terminal) && !cfg!(target_os = "linux") {
         return Err(Failure::invalid("web terminals need Linux and tmux"));
     }
     let manager = Manager::open(None)?;
@@ -279,9 +289,11 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
     }
     let asked = cfg.network.tailscale;
     let clean = leftover(&dir);
-    let (mut tailscale, mut pi, mut way) = (None, None, None);
+    let (mut tailscale, mut pi, mut way, mut owner) = (None, None, None, None);
     if let Some(port) = web.tailscale {
-        tailscale = Some(own_name(&manager, &asked).await?);
+        let (name, login) = own_name(&manager, &asked, web.owner_terminal).await?;
+        tailscale = Some(name);
+        owner = login;
         let status = front::status(&asked).await;
         pi = status.as_ref().and_then(pi::served);
         // Where that is unknown it is not touched.
@@ -323,6 +335,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         control: web.control,
         front: None,
         terminal,
+        owner_terminal: owner.is_some(),
     };
     let generation = Arc::default();
     let tail = Arc::new(tail::Tail::new(Arc::clone(&generation))?);
@@ -334,7 +347,8 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
         tailnet_port: record.tailnet_port,
         pi,
         control: web.control,
-        terminal,
+        terminal: terminal || owner.is_some(),
+        owner,
         acts: act::Acts::new(&dir),
         consoles: console::Panes::default(),
         board: snapshot::Board::start(manager.store.clone(), generation, move || pages.again()),
@@ -486,8 +500,19 @@ fn claim(dir: &Path) -> Result<fs::File> {
 }
 
 /// What this computer is called in Tailscale, asked once.
-async fn own_name(manager: &Manager, tailscale: &Tailscale) -> Result<String> {
-    let heard = machines::network(&manager.store, tailscale, true).await?;
+async fn own_name(
+    manager: &Manager,
+    tailscale: &Tailscale,
+    owner: bool,
+) -> Result<(String, Option<String>)> {
+    let (heard, login) = if owner {
+        machines::web_network(&manager.store, tailscale).await?
+    } else {
+        (
+            machines::network(&manager.store, tailscale, true).await?,
+            None,
+        )
+    };
     let why = |what: String| Failure::invalid(format!("--tailscale needs Tailscale here: {what}"));
     if let Some(e) = heard.error {
         return Err(why(e));
@@ -498,7 +523,14 @@ async fn own_name(manager: &Manager, tailscale: &Tailscale) -> Result<String> {
     }
     let own = net.devices.into_iter().find(|d| d.local);
     let name = own.and_then(|d| d.dns_name).map(|n| n.to_ascii_lowercase());
-    name.ok_or_else(|| why("it gives this computer no name; switch MagicDNS on".into()))
+    let name =
+        name.ok_or_else(|| why("it gives this computer no name; switch MagicDNS on".into()))?;
+    if owner && login.is_none() {
+        return Err(Failure::invalid(
+            "--owner-terminal needs a verified personal owner of this Tailscale device",
+        ));
+    }
+    Ok((name, login))
 }
 
 fn socket(dir: &Path) -> Result<UnixListener> {
@@ -530,7 +562,7 @@ fn announce(
             "{}",
             json!({"pid": record.process.pid, "url": here, "tailnet_url": there,
                 "tailnet_served": served, "code": code, "control": control,
-                "terminal": terminal})
+                "terminal": terminal, "owner_terminal": control && record.owner_terminal})
         );
         return;
     }
@@ -547,7 +579,9 @@ fn announce(
     if control {
         say!("This login may also stop runs, judge results, apply patches and look at machines.");
         say!("{WRITES}");
-        if terminal {
+        if record.owner_terminal {
+            say!("{OWNER}");
+        } else if terminal {
             say!("{TERMINAL}");
         }
     } else {
@@ -610,7 +644,9 @@ fn status(json: bool) -> Result<ExitCode> {
                 "Logins given for it may stop runs, judge results, apply patches and look at machines."
             );
             say!("{WRITES}");
-            if r.terminal {
+            if r.owner_terminal {
+                say!("{OWNER}");
+            } else if r.terminal {
                 say!("{TERMINAL}");
             }
         }
@@ -635,6 +671,11 @@ fn link(control: bool, terminal: bool, json: bool) -> Result<ExitCode> {
     if control && !record.control {
         return Err(Failure::invalid(
             "this server only reads; start it with `oms web --control`",
+        ));
+    }
+    if terminal && record.owner_terminal {
+        return Err(Failure::invalid(
+            "this server only allows terminals for its Tailscale owner; use `oms web link --control` through Tailscale Serve",
         ));
     }
     if terminal && !record.terminal {

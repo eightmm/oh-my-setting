@@ -47,6 +47,8 @@ const ICONS = {
   usage: "M5 20V11M12 20V4M19 20v-6",
   down: "M7 10l5 5 5-5",
   more: "M5 12h.01M12 12h.01M19 12h.01",
+  sessions: "M3 5h18v14H3zM9 5v14",
+  agents: "M9 3h6v6H9zM12 9v3M5 15v-3h14v3M2 15h6v6H2zM16 15h6v6h-6z",
   mic: "M12 3a3 3 0 0 1 3 3v6a3 3 0 0 1-6 0V6a3 3 0 0 1 3-3zM5 11a7 7 0 0 0 14 0M12 18v3M8 21h8",
 };
 /// A drawing of our own beside a word that says the same.

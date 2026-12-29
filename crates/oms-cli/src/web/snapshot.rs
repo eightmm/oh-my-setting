@@ -65,6 +65,18 @@ pub fn gist(run: &RunRecord) -> String {
     scrub::head(line.unwrap_or_default(), GIST).into()
 }
 
+/// An agent in the list of its session: of its task only the gist, and nothing it made.
+pub fn agent(run: &RunRecord) -> Value {
+    json!({
+        "id": run.id, "session": run.session, "action": run.action, "status": run.status,
+        "provider": run.provider, "model": run.model, "group": run.group,
+        "created_at": run.created_at, "started_at": run.started_at,
+        "finished_at": run.finished_at, "task": gist(run),
+        "activity": run.activity.as_deref().map(|a| scrub::head(a, GIST)),
+        "verified": run.verified.as_ref().map(|v| json!({"passed": v.passed})),
+    })
+}
+
 pub struct Snapshot {
     pub at: i64,
     pub registry: Registry,
@@ -258,6 +270,7 @@ fn read(
             "id": run.id, "project_id": of, "action": run.action, "status": run.status,
             "task": gist(&run), "activity": run.activity, "provider": run.provider,
             "model": run.model, "at": run.started_at.unwrap_or(run.created_at),
+            "session": run.session,
         })
     });
     let live = live.collect();

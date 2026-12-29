@@ -1467,6 +1467,33 @@ pub fn runs(
     before: Option<(i64, String)>,
     limit: usize,
 ) -> Result<Vec<RunRecord>> {
+    runs_where(store, registry, id, before, limit, |_| true)
+}
+
+/// As `runs`, only the agents that the session with exactly this label asked for:
+/// its commands, here and on other computers, are none.
+pub fn session_runs(
+    store: &Store,
+    registry: &Registry,
+    id: &str,
+    session: &str,
+    before: Option<(i64, String)>,
+    limit: usize,
+) -> Result<Vec<RunRecord>> {
+    runs_where(store, registry, id, before, limit, |r| {
+        r.session.as_deref() == Some(session) && !matches!(r.action, Action::Job | Action::Remote)
+    })
+}
+
+/// `keep` is asked before the project of a run, which may take a look at its disk.
+fn runs_where(
+    store: &Store,
+    registry: &Registry,
+    id: &str,
+    before: Option<(i64, String)>,
+    limit: usize,
+    keep: impl Fn(&RunRecord) -> bool,
+) -> Result<Vec<RunRecord>> {
     let id = &registry.find(id, Path::new("/"))?.id;
     let older = |r: &RunRecord| {
         before
@@ -1474,7 +1501,7 @@ pub fn runs(
             .is_none_or(|(at, id)| (r.created_at, &r.id) < (*at, id))
     };
     let own = |r: &RunRecord| registry.of(r).is_some_and(|e| e.id == *id);
-    let mut runs = store.page(limit, |r| older(r) && own(r))?;
+    let mut runs = store.page(limit, |r| older(r) && keep(r) && own(r))?;
     runs.iter_mut().for_each(orphaned);
     Ok(runs)
 }

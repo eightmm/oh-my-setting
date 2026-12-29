@@ -6,6 +6,7 @@ import { note } from "./parts.js";
 
 const recognition = () => globalThis.isSecureContext && (globalThis.SpeechRecognition || globalThis.webkitSpeechRecognition);
 const languages = [["ko-KR", "한국어"], ["en-US", "English"]];
+const AUDIO = "Audio may go to a speech service.";
 const errors = {
   "not-allowed": "Microphone access denied. Check the browser's permissions.",
   "service-not-allowed": "Speech recognition is not allowed here.",
@@ -46,7 +47,8 @@ export class Voice {
 
   start() {
     const Speech = recognition();
-    if (!Speech || this.rec || !this.open || document.visibilityState !== "visible") return;
+    if (!Speech || this.rec || document.visibilityState !== "visible") return;
+    this.open = false;
     this.notice = this.words = this.interim = "";
     try {
       const r = this.rec = new Speech();
@@ -95,28 +97,37 @@ export class Voice {
     this.stopping = true;
     clearTimeout(this.timer);
     const r = this.rec;
-    this.timer = setTimeout(() => { if (this.rec === r) this.fail("The speech service did not finish."); }, 5000);
+    this.timer = setTimeout(() => { if (this.rec === r) this.fail("The speech service did not finish. Draft unchanged."); }, 5000);
     try { this.rec.stop(); } catch { this.fail("Voice input stopped."); }
     this.draw();
   }
 
+  /// One tap listens, the next one stops. Recognition starts within the tap itself, as browsers ask.
   /// Taken away while a message goes, it would take the focus of the button beside it along.
   trigger(off) {
-    return h("button.mic", { type: "button", class: this.rec ? "listening" : null, title: "Voice input",
-      "aria-label": "Voice input", "aria-expanded": String(!!this.open), "aria-disabled": off ? "true" : null,
-      onclick: () => { if (off) return; if (this.open) this.close(); else this.open = true; this.draw(); } }, icon("mic"));
+    return h("button.mic", { type: "button", class: this.rec ? "listening" : null, title: this.rec ? "Stop voice input" : "Voice input",
+      "aria-label": "Voice input", "aria-pressed": String(!!this.rec), "aria-disabled": off || this.stopping ? "true" : null,
+      "aria-description": recognition() ? (this.rec ? "Tap again to finish dictating." : AUDIO) : null,
+      onclick: () => {
+        if (off) return;
+        if (this.rec) this.stop();
+        else if (recognition()) this.start();
+        else { this.open = !this.open; this.draw(); }
+      } }, icon("mic"));
   }
 
+  /// With recognition it is always there: the language and where the audio goes are known before a tap.
   panel() {
-    if (!this.open) return null;
+    const can = recognition();
+    if (!can && !this.open) return null;
     return h("div.voice", { "data-key": "voice", role: "region", "aria-label": "Dictation" },
-      recognition() ? [
-        h("p.quiet", null, "Your browser may send audio to a speech service. Review the draft before sending."),
+      can ? [
         h("div.tools", null, h("select", { "aria-label": "Voice language", disabled: !!this.rec, onchange: (e) => { this.lang = e.target.value; } },
           languages.map(([value, label]) => h("option", { value, selected: value === this.lang }, label))),
-          button("Start", () => this.start(), !!this.rec), button("Stop", () => this.stop(), !this.rec || this.stopping), button("Cancel", this.hide)),
-        this.rec && h("p", { role: "status" }, this.stopping ? "Finishing…" : "Listening… ", this.words, " ", h("span.quiet", null, this.interim)),
-        this.notice && note("warn", this.notice),
+          this.rec ? [h("span", { role: "status" }, this.stopping ? "Finishing…" : "Listening · tap mic to stop"), button("Cancel", this.hide)]
+            : h("span.quiet", null, AUDIO)),
+        this.rec && (this.words || this.interim) && h("p.transcript", null, this.words, " ", h("span.quiet", null, this.interim)),
+        this.notice && note("warn", this.notice, " ", button("Dismiss", this.hide)),
       ] : [note("quiet", "Voice input is not available here. Use HTTPS or localhost and a supported browser, or use your keyboard's dictation."), button("Close", this.hide)]);
   }
 }

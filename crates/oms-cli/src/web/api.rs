@@ -5,7 +5,7 @@ use super::{
     http::{self, Out, Refusal, Reply, told},
     login::{Door, Known, SESSION_SECS},
     pi, project, shown,
-    snapshot::Snapshot,
+    snapshot::{self, Snapshot},
     tail::Subject,
     talk,
 };
@@ -279,7 +279,7 @@ async fn read(
             Ok(json!({"project": row, "snapshot_at": now.at}))
         }
         ["projects", id, "runs"] => {
-            query.only(&["before", "limit"])?;
+            query.only(&["before", "limit", "session"])?;
             runs(server, id, query).await
         }
         ["projects", id, "checkout"] => project::checkout(server, id, &query).await,
@@ -613,6 +613,10 @@ async fn runs(server: &Arc<Server>, id: &str, query: Query<'_>) -> Result<Value,
         Some(None) => return Err(Refusal::bad("`before` is what `next` said")),
         other => other.flatten(),
     };
+    let session = query.get("session").map(str::to_owned);
+    if session.as_deref().is_some_and(|s| !talk::plain(s)) {
+        return Err(Refusal::bad("`session` is no id of a conversation"));
+    }
     let now = server.board.get().await?;
     if !now.rows.iter().any(|r| r.id == id) {
         return Err(Refusal::missing(format!("unknown project `{id}`")));
@@ -621,12 +625,21 @@ async fn runs(server: &Arc<Server>, id: &str, query: Query<'_>) -> Result<Value,
     reading(server, move |server| {
         // One more says whether there is another page.
         let store = &server.manager.store;
-        let mut found = registry::runs(store, &now.registry, &id, before, limit + 1)?;
+        let (all, one) = (&now.registry, limit + 1);
+        let mut found = match &session {
+            Some(session) => registry::session_runs(store, all, &id, session, before, one)?,
+            None => registry::runs(store, all, &id, before, one)?,
+        };
         let more = found.len() > limit;
         found.truncate(limit);
         let next = found.last().filter(|_| more);
         let next = next.map(|r| format!("{}.{}", r.created_at, r.id));
-        let runs: Vec<Value> = found.iter().map(rpc::view).collect();
+        // A session's list is of what its agents do, not of what they were told and made.
+        let row = match session {
+            Some(_) => snapshot::agent,
+            None => rpc::view,
+        };
+        let runs: Vec<Value> = found.iter().map(row).collect();
         Ok(json!({"runs": runs, "next": next}))
     })
     .await

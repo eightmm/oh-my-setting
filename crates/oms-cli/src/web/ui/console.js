@@ -1,9 +1,9 @@
-// The panel beside a conversation: a terminal of its project, and what this computer has free.
+// The panel beside a conversation: its agents, a project terminal and the host's resources.
 // It asks only while it is open and seen, one request at a time, and sends nothing by itself.
-import { h, known } from "./dom.js";
-import { get, post } from "./api.js";
+import { h, known, some, when } from "./dom.js";
+import { get, post, use } from "./api.js";
 import { ask, button } from "./act.js";
-import { facts, note } from "./parts.js";
+import { command, facts, live, note, outcome, part, to } from "./parts.js";
 
 const EVERY = 2000;
 const PROGRAMS = [["shell", "Shell"], ["claude", "Claude"], ["codex", "Codex"], ["agy", "agy"]];
@@ -12,6 +12,29 @@ const KEYS = ["Enter", "Escape", "Up", "Down", "Left", "Right", "Tab", "C-c"];
 const size = (mib) => (typeof mib !== "number" ? "unknown" : mib < 1024 ? `${mib} MiB` : `${(mib / 1024).toFixed(1)} GiB`);
 const free = (left, all) => `${size(left)} of ${size(all)}`;
 const percent = (n) => (typeof n === "number" ? `${n}%` : "unknown");
+
+const TABS = [["agents", "Agents"], ["terminal", "Terminal"], ["resources", "Resources"]];
+
+// Team membership comes from the run, not its provider, timing or task text.
+function roster(runs) {
+  const teams = new Map();
+  for (const run of runs) {
+    const key = run.group ? `team ${run.group}` : run.id;
+    if (!teams.has(key)) teams.set(key, []);
+    teams.get(key).push(run);
+  }
+  const active = (team) => team.some(live);
+  return [...teams.values()].sort((a, b) => Number(active(b)) - Number(active(a))).map((team) => {
+    const { group, id } = team[0];
+    return h("div.team", { "data-key": group ? `team ${group}` : id },
+      group && h("h3", { title: group }, "Team · ", some(team.length, "agent")),
+      team.map((r) => h("a.worker", { href: to.run(r.id), "data-key": r.id },
+        h("div", null, h("b", null, r.provider || r.action || "Agent"), outcome(r)),
+        h("span.task", null, r.task || "No task text"),
+        h("div.quiet", null, h("span", null, r.model || r.action), when(r.created_at)),
+        live(r) && r.activity && h("span.activity", null, r.activity))));
+  });
+}
 
 export class Console {
   constructor(draw) {
@@ -43,7 +66,9 @@ export class Console {
   show(tab) {
     if (!this.open) document.addEventListener("visibilitychange", this.heard);
     this.open = true;
-    this.tab = tab === "resources" ? "resources" : "terminal";
+    this.tab = tab;
+    this.before = null;
+    clearTimeout(this.timer);
     this.draw();
     this.read();
   }
@@ -65,7 +90,7 @@ export class Console {
   /// The next look, if there is something to look at. A failure ends it until the user asks.
   schedule() {
     clearTimeout(this.timer);
-    if (!this.open || document.visibilityState !== "visible") return;
+    if (!this.open || this.tab === "agents" || document.visibilityState !== "visible") return;
     const wanted = this.tab === "resources" ? !this.failed : this.pane && this.allowed && !this.error;
     if (wanted) this.timer = setTimeout(() => this.read(), EVERY);
   }
@@ -98,7 +123,7 @@ export class Console {
   }
 
   read() {
-    if (!this.open || this.flight || this.busy || document.visibilityState !== "visible") return;
+    if (!this.open || this.tab === "agents" || this.flight || this.busy || document.visibilityState !== "visible") return;
     if (this.tab === "resources") {
       const path = this.project ? `/resources?project=${encodeURIComponent(this.project)}` : "/resources";
       return this.request(() => get(path),
@@ -168,25 +193,41 @@ export class Console {
   }
 
   /// `project` is that of the conversation, or null; `allowed` whether this login may use a terminal.
-  render(project, allowed) {
+  render(project, allowed, session) {
     if (project !== this.project || Boolean(allowed) !== this.allowed) {
-      this.host = this.failed = null;
+      this.host = this.failed = this.before = null;
       this.project = project;
       this.allowed = Boolean(allowed);
       this.forget();
     }
     if (!this.open) return null;
-    const tabs = [["terminal", "Terminal"], ["resources", "Resources"]].map(([tab, text]) =>
+    const tabs = TABS.map(([tab, text]) =>
       h("button", { type: "button", "aria-pressed": String(tab === this.tab), onclick: () => this.show(tab) }, text));
-    return h("div.console", { role: "complementary", "aria-label": "Terminal and resources", "data-key": "console" },
+    return h("div.console", { role: "complementary", "aria-label": "Session tools", "data-key": "console" },
       h("div.console-head", null, h("div.choice", { role: "group", "aria-label": "Panel" }, tabs),
         button("Close", () => { this.close(); this.draw(); })),
-      h("div.console-body", { "data-key": this.tab }, this.tab === "terminal" ? this.terminal() : this.resources()));
+      h("div.console-body", { "data-key": this.tab }, this.tab === "agents" ? this.agents(session) : this.tab === "terminal" ? this.terminal() : this.resources()));
+  }
+
+  /// Only the visible page joins the same live updates as project history. No pane polling here.
+  agents(session) {
+    if (!this.project || !session) return note("quiet", "No project is linked to this conversation.");
+    const path = `/projects/${encodeURIComponent(this.project)}/runs?session=${encodeURIComponent(session)}`;
+    const page = (before) => { this.before = before; this.draw(); };
+    const older = this.before ? `&before=${encodeURIComponent(this.before)}` : "";
+    return [this.before && button("Latest agents", () => page(null)),
+      part(use(path + older), ({ runs, next }) => {
+        const mine = runs.filter((r) => r.session === session && !command(r));
+        return [h("h2", null, this.before ? "Earlier agents" : "In this session"),
+          mine.length !== runs.length && note("warn", "Some records could not be matched to this session."),
+          runs.length ? roster(mine) : note("quiet", this.before ? "No earlier agents." : "No subagents yet. Delegated tasks will appear here."),
+          next && button("Earlier agents", () => page(next))];
+      })];
   }
 
   terminal() {
     if (!this.project) return note("quiet", "This conversation belongs to no project, so there is no terminal for it.");
-    if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. Both the server and the login need --control --terminal.");
+    if (!this.allowed) return note("quiet", "This login has no permission to use a terminal. In owner mode, use the owner’s Tailscale HTTPS address and a control login. Otherwise both server and login need --control --terminal.");
     const off = this.busy || Boolean(this.error);
     return [
       h("div.tools", { "data-key": "open" }, PROGRAMS.map(([program, name]) => button(`${name}\u2026`, () => this.start(program, name), this.busy))),
