@@ -4657,6 +4657,7 @@ fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
             false,
         ),
         ("by an operator", "on hold: somebody else holds job", false),
+        ("free before", "on hold: job ", false),
         ("old mark", "on hold; `oms attach", false),
     ]
     .into_iter()
@@ -4683,6 +4684,12 @@ fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
             "another time" => set(&rig, &job, 8, "1700000000"),
             "another place" => set(&rig, &job, 6, "/another"),
             "by an operator" => set(&rig, &job, 2, "JobHeldAdmin"),
+            // Its wait counted from some time after it was submitted, so it was free then.
+            "free before" => {
+                let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+                set(&rig, &job, 8, &(now - 10).to_string());
+                rig.put(&format!("{file}.accrued"), &(now - 5).to_string());
+            }
             "old mark" => {
                 let mut old: Value = serde_json::from_str(&kept[0].1).unwrap();
                 old.as_object_mut().unwrap().remove("cwd").unwrap();
@@ -4712,6 +4719,11 @@ fn whatever_stands_against_a_job_on_hold_keeps_a_tick_from_letting_it_go() {
         turn.unlock().unwrap();
         set(&rig, "101", 3, "0");
         kept.iter().for_each(|(name, text)| rig.put(name, text));
+        // Some clusters count the wait of every job from when it was submitted, or from the
+        // `--begin` that is still to come.
+        let at: i64 = kept[1].1.lines().nth(7).unwrap().parse().unwrap();
+        let since = if n % 2 == 0 { at } else { at + 86_400 };
+        rig.put(&format!("{file}.accrued"), &since.to_string());
         round();
         assert_eq!((calls(&release), calls(&cancel)), (1, 0), "{what}");
         assert!(!held(&id), "{what}");

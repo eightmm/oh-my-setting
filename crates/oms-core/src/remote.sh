@@ -562,7 +562,7 @@ datasets() {
 queue() {
 	rows=$(quiet squeue --me -a --noheader -t all -O "$(fields ArrayJobID ArrayTaskID JobID HetJobID State \
 		Partition NumNodes MaxNodes NumCPUs tres-alloc tres-per-node tres-per-job tres-per-task TimeUsed \
-		TimeLimit SubmitTime StartTime EndTime exit_code Account Reason WorkDir StdOut StdErr Name)")
+		TimeLimit SubmitTime StartTime EndTime AccrueTime exit_code Account Reason WorkDir StdOut StdErr Name)")
 	code=$?
 	say queue
 	printf '%s\n' "$rows"

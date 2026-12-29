@@ -587,6 +587,16 @@ pub(super) async fn vet(
         let why = format!("somebody else holds job {job}: {why}");
         return Err(Failure::new(FailureKind::PermissionDenied, why));
     }
+    // Slurm counts the wait of a job only while it is free, or by its settings from when it was
+    // submitted or from its `--begin`.
+    let free = |row: &&&Job| {
+        let since = row.accrued_at.zip(row.submitted_at.zip(seen.clock));
+        since.is_some_and(|(at, (submitted, now))| (submitted + 1..=now).contains(&at))
+    };
+    if link.by != By::User && rows.iter().any(|row| free(&row)) {
+        let why = format!("job {job} was let go before, so you may hold it yourself");
+        return Err(Failure::new(FailureKind::PermissionDenied, why));
+    }
     control(link, record, "scontrol release").await?;
     if let Some(slurm) = &mut record.slurm {
         slurm.held = false;
