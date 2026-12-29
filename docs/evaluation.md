@@ -4005,6 +4005,40 @@ that a path works and gives no rate ([records](evidence/remote-slurm-live.jsonl)
 
 No GPU job was sent.
 
+### Power loss on either side
+
+Two virtual machines, one with OMS and one with sshd and Slurm 23.11 on one node, `kill -9` of the
+virtual machine as the loss ([records](evidence/remote-power-loss.jsonl)). The disk there was ext4 that
+commits every 5 s. Before is `918f1a748`, after is `60b4b2443`; each try had a new copy.
+
+| Loss | Before | After |
+| --- | --- | --- |
+| there, 1 to 5 s after a command began | 9 of 9 "running" for ever, `attach` never ended, `--stop` refused | 7 of 7 lost, and so at 0.3 and 10 s |
+| there, 1 to 5 s after `sbatch` took a job, which Slurm then ran again | 3 of 4 COMPLETED with exit 0 **without their work**; Slurm never ran the fourth | 5 of 5 did it, one of them after 0.3 s |
+| there, then `attach --stop` of a job whose files were empty | 2 of 2 refused | no such files; 4 of 4 cancelled |
+| there, then the next commit of the project | 12 of 12 refused | 22 of 22 ran |
+| here, once the command began there | 4 of 5 followed by nobody | 5 of 5 fetched with nobody there |
+
+A file that was not yet on the disk is there after a loss with nothing in it, and a batch script of
+nothing ends well. An earlier series had one more such job, and two copies that stayed whole. The
+next commit fails because of the project's Git repository there: a ref to an empty object refuses
+every push. The new build also mended one that a loss had damaged under the old build.
+
+To write the copy to the disk first adds this to each start, by the medians of 7: 0.12 s with 8
+files and 0.16 s with 3000, and 2.0 s and 2.6 s while another program there wrote as fast as it could.
+
+Checked once more with the new build, one trial each, all with equal checksums and nothing run
+twice by OMS: a restart here during a run and a Slurm job, two losses here during a transfer of
+400 MB, a restart there during two runs (both lost), and a loss there 50 s into a Slurm job, which
+Slurm ran again.
+
+Not covered: what the command itself writes. A run that had ended 12 s and 32 s before a loss was
+lost, and its small result files came empty in a collection that is called complete. In a virtual
+machine the host keeps what the disk was told, so nothing here shows how a real disk with a cache
+of its own behaves, and NFS and Lustre were not tried. After a loss `sacct` can show a job as
+RUNNING for ever; OMS counts it and refuses new jobs until its record is forgotten or an
+administrator repairs the accounting.
+
 ### A reserved GPU beside a model server
 
 An RTX PRO 6000 with 97,887 MiB of which vLLM held 49,516 without a reservation
