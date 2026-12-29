@@ -785,6 +785,22 @@ export async function grade(task: Task, after: Files, answer: string): Promise<s
 	return (await evaluate(task, after, answer)).problems;
 }
 
+const hasAssertion = (stdout: unknown) =>
+	typeof stdout === "string" && /^ℹ fail [1-9]\d*$/m.test(stdout) && /^\s*code: 'ERR_ASSERTION',?$/m.test(stdout);
+
+// A clean exit alone doesn't establish a nonempty suite. Likewise, a
+// killed child need not have hit the deadline. Keep only observed facts.
+export function classifyMutationError(error: unknown) {
+	if (!error || typeof error !== "object") return "unknown";
+	const { code, killed, signal, stdout } = error as { code?: unknown; killed?: unknown; signal?: unknown; stdout?: unknown };
+	if (code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") return "output_limit";
+	if (killed === true) return "killed";
+	if (typeof signal === "string" && signal.length > 0) return "signal";
+	if (code === 1) return hasAssertion(stdout) ? "assertion" : "nonassertion_exit1";
+	if (typeof code === "number" && Number.isInteger(code) && code !== 0) return "other_exit";
+	return "unknown";
+}
+
 /** A scope violation must not hide a working solution, or vice versa. The
  * evaluator cannot attest that the model ran tests or explained the result. */
 export async function evaluate(task: Task, after: Files, answer: string) {
@@ -805,9 +821,12 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 	const hidden = problems.length === scopeViolations;
 	const settlement = task.id === "v08";
 	const catchesOriginal: Record<string, boolean | null> = {};
+	type Outcome = ReturnType<typeof classifyMutationError> | "exit0" | "not_run";
+	type Phases = { repaired: Outcome; original: Outcome };
+	const mutationPhases: Record<string, Phases> = {};
 	// Run the submitted tests once on the repair, then restore each original
 	// implementation in turn. A failed control or timeout proves nothing.
-	async function mutations(paths: string[], originals: Record<string, string[]>) {
+	async function mutations(paths: string[], originals: Record<string, string[]>, phase?: Phases) {
 		for (const name of Object.keys(originals)) catchesOriginal[name] = null;
 		if (!paths.length || paths.length > 16) return "test-count";
 		// Keep the historical settlement invocation. For orders, match the
@@ -821,19 +840,26 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 				await node(files, ["--test", "--test-isolation=none", ...group], remaining);
 			}
 		}
-		try { await run(after); }
-		catch { return "test-run"; }
+		try {
+			await run(after);
+			if (phase) phase.repaired = "exit0";
+		} catch (error) {
+			if (phase) phase.repaired = classifyMutationError(error);
+			return "test-run";
+		}
 		for (const [name, files] of Object.entries(originals)) {
 			const broken = { ...after };
 			for (const file of files) broken[file] = before[file]!;
 			try {
 				await run(broken);
 				catchesOriginal[name] = false;
+				if (phase) phase.original = "exit0";
 			} catch (error) {
+				if (phase) phase.original = classifyMutationError(error);
 				const {code, stdout} = error as {code?: unknown; stdout?: unknown};
 				// Legacy settlement strict used exit 1 alone. Regression credit
 				// also needs an observed assertion, not an import error or exit().
-				if (code === 1 && typeof stdout === "string" && /^ℹ fail [1-9]\d*$/m.test(stdout) && /^\s*code: 'ERR_ASSERTION',?$/m.test(stdout))
+				if (code === 1 && hasAssertion(stdout))
 					catchesOriginal[name] = true;
 				if (settlement && code === 1) return null;
 			}
@@ -845,7 +871,8 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 		let issue = !/[가-힣]/.test(answer) ? "contract:language" : undefined;
 		for (const p of Object.keys(results)) {
 			const paths = Object.keys(after).filter(f => f.startsWith(`packages/${p}/`) && f.endsWith(".test.mjs"));
-			const failed = await mutations(paths, { [p]: [`packages/${p}/index.mjs`] });
+			mutationPhases[p] = { repaired: "not_run", original: "not_run" };
+			const failed = await mutations(paths, { [p]: [`packages/${p}/index.mjs`] }, mutationPhases[p]);
 			if (failed) issue ??= `contract:${p}-${failed}`;
 		}
 		if (hidden && issue) problems.push(issue);
@@ -866,6 +893,7 @@ export async function evaluate(task: Task, after: Files, answer: string) {
 		functional: outcomes.length ? outcomes.includes(false) ? false : outcomes.includes(null) ? null : true
 			: task.id === "t31" || task.id === "v03" ? hidden : null,
 		catchesOriginal: Object.keys(catchesOriginal).length ? catchesOriginal : null,
+		...(Object.keys(mutationPhases).length ? { mutationPhases } : {}),
 		suiteRequired: task.id === "v01" || task.id === "v04" || Object.keys(catchesOriginal).length > 0,
 		explanation: settlement || task.id === "v05" || task.id === "v06" ? (answer.trim() ? "needs_review" : "missing") : null,
 	} };

@@ -1,0 +1,10 @@
+arm,repeat,first_incident_ms,distinct_incidents_before_requests,overlap_lower_bound_ms,progress_marks_during_both,served_identity_missing,verified_suite_tests,rates_original,contract_failure,grading_only_ms
+native,0,9567,0,,,0,15,detected,,398
+baseline,0,7362,2,51000,1,1,,detected,,18666
+candidate,0,8419,2,47000,1,1,,unknown,contract:rates-mutation,21596
+baseline,1,7456,2,49000,1,1,,detected,,336
+candidate,1,8076,2,46000,1,1,,detected,,355
+native,1,8652,0,,,0,,unknown,contract:rates-mutation,21665
+candidate,2,7753,2,70000,2,1,,detected,,11250
+native,2,10565,0,,,0,12,detected,,376
+baseline,2,8931,2,47000,1,1,15,unknown,contract:rates-mutation,21240

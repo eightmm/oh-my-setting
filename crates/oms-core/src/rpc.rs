@@ -11,7 +11,7 @@ use crate::{
     workspace,
 };
 use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{path::Path, sync::Arc};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -742,7 +742,7 @@ impl Server {
                         p.limit.unwrap_or(50),
                         p.ids,
                     )?;
-                    Ok(json!({"runs": views(&runs)}))
+                    Ok(object("runs", Value::Array(views(&runs))))
                 })
                 .await?
             }
@@ -1277,9 +1277,13 @@ fn moved(manager: &Arc<Manager>, cwd: String, entry: Option<&crate::history::Ent
 
 fn response(outcome: RpcResult) -> Value {
     match outcome {
-        Ok(value) => json!({"result": value}),
+        Ok(value) => object("result", value),
         Err(fault) => fault.body(),
     }
+}
+
+fn object(key: &str, value: Value) -> Value {
+    Value::Object(Map::from_iter([(key.into(), value)]))
 }
 
 async fn with_store<T: Send + 'static>(
@@ -1317,4 +1321,40 @@ fn error(code: i32, message: &str, data: Option<Value>) -> Value {
         body["data"] = data;
     }
     json!({"error": body})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_and_list_object_move_owned_values_without_copying() {
+        let payload = "x".repeat(256);
+        let payload_ptr = payload.as_ptr();
+        let runs = vec![object("task", Value::String(payload))];
+        let runs_ptr = runs.as_ptr();
+
+        let body = object("runs", Value::Array(runs));
+        let wrapped = response(Ok(body));
+
+        assert_eq!(
+            wrapped,
+            json!({"result": {"runs": [{"task": "x".repeat(256)}]}})
+        );
+        let out_runs = wrapped["result"]["runs"].as_array().unwrap();
+        assert_eq!(out_runs.as_ptr(), runs_ptr);
+        assert_eq!(out_runs[0]["task"].as_str().unwrap().as_ptr(), payload_ptr);
+    }
+
+    #[test]
+    fn response_preserves_error_envelopes() {
+        assert_eq!(
+            response(Err(Fault::Params("bad params".into()))),
+            json!({"error": {"code": -32602, "message": "bad params"}})
+        );
+        assert_eq!(
+            response(Err(Fault::Failed(Failure::invalid("nope")))),
+            json!({"error": {"code": -32000, "message": "nope", "data": {"kind": "invalid_request"}}})
+        );
+    }
 }

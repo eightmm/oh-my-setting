@@ -1,0 +1,12 @@
+mode,case,pi,arm,observed_assistant_ends,server_requests,has_agentEndMs,has_agentSettledMs,has_agentStartMs,has_assistantEndMs,has_assistantStartMs,has_assistantUpdateMs,has_autoRetryStartMs,has_firstEventMs,has_handshakeAckMs,has_handshakeSentMs,has_lastEventMs,has_promptAckMs,has_promptSentMs,has_resultNoticeMs,has_rpcRefusedMs,has_settledAborted,has_turnStartMs,has_uiRequestMs,has_userStartMs
+fake,0,fixture,native,0,,0,0,0,0,0,0,0,0,0,1,0,0,0,0,0,0,0,0,0
+fake,1,fixture,native,0,,0,0,0,0,0,0,0,1,1,1,1,0,1,0,0,0,0,0,0
+fake,2,fixture,native,0,,0,0,0,0,0,0,0,1,1,1,1,1,1,0,0,0,0,0,0
+fake,3,fixture,native,0,,0,0,1,0,0,0,0,1,1,1,1,1,1,0,0,0,1,0,0
+fake,4,fixture,native,0,,0,0,1,0,0,0,0,1,1,1,1,1,1,0,0,0,1,0,1
+fake,5,fixture,native,0,,0,0,1,0,1,1,0,1,1,1,1,1,1,0,0,0,1,0,1
+fake,6,fixture,native,1,,0,0,1,1,1,1,0,1,1,1,1,1,1,0,0,0,1,0,1
+loopback,,1.10.0,native,0,1,0,0,1,0,0,0,0,1,1,1,1,1,1,0,0,0,1,0,1
+loopback,,1.10.0,candidate,0,1,0,0,1,0,0,0,0,1,1,1,1,1,1,0,0,0,1,0,1
+loopback,,1.12.0,native,0,1,0,0,1,0,0,0,0,1,1,1,1,1,1,0,0,0,1,0,1
+loopback,,1.12.0,candidate,0,1,0,0,1,0,0,0,0,1,1,1,1,1,1,0,0,0,1,0,1

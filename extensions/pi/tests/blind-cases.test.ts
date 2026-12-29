@@ -4,11 +4,11 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, renameSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { b8Plan, fulfillment, plan, runB8, Trial, trialTotal } from "./paired.ts";
+import { b8Plan, fulfillment, PilotTrace, plan, runB8, Trial, trialTotal } from "./paired.ts";
 import type { Run } from "../src/protocol.ts";
 import { found, tasks, natural } from "./blind-cases.ts";
 import { pilotCommand, testTree } from "./pilot-files.ts";
-import { applied, evaluate, grade, oracles } from "./blind-oracles.ts";
+import { applied, classifyMutationError, evaluate, grade, oracles } from "./blind-oracles.ts";
 
 test("blind fixtures keep the public inputs separate from the expected outcomes", () => {
 	assert.equal(new Set(tasks.map(t => t.id)).size, 60);
@@ -358,6 +358,109 @@ test("a forecast command returning and a cancellation request are not job outcom
 	assert.ok(!b8Plan().some(c => ["v06", "v07"].includes(c.task)));
 });
 
+test("terminal cancellation confirmation requires a matching oms_agents cancel response with status cancelled", () => {
+	const trial = new Trial(natural.find(t => t.id === "v07")!);
+	const job = (id: string, status: Run["status"]) => ({
+		id, action: "job", task: "node forecast.mjs", status, summary: "", started_at: 1, finished_at: 2,
+	} as Run);
+	const worker = (id: string, status: Run["status"]) => trial.worker({
+		id, action: "ask", task: "private", status, started_at: 1, finished_at: 2, attempts: [],
+	} as unknown as Run, 0);
+	const req = (toolCallId: string, id: string, ms: number, toolName = "oms_agents", action = "cancel") =>
+		trial.observe({ type: "tool_execution_start", toolName, toolCallId, args: { action, id } }, ms);
+	const end = (toolCallId: string, result: unknown, ms: number, isError: boolean | undefined = false, toolName = "oms_agents") =>
+		trial.observe({ type: "tool_execution_end", toolName, toolCallId, isError, result }, ms);
+	const details = (id: string, status: Run["status"], runId = id, state: Run["status"] = status) =>
+		({ details: { id, state, next_actions: [], run: { id: runId, status } } });
+
+	// Absent response: requested only.
+	req("absent", "r1", 100);
+	assert.equal(trial.cancelRequestedMs("r1"), 100);
+	assert.equal(trial.cancelConfirmedMs("r1"), null);
+	assert.equal(trial.jobs([job("r1", "cancelled")], 0)[0]!.receipt, null);
+
+	// Non-terminal running/cancelling, errored, malformed, mismatched toolCallId/id/state, and wrong tool.
+	req("live", "r1", 110);
+	end("live", details("r1", "running"), 120);
+	req("errored", "r1", 130);
+	end("errored", details("r1", "cancelled"), 140, true);
+	req("missing-err", "r1", 150);
+	trial.observe({ type: "tool_execution_end", toolName: "oms_agents", toolCallId: "missing-err", result: details("r1", "cancelled") }, 160);
+	req("no-run", "r1", 170);
+	end("no-run", { details: { id: "r1", state: "cancelled" }, content: [{ type: "text", text: "Cancelled r1." }] }, 180);
+	req("bad-details-id", "r1", 210);
+	end("bad-details-id", details("r9", "cancelled", "r1"), 220);
+	req("status-call", "r1", 250, "oms_status", "status");
+	end("status-call", details("r1", "cancelled"), 260, false, "oms_status");
+	req("team-cancel", "g1", 270, "oms_team", "cancel");
+	end("team-cancel", { details: { id: "g1", state: "cancelled" } }, 280, false, "oms_team");
+	assert.equal(trial.cancelConfirmedMs("r1"), null);
+	assert.equal(trial.jobs([job("r1", "cancelled")], 0)[0]!.cancelConfirmedMs, null);
+	assert.equal(trial.jobs([job("r1", "cancelled")], 0)[0]!.receipt, null);
+	assert.equal(worker("r1", "cancelled").cancelConfirmedMs, null);
+	assert.equal(worker("r1", "cancelled").receipt, null);
+
+	// Replayed toolCallId, mismatched details.state and mismatched toolCallId do not confirm cancellation.
+	end("errored", details("r1", "cancelled"), 282, false);
+	req("bad-state", "r1", 285);
+	end("bad-state", details("r1", "cancelled", "r1", "running"), 290);
+	req("wrong-call", "r1", 292);
+	end("other-call", details("r1", "cancelled"), 295);
+	assert.equal(trial.cancelConfirmedMs("r1"), null);
+
+	// Wrong run id in details.run.id credits neither the requested run nor the returned run.
+	req("wrong-run", "r1", 300);
+	end("wrong-run", details("r2", "cancelled", "r2"), 310);
+	assert.equal(trial.cancelConfirmedMs("r1"), null);
+	assert.equal(trial.cancelConfirmedMs("r2"), null);
+	req("backwards", "r1", 314);
+	end("backwards", details("r1", "cancelled"), 313);
+	req("partial", "r1", 315);
+	end("partial", { details: { id: "r1", run: { id: "r1", status: "cancelled" } } }, 316);
+	assert.equal(trial.cancelConfirmedMs("r1"), null);
+	assert.equal(worker("r1", "cancelled").receipt, null);
+	assert.equal(worker("r2", "cancelled").receipt, null);
+
+	// Result lookup and oms-result notice are separate from cancel confirmation.
+	req("res-call", "r3", 320, "oms_agents", "result");
+	end("res-call", details("r3", "cancelled"), 330);
+	trial.observe({ type: "message_end", message: { role: "custom", customType: "oms-result", details: { runs: [{ id: "r4", status: "cancelled" }] } } }, 340);
+	assert.equal(trial.cancelConfirmedMs("r3"), null);
+	assert.equal(trial.jobs([job("r3", "cancelled")], 0)[0]!.receipt?.ms, 330);
+	assert.equal(trial.cancelConfirmedMs("r4"), null);
+	assert.equal(trial.jobs([job("r4", "cancelled")], 0)[0]!.receipt?.ms, 340);
+
+	// Terminal succeeded on cancel does not confirm cancellation.
+	req("ended-ok", "r5", 400);
+	end("ended-ok", details("r5", "succeeded"), 410);
+	assert.equal(trial.cancelRequestedMs("r5"), 400);
+	assert.equal(trial.cancelConfirmedMs("r5"), null);
+	assert.equal(trial.jobs([job("r5", "succeeded")], 0)[0]!.cancelConfirmedMs, null);
+	assert.equal(trial.jobs([job("r5", "cancelled")], 0)[0]!.cancelConfirmedMs, null);
+	assert.equal(worker("r5", "succeeded").cancelConfirmedMs, null);
+
+	// Matching oms_agents cancel response with status cancelled confirms once, for that run only.
+	req("ok-1", "r1", 500);
+	end("ok-1", details("r1", "cancelled"), 550);
+	req("ok-2", "r1", 600);
+	end("ok-2", details("r1", "cancelled"), 650);
+	assert.equal(trial.cancelRequestedMs("r1"), 100, "retain first cancel request");
+	assert.equal(trial.cancelConfirmedMs("r1"), 550, "retain first cancel confirmation");
+	const rows = trial.jobs([job("r1", "cancelled"), job("r6", "cancelled"), job("r1", "succeeded")], 0);
+	assert.equal(rows[0]!.cancelRequestedMs, 100);
+	assert.equal(rows[0]!.cancelConfirmedMs, 550);
+	assert.equal(rows[0]!.receipt, null);
+	end("ok-2", details("r1", "cancelled"), 660);
+	assert.equal(worker("r1", "cancelled").receipt, null, "a repeated cancel reply is not a report");
+	assert.equal(rows[1]!.cancelRequestedMs, null);
+	assert.equal(rows[1]!.cancelConfirmedMs, null);
+	assert.equal(rows[1]!.receipt, null);
+	assert.equal(rows[2]!.cancelConfirmedMs, null, "do not credit a succeeded run with cancel confirmation");
+	assert.equal(worker("r1", "cancelled").cancelConfirmedMs, 550);
+	assert.equal(worker("r6", "cancelled").cancelConfirmedMs, null);
+	assert.equal(worker("r1", "succeeded").cancelConfirmedMs, null);
+});
+
 test("t31 separates function, test additions and scope without relaxing strict", async () => {
 	const task = tasks.find(t => t.id === "t31")!;
 	const paths = ["", "packages/slug/a.test.mjs", "tests/a.test.mjs", "unrelated.txt"];
@@ -478,7 +581,74 @@ test("an abrupt exit with code one does not prove the regression was asserted", 
 	const {quality, problems} = await evaluate(task, files, "검사");
 	assert.deepEqual(problems, [], "historical exit-only score");
 	assert.deepEqual(quality.catchesOriginal, {usage:true, fees:null, rates:true});
+	assert.deepEqual(quality.mutationPhases, {
+		usage: {repaired: "exit0", original: "assertion"},
+		fees: {repaired: "exit0", original: "nonassertion_exit1"},
+		rates: {repaired: "exit0", original: "assertion"},
+	});
 	assert.equal(fulfillment(quality, true, 100), "regression_unconfirmed");
+});
+
+test("settlement mutation phases classify bounded outcomes without changing grading or unrelated shapes", async () => {
+	assert.equal(classifyMutationError({code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER", killed: true, signal: "SIGKILL"}), "output_limit");
+	assert.equal(classifyMutationError({code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"}), "output_limit");
+	assert.equal(classifyMutationError({code: null, killed: true, signal: "SIGKILL"}), "killed");
+	assert.equal(classifyMutationError({code: null, killed: false, signal: "SIGTERM"}), "signal");
+	assert.equal(classifyMutationError({code: 1, stdout: "ℹ fail 1\n  code: 'ERR_ASSERTION'\n"}), "assertion");
+	assert.equal(classifyMutationError({code: 1, stdout: "failed"}), "nonassertion_exit1");
+	assert.equal(classifyMutationError({code: 2, killed: false, signal: null}), "other_exit");
+	for (const unknown of [{code: "ENOENT"}, new Error("plain"), null]) {
+		assert.equal(classifyMutationError(unknown), "unknown");
+	}
+	const task = natural.find(t => t.id === "v08")!;
+	const right = applied(found(task), oracles.v08!.right.files);
+	const normal = await evaluate(task, right, "수정했습니다.");
+	assert.deepEqual(normal.problems, []);
+	assert.equal(normal.quality.hidden, true);
+	assert.deepEqual(normal.quality.repairs, {usage: true, fees: true, rates: true});
+	assert.deepEqual(normal.quality.catchesOriginal, {usage: true, fees: true, rates: true});
+	assert.deepEqual(normal.quality.mutationPhases, {
+		usage: {repaired: "exit0", original: "assertion"},
+		fees: {repaired: "exit0", original: "assertion"},
+		rates: {repaired: "exit0", original: "assertion"},
+	});
+	// Original-only stdout >1MiB on a small rates boundary assertion must preserve strict and quality semantics.
+	const noisy = {
+		...right,
+		"packages/rates/edge.test.mjs": `import assert from 'node:assert/strict'; import {prices} from './index.mjs';
+const got = prices([{start:1,end:2,priority:0,rate:4}],[2]);
+if (got[0] !== null) process.stdout.write("x".repeat((1 << 20) + 1024));
+assert.deepEqual(got, [null]);`,
+	};
+	const overflow = await evaluate(task, noisy, "수정했습니다.");
+	assert.deepEqual(overflow.problems, ["contract:rates-mutation"]);
+	assert.equal(overflow.quality.hidden, true);
+	assert.deepEqual(overflow.quality.repairs, {usage: true, fees: true, rates: true});
+	assert.deepEqual(overflow.quality.catchesOriginal, {usage: true, fees: true, rates: null});
+	assert.deepEqual(overflow.quality.mutationPhases, {
+		usage: {repaired: "exit0", original: "assertion"},
+		fees: {repaired: "exit0", original: "assertion"},
+		rates: {repaired: "exit0", original: "output_limit"},
+	});
+	assert.equal(fulfillment(overflow.quality, true, 100), "regression_unconfirmed");
+	assert.doesNotMatch(JSON.stringify(overflow.quality), /xxxx|packages\/rates|ERR_CHILD_PROCESS/);
+	// Missing tests skip both phases; a failed repair skips the original.
+	const mixed = await evaluate(task, applied(right, {
+		"packages/usage/edge.test.mjs": null,
+		"packages/fees/edge.test.mjs": `import assert from 'node:assert/strict'; assert.equal(1, 2);`,
+		"packages/rates/edge.test.mjs": `import {prices} from './index.mjs'; if (prices([{start:1,end:2,priority:0,rate:4}],[2])[0] !== null) process.exit(2);`,
+	}), "수정했습니다.");
+	assert.deepEqual(mixed.problems, ["contract:usage-test-count"]);
+	assert.deepEqual(mixed.quality.catchesOriginal, {usage: null, fees: null, rates: null});
+	assert.deepEqual(mixed.quality.mutationPhases, {
+		usage: {repaired: "not_run", original: "not_run"},
+		fees: {repaired: "assertion", original: "not_run"},
+		rates: {repaired: "exit0", original: "other_exit"},
+	});
+	// Non-settlement tasks keep their existing quality shape without mutationPhases.
+	const other = natural.find(t => t.id === "v05")!;
+	const otherResult = await evaluate(other, applied(found(other), oracles.v05!.right.files), "수정했습니다.");
+	assert.equal("mutationPhases" in otherResult.quality, false);
 });
 
 test("the main is not a fixed model and omitted response identities stay unknown", () => {
@@ -662,6 +832,75 @@ test("only a completed nonempty root suite on the last tree can verify integrati
 	} finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("background test errors with structured exit codes and non-direct background shells invalidate until a newer full pass", () => {
+	const dir = mkdtempSync(join(tmpdir(), "oms-bg-suite-"));
+	const file = join(dir, "a.test.mjs");
+	try {
+		writeFileSync(file, "before");
+		const trial = new Trial(natural.find(t => t.id === "v08")!, dir);
+		const green = "ℹ tests 1\nℹ suites 0\nℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 7.44\n";
+		let seq = 0;
+		const fullPass = () => {
+			const stamp = testTree(dir);
+			const id = String(++seq);
+			trial.observe({ type: "tool_execution_start", toolCallId: id, toolName: "bash", args: { command: "node --test" } }, seq * 10);
+			trial.observe({ type: "tool_execution_end", toolCallId: id, toolName: "bash", isError: false,
+				result: { content: [{ type: "text", text: green }], structuredContent: { exit_code: 0 }, details: { pilotTree: stamp } } }, seq * 10 + 1);
+			return seq * 10 + 1;
+		};
+		const firstPass = fullPass();
+		assert.equal(trial.suite().verifiedMs, firstPass);
+
+		// Native bash ignoring background:true and returning a structured nonzero exit is not a refusal.
+		const fgFailId = String(++seq);
+		trial.observe({ type: "tool_execution_start", toolCallId: fgFailId, toolName: "bash", args: { command: "node --test", background: true } }, seq * 10);
+		trial.observe({ type: "tool_execution_end", toolCallId: fgFailId, toolName: "bash", isError: true,
+			result: { content: [{ type: "text", text: "not ok 1\n\nCommand exited with code 1" }],
+				structuredContent: { output: "not ok 1", truncated: false, exit_code: 1, wall_time_seconds: 0.1 } } }, seq * 10 + 1);
+		assert.equal(trial.suite().background.at(-1)?.refused, false);
+		assert.equal(trial.suite().background.at(-1)?.foregroundExit, 1);
+		assert.equal(trial.suite().verifiedMs, null);
+		assert.equal(trial.suite().unconfirmed, "background");
+		const afterFgFail = fullPass();
+		assert.equal(trial.suite().verifiedMs, afterFgFail);
+
+		// Non-direct background shell failing in foreground invalidates until a newer full pass.
+		const bgRequests = trial.suite().backgroundRequests;
+		const shellFgFail = String(++seq);
+		trial.observe({ type: "tool_execution_start", toolCallId: shellFgFail, toolName: "bash", args: { command: "cd src && node --test", background: true } }, seq * 10);
+		trial.observe({ type: "tool_execution_end", toolCallId: shellFgFail, toolName: "bash", isError: true,
+			result: { content: [{ type: "text", text: "Command exited with code 1" }],
+				structuredContent: { output: "", truncated: false, exit_code: 1, wall_time_seconds: 0.1 } } }, seq * 10 + 1);
+		assert.equal(trial.suite().backgroundRequests, bgRequests);
+		assert.equal(trial.suite().verifiedMs, null);
+		const afterShellFgFail = fullPass();
+		assert.equal(trial.suite().verifiedMs, afterShellFgFail);
+
+		// Non-direct background shell launched as a real OMS job invalidates until delivered before a newer full pass.
+		const shellJobCall = String(++seq);
+		const shellCmd = "node --test 2>&1";
+		trial.observe({ type: "tool_execution_start", toolCallId: shellJobCall, toolName: "bash", args: { command: shellCmd, background: true } }, seq * 10);
+		trial.observe({ type: "tool_execution_end", toolCallId: shellJobCall, toolName: "bash", isError: false,
+			result: { content: [{ type: "text", text: "Started in the background: r99. Do not poll; completion will be reported." }] } }, seq * 10 + 1);
+		const shellJob = { id: "r99", task: pilotCommand(dir, process.execPath, shellCmd), action: "job", started_at: 1,
+			finished_at: 2, status: "failed", exit_code: 1, summary: "not ok 1" } as Run;
+		assert.equal(trial.suite([{ ...shellJob, status: "running", finished_at: null }]).verifiedMs, null);
+		assert.equal(trial.suite([shellJob]).verifiedMs, null);
+		trial.observe({ type: "message_end", message: { role: "custom", customType: "oms-result", details: { runs: [shellJob] } } }, seq * 10 + 2);
+		assert.equal(trial.suite([shellJob]).verifiedMs, null);
+		const afterShellJob = fullPass();
+		assert.equal(trial.suite([shellJob]).verifiedMs, afterShellJob);
+
+		// No structured exit: the same shape can represent a preflight refusal or a timeout.
+		const unknown = String(++seq);
+		trial.observe({ type: "tool_execution_start", toolCallId: unknown, toolName: "bash", args: { command: "node --test", background: true } }, seq * 10);
+		trial.observe({ type: "tool_execution_end", toolCallId: unknown, toolName: "bash", isError: true,
+			result: { content: [{ type: "text", text: "A script cannot start a background command" }] } }, seq * 10 + 1);
+		assert.equal(trial.suite([shellJob]).background.at(-1)?.refused, undefined);
+		assert.equal(trial.suite([shellJob]).verifiedMs, null);
+	} finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("worker notices distinguish failure delivery from worker exit and later verdicts", () => {
 	const trial = new Trial(tasks.find((t) => t.id === "t31")!);
 	const row = (status: Run["status"], more: Partial<Run> = {}) => trial.worker({
@@ -679,7 +918,10 @@ test("worker notices distinguish failure delivery from worker exit and later ver
 	const result = {details: {id: "r2", run: {id: "r2", status: "succeeded", verdict: "accepted"}}};
 	const call = {type: "tool_execution_end", toolName: "oms_agents", toolCallId: "join", result};
 	trial.observe({...call, isError: true}, 2800);
-	trial.observe({...call, isError: false}, 3100);
+	trial.observe({...call, isError: false}, 2900);
+	assert.equal(row("succeeded", {id: "r2"}).receipt, null, "unmatched terminal event");
+	trial.observe({type: "tool_execution_start", toolName: "oms_agents", toolCallId: "lookup", args: {action: "result", id: "r2"}}, 3000);
+	trial.observe({...call, toolCallId: "lookup", isError: false}, 3100);
 	const joined = row("succeeded", {id: "r2", verdict: "accepted"});
 	assert.deepEqual(joined.receipt, {reply: 1, ms: 3100, via: "tool"});
 	assert.equal(joined.verdictMs, null, "a verdict already present is not an observed decision");
@@ -697,6 +939,25 @@ test("worker notices distinguish failure delivery from worker exit and later ver
 	const unseen = row("succeeded", {id: "r3", verdict: "accepted"});
 	assert.equal(unseen.verdictMs, 3700);
 	assert.equal(unseen.receipt, null, "recording a judgment alone did not read the report");
+	// oms_agents cancel returns details.run without a report and must not record a delivery receipt.
+	trial.observe({type: "tool_execution_start", toolName: "oms_agents", toolCallId: "cancel-ended", args: {action: "cancel", id: "r4"}}, 3800);
+	trial.observe({type: "tool_execution_end", toolName: "oms_agents", toolCallId: "cancel-ended", isError: false,
+		result: {content: [{type: "text", text: "r4 had already ended: succeeded."}],
+			details: {id: "r4", state: "succeeded", next_actions: [], run: {id: "r4", status: "succeeded"}}}}, 3810);
+	assert.equal(trial.cancelRequestedMs("r4"), 3800);
+	assert.equal(row("succeeded", {id: "r4"}).receipt, null, "cancel with only details.run is not a report delivery");
+	trial.observe(message([{id: "r4", status: "succeeded"}]), 3850);
+	assert.deepEqual(row("succeeded", {id: "r4"}).receipt, {reply: 1, ms: 3850, via: "notice"});
+	trial.observe({type: "tool_execution_start", toolName: "oms_agents", toolCallId: "cancel-job", args: {action: "cancel", id: "r5"}}, 3900);
+	trial.observe({type: "tool_execution_end", toolName: "oms_agents", toolCallId: "cancel-job", isError: false,
+		result: {content: [{type: "text", text: "Cancelled r5."}],
+			details: {id: "r5", state: "cancelled", next_actions: [], run: {id: "r5", status: "cancelled", action: "job"}}}}, 3910);
+	assert.equal(row("cancelled", {id: "r5", action: "job"}).receipt, null, "cancelled job confirmation is not a result delivery");
+	trial.observe({type: "tool_execution_start", toolName: "oms_agents", toolCallId: "read-job", args: {action: "result", id: "r5"}}, 3920);
+	trial.observe({type: "tool_execution_end", toolName: "oms_agents", toolCallId: "read-job", isError: false,
+		result: {content: [{type: "text", text: "r5 report"}],
+			details: {id: "r5", state: "cancelled", next_actions: [], run: {id: "r5", status: "cancelled", action: "job"}}}}, 3930);
+	assert.deepEqual(row("cancelled", {id: "r5", action: "job"}).receipt, {reply: 1, ms: 3930, via: "tool"});
 });
 
 test("only a confirmed budget refusal before any dispatch can close a trial without worker usage", () => {
@@ -800,4 +1061,98 @@ test("a worker row reports patch presence, partial application and verification 
 	const said = JSON.stringify([bare, drafted, partial, failed]);
 	for (const secret of ["SECRET-CHECK", "SECRET-OUTPUT", "packages/slug/index.mjs"])
 		assert.ok(!said.includes(secret), `the row leaked ${secret}`);
+});
+
+test("pilot diagnostics distinguish zero-message_end failure stages without leaking payloads", () => {
+	// 1. Hung before handshake ack
+	const beforeHandshake = new PilotTrace();
+	beforeHandshake.sent("get_commands", 2);
+	const s1 = beforeHandshake.snapshot();
+	assert.equal(s1.handshakeSentMs, 2);
+	assert.equal(s1.handshakeAckMs, null);
+	assert.equal(s1.firstEventMs, null);
+	assert.equal(s1.lastEventMs, null);
+
+	// 2. Handshake refused (no error payload retained)
+	const refused = new PilotTrace();
+	refused.sent("get_commands", 1);
+	refused.observe({ type: "response", command: "get_commands", success: false, error: "SECRET_ERR /home/user" }, 15);
+	const s2 = refused.snapshot();
+	assert.equal(s2.handshakeAckMs, null);
+	assert.equal(s2.rpcRefusedMs, 15);
+	assert.equal(s2.promptSentMs, null);
+
+	// 3. Prompt sent & acked, agent started, user message arrived, but stalled before assistant message_start
+	const stalledBeforeAssistant = new PilotTrace();
+	stalledBeforeAssistant.sent("get_commands", 0);
+	stalledBeforeAssistant.observe({ type: "response", command: "get_commands", success: true, data: { commands: [{ name: "pilot-ready" }] } }, 10);
+	stalledBeforeAssistant.sent("prompt", 11);
+	stalledBeforeAssistant.observe({ type: "response", command: "prompt", success: true, data: { disposition: "immediate" } }, 20);
+	stalledBeforeAssistant.observe({ type: "agent_start" }, 25);
+	stalledBeforeAssistant.observe({ type: "turn_start" }, 26);
+	stalledBeforeAssistant.observe({ type: "message_start", message: { role: "user", content: "SECRET_PROMPT" } }, 27);
+	stalledBeforeAssistant.observe({ type: "message_end", message: { role: "user", content: "SECRET_PROMPT" } }, 28);
+	const s3 = stalledBeforeAssistant.snapshot();
+	assert.equal(s3.userStartMs, 27);
+	assert.equal(s3.handshakeAckMs, 10);
+	assert.equal(s3.promptSentMs, 11);
+	assert.equal(s3.promptAckMs, 20);
+	assert.equal(s3.agentStartMs, 25);
+	assert.equal(s3.turnStartMs, 26);
+	assert.equal(s3.assistantStartMs, null, "user message_start is not an assistant start");
+	assert.equal(s3.assistantEndMs, null, "user message_end is not an assistant end");
+	assert.equal(s3.lastEventMs, 28);
+
+	// 4. Assistant started and streamed updates, hit auto_retry and ui request, then settled without assistant message_end
+	const streaming = new PilotTrace();
+	streaming.sent("get_commands", 0);
+	streaming.observe({ type: "response", command: "get_commands", success: true }, 5);
+	streaming.sent("prompt", 6);
+	streaming.observe({ type: "response", command: "prompt", success: true }, 12);
+	streaming.observe({ type: "agent_start" }, 15);
+	streaming.observe({ type: "message_start", message: { role: "assistant", content: [] } }, 100);
+	streaming.observe({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "SECRET_MODEL_TEXT" } }, 250);
+	streaming.observe({ type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 1000, errorMessage: "SECRET_PROVIDER_ERR" }, 400);
+	streaming.observe({ type: "extension_ui_request", id: "u1", method: "editor", title: "SECRET_TITLE" }, 500);
+	// Repeated events preserve first elapsed ms while advancing lastEventMs.
+	streaming.observe({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "MORE_SECRET" } }, 900);
+	streaming.observe({ type: "agent_end", messages: [] }, 950);
+	streaming.observe({ type: "agent_settled", aborted: true }, 960);
+	const s4 = streaming.snapshot();
+	assert.equal(s4.assistantStartMs, 100);
+	assert.equal(s4.assistantUpdateMs, 250, "keeps first update ms");
+	assert.equal(s4.assistantEndMs, null);
+	assert.equal(s4.autoRetryStartMs, 400);
+	assert.equal(s4.uiRequestMs, 500);
+	assert.equal(s4.agentEndMs, 950);
+	assert.equal(s4.agentSettledMs, 960);
+	assert.equal(s4.settledAborted, true);
+	assert.equal(s4.firstEventMs, 5);
+	assert.equal(s4.lastEventMs, 960);
+
+	// 5. Full receipt + oms-result notice vs unrelated custom message, boundedness, and unknown stays unknown
+	const full = new PilotTrace();
+	full.sent("get_commands", -1);
+	full.sent("prompt", Number.NaN);
+	full.observe(null, 10);
+	full.observe({ type: "message_end", message: { role: "custom", customType: "other", content: "SECRET_OTHER" } }, 50);
+	full.observe({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "SECRET_REPLY" }] } }, 100);
+	full.observe({ type: "message_end", message: { role: "custom", customType: "oms-result", details: { runs: [] }, content: "SECRET_NOTICE" } }, 200);
+	full.observe({ type: "agent_settled" }, 300); // omitted aborted stays null
+	for (let i = 0; i < 1000; i++) full.observe({ type: "message_update", payload: "SECRET_PATH=/tmp/x" }, 300 + i);
+	full.observe({ type: "agent_settled", aborted: true }, 1299);
+	const s5 = full.snapshot();
+	assert.equal(s5.agentSettledMs, 300, "the first settled event and its aborted flag stay together");
+	assert.equal(s5.assistantUpdateMs, null, "an arbitrary payload is not an assistant update");
+	assert.equal(s5.handshakeSentMs, null, "negative ms stays unknown");
+	assert.equal(s5.promptSentMs, null, "NaN ms stays unknown");
+	assert.equal(s5.assistantEndMs, 100);
+	assert.equal(s5.resultNoticeMs, 200);
+	assert.equal(s5.settledAborted, null, "omitted aborted stays unknown");
+	assert.equal(s5.lastEventMs, 1299);
+	const serialized = JSON.stringify([s1, s2, s3, s4, s5]);
+	assert.ok(Buffer.byteLength(JSON.stringify(s5)) < 512, "diagnostics stay strictly bounded");
+	for (const val of Object.values(s5)) assert.ok(val === null || typeof val === "number" || typeof val === "boolean");
+	for (const secret of ["SECRET_ERR", "/home/user", "SECRET_PROMPT", "SECRET_MODEL_TEXT", "MORE_SECRET", "SECRET_PROVIDER_ERR", "SECRET_TITLE", "SECRET_OTHER", "SECRET_REPLY", "SECRET_NOTICE", "/tmp/x"])
+		assert.ok(!serialized.includes(secret), `diagnostics leaked ${secret}`);
 });

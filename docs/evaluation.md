@@ -395,6 +395,44 @@ the maximum. This measures record copies avoided between notices, not a reductio
 in tokens or a live provider speedup. `repeated_progress_is_throttled_without_losing_a_change_of_activity`
 checks the tool transition and the next notice after a quiet interval.
 
+### Moving RPC results instead of copying them (2026-12-28)
+
+The [list comparison](evidence/rpc-ownership.csv) uses `2d94178a66a2` and
+`dc62fbcfc337` release builds. `agent.list` now moves its views into a JSON
+array. Successful responses move the result into its envelope. The returned
+objects, redactions, RPC errors and protocol version did not change.
+
+Use `scripts/route-bench.py`'s fake fixture, set `keep_runs = 1000` and clone a
+completed `true` job into 1,000 records. Give them distinct IDs and descending
+creation times, 480 ASCII task characters, and alternately 240 ASCII or Korean
+summary characters. Start a fresh server per sample. After `initialize`, time
+one `agent.list`: an explicit empty ID set, a single ID, or an unfiltered
+session page of 50 or 1,000. Compare parsed results, ordering, redactions and
+wire sizes in each pair. All 64 pairs matched. Alternate order for 16 pairs
+per case. Timings include pipe transfer and client JSON parsing. RSS is the
+server maximum sampled during the call; CPU counts only the server, in 10 ms
+ticks. The maximum of 16 is also the nearest-rank p95.
+
+For 1,000 returned rows, median time fell from 37.73 to 27.14 ms and median
+sampled peak RSS from 35.0 to 22.2 MiB. All 16 calls took less time and used
+less memory. The CPU sum fell from 410 to 260 ms. At 50 rows, time fell from
+9.21 to 8.37 ms but RSS barely changed. Empty and one-row replies used **more**
+RSS (paired median +678 and +620 KiB). A separate [no-history control](evidence/rpc-residency.csv)
+used 24 alternating pairs of fresh servers, reading Linux `/proc/PID/status`
+after initialization and after one and 32 empty list calls. File-backed RSS
+was already higher at initialization; paired median anonymous RSS changes were
+0, 0 and +2 KiB. This does not establish why those pages were resident or a
+memory win for typical sessions. No model, GPU or remote host was involved.
+
+A separate ledger layout (`89e7599f1`, not included) stored five more strings
+without spare capacity. Across 16 alternating pairs per case, plain 100k-row
+`usage.summary` used 2,168 KiB less sampled peak RSS on the first call
+(paired median). But the 200-row and two-file 10k-row controls used 794 and
+500 KiB **more**. The latter fits normal 2 MiB per-file rotation; the 100k
+fixture does not. All first and repeat replies matched after normalizing the
+moving `since` cutoff, including corrections across rotation. No consistent
+latency win. We kept the previous representation.
+
 ### Deterministic log extraction
 
 In a private `output.digest` fixture at three sizes the old reduction kept
@@ -2784,6 +2822,119 @@ coverage or a patch's correctness. Cancellation requests now carry the first
 request time on the matching run, including its group; actual outcome
 still comes from the run record. Historical trials below keep their original
 shell-return observations, not reconstructed start times or verified exits.
+
+### Conflicting checks, cancellation and late output (2026-12-28)
+
+Offline controls found three ways the evaluator at `2d94178a66a2` could
+report too much certainty. The following changes are in the **test driver**,
+not the agent's policy or the independent functional oracle. We did not
+regrade past runs.
+
+* After a stamped passing root suite, inject a nonzero exit for the full
+  command, a subset, a compound command or a pipeline. Test each with
+  background values `true`, `"true"`, `1` and `false`. The old observer
+  kept 12 of the 16 previous passes. `11b8a16b6a45` kept none. A subsequent
+  stamped full pass restored all 16. Without an exit, an error alone cannot
+  distinguish a refusal from a timeout. An unresolved background test or
+  shell mentioning tests prevents confirmation.
+* Return a terminal run with a status line from `oms_agents cancel`, then
+  send a separate result notice. In six synthetic traces (job or worker,
+  succeeded, failed or cancelled), the old observer credited the status
+  line as the first delivery in all six. The corrected observer recorded
+  the cancellation request and credited only the later notice. A stopped
+  job may have **no** result notice; do not infer delivery from its status.
+* Have a fake Pi write another assistant turn on stdin EOF. All three arms
+  previously returned just the earlier digest and 10 input tokens without
+  error, ignoring another 100. `f5c9c8a29e74` stops the comparison at the
+  first affected arm, keeps the observed subtotal, and withholds the full
+  total and answer digest. Clean EOF still worked in all three arms. With
+  real Pi 1.10 and 1.12 and a **loopback responder**, all 12 normal stops
+  (two tasks × three arms × two versions) retained both replies. This does
+  not detect activity Pi never reports. See `tests/paired-stop.test.ts`
+  and `tests/blind-cases.test.ts` under `extensions/pi`.
+
+### Natural requests on `2d94178a66a2` (2026-12-28)
+
+[30 real trials](evidence/natural-2d94178a.csv), separate from B8: Pi
+1.12.0, Node 26.15.0, Astra, native / `d00827bf819a` / `2d94178a66a2`,
+independent grader `11b8a16b6a45`, 600 seconds per attempt. Each arm ran
+v01–v07 once in that order, then v08 three times in rotating arm order.
+The settlement rows are **part of** the natural totals. Against baseline,
+the candidate used 16% more input and took 6.1% less time through grading.
+All 30 passed hidden checks, 17 passed strict, 25 adjusted, only four
+reached `graded`. A separate reading of 15 explanations found the causes
+and fixes, but the claimed final test counts matched a direct passing
+suite on the last tree in only three cases. No retrospective score changes.
+Unconfirmed does not mean the tests did not run.
+
+[Settlement events](evidence/settlement-2d94178a.csv): each OMS trial
+had two writers after separate incident lines, with at least 46 seconds
+of overlapping execution after allowing for rounding. Progress markers
+alone do not prove useful concurrent work by the main model. All 12
+results arrived before full application; none had a recorded worker check
+or explicit acceptance. Codex did not separately report the served model.
+Across three attempts candidate input was 3.85% below baseline but 9.33
+**times** native, and grading finished 13.4% later than native in aggregate.
+No final suite was confirmed on the candidate. Worker cache writes were
+not always reported, so total input excluding both cache categories is
+unknown for the OMS arms. This is not evidence to prefer delegation.
+
+One trial in each arm had `contract:rates-mutation` with unknown detection.
+Grading took 21.24–21.67 seconds in those trials; elapsed time cannot prove
+a timeout. In [nine offline controls](evidence/mutation-observation.csv),
+exit 2, stdout or stderr overflow and a killed process all produced the same
+old issue and null detection. `6f2ab71b` records a bounded outcome for the
+repaired and original phases separately without changing any of the nine
+scores or prior quality fields. `exit0` does not assert that any tests ran;
+`killed` is not a diagnosis. Only future evaluations have this evidence.
+
+### Cancellation confirmation is not result delivery (2026-12-28)
+
+A correction can arrive while a background job is running. In the pilot,
+`cancelRequestedMs` marks the request. `cancelConfirmedMs` requires a
+successful `oms_agents cancel` reply on the same call, matching run ID and
+cancelled status in both the envelope and run, and a cancelled final record.
+Neither produces `receipt`. An unrelated job, a group cancellation or an
+unmatched tool reply cannot confirm that individual cancellation. A null
+confirmation alone does not mean the job kept running.
+
+[Two-job controls](evidence/cancel-observation.csv) used real Pi 1.10 and
+1.12, **loopback** responses, and controllers `d00827bf819a` and
+`2d94178a66a2`. The scripted model requested cancellation of a synthetic
+timer after a scope correction and left a second timer alone. The next
+model context contained the terminal reply in all eight trials. The driver
+at `7a1f7543d7e1` recorded no separate confirmation time; `ddebc9516`
+recorded it in all four follow-ups. Neither driver counted the status as
+a result. The other job succeeded and delivered a notice in all eight.
+These checks exercise attribution, not a model's choice to cancel, and
+do not supply missing receipts for old trials.
+
+### A deadline without a reply (2026-12-28)
+
+`requests` in the pilot counts observed assistant `message_end` events, not
+outbound HTTP requests. In a new comparison at `2d94178a66a2`, one candidate
+attempt (`t34`, repeat 0) reached its deadline after 300,030 ms. It had no
+assistant reply and one main turn without reported usage. It remains a
+failure with unknown cost. We did not resubmit it.
+
+At `4c97ed5e295c`, **driver errors** include a fixed `diagnostics` object.
+Times are first observations in ms from the controller's start, except for
+`lastEventMs`. A null mark means unobserved, not zero. `Sent` means written
+to the child's stdin stream, not delivered. Collection stops at the stop
+decision. No message contents, raw errors or paths enter this object.
+A clean stop, even on an incorrect solution, does not add the object.
+
+[Offline checks](evidence/pilot-stalls.csv) used a 10 s deadline. A fake
+RPC child stalled after reading the handshake, reading the prompt,
+acknowledging it, starting the turn, starting the user message, streaming
+assistant updates, or ending the assistant message. The first six previously
+differed only in elapsed times. All seven now differ by which marks are
+present. A clean eighth control retained its original total. With Pi 1.10
+and 1.12, native and OMS, a loopback responder received one request per
+trial but withheld all reply bytes until cancellation. All four observed
+the turn start but no assistant start. This establishes neither the cause
+nor the provider cost of the live timeout. The CSV records mark presence
+only; blank server counts mean there was no server in the fake RPC test.
 
 ### When a worker result reaches Pi
 
