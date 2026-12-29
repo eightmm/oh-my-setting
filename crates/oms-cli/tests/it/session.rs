@@ -692,3 +692,25 @@ fn project_actions_stay_with_their_checkout_when_linked() {
             .contains("covers workers only")
     );
 }
+
+#[test]
+fn new_pi_with_resource_limits_needs_xdg_runtime_dir_while_attach_still_works() {
+    let Some(mut desk) = Desk::new() else { return };
+    desk.rig.config("[resources]\ncpus = 2\nthreads = 2\n");
+    desk.rig.env.retain(|(name, _)| name != "XDG_RUNTIME_DIR");
+
+    let said = desk.refused("exec $oms --inside --expected-limits stale");
+    assert!(said.contains("resource limits changed"), "{said}");
+    let said = desk.refused("exec $oms");
+    assert!(said.contains("XDG_RUNTIME_DIR"), "{said}");
+    assert!(desk.shown().is_empty(), "{}", desk.shown());
+
+    desk.tmux.run(&["new-session", "-ds", "existing", "cat"]);
+    assert_eq!(desk.shown(), "existing 0\n");
+    let attached = desk.open("attach", "--session existing");
+    eventually("attaches to existing session", || {
+        desk.shown() == "existing 1\n"
+    });
+    assert!(desk.opened().is_empty(), "{}", desk.opened());
+    close(attached);
+}

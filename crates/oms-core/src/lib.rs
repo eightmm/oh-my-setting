@@ -21,6 +21,7 @@ pub mod projects;
 pub mod provider;
 pub mod quota;
 pub mod remote;
+pub mod resources;
 pub mod routing;
 pub mod rpc;
 pub mod runs;

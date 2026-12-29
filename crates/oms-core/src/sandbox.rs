@@ -263,8 +263,11 @@ pub fn starts_code(name: &str) -> bool {
 
 /// The environment commands keep, from this process's.
 pub fn env() -> Vec<(String, String)> {
-    let env = std::env::vars()
-        .filter(|(name, _)| ENV.contains(&name.as_str()) || name.starts_with("LC_"));
+    let env = std::env::vars().filter(|(name, value)| {
+        ENV.contains(&name.as_str())
+            || name.starts_with("LC_")
+            || crate::resources::hint(name, value)
+    });
     env.map(process::absolute_path).collect()
 }
 
