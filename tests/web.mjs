@@ -1380,6 +1380,37 @@ test("the GPUs of this computer are shown as they are used, and nothing where th
   }
 });
 
+test("the sidebar puts away only temporary projects where nothing goes on or waits", async () => {
+  const { sidebar } = await import(new URL("parts.js", ui));
+  const { morph } = await import(new URL("dom.js", ui));
+  forget();
+  answer = () => ({ projects: [] });
+  const temp = (id) => ({ id, name: id, idle_temporary: true });
+  const rows = [temp("idle"), temp("gone"), { id: "plain", name: "live-cpu" }, temp("open")];
+  // What `morph` reads of a node and these tests' nodes lack: the key in the dataset, and the kind of a text.
+  const keyed = (node) => {
+    if (node["data-key"]) node.dataset.key = node["data-key"];
+    if (node.data !== undefined) node.nodeType = Node.TEXT_NODE;
+    node.childNodes.forEach(keyed);
+    return node;
+  };
+  const draw = (current) => { begin(); const nav = keyed(sidebar(rows, current)); settle(); return nav; };
+  const links = (node) => node.childNodes.filter((n) => n.nodeName === "a").map((n) => n["data-key"]);
+  const nav = draw("open");
+  const fold = nav.childNodes.at(-1);
+  assert.deepEqual(links(fold), ["idle", "gone"]);
+  assert.equal(fold.childNodes[0].textContent, "Temporary (2)");
+  assert.deepEqual(links(nav), rows.slice(2).map((p) => p.id));
+  assert.equal(fold.childNodes[1].href, "#/project/idle");
+  assert.equal(nav.childNodes.find((n) => n["data-key"] === "open")["aria-current"], "page");
+  fold.open = true;
+  morph(nav, draw());
+  assert.equal(nav.childNodes.at(-1), fold);
+  assert.equal(fold.open, true);
+  assert.deepEqual(links(fold), ["idle", "gone", "open"]);
+  assert.equal(fold.childNodes[0].textContent, "Temporary (3)");
+});
+
 test("the overview leads with every saved plan and a week of worker usage, even without trends", async () => {
   const { overview } = await import(new URL("views.js", ui));
   const { now } = await import(new URL("dom.js", ui));

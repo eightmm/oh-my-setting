@@ -1,10 +1,10 @@
 // The frame around the views: address, login, navigation, live updates, keys and theme.
-import { apart, clean, h, morph, span, icon } from "./dom.js";
+import { clean, h, morph, span, icon } from "./dom.js";
 import { LONG, begin, forget, get, last, listen, net, post, refresh, refreshShown, settle, use } from "./api.js";
 import { listenLive, stream, want } from "./live.js";
 import { machine } from "./machine.js";
 import { change } from "./project.js";
-import { mark, note, title, to, tile } from "./parts.js";
+import { mark, note, sidebar, title } from "./parts.js";
 import * as box from "./box.js";
 import * as notices from "./notices.js";
 import { inbox, jobs, machines, overview, project, projects, usage } from "./views.js";
@@ -161,10 +161,7 @@ function frame() {
       h("nav.links", { "aria-label": "Main" }, LINKS.map(([href, text]) =>
         h("a", { href, "aria-current": href === on || href === `${on}s` ? "page" : null }, icon(text === "Overview" ? "home" : text.toLowerCase()), h("span", null, text),
           text === "Inbox" && over?.inbox_total ? h("span.badge.num", { "aria-label": `${over.inbox_total} waiting` }, over.inbox_total) : null))),
-      h("nav.projs", { "aria-label": "Projects" }, over?.projects.map((p) =>
-        h("a", { href: to.project(p.id), title: p.root, "data-key": p.id, "aria-current": ["project", "change"].includes(here[0]) && here[1] === p.id ? "page" : null },
-          tile(p.id, p.name), h("span", null, p.name ?? "unknown", [apart(p, over.projects)].filter(Boolean).map((above) => h("small", null, ` ${above}`))), p.waiting ? h("span.badge.num", { "aria-label": `${p.waiting} waiting` }, p.waiting)
-            : p.now?.counts.running ? h("i.shape.half.live", { role: "img", "aria-label": "running" }) : null))),
+      sidebar(over?.projects, ["project", "change"].includes(here[0]) ? here[1] : null),
       h("details.menu", null, h("summary", { "aria-label": "Settings" }, icon("more"), h("span", null, "Settings")),
         h("div.tail", null,
           h("label", null, h("span", null, "Theme"), h("select", { "aria-label": "Theme", onchange: (e) => setTheme(e.target.value) },
@@ -193,10 +190,18 @@ function draw(at) {
   }
   if (!view) return;
   const focus = document.activeElement;
+  const listed = focus?.closest?.(".projs a")?.dataset.key;
   begin();
   // The address says what is there: a view may not draw over another one.
   morph(root, h("div.in", { id: "app", "data-page": here.slice(0, 2).join(" ") }, frame()));
   view.drawn?.(document.getElementById("main"));
+  // A project of the sidebar that was put away, or taken out again, is another node now.
+  const again = listed && focus !== document.activeElement && [...root.querySelectorAll(".projs a")].find((a) => a.dataset.key === listed);
+  if (again) {
+    const fold = again.closest("details");
+    if (fold) fold.open = true;
+    again.focus({ preventScroll: true });
+  }
   if (focus !== document.activeElement && document.activeElement === document.body)
     // What had it may be gone, such as the button of what was done. A view may also have given it to a field.
     (focus?.isConnected ? focus : document.querySelector("#main h1"))?.focus({ preventScroll: true });

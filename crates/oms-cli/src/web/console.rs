@@ -16,7 +16,7 @@ use oms_core::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::{ffi::OsString, path::Path, time::Duration};
+use std::{ffi::OsString, os::unix::fs::MetadataExt, path::Path, time::Duration};
 use tokio::sync::{Mutex, watch};
 
 #[derive(Deserialize)]
@@ -79,11 +79,20 @@ struct Pane {
     project: String,
     program: String,
     server: ProcessId,
+    directory: (u64, u64),
+    limits: Option<String>,
     seq: u32,
 }
 
 fn conflict(why: &str) -> Refusal {
     Refusal::new(StatusCode::CONFLICT, "terminal", why)
+}
+
+fn directory(root: &Path) -> Result<(u64, u64), Refusal> {
+    let meta = root
+        .metadata()
+        .map_err(|_| conflict("project directory unavailable"))?;
+    Ok((meta.dev(), meta.ino()))
 }
 
 fn authorised(server: &Server, login: &str) -> Result<(), Refusal> {
@@ -126,6 +135,25 @@ impl Panes {
                 }
         };
         let pane = if let Some(pane) = panes.iter_mut().find(ours) {
+            // Do not send input meant for a replacement checkout into the old process.
+            if !matches!(action, Action::Screen { .. }) {
+                let root = act::root(server, project)?;
+                let cfg = act::settings()?;
+                if directory(&root)? != pane.directory
+                    || !cfg.tmux
+                    || cfg.resources.map(crate::session::policy_id) != pane.limits
+                {
+                    return Err(conflict(
+                        "project or resource settings changed; check the terminal on the host",
+                    ));
+                }
+                if matches!(action, Action::Open { .. }) && pane.program != "shell" {
+                    server
+                        .manager
+                        .check_interactive(&pane.program, &root)
+                        .map_err(act::refused)?;
+                }
+            }
             pane
         } else {
             let Action::Open { program } = action else {
@@ -197,6 +225,7 @@ impl Pane {
         program: &str,
     ) -> Result<Self, Refusal> {
         let root = act::root(server, project)?;
+        let directory = directory(&root)?;
         let cfg = act::settings()?;
         if !cfg.tmux {
             return Err(conflict("terminals need tmux; tmux = false turns them off"));
@@ -255,6 +284,8 @@ impl Pane {
             project: project.to_string(),
             program: program.to_string(),
             server,
+            directory,
+            limits: expected,
             seq: 0,
         })
     }

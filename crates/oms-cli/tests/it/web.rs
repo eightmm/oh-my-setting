@@ -1097,6 +1097,7 @@ fn a_project_is_shown_as_the_user_left_it_and_keeps_its_runs_when_it_moves() {
     eventually("the archived one is left out", || {
         names("/overview") == ["Second"]
     });
+    assert!(web.read("/overview")["projects"][0]["idle_temporary"].is_null());
     assert_eq!(names("/projects"), ["Second"]);
     assert_eq!(names("/projects?all=1"), ["Second", "repo"]);
     let one = web.read(&format!("/projects/{ours}"));

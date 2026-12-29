@@ -528,7 +528,7 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
     counts["sessions"] = sessions.into();
     let control = server.control && known.control;
     let terminal = control && server.terminal && known.terminal;
-    Ok(json!({
+    let mut body = json!({
         "version": oms_core::VERSION,
         "revision": oms_core::build().1,
         "read_only": !control,
@@ -538,7 +538,36 @@ async fn overview(server: &Server, known: &Known) -> Result<Value, Refusal> {
         "projects": rows,
         "live": now.live,
         "snapshot_at": now.at,
-    }))
+    });
+    // Group only for display. No registry mutation, disk probes or inference from names.
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| std::env::var_os("HOME").map(|h| Path::new(&h).join(".cache")));
+    let temp = std::env::temp_dir();
+    for (i, row) in rows.iter().enumerate() {
+        let Some(root) = &row.root else { continue };
+        let under = |dir: &Path| {
+            dir.is_absolute() && dir.parent().is_some() && root != dir && root.starts_with(dir)
+        };
+        if (under(&temp) || cache.as_deref().is_some_and(under))
+            && matches!(
+                row.presence,
+                registry::Presence::Here | registry::Presence::Gone
+            )
+            && !row.replaced
+            && row.linked == 0
+            && act::in_use(row).is_none()
+            && !row
+                .now
+                .as_ref()
+                .is_some_and(|p| p.current || p.needs_you || p.changes > 0 || p.counts.patches > 0)
+            && matches!(server.consoles.active(&row.id), Ok(false))
+        {
+            body["projects"][i]["idle_temporary"] = true.into();
+        }
+    }
+    Ok(body)
 }
 
 /// The GPUs of this computer. The core reads them at most once a minute for all that ask, and

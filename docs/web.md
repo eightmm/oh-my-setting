@@ -263,6 +263,10 @@ repository now, nothing is said.
 
 ## Tidying the project list
 
+The sidebar groups idle projects under the system temporary directory or your cache in
+**Temporary (N)**. Expand it to see the links. Pin a project with `oms projects pin ID`
+to keep it outside the group. This does not archive anything or change the Projects view.
+
 With a control login, open a project and choose **Archive** under **Project list**.
 Confirm to hide it from the overview and sidebar. This changes only the listing:
 no files, sessions or history are deleted. In **Projects**, select **Show archived

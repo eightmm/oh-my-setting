@@ -662,7 +662,7 @@ async fn archive(server: &Server, id: &str, yes: bool) -> Done {
 }
 
 /// Why a project is not to be left out of the list now.
-fn in_use(row: &Row) -> Option<&'static str> {
+pub(super) fn in_use(row: &Row) -> Option<&'static str> {
     if row.pinned {
         return Some("it is pinned");
     }

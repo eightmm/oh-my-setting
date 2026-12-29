@@ -93,6 +93,7 @@ input[type="checkbox"] { min-height: 0; accent-color: var(--accent); vertical-al
 .links .badge, .projs a > :last-child:not(:nth-child(2)) { margin-left: auto; }
 .projs { flex: 1; overflow-y: auto; min-height: 0; font-size: 13px; line-height: 18px; margin: 0 -4px; padding: 0 4px; }
 .projs a { padding: 5px 10px; }
+.projs summary { padding: 5px 10px; color: var(--dim); }
 .projs .tile { width: 24px; height: 24px; border-radius: 7px; font-size: 10px; }
 .projs small { color: var(--dim); font-size: 11px; }
 .projs a > span:nth-child(2) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

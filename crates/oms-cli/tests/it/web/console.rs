@@ -20,6 +20,8 @@ impl Desk {
             return None;
         }
         let mut rig = Rig::new();
+        rig.env
+            .push(("TMPDIR".into(), rig.home.display().to_string()));
         let tmp = rig.home.join("t");
         fs::DirBuilder::new().mode(0o700).create(&tmp).unwrap();
         for (name, value) in [
@@ -194,7 +196,10 @@ fn a_shell_takes_each_line_once_and_nothing_typed_is_logged() {
     let rig = &desk.rig;
     let mut web = terminals(rig);
     let project = project(&web, rig);
+    let grouped = || web.read("/overview")["projects"][0]["idle_temporary"] == true;
+    assert!(grouped());
     let mut at = open(&web, &project);
+    assert!(!grouped(), "an open terminal keeps its project visible");
     assert!(!at.id.is_empty());
     let again = open(&web, &project);
     assert_eq!((&again.id, again.seq), (&at.id, at.seq), "reused");
@@ -371,6 +376,17 @@ fn only_known_programs_start_and_no_session_of_before_is_reached() {
     assert_eq!(terminal(&web, "p00000000", &ask).status, 404);
     let mine = open(&web, &project);
     assert!(!mine.screen.contains("SENTINEL"), "{}", mine.screen);
+    rig.config("tmux=false");
+    let got = input(
+        &web,
+        &project,
+        &mine.id,
+        mine.seq,
+        json!({"text":"echo intruder"}),
+    );
+    assert_eq!(got.status, 409);
+    assert_eq!(terminal(&web, &project, &ask).status, 409);
+    assert_eq!(screen(&web, &project, &mine.id).seq, mine.seq);
     drop(web);
     for socket in sockets {
         let now = shown(socket);
@@ -428,7 +444,7 @@ exec "$HOME/probe/$name" "$@"
     let policy = rig.repo.join(".oms.toml");
     fs::write(&policy, "deny_providers=['codex']").unwrap();
     assert_eq!(start("codex").status, 409);
-    fs::remove_file(policy).unwrap();
+    fs::remove_file(&policy).unwrap();
     for name in programs {
         let got = start(name);
         assert_eq!(got.status, 200, "{name}: {}", got.body);
@@ -449,6 +465,8 @@ exec "$HOME/probe/$name" "$@"
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+    fs::write(policy, "deny_providers=['codex']").unwrap();
+    assert_ne!(start("codex").status, 200, "reopening also checks policy");
     assert_eq!(rig.read("calls"), before);
 }
 
