@@ -25,7 +25,7 @@ const { values: opt, positionals: asked } = parseArgs({ allowPositionals: true, 
   playwright: { type: "string" }, oms: { type: "string", default: join(REPO, "target/debug/oms") },
   browser: { type: "string", default: "chromium" }, out: { type: "string" }, socket: { type: "boolean", default: false } } });
 const OMS = resolve(opt.oms);
-const SIZES = [[1920, 1080], [1440, 900], [1024, 768], [768, 1024], [390, 844], [360, 800]];
+const SIZES = [[1920, 1080], [1440, 900], [1024, 768], [768, 1024], [390, 844], [360, 800], [800, 360]];
 const FIXTURE = JSON.parse(readFileSync(join(REPO, "tests/fixtures/pi-chat.json")));
 const LONG = "a-project-with-a-name-that-goes-on-and-on-and-has-no-place-to-break-anywhere-in-it";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -492,9 +492,12 @@ esac
     await t.go("#/");
     await t.says(/a-cluster: partition old is closed; n4 is down/, "what of a cluster is out of service");
     await t.look("overview-full");
-    await t.page.setViewportSize({ width: 390, height: 844 });
-    const first = (await t.page.locator(".first .wait").first().boundingBox()).y;
-    ok("on a phone the first decision is on the first screen", first < 700, first);
+    for (const [width, height] of [[390, 844], [800, 360]]) {
+      await t.page.setViewportSize({ width, height });
+      const first = await t.page.locator(".first .wait").first().boundingBox();
+      const foot = (await t.page.locator(".links").boundingBox()).y;
+      ok(`on a phone of ${width} the first decision is on the first screen`, first.y + first.height < foot, `${first.y} + ${first.height}, ${foot}`);
+    }
     await t.page.setViewportSize({ width: 1440, height: 900 });
     // A page on the way.
     await t.page.route("**/api/v1/usage*", async (r) => { await sleep(3000); await r.continue().catch(() => {}); });
@@ -988,6 +991,17 @@ esac
     const { home, f, t, pi } = await talking(browser);
     const { page } = t;
     const box = page.locator(".write textarea");
+    for (const [width, height] of [[390, 470], [800, 180]]) {
+      await page.setViewportSize({ width, height });
+      await box.click();
+      await sleep(200);
+      const place = await page.evaluate(() => {
+        const at = (q) => document.querySelector(q).getBoundingClientRect();
+        return { top: at(".talk > .top").bottom, box: at(".box").top, end: at(".write textarea").bottom, foot: at(".links").top || innerHeight };
+      });
+      ok(`with a keyboard at ${width} what was said can be read beside the field`, place.box - place.top >= 66 && place.end <= place.foot, JSON.stringify(place));
+    }
+    await page.setViewportSize({ width: 1440, height: 900 });
     if (opt.browser === "chromium") {
       const cdp = await t.context.newCDPSession(page);
       const compose = (text) => cdp.send("Input.imeSetComposition", { text, selectionStart: text.length, selectionEnd: text.length });

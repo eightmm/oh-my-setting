@@ -1981,7 +1981,9 @@ pub(crate) fn set(rig: &Rig, job: &str, line: usize, word: &str) {
     let text = fs::read_to_string(&file).unwrap();
     let mut lines: Vec<_> = text.lines().collect();
     lines[line - 1] = word;
-    fs::write(file, lines.join("\n") + "\n").unwrap();
+    let new = file.with_extension("new");
+    fs::write(&new, lines.join("\n") + "\n").unwrap();
+    fs::rename(new, file).unwrap();
 }
 
 /// Notes each `sync` in the log of the fake Slurm, and which file of the run has nothing in it.
@@ -3157,7 +3159,10 @@ fn a_job_is_followed_to_its_end_and_a_silent_cluster_is_no_failure() {
     let mut wait = rig.command();
     let wait = wait.args(["attach", next.split('`').next().unwrap(), "--every", "1"]);
     let mut wait = wait.spawn().unwrap();
-    eventually("it is released", || calls("release 104") == 1);
+    // The call is noted before it has done its work on the file that is set next.
+    let reason = || rig.read("far/slurm/104").lines().nth(1).map(String::from);
+    eventually("it is released", || reason().as_deref() == Some("Priority"));
+    assert_eq!(calls("release 104"), 1);
     set(&rig, "104", 1, "COMPLETED");
     assert!(wait.wait().unwrap().success());
     let submissions = || calls("sbatch");
