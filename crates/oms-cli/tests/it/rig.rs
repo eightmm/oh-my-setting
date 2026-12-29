@@ -42,6 +42,9 @@ impl Rig {
     pub fn new() -> Self {
         static SERIAL: AtomicU32 = AtomicU32::new(0);
         static SWEPT: std::sync::Once = std::sync::Once::new();
+        // A hook and `git rebase --exec` set it, and then every `git` here is about the real one.
+        let real = std::env::var_os("GIT_DIR");
+        assert!(real.is_none(), "GIT_DIR is set: unset it to run the tests");
         SWEPT.call_once(sweep_stale);
         let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
         let (pid, ns) = (std::process::id(), namespace());
