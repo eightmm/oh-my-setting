@@ -653,7 +653,9 @@ esac
 fn without_root_the_users_own_client_serves_for_as_long_as_the_web_runs() {
     let mut rig = Rig::new();
     let socket = in_tailnet(&mut rig);
-    rig.program("bin/tailscale", SERVES);
+    // The user's Tailscale can be a script that starts the real one: both have to end.
+    rig.program("bin/tailscale", "#!/bin/sh\n$HOME/bin/real \"$@\"\n");
+    rig.program("bin/real", SERVES);
     rig.put("serve.json", "{}");
     let alive = |pid: &str| Path::new("/proc").join(pid.trim()).join("exe").exists();
     let port = || {
@@ -674,6 +676,11 @@ fn without_root_the_users_own_client_serves_for_as_long_as_the_web_runs() {
             .matches("serve --https=443 http://127.0.0.1:")
             .count(),
         1
+    );
+    let record: Value = serde_json::from_str(&rig.read("s/oms/web/server.json")).unwrap();
+    assert_ne!(
+        record["front"]["pid"].to_string(),
+        rig.read("client").trim()
     );
     assert_eq!(ask(&web, "GET", "/", "", "").status, 200);
     let wrong = web.request("GET", "/", &format!("Host: {}\r\n", web.host()), "");
@@ -720,12 +727,28 @@ fn without_root_the_users_own_client_serves_for_as_long_as_the_web_runs() {
     web.child.wait().unwrap();
     assert!(alive(&left) && std::net::TcpListener::bind(("127.0.0.1", held)).is_err());
     let kept = web.cookie.clone();
-    let mut web = Web::with(&rig, &["--tailscale"]);
+    let had = fs::read(rig.home.join("s/oms/web/logins.json")).unwrap();
+
+    // It starts only once the logins are gone for good, and they do not come back later.
+    let logins = rig.home.join("s/oms/web/logins.json");
+    fs::remove_file(&logins).unwrap();
+    fs::create_dir(&logins).unwrap();
+    assert!(
+        !refused(&rig, &["--port", "0", "--tailscale"])
+            .status
+            .success()
+    );
     eventually("the one left over has ended", || !alive(&left));
-    web.cookie = kept;
-    assert_eq!(ask(&web, "GET", overview, "", "").status, 401);
-    drop(web);
-    rig.cli(&["web", "stop"]);
+    fs::remove_dir(&logins).unwrap();
+    fs::write(&logins, &had).unwrap();
+    for _ in 0..2 {
+        let mut web = Web::with(&rig, &["--tailscale"]);
+        web.cookie = kept.clone();
+        assert_eq!(ask(&web, "GET", overview, "", "").status, 401);
+        let last = rig.read("client");
+        rig.cli(&["web", "stop"]);
+        assert!(!alive(&last));
+    }
 
     // What leads to the socket already is known, also by a linked path, unless all can get in.
     std::os::unix::fs::symlink(rig.home.join("s"), rig.home.join("link")).unwrap();
@@ -756,12 +779,11 @@ fn without_root_the_users_own_client_serves_for_as_long_as_the_web_runs() {
     assert!(text(&stopped).contains("tailscale serve --https=8443 off"));
     serve["AllowFunnel"] = json!({"desk.t.example:8443": true});
     rig.put("serve.json", &serve.to_string());
-    let open = refused(&rig, &["--port", "0", "--tailscale"]);
-    assert!(
-        text(&open).contains("to the whole internet"),
-        "{}",
-        text(&open)
-    );
+    // By another port it would be as open.
+    for port in ["--tailscale", "--tailscale=10000"] {
+        let open = text(&refused(&rig, &["--port", "0", port]));
+        assert!(open.contains("to the whole internet"), "{open}");
+    }
 
     // Its client may not: the web runs, and says why and what else there is.
     rig.put("serve.json", "{}");

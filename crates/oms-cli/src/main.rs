@@ -1573,7 +1573,7 @@ fn report(run: &RunRecord, text: &str) {
         let model = tried.model.as_deref().map(|m| format!("/{m}"));
         let model = model.unwrap_or_default();
         say!(
-            "tried first: {}{model}: {}",
+            "not used: {}{model}: {}",
             tried.provider,
             tried.error.message
         );

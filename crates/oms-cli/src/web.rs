@@ -328,7 +328,7 @@ async fn serve(web: Web, json: bool) -> Result<ExitCode> {
     let tail = Arc::new(tail::Tail::new(Arc::clone(&generation))?);
     let pages = tail.clone();
     let server = Arc::new(Server {
-        logins: Logins::open(&dir, clean),
+        logins: Logins::open(&dir, clean)?,
         port: record.port,
         tailscale,
         tailnet_port: record.tailnet_port,
